@@ -1196,7 +1196,10 @@ class Door:
                 result = self.proof.confirmed(self.seat)
             elif (record := self.seat.record()) is not None:
                 try:
-                    result = input_receipt.confirmed(self.harness, record, text, self.since)
+                    from .harness.admission_keys import receipt_reader
+
+                    result = input_receipt.confirmed(receipt_reader(self.seat, self.harness, record),
+                                                     record, text, self.since)
                 except OSError:
                     pass
             if result:

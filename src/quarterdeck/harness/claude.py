@@ -562,16 +562,21 @@ class TypedPaste(Input):
     """The measured wrapped paste written as a new human turn, with no joined queue slot."""
 
 
-def _accepted_input(row: dict, text: str, stamp: datetime | None) -> Input:
+def typed_paste_shape(row: dict) -> bool:
+    """The measured typed wrapper fields, with version evidence checked by the caller."""
     message = row['message']
     content = message.get('content')
     prompt = row.get('promptId')
-    if (row.get('version') == TYPED_PASTE_VERSION and row.get('isSidechain') is False
+    return (row.get('isSidechain') is False
             and row.get('isMeta') is not True and row.get('origin') == {'kind': 'human'}
             and row.get('promptSource') == 'typed' and row.get('turnOrigin') == 'human'
             and isinstance(prompt, str) and prompt and prompt == row.get('turnPromptId')
             and message.get('role') == 'user' and isinstance(content, str)
-            and TYPED_PASTE.fullmatch(content)):
+            and TYPED_PASTE.fullmatch(content) is not None)
+
+
+def _accepted_input(row: dict, text: str, stamp: datetime | None) -> Input:
+    if row.get('version') == TYPED_PASTE_VERSION and typed_paste_shape(row):
         return TypedPaste(text, stamp)
     return Input(text, stamp)
 
@@ -589,16 +594,30 @@ def _auto_boundary_measured(version) -> bool:
     return len(parts) == 3 and parts <= (2, 1, 331)
 
 
-def _auto_boundary_check(row: dict, metadata: dict) -> str | None:
+def wrapped_paste_forms(forms: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(PASTED_OPENING_LINE.sub(lambda _: PASTE_TAG_ESCAPED,
+                 LEADING_PASTE_TAB.sub('    ', form)).replace('\u200b', '') for form in forms)
+
+
+def reactive_auto_boundary_shape(row: dict, metadata: dict, *, qualification=False) -> bool:
+    """The measured automatic boundary form apart from its writer's version: the reader's own forms, or with
+    QUALIFICATION the witness's exact shape (no covered isMeta row form, and exactly the fixed metadata fields with a
+    boolean cover start). The version is the caller's to check."""
+    return _auto_boundary_check(row, metadata, qualification=qualification, versioned=False) is None
+
+
+def _auto_boundary_check(row: dict, metadata: dict, *, qualification=False, versioned=True) -> str | None:
     """The measured automatic boundary forms saved by the interactive 2.1.331 writer: the first check that ROW fails,
     in fixed words
-    (AUTO_BOUNDARY_CHECKS), or None for a measured form. It names a check, never a value."""
+    (AUTO_BOUNDARY_CHECKS), or None for a measured form. It names a check, never a value. QUALIFICATION and VERSIONED
+    serve reactive_auto_boundary_shape alone; the reader's call keeps both defaults."""
     row_fields = {'type', 'subtype', 'content', 'level', 'parentUuid', 'logicalParentUuid', 'isSidechain',
                   'uuid', 'timestamp', 'userType', 'entrypoint', 'cwd', 'sessionId', 'version',
                   'gitBranch', 'slug', 'dataFlowOn', 'compactMetadata'}
-    if row.keys() != row_fields and (row.keys() != row_fields | {'isMeta'} or row['isMeta'] is not False):
+    covered_form = not qualification and row.keys() == row_fields | {'isMeta'} and row['isMeta'] is False
+    if row.keys() != row_fields and not covered_form:
         return 'row fields'
-    if row['version'] != '2.1.331':
+    if versioned and row['version'] != '2.1.331':
         return 'program version'
     if (row['content'] != 'Conversation compacted' or row['level'] != 'info' or row['parentUuid'] is not None
             or row['isSidechain'] is not False or row['dataFlowOn'] is not True or row['userType'] != 'external'
@@ -613,32 +632,36 @@ def _auto_boundary_check(row: dict, metadata: dict) -> str | None:
     metadata_fields = {'trigger', 'preTokens', 'postTokens', 'cumulativeDroppedTokens', 'durationMs',
                        'preservedSegment', 'preservedMessages', 'preCompactOrganizations'}
     cover_start = 'preCompactOrganizationsCoverStart'
-    if cover_start in metadata and metadata[cover_start] is not True:
-        return 'organisations cover start'
-    fields = metadata.keys() - {cover_start}
-    discovered_tools = {'preCompactDiscoveredTools'}
-    artifact_versions = 'preCompactArtifactReadVersions'
-    if fields == metadata_fields:
-        if cover_start not in metadata:
-            return 'organisations cover start'
-    elif 'isMeta' in row:
-        if fields - {artifact_versions} != metadata_fields | discovered_tools:
+    if qualification:
+        if metadata.keys() != metadata_fields | {cover_start} or type(metadata[cover_start]) is not bool:
             return 'metadata fields'
-        # Measured: this form may also carry a list of the artifact read versions, of dictionaries; their values
-        # are never read here.
-        if artifact_versions in fields:
-            versions = metadata[artifact_versions]
-            if (not isinstance(versions, list) or not versions
-                    or not all(isinstance(version, dict) for version in versions)):
-                return 'artifact read versions'
-    elif fields == metadata_fields | {'precomputed'}:
-        # Measured: a precomputed form with no discovered tools, its organisations' cover start set.
-        if metadata['precomputed'] is not True or metadata.get(cover_start) is not True:
+    else:
+        if cover_start in metadata and metadata[cover_start] is not True:
+            return 'organisations cover start'
+        fields = metadata.keys() - {cover_start}
+        discovered_tools = {'preCompactDiscoveredTools'}
+        artifact_versions = 'preCompactArtifactReadVersions'
+        if fields == metadata_fields:
+            if cover_start not in metadata:
+                return 'organisations cover start'
+        elif 'isMeta' in row:
+            if fields - {artifact_versions} != metadata_fields | discovered_tools:
+                return 'metadata fields'
+            # Measured: this form may also carry a list of the artifact read versions, of dictionaries; their values
+            # are never read here.
+            if artifact_versions in fields:
+                versions = metadata[artifact_versions]
+                if (not isinstance(versions, list) or not versions
+                        or not all(isinstance(version, dict) for version in versions)):
+                    return 'artifact read versions'
+        elif fields == metadata_fields | {'precomputed'}:
+            # Measured: a precomputed form with no discovered tools, its organisations' cover start set.
+            if metadata['precomputed'] is not True or metadata.get(cover_start) is not True:
+                return 'precomputed form'
+        elif fields != metadata_fields | discovered_tools | {'precomputed'}:
+            return 'metadata fields'
+        elif metadata['precomputed'] is not True:
             return 'precomputed form'
-    elif fields != metadata_fields | discovered_tools | {'precomputed'}:
-        return 'metadata fields'
-    elif metadata['precomputed'] is not True:
-        return 'precomputed form'
 
     if 'preCompactDiscoveredTools' in metadata:
         tools = metadata['preCompactDiscoveredTools']
@@ -1447,10 +1470,13 @@ def _synthetic_model(entry: dict, message: dict) -> bool:
 
 
 def _terminal_api_error(entry: dict, message: dict) -> bool:
+    return entry.get('version') == TERMINAL_ERROR_VERSION and terminal_api_error_shape(entry, message)
+
+
+def terminal_api_error_shape(entry: dict, message: dict) -> bool:
     """The native synthetic envelope of a failed response with no tool call."""
     content = message.get('content')
-    return (entry.get('version') == TERMINAL_ERROR_VERSION
-            and entry.get('isSidechain') is False
+    return (entry.get('isSidechain') is False
             and entry.get('isApiErrorMessage') is True
             and entry.get('failedResponseHadNoToolCall') is True
             and type(entry.get('apiErrorStatus')) is int
@@ -1476,6 +1502,14 @@ def _usage_limit_refusal(entry: dict, chain: list[str]) -> bool:
     window = info.get('rateLimitType')
     return (isinstance(window, str) and window in REFUSED_WINDOWS and type(info.get('resetsAt')) is int
             and info.get('isUsingOverage') is False and info.get('dailyCapPaused', False) is False)
+
+
+def usage_refusal_attachment_shape(entry: dict, chain: list[str]) -> bool:
+    uuid, attachment = entry.get('uuid'), entry.get('attachment')
+    return (len(chain) <= len(USAGE_REFUSAL_ATTACHMENTS) and entry.get('isSidechain') is False
+            and entry.get('isMeta', False) is False and entry.get('isVirtual', False) is False
+            and entry.get('parentUuid') == chain[-1] and isinstance(uuid, str) and uuid and uuid not in chain
+            and isinstance(attachment, dict) and attachment.get('type') in USAGE_REFUSAL_ATTACHMENTS)
 
 
 @dataclass(frozen=True)
@@ -2191,14 +2225,10 @@ class _Reader(JsonLinesReader):
         """Extend the bounded lineage from a typed root through measured context rows."""
         if self.open is None or not (chain := self.open.get('usage_refusal_chain')):
             return
-        uuid, attachment = entry.get('uuid'), entry.get('attachment')
-        if (len(chain) <= len(USAGE_REFUSAL_ATTACHMENTS)
-                and entry.get('version') == TERMINAL_ERROR_VERSION and entry.get('isSidechain') is False
-                and entry.get('isMeta', False) is False and entry.get('isVirtual', False) is False
+        if (entry.get('version') == TERMINAL_ERROR_VERSION
                 and entry.get('sessionId') == self.open['terminal_error_session']
-                and entry.get('parentUuid') == chain[-1] and isinstance(uuid, str) and uuid and uuid not in chain
-                and isinstance(attachment, dict) and attachment.get('type') in USAGE_REFUSAL_ATTACHMENTS):
-            chain.append(uuid)
+                and usage_refusal_attachment_shape(entry, chain)):
+            chain.append(entry['uuid'])
         else:
             del self.open['usage_refusal_chain']
 
@@ -3055,8 +3085,7 @@ class ClaudeHarness(Harness):
     def recorded_input_projection(self, forms: tuple[str, ...], record: Path,
                                   since: datetime) -> Callable[[Input], tuple[str, ...]] | None:
         """The 2.1.331 wrapped idle paste only, with its measured one-way projection."""
-        projected = tuple(PASTED_OPENING_LINE.sub(lambda _: PASTE_TAG_ESCAPED,
-                          LEADING_PASTE_TAB.sub('    ', form)).replace('\u200b', '') for form in forms)
+        projected = wrapped_paste_forms(forms)
         if projected == forms or self._paste_versions(record, since) != {TYPED_PASTE_VERSION}:
             return None
         return lambda item: projected if isinstance(item, TypedPaste) else ()

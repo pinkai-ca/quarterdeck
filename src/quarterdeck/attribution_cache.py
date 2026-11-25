@@ -106,9 +106,14 @@ class ReplayBounds:
         return cache[key]
 
 
+def input_scope(key):
+    """The optional admission component of a native reader key, without the verdict engine."""
+    return key[0][2] if key and isinstance(key[0], list) and len(key[0]) == 3 else None
+
+
 def source_evidence(source):
     stamp, inputs, error = source
-    identity = ((stamp[0], tuple((part[0], part[1], part[4]) for part in stamp[1]))
+    identity = ((stamp[0], tuple((part[0], part[1], part[4]) for part in stamp[1]), *stamp[2:])
                 if isinstance(stamp[1], tuple) else stamp)
     diagnostics = inputs.diagnostics() if hasattr(inputs, 'diagnostics') else None
     return identity, inputs, error, diagnostics
@@ -166,7 +171,7 @@ class Attribution:
         self.db.execute('INSERT OR REPLACE INTO turn_attribution VALUES (?,?,?,?,?,?,?,?,?,?)', values)
         return 1
 
-    def replay(self, store, runtime, bindings=None, *, commit=True, retry_interval=0, framework=None):
+    def replay(self, store, runtime, bindings=None, *, commit=True, retry_interval=0, framework=None, reader_keys=None):
         """All stored keys, including retired seats; called by the service, never a reading.
 
         Retained exact-envelope evidence survives a missing source if the stored
@@ -200,7 +205,10 @@ class Attribution:
             WHERE a.valid IS NULL OR a.valid=0''')}
         bounds = ReplayBounds(by_seat, graph) if framework is not None else None
         certificates, reused = {}, set()
-        reader_keys = reader_stamp.attributions() if framework is not None else {}
+        if framework is None:
+            reader_keys = {}
+        elif reader_keys is None:
+            reader_keys = reader_stamp.attributions()
         changed = False
         for record in by_record:
             prior = self.sources.get(record)
@@ -211,16 +219,17 @@ class Attribution:
                 continue  # a saved reader/path is not permission to stat or open an external source
             names = bindings.get(record, set())
             reader = next(iter(names)) if len(names) == 1 else None
-            stamp = (reader, None)
+            scope_key = input_scope(reader_keys.get(reader))
+            stamp = (reader, None, scope_key)
             try:
-                stamp = (reader, record_fingerprint(Path(record))) if reader in harness.NAMES else (reader, None)
+                stamp = (reader, record_fingerprint(Path(record)), scope_key) if reader in harness.NAMES else stamp
                 if reader_keys.get(reader) is not None and stamp[1][0][0]:
                     ends = [moment(row['ended']) for row in by_record[record]]
                     ended = max((end for end in ends if end is not None), default=None)
                     # A record can contain several established seat identities.
                     seats = sorted({row['seat'] for row in by_record[record]})
                     scope = [(seat, bounds.key(seat, record), bounds.scope(seat, ended)) for seat in seats]
-                    evidence = hashlib.sha256(json.dumps([reader_keys[reader], stamp, sorted(names), scope]).encode()).hexdigest()
+                    evidence = hashlib.sha256(json.dumps([reader_keys[reader], stamp[:2], sorted(names), scope]).encode()).hexdigest()
                     old = self.db.execute('SELECT evidence FROM attribution_records WHERE record=?', (record,)).fetchone()
                     if record not in invalid_records and old == (evidence,):
                         reused.add(record)
@@ -237,7 +246,7 @@ class Attribution:
                 if reader not in harness.NAMES:
                     raise OSError('record reader unavailable or ambiguous')
                 inputs = harness.get(reader).attribution_inputs(Path(record))
-                if record in certificates and stamp != (reader, record_fingerprint(Path(record))):
+                if record in certificates and stamp[:2] != (reader, record_fingerprint(Path(record))):
                     certificates.pop(record)
                 error = None
             except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -274,7 +283,7 @@ class Attribution:
         return written
 
     def replay_stream(self, store, runtime, framework, on_record, progress, errors=None, retry_interval=60,
-                      *, seats=None, records=(), graph=None):
+                      *, seats=None, records=(), graph=None, reader_keys=None):
         """The same verdicts, releasing each record's incoming text before the next.
 
         The child owns this context; only compact turn identities and the post graph
@@ -303,7 +312,10 @@ class Attribution:
         graph = graph if graph is not None else Threads(store)
         bounds = ReplayBounds(by_seat, graph)
         written, count = 0, 0
-        reader_keys = reader_stamp.attributions() if framework is not None else {}
+        if framework is None:
+            reader_keys = {}
+        elif reader_keys is None:
+            reader_keys = reader_stamp.attributions()
         for record, turns in by_record.items():
             owners = sorted({row['seat'] for row in turns})
             if seats is not None and not seats.intersection(owners) and record not in records:
@@ -316,16 +328,17 @@ class Attribution:
                 continue
             names = bindings.get(record, set())
             reader = next(iter(names)) if len(names) == 1 else None
-            stamp = (reader, None)
+            scope_key = input_scope(reader_keys.get(reader))
+            stamp = (reader, None, scope_key)
             try:
                 if reader not in harness.NAMES:
                     raise OSError('record reader unavailable or ambiguous')
-                stamp = (reader, record_fingerprint(Path(record)))
+                stamp = (reader, record_fingerprint(Path(record)), scope_key)
                 ends = [moment(row['ended']) for row in turns]
                 ended = max((end for end in ends if end is not None), default=None)
                 scope = [(seat, bounds.key(seat, record), bounds.scope(seat, ended)) for seat in owners]
                 if reader_keys.get(reader) is not None and stamp[1][0][0]:
-                    certificate = hashlib.sha256(json.dumps([reader_keys[reader], stamp, sorted(names), scope]).encode()).hexdigest()
+                    certificate = hashlib.sha256(json.dumps([reader_keys[reader], stamp[:2], sorted(names), scope]).encode()).hexdigest()
                     old = self.db.execute('SELECT evidence FROM attribution_records WHERE record=?', (record,)).fetchone()
                     if record not in invalid and old == (certificate,):
                         continue
@@ -335,7 +348,7 @@ class Attribution:
                 else:
                     inputs = harness.get(reader).attribution_inputs(Path(record))
                     errors.pop(record, None)
-                if stamp != (reader, record_fingerprint(Path(record))):
+                if stamp[:2] != (reader, record_fingerprint(Path(record))):
                     certificate = None
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 error, certificate = f'record attribution evidence unavailable: {type(exc).__name__}', None

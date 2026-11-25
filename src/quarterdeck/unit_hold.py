@@ -40,7 +40,7 @@ def _show(name, *properties):
     return values
 
 
-def _timer_due(name, wake_system):
+def _timer_remaining(name, wake_system):
     bus = ('busctl', '--user')
     destination = 'org.freedesktop.systemd1'
     unit = _run(*bus, 'call', destination, '/org/freedesktop/systemd1',
@@ -66,7 +66,7 @@ def _timer_due(name, wake_system):
                  if deadline not in NO_DEADLINE]
     if not remaining:
         raise ValueError('waiting timer without a deadline')
-    return min(remaining) <= NEAR_US
+    return min(remaining)
 
 
 def _timer(name, *, check_service):
@@ -84,7 +84,7 @@ def _timer(name, *, check_service):
         return None
     if state['ActiveState'] == 'active':
         if state['SubState'] == 'waiting':
-            return SOON if _timer_due(name, state['WakeSystem']) else None
+            return SOON if _timer_remaining(name, state['WakeSystem']) <= NEAR_US else None
         if state['SubState'] == 'elapsed':
             return None
     return RUNNING
@@ -112,3 +112,25 @@ def reason(unit):
         return None
     except (OSError, ValueError, subprocess.SubprocessError):
         return UNKNOWN
+
+
+def timer_observation(name):
+    """Read the declared timer and its target with their actual time until due."""
+    if not valid_unit(name) or not name.endswith('.timer'):
+        raise ValueError('timer unavailable')
+    try:
+        state = _show(name, 'SubState', 'Unit', 'WakeSystem')
+        if state is None or not valid_unit(state['Unit']) or not state['Unit'].endswith('.service'):
+            raise ValueError('timer target unavailable')
+        target = _show(state['Unit'])
+        if target is None:
+            raise ValueError('timer target unavailable')
+        if target['ActiveState'] not in QUIET:
+            return True, None
+        if state['ActiveState'] in QUIET or state['ActiveState'] == 'active' and state['SubState'] == 'elapsed':
+            return False, None
+        if state['ActiveState'] == 'active' and state['SubState'] == 'waiting':
+            return False, _timer_remaining(name, state['WakeSystem']) / 1_000_000
+        raise ValueError('timer state unavailable')
+    except subprocess.SubprocessError as error:
+        raise ValueError('timer state unavailable') from error

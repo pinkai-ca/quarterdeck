@@ -73,11 +73,35 @@ up. An interrupted case remains reserved for review. A startup record can be
 read up to 4 MiB. Each case can supply at most 256 KiB of evidence, of which
 the receipt keeps the length and digest.
 
+A staged Claude Code release can be qualified in a disposable ship through the
+[Claude Code case contract](harnesses.md#claude-code-release-qualification).
+The optional `[release_qualification]` table enables the disposable native
+witness. Omit it to keep qualification idle. Set `sweep_timer` to the old
+systemd user timer and `captain` and `desk` to two distinct declared
+recipients. A good publisher receipt must already be staged. Existing
+declarations leave this pass off.
+
+Optional `[release_qualification.witnesses]` entries map a contract case
+to the SHA-256 of a reviewed native witness receipt. Place the canonical
+receipt in `runtime/program-releases/claude/witnesses/<sha256>.json`, in a
+directory with mode 0700 and as an owned regular file with mode 0400. The
+receipt binds the contract revision, artifact digest and version, case,
+form and private evidence digest. Changing the declaration cannot grant a
+second real attempt for a claimed artifact.
+
+Claude qualification publishes an evidence-only result. Pin changes and seat
+moves require separate authorization.
+
 Staging and eligibility leave active selection to the ship declaration. A tended ship adopts its tender's tested pin at
 `qd sync --tended` (`tended_pins`): only a pin with the tender's own full check mark for its exact SHA-256, with a
 carried record of that check beside it, the declaration written last. `tended_pins.admitted` is where admission and
-rollout read the evidence for a ship's active pin. The pin declaration above
-continues to accept a direct child of `runtime/programs`.
+rollout read the evidence for a ship's active pin. The optional `admission_sha256` in
+`[programs.claude]` selects normalized evidence for that pin's executable
+SHA-256. An invalid or unavailable receipt supplies no forms and has its
+own cache identity. Evidence lives apart from staged executables. The pin
+declaration continues to accept a direct child of `runtime/programs`.
+Qualification uses only the temporary seat. The publisher job performs
+discovery only.
 
 ### Move and return on a verified release pair
 

@@ -1,0 +1,372 @@
+"""Collect unattended qualification evidence from one owned disposable Claude seat."""
+
+from contextlib import ExitStack, contextmanager
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import time
+
+from ..door import Door
+from ..tmux import Tmux, TmuxError
+from . import claude_admission as forms
+from . import claude_qualification_evidence as evidence
+from . import claude_release as releases
+from .base import program_version
+from .claude_qualification import Capture, MAX_CAPTURE, Stop, WRAPPED_UNCONFIRMED, private_seat
+from .claude_qualification_hook import FOREGROUND
+from .claude_children import child_paths
+from .record_file import PastBound, read_bytes
+
+TAKE_SECONDS = 25
+RECORD_BYTES = MAX_CAPTURE // 2
+
+
+def operator_program():
+    link = shutil.which(forms.PROGRAM)
+    if link is None:
+        raise Stop('operator executable unavailable')
+    link = Path(link).absolute()
+    target = link.resolve(strict=True)
+    version = program_version(('env', 'DISABLE_AUTOUPDATER=1', str(target), '--version'))
+    if version is None:
+        raise Stop('operator executable unavailable')
+    return [str(link), str(target), version]
+
+
+def joined_record(seat):
+    record = seat.record()
+    if record is None:
+        return None
+    raw, info = read_bytes(record, RECORD_BYTES)
+    if not raw.endswith(b'\n') or seat.record() != record:
+        return None  # partial append or changed join
+    return record, (info.st_dev, info.st_ino), seat.harness.session_id(record), raw
+
+
+@contextmanager
+def open_collector(origin, candidate, executable):
+    parent = forms.location(origin.runtime, candidate.sha256)
+    scratch = Path(tempfile.mkdtemp(prefix='witness-', dir=parent))
+    with ExitStack() as cleanup:
+        try:
+            tmux = Tmux.private(scratch)
+        except TmuxError:
+            scratch.rmdir()
+            raise Stop('launch failed') from None
+
+        def close():
+            if not tmux.close():
+                raise Stop('private cleanup unconfirmed')
+            shutil.rmtree(scratch)
+
+        cleanup.callback(close)
+        host = cleanup.enter_context(private_seat(origin, candidate, executable, tmux=tmux, folder=scratch / 'ship',
+                                                  geometry=evidence.GEOMETRY))
+        pin = origin.program_pins[forms.PROGRAM]
+        baseline = forms.Artifact(releases._active_version(pin), pin.sha256)
+        collector = Collector(host, cleanup.close, baseline, forms.Artifact(candidate.version, candidate.sha256),
+                              operator_program)
+        try:
+            yield collector
+        finally:
+            cleanup.close()
+            if collector.operator_before is not None and collector.operator_after is None:
+                collector.check_operator()
+
+
+class Collector:
+    def __init__(self, host, close, baseline, candidate, operator):
+        self.host = host
+        self.close = close
+        self.baseline = baseline
+        self.candidate = candidate
+        self.operator = operator
+        self.seat = self.door = self.launch = self.baseline_frame = self.prefix = None
+        self.wrapped_before = self.wrapped_seen = None
+        self.operator_before = self.operator_after = None
+
+    def wait(self, ticket, observe):
+        next_guard = time.monotonic()
+        deadline = next_guard + TAKE_SECONDS
+        while True:
+            if result := observe():
+                return result
+            now = time.monotonic()
+            if now >= deadline:
+                return None
+            if now >= next_guard:
+                ticket.guard()
+                next_guard = now + 1
+            time.sleep(0.2)
+
+    def inspect(self):
+        if screen := self.door.screen():
+            if 'Not logged in' in screen.text or screen.interruption and screen.interruption.name in ('login', 'sign in'):
+                raise Stop('sign-in required')
+            if screen.unknown or screen.interruption:
+                raise Stop('unfamiliar account question')
+            pane = self.door.captured_pane
+            if pane is None or self.launch is None or (pane.id, pane.pid) != (self.launch['pane'], self.launch['pid']):
+                return None
+            return screen, dict(pane=pane.id, pid=pane.pid, width=pane.width, height=pane.height,
+                                text=self.door.captured_text)
+        pane = self.seat.pane()
+        if pane is None or pane.dead:
+            raise Stop('launch failed')
+        return None
+
+    def ready(self):
+        found = self.inspect()
+        if found is not None:
+            screen, frame = found
+            if screen.box == '' and screen.working is False and self.door.reading(screen).open:
+                return frame
+        return None
+
+    def started(self, seat, artifact, resumed):
+        self.seat, self.door = seat, Door(seat)
+        saved = seat.launched()
+        pin = seat.ship.program_pins[forms.PROGRAM]
+        if (saved is None or saved.version != artifact.version or pin.sha256 != artifact.sha256
+                or not saved.argv or saved.argv[0] != str(pin.verified())
+                or not seat.spec.remote_control or (saved.resume is not None) != resumed):
+            raise Stop('launch failed')
+        index = saved.argv.index('--remote-control') if '--remote-control' in saved.argv else -1
+        if index < 0 or saved.argv[index + 1:index + 2] != [seat.spec.display]:
+            raise Stop('launch failed')
+        self.launch = dict(pane=saved.pane, pid=saved.pid, at=saved.at, version=saved.version, sha256=artifact.sha256,
+                           remote=seat.spec.display, resume=saved.resume)
+
+    def record(self):
+        if self.launch is None:
+            return None
+        saved = self.seat.launched()
+        if (saved is None or (saved.pane, saved.pid, saved.at, saved.version, saved.resume)
+                != tuple(self.launch[key] for key in ('pane', 'pid', 'at', 'version', 'resume'))):
+            return None
+        try:
+            snapshot = joined_record(self.seat)
+        except (FileNotFoundError, PastBound, UnicodeError):
+            return None
+        if snapshot is None or self.seat.launched() != saved:
+            return None
+        _, _, session, raw = snapshot
+        return snapshot, dict(launch=self.launch, session=session, record=raw.decode())
+
+    def capture(self, name, fields):
+        case = forms.BY_NAME[name]
+        artifact = self.baseline if case.step in forms.BASELINE_STEPS else self.candidate
+        raw = forms.canonical(fields)
+        if len(raw) > MAX_CAPTURE or not evidence.matches(case, artifact, raw, baseline=self.baseline):
+            return None
+        return Capture(forms.Observation(name, artifact.version, artifact.sha256, forms.NATIVE, case.form,
+                                         hashlib.sha256(raw).hexdigest()), raw)
+
+    def record_capture(self, name, **extra):
+        self.inspect()  # explicit stop on a new question before any later action
+        if found := self.record():
+            if name in evidence.WRAPPED_CASES:
+                found = self.wrapped_record(found)
+            return self.capture(name, found[1] | extra)
+        return None
+
+    def wrapped_record(self, found):
+        if not self.same_prefix(found[0], self.wrapped_seen or self.wrapped_before):
+            raise Stop(WRAPPED_UNCONFIRMED)
+        self.wrapped_seen = found[0]
+        raw = self.wrapped_before[3]
+        return found[0], found[1] | {'submission': dict(length=len(raw), sha256=hashlib.sha256(raw).hexdigest())}
+
+    def press_input(self, ticket):
+        payload = evidence.ACTION[ticket.step]
+        wrapped = ticket.step == forms.Step.CANDIDATE_INPUT
+
+        def verify():
+            ticket.guard()
+            if self.inspect() is None:
+                return False
+            if wrapped:
+                # The Door runs this check again after the paste, just before submitting.
+                found = self.record()
+                before = self.wrapped_before or self.prefix
+                if found is None or before is None or not self.same_prefix(found[0], before):
+                    return False
+                self.wrapped_before = found[0]
+            return True
+
+        if wrapped:
+            # The staged build has no admission yet. Confirm this probe with its joined native record below.
+            result = ticket.input(lambda: self.door.deliver(payload, confirm=False, verify=verify))
+            if result.result != 'typed' or self.door.before_submit is None or self.wrapped_before is None:
+                raise Stop(WRAPPED_UNCONFIRMED)
+            return
+        result = ticket.input(lambda: self.door.deliver(payload, verify=verify))
+        if result.result not in ('delivered', 'queued', 'pending'):
+            # A local command can have its own record proof after the normal Door confirmation window.
+            if ticket.step != forms.Step.CANDIDATE_COMPACT or self.door.before_submit is None:
+                raise Stop('exact submission unconfirmed')
+
+    def start(self, ticket):
+        self.operator_before = self.operator()
+        ticket.guard()
+        self.started(self.host.start(), self.baseline, resumed=False)
+        self.baseline_frame = self.wait(ticket, self.ready)
+        if self.baseline_frame is None:
+            raise Stop('launch failed')
+        yield self.capture('baseline-pin', {'launch': self.launch})
+
+    def baseline_input(self, ticket):
+        self.press_input(ticket)
+        if proof := self.wait(ticket, lambda: self.record_capture('baseline-turn')):
+            yield proof
+        if (found := self.record()) is None:
+            return
+        self.prefix, data = found
+        if ready := self.capture('baseline-ready', data | {'frame': self.baseline_frame}):
+            yield ready
+
+    @staticmethod
+    def same_prefix(snapshot, before):
+        old_path, old_inode, old_session, old_raw = before
+        path, inode, session, raw = snapshot
+        return (old_path, old_inode, old_session) == (path, inode, session) and raw.startswith(old_raw)
+
+    def resume(self, ticket):
+        if self.prefix is None:
+            raise Stop('baseline prefix changed')
+        ticket.guard()
+        self.started(self.host.resume(), self.candidate, resumed=True)
+        if frame := self.wait(ticket, self.ready):
+            if proof := self.wait(ticket, lambda: self.record_capture('candidate-ready', frame=frame)):
+                yield proof
+        else:
+            raise Stop('launch failed')
+        current = self.record()
+        if current is None or not self.same_prefix(current[0], self.prefix):
+            raise Stop('baseline prefix changed')
+        yield self.capture('candidate-pin', {'launch': self.launch})
+        remote = self.seat.home / 'sessions' / f"{self.launch['pid']}.json"
+        try:
+            raw, _ = read_bytes(remote, 16 * 1024)
+            native = json.loads(raw)
+            fields = {key: native[key] for key in ('sessionId', 'bridgeSessionId', 'pid')}
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if proof := self.record_capture('remote-resume', remote=fields):
+            yield proof
+
+    def wrapped_input(self, ticket):
+        (self.seat.ship.workspace / '.qualification-foreground').touch(exist_ok=False)
+        self.press_input(ticket)
+        proof = self.wait(ticket, lambda: self.record_capture('wrapped-paste'))
+        if proof is None:
+            raise Stop(WRAPPED_UNCONFIRMED)
+        yield proof
+        raw = self.prefix[3]
+        prefix = dict(length=len(raw), sha256=hashlib.sha256(raw).hexdigest(), version=self.baseline.version)
+        if proof := self.record_capture('mixed-resume', prefix=prefix):
+            yield proof
+
+    def working_tool(self):
+        inspected = self.inspect()
+        record = self.record()
+        if inspected is None or inspected[0].working is not True or record is None:
+            return None
+        _, data = self.wrapped_record(record)
+        rows = evidence.decode_record(data['record'])
+        for row in reversed(evidence.wrapped_chain(rows, data, self.launch)):
+            if row.get('type') == 'assistant':
+                blocks = row.get('message', {}).get('content', [])
+                if isinstance(blocks, list) and any(
+                        isinstance(block, dict) and block.get('type') == 'tool_use' and block.get('name') == 'Bash'
+                        and block.get('input', {}).get('command') == FOREGROUND for block in blocks):
+                    return inspected[1]
+        return None
+
+    def queue_input(self, ticket):
+        if self.wait(ticket, self.working_tool) is None:
+            raise Stop('working tool unconfirmed')
+        try:
+            self.press_input(ticket)
+            if joined := self.wait(ticket, lambda: self.queue_frame()):
+                yield joined
+        finally:
+            # Local release only. The foreground tool has its own bounded timeout.
+            (self.seat.ship.workspace / '.qualification-release').touch(exist_ok=False)
+        if proof := self.wait(ticket, lambda: self.record_capture('root-turn')):
+            yield proof
+        if proof := self.record_capture('queue-settlement'):
+            yield proof
+
+    def queue_frame(self):
+        if found := self.inspect():
+            return self.record_capture('working-queue', frame=found[1])
+        return None
+
+    def task_input(self, ticket):
+        if ticket.children != 1:
+            raise Stop('input or child budget exhausted')
+        if self.wait(ticket, self.ready) is None:
+            raise Stop('working tool unconfirmed')
+        (self.seat.ship.workspace / '.qualification-task').touch(exist_ok=False)
+        try:
+            self.press_input(ticket)
+            if proof := self.record_capture('bash-timed'):
+                yield proof
+            if proof := self.wait(ticket, lambda: self.record_capture('background-stop')):
+                yield proof
+            if proof := self.wait(ticket, self.child_capture):
+                yield proof
+        finally:
+            (self.seat.ship.workspace / '.qualification-task').unlink(missing_ok=True)
+
+    def child_capture(self):
+        self.inspect()
+        if found := self.record():
+            paths = child_paths(found[0][0])
+            if len(paths) == 1:
+                try:
+                    raw, _ = read_bytes(paths[0], RECORD_BYTES)
+                except (FileNotFoundError, PastBound):
+                    return None
+                return self.capture('child', found[1] | {'child': {'name': paths[0].name, 'record': raw.decode()}})
+        return None
+
+    def compact(self, ticket):
+        if self.wait(ticket, self.ready) is None:
+            raise Stop('working tool unconfirmed')
+        self.press_input(ticket)
+        if proof := self.wait(ticket, lambda: self.record_capture('manual-compact')):
+            yield proof
+        for name in ('reactive-compact', 'terminal-overload', 'usage-refusal'):
+            if proof := self.record_capture(name):
+                yield proof
+
+    def closed(self, ticket):
+        self.close()
+        launch = self.launch
+        evidence = dict(pane=launch['pane'], pid=launch['pid'], remote=launch['remote'], server_removed=True)
+        yield self.capture('remote-cleanup', {'launch': launch, 'closed': evidence})
+        self.check_operator()
+        yield self.capture('operator-program', {'operator': [self.operator_before, self.operator_after]})
+
+    def check_operator(self):
+        self.operator_after = self.operator()
+        if self.operator_after != self.operator_before:
+            raise Stop('operator executable changed')
+
+    def measure(self, ticket):
+        action = {
+            forms.Step.BASELINE_START: self.start,
+            forms.Step.BASELINE_INPUT: self.baseline_input,
+            forms.Step.CANDIDATE_RESUME: self.resume,
+            forms.Step.CANDIDATE_INPUT: self.wrapped_input,
+            forms.Step.CANDIDATE_QUEUE: self.queue_input,
+            forms.Step.CANDIDATE_TASK: self.task_input,
+            forms.Step.CANDIDATE_COMPACT: self.compact,
+            forms.Step.CLOSE: self.closed,
+        }.get(ticket.step)
+        if action is not None:
+            yield from (proof for proof in action(ticket) if proof is not None)

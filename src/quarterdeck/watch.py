@@ -334,7 +334,7 @@ def unaccounted_records(book, seat):
     passing one, one whose reader has no key, or one whose accounting certificate does not match. None when that
     cannot be told (no accounting at all, or evidence that would not read): the caller then reads every record.
     A zero is measured too, but only matching successful certificates prove it."""
-    from .harness import reader_stamp
+    from .harness import admission_keys
     try:
         if not book.db.execute('SELECT 1 FROM record_accounting LIMIT 1').fetchone():
             return None
@@ -347,7 +347,7 @@ def unaccounted_records(book, seat):
         except FileNotFoundError:
             current = None
         prepared = book.provenance.prepare(seat, current, seat.launched())
-        reader_keys = reader_stamp.readers()
+        reader_keys = admission_keys.readers(admission_keys.snapshot(getattr(seat, 'ship', None)))
         missing = []
         for item in owned:
             if item.reader is None or item.transient:
@@ -1466,7 +1466,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     from . import program_holds, program_rollout, raise_notice
     outcomes, outcome_errors = check_reading if check_reading is not None else check_outcome.collect(ship.runtime)
     release_failures, release_notices = program_rollout.status(ship), []
-    if getattr(ship, "release_sources", ()):
+    if getattr(ship, "release_sources", ()) or getattr(ship, 'release_qualification', None):
         from .harness.release_sources import adapters
 
         for source in adapters():

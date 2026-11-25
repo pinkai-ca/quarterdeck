@@ -13,7 +13,7 @@ import time
 
 from . import trusted_files
 from . import post, record_owner, record_location
-from .harness import held_reading, reader_stamp
+from .harness import admission_keys, held_reading, reader_stamp
 from .accounting_scope import Partitions, written
 
 BACKSTOP = 600.0
@@ -105,7 +105,7 @@ def capture(service, records, *, issues=None, retain=False):
         sql = (id(db), db.execute('PRAGMA data_version').fetchone()[0], db.total_changes,
                identity.st_dev, identity.st_ino)
         current_class = 'hashes'
-        readers = reader_stamp.attributions()
+        readers = admission_keys.scope_attributions(reader_stamp.attributions(), admission_keys.snapshot(service.ship))
         if not readers or not all(readers.values()):
             note('unreadable', 'hashes')
             return None

@@ -153,6 +153,103 @@ OpenPGP signature covers the named release and its platform digest. Linux
 code integrity relies on that signature and digest. Key rotation, a different
 release channel or new origins require review. [Candidate record and adoption](ship-file.md#publisher-release-staging)
 
+
+### Claude Code release qualification
+
+An optional `[release_qualification]` declaration enables the service’s
+background qualification pass. It reads the current verified publisher
+receipt and checks both binaries. A throwaway can use an existing staged
+receipt with publisher discovery off. One attempted digest gets a durable claim under
+`runtime/program-releases/claude/qualifications/<binary-sha256>/` before
+the transport opens. A missing, active, overdue or imminent sweep reading
+defers the start. The guard reads the sweep again immediately before
+staging an action and before its one input. The exclusion starts five
+minutes before the old sweep is due. The pass reads the declared systemd
+user timer and its target without changing either unit. A stop after the claim leaves the
+digest taken, including after an interrupted process. The private seat
+uses the ordinary subscription selection, pin and temporary-seat paths.
+Its server, conversation and workspace belong to the disposable check.
+
+| Stage | Input budget | Evidence |
+| --- | --- | --- |
+| Baseline start | Zero | Verified executable and version, plus an idle composer frame joined to the launch |
+| Baseline turn | One baseline root input | Exact input, native usage, timed close and old session prefix digest. The owned record binds the initial composer frame |
+| Candidate resume | Zero if no provider input | Candidate executable and version, ready composer, same record and old prefix, named remote resume. The first native append is checked here or from the first candidate input. Use a same-digest witness for ordinary Bash restart and its matched stop join |
+| Candidate screen | Zero if no provider input | Empty, held, folded and expanded composer, dated native model and effort results, next native model ID, status callback and measured footer. Prior same-digest evidence can supply a provider-backed control or allowance form |
+| Wrapped input | Candidate slot one | Measured idle wrapped carrier with matching IDs, one leading tab, U+200B and the opening tag on its own line. Start the fixed, bounded foreground Bash probe |
+| Queue | Candidate slot two | Exact literal queue input while the tool is working, matching removal and materialization, and explicit turn disposition. The foreground turn records usage and native close after the local gate opens. Use same-digest evidence for any busy-watch, watch completion, restoration, re-arm or remote wake and person quiet interval the turn did not demonstrate |
+| Task | Candidate slot three, at most one child | Timed Bash call and result, background task and matching stop, and the single child call, child end and final notice |
+| Manual compact and rare forms | Candidate slot four | Manual boundary, summary, timestamp and logical parent. Use separately witnessed interactive reactive automatic compact, terminal overload and usage-refusal evidence when absent from the owned record |
+| Cleanup | Zero | Named remote exercise closed, temporary seat retired and operator link and version compared before and after with the updater disabled |
+
+The collector reads bounded native record bytes and joined pane frames.
+The versioned case checks compare exact input bytes, fields, identifiers and
+boundaries before publishing a normalized observation. Each observation
+records the case, form, source, native version, executable digest and
+capture digest. Private raw captures are read in the disposable seat and
+dropped during its cleanup.
+
+An independently reviewed native witness can settle a case when its
+canonical receipt has the exact digest declared for that case. Its
+receipt must also name the exact artifact, case and contract revision.
+Only cases permitting a prior native source can use those receipts.
+During qualification, composer controls, status and allowance variants,
+own and busy watch, remote wake and person quiet time, and same-version
+Bash restart require separate observations where the scheduled probe does
+not capture them. The probe does not provoke failures. A future locally
+validated emitter or fixture must have a case-specific validator before
+it can supply evidence.
+
+Every provider-backed input uses the persisted reservation. The fixed
+pre-tool hook admits only the probe’s bounded commands and reserves its
+single child before starting it. A separate control or remote/watch input
+has no extra budget. Missing cases hold at the exact observation. Sign-in,
+failed launch or an unfamiliar question stops the attempt and closes the
+disposable seat. A terminal hold files one report for each declared
+recipient through the ordinary post.
+
+Contract revision 2 preserves the current unknowns. The native
+auto-default offer, inline and consecutive tabs, queue-normalized text,
+queued or unwrapped hidden characters, and inline or queued wrapper-tag
+escapes keep their narrow receipt behavior. Generic `local_bash` restore
+after compact, generic resume-stopped hints, bounded unreadable old
+evidence, generic queue-duration sweep and footer-only rest with unknown
+tool state stay unknown. Unbound or alternate queue carriers, unmatched
+children, late or completed `task_status`, and failed invocation,
+monitor and reaped carriers lack settlement evidence. The reactive
+interactive auto-compact form is distinct from full, precomputed, hook
+and headless auto-compaction. Unfamiliar dialogs and geometries, other
+refusal, renewal and account variants, and undated unbound inputs retain
+their existing holds or unknowns.
+
+During qualification the reserved wrapped-paste probe uses the normal
+Door submission. Its native receipt must be the unique
+matching root appended to the same joined record after the Door's final
+pre-submit check, with the launch and the complete pre-submit prefix intact.
+The collector requires this receipt before continuing to the queued probe.
+
+A successful pass stores normalized case facts and capture hashes in the
+immutable `admission.json` file. The receipt digest survives cleanup of
+the staged binary. The persisted result and detailed status report
+“qualified as evidence; not eligible” with the missing runtime support:
+remote-resume, remote-wake, bash-restart, busy-watch, own-watch,
+background-stop, child, model, effort, reactive-compact, terminal-overload,
+usage-refusal, accounting and attribution interpretation. If an attempt
+stops after publishing the evidence, status reconstructs the same result
+from the verified receipt. Pin changes and seat moves require separate
+authorization.
+
+The ordinary receipt and cache consumers read evidence only when the
+Claude pin explicitly names its digest. The Door and pending input reader
+then take one verified snapshot and apply the wrapped-paste projection to an
+exact typed carrier bound to the active launch and its joined record.
+A resume also needs the old byte prefix, saved before the launch, to
+prove the row is in the new suffix. The evidence, process and native row
+must agree on the executable and version. An unbound row uses literal
+matching. Watch, accounting and attribution use the configured digest in
+their Claude cache identities. Accounting and attribution continue to
+interpret records under their existing rules.
+
 ### Selections and explicit defaults
 
 `harness/capabilities.py` owns pure effort/default metadata. Capabilities distinguish levels, none, unknown and synthetic unrestricted text; complete vocabulary and exact-version measurement are separate. Pi's complete vocabulary is off/minimal/low/medium/high/xhigh, measured on 0.74.2; OpenCode has no seat effort control. Other CLI vocabularies remain unmeasured until established. Catalog/model support cannot be inferred from a level.

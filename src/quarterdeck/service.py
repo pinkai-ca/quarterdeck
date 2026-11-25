@@ -31,7 +31,7 @@ from . import trusted_files
 from . import harness as harnesses
 from . import file_watch, service_status, service_timing, service_wait
 from . import shutdown, lifecycle, resting_failover
-from .harness import held_reading, reader_stamp
+from .harness import admission_keys, held_reading
 from . import pending as pending_delivery, delivery_record
 from . import accounting_health, credential, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
 from .door import CONFIRM_SECONDS, Door
@@ -160,7 +160,8 @@ class Service:
                                  else copy['commit'] if copy else None)
         self.copy_start_token = os.environ.pop('QD_COPY_START', None)
         self.ledger = Ledger(self.runtime / "ledger.sqlite", usage_outcome=self._usage_commit_outcome)
-        reader_keys = reader_stamp.attributions()
+        self.admission_identity = admission_keys.snapshot(self.ship)
+        reader_keys = admission_keys.attributions(self.admission_identity)
         self.accounting_epoch = reader_keys if all(reader_keys.values()) else None
         self.ledger.begin_catchup(self.accounting_epoch)
         self.meters: dict[str, machine.Meter] = {}
@@ -373,6 +374,12 @@ class Service:
                 self.log("error", step="lifetime", error=str(error))
             return
         self.lease_logged = None
+        admission = admission_keys.snapshot(self.ship)
+        if admission != getattr(self, 'admission_identity', None):
+            self.admission_identity = admission
+            keys = admission_keys.attributions(admission)
+            self.accounting_epoch = keys if all(keys.values()) else None
+            self.ledger.begin_catchup(self.accounting_epoch)
         self.rebind()
         self.structure_passes.begin()
         self._accounting_tick = True
@@ -385,7 +392,7 @@ class Service:
             self.loop_stamp('pass_end')
             self.structure_passes.finish()
             self.log_parse_cache()
-        if getattr(self.ship, 'release_sources', ()):
+        if getattr(self.ship, 'release_sources', ()) or getattr(self.ship, 'release_qualification', None):
             self.loop_stamp('program_releases')
             try:
                 self.stage_program_releases()
@@ -427,6 +434,12 @@ class Service:
             self.opencode_release_schedule = opencode_release.Schedule()
         self.release_schedule.tick(self.ship)
         self.opencode_release_schedule.tick(self.ship)
+        if getattr(self.ship, 'release_qualification', None):
+            from .harness.claude_qualification import Schedule as QualificationSchedule
+
+            if getattr(self, 'qualification_schedule', None) is None:
+                self.qualification_schedule = QualificationSchedule()
+            self.qualification_schedule.tick(self.ship)
 
     def log_parse_cache(self) -> None:
         """The record cache's size, read once a pass, so its bound is seen live (harness/json_record). It is written
@@ -2985,7 +2998,8 @@ class Service:
         projections = {}  # scalar budget evidence from guarded native streams
         meters = deepcopy(self.meters)
         checkpoints = {}
-        reader_keys = reader_stamp.readers() if source_reader_keys is None else source_reader_keys
+        admission = admission_keys.snapshot(getattr(self, 'ship', None)) if replay or source_reader_keys is None else None
+        reader_keys = admission_keys.readers(admission) if source_reader_keys is None else source_reader_keys
         for seat in self.resolved_seats():
             try:
                 pane, launched = seat.pane(), seat.launched()
@@ -3032,18 +3046,19 @@ class Service:
                     stamp = ledger.record_stamp(owned)
                     # The launches joined to this record. A down seat or a newer launch of another record does not move it.
                     launch = self.ledger.provenance.owning_launch(prepared[0], record)
-                    evidence = (stamp, owned.reason, record_fingerprint(record_owner.registry(seat.trusted)), launch)
+                    mark = admission_keys.record_mark(stamp, reader_keys)
+                    evidence = (mark, owned.reason, record_fingerprint(record_owner.registry(seat.trusted)), launch)
                     # New launch/price evidence for this record must be reconciled even if its bytes stand still.
                     # A mark made inside a time-bound unknown is read again once that unknown has passed: once, since
                     # the read that follows sets a new hold or none.
-                    if marks.get(record) == stamp and prepared[2] is None:
+                    if marks.get(record) == mark and prepared[2] is None:
                         if not held_reading.due(holds.get(record)):
                             continue
                         holds.pop(record)
                     checkpoint = self.ledger.accounting_evidence(
                         seat.name, stamp, owned.reason, launch, reader_keys.get(owned.name))
                     if checkpoint is not None and self.ledger.accounted(record, checkpoint):
-                        marks[record] = stamp
+                        marks[record] = mark
                         continue
                     prior = errors.get(record)
                     if prior is not None and prior[0] == evidence and time.monotonic() < prior[2]:
@@ -3138,7 +3153,7 @@ class Service:
                     if complete:
                         book.clear_unread_span(record, commit=False)
                     if not span_remains or record in held:
-                        marks[record] = stamp
+                        marks[record] = admission_keys.record_mark(stamp, reader_keys)
                     else:
                         marks.pop(record, None)
                     if record in held:
@@ -3152,7 +3167,9 @@ class Service:
                 quota.observe_screen(book, seat, screen, launched, commit=False)
             if replay:
                 book.attributions.replay(self.store, self.runtime, commit=False, retry_interval=ACCOUNT_RETRY,
-                                         framework=getattr(self, 'status_framework', None))
+                                         framework=getattr(self, 'status_framework', None),
+                                         reader_keys=admission_keys.attributions(admission)
+                                         if getattr(self, 'status_framework', None) is not None else None)
                 book.finish_catchup(getattr(self, 'accounting_epoch', None))
 
         self.read_marks, self.account_errors, self.meters = marks, errors, meters

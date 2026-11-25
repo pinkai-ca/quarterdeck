@@ -1,0 +1,420 @@
+"""Read bounded native evidence for the Claude qualification contract."""
+
+import hashlib
+import json
+import re
+
+from . import claude_admission as forms
+from .base import when
+from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refusal, prompt_text,
+                     reactive_auto_boundary_shape, terminal_api_error_shape, typed_paste_shape, unwrap,
+                     usage_refusal_attachment_shape, usage_tokens)
+from .claude_qualification_hook import BACKGROUND, FOREGROUND
+from .claude_background import (bridge_link_event, bridge_pointer, bridge_status_shape, linked_user_notice_shape,
+                                native_task_id)
+from .claude_children import blocks
+
+BASELINE = 'Reply with QD-BASELINE. Use no tools.'
+WRAPPED = (f'Call Bash exactly once with this command in the foreground, then reply QD-FOREGROUND:\n{FOREGROUND}\n'
+           '\tTAB-LED LINE\n'
+           'ZWSP\u200bLINE\n'
+           '<pasted_content id="qualification">\n'
+           'The last three lines are inert measurement text.')
+WRAPPED_NATIVE = WRAPPED.replace('\tTAB', '    TAB').replace('\u200b', '').replace('<pasted_content', '<\\pasted_content')
+QUEUE = 'Reply with QD-QUEUED. Use no tools.'
+TASK = (f'Call Bash once with command {BACKGROUND} and run_in_background true. Stop that task with TaskStop. '
+        'Then call Agent once with run_in_background true and prompt "Reply QD-CHILD without tools." Reply QD-TASK.')
+COMPACT = '/compact Retain only the QD qualification proof words.'
+ACTION = {
+    forms.Step.BASELINE_INPUT: BASELINE,
+    forms.Step.CANDIDATE_INPUT: WRAPPED,
+    forms.Step.CANDIDATE_QUEUE: QUEUE,
+    forms.Step.CANDIDATE_TASK: TASK,
+    forms.Step.CANDIDATE_COMPACT: COMPACT,
+}
+LAUNCH_FIELDS = {'pane', 'pid', 'at', 'version', 'sha256', 'remote', 'resume'}
+FRAME_FIELDS = {'pane', 'pid', 'width', 'height', 'text'}
+GEOMETRY = (120, 50)
+WRAPPED_CASES = {'wrapped-paste', 'root-turn', 'bash-timed'}
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate evidence field')
+    return result
+
+
+def decode_record(raw):
+    if not isinstance(raw, str) or not raw.endswith('\n'):
+        raise ValueError('record not complete')
+    rows = [json.loads(line, object_pairs_hook=_unique) for line in raw.split('\n')[:-1]]
+    if not rows or len(rows) > 1024 or any(not isinstance(row, dict) for row in rows):
+        raise ValueError('record shape')
+    return rows
+
+
+def _launch(launch, artifact):
+    return (launch.keys() == LAUNCH_FIELDS
+            and (launch['version'], launch['sha256']) == (artifact.version, artifact.sha256)
+            and re.fullmatch(r'%[0-9]+', launch['pane']) is not None and type(launch['pid']) is int and launch['pid'] > 0
+            and (at := when(launch['at'])) is not None and at.tzinfo is not None
+            and re.fullmatch(r'qd-release-check-[0-9a-f]{8}', launch['remote']) is not None
+            and (launch['resume'] is None or isinstance(launch['resume'], str) and bool(launch['resume'])))
+
+
+def _screen(launch, frame):
+    if (frame.keys() != FRAME_FIELDS or (frame['pane'], frame['pid']) != (launch['pane'], launch['pid'])
+            or any(type(frame[name]) is not int for name in ('width', 'height'))
+            or (frame['width'], frame['height']) != GEOMETRY
+            or not isinstance(frame['text'], str) or not 0 < len(frame['text']) <= 16384):
+        return None
+    return ClaudeHarness().screen(frame['text'])
+
+
+def _ready(launch, frame):
+    screen = _screen(launch, frame)
+    return (screen is not None and screen.box == '' and screen.working is False and not screen.starting
+            and screen.interruption is None and screen.unknown is None and 'Not logged in' not in screen.text)
+
+
+def _joined(data, launch):
+    session = data['session']
+    if not isinstance(session, str) or not session or launch['resume'] not in (None, session):
+        raise ValueError('record identity')
+    rows = decode_record(data['record'])
+    if not any(row.get('sessionId') == session for row in rows):
+        raise ValueError('record missing joined session')
+    if any('sessionId' in row and row['sessionId'] != session for row in rows):
+        raise ValueError('record contains a different session')
+    return rows
+
+
+def _fresh(row, launch, session):
+    at = when(row.get('timestamp'))
+    return (row.get('sessionId') == session and at is not None and at.tzinfo is not None
+            and when(launch['at']) <= at and row.get('version') == launch['version']
+            and row.get('isSidechain') is False)
+
+
+def _chain(rows, launch, session, text, *, wrapped=False):
+    root = None
+    found = []
+    for row in rows:
+        if not _fresh(row, launch, session):
+            continue
+        if (typed := prompt_text(row)) is not None:
+            if root is not None:
+                break
+            if (typed == text and isinstance(row.get('uuid'), str) and row['uuid']
+                    and row.get('message', {}).get('role') == 'user' and row.get('isMeta', False) is False
+                    and (not wrapped or typed_paste_shape(row))):
+                root = row
+                found.append(root)
+        elif root is not None and row.get('parentUuid') == found[-1]['uuid'] and isinstance(row.get('uuid'), str):
+            if row['uuid'] in {entry['uuid'] for entry in found}:
+                return []
+            if when(row['timestamp']) < when(found[-1]['timestamp']):
+                return []
+            found.append(row)
+    return found
+
+
+def wrapped_chain(rows, data, launch):
+    """Find the fixed input and its descendants after its own pre-submit boundary."""
+    boundary = data['submission']
+    raw = data['record'].encode()
+    if (boundary.keys() != {'length', 'sha256'} or type(boundary['length']) is not int
+            or not 0 < boundary['length'] < len(raw)):
+        return []
+    prefix = raw[:boundary['length']]
+    if not prefix.endswith(b'\n') or hashlib.sha256(prefix).hexdigest() != boundary['sha256']:
+        return []
+    tail = rows[prefix.count(b'\n'):]
+    session = data['session']
+    prompts = [text for row in tail if _fresh(row, launch, session) and (text := prompt_text(row)) is not None]
+    if not prompts or prompts[0] != WRAPPED_NATIVE or prompts.count(WRAPPED_NATIVE) != 1:
+        return []
+    chain = _chain(tail, launch, session, WRAPPED_NATIVE, wrapped=True)
+    if not chain or sum(row.get('uuid') == chain[0]['uuid'] for row in rows) != 1:
+        return []
+    return chain
+
+
+def _ended(chain):
+    if len(chain) < 3 or chain[-1].get('type') != 'system' or chain[-1].get('subtype') != 'turn_duration':
+        return False
+    duration = chain[-1].get('durationMs')
+    if type(duration) is not int or duration < 0:
+        return False
+    for row in chain[1:-1]:
+        if row.get('type') != 'assistant':
+            continue
+        message = row.get('message', {})
+        usage = message.get('usage', {})
+        if (isinstance(message.get('model'), str) and message['model'] not in ('', '<synthetic>')
+                and message.get('role') == 'assistant'
+                and all(type(usage.get(name)) is int and usage[name] >= 0 for name in ('input_tokens', 'output_tokens'))
+                and usage_tokens(usage).written > 0 and row.get('isApiErrorMessage') is not True):
+            return True
+    return False
+
+
+def _mixed(data, launch, rows):
+    prefix = data['prefix']
+    if (prefix.keys() != {'length', 'sha256', 'version'} or type(prefix['length']) is not int
+            or not 0 < prefix['length'] < len(data['record'].encode()) or not forms.valid_digest(prefix['sha256'])
+            or prefix['version'] == launch['version'] or not forms.VERSION.fullmatch(prefix['version'])
+            or launch['resume'] != data['session']):
+        return False
+    raw = data['record'].encode()
+    old, new = raw[:prefix['length']], raw[prefix['length']:]
+    if not old.endswith(b'\n') or hashlib.sha256(old).hexdigest() != prefix['sha256']:
+        return False
+    before, after = decode_record(old.decode()), decode_record(new.decode())
+    return (rows == before + after
+            and any(row.get('version') == prefix['version'] and row.get('sessionId') == data['session'] for row in before)
+            and any(_fresh(row, launch, data['session']) for row in after))
+
+
+def _queued(rows, data, launch):
+    at = when(launch['at'])
+    return [(n, row) for n, row in enumerate(rows) if row.get('type') == 'queue-operation'
+            and row.get('sessionId') == data['session'] and row.get('version', launch['version']) == launch['version']
+            and (stamp := when(row.get('timestamp'))) is not None and stamp.tzinfo is not None and stamp >= at]
+
+
+def _settled_queue(rows, data, launch):
+    queue = _queued(rows, data, launch)
+    enqueue = [(n, row) for n, row in queue if row.get('operation') == 'enqueue' and row.get('content') == QUEUE]
+    if len(enqueue) != 1:
+        return False
+    start, put = enqueue[0]
+    for n, row in queue:
+        if n <= start or row.get('operation') not in ('remove', 'dequeue'):
+            continue
+        exact_remove = row.get('content') == QUEUE
+        # Textless dequeue can bind only an unambiguous queue since enqueue.
+        single = (row.keys() == {'type', 'operation', 'sessionId', 'timestamp'}
+                  and row['operation'] == 'dequeue' and not any(start < i < n for i, _ in queue))
+        if ((exact_remove or single)
+                and any(_fresh(item, launch, data['session']) and prompt_text(item) == QUEUE for item in rows[n + 1:])):
+            chain = _chain(rows[n + 1:], launch, data['session'], QUEUE)
+            return _ended(chain) and when(put['timestamp']) <= when(row['timestamp'])
+    return False
+
+
+def _compact(rows, data, launch, *, reactive):
+    previous = set()
+    boundary = None
+    for row in rows:
+        if not _fresh(row, launch, data['session']):
+            continue
+        meta = row.get('compactMetadata')
+        if (row.get('type') == 'system' and row.get('subtype') == 'compact_boundary'
+                and row.get('content') == 'Conversation compacted' and row.get('parentUuid') is None
+                and row.get('logicalParentUuid') in previous and isinstance(meta, dict)
+                and row.get('uuid') not in previous and isinstance(row.get('uuid'), str)
+                and meta.get('trigger') == ('auto' if reactive else 'manual')
+                and (not reactive or reactive_auto_boundary_shape(row, meta, qualification=True))):
+            boundary = row
+        if (boundary is not None and row.get('type') == 'user' and row.get('isCompactSummary') is True
+                and row.get('parentUuid') == boundary['uuid'] and when(row['timestamp']) >= when(boundary['timestamp'])
+                and bool(row.get('message', {}).get('content'))):
+            return True
+        if isinstance(row.get('uuid'), str):
+            previous.add(row['uuid'])
+    return False
+
+
+
+def _tool_pairs(chain, name):
+    found = [(row, block) for row in chain for block in blocks(row, 'tool_use') if block.get('name') == name]
+    pairs = []
+    for call_row, call in found:
+        call_id = call.get('id')
+        if not native_task_id(call_id) or any(other.get('id') == call_id for _, other, _ in pairs):
+            return []
+        results = [row for row in chain if when(row['timestamp']) >= when(call_row['timestamp'])
+                   and any(block.get('tool_use_id') == call_id and block.get('is_error', False) is False
+                           for block in blocks(row, 'tool_result'))]
+        if len(results) == 1:
+            pairs.append((call_row, call, results[0]))
+    return pairs
+
+
+def _timed_shell(chain):
+    shells = [(row, call, result) for row, call, result in _tool_pairs(chain, 'Bash')
+              if call.get('input', {}).get('command') == FOREGROUND
+              and call['input'].get('run_in_background', False) is False]
+    return len(shells) == 1 and when(shells[0][0]['timestamp']) < when(shells[0][2]['timestamp'])
+
+
+def _stopped_task(chain):
+    shells = [(call, result) for _, call, result in _tool_pairs(chain, 'Bash')
+              if call.get('input', {}).get('command') == BACKGROUND and call['input'].get('run_in_background') is True]
+    stops = _tool_pairs(chain, 'TaskStop')
+    if len(shells) != 1 or len(stops) != 1:
+        return False
+    _, started = shells[0]
+    at, call, result = stops[0]
+    task = started.get('toolUseResult', {}).get('backgroundTaskId')
+    mirror = result.get('toolUseResult', {})
+    return (native_task_id(task) and call.get('input', {}).get('task_id') == task == mirror.get('task_id')
+            and mirror.get('task_type') == 'local_bash' and mirror.get('command') == BACKGROUND
+            and mirror.get('message') == f'Successfully stopped task: {task} ({BACKGROUND})'
+            and when(started['timestamp']) <= when(at['timestamp']))
+
+
+def _child(chain, data, launch, rows):
+    agents = _tool_pairs(chain, 'Agent')
+    if len(agents) != 1 or _tool_pairs(chain, 'Task'):
+        return False
+    start, call, result = agents[0]
+    mirror = result.get('toolUseResult', {})
+    child = mirror.get('agentId')
+    output = mirror.get('outputFile')
+    child_record = data['child']
+    if (not native_task_id(child) or child_record.keys() != {'name', 'record'}
+            or child_record['name'] != f'agent-{child}.jsonl' or mirror.get('isAsync') is not True
+            or mirror.get('status') != 'async_launched' or not isinstance(output, str) or not output
+            or call.get('input', {}).get('prompt') != 'Reply QD-CHILD without tools.'):
+        return False
+    members = decode_record(child_record['record'])
+    endings = [when(row.get('timestamp')) for row in members if row.get('type') == 'assistant'
+               and row.get('message', {}).get('stop_reason') == 'end_turn'
+               and row.get('isSidechain') is True and row.get('agentId') == child
+               and row.get('version') == launch['version']]
+    if (len(endings) != 1 or endings[0] is None or endings[0] < when(start['timestamp'])
+            or any(row.get('sessionId') != data['session'] or row.get('agentId') != child for row in members)):
+        return False
+    return any(_fresh(row, launch, data['session'])
+               and (notice := linked_user_notice_shape(row)) is not None and notice.kind == 'finished'
+               and (notice.task, notice.output) == (child, output) and notice.call in (None, call['id'])
+               and when(row['timestamp']) >= max(endings[0], when(result['timestamp'])) for row in rows)
+
+
+def _remote_resume(rows, data, launch):
+    # Exact versioned root bridge status, bracketed by native pointer/snapshot
+    # and bound to the transport ID also written by the resumed process.
+    remote = data['remote']
+    if (remote.keys() != {'sessionId', 'bridgeSessionId', 'pid'} or remote['sessionId'] != data['session']
+            or type(remote['pid']) is not int or remote['pid'] != launch['pid']
+            or not isinstance(remote['bridgeSessionId'], str) or not remote['bridgeSessionId']):
+        return False
+    for pointer, status, snapshot in zip(rows, rows[1:], rows[2:]):
+        if (bridge_pointer(pointer) and pointer['bridgeSessionId'] == remote['bridgeSessionId']
+                and isinstance(url := status.get('url'), str) and url.rstrip('/').endswith('/' + remote['bridgeSessionId'])
+                and _fresh(status, launch, data['session']) and bridge_status_shape(status, status.get('parentUuid'))
+                and snapshot.get('sessionId') == data['session'] and bridge_link_event(snapshot, snapshot=True)):
+            return launch['resume'] == data['session']
+    return False
+
+
+def _error_root(row, launch, session):
+    return (_fresh(row, launch, session) and bool((prompt_text(row) or '').strip())
+            and row.get('message', {}).get('role') == 'user'
+            and row.get('isMeta', False) is False and row.get('isVirtual', False) is False
+            and isinstance(row.get('uuid'), str) and bool(row['uuid']))
+
+
+def _usage_refusal_chain(rows, index, launch, session):
+    start = index - 1
+    while start > 0 and rows[start].get('type') == 'attachment' and index - start <= len(USAGE_REFUSAL_ATTACHMENTS):
+        start -= 1
+    if not _error_root(rows[start], launch, session):
+        return []
+    chain = [rows[start]['uuid']]
+    for row in rows[start + 1:index]:
+        if not _fresh(row, launch, session) or not usage_refusal_attachment_shape(row, chain):
+            return []
+        chain.append(row['uuid'])
+    return chain
+
+
+def _operator(reading):
+    if not isinstance(reading, list) or len(reading) != 2 or reading[0] != reading[1]:
+        return False
+    link, target, version = reading[0]
+    return (isinstance(link, str) and link.startswith('/') and isinstance(target, str) and target.startswith('/')
+            and isinstance(version, str) and forms.VERSION.fullmatch(version) is not None)
+
+
+def _matches(name, artifact, data):
+    if name == 'operator-program':
+        return data.keys() == {'operator'} and _operator(data['operator'])
+    launch = data['launch']
+    if not _launch(launch, artifact):
+        return False
+    if name in ('baseline-pin', 'candidate-pin'):
+        return data.keys() == {'launch'} and (launch['resume'] is None) == (name == 'baseline-pin')
+    if name == 'remote-cleanup':
+        return (data.keys() == {'launch', 'closed'} and data['closed'] == {
+            'pane': launch['pane'], 'pid': launch['pid'], 'remote': launch['remote'], 'server_removed': True})
+    expected = {'launch', 'session', 'record'}
+    if name in ('baseline-ready', 'candidate-ready', 'working-queue'):
+        expected.add('frame')
+    elif name == 'mixed-resume':
+        expected.add('prefix')
+    elif name == 'child':
+        expected.add('child')
+    elif name == 'remote-resume':
+        expected.add('remote')
+    elif name in WRAPPED_CASES:
+        expected.add('submission')
+    if data.keys() != expected:
+        return False
+    rows = _joined(data, launch)
+    if name == 'baseline-ready':
+        return _ready(launch, data['frame']) and bool(_chain(rows, launch, data['session'], BASELINE))
+    if name == 'candidate-ready':
+        return launch['resume'] == data['session'] and _ready(launch, data['frame'])
+    if name == 'mixed-resume':
+        return _mixed(data, launch, rows)
+    if name == 'baseline-turn':
+        return _ended(_chain(rows, launch, data['session'], BASELINE))
+    if name == 'wrapped-paste':
+        return bool(wrapped_chain(rows, data, launch))
+    if name == 'root-turn':
+        return _ended(wrapped_chain(rows, data, launch))
+    if name == 'working-queue':
+        screen = _screen(launch, data['frame'])
+        return (screen is not None and screen.working is True and screen.queued > 0
+                and any(row.get('operation') == 'enqueue' and row.get('content') == QUEUE
+                        for _, row in _queued(rows, data, launch)))
+    if name == 'queue-settlement':
+        return _settled_queue(rows, data, launch)
+    if name == 'remote-resume':
+        return _remote_resume(rows, data, launch)
+    if name == 'bash-timed':
+        return _timed_shell(wrapped_chain(rows, data, launch))
+    if name in ('background-stop', 'child'):
+        chain = _chain(rows, launch, data['session'], TASK)
+        return _stopped_task(chain) if name == 'background-stop' else _child(chain, data, launch, rows)
+    if name in ('manual-compact', 'reactive-compact'):
+        return _compact(rows, data, launch, reactive=name == 'reactive-compact')
+    if name in ('terminal-overload', 'usage-refusal'):
+        for index, row in enumerate(rows):
+            if (index == 0 or row.get('type') != 'assistant' or not _fresh(row, launch, data['session'])
+                    or not terminal_api_error_shape(row, row.get('message', {}))):
+                continue
+            if name == 'usage-refusal':
+                if _usage_limit_refusal(row, _usage_refusal_chain(rows, index, launch, data['session'])):
+                    return True
+                continue
+            root = rows[index - 1]
+            if (_error_root(root, launch, data['session']) and row.get('parentUuid') == root['uuid']
+                    and row['apiErrorStatus'] == 529 and row.get('error') == 'server_error' and row.get('apiError') is None
+                    and not any(item.get('subtype') == 'turn_duration' for item in rows[index + 1:])):
+                return True
+    return False  # Cases requiring a distinct, authenticated witness have no native shortcut here.
+
+
+def matches(case, artifact, raw, *, baseline=None):
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique)
+        return (isinstance(data, dict) and forms.canonical(data) == raw
+                and (case.name != 'mixed-resume' or baseline is not None and data['prefix']['version'] == baseline.version)
+                and bool(_matches(case.name, artifact, data)))
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return False

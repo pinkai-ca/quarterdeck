@@ -57,6 +57,7 @@ class ProgramPin:
     path: Path
     sha256: str
     bundle: Path | None = None
+    admission_sha256: str | None = None
 
     @property
     def program_path(self) -> str:
@@ -333,6 +334,7 @@ class Ship:
     tended_by: str | None = None  # [ship], a canonical address in this project
     public_title_withheld_terms: tuple[str, ...] = ()
     program_candidates: dict[str, ProgramPin] = field(default_factory=dict)
+    release_qualification: object | None = None  # [release_qualification], opt-in disposable witness
 
     def artifact(self, program: str, digest: str) -> ProgramPin | None:
         for pin in (self.program_pins.get(program), self.program_candidates.get(program)):
@@ -621,6 +623,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
     if type(post_index) is not bool:
         raise ShipError("ship.post_index must be true or false")
     pins, candidates = _programs(data.get('programs', {}), folder)
+    from .harness.claude_qualification import declaration as qualification_declaration
     return Ship(
         folder=folder,
         name=head.get("name", folder.name),
@@ -644,6 +647,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         program_pins=pins,
         program_candidates=candidates,
         release_sources=_release_sources(head.get("release_sources", [])),
+        release_qualification=qualification_declaration(data.get("release_qualification"), seats),
         resting_subscription_hold_unit=_resting_subscription_hold_unit(head.get("resting_subscription_hold_unit")),
         tended_by=_tender_name(head.get("tended_by"), folder),
         public_title_withheld_terms=_public_title_withheld_terms(head.get("public_title_withheld_terms", [])),
@@ -712,14 +716,20 @@ def _program_pins(programs: object, folder: Path, *, suffix='') -> dict[str, Pro
         raise ShipError("programs must be a table of program pins")
     from .harness import get
     from .harness.capabilities import supports_program_pin
+    from .harness.claude_admission import PROGRAM, valid_digest
 
     pins = {}
     for name, pin in programs.items():
         section = f"programs.{name}{suffix}"
         if not supports_program_pin(get(name)):
             raise ShipError(f"{section}: executable pins are unsupported for this program")
-        if not isinstance(pin, dict) or set(pin) != {"path", "sha256"}:
+        required = {"path", "sha256"}
+        allowed = required | {"admission_sha256"} if name == PROGRAM else required
+        if not isinstance(pin, dict) or not required <= set(pin) <= allowed:
             raise ShipError(f"[{section}] requires path and sha256")
+        admission = pin.get("admission_sha256")
+        if admission is not None and not valid_digest(admission):
+            raise ShipError(f"{section}.admission_sha256 must be a lowercase SHA-256")
         path, digest = pin["path"], pin["sha256"]
         component = r'[A-Za-z0-9][A-Za-z0-9._+-]*'
         if not isinstance(path, str) or not re.fullmatch(rf'runtime/programs/{component}(?:/{component})*', path):
@@ -728,7 +738,7 @@ def _program_pins(programs: object, folder: Path, *, suffix='') -> dict[str, Pro
             raise ShipError(f"{section}.sha256 must be a 64-digit hexadecimal SHA-256")
         parts = Path(path).parts
         bundle = folder.joinpath(*parts[:3]) if len(parts) > 3 else None
-        pins[name] = ProgramPin(name, folder / path, digest.lower(), bundle)
+        pins[name] = ProgramPin(name, folder / path, digest.lower(), bundle, admission_sha256=admission)
     return pins
 
 

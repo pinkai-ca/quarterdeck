@@ -1,0 +1,653 @@
+"""Once-per-digest qualification of a staged Claude release."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import shlex
+import shutil
+import sys
+import threading
+import time
+from typing import Callable
+
+from ..ship import ProgramPinError, ShipError
+from . import claude_admission as forms
+from . import claude_release as releases
+from .claude_admission import Step
+
+SWEEP_LEAD = 300
+COSTS = {
+    Step.BASELINE_INPUT: (1, 0, 0),
+    Step.CANDIDATE_INPUT: (0, 1, 0),
+    Step.CANDIDATE_QUEUE: (0, 1, 0),
+    Step.CANDIDATE_TASK: (0, 1, 1),
+    Step.CANDIDATE_COMPACT: (0, 1, 0),
+}
+ZERO = (0, 0, 0)
+LIMITS = (1, 4, 1)
+ABORTS = ('sign-in required', 'launch failed', 'unfamiliar account question')
+EVIDENCE_ONLY = 'qualified as evidence'
+MISSING_RUNTIME_SUPPORT = (
+    'remote-resume', 'remote-wake', 'bash-restart', 'busy-watch', 'own-watch', 'background-stop',
+    'child', 'model', 'effort', 'reactive-compact', 'terminal-overload', 'usage-refusal',
+    'accounting and attribution interpretation',
+)
+WRAPPED_UNCONFIRMED = 'wrapped-paste: exact submission unconfirmed'
+SAFE_STOPS = (*ABORTS, 'sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
+              'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
+              'unreserved launch opening', 'exact submission unconfirmed', 'working tool unconfirmed',
+              'baseline prefix changed', 'private cleanup unconfirmed', 'operator executable unavailable',
+              'operator executable changed', 'qualification interrupted', 'service stopping', WRAPPED_UNCONFIRMED)
+MAX_CAPTURE = 256 * 1024
+
+
+@dataclass(frozen=True)
+class Sweep:
+    active: bool
+    next_due: float | None
+
+
+@dataclass(frozen=True)
+class Result:
+    state: str
+    stage: str
+    details: tuple[str, ...] = ()
+    admission: str | None = None
+
+
+def _evidence_result(identity: str) -> Result:
+    missing = ', '.join(MISSING_RUNTIME_SUPPORT)
+    return Result(EVIDENCE_ONLY, 'complete', (f'not eligible: runtime support missing for {missing}',), identity)
+
+
+@dataclass(frozen=True)
+class Capture:
+    """A private observer's normalized reading and the bounded evidence it came from."""
+
+    observation: forms.Observation
+    evidence: bytes
+
+
+class Stop(Exception):
+    """The transport may stop at any action boundary without retrying it."""
+
+
+def _blocked(sweep, clock) -> str | None:
+    try:
+        reading = sweep()
+        now = clock()
+    except (OSError, ValueError):
+        return 'sweep state unavailable'
+    if (not isinstance(reading, Sweep) or type(reading.active) is not bool
+            or reading.next_due is not None and (type(reading.next_due) not in (int, float)
+                                                 or not math.isfinite(reading.next_due))
+            or type(now) not in (int, float) or not math.isfinite(now)):
+        return 'sweep state unavailable'
+    if reading.active:
+        return 'old sweep is running'
+    if reading.next_due is not None and reading.next_due <= now + SWEEP_LEAD:
+        return 'old sweep is due within five minutes'
+    return None
+
+
+def _publish(folder: releases.Directory, name: str, raw: bytes) -> None:
+    scratch = folder.path / ('.write-' + secrets.token_hex(8))
+    fd = releases._owned_file(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fchmod(fd, 0o400)
+            os.fsync(fd)
+        os.link(scratch, folder.path / name)
+        os.fsync(folder.fd)
+    finally:
+        scratch.unlink()
+
+
+def _entry(origin, candidate, baseline):
+    return {
+        'contract': forms.CONTRACT, 'candidate': candidate.receipt(),
+        'baseline': {'version': baseline.version, 'sha256': baseline.sha256},
+        'ship': origin.name,
+    }
+
+
+@dataclass(frozen=True)
+class Ticket:
+    step: Step
+    baseline_inputs: int
+    candidate_inputs: int
+    children: int
+    input: Callable = field(repr=False, compare=False)
+    guard: Callable = field(repr=False, compare=False)
+
+
+class Attempt:
+    def __init__(self, folder, candidate, baseline, sweep, clock):
+        self.folder = folder
+        self.candidate = candidate
+        self.baseline = baseline
+        self.sweep = sweep
+        self.clock = clock
+        self.observed = {}
+        self.errors = {}
+        self.spent = ZERO
+
+    @contextmanager
+    def reserve(self, step, cost):
+        self.guard()
+        spent = tuple(total + added for total, added in zip(self.spent, cost, strict=True))
+        if any(total > limit for total, limit in zip(spent, LIMITS, strict=True)):
+            raise Stop('input or child budget exhausted')
+        index = list(Step).index(step)
+        _publish(self.folder, f'{index:02d}.json', forms.canonical({
+            'stage': step, 'baseline_inputs': cost[0], 'candidate_inputs': cost[1], 'children': cost[2],
+        }))
+        self.spent = spent
+        expired = False
+        submitted = False
+
+        def send_once(action):
+            nonlocal submitted
+            if expired or submitted or sum(cost[:2]) != 1:
+                raise Stop('input or child budget exhausted')
+            submitted = True
+            self.guard()
+            return action()
+
+        try:
+            yield Ticket(step, *cost, send_once, self.guard)
+        finally:
+            expired = True
+
+    def guard(self):
+        from .. import shutdown
+
+        if shutdown.requested():
+            raise Stop('service stopping')
+        if reason := _blocked(self.sweep, self.clock):
+            raise Stop(reason)
+
+    def observe(self, capture, step):
+        from .claude_qualification_evidence import matches
+
+        if not isinstance(capture, Capture):
+            raise Stop('malformed observation')
+        item = capture.observation
+        if not isinstance(item, forms.Observation) or not isinstance(item.name, str):
+            raise Stop('malformed observation')
+        case = forms.BY_NAME.get(item.name)
+        if case is None:
+            raise Stop('undeclared observation case')
+        if item.name in self.observed or item.name in self.errors:
+            self.errors[item.name] = 'duplicate observation'
+            return
+        if item.source == forms.NATIVE and step != case.step:
+            self.errors[item.name] = 'native observation arrived in the wrong stage'
+            return
+        if item.source != forms.NATIVE and step is not None:
+            self.errors[item.name] = 'prior evidence must be supplied before launch'
+            return
+        artifact = self.baseline if case.step in forms.BASELINE_STEPS else self.candidate
+        if reason := forms.difference(case, item, artifact):
+            self.errors[item.name] = reason
+        elif (not isinstance(capture.evidence, bytes) or not 0 < len(capture.evidence) <= MAX_CAPTURE
+              or hashlib.sha256(capture.evidence).hexdigest() != item.evidence):
+            self.errors[item.name] = 'evidence bytes do not match the reported digest'
+        elif step is None or not matches(case, artifact, capture.evidence, baseline=self.baseline):
+            self.errors[item.name] = 'native evidence differs from the contract'
+        else:
+            self.observed[item.name] = forms.Observation(case.name, artifact.version, artifact.sha256,
+                                                        forms.NATIVE, case.form, item.evidence)
+
+    def prior(self, runtime, receipts):
+        for name, digest in receipts.items():
+            case = forms.BY_NAME[name]
+            artifact = self.baseline if case.step in forms.BASELINE_STEPS else self.candidate
+            item = read_witness(runtime, case, artifact, digest)
+            if item is None:
+                self.errors[name] = 'same-digest witness receipt is unavailable or mismatched'
+            else:
+                self.observed[name] = item
+
+    def collect(self, transport, stage):
+        cost = COSTS.get(stage, ZERO)
+        with self.reserve(stage, cost) as ticket:
+            for item in transport.measure(ticket):
+                if (isinstance(item, Capture) and isinstance(item.observation, forms.Observation)
+                        and isinstance(item.observation.name, str)
+                        and (prior := self.observed.get(item.observation.name)) is not None
+                        and prior.source == forms.WITNESS):
+                    continue
+                self.observe(item, stage)
+
+    def missing(self):
+        return tuple(f'{case.name}: {self.errors.get(case.name, "missing observation")} '
+                     f'({case.form})'
+                     for case in forms.CASES if case.name not in self.observed or case.name in self.errors)
+
+    def rejects(self):
+        return tuple(f'{case.name}: {self.errors[case.name]} ({case.form})'
+                     for case in forms.CASES if case.name in self.errors)
+
+
+def _terminal(folder, result):
+    _publish(folder, 'result.json', forms.canonical({
+        'state': result.state, 'stage': result.stage, 'details': result.details, 'admission': result.admission,
+    }))
+    return result
+
+
+def _measure(runtime, folder, candidate, baseline, *, prior, transport, executable, sweep, clock):
+    artifact = forms.Artifact(candidate.version, candidate.sha256)
+    state = Attempt(folder, artifact, baseline, sweep, clock)
+    stage = 'prior evidence'
+    try:
+        state.prior(runtime, prior or {})
+        if errors := state.rejects():
+            return Result('held', stage, errors)
+        if reason := _blocked(sweep, clock):
+            return Result('held', 'preflight', (reason,))
+        stage = 'private preparation'
+        with transport(candidate, executable) as private:
+            for step in Step:
+                stage = step.value
+                # Prior same-digest evidence can settle a paid stage.
+                # Otherwise the budget charges it before the transport acts.
+                cases = [case for case in forms.CASES if case.step == step]
+                if step in (Step.CANDIDATE_TASK, Step.CANDIDATE_COMPACT) and all(
+                        case.name in state.observed for case in cases):
+                    continue
+                state.collect(private, step)
+                if errors := state.rejects():
+                    return Result('held', stage, errors)
+    except Stop as error:
+        reason = str(error)
+        return Result('held', stage, (reason if reason in SAFE_STOPS else 'witness held', *state.missing()))
+    except Exception:
+        return Result('held', stage, ('private transport failed', *state.missing()))
+
+    if missing := state.missing():
+        return Result('held', 'evidence', missing)
+    admission = forms.Admission(artifact, baseline, candidate.manifest_sha256,
+                                tuple(state.observed[case.name] for case in forms.CASES))
+    _publish(folder, 'admission.json', admission.encoded())
+    return _evidence_result(admission.identity)
+
+
+def qualify(origin, *, digest: str, sweep, clock, transport, prior=None) -> Result:
+    """Check the current receipt and own one attempt at the named digest.
+
+    The transport is a context manager for an isolated disposable ship. It
+    receives only a verified executable and the candidate descriptor. Each
+    measure call receives one persisted ticket. Cleanup runs on every exit.
+    The coordinator never schedules itself and never retries a claimed digest.
+    """
+    if not forms.valid_digest(digest):
+        return Result('held', 'preflight', ('invalid candidate digest',))
+    try:
+        candidate = releases.staged_candidate(origin.runtime)
+        if candidate is None or candidate.sha256 != digest:
+            return Result('held', 'preflight', ('candidate is not the verified pending release',))
+        pin = origin.program_pins.get(forms.PROGRAM)
+        baseline = forms.Artifact(releases._active_version(pin), pin.sha256)
+        if (releases._version_parts(candidate.version) <= releases._version_parts(baseline.version)
+                or baseline.sha256 == candidate.sha256):
+            return Result('held', 'preflight', ('candidate must be newer than the baseline and have a different digest',))
+        if os.path.lexists(forms.location(origin.runtime, digest) / 'started.json'):
+            return Result('already attempted', 'preflight', ('consult the saved qualification',))
+        if reason := _blocked(sweep, clock):
+            return Result('deferred', 'preflight', (reason,))
+        with releases._directory(origin.runtime) as root, releases._state_folder(root) as source:
+            with releases._directory(source.path / 'qualifications', 0o700, create_in=source) as parent:
+                lock = releases._owned_file(parent.path / 'attempt.lock', os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return Result('deferred', 'preflight', ('qualification already running',))
+                    with releases._directory(parent.path / digest, 0o700, create_in=parent) as folder:
+                        if os.path.lexists(folder.path / 'started.json'):
+                            return Result('already attempted', 'preflight', ('consult the saved qualification',))
+                        pin.verified()
+                        with releases.verified_executable(origin.runtime, candidate) as executable:
+                            if reason := _blocked(sweep, clock):
+                                return Result('deferred', 'preflight', (reason,))
+                            _publish(folder, 'started.json', forms.canonical(_entry(origin, candidate, baseline)))
+                            result = _measure(origin.runtime, folder, candidate, baseline, prior=prior, transport=transport,
+                                              executable=executable, sweep=sweep, clock=clock)
+                            return _terminal(folder, result)
+                finally:
+                    os.close(lock)
+    except (OSError, releases.Held, ValueError, ProgramPinError):
+        return Result('held', 'storage', ('verified artifact or qualification storage unavailable',))
+
+
+@contextmanager
+def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=None):
+    """Prepare the seat for a separately authorized collector.
+
+    The caller owns the private server and the disposable folder and calls
+    the ordinary seat/door operations with each ticket. This helper never
+    starts a program or submits input. Both pins have ordinary flat filenames
+    inside the private ship. The baseline uses the shared pin-copy path.
+    """
+    from .. import check, ship as shipmod
+    from ..seat import temporary_seat
+    from .claude import ClaudeHarness
+
+    private_runtime = forms.location(origin.runtime, candidate.sha256)
+    within_origin = folder.resolve().is_relative_to(origin.folder.resolve())
+    if (not tmux._private or tmux._owned is None or tmux._closed
+            or within_origin and not folder.resolve().is_relative_to(private_runtime)):
+        raise ValueError('qualification needs a creator-owned private server and a disposable folder')
+    folder.mkdir(mode=0o700)
+    baseline = origin.program_pins[forms.PROGRAM]
+    old_path = folder / 'runtime' / 'programs' / baseline.path.name
+    pin = replace(baseline, path=old_path, admission_sha256=None)
+    workspace = folder / 'workspace'
+    workspace.mkdir(mode=0o700)
+    subscriptions = {name: pool for name, pool in origin.pools.items()
+                     if pool.kind == 'subscription' and pool.config_dir is not None}
+    pool, _ = check.check_pool(replace(origin, pools=subscriptions), ClaudeHarness())
+    if pool is None:
+        raise Stop('sign-in required')
+    declaration = ''
+    for table, values in (
+        ('ship', {'name': folder.name, 'workspace': str(workspace)}),
+        (f'pools.{pool.name}', {'provider': pool.provider, 'config_dir': str(pool.config_dir.resolve())}),
+        (f'programs.{forms.PROGRAM}', {'path': str(old_path.relative_to(folder)), 'sha256': pin.sha256}),
+    ):
+        for key, value in values.items():
+            declaration = shipmod.edit(declaration, table, key, value)
+    (folder / 'ship.toml').write_text(declaration)
+    copied = shipmod.load(folder)
+    shipmod.stage_program_pin(origin, copied, forms.PROGRAM)
+    target = old_path.parent / f'{forms.PROGRAM}-{candidate.version}'
+    with target.open('xb') as out:
+        shutil.copyfileobj(executable, out)
+        os.fchmod(out.fileno(), 0o500)
+    selected = shipmod.ProgramPin(forms.PROGRAM, target, candidate.sha256)
+    selected.verified()
+    token = secrets.token_hex(4)
+    hook = Path(__file__).with_name('claude_qualification_hook.py')
+    settings = {'hooks': {'PreToolUse': [{'hooks': [{'type': 'command', 'timeout': 5,
+                  'command': shlex.join([sys.executable, '-I', str(hook), str(workspace)])}]}]}}
+    spec = shipmod.SeatSpec(f'release-check-{token}', f'qd-release-check-{token}', 'worker',
+                            forms.PROGRAM, (pool.name,), persona=f'qd-release-check-{token}', cwd=workspace,
+                            remote_control=True, settings=settings)
+    with temporary_seat(copied, tmux, spec, [], 'release qualification') as seat:
+        if geometry is not None:
+            width, height = geometry
+            tmux.run('set-option', '-t', '=' + spec.session, 'default-size', f'{width}x{height}')
+        yield PrivateSeat(seat, selected)
+
+
+@dataclass(frozen=True)
+class PrivateSeat:
+    baseline: object
+    candidate_pin: object
+
+    def start(self):
+        """Start the baseline through the normal temporary seat entry point."""
+        from ..tmux import TmuxError
+
+        try:
+            if self.baseline.first_message()[0] is not None:
+                raise Stop('unreserved launch opening')
+            self.baseline.up(resume=False)
+        except (OSError, ShipError, TmuxError):
+            raise Stop('launch failed') from None
+        return self.baseline
+
+    def resume(self):
+        """Change the disposable declaration, then resume the same seat normally."""
+        from .. import durable, ship as shipmod
+        from ..seat import Seat
+        from ..tmux import TmuxError
+
+        origin = self.baseline.ship
+        section = f'programs.{forms.PROGRAM}'
+        text = shipmod.edit(origin.file.read_text(), section, 'path', str(self.candidate_pin.path.relative_to(origin.folder)))
+        text = shipmod.edit(text, section, 'sha256', self.candidate_pin.sha256)
+        durable.replace_file(origin.file, text)
+        declared = shipmod.load(origin.folder)
+        resumed = Seat(replace(origin, program_pins=declared.program_pins), self.baseline.spec, self.baseline.tmux)
+        try:
+            record = self.baseline.record()
+            target = resumed.harness.session_id(record) if record is not None else None
+            if not target or resumed.first_message(resume_id=target)[0] is not None:
+                raise Stop('unreserved launch opening')
+            resumed.restart()
+        except (OSError, ShipError, TmuxError):
+            raise Stop('launch failed') from None
+        return resumed
+
+
+
+def saved_result(runtime: Path, digest: str) -> Result | None:
+    """Read a terminal result or report a claim left without one."""
+    folder = forms.location(runtime, digest)
+    if not os.path.lexists(folder / 'started.json'):
+        return None
+    try:
+        fd = releases._owned_file(folder / 'result.json', releases.FILE_READ, 0o400)
+        with os.fdopen(fd, 'rb') as stream:
+            raw = stream.read(forms.METADATA_LIMIT + 1)
+        if len(raw) > forms.METADATA_LIMIT:
+            raise ValueError('oversized outcome')
+        fields = json.loads(raw)
+        if (fields['state'] not in ('held', EVIDENCE_ONLY, 'admitted') or not isinstance(fields['stage'], str)
+                or not isinstance(fields['details'], list) or not all(isinstance(item, str) for item in fields['details'])):
+            raise ValueError('invalid outcome')
+        if fields['state'] in (EVIDENCE_ONLY, 'admitted'):
+            if forms.read(runtime, digest, fields['admission']) is None:
+                raise ValueError('invalid evidence')
+            return _evidence_result(fields['admission'])
+        return Result(fields['state'], fields['stage'], tuple(fields['details']), fields['admission'])
+    except FileNotFoundError:
+        # A stop after evidence publication can leave the status result absent.
+        try:
+            fd = releases._owned_file(folder / 'admission.json', releases.FILE_READ, 0o400)
+            with os.fdopen(fd, 'rb') as stream:
+                raw = stream.read(forms.METADATA_LIMIT + 1)
+            identity = hashlib.sha256(raw).hexdigest()
+            if len(raw) <= forms.METADATA_LIMIT and forms.read(runtime, digest, identity) is not None:
+                return _evidence_result(identity)
+        except (OSError, releases.Held):
+            pass
+        return Result('claimed', 'incomplete', ('awaiting a result or interrupted; no automatic retry',))
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, releases.Held):
+        return Result('held', 'storage', ('qualification result unreadable',))
+
+
+@dataclass(frozen=True)
+class Declaration:
+    sweep_timer: str
+    captain: str
+    desk: str
+    witnesses: dict[str, str]
+
+
+def declaration(table, seats):
+    from ..unit_hold import valid_unit
+
+    if table is None:
+        return None
+    if not isinstance(table, dict) or table.keys() - {'sweep_timer', 'captain', 'desk', 'witnesses'}:
+        raise ShipError('invalid release_qualification declaration')
+    timer, captain, desk = (table.get(name) for name in ('sweep_timer', 'captain', 'desk'))
+    witnesses = table.get('witnesses', {})
+    if (not valid_unit(timer) or not timer.endswith('.timer')
+            or not isinstance(captain, str) or not isinstance(desk, str)
+            or captain not in seats or desk not in seats or captain == desk
+            or not isinstance(witnesses, dict)
+            or any(name not in forms.BY_NAME or forms.WITNESS not in forms.BY_NAME[name].sources
+                   or not forms.valid_digest(digest) for name, digest in witnesses.items())):
+        raise ShipError('release_qualification needs a user timer, two distinct declared recipients and valid witness digests')
+    return Declaration(timer, captain, desk, witnesses.copy())
+
+
+def witness_bytes(observation) -> bytes:
+    from dataclasses import asdict
+
+    return forms.canonical({'contract': forms.CONTRACT, 'observation': asdict(observation)})
+
+
+def read_witness(runtime, case, artifact, trusted_digest):
+    """Only a digest authorized by the declaration can stand for a prior native capture."""
+    if forms.WITNESS not in case.sources or not forms.valid_digest(trusted_digest):
+        return None
+    try:
+        with releases._directory(runtime) as root, releases._state_folder(root) as source:
+            with releases._directory(source.path / 'witnesses', 0o700) as folder:
+                fd = releases._owned_file(folder.path / (trusted_digest + '.json'), releases.FILE_READ, 0o400)
+                with os.fdopen(fd, 'rb') as stream:
+                    raw = stream.read(forms.METADATA_LIMIT + 1)
+        if len(raw) > forms.METADATA_LIMIT or hashlib.sha256(raw).hexdigest() != trusted_digest:
+            return None
+        item = forms.Observation(**json.loads(raw)['observation'])
+        if (item.name == case.name and item.source == forms.WITNESS and witness_bytes(item) == raw
+                and forms.difference(case, item, artifact) is None):
+            return item
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, releases.Held):
+        pass
+    return None
+
+
+def observe_sweep(timer, clock):
+    from ..unit_hold import timer_observation
+
+    before = clock()
+    active, remaining = timer_observation(timer)
+    return Sweep(active, None if remaining is None else before + remaining)
+
+
+def _saved_message(folder, label, store, to, body):
+    from ..post import Message, SHIP
+
+    name = f'hold-{label}.json'
+    path = folder.path / name
+    if not os.path.lexists(path):
+        message = store.prepare('report', SHIP, to, body)
+        _publish(folder, name, message.to_json().encode('utf-8'))
+    fd = releases._owned_file(path, releases.FILE_READ, 0o400)
+    with os.fdopen(fd, 'rb') as stream:
+        raw = stream.read(forms.METADATA_LIMIT + 1)
+    if len(raw) > forms.METADATA_LIMIT:
+        raise ValueError('notification exceeds its bound')
+    return Message.from_json(raw.decode('utf-8'))
+
+
+def report_hold(ship, digest, result):
+    """Retain a post identity before publishing it, including across process death."""
+    from .. import post
+
+    allowed_stages = {*Step, 'prior evidence', 'preflight', 'private preparation', 'evidence', 'storage'}
+    if result.stage not in allowed_stages:
+        return
+    config = ship.release_qualification
+    path = forms.location(ship.runtime, digest)
+    with releases._directory(path, 0o700) as folder:
+        if os.path.lexists(folder.path / 'holds-posted'):
+            return
+        lock = releases._owned_file(folder.path / 'holds.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if os.path.lexists(folder.path / 'holds-posted'):
+                return
+            store = post.Store(ship.runtime)
+            # Reconstruct safe detail from the contract. Native text and paths never leave the attempt.
+            names = [name for name in forms.BY_NAME if any(line.startswith(name + ':') for line in result.details)]
+            reason = next((line for line in result.details if line in SAFE_STOPS), None)
+            details = f' The reason was {reason}.' if reason else ''
+            if names:
+                details += f' Evidence is still needed for {", ".join(names)}.'
+            for label, recipient in (('captain', config.captain), ('desk', config.desk)):
+                body = f'The staged release qualification stopped at {result.stage}.{details}'
+                message = _saved_message(folder, label, store, recipient, body)
+                if not post.post_dir.exists(store.dir / (message.id + '.json')):
+                    store.write(message)
+                elif store.get(message.id) != message:
+                    raise ValueError('notification identity differs')
+            _publish(folder, 'holds-posted', b'complete\n')
+        finally:
+            os.close(lock)
+
+
+def run_pending(ship, *, clock=time.time):
+    """Normal entry. Staging owns discovery while qualification only reads a good receipt."""
+    config = getattr(ship, 'release_qualification', None)
+    if config is None:
+        return None
+    candidate = releases.staged_candidate(ship.runtime)
+    if candidate is None:
+        return None
+    saved = saved_result(ship.runtime, candidate.sha256)
+    if saved is None:
+        from .claude_qualification_seat import open_collector
+
+        sweep = lambda: observe_sweep(config.sweep_timer, clock)
+        result = qualify(ship, digest=candidate.sha256, sweep=sweep, clock=clock,
+                         transport=lambda candidate, executable: open_collector(ship, candidate, executable),
+                         prior=config.witnesses)
+        saved = saved_result(ship.runtime, candidate.sha256)
+    else:
+        result = saved
+    if saved is not None and saved.state == 'claimed':
+        saved = _settle_interrupted(ship.runtime, candidate.sha256) or saved
+        if saved.state == 'held':
+            result = saved
+    if saved is not None and saved.state == 'held':
+        report_hold(ship, candidate.sha256, saved)
+    return result
+
+
+def _settle_interrupted(runtime, digest):
+    path = forms.location(runtime, digest)
+    lock = releases._owned_file(path.parent / 'attempt.lock', os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        result = saved_result(runtime, digest)
+        if result is None or result.state != 'claimed':
+            return result
+        with releases._directory(path, 0o700) as folder:
+            return _terminal(folder, Result('held', 'evidence', ('qualification interrupted',)))
+    finally:
+        os.close(lock)
+
+
+class Schedule:
+    """Only the enabled ship's background worker reads the staged receipt and timer."""
+
+    def __init__(self):
+        self.worker = None
+        self.due = 0.0
+
+    def tick(self, ship):
+        if not getattr(ship, 'release_qualification', None) or time.monotonic() < self.due:
+            return
+        if self.worker is not None and self.worker.is_alive():
+            return
+        self.worker = threading.Thread(target=self.work, args=(ship,), name='release-qualification', daemon=True)
+        self.worker.start()
+
+    def work(self, ship):
+        try:
+            run_pending(ship)
+        except (OSError, ValueError, ShipError, releases.Held):
+            pass  # the status reading can show the hold; retry only discovery of work or posting, never a claimed action
+        finally:
+            self.due = time.monotonic() + 30

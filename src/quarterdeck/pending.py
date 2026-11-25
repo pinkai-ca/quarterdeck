@@ -248,11 +248,18 @@ class Proof:
                 return
             self.save(phase=result, **({"screen_queue": False} if holds_screen_queue(self.data) else {}))
 
-    def _record_receipt(self, record: str | Path | None) -> str | None:
+    def _record_receipt(self, record: str | Path | None, seat=None) -> str | None:
         if not record:
             return None
         try:
-            return input_receipt.confirmed(self.data["identity"]["harness"], Path(record), self.data["payload"],
+            name = self.data["identity"]["harness"]
+            reader = name
+            from .harness.admission_keys import receipt_reader, reference
+
+            if (reference(getattr(seat, 'ship', None)) is not None
+                    and getattr(adapter := getattr(seat, 'harness', None), 'name', None) == name):
+                reader = receipt_reader(seat, adapter, Path(record), same_launch=self.same_launch(seat))
+            return input_receipt.confirmed(reader, Path(record), self.data["payload"],
                                            datetime.fromisoformat(self.data["since"]))
         except OSError:
             return None  # unreadable evidence never becomes success
@@ -265,7 +272,7 @@ class Proof:
             if joined:
                 self.save(record=str(joined))
                 record = str(joined)
-        result = self._record_receipt(record)
+        result = self._record_receipt(record, seat)
         if result and self.data.get("screen_queue") and not holds_screen_queue(self.data):
             self.save(screen_queue=False)
         return result
@@ -289,7 +296,7 @@ class Proof:
             policy = self.screen_queue_policy()
             if self.same_launch(seat):
                 record = self.data["record"] or seat.lookup_record()
-                if self._record_receipt(record) == "delivered" and self.same_launch(seat):
+                if self._record_receipt(record, seat) == "delivered" and self.same_launch(seat):
                     return None
                 if self.native_queue_visible(seat, screen, policy):
                     return ("queued on screen; waiting for record confirmation", "record confirmation", True)

@@ -1,0 +1,878 @@
+"""Synthetic staged releases and private transport, with no native process or account."""
+
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+from pathlib import Path
+import shutil
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import check, harness, post, provenance, seat, ship, trusted_files, unit_hold, watch
+from quarterdeck.door import Delivery, Door
+from quarterdeck.service import Service
+from quarterdeck.harness import admission_keys, claude_admission as forms
+from quarterdeck.harness import claude_qualification as qualification
+from quarterdeck.harness import claude_release as release
+from quarterdeck.harness.claude import ClaudeHarness
+from quarterdeck.harness import claude_qualification_evidence as native
+from quarterdeck.harness import claude_qualification_seat as collector
+from quarterdeck.harness import claude_qualification_hook as tool_hook
+from tests.contract.test_claude_2331_background import agent_notice
+from tests.unit.test_claude_data_flow_metadata import remote_control_startup
+from tests.unit.test_claude_streaming import overload_error
+from tests.unit.test_compactions_incremental import candidate_boundary
+from tests.unit.test_ledger_pass_boundaries import world as accounting_world
+from tests.unit.test_spent_only_walls import terminal_refusal_rows
+
+
+CANDIDATE_VERSION = '2.1.999'
+EVIDENCE_STATE = 'qualified as evidence'
+EVIDENCE_DETAIL = (
+    'not eligible: runtime support missing for remote-resume, remote-wake, bash-restart, busy-watch, own-watch, '
+    'background-stop, child, model, effort, reactive-compact, terminal-overload, usage-refusal, '
+    'accounting and attribution interpretation'
+)
+EVIDENCE_NOTICE = f'claude release qualification {EVIDENCE_STATE}; {EVIDENCE_DETAIL}'
+
+
+@pytest.fixture
+def world(tmp_path):
+    folder = tmp_path / 'origin'
+    runtime = folder / 'runtime'
+    programs = runtime / 'programs'
+    programs.mkdir(mode=0o700, parents=True)
+    baseline = programs / 'claude-2.1.317'
+    baseline.write_bytes(b'ordinary baseline fixture')
+    baseline.chmod(0o500)
+    pin = ship.ProgramPin(forms.PROGRAM, baseline, sha256(baseline.read_bytes()).hexdigest())
+    body = b'new staged fixture that is never executable code'
+    candidate = release.Candidate(CANDIDATE_VERSION, 'linux-x64', sha256(body).hexdigest(), len(body), 'c' * 64)
+    staged = folder / candidate.path
+    staged.parent.mkdir(mode=0o700)
+    staged.write_bytes(body)
+    staged.chmod(0o500)
+    staged.parent.chmod(0o500)
+    with release._directory(runtime) as root, release._state_folder(root, create=True) as source:
+        release._write_state(source, release.State(result='staged', version=candidate.version, pending=candidate.receipt()))
+        # As discovery leaves it: its poll lock beside the saved state (status reads both).
+        os.close(release._owned_file(source.path / 'poll.lock', os.O_RDWR | os.O_CREAT, 0o600))
+    origin = SimpleNamespace(name='origin', folder=folder, runtime=runtime, program_pins={forms.PROGRAM: pin},
+                             release_sources=(forms.PROGRAM,))
+    return SimpleNamespace(origin=origin, pin=pin, candidate=candidate, staged=staged, body=body,
+                           folder=forms.location(runtime, candidate.sha256), now=1000, sweep=qualification.Sweep(False, 4000))
+
+
+
+AT = datetime(2031, 3, 1, tzinfo=timezone.utc)
+SESSION = 'session'
+READY = '────────────\n❯ \n────────────\n'
+WORKING = READY + '✽ Working… (1s)\nctrl+x ctrl+s to send now'
+OPERATOR = ['/synthetic/bin/claude', '/synthetic/claude-2.1.317', '2.1.317']
+DIRECT = {
+    'baseline-pin', 'baseline-ready', 'baseline-turn', 'candidate-pin', 'candidate-ready', 'mixed-resume',
+    'wrapped-paste', 'root-turn', 'working-queue', 'queue-settlement', 'bash-timed', 'manual-compact',
+    'remote-cleanup', 'operator-program',
+}
+
+
+def moment(second):
+    return (AT + timedelta(seconds=second)).isoformat()
+
+
+def launch(world, baseline):
+    return dict(pane='%1' if baseline else '%2', pid=100 if baseline else 101, at=moment(0 if baseline else 10),
+                version='2.1.317' if baseline else world.candidate.version,
+                sha256=world.pin.sha256 if baseline else world.candidate.sha256,
+                remote='qd-release-check-aabbccdd', resume=None if baseline else SESSION)
+
+
+def row(kind, second, uid, parent=None, **values):
+    return dict(type=kind, timestamp=moment(second), uuid=uid, parentUuid=parent, isSidechain=False, sessionId=SESSION,
+                version='2.1.317' if second < 10 else CANDIDATE_VERSION, **values)
+
+
+def root(second, uid, text, parent=None):
+    return row('user', second, uid, parent, message={'role': 'user', 'content': text})
+
+
+def response(second, uid, parent, **content):
+    return row('assistant', second, uid, parent,
+               message={'role': 'assistant', 'model': 'synthetic-model', 'usage': {'input_tokens': 1, 'output_tokens': 2},
+                        'content': [{'type': 'text', 'text': 'Synthetic reply'}], **content})
+
+
+def end(second, uid, parent):
+    return row('system', second, uid, parent, subtype='turn_duration', durationMs=1000)
+
+
+def jsonl(rows):
+    return ''.join(json.dumps(item, ensure_ascii=False) + '\n' for item in rows)
+
+
+def old_rows():
+    return [root(1, 'old', native.BASELINE), response(2, 'old-reply', 'old'), end(3, 'old-end', 'old-reply')]
+
+
+def wrapped_root():
+    from tests.unit.test_claude_331_paste_receipt import wrapped
+
+    value = root(11, 'wrapped', wrapped(native.WRAPPED_NATIVE), 'old-end')
+    return value | dict(origin={'kind': 'human'}, promptId='wrapped-prompt', turnPromptId='wrapped-prompt',
+                        promptSource='typed', turnOrigin='human')
+
+
+def foreground_start():
+    return response(12, 'foreground', 'wrapped', content=[
+        {'type': 'tool_use', 'name': 'Bash', 'id': 'foreground-tool', 'input': {'command': native.FOREGROUND}},
+    ])
+
+
+def foreground_end():
+    return row('user', 14, 'foreground-result', 'foreground', message={'role': 'user', 'content': [
+        {'type': 'tool_result', 'tool_use_id': 'foreground-tool', 'content': 'ok'},
+    ]})
+
+
+def queue_row(second, operation, **values):
+    return dict(type='queue-operation', operation=operation, timestamp=moment(second), sessionId=SESSION, **values)
+
+
+def candidate_rows():
+    return [wrapped_root(), foreground_start(), queue_row(13, 'enqueue', content=native.QUEUE),
+            foreground_end(), response(15, 'wrapped-reply', 'foreground-result'),
+            end(16, 'wrapped-end', 'wrapped-reply'), queue_row(17, 'dequeue'),
+            root(18, 'queued', native.QUEUE, 'wrapped-reply'), response(19, 'queued-reply', 'queued'),
+            end(20, 'queued-end', 'queued-reply'),
+            row('system', 21, 'compact', subtype='compact_boundary', content='Conversation compacted',
+                compactMetadata={'trigger': 'manual'}, logicalParentUuid='queued-reply'),
+            root(22, 'summary', 'summary', 'compact') | {'isCompactSummary': True}]
+
+
+def fields(world, case):
+    baseline = case.step in forms.BASELINE_STEPS
+    seen = launch(world, baseline)
+    name = case.name
+    data = dict(launch=seen, session=SESSION, record=jsonl(old_rows() + ([] if baseline else candidate_rows())))
+    if name == 'operator-program':
+        return dict(operator=[OPERATOR, OPERATOR])
+    if name.endswith('-pin'):
+        return dict(launch=seen)
+    if name == 'remote-cleanup':
+        return dict(launch=seen, closed=dict(pane=seen['pane'], pid=seen['pid'], remote=seen['remote'], server_removed=True))
+    if name.endswith('-ready') or name == 'working-queue':
+        data['frame'] = dict(pane=seen['pane'], pid=seen['pid'], width=120, height=50,
+                             text=WORKING if name == 'working-queue' else READY)
+    if name == 'mixed-resume':
+        prefix = jsonl(old_rows()).encode()
+        data['prefix'] = dict(length=len(prefix), sha256=sha256(prefix).hexdigest(), version='2.1.317')
+    if name in native.WRAPPED_CASES:
+        prefix = jsonl(old_rows()).encode()
+        data['submission'] = dict(length=len(prefix), sha256=sha256(prefix).hexdigest())
+    return data
+
+
+def capture(world, case):
+    raw = forms.canonical(fields(world, case))
+    seen = launch(world, case.step in forms.BASELINE_STEPS)
+    return qualification.Capture(forms.Observation(case.name, seen['version'], seen['sha256'], forms.NATIVE, case.form,
+                                                    sha256(raw).hexdigest()), raw)
+
+
+def witnesses(world, names):
+    folder = world.origin.runtime / 'program-releases' / forms.PROGRAM / 'witnesses'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    result = {}
+    for name in names:
+        case = forms.BY_NAME[name]
+        item = replace(capture(world, case).observation, source=forms.WITNESS)
+        raw = qualification.witness_bytes(item)
+        digest = sha256(raw).hexdigest()
+        path = folder / (digest + '.json')
+        if not path.exists():
+            path.write_bytes(raw)
+            path.chmod(0o400)
+        result[name] = digest
+    return result
+
+
+class Transport:
+    def __init__(self, world, *, before=None, modify=None, prior=()):
+        self.world = world
+        self.before = before
+        self.modify = modify
+        self.prior = set(prior)
+        self.opened = 0
+        self.closed = 0
+        self.tickets = []
+        self.submissions = []
+
+    @contextmanager
+    def open(self, candidate, executable):
+        assert candidate == self.world.candidate
+        assert executable.read() == self.world.body
+        self.opened += 1
+        try:
+            yield self
+        finally:
+            self.closed += 1
+
+    def measure(self, ticket):
+        self.tickets.append(ticket)
+        if self.before:
+            self.before(ticket)
+        if ticket.baseline_inputs or ticket.candidate_inputs:
+            # The current slot must be on disk before even the first action.
+            index = list(forms.Step).index(ticket.step)
+            path = self.world.folder / f'{index:02d}.json'
+            assert json.loads(path.read_bytes())['stage'] == ticket.step
+            ticket.input(lambda: self.submissions.append(ticket.step))
+        for case in forms.CASES:
+            if case.step == ticket.step and case.name in DIRECT and case.name not in self.prior:
+                found = capture(self.world, case)
+                if self.modify:
+                    found = self.modify(found)
+                if found is not None:
+                    yield found
+
+
+def run(world, transport=None, **options):
+    transport = transport or Transport(world)
+    options.setdefault('prior', witnesses(world, forms.BY_NAME.keys() - DIRECT))
+    return qualification.qualify(world.origin, digest=world.candidate.sha256, clock=lambda: world.now,
+                                 sweep=lambda: world.sweep, transport=transport.open, **options)
+
+
+def test_staged_digest_has_one_durable_attempt_and_one_baseline_four_candidate_one_child(world):
+    transport = Transport(world)
+    first = run(world, transport)
+    assert first.state == EVIDENCE_STATE
+    assert (transport.opened, transport.closed) == (1, 1)
+    assert transport.submissions == list(qualification.COSTS)
+    reserved = [json.loads(path.read_bytes()) for path in sorted(world.folder.glob('0*.json'))]
+    assert [sum(item[field] for item in reserved) for field in ('baseline_inputs', 'candidate_inputs', 'children')] == [1, 4, 1]
+    assert qualification.saved_result(world.origin.runtime, world.candidate.sha256) == first
+    result_path = world.folder / 'result.json'
+    result_path.unlink()
+    assert qualification.saved_result(world.origin.runtime, world.candidate.sha256) == first
+    assert release.status(world.origin) == ([], [EVIDENCE_NOTICE])
+    assert native.BASELINE.encode() not in (world.folder / 'admission.json').read_bytes()
+
+    # Interpret a receipt from the earlier format as evidence without rewriting it.
+    legacy = forms.canonical(dict(state='admitted', stage='complete', details=[], admission=first.admission))
+    result_path.write_bytes(legacy)
+    result_path.chmod(0o400)
+    assert qualification.saved_result(world.origin.runtime, world.candidate.sha256) == first
+    assert release.status(world.origin) == ([], [EVIDENCE_NOTICE])
+    assert result_path.read_bytes() == legacy
+
+    again = Transport(world)
+    assert run(world, again).state == 'already attempted'
+    assert again.opened == 0 and again.submissions == []
+
+
+@pytest.mark.parametrize('step', [forms.Step.BASELINE_START, forms.Step.BASELINE_INPUT])
+def test_a_reserved_ticket_cannot_submit_twice_or_submit_under_zero_budget(world, step):
+    def twice(ticket):
+        if ticket.step == step:
+            ticket.input(lambda: None)
+
+    result = run(world, Transport(world, before=twice))
+    assert (result.state, result.stage, result.details[0]) == (
+        'held', step, 'input or child budget exhausted')
+
+
+@pytest.mark.parametrize('reading', [
+    None, qualification.Sweep(True, 9999), qualification.Sweep(False, 1300), qualification.Sweep(False, 999),
+])
+def test_unavailable_running_or_imminent_sweep_defers_without_claim(world, reading):
+    world.sweep = reading
+    transport = Transport(world)
+    assert run(world, transport).state == 'deferred'
+    assert not world.folder.exists() and transport.opened == 0
+    world.sweep = qualification.Sweep(False, 1301)
+    assert run(world, transport).state == EVIDENCE_STATE
+
+
+def test_sweep_crossing_blocks_input_after_the_stage_reservation(world):
+    def sweep_became_due(ticket):
+        if ticket.step == forms.Step.BASELINE_INPUT:
+            world.now = world.sweep.next_due - 300
+
+    transport = Transport(world, before=sweep_became_due)
+    result = run(world, transport)
+    assert result.state == 'held'
+    assert result.stage == forms.Step.BASELINE_INPUT
+    assert result.details[0] == 'old sweep is due within five minutes'
+    assert transport.submissions == [] and transport.closed == 1
+    assert run(world).state == 'already attempted'
+
+
+@pytest.mark.parametrize('reason', qualification.ABORTS)
+def test_sign_in_launch_failure_or_unknown_question_stops_immediately(world, reason):
+    def stop(ticket):
+        if ticket.step == forms.Step.CANDIDATE_RESUME:
+            raise qualification.Stop(reason)
+
+    transport = Transport(world, before=stop)
+    result = run(world, transport)
+    assert result.state == 'held'
+    assert result.stage == forms.Step.CANDIDATE_RESUME
+    assert result.details[0] == reason
+    assert transport.submissions == [forms.Step.BASELINE_INPUT]
+    assert transport.closed == 1
+    assert not (world.folder / 'admission.json').exists()
+    assert run(world).state == 'already attempted'
+    assert release.status(world.origin)[0] == ['claude release qualification held at candidate resume']
+
+
+def test_interrupted_claim_prevents_a_retry_after_process_restart(world):
+    def interrupt(ticket):
+        if ticket.step == forms.Step.BASELINE_INPUT:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run(world, Transport(world, before=interrupt))
+    assert qualification.saved_result(world.origin.runtime, world.candidate.sha256).state == 'claimed'
+    assert run(world).state == 'already attempted'
+
+
+@pytest.mark.parametrize(('edit', 'detail'), [
+    (lambda item: None, 'missing observation'),
+    (lambda item: replace(item, observation=replace(item.observation, sha256='a' * 64)), 'identity differs'),
+    (lambda item: replace(item, observation=replace(item.observation, form='unmeasured')), 'form differs'),
+    (lambda item: replace(item, evidence=b'not the captured bytes'), 'bytes do not match'),
+    (lambda item: replace(item, observation=replace(item.observation, evidence=sha256(b'wrong native evidence').hexdigest()),
+                          evidence=b'wrong native evidence'), 'native evidence differs'),
+])
+def test_incomplete_or_mismatched_evidence_names_the_case(world, edit, detail):
+    def modify(item):
+        return edit(item) if item.observation.name == 'bash-timed' else item
+
+    result = run(world, Transport(world, modify=modify))
+    assert result.state == 'held'
+    assert any(line.startswith('bash-timed:') and detail in line for line in result.details)
+    assert not (world.folder / 'admission.json').exists()
+
+
+
+
+@pytest.mark.parametrize('case_name', ['candidate-ready', 'wrapped-paste', 'mixed-resume'])
+def test_rehashed_native_shape_still_needs_exact_bytes_and_join(world, case_name):
+    def alter(item):
+        if item.observation.name != case_name:
+            return item
+        payload = json.loads(item.evidence)
+        if case_name == 'candidate-ready':
+            payload['frame']['pid'] += 1
+        elif case_name == 'wrapped-paste':
+            payload['record'] = payload['record'].replace('TAB-LED LINE', 'DIFFERENT LINE')
+        else:
+            payload['prefix']['sha256'] = '0' * 64
+        raw = forms.canonical(payload)
+        return replace(item, evidence=raw, observation=replace(item.observation, evidence=sha256(raw).hexdigest()))
+
+    result = run(world, Transport(world, modify=alter))
+    assert result.state == 'held'
+    assert result.details[0].startswith(f'{case_name}: native evidence differs')
+
+
+def test_candidate_compaction_requires_the_measured_reactive_shape(world):
+    case = forms.BY_NAME['reactive-compact']
+    artifact = forms.Artifact(world.candidate.version, world.candidate.sha256)
+    data = fields(world, case)
+    rows = candidate_rows()[:-2]
+    boundary = row('system', 21, 'auto', subtype='compact_boundary', logicalParentUuid='queued-reply')
+    history = SimpleNamespace(rows=rows, compact=lambda: rows.append(boundary))
+    candidate_boundary(history, 'auto')['version'] = world.candidate.version
+    rows.append(root(22, 'synthetic-summary', 'summary', 'auto') | {'isCompactSummary': True})
+    data['record'] = jsonl(rows)
+    assert native.matches(case, artifact, forms.canonical(data))
+    boundary['compactMetadata']['trigger'] = 'manual'
+    assert not native.matches(case, artifact, forms.canonical(data | {'record': jsonl(rows)}))
+
+
+def test_candidate_remote_resume_requires_the_measured_bridge_shape(world):
+    case = forms.BY_NAME['remote-resume']
+    artifact = forms.Artifact(world.candidate.version, world.candidate.sha256)
+    data = fields(world, case)
+    pointer, status, snapshot = remote_control_startup(SESSION)[-3:]
+    status.update(version=world.candidate.version, timestamp=moment(11))
+    data['remote'] = dict(sessionId=SESSION, bridgeSessionId=pointer['bridgeSessionId'], pid=data['launch']['pid'])
+    data['record'] = jsonl([*old_rows(), pointer, status, snapshot])
+    assert native.matches(case, artifact, forms.canonical(data))
+    status['version'] = '2.1.331'
+    assert not native.matches(case, artifact, forms.canonical(data | {'record': jsonl([pointer, status, snapshot])}))
+
+
+def test_candidate_child_requires_the_measured_completion_notice(world):
+    case = forms.BY_NAME['child']
+    artifact = forms.Artifact(world.candidate.version, world.candidate.sha256)
+    data = fields(world, case)
+    child, output, call = 'child-id', '/synthetic/child', 'agent-call'
+    notice = dict(agent_notice(0, task=child, output=output)[-1], timestamp=moment(26),
+                  sessionId=SESSION, version=world.candidate.version)
+    rows = [root(21, 'task', native.TASK), response(22, 'call', 'task', content=[
+        dict(type='tool_use', name='Agent', id=call, input={'prompt': 'Reply QD-CHILD without tools.'}),
+    ]), row('user', 23, 'mirror', 'call', message=dict(role='user', content=[
+        dict(type='tool_result', tool_use_id=call, content='started'),
+    ]), toolUseResult=dict(agentId=child, outputFile=output, isAsync=True, status='async_launched')), notice]
+    ending = dict(response(24, 'child-end', None, stop_reason='end_turn'), isSidechain=True, agentId=child)
+    data['child'] = dict(name=f'agent-{child}.jsonl', record=jsonl([ending]))
+    data['record'] = jsonl(rows)
+    assert native.matches(case, artifact, forms.canonical(data))
+    notice['rowSource'] = 'unknown'
+    assert not native.matches(case, artifact, forms.canonical(data | {'record': jsonl(rows)}))
+
+
+@pytest.mark.parametrize('name', ['terminal-overload', 'usage-refusal'])
+def test_candidate_terminal_evidence_requires_bound_native_ancestry(world, name):
+    case = forms.BY_NAME[name]
+    artifact = forms.Artifact(world.candidate.version, world.candidate.sha256)
+    data = fields(world, case)
+    if name == 'terminal-overload':
+        rows = [root(11, 'input', 'Synthetic task.'), dict(overload_error(), timestamp=moment(12), sessionId=SESSION)]
+    else:
+        at = AT + timedelta(seconds=12)
+        rows = terminal_refusal_rows(at=at, reset=at + timedelta(hours=1), session=SESSION)
+    for entry in rows:
+        entry['version'] = world.candidate.version
+    data['record'] = jsonl(rows)
+    assert native.matches(case, artifact, forms.canonical(data))
+    rows[-1]['parentUuid'] = 'unjoined'
+    assert not native.matches(case, artifact, forms.canonical(data | {'record': jsonl(rows)}))
+
+
+def test_authenticated_prior_evidence_can_save_inputs(world):
+    task = {case.name for case in forms.CASES if case.step == forms.Step.CANDIDATE_TASK}
+    proof = witnesses(world, (forms.BY_NAME.keys() - DIRECT) | task)
+    transport = Transport(world, prior=proof)
+    assert run(world, transport, prior=proof).state == EVIDENCE_STATE
+    assert forms.Step.CANDIDATE_TASK not in transport.submissions
+
+
+def test_prior_receipt_must_match_declared_digest_case_and_artifact(world):
+    proof = witnesses(world, {'busy-watch'})
+    digest, = proof.values()
+    folder = world.origin.runtime / 'program-releases' / forms.PROGRAM / 'witnesses'
+    case = forms.BY_NAME['busy-watch']
+    artifact = forms.Artifact(world.candidate.version, world.candidate.sha256)
+    assert qualification.read_witness(world.origin.runtime, case, artifact, digest).name == case.name
+    assert qualification.read_witness(world.origin.runtime, forms.BY_NAME['own-watch'], artifact, digest) is None
+    assert qualification.read_witness(world.origin.runtime, case, replace(artifact, sha256='0' * 64), digest) is None
+    path = folder / (digest + '.json')
+    path.chmod(0o600)
+    path.write_bytes(path.read_bytes() + b' ')
+    path.chmod(0o400)
+    assert run(world, prior=proof).details[0].startswith('busy-watch: same-digest witness receipt')
+
+
+def test_a_held_publisher_pointer_or_altered_binary_cannot_start(world):
+    state_file = world.origin.runtime / 'program-releases' / forms.PROGRAM / 'state.json'
+    original = state_file.read_bytes()
+    state = json.loads(original)
+    state['result'] = 'held'
+    state_file.write_text(json.dumps(state))
+    transport = Transport(world)
+    assert run(world, transport).stage == 'preflight'
+    state_file.write_bytes(original)
+    world.staged.chmod(0o700)
+    world.staged.write_bytes(b'x' * len(world.body))
+    world.staged.chmod(0o500)
+    assert run(world, transport).stage == 'storage'
+    assert transport.opened == 0 and not (world.folder / 'started.json').exists()
+
+
+def test_admission_snapshot_survives_pruning_and_changes_only_claude_keys(world):
+    result = run(world)
+    admission = forms.read(world.origin.runtime, world.candidate.sha256, result.admission)
+    world.staged.parent.chmod(0o700)
+    shutil.rmtree(world.staged.parent)
+    origin = SimpleNamespace(runtime=world.origin.runtime, program_pins={
+        forms.PROGRAM: ship.ProgramPin(forms.PROGRAM, world.pin.path.parent / f'claude-{world.candidate.version}',
+                                      world.candidate.sha256, admission_sha256=result.admission),
+    })
+    selected = admission_keys.snapshot(origin)
+    assert selected == (world.candidate.sha256, admission.identity)
+    for stamps in (admission_keys.readers, admission_keys.attributions):
+        old, new = stamps(None), stamps(selected)
+        assert {name for name in old if old[name] != new[name]} == {forms.PROGRAM}
+    assert admission.form('wrapped-paste', version=world.candidate.version,
+                          launch_digest=world.candidate.sha256) == forms.BY_NAME['wrapped-paste'].form
+    assert admission.form('wrapped-paste', version='2.1.317', launch_digest=world.candidate.sha256) is None
+    assert admission.form('wrapped-paste', version=world.candidate.version, launch_digest=None) is None
+    assert admission.form('wrapped-paste', version=None, launch_digest=world.pin.sha256) is None
+    assert admission.form('queue-normalized-paste', version=world.candidate.version,
+                          launch_digest=world.candidate.sha256) is None
+
+    admission_file = world.folder / 'admission.json'
+    admission_file.chmod(0o600)
+    admission_file.write_bytes(admission_file.read_bytes() + b' ')
+    admission_file.chmod(0o400)
+    assert forms.read(origin.runtime, world.candidate.sha256, result.admission) is None
+    assert admission_keys.snapshot(origin) != selected
+
+
+def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(world, tmp_path, monkeypatch):
+    configuration = tmp_path / 'empty-subscription-config'
+    configuration.mkdir()
+    origin = ship.Ship(world.origin.folder, 'origin', 'operator', world.origin.folder, {
+        'subscription': ship.Pool('subscription', 'anthropic', config_dir=configuration),
+        'paid-key': ship.Pool('paid-key', 'anthropic', api_key='synthetic-key-reference'),
+    }, {}, {}, program_pins=world.origin.program_pins)
+    selected = []
+    lifecycle = []
+
+    def choose_pool(origin, adapter):
+        assert isinstance(adapter, ClaudeHarness) and set(origin.pools) == {'subscription'}
+        return origin.pools['subscription'], None
+
+    private = SimpleNamespace(_private=True, _owned=object(), _closed=False)
+
+    @contextmanager
+    def temporary(copied, tmux, spec, orders, purpose):
+        assert tmux is private and spec.remote_control and spec.pools == ('subscription',)
+        assert copied.folder != origin.folder and copied.workspace.is_relative_to(copied.folder)
+        assert copied.program_pins[forms.PROGRAM].verified().read_bytes() == world.pin.path.read_bytes()
+        assert orders == [] and purpose == 'release qualification'
+        def up(*, resume):
+            lifecycle.append(('up', resume))
+
+        yield SimpleNamespace(ship=copied, tmux=tmux, spec=spec, name=spec.name, up=up, first_message=lambda: (None, []),
+                              record=lambda: tmp_path / 'joined.jsonl')
+
+    def resumed(copied, spec, tmux):
+        assert tmux is private
+        assert copied.program_pins[forms.PROGRAM].sha256 == world.candidate.sha256
+        assert ship.load(copied.folder).program_pins == copied.program_pins
+        return SimpleNamespace(name=spec.name, restart=lambda: lifecycle.append(('restart', spec.name)),
+                               harness=SimpleNamespace(session_id=lambda path: SESSION),
+                               first_message=lambda **options: (None, []))
+
+    monkeypatch.setattr(check, 'check_pool', choose_pool)
+    monkeypatch.setattr(seat, 'temporary_seat', temporary)
+    class Resumed(seat.Seat):  # launched() reads through the class name: a stand-in keeps the real class's methods
+        def __new__(cls, *args):
+            return resumed(*args)
+    monkeypatch.setattr(seat, 'Seat', Resumed)
+    with release.verified_executable(origin.runtime, world.candidate) as stream:
+        with qualification.private_seat(origin, world.candidate, stream, tmux=private, folder=tmp_path / 'disposable') as private_seat:
+            pin = private_seat.candidate_pin
+            selected.append(pin)
+            assert private_seat.baseline.name.startswith('release-check-') and pin.verified().read_bytes() == world.body
+            assert private_seat.start().name == private_seat.resume().name
+    assert len(selected) == 1 and lifecycle[0] == ('up', False) and lifecycle[1][0] == 'restart'
+
+
+
+def test_configured_admission_rereads_only_claude_records_and_attribution_evidence(world, tmp_path, monkeypatch):
+    result = run(world)
+    w = accounting_world(tmp_path / 'accounting', monkeypatch, records=('first', 'second'))
+    first, second = w.paths
+    w.owned[second] = replace(w.owned[second], name=forms.PROGRAM)
+    registry = w.seat.trusted / 'record-readers.jsonl'
+    rows = [json.loads(line) for line in registry.read_text().splitlines()]
+    registry.write_text(''.join(json.dumps(dict(row, harness=forms.PROGRAM if row['record'] == str(second) else 'fake'))
+                                + '\n' for row in rows))
+    native_get = harness.get
+    monkeypatch.setattr(harness, 'get', lambda name: w.seat.harness if name == forms.PROGRAM else native_get(name))
+    w.svc.account_records()
+    assert w.reads == [first, second]
+    prior_inputs = sorted(w.input_reads)
+    shutil.copytree(world.origin.runtime / 'program-releases', w.svc.runtime / 'program-releases')
+    w.svc.ship = SimpleNamespace(runtime=w.svc.runtime, program_pins={
+        forms.PROGRAM: ship.ProgramPin(forms.PROGRAM, w.svc.runtime / 'programs' / 'claude-qualified',
+                                      world.candidate.sha256, admission_sha256=result.admission),
+    })
+    w.svc.account_records()
+    assert w.reads == [first, second, second]
+    assert sorted(w.input_reads) == sorted([*prior_inputs, second])
+
+
+@pytest.mark.parametrize('missing', [None, 'wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode',
+                                     'manual-compact'])
+def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_posts_one_hold(
+        world, tmp_path, monkeypatch, missing):
+    folder = world.origin.folder
+    conf = tmp_path / 'empty-pool'
+    conf.mkdir()
+    receipts = witnesses(world, forms.BY_NAME.keys() - DIRECT)
+    declaration = ''
+    for table, values in (
+        ('ship', {'name': 'origin', 'workspace': str(folder)}),
+        ('pools.subscription', {'provider': 'anthropic', 'config_dir': str(conf)}),
+        ('programs.claude', {'path': str(world.pin.path.relative_to(folder)), 'sha256': world.pin.sha256}),
+        ('release_qualification', {'sweep_timer': 'harness-sweep.timer', 'captain': 'captain', 'desk': 'desk'}),
+        ('release_qualification.witnesses', receipts),
+        ('sessions.crew', {'title': 'Crew'}),
+        ('seats.captain', {'harness': 'claude', 'session': 'crew', 'pool': ['subscription']}),
+        ('seats.desk', {'harness': 'claude', 'session': 'crew', 'pool': ['subscription']}),
+    ):
+        for key, value in values.items():
+            declaration = ship.edit(declaration, table, key, value)
+    (folder / 'ship.toml').write_text(declaration)
+    origin = ship.load(folder)
+    assert not origin.release_sources
+    assert qualification.run_pending(replace(origin, release_qualification=None)) is None
+
+    state = SimpleNamespace(due=299, active='inactive', submits=[], cleaned=0, already_released=False,
+                            elapsed=0, pending_append=None, fresh_appended=False)
+    private = SimpleNamespace(_private=True, _owned=object(), _closed=False)
+
+    def close():
+        private._closed = True
+        state.cleaned += 1
+        return True
+
+    private.close = close
+
+    def geometry(*words):
+        assert words[:2] == ('set-option', '-t') and words[2].startswith('=qd-release-check-')
+        assert words[3:] == ('default-size', '120x50')
+
+    private.run = geometry
+    monkeypatch.setattr(collector.Tmux, 'private', lambda path: private)
+    monkeypatch.setattr(collector, 'operator_program', lambda: OPERATOR)
+    monkeypatch.setattr(collector, 'TAKE_SECONDS', 2)
+    monkeypatch.setattr(unit_hold, '_show', lambda name, *_:
+                        {'ActiveState': 'active', 'SubState': 'waiting', 'Unit': 'harness-sweep.service', 'WakeSystem': 'no'}
+                        if name.endswith('.timer') else {'ActiveState': state.active})
+    monkeypatch.setattr(unit_hold, '_timer_remaining', lambda *_: state.due * 1_000_000)
+
+    def advance(seconds):
+        state.elapsed += seconds
+        if state.pending_append is not None:
+            assert state.submits == [native.BASELINE, native.WRAPPED]
+            next_step = list(forms.Step).index(forms.Step.CANDIDATE_QUEUE)
+            assert not (world.folder / f'{next_step:02d}.json').exists()
+            state.pending_append()
+            state.pending_append = None
+            state.fresh_appended = True
+
+    monkeypatch.setattr(collector, 'time', SimpleNamespace(monotonic=lambda: state.elapsed, sleep=advance))
+
+    class PrivateSeat:
+        def __init__(self, copied, spec, tmux, *, resumed=False):
+            self.ship, self.spec, self.tmux = copied, spec, tmux
+            self.name = spec.name
+            self.harness = ClaudeHarness()
+            self.raw = copied.runtime / (SESSION + '.jsonl')
+            self.home = copied.runtime / 'home'
+            self.resumed = resumed
+
+        def first_message(self, **options):
+            return None, []
+
+        def up(self, *, resume):
+            assert not resume and not self.resumed
+
+        def restart(self):
+            assert self.resumed and self.raw.is_file()
+
+        def launched(self):
+            facts = launch(world, not self.resumed)
+            return SimpleNamespace(pane=facts['pane'], pid=facts['pid'], at=facts['at'], version=facts['version'],
+                                   argv=[str(self.ship.program_pins[forms.PROGRAM].path), '--remote-control', self.spec.display],
+                                   resume=facts['resume'])
+
+        def pane(self):
+            bound = self.launched()
+            return SimpleNamespace(id=bound.pane, pid=bound.pid, width=120, height=50, dead=False)
+
+        def record(self):
+            gate = self.ship.workspace / '.qualification-release'
+            if gate.exists() and not state.already_released:
+                self.append(candidate_rows()[3:-2])
+                state.already_released = True
+            return self.raw if self.raw.is_file() else None
+
+        def append(self, rows):
+            with self.raw.open('a') as stream:
+                stream.write(jsonl(rows))
+
+    @contextmanager
+    def temporary(copied, tmux, spec, orders, purpose):
+        assert tmux is private
+        assert spec.remote_control and spec.pools == ('subscription',)
+        assert 'PreToolUse' in spec.settings['hooks']
+        assert copied.workspace.is_relative_to(world.folder) and not orders
+        yield PrivateSeat(copied, spec, tmux)
+
+    class Wire:
+        """Raise no process. Deliver the prescribed native records at each transport event."""
+
+        def __init__(self, private_seat):
+            self.seat = private_seat
+            self.before_submit = None
+
+        def screen(self):
+            working = (native.WRAPPED in state.submits and not state.already_released
+                       and not (self.seat.ship.workspace / '.qualification-release').exists())
+            self.captured_pane = self.seat.pane()
+            self.captured_text = WORKING if working else READY
+            return self.seat.harness.screen(self.captured_text)
+
+        def reading(self, screen):
+            return SimpleNamespace(open=screen.box == '')
+
+        def append_wrapped(self):
+            rows = candidate_rows()[:2]
+            if missing == 'ambiguous':
+                rows.append(dict(wrapped_root(), uuid='another-wrapped'))
+            elif missing == 'rewritten-prefix':
+                self.seat.raw.write_text(self.seat.raw.read_text().replace('earlier-wrapped', 'changed-wrapped'))
+            elif missing == 'changed-inode':
+                replacement = self.seat.raw.with_suffix('.replacement')
+                replacement.write_bytes(self.seat.raw.read_bytes())
+                replacement.replace(self.seat.raw)
+            self.seat.append(rows)
+
+        def deliver(self, payload, *, confirm=True, verify):
+            step = next(step for step, expected in native.ACTION.items() if payload == expected)
+            ticket = world.folder / f'{list(forms.Step).index(step):02d}.json'
+            assert (world.folder / 'started.json').is_file() and json.loads(ticket.read_bytes())['stage'] == step
+            assert verify() and payload not in state.submits
+            assert confirm == (payload != native.WRAPPED)
+            if payload == native.WRAPPED:
+                # Already present at submit, although dated within the candidate launch.
+                self.seat.append([dict(wrapped_root(), uuid='earlier-wrapped', timestamp=moment(10))])
+            assert verify()
+            self.before_submit = self.screen()
+            state.submits.append(payload)
+            if payload == native.BASELINE:
+                self.seat.append(old_rows())
+            elif payload == native.WRAPPED:
+                if missing != 'wrapped-paste':
+                    state.pending_append = self.append_wrapped
+                return Delivery('typed', 'synthetic transport')
+            elif payload == native.QUEUE:
+                assert state.fresh_appended
+                self.seat.append(candidate_rows()[2:3])
+            elif payload == native.COMPACT and missing != 'manual-compact':
+                self.seat.append(candidate_rows()[-2:])
+            return Delivery('queued' if payload == native.QUEUE else 'delivered', 'synthetic transport')
+
+    monkeypatch.setattr(seat, 'temporary_seat', temporary)
+    class Resumed(seat.Seat):  # launched() reads through the class name: a stand-in keeps the real class's methods
+        def __new__(cls, *args):
+            return PrivateSeat(*args, resumed=True)
+    monkeypatch.setattr(seat, 'Seat', Resumed)
+    monkeypatch.setattr(collector, 'Door', Wire)
+    assert qualification.run_pending(origin, clock=lambda: 1000).state == 'deferred'
+    state.due, state.active = 1200, 'active'
+    assert qualification.run_pending(origin, clock=lambda: 1000).state == 'deferred'
+    assert not world.folder.exists()
+
+    class SynchronousSchedule:
+        def tick(self, configured):
+            state.result = qualification.run_pending(configured, clock=lambda: 1000)
+
+    monkeypatch.setattr(qualification, 'Schedule', SynchronousSchedule)
+    state.active = 'inactive'
+    service = SimpleNamespace(ship=origin)
+    Service.stage_program_releases(service)
+    wrapped_hold = missing in ('wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode')
+    expected = list(native.ACTION.values())
+    assert state.submits == (expected[:2] if wrapped_hold else expected)
+    assert (state.cleaned, state.result.state) == (1, 'held' if missing else EVIDENCE_STATE)
+    first_result = state.result
+    Service.stage_program_releases(service)
+    assert state.cleaned == 1
+    reports = post.Store(origin.runtime).all()
+    if missing:
+        held_case = 'wrapped-paste' if wrapped_hold else missing
+        assert state.result.details[0].startswith(f'{held_case}:')
+        if wrapped_hold:
+            assert state.result.details[0] == qualification.WRAPPED_UNCONFIRMED
+            assert state.result.stage == forms.Step.CANDIDATE_INPUT
+        assert {message.to for message in reports} == {'captain', 'desk'}
+        assert len(reports) == 2 and all(held_case in message.body and '/compact' not in message.body
+                                         for message in reports)
+    else:
+        assert reports == []
+        evidence = (world.folder / 'admission.json').read_bytes()
+        assert json.loads((world.folder / 'result.json').read_bytes()) == {
+            'state': EVIDENCE_STATE, 'stage': 'complete', 'details': [EVIDENCE_DETAIL],
+            'admission': sha256(evidence).hexdigest(),
+        }
+        assert state.result == first_result
+        assert (folder / 'ship.toml').read_text() == declaration
+
+        monkeypatch.setattr(watch, 'seats', lambda *_: [])  # status needs no pane reads
+        reloaded = ship.load(folder)
+        assert reloaded.program_pins == origin.program_pins
+        assert admission_keys.reference(reloaded) is None
+        for interrupted in (False, True):
+            if interrupted:
+                (world.folder / 'result.json').unlink()
+            reading = watch.status_reading(reloaded, None)
+            assert reading['facts'].release_failures == []
+            assert reading['facts'].release_notices == [EVIDENCE_NOTICE]
+            assert f'    {EVIDENCE_NOTICE}' in watch.render_table(reading)
+        assert (world.folder / 'admission.json').read_bytes() == evidence
+
+
+def test_probe_hook_reserves_one_child_before_launching_it(tmp_path):
+    event = dict(hook_event_name='PreToolUse', tool_name='Agent',
+                 tool_input={'prompt': 'Reply QD-CHILD without tools.', 'run_in_background': True})
+    assert not tool_hook.allowed(tmp_path, event)
+    (tmp_path / '.qualification-task').touch()
+    assert tool_hook.allowed(tmp_path, event)
+    assert not tool_hook.allowed(tmp_path, event)
+    assert not tool_hook.allowed(tmp_path, dict(event, tool_name='Task'))
+    assert not tool_hook.allowed(tmp_path, dict(event, tool_name='Bash', tool_input={'command': 'unmeasured'}))
+
+
+@pytest.mark.parametrize('fault', [None, 'missing-version', 'old-version', 'unknown-shape', 'ambiguous'])
+def test_live_door_uses_admission_only_on_the_owned_resume_suffix(world, tmp_path, fault):
+    result = run(world)
+    destination = world.pin.path.with_name(f'claude-{world.candidate.version}')
+    destination.write_bytes(world.body)
+    destination.chmod(0o500)
+    pin = ship.ProgramPin(forms.PROGRAM, destination, world.candidate.sha256, admission_sha256=result.admission)
+    origin = SimpleNamespace(program_pins={forms.PROGRAM: pin}, runtime=world.origin.runtime)
+    adapter = ClaudeHarness(pin)
+    record = tmp_path / (SESSION + '.jsonl')
+    trusted = tmp_path / 'trusted'
+    trusted.mkdir()
+    earlier = wrapped_root()
+    earlier['uuid'], earlier['timestamp'] = 'old-paste', moment(11)
+    record.write_text(jsonl([*old_rows(), earlier]))
+    preparation = admission_keys.launch_evidence(origin, forms.PROGRAM, [str(pin.path)],
+                                                 SimpleNamespace(record=record, id=SESSION))
+    active = seat.Launched('%2', 101, moment(10), 'subscription', SESSION, [str(pin.path)],
+                           world.candidate.version, forms.PROGRAM, program_evidence=preparation)
+    (trusted / trusted_files.LAUNCHES).write_text(jsonl([provenance.launch_event(record, active)]))
+    owned = SimpleNamespace(ship=origin, harness=adapter, trusted=trusted, tmux=None, record=lambda: record,
+                            lookup_record=lambda: record, launched=lambda: active, pane=lambda: object())
+    door = Door(owned)
+    door.since = AT + timedelta(seconds=10)
+    assert door.confirm(native.WRAPPED, seconds=0).result == 'blind'
+    assert door.confirm(native.WRAPPED_NATIVE, seconds=0).result == 'delivered'
+    valid = wrapped_root()
+    valid['uuid'], valid['timestamp'] = 'new-paste', moment(12)
+    added = [valid]
+    if fault == 'missing-version':
+        del valid['version']
+    elif fault == 'old-version':
+        valid['version'] = '2.1.331'
+    elif fault == 'unknown-shape':
+        valid['turnPromptId'] = 'other-prompt'
+    elif fault == 'ambiguous':
+        added.append(root(12, 'plain-copy', native.WRAPPED_NATIVE))
+    with record.open('a') as stream:
+        stream.write(jsonl(added))
+    assert door.confirm(native.WRAPPED, seconds=0).result == ('blind' if fault else 'delivered')
+    assert door.confirm(native.WRAPPED_NATIVE, seconds=0).result == 'delivered'
+    owned.ship = SimpleNamespace(program_pins={forms.PROGRAM: replace(pin, admission_sha256=None)},
+                                 runtime=origin.runtime)
+    assert door.confirm(native.WRAPPED, seconds=0).result == 'blind'
+    owned.ship = origin
+    active = replace(active, program_evidence=None)
+    assert door.confirm(native.WRAPPED, seconds=0).result == 'blind'
+    active = replace(active, program_evidence=preparation)
+    owned.lookup_record = lambda: None
+    assert door.confirm(native.WRAPPED, seconds=0).result == 'blind'

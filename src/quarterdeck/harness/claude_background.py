@@ -257,13 +257,23 @@ def main_thread_request(row, session):
 
 
 def linked_notice_origin(entry, versions=(LINKED_VERSION,)):
+    return entry.get('version') in versions and _linked_notice_origin_shape(entry)
+
+
+def _linked_notice_origin_shape(entry):
     origin = entry.get('origin')
-    return (entry.get('version') in versions and entry.get('type') == 'user'
+    return (entry.get('type') == 'user'
             and not entry.get('isSidechain') and isinstance(origin, dict) and origin.get('kind') == 'task-notification')
 
 
 def recorded_task_notice_text(entry, *, task_only=False, versions=(LINKED_VERSION,)):
-    if not linked_notice_origin(entry, versions) or entry.get('isSidechain') is not False:
+    if entry.get('version') not in versions:
+        return None
+    return _recorded_task_notice_text_shape(entry, task_only=task_only)
+
+
+def _recorded_task_notice_text_shape(entry, *, task_only=False):
+    if not _linked_notice_origin_shape(entry) or entry.get('isSidechain') is not False:
         return None
     origin, message, prompt = entry['origin'], entry.get('message'), entry.get('promptId')
     fields = {'kind', 'producer'} if task_only else {'kind', 'producer', 'runId'}
@@ -279,7 +289,13 @@ def recorded_task_notice_text(entry, *, task_only=False, versions=(LINKED_VERSIO
 
 
 def linked_user_notice(entry, *, own_shell=False, versions=(LINKED_VERSION,)):
-    notice = linked_notice(recorded_task_notice_text(entry, versions=versions))
+    if entry.get('version') not in versions:
+        return None
+    return linked_user_notice_shape(entry, own_shell=own_shell)
+
+
+def linked_user_notice_shape(entry, *, own_shell=False):
+    notice = linked_notice(_recorded_task_notice_text_shape(entry))
     return notice if notice is not None and (notice.kind != 'bash' or own_shell) else None
 
 
@@ -2064,10 +2080,14 @@ def bridge_pointer(row):
 
 
 def bridge_status(row, parent, versions=(LINKED_VERSION,)):
+    return row.get('version') in versions and bridge_status_shape(row, parent)
+
+
+def bridge_status_shape(row, parent):
     return (row.keys() == {'type', 'subtype', 'content', 'url', 'isMeta', 'timestamp', 'uuid', 'userType',
                           'entrypoint', 'cwd', 'sessionId', 'version', 'gitBranch', 'dataFlowOn',
                           'parentUuid', 'isSidechain'}
-            and row['type'] == 'system' and row['subtype'] == 'bridge_status' and row['version'] in versions
+            and row['type'] == 'system' and row['subtype'] == 'bridge_status'
             and row['parentUuid'] == parent and row['isSidechain'] is False and row['isMeta'] is False
             and row['dataFlowOn'] is True and row['userType'] == 'external' and row['entrypoint'] == 'cli'
             and all(isinstance(row[key], str) and row[key] for key in ('uuid', 'url', 'cwd', 'gitBranch'))

@@ -605,7 +605,7 @@ def _poll(root: Directory, folder: Directory, pin, clock) -> datetime:
 
 def status(ship) -> tuple[list[str], list[str]]:
     """Return discovery holds and informational notices from one read of the last observation."""
-    if SOURCE not in getattr(ship, 'release_sources', ()):
+    if SOURCE not in getattr(ship, 'release_sources', ()) and not getattr(ship, 'release_qualification', None):
         return [], []
     if getattr(ship, 'tended_by', None) is not None:
         return [f'{SOURCE} release look held (this ship is tended)'], []
@@ -644,9 +644,53 @@ def status(ship) -> tuple[list[str], list[str]]:
         else:
             if _version_parts(state.version) < _version_parts(active):
                 return [], [f'{SOURCE} publisher rollback: latest {state.version}, active {active}']
+    if state.result in ('staged', 'duplicate', 'unchanged'):
+        from .claude_qualification import EVIDENCE_ONLY, saved_result
+
+        try:
+            candidate = state.candidate()
+        except (KeyError, TypeError, ValueError):
+            return [f'{SOURCE} release qualification held (candidate receipt is unreadable)'], []
+        if candidate is not None and (result := saved_result(ship.runtime, candidate.sha256)) is not None:
+            if result.state == 'held':
+                return [f'{SOURCE} release qualification held at {result.stage}'], []
+            if result.state == EVIDENCE_ONLY:
+                return [], [f'{SOURCE} release qualification {result.state}; {result.details[0]}']
+            return [], [f'{SOURCE} release qualification {result.state}']
     return [], []
 
 
 class Schedule(release_discovery.Schedule):
     def __init__(self):
         super().__init__(SOURCE, lambda runtime, pin: poll(runtime, pin), lambda: _clock(), (Held, OSError))
+
+
+def staged_candidate(runtime: Path) -> Candidate | None:
+    """Qualification starts from the publisher's current good pending receipt."""
+    try:
+        with _directory(runtime) as root, _state_folder(root) as folder:
+            state = _read_state(folder.path)
+            if state.result not in ('staged', 'duplicate', 'unchanged'):
+                return None
+            return state.candidate()
+    except FileNotFoundError:
+        return None
+    except (KeyError, TypeError, ValueError) as error:
+        raise Held(Reason.STORAGE) from error
+
+
+@contextmanager
+def verified_executable(runtime: Path, candidate: Candidate):
+    """Read the staged artifact without discovery, fetching or execution."""
+    try:
+        with _directory(runtime) as root, _directory(root.path / 'programs', 0o700) as programs:
+            with _directory(programs.path / candidate.directory, 0o500) as release:
+                fd = _owned_file(release.path / 'claude', FILE_READ, 0o500)
+                with os.fdopen(fd, 'rb') as stream:
+                    if (os.fstat(fd).st_size != candidate.size
+                            or hashlib.file_digest(stream, 'sha256').hexdigest() != candidate.sha256):
+                        raise Held(Reason.DIGEST)
+                    stream.seek(0)
+                    yield stream
+    except FileNotFoundError:
+        raise Held(Reason.EXISTING) from None

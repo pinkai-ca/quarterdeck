@@ -169,6 +169,7 @@ class Launched:
     # The fixed-size reference to the beginning of the seat's record-reader journal that names records_before
     # (launch_records). Saved in its place where the launch proved it; records_before is then read from it.
     records_prefix: dict | None = None
+    program_evidence: dict | None = None  # selected executable and the joined prefix before resume
 
     def write(self, path: Path) -> None:
         data = asdict(self)
@@ -185,6 +186,8 @@ class Launched:
             data.pop('answered')  # unchanged launch shape until a question is answered
         if data['pool_selected'] is None:
             data.pop('pool_selected')
+        if data['program_evidence'] is None:
+            data.pop('program_evidence')
         if data['start'] is None:
             data.pop('start')  # unchanged launch shape where the start was not read
         data.pop('provider_route')
@@ -355,7 +358,7 @@ _LAUNCH_FIELDS = {
     'pane': (str,), 'pid': (int,), 'at': (str,), 'pool': (str,), 'resume': (str, type(None)), 'argv': (list,),
     'version': (str, type(None)), 'harness': (str, type(None)), 'records_before': (list,),
     'recovery': (dict, type(None)), 'notice': (str, type(None)), 'answered': (list, type(None)),
-    'start': (str, type(None)), 'pool_selected': (str,), 'records_prefix': (dict,),
+    'start': (str, type(None)), 'pool_selected': (str,), 'records_prefix': (dict,), 'program_evidence': (dict,),
 }
 _LAUNCH_REQUIRED = ('pane', 'pid', 'at', 'pool', 'resume', 'argv', 'version')
 
@@ -1806,6 +1809,8 @@ class Seat:
         if scratch is not None:
             scratch.prepare(self.name)
             scratch_retention.prepared(self, scratch)
+        from .harness import admission_keys
+        program_evidence = admission_keys.launch_evidence(self.ship, self.harness.name, argv, target)
         at = datetime.now(timezone.utc).isoformat()  # before the program can write a record (law: one-record)
         route = provenance.provider_route(pool)
         # One certain start (start_attempt, start_gate): the window runs only the gate, which waits; the launch record
@@ -1816,7 +1821,7 @@ class Seat:
             pane = self._open_window(argv, launch.env, path, attempt=attempt)
             attempt.mark_opened(pane.id, pane.pid, process_start(pane.pid))
             launched = self._gated_launch(pane, at, pool, resume_id, argv, version, prior, launch, route,
-                                          records_prefix, carried)
+                                          records_prefix, carried, program_evidence=program_evidence)
             self._go(attempt, pane, launched)
         except BaseException:
             try:
@@ -2236,14 +2241,14 @@ class Seat:
                 pass  # a pane that is not that gate's any more is left as it is
 
     def _gated_launch(self, pane, at, pool, resume_id, argv, version, prior, launch, route, records_prefix,
-                      carried) -> Launched:
+                      carried, *, program_evidence=None) -> Launched:
         """The launch record of the gate's pane, written whole before its decision."""
         from . import relaunch_intent
         selected = relaunch_intent.explicit_pool(self, pool.name) if pool.paid_by_key else None
         launched = Launched(pane.id, pane.pid, at, pool.name, resume_id, argv, version, self.spec.harness,
                             sorted(map(str, prior)), launch.price, launch.recovery, notice=launch.notice,
                             start=process_start(pane.pid), pool_selected=selected, provider_route=route,
-                            records_prefix=records_prefix)
+                            records_prefix=records_prefix, program_evidence=program_evidence)
         if launch.deferred_opening is not None:
             from . import launch_opening
             try:

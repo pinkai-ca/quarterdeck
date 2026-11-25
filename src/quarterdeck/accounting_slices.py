@@ -25,7 +25,7 @@ from .attribution_cache import Attribution
 from .cost_evidence import CostEvidence
 from .door import Door
 from .harness import get
-from .harness import reader_stamp
+from .harness import admission_keys
 from .harness.sqlite_snapshot import snapshot
 from .harness.json_record import release
 from .harness.base import record_fingerprint
@@ -213,7 +213,8 @@ def worker():
                 sources[seat.name] = [record_owner.Owned(Path(path), name, get(name) if name else None, reason, transient)
                                       for path, name, reason, transient in item['sources']]
             table = machine.processes()
-            reader_keys = reader_stamp.readers()
+            admission = admission_keys.resolve(service.runtime, job.get('admission'))
+            reader_keys = admission_keys.readers(admission)
             owners = {str(item.path): seat.name for seat in selected for item in sources[seat.name]}
             def context(record, names):
                 book.db.flush()
@@ -255,7 +256,9 @@ def worker():
                 staged.attributions.replay_stream(service.store, service.runtime, job['epoch'], attribution_context,
                                                   lambda: send(('heartbeat',)), attribution_errors,
                                                   seats=set(job['scope']) if job.get('scope') is not None else None,
-                                                  records=owners, graph=graph)
+                                                  records=owners, graph=graph,
+                                                  reader_keys=admission_keys.attributions(admission)
+                                                  if job['epoch'] is not None else None)
                 context(None, [])
                 if job.get('scope') is None:
                     staged.finish_catchup(job['epoch'])
@@ -415,6 +418,7 @@ class Driver:
         names = sorted(self.gate.partitions.seats) if self.gate.partitions is not None else []
         self.scopes = None
         self.outgoing.extend(frame(dict(runtime=str(service.runtime), epoch=service.accounting_epoch,
+                                        admission=admission_keys.reference(getattr(service, 'ship', None)),
                                         seats=self.seats, reset=self.reset_child, names=names,
                                         scope=sorted(self.scope) if self.scope is not None else None)))
         self.reset_child = False
