@@ -27,6 +27,10 @@ class OwnershipError(Exception):
     pass
 
 
+class NamespacePathTooLong(OwnershipError):
+    pass
+
+
 class ShutdownPending(OwnershipError):
     pass
 
@@ -137,13 +141,18 @@ def private_endpoint(path) -> bool:
 
 
 class Namespace:
-    def __init__(self, fallback):
-        parent = Path(os.environ.get('TMUX_TMPDIR') or fallback).expanduser().resolve()
+    def __init__(self, fallback, *, use_environment=True):
+        ambient = os.environ.get('TMUX_TMPDIR') if use_environment else None
+        parent = Path(ambient or fallback).expanduser().resolve()
         parent.mkdir(parents=True, exist_ok=True)
         self.folder = Path(tempfile.mkdtemp(prefix='qd-pt-', dir=parent))
-        if len(os.fsencode(self.folder / 's-replacement')) >= 108:
+        endpoint = 's-replacement' if use_environment else 's'
+        if len(os.fsencode(self.folder / endpoint)) >= 108:
             self.folder.rmdir()
-            raise OwnershipError('private tmux path too long; set TMUX_TMPDIR to a shorter project-owned directory')
+            reason = 'private tmux path too long'
+            if use_environment:
+                reason += '; set TMUX_TMPDIR to a shorter project-owned directory'
+            raise NamespacePathTooLong(reason)
         self.directory = None
         lock = None
         try:

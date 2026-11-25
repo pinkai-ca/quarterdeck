@@ -18,7 +18,8 @@ from collections.abc import Set
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from .tmux_socket import Namespace, OwnedSocket, OwnershipError, ShutdownPending, OWNER, locked, private_endpoint
+from .tmux_socket import Namespace, NamespacePathTooLong, OwnedSocket, OwnershipError, ShutdownPending
+from .tmux_socket import OWNER, locked, private_endpoint
 
 HISTORY_LINES = 50_000
 SHIP_SOCKET = ("tmux", "server")  # under the ship's runtime: the ship's own server, never tmux's default
@@ -59,6 +60,10 @@ class TmuxFormatError(TmuxError):
 
 class PrivateTmuxError(TmuxError):
     """Private ownership or lock uncertainty is never evidence of a missing server/pane."""
+
+
+class PrivateTmuxPathTooLong(TmuxError):
+    """The private endpoint could not fit in the kernel's socket address."""
 
 
 class TmuxUnanswered(PrivateTmuxError):
@@ -305,11 +310,16 @@ class Tmux:
         return bool(self.socket and Path(self.socket).is_absolute()) and not self.ship
 
     @classmethod
-    def private(cls, fallback: Path) -> "Tmux":
-        """A creator-owned short namespace, outside tmux's shared socket directory."""
+    def private(cls, fallback: Path, *, use_environment: bool = True) -> "Tmux":
+        """A creator-owned namespace under TMUX_TMPDIR or the supplied directory.
+
+        With use_environment off, always use the supplied directory and size for the root endpoint.
+        """
         try:
-            owned = OwnedSocket(Namespace(fallback), root_owner=True)
+            owned = OwnedSocket(Namespace(fallback, use_environment=use_environment), root_owner=True)
             return cls(str(owned.path), _owned=owned)
+        except NamespacePathTooLong as error:
+            raise PrivateTmuxPathTooLong(str(error)) from error
         except (OSError, OwnershipError) as error:
             raise TmuxError(str(error)) from error
 

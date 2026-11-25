@@ -168,7 +168,12 @@ minutes before the old sweep is due. The pass reads the declared systemd
 user timer and its target without changing either unit. A stop after the claim leaves the
 digest taken, including after an interrupted process. The private seat
 uses the ordinary subscription selection, pin and temporary-seat paths.
-Its server, conversation and workspace belong to the disposable check.
+Its conversation and workspace belong to the disposable check. Its private
+tmux server gets a fresh mode-0700 socket directory directly under the runtime
+that owns the attempt. The attempt records the endpoint in `socket.json`
+before the server starts. The collector removes the socket directory after
+confirming server shutdown. If the endpoint is still too long, the hold gives
+the reason `private tmux path too long`.
 
 | Stage | Input budget | Evidence |
 | --- | --- | --- |

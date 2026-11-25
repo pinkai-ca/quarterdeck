@@ -1,12 +1,14 @@
-"""Synthetic staged releases and private transport, with no native process or account."""
+"""Synthetic staged releases and private transport, with no model process or account."""
 
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +16,7 @@ import pytest
 from quarterdeck import check, harness, post, provenance, seat, ship, trusted_files, unit_hold, watch
 from quarterdeck.door import Delivery, Door
 from quarterdeck.service import Service
+from quarterdeck.tmux import SOCKET_LIMIT, socket_bytes
 from quarterdeck.harness import admission_keys, claude_admission as forms
 from quarterdeck.harness import claude_qualification as qualification
 from quarterdeck.harness import claude_release as release
@@ -41,7 +44,10 @@ EVIDENCE_NOTICE = f'claude release qualification {EVIDENCE_STATE}; {EVIDENCE_DET
 
 @pytest.fixture
 def world(tmp_path):
-    folder = tmp_path / 'origin'
+    return staged_world(tmp_path / 'origin')
+
+
+def staged_world(folder):
     runtime = folder / 'runtime'
     programs = runtime / 'programs'
     programs.mkdir(mode=0o700, parents=True)
@@ -592,6 +598,89 @@ def test_configured_admission_rereads_only_claude_records_and_attribution_eviden
     assert sorted(w.input_reads) == sorted([*prior_inputs, second])
 
 
+@pytest.mark.parametrize('case', ['absent', 'conflicting', 'too-long'])
+def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, monkeypatch, case):
+    # Match a 52-byte ship runtime, as the invented Halcyon ship has. A longer test
+    # anchor still exercises the same path separation.
+    length = SOCKET_LIMIT if case == 'too-long' else 52
+    padding = max(1, length - len(os.fsencode(private_socket_root / 'runtime')) - 1)
+    folder = private_socket_root / (case[0] * padding)
+    world = staged_world(folder)
+    runtime = world.origin.runtime
+    assert len(os.fsencode(runtime)) == max(length, len(os.fsencode(private_socket_root / 'q' / 'runtime')))
+    ambient = private_socket_root / 'ambient'
+    ambient.mkdir()
+    if case == 'absent':
+        monkeypatch.delenv('TMUX_TMPDIR', raising=False)
+    else:
+        monkeypatch.setenv('TMUX_TMPDIR', str(ambient))
+    config = folder / 'empty-subscription-config'
+    config.mkdir()
+    origin = ship.Ship(folder, 'origin', 'operator', folder,
+                       {'subscription': ship.Pool('subscription', 'anthropic', config_dir=config)}, {}, {},
+                       program_pins=world.origin.program_pins,
+                       release_qualification=qualification.Declaration('test-sweep.timer', 'captain', 'desk', {}))
+    monkeypatch.setattr(qualification, 'observe_sweep', lambda *_: world.sweep)
+    socket_receipt = world.folder / 'socket.json'
+    observed = []
+    stopped = []
+    open_collector = collector.open_collector
+
+    @contextmanager
+    def observe_stop(*args):
+        try:
+            with open_collector(*args) as opened:
+                yield opened
+        except Exception as error:
+            stopped.append(error)
+            raise
+
+    monkeypatch.setattr(collector, 'open_collector', observe_stop)
+
+    def stop_before_launch(self, ticket):
+        server = self.host.baseline.tmux
+        endpoint = Path(server.socket)
+        observed.append(endpoint)
+        assert ticket.step == forms.Step.BASELINE_START
+        assert endpoint.parent.parent == runtime and endpoint.is_socket()
+        assert socket_bytes(endpoint) <= SOCKET_LIMIT
+        assert stat.S_IMODE(endpoint.parent.stat().st_mode) == 0o700
+        assert server.run('display-message', '-p', '#{socket_path}').strip() == str(endpoint)
+        target = f'={self.host.baseline.spec.session}:'
+        assert server.run('show-options', '-v', '-t', target, 'default-size').strip() == '120x50'
+        assert json.loads(socket_receipt.read_bytes()) == {'socket': str(endpoint)}
+        assert not list(ambient.iterdir())
+        raise qualification.Stop('sign-in required')
+
+    monkeypatch.setattr(collector.Collector, 'start', stop_before_launch)
+    try:
+        result = qualification.run_pending(origin, clock=lambda: world.now)
+        assert qualification.saved_result(runtime, world.candidate.sha256) == result
+        assert result.state == 'held'
+        assert not list(world.folder.glob('witness-*'))
+        assert not list(runtime.glob('qd-pt-*'))
+        assert not list(ambient.iterdir())
+        assert os.environ.get('TMUX_TMPDIR') == (None if case == 'absent' else str(ambient))
+        if case == 'too-long':
+            assert not observed and not socket_receipt.exists()
+            assert result.stage == 'private preparation' and result.details[0] == 'private tmux path too long'
+            assert not list(world.folder.glob('[0-9][0-9].json'))
+            reports = post.Store(runtime).all()
+            assert {message.to for message in reports} == {'captain', 'desk'}
+            assert all('The reason was private tmux path too long.' in message.body for message in reports)
+        else:
+            assert len(observed) == 1 and not observed[0].parent.exists(), stopped
+            assert json.loads(socket_receipt.read_bytes()) == {'socket': str(observed[0])}
+            assert result.stage == forms.Step.BASELINE_START and result.details[0] == 'sign-in required'
+            assert [json.loads(ticket.read_bytes()) for ticket in world.folder.glob('[0-9][0-9].json')] == [
+                {'stage': forms.Step.BASELINE_START, 'baseline_inputs': 0, 'candidate_inputs': 0, 'children': 0}]
+    finally:
+        if not list(runtime.glob('qd-pt-*')):
+            world.staged.parent.chmod(0o700)
+            shutil.rmtree(folder)
+        ambient.rmdir()
+
+
 @pytest.mark.parametrize('missing', [None, 'wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode',
                                      'manual-compact'])
 def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_posts_one_hold(
@@ -620,7 +709,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
     state = SimpleNamespace(due=299, active='inactive', submits=[], cleaned=0, already_released=False,
                             elapsed=0, pending_append=None, fresh_appended=False)
-    private = SimpleNamespace(_private=True, _owned=object(), _closed=False)
+    private = SimpleNamespace(_private=True, _owned=object(), _closed=False,
+                              socket=str(folder / 'runtime' / 'fake-socket' / 's'))
 
     def close():
         private._closed = True
@@ -631,10 +721,15 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
     def geometry(*words):
         assert words[:2] == ('set-option', '-t') and words[2].startswith('=qd-release-check-')
+        assert words[2].endswith(':')
         assert words[3:] == ('default-size', '120x50')
 
     private.run = geometry
-    monkeypatch.setattr(collector.Tmux, 'private', lambda path: private)
+    def private_server(path, *, use_environment):
+        assert path == origin.runtime and not use_environment
+        return private
+
+    monkeypatch.setattr(collector.Tmux, 'private', private_server)
     monkeypatch.setattr(collector, 'operator_program', lambda: OPERATOR)
     monkeypatch.setattr(collector, 'TAKE_SECONDS', 2)
     monkeypatch.setattr(unit_hold, '_show', lambda name, *_:

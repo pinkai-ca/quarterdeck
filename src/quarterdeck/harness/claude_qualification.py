@@ -41,11 +41,13 @@ MISSING_RUNTIME_SUPPORT = (
     'accounting and attribution interpretation',
 )
 WRAPPED_UNCONFIRMED = 'wrapped-paste: exact submission unconfirmed'
+PRIVATE_PATH_TOO_LONG = 'private tmux path too long'
 SAFE_STOPS = (*ABORTS, 'sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
               'unreserved launch opening', 'exact submission unconfirmed', 'working tool unconfirmed',
               'baseline prefix changed', 'private cleanup unconfirmed', 'operator executable unavailable',
-              'operator executable changed', 'qualification interrupted', 'service stopping', WRAPPED_UNCONFIRMED)
+              'operator executable changed', 'qualification interrupted', 'service stopping', WRAPPED_UNCONFIRMED,
+              PRIVATE_PATH_TOO_LONG)
 MAX_CAPTURE = 256 * 1024
 
 
@@ -388,7 +390,7 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
     with temporary_seat(copied, tmux, spec, [], 'release qualification') as seat:
         if geometry is not None:
             width, height = geometry
-            tmux.run('set-option', '-t', '=' + spec.session, 'default-size', f'{width}x{height}')
+            tmux.run('set-option', '-t', f'={spec.session}:', 'default-size', f'{width}x{height}')
         yield PrivateSeat(seat, selected)
 
 

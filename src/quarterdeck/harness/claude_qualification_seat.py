@@ -9,12 +9,13 @@ import tempfile
 import time
 
 from ..door import Door
-from ..tmux import Tmux, TmuxError
+from ..tmux import PrivateTmuxPathTooLong, Tmux, TmuxError
 from . import claude_admission as forms
 from . import claude_qualification_evidence as evidence
 from . import claude_release as releases
 from .base import program_version
-from .claude_qualification import Capture, MAX_CAPTURE, Stop, WRAPPED_UNCONFIRMED, private_seat
+from .claude_qualification import Capture, MAX_CAPTURE, PRIVATE_PATH_TOO_LONG, Stop, WRAPPED_UNCONFIRMED
+from .claude_qualification import _publish, private_seat
 from .claude_qualification_hook import FOREGROUND
 from .claude_children import child_paths
 from .record_file import PastBound, read_bytes
@@ -51,10 +52,11 @@ def open_collector(origin, candidate, executable):
     scratch = Path(tempfile.mkdtemp(prefix='witness-', dir=parent))
     with ExitStack() as cleanup:
         try:
-            tmux = Tmux.private(scratch)
-        except TmuxError:
+            tmux = Tmux.private(origin.runtime, use_environment=False)
+        except TmuxError as error:
             scratch.rmdir()
-            raise Stop('launch failed') from None
+            reason = PRIVATE_PATH_TOO_LONG if isinstance(error, PrivateTmuxPathTooLong) else 'launch failed'
+            raise Stop(reason) from None
 
         def close():
             if not tmux.close():
@@ -62,6 +64,8 @@ def open_collector(origin, candidate, executable):
             shutil.rmtree(scratch)
 
         cleanup.callback(close)
+        with releases._directory(parent, 0o700) as attempt:
+            _publish(attempt, 'socket.json', forms.canonical({'socket': tmux.socket}))
         host = cleanup.enter_context(private_seat(origin, candidate, executable, tmux=tmux, folder=scratch / 'ship',
                                                   geometry=evidence.GEOMETRY))
         pin = origin.program_pins[forms.PROGRAM]
