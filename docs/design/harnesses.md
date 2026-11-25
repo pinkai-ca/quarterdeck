@@ -194,6 +194,22 @@ records the case, form, source, native version, executable digest and
 capture digest. Private raw captures are read in the disposable seat and
 dropped during its cleanup.
 
+Candidate resume requires a saved baseline prefix and a proved baseline
+input and close. A missing resumed record, a changed path, device/inode or
+session, and a changed byte prefix have separate hold reasons. Complete rows
+appended to the same record remain outside the saved byte range. Their shapes
+can still affect whether a qualification case has enough evidence.
+
+Before retiring the disposable seat, the collector saves `record-shapes.json`
+in the attempt's runtime directory. A held attempt retains the file. A complete
+qualification removes it. The file shows available readings in file order from
+the saved prefix, the resume comparison and just before cleanup. It marks the
+saved byte range, equal and changed rows by position, trailing rows and omitted
+rows. The shape uses fixed field names, JSON types, allowlisted enums, offsets
+from the observed baseline input and equality numbers local to the file.
+Unrecognized keys are counted by type. Text, native identifiers, paths and
+raw captures stay in the disposable seat and are removed by ordinary cleanup.
+
 An independently reviewed native witness can settle a case when its
 canonical receipt has the exact digest declared for that case. Its
 receipt must also name the exact artifact, case and contract revision.

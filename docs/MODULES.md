@@ -86,6 +86,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `claude_qualification_evidence.py` | the bounded screen and record observations checked against the qualification contract |
 | `claude_qualification_hook.py` | the disposable probe’s fixed tools and one child reservation |
 | `claude_qualification_seat.py` | the private seat collector and its four candidate inputs through the Door |
+| `claude_qualification_shapes.py` | bounded, sanitized record shapes for a held disposable qualification |
 | `claude_release.py` | Claude Code native publisher discovery, signed manifest verification and immutable candidate staging in private ship runtime |
 | `capabilities.py` | what each adapter declares of its harness's efforts and defaults, the checks of a seat's `model` and `effort` against that, and the words for a program's own default |
 | `composer_frames.py` | a program's own composer frame, as its adapter's screen reader names it, so the systems seat's guard never takes it for a dialog's frame and reads the question above it |

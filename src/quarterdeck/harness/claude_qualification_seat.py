@@ -12,9 +12,11 @@ from ..door import Door
 from ..tmux import PrivateTmuxPathTooLong, Tmux, TmuxError
 from . import claude_admission as forms
 from . import claude_qualification_evidence as evidence
+from . import claude_qualification_shapes as shapes
 from . import claude_release as releases
 from .base import program_version
-from .claude_qualification import Capture, MAX_CAPTURE, PRIVATE_PATH_TOO_LONG, Stop, WRAPPED_UNCONFIRMED
+from .claude_qualification import (Capture, MAX_CAPTURE, PRIVATE_PATH_TOO_LONG, RECORD_SHAPES, Stop,
+                                   WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, private_seat
 from .claude_qualification_hook import FOREGROUND
 from .claude_children import child_paths
@@ -50,7 +52,18 @@ def joined_record(seat):
 def open_collector(origin, candidate, executable):
     parent = forms.location(origin.runtime, candidate.sha256)
     scratch = Path(tempfile.mkdtemp(prefix='witness-', dir=parent))
-    with ExitStack() as cleanup:
+    with ExitStack() as cleanup, ExitStack() as finish:
+        collector = None
+
+        def save_shapes():
+            data = collector.diagnostics() if collector is not None else shapes.diagnostics()
+            with releases._directory(parent, 0o700) as attempt:
+                _publish(attempt, RECORD_SHAPES, forms.canonical(data))
+
+        # Both the explicit close step and an early exit save the reading before
+        # temporary_seat retires its home. The coordinator drops it on success.
+        finish.callback(cleanup.close)
+        finish.callback(save_shapes)
         try:
             tmux = Tmux.private(origin.runtime, use_environment=False)
         except TmuxError as error:
@@ -58,24 +71,24 @@ def open_collector(origin, candidate, executable):
             reason = PRIVATE_PATH_TOO_LONG if isinstance(error, PrivateTmuxPathTooLong) else 'launch failed'
             raise Stop(reason) from None
 
-        def close():
+        def close_server():
             if not tmux.close():
                 raise Stop('private cleanup unconfirmed')
             shutil.rmtree(scratch)
 
-        cleanup.callback(close)
+        cleanup.callback(close_server)
         with releases._directory(parent, 0o700) as attempt:
             _publish(attempt, 'socket.json', forms.canonical({'socket': tmux.socket}))
         host = cleanup.enter_context(private_seat(origin, candidate, executable, tmux=tmux, folder=scratch / 'ship',
                                                   geometry=evidence.GEOMETRY))
         pin = origin.program_pins[forms.PROGRAM]
         baseline = forms.Artifact(releases._active_version(pin), pin.sha256)
-        collector = Collector(host, cleanup.close, baseline, forms.Artifact(candidate.version, candidate.sha256),
+        collector = Collector(host, finish.close, baseline, forms.Artifact(candidate.version, candidate.sha256),
                               operator_program)
         try:
             yield collector
         finally:
-            cleanup.close()
+            finish.close()
             if collector.operator_before is not None and collector.operator_after is None:
                 collector.check_operator()
 
@@ -88,6 +101,8 @@ class Collector:
         self.candidate = candidate
         self.operator = operator
         self.seat = self.door = self.launch = self.baseline_frame = self.prefix = None
+        self.baseline_launch = self.baseline_record = self.resume_record = None
+        self.baseline_turn = self.baseline_ready = self.resume_checked = False
         self.wrapped_before = self.wrapped_seen = None
         self.operator_before = self.operator_after = None
 
@@ -146,18 +161,29 @@ class Collector:
     def record(self):
         if self.launch is None:
             return None
-        saved = self.seat.launched()
-        if (saved is None or (saved.pane, saved.pid, saved.at, saved.version, saved.resume)
-                != tuple(self.launch[key] for key in ('pane', 'pid', 'at', 'version', 'resume'))):
-            return None
         try:
+            saved = self.seat.launched()
+            if (saved is None or (saved.pane, saved.pid, saved.at, saved.version, saved.resume)
+                    != tuple(self.launch[key] for key in ('pane', 'pid', 'at', 'version', 'resume'))):
+                return None
             snapshot = joined_record(self.seat)
-        except (FileNotFoundError, PastBound, UnicodeError):
+            if snapshot is None or self.seat.launched() != saved:
+                return None
+            _, _, session, raw = snapshot
+            data = dict(launch=self.launch, session=session, record=raw.decode())
+        except (OSError, ValueError):
             return None
-        if snapshot is None or self.seat.launched() != saved:
-            return None
-        _, _, session, raw = snapshot
-        return snapshot, dict(launch=self.launch, session=session, record=raw.decode())
+        if self.launch['resume'] is None:
+            self.baseline_record = snapshot
+        return snapshot, data
+
+    def diagnostics(self):
+        found = self.record()
+        return shapes.diagnostics(
+            prefix=self.prefix, baseline=self.baseline_record, baseline_launch=self.baseline_launch,
+            turn=self.baseline_turn, ready=self.baseline_ready, resume=self.resume_record,
+            resume_checked=self.resume_checked, cleanup=found[0] if found else None)
+
 
     def capture(self, name, fields):
         case = forms.BY_NAME[name]
@@ -216,6 +242,7 @@ class Collector:
         self.operator_before = self.operator()
         ticket.guard()
         self.started(self.host.start(), self.baseline, resumed=False)
+        self.baseline_launch = self.launch
         self.baseline_frame = self.wait(ticket, self.ready)
         if self.baseline_frame is None:
             raise Stop('launch failed')
@@ -224,11 +251,13 @@ class Collector:
     def baseline_input(self, ticket):
         self.press_input(ticket)
         if proof := self.wait(ticket, lambda: self.record_capture('baseline-turn')):
+            self.baseline_turn = True
             yield proof
         if (found := self.record()) is None:
             return
         self.prefix, data = found
         if ready := self.capture('baseline-ready', data | {'frame': self.baseline_frame}):
+            self.baseline_ready = True
             yield ready
 
     @staticmethod
@@ -239,7 +268,9 @@ class Collector:
 
     def resume(self, ticket):
         if self.prefix is None:
-            raise Stop('baseline prefix changed')
+            raise Stop('baseline prefix unavailable')
+        if not (self.baseline_turn and self.baseline_ready):
+            raise Stop('baseline evidence unproved')
         ticket.guard()
         self.started(self.host.resume(), self.candidate, resumed=True)
         if frame := self.wait(ticket, self.ready):
@@ -247,8 +278,14 @@ class Collector:
                 yield proof
         else:
             raise Stop('launch failed')
+        self.resume_checked = True
         current = self.record()
-        if current is None or not self.same_prefix(current[0], self.prefix):
+        self.resume_record = current[0] if current is not None else None
+        if self.resume_record is None or not self.resume_record[2]:
+            raise Stop('resumed record unavailable')
+        if self.resume_record[:3] != self.prefix[:3]:
+            raise Stop('resumed record identity changed')
+        if not self.same_prefix(self.resume_record, self.prefix):
             raise Stop('baseline prefix changed')
         yield self.capture('candidate-pin', {'launch': self.launch})
         remote = self.seat.home / 'sessions' / f"{self.launch['pid']}.json"

@@ -23,6 +23,7 @@ from quarterdeck.harness import claude_release as release
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness import claude_qualification_evidence as native
 from quarterdeck.harness import claude_qualification_seat as collector
+from quarterdeck.harness import claude_qualification_shapes as record_shapes
 from quarterdeck.harness import claude_qualification_hook as tool_hook
 from tests.contract.test_claude_2331_background import agent_notice
 from tests.unit.test_claude_data_flow_metadata import remote_control_startup
@@ -663,6 +664,9 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
         assert os.environ.get('TMUX_TMPDIR') == (None if case == 'absent' else str(ambient))
         if case == 'too-long':
             assert not observed and not socket_receipt.exists()
+            shapes = json.loads((world.folder / qualification.RECORD_SHAPES).read_bytes())
+            assert shapes['saved_prefix'] == {'status': 'unavailable'}
+            assert shapes['before_cleanup'] == {'status': 'unavailable'}
             assert result.stage == 'private preparation' and result.details[0] == 'private tmux path too long'
             assert not list(world.folder.glob('[0-9][0-9].json'))
             reports = post.Store(runtime).all()
@@ -681,8 +685,18 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
         ambient.rmdir()
 
 
+RESUME_HOLDS = {
+    'no-prefix': 'baseline prefix unavailable',
+    'unproved-baseline': 'baseline evidence unproved',
+    'unavailable-resume': 'resumed record unavailable',
+    'resume-replaced': 'resumed record identity changed',
+    'resume-session': 'resumed record identity changed',
+    'resume-rewrite': 'baseline prefix changed',
+}
+
+
 @pytest.mark.parametrize('missing', [None, 'wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode',
-                                     'manual-compact'])
+                                     'manual-compact', 'late-append', *RESUME_HOLDS])
 def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_posts_one_hold(
         world, tmp_path, monkeypatch, missing):
     folder = world.origin.folder
@@ -708,7 +722,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     assert qualification.run_pending(replace(origin, release_qualification=None)) is None
 
     state = SimpleNamespace(due=299, active='inactive', submits=[], cleaned=0, already_released=False,
-                            elapsed=0, pending_append=None, fresh_appended=False)
+                            elapsed=0, pending_append=None, fresh_appended=False, resumed=False)
+    shape_path = world.folder / qualification.RECORD_SHAPES
     private = SimpleNamespace(_private=True, _owned=object(), _closed=False,
                               socket=str(folder / 'runtime' / 'fake-socket' / 's'))
 
@@ -766,6 +781,24 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
         def restart(self):
             assert self.resumed and self.raw.is_file()
+            state.resumed = True
+            if missing == 'resume-rewrite':
+                self.raw.write_text(self.raw.read_text().replace('Synthetic reply', 'Private rewrite value'))
+            elif missing == 'resume-replaced':
+                replacement = self.raw.with_suffix('.new')
+                replacement.write_bytes(self.raw.read_bytes())
+                replacement.replace(self.raw)
+            elif missing == 'resume-session':
+                self.raw.write_text(jsonl([dict(item, sessionId='foreign-native-session') for item in old_rows()]))
+            elif missing == 'late-append':
+                self.append([
+                    end(4, 'late-duration-id', 'old-end'),
+                    dict(type='data-flow-records', v=1, sessionId=SESSION, snapshot=True,
+                         records=[dict(response_id='private-native-response', mark_sent_by='private-native-sender')]),
+                    row('attachment', 6, 'late-attachment-id', 'late-duration-id',
+                        attachment={'type': 'prompt_snapshot', 'content': 'private prompt snapshot',
+                                    'runtime-key-with-native-id': 'private value'}),
+                ])
 
         def launched(self):
             facts = launch(world, not self.resumed)
@@ -778,6 +811,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             return SimpleNamespace(id=bound.pane, pid=bound.pid, width=120, height=50, dead=False)
 
         def record(self):
+            if self.resumed and missing == 'unavailable-resume':
+                return None
             gate = self.ship.workspace / '.qualification-release'
             if gate.exists() and not state.already_released:
                 self.append(candidate_rows()[3:-2])
@@ -794,7 +829,12 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         assert spec.remote_control and spec.pools == ('subscription',)
         assert 'PreToolUse' in spec.settings['hooks']
         assert copied.workspace.is_relative_to(world.folder) and not orders
-        yield PrivateSeat(copied, spec, tmux)
+        instance = PrivateSeat(copied, spec, tmux)
+        try:
+            yield instance
+        finally:
+            assert shape_path.exists()
+            assert instance.raw.exists() == (missing != 'no-prefix')
 
     class Wire:
         """Raise no process. Deliver the prescribed native records at each transport event."""
@@ -837,8 +877,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             assert verify()
             self.before_submit = self.screen()
             state.submits.append(payload)
-            if payload == native.BASELINE:
-                self.seat.append(old_rows())
+            if payload == native.BASELINE and missing != 'no-prefix':
+                self.seat.append(old_rows()[:-1] if missing == 'unproved-baseline' else old_rows())
             elif payload == native.WRAPPED:
                 if missing != 'wrapped-paste':
                     state.pending_append = self.append_wrapped
@@ -846,7 +886,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             elif payload == native.QUEUE:
                 assert state.fresh_appended
                 self.seat.append(candidate_rows()[2:3])
-            elif payload == native.COMPACT and missing != 'manual-compact':
+            elif payload == native.COMPACT and missing not in ('manual-compact', 'late-append'):
                 self.seat.append(candidate_rows()[-2:])
             return Delivery('queued' if payload == native.QUEUE else 'delivered', 'synthetic transport')
 
@@ -871,22 +911,76 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     Service.stage_program_releases(service)
     wrapped_hold = missing in ('wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode')
     expected = list(native.ACTION.values())
-    assert state.submits == (expected[:2] if wrapped_hold else expected)
+    assert state.submits == (expected[:1] if missing in RESUME_HOLDS else expected[:2] if wrapped_hold else expected)
+    assert state.resumed == (missing not in ('no-prefix', 'unproved-baseline'))
     assert (state.cleaned, state.result.state) == (1, 'held' if missing else EVIDENCE_STATE)
     first_result = state.result
     Service.stage_program_releases(service)
     assert state.cleaned == 1
     reports = post.Store(origin.runtime).all()
+    assert not list(world.folder.glob('witness-*'))
     if missing:
-        held_case = 'wrapped-paste' if wrapped_hold else missing
-        assert state.result.details[0].startswith(f'{held_case}:')
-        if wrapped_hold:
+        if missing in RESUME_HOLDS:
+            reason = RESUME_HOLDS[missing]
+            assert state.result.details[0] == reason
+            assert state.result.stage == forms.Step.CANDIDATE_RESUME
+        elif wrapped_hold:
+            reason = 'wrapped-paste'
             assert state.result.details[0] == qualification.WRAPPED_UNCONFIRMED
             assert state.result.stage == forms.Step.CANDIDATE_INPUT
+        else:
+            reason = 'manual-compact'
+            assert state.result.details[0].startswith(f'{reason}:')
         assert {message.to for message in reports} == {'captain', 'desk'}
-        assert len(reports) == 2 and all(held_case in message.body and '/compact' not in message.body
-                                         for message in reports)
+        assert len(reports) == 2 and all(reason in message.body and '/compact' not in message.body
+                                        for message in reports)
+
+        raw = shape_path.read_bytes()
+        for value in ('Reply with QD-BASELINE', 'Synthetic reply', 'Private rewrite value', 'old-reply',
+                      'late-duration-id', 'late-attachment-id', 'private-native-response', 'private-native-sender',
+                      'runtime-key-with-native-id', 'private prompt snapshot', 'private value',
+                      'foreign-native-session', moment(1), str(folder)):
+            assert value.encode() not in raw
+        assert stat.S_IMODE(shape_path.stat().st_mode) == 0o400
+        shapes = json.loads(raw)
+        resumed = shapes['resume_comparison']
+        saved = shapes['saved_prefix']
+        if missing == 'no-prefix':
+            assert saved == {'status': 'unavailable'}
+            assert shapes['baseline_input_time'] == 'unavailable'
+        elif missing == 'unproved-baseline':
+            assert saved['row_count'] == 2
+            assert shapes['baseline_ready_proved'] and not shapes['baseline_turn_proved']
+        elif missing == 'unavailable-resume':
+            assert resumed == {'status': 'unavailable'}
+        elif missing == 'resume-replaced':
+            assert resumed['comparison']['same_path'] and not resumed['comparison']['same_file']
+            assert resumed['comparison']['starts_with_saved_bytes']
+        elif missing == 'resume-session':
+            assert resumed['comparison']['same_file'] and not resumed['comparison']['same_session']
+        elif missing == 'resume-rewrite':
+            comparison = resumed['comparison']
+            assert comparison['same_file'] and comparison['same_session'] and not comparison['starts_with_saved_bytes']
+            assert comparison['changed_rows'] == 1
+            assert [entry['coverage'] for entry in resumed['rows']] == ['unchanged', 'changed', 'unchanged']
+        elif missing == 'late-append':
+            comparison = resumed['comparison']
+            assert comparison['starts_with_saved_bytes'] and comparison['changed_rows'] == 0
+            assert saved['row_count'] == 3
+            assert [entry['coverage'] for entry in saved['rows']] == ['saved'] * 3
+            tail = resumed['rows'][3:]
+            assert [entry['coverage'] for entry in tail] == ['appended'] * 3
+            assert [entry['offset_ms'] for entry in tail] == [3000, None, 5000]
+            duration, flow, attachment = [entry['shape']['keys'] for entry in tail]
+            assert duration['subtype']['enum'] == 'turn_duration'
+            assert flow['type']['enum'] == 'data-flow-records'
+            assert flow['records']['items'][0]['keys']['response_id']['type'] == 'string'
+            assert attachment['attachment']['shape']['keys']['type']['enum'] == 'prompt_snapshot'
+            assert attachment['attachment']['shape']['other_key_types'] == {'string': 1}
+            assert duration['uuid']['equal'] == attachment['parentUuid']['equal']
+            assert duration['sessionId']['equal'] == flow['sessionId']['equal']
     else:
+        assert not shape_path.exists()
         assert reports == []
         evidence = (world.folder / 'admission.json').read_bytes()
         assert json.loads((world.folder / 'result.json').read_bytes()) == {
@@ -908,6 +1002,36 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             assert reading['facts'].release_notices == [EVIDENCE_NOTICE]
             assert f'    {EVIDENCE_NOTICE}' in watch.render_table(reading)
         assert (world.folder / 'admission.json').read_bytes() == evidence
+
+
+def test_diagnostic_shape_limits_keep_first_changed_row_and_omit_unknown_literals(world):
+    rows = old_rows() + [{'type': 'unpublished-kind', 'hidden-path-key': 'unpublished-value'}] * 50
+    rows[30] = response(5, 'private-assistant-id', 'old', content=[
+        {'type': 'tool_use', 'name': 'unpublished-tool', 'input': {'type': 'dynamic-map-value'}},
+        *[{'type': 'text', 'text': 'unpublished-block'}] * 8,
+    ])
+    prefix = ('private-path', (10, 20), SESSION, jsonl(rows).encode())
+    changed = rows.copy()
+    changed[30] = rows[30] | {'uuid': 'replacement-private-id'}
+    current = (*prefix[:3], jsonl(changed).encode())
+    shapes = record_shapes.diagnostics(prefix=prefix, baseline_launch=launch(world, True), cleanup=current)
+    view = shapes['before_cleanup']
+    assert view['omitted_rows'] == len(rows) - record_shapes.ROW_LIMIT
+    assert view['comparison']['changed_rows'] == 1
+    assert [entry['row'] for entry in view['rows']] == sorted(entry['row'] for entry in view['rows'])
+    observed = next(entry for entry in view['rows'] if entry['coverage'] == 'changed')
+    assert observed['row'] == 31
+    message = observed['shape']['keys']['message']['shape']['keys']
+    assert message['content']['omitted_items'] == 9 - record_shapes.ARRAY_LIMIT
+    tool = message['content']['items'][0]['keys']
+    assert tool['name'] == {'type': 'string'}
+    assert tool['input'] == {'type': 'object'}
+    assert view['rows'][-1]['shape'] == {
+        'keys': {'type': {'type': 'string'}}, 'other_key_types': {'string': 1},
+    }
+    raw = forms.canonical(shapes)
+    for marker in ('private-path', 'unpublished-', 'hidden-path-key', 'dynamic-map-value', 'private-id'):
+        assert marker.encode() not in raw
 
 
 def test_probe_hook_reserves_one_child_before_launching_it(tmp_path):

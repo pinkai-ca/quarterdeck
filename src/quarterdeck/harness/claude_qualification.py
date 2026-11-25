@@ -42,10 +42,13 @@ MISSING_RUNTIME_SUPPORT = (
 )
 WRAPPED_UNCONFIRMED = 'wrapped-paste: exact submission unconfirmed'
 PRIVATE_PATH_TOO_LONG = 'private tmux path too long'
+RECORD_SHAPES = 'record-shapes.json'
 SAFE_STOPS = (*ABORTS, 'sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
               'unreserved launch opening', 'exact submission unconfirmed', 'working tool unconfirmed',
-              'baseline prefix changed', 'private cleanup unconfirmed', 'operator executable unavailable',
+              'baseline prefix unavailable', 'baseline evidence unproved', 'resumed record unavailable',
+              'resumed record identity changed', 'baseline prefix changed', 'private cleanup unconfirmed',
+              'operator executable unavailable',
               'operator executable changed', 'qualification interrupted', 'service stopping', WRAPPED_UNCONFIRMED,
               PRIVATE_PATH_TOO_LONG)
 MAX_CAPTURE = 256 * 1024
@@ -243,6 +246,8 @@ class Attempt:
 
 
 def _terminal(folder, result):
+    if result.state == EVIDENCE_ONLY:
+        (folder.path / RECORD_SHAPES).unlink(missing_ok=True)
     _publish(folder, 'result.json', forms.canonical({
         'state': result.state, 'stage': result.stage, 'details': result.details, 'admission': result.admission,
     }))
