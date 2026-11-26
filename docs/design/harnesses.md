@@ -159,9 +159,15 @@ release channel or new origins require review. [Candidate record and adoption](s
 An optional `[release_qualification]` declaration enables the service’s
 background qualification pass. It reads the current verified publisher
 receipt and checks both binaries. A throwaway can use an existing staged
-receipt with publisher discovery off. One attempted digest gets a durable claim under
-`runtime/program-releases/claude/qualifications/<binary-sha256>/` before
-the transport opens. A missing, active, overdue or imminent sweep reading
+receipt with publisher discovery off. One attempted digest gets a durable `started.json`
+claim under `runtime/program-releases/claude/qualifications/<binary-sha256>/`
+before the transport opens. Each stage publishes its numbered reservation before
+the transport can use that stage's input budget. `claude_qualification._publish`
+syncs the completed file before linking it at its final name without replacing
+an existing file, then syncs the containing directory. These two fixed syncs
+preserve the one-attempt claim and the paid-input reservations across a crash.
+
+A missing, active, overdue or imminent sweep reading
 defers the start. The guard reads the sweep again immediately before
 staging an action and before its one input. The exclusion starts five
 minutes before the old sweep is due. The pass reads the declared systemd
