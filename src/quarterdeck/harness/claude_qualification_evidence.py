@@ -90,6 +90,18 @@ def _joined(data, launch):
     return rows
 
 
+def baseline_joined(data):
+    """Check the bounded snapshot against the same first-timestamp rule as the fresh seat join."""
+    launch = data['launch']
+    try:
+        rows = _joined(data, launch)
+        first = next((when(row['timestamp']) for row in rows if row.get('timestamp')), None)
+        start = when(launch['at'])
+        return launch['resume'] is None and first is not None and start is not None and first >= start
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 def _fresh(row, launch, session):
     at = when(row.get('timestamp'))
     return (row.get('sessionId') == session and at is not None and at.tzinfo is not None
@@ -364,9 +376,9 @@ def _matches(name, artifact, data):
         expected.add('submission')
     if data.keys() != expected:
         return False
-    rows = _joined(data, launch)
     if name == 'baseline-ready':
-        return _ready(launch, data['frame']) and bool(_chain(rows, launch, data['session'], BASELINE))
+        return baseline_joined(data) and _ready(launch, data['frame'])
+    rows = _joined(data, launch)
     if name == 'candidate-ready':
         return launch['resume'] == data['session'] and _ready(launch, data['frame'])
     if name == 'mixed-resume':

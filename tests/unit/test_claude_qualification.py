@@ -159,11 +159,19 @@ def candidate_rows():
             root(22, 'summary', 'summary', 'compact') | {'isCompactSummary': True}]
 
 
+def startup_rows():
+    # A title can be written before the first dated startup event.
+    return [dict(type='custom-title', sessionId=SESSION, customTitle='Synthetic seat'),
+            row('system', 0, 'startup', subtype='bridge_status')]
+
+
 def fields(world, case):
     baseline = case.step in forms.BASELINE_STEPS
     seen = launch(world, baseline)
     name = case.name
     data = dict(launch=seen, session=SESSION, record=jsonl(old_rows() + ([] if baseline else candidate_rows())))
+    if name == 'baseline-ready':
+        data['record'] = jsonl(startup_rows())
     if name == 'operator-program':
         return dict(operator=[OPERATOR, OPERATOR])
     if name.endswith('-pin'):
@@ -302,6 +310,14 @@ def test_unavailable_running_or_imminent_sweep_defers_without_claim(world, readi
     assert not world.folder.exists() and transport.opened == 0
     world.sweep = qualification.Sweep(False, 1301)
     assert run(world, transport).state == EVIDENCE_STATE
+
+
+def test_missing_baseline_readiness_observation_blocks_the_next_reservation(world):
+    transport = Transport(world, modify=lambda item: None if item.observation.name == 'baseline-ready' else item)
+    result = run(world, transport)
+    assert (result.state, result.stage, result.details[0]) == (
+        'held', forms.Step.BASELINE_INPUT, 'baseline evidence unproved')
+    assert transport.submissions == [] and not (world.folder / '01.json').exists()
 
 
 def test_sweep_crossing_blocks_input_after_the_stage_reservation(world):
@@ -685,9 +701,19 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
         ambient.rmdir()
 
 
-RESUME_HOLDS = {
+START_HOLDS = {
+    'no-record': 'baseline record unavailable',
+    'undated-record': 'baseline record unavailable',
+    'partial-record': 'baseline record unavailable',
+    'foreign-session': 'baseline record unavailable',
+    'no-composer': 'baseline composer unproved',
+}
+TURN_HOLDS = {
+    'join-lost-before-submit': 'exact submission unconfirmed',
     'no-prefix': 'baseline prefix unavailable',
     'unproved-baseline': 'baseline evidence unproved',
+}
+RESUME_HOLDS = {
     'unavailable-resume': 'resumed record unavailable',
     'resume-replaced': 'resumed record identity changed',
     'resume-session': 'resumed record identity changed',
@@ -696,7 +722,8 @@ RESUME_HOLDS = {
 
 
 @pytest.mark.parametrize('missing', [None, 'wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode',
-                                     'manual-compact', 'late-append', *RESUME_HOLDS])
+                                     'manual-compact', 'late-append', 'delayed-record',
+                                     *START_HOLDS, *TURN_HOLDS, *RESUME_HOLDS])
 def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_posts_one_hold(
         world, tmp_path, monkeypatch, missing):
     folder = world.origin.folder
@@ -754,6 +781,10 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
     def advance(seconds):
         state.elapsed += seconds
+        if missing == 'delayed-record' and not state.submits and not state.startup_dated:
+            assert not (world.folder / '01.json').exists()
+            state.baseline.append(startup_rows()[1:])
+            state.startup_dated = True
         if state.pending_append is not None:
             assert state.submits == [native.BASELINE, native.WRAPPED]
             next_step = list(forms.Step).index(forms.Step.CANDIDATE_QUEUE)
@@ -764,24 +795,45 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
     monkeypatch.setattr(collector, 'time', SimpleNamespace(monotonic=lambda: state.elapsed, sleep=advance))
 
-    class PrivateSeat:
+    class PrivateSeat(seat.Seat):
         def __init__(self, copied, spec, tmux, *, resumed=False):
-            self.ship, self.spec, self.tmux = copied, spec, tmux
-            self.name = spec.name
-            self.harness = ClaudeHarness()
-            self.raw = copied.runtime / (SESSION + '.jsonl')
-            self.home = copied.runtime / 'home'
+            super().__init__(copied, spec, tmux)
+            self.raw = self.home / 'projects' / str(copied.workspace).replace('/', '-') / (SESSION + '.jsonl')
             self.resumed = resumed
+
+        def publish_launch(self):
+            seen = launch(world, not self.resumed)
+            spec = self.adapter_spec()
+            native_launch = self.harness.launch(spec, self.pool, self.home, self.folder / 'brief', seen['resume'], None)
+            assert spec.cwd == self.ship.workspace
+            assert Path(native_launch.env['CLAUDE_CONFIG_DIR']) == self.raw.parents[2]
+            receipt = seat.Launched(seen['pane'], seen['pid'], seen['at'], self.pool.name, seen['resume'],
+                                    list(native_launch.argv), seen['version'], self.spec.harness)
+            receipt.write(self.trusted / trusted_files.LAUNCH)
 
         def first_message(self, **options):
             return None, []
 
         def up(self, *, resume):
             assert not resume and not self.resumed
+            self.publish_launch()
+            self.raw.parent.mkdir(parents=True)
+            state.baseline, state.startup_dated = self, False
+            rows = startup_rows()
+            if missing in ('undated-record', 'delayed-record'):
+                self.append(rows[:1])
+                assert self.join().record is None
+            elif missing == 'partial-record':
+                self.raw.write_text(jsonl(rows).rstrip('\n'))
+            elif missing == 'foreign-session':
+                self.append([rows[0], dict(rows[1], sessionId='foreign-native-session')])
+            elif missing != 'no-record':
+                self.append(rows)
 
         def restart(self):
             assert self.resumed and self.raw.is_file()
             state.resumed = True
+            self.publish_launch()
             if missing == 'resume-rewrite':
                 self.raw.write_text(self.raw.read_text().replace('Synthetic reply', 'Private rewrite value'))
             elif missing == 'resume-replaced':
@@ -789,7 +841,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                 replacement.write_bytes(self.raw.read_bytes())
                 replacement.replace(self.raw)
             elif missing == 'resume-session':
-                self.raw.write_text(jsonl([dict(item, sessionId='foreign-native-session') for item in old_rows()]))
+                self.raw.write_text(jsonl([dict(item, sessionId='foreign-native-session')
+                                           for item in [*startup_rows(), *old_rows()]]))
             elif missing == 'late-append':
                 self.append([
                     end(4, 'late-duration-id', 'old-end'),
@@ -799,12 +852,6 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                         attachment={'type': 'prompt_snapshot', 'content': 'private prompt snapshot',
                                     'runtime-key-with-native-id': 'private value'}),
                 ])
-
-        def launched(self):
-            facts = launch(world, not self.resumed)
-            return SimpleNamespace(pane=facts['pane'], pid=facts['pid'], at=facts['at'], version=facts['version'],
-                                   argv=[str(self.ship.program_pins[forms.PROGRAM].path), '--remote-control', self.spec.display],
-                                   resume=facts['resume'])
 
         def pane(self):
             bound = self.launched()
@@ -817,7 +864,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             if gate.exists() and not state.already_released:
                 self.append(candidate_rows()[3:-2])
                 state.already_released = True
-            return self.raw if self.raw.is_file() else None
+            return super().record()
 
         def append(self, rows):
             with self.raw.open('a') as stream:
@@ -829,12 +876,14 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         assert spec.remote_control and spec.pools == ('subscription',)
         assert 'PreToolUse' in spec.settings['hooks']
         assert copied.workspace.is_relative_to(world.folder) and not orders
-        instance = PrivateSeat(copied, spec, tmux)
+        spec = replace(spec, temporary=True)
+        treated = replace(copied, seats={spec.name: spec}, sessions={spec.session: ship.Session(spec.session, spec.session)})
+        instance = PrivateSeat(treated, spec, tmux)
         try:
             yield instance
         finally:
             assert shape_path.exists()
-            assert instance.raw.exists() == (missing != 'no-prefix')
+            assert instance.raw.exists() == (missing not in ('no-record', 'no-prefix', 'join-lost-before-submit'))
 
     class Wire:
         """Raise no process. Deliver the prescribed native records at each transport event."""
@@ -847,7 +896,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             working = (native.WRAPPED in state.submits and not state.already_released
                        and not (self.seat.ship.workspace / '.qualification-release').exists())
             self.captured_pane = self.seat.pane()
-            self.captured_text = WORKING if working else READY
+            self.captured_text = WORKING if working or missing == 'no-composer' else READY
             return self.seat.harness.screen(self.captured_text)
 
         def reading(self, screen):
@@ -871,14 +920,24 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             assert (world.folder / 'started.json').is_file() and json.loads(ticket.read_bytes())['stage'] == step
             assert verify() and payload not in state.submits
             assert confirm == (payload != native.WRAPPED)
+            if payload == native.BASELINE and missing not in START_HOLDS:
+                assert self.seat.lookup_record() == self.seat.raw
+                assert self.seat.raw.read_text() == jsonl(startup_rows())
+                if missing == 'join-lost-before-submit':
+                    self.seat.raw.unlink()
+                    assert not verify()
+                    return Delivery('blind', 'synthetic join lost after paste')
             if payload == native.WRAPPED:
                 # Already present at submit, although dated within the candidate launch.
                 self.seat.append([dict(wrapped_root(), uuid='earlier-wrapped', timestamp=moment(10))])
             assert verify()
             self.before_submit = self.screen()
             state.submits.append(payload)
-            if payload == native.BASELINE and missing != 'no-prefix':
-                self.seat.append(old_rows()[:-1] if missing == 'unproved-baseline' else old_rows())
+            if payload == native.BASELINE:
+                if missing == 'no-prefix':
+                    self.seat.raw.unlink()
+                elif missing not in START_HOLDS:
+                    self.seat.append(old_rows()[:-1] if missing == 'unproved-baseline' else old_rows())
             elif payload == native.WRAPPED:
                 if missing != 'wrapped-paste':
                     state.pending_append = self.append_wrapped
@@ -911,16 +970,34 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     Service.stage_program_releases(service)
     wrapped_hold = missing in ('wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode')
     expected = list(native.ACTION.values())
-    assert state.submits == (expected[:1] if missing in RESUME_HOLDS else expected[:2] if wrapped_hold else expected)
-    assert state.resumed == (missing not in ('no-prefix', 'unproved-baseline'))
-    assert (state.cleaned, state.result.state) == (1, 'held' if missing else EVIDENCE_STATE)
+    if missing in START_HOLDS:
+        assert state.submits == []
+        tickets = [json.loads(path.read_bytes()) for path in sorted(world.folder.glob('[0-9][0-9].json'))]
+        assert tickets == [{'stage': forms.Step.BASELINE_START, 'baseline_inputs': 0,
+                            'candidate_inputs': 0, 'children': 0}]
+    elif missing in TURN_HOLDS or missing in RESUME_HOLDS:
+        assert state.submits == ([] if missing == 'join-lost-before-submit' else expected[:1])
+    else:
+        assert state.submits == (expected[:2] if wrapped_hold else expected)
+    assert state.resumed == (missing not in START_HOLDS and missing not in TURN_HOLDS)
+    held = missing and missing != 'delayed-record'
+    assert (state.cleaned, state.result.state) == (1, 'held' if held else EVIDENCE_STATE)
     first_result = state.result
     Service.stage_program_releases(service)
     assert state.cleaned == 1
     reports = post.Store(origin.runtime).all()
     assert not list(world.folder.glob('witness-*'))
-    if missing:
-        if missing in RESUME_HOLDS:
+    if held:
+        if missing in START_HOLDS:
+            reason = START_HOLDS[missing]
+            assert state.result.details[0] == reason
+            assert state.result.stage == forms.Step.BASELINE_START
+        elif missing in TURN_HOLDS:
+            reason = TURN_HOLDS[missing]
+            assert state.result.details[0] == reason
+            assert state.result.stage == forms.Step.BASELINE_INPUT
+            assert not (world.folder / '02.json').exists()
+        elif missing in RESUME_HOLDS:
             reason = RESUME_HOLDS[missing]
             assert state.result.details[0] == reason
             assert state.result.stage == forms.Step.CANDIDATE_RESUME
@@ -945,11 +1022,16 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         shapes = json.loads(raw)
         resumed = shapes['resume_comparison']
         saved = shapes['saved_prefix']
-        if missing == 'no-prefix':
-            assert saved == {'status': 'unavailable'}
+        if missing in START_HOLDS:
+            assert saved['status'] == 'unavailable'
+            assert shapes['baseline_input_time'] == 'unavailable'
+            assert not shapes['baseline_ready_proved'] and not shapes['baseline_turn_proved']
+        elif missing in ('no-prefix', 'join-lost-before-submit'):
+            assert saved['status'] == 'unavailable'
+            assert shapes['baseline_ready_proved'] and not shapes['baseline_turn_proved']
             assert shapes['baseline_input_time'] == 'unavailable'
         elif missing == 'unproved-baseline':
-            assert saved['row_count'] == 2
+            assert saved['row_count'] == len(startup_rows()) + 2
             assert shapes['baseline_ready_proved'] and not shapes['baseline_turn_proved']
         elif missing == 'unavailable-resume':
             assert resumed == {'status': 'unavailable'}
@@ -962,13 +1044,14 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             comparison = resumed['comparison']
             assert comparison['same_file'] and comparison['same_session'] and not comparison['starts_with_saved_bytes']
             assert comparison['changed_rows'] == 1
-            assert [entry['coverage'] for entry in resumed['rows']] == ['unchanged', 'changed', 'unchanged']
+            assert [entry['coverage'] for entry in resumed['rows']] == ['unchanged'] * 3 + ['changed', 'unchanged']
         elif missing == 'late-append':
             comparison = resumed['comparison']
             assert comparison['starts_with_saved_bytes'] and comparison['changed_rows'] == 0
-            assert saved['row_count'] == 3
-            assert [entry['coverage'] for entry in saved['rows']] == ['saved'] * 3
-            tail = resumed['rows'][3:]
+            count = len(startup_rows()) + len(old_rows())
+            assert saved['row_count'] == count
+            assert [entry['coverage'] for entry in saved['rows']] == ['saved'] * count
+            tail = resumed['rows'][count:]
             assert [entry['coverage'] for entry in tail] == ['appended'] * 3
             assert [entry['offset_ms'] for entry in tail] == [3000, None, 5000]
             duration, flow, attachment = [entry['shape']['keys'] for entry in tail]

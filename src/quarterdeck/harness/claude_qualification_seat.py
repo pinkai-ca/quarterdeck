@@ -100,7 +100,7 @@ class Collector:
         self.baseline = baseline
         self.candidate = candidate
         self.operator = operator
-        self.seat = self.door = self.launch = self.baseline_frame = self.prefix = None
+        self.seat = self.door = self.launch = self.baseline_before = self.prefix = None
         self.baseline_launch = self.baseline_record = self.resume_record = None
         self.baseline_turn = self.baseline_ready = self.resume_checked = False
         self.wrapped_before = self.wrapped_seen = None
@@ -211,12 +211,17 @@ class Collector:
 
     def press_input(self, ticket):
         payload = evidence.ACTION[ticket.step]
+        baseline = ticket.step == forms.Step.BASELINE_INPUT
         wrapped = ticket.step == forms.Step.CANDIDATE_INPUT
 
         def verify():
             ticket.guard()
-            if self.inspect() is None:
+            inspected = self.inspect()
+            if inspected is None:
                 return False
+            if baseline:
+                # The exact draft is checked by the Door. The record and idle pane must still belong to this launch.
+                return inspected[0].working is False and self.continued_baseline() is not None
             if wrapped:
                 # The Door runs this check again after the paste, just before submitting.
                 found = self.record()
@@ -243,22 +248,49 @@ class Collector:
         ticket.guard()
         self.started(self.host.start(), self.baseline, resumed=False)
         self.baseline_launch = self.launch
-        self.baseline_frame = self.wait(ticket, self.ready)
-        if self.baseline_frame is None:
-            raise Stop('launch failed')
         yield self.capture('baseline-pin', {'launch': self.launch})
+        reason = 'baseline record unavailable'
+
+        def observe():
+            nonlocal reason
+            found = self.record()
+            frame = self.ready()
+            if found is None or not evidence.baseline_joined(found[1]):
+                reason = 'baseline record unavailable'
+                return None
+            reason = 'baseline composer unproved'
+            if frame is not None and (proof := self.capture('baseline-ready', found[1] | {'frame': frame})):
+                self.baseline_before = found[0]
+                return proof
+            return None
+
+        proof = self.wait(ticket, observe)
+        if proof is None:
+            raise Stop(reason)
+        self.baseline_ready = True
+        yield proof
+
+    def continued_baseline(self):
+        found = self.record()
+        if (found is None or self.baseline_before is None or not self.same_prefix(found[0], self.baseline_before)
+                or not evidence.baseline_joined(found[1])):
+            return None
+        return found
 
     def baseline_input(self, ticket):
         self.press_input(ticket)
-        if proof := self.wait(ticket, lambda: self.record_capture('baseline-turn')):
-            self.baseline_turn = True
-            yield proof
-        if (found := self.record()) is None:
-            return
-        self.prefix, data = found
-        if ready := self.capture('baseline-ready', data | {'frame': self.baseline_frame}):
-            self.baseline_ready = True
-            yield ready
+
+        def observe():
+            self.inspect()
+            found = self.continued_baseline()
+            self.prefix = found[0] if found is not None else None
+            return self.capture('baseline-turn', found[1]) if found is not None else None
+
+        proof = self.wait(ticket, observe)
+        if proof is None:
+            raise Stop('baseline prefix unavailable' if self.prefix is None else 'baseline evidence unproved')
+        self.baseline_turn = True
+        yield proof
 
     @staticmethod
     def same_prefix(snapshot, before):

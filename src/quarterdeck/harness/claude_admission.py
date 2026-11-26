@@ -47,7 +47,7 @@ class Case:
 # witness must name the same executable digest and native version as the reading.
 CASES = (
     Case(Step.BASELINE_START, 'baseline-pin', 'verified launch executable and native version', (NATIVE,)),
-    Case(Step.BASELINE_INPUT, 'baseline-ready', 'signed-in ready composer and owned record', (NATIVE,)),
+    Case(Step.BASELINE_START, 'baseline-ready', 'signed-in ready composer and owned record', (NATIVE,)),
     Case(Step.BASELINE_INPUT, 'baseline-turn', 'one exact root input, assistant usage, timed close and prefix hash',
          (NATIVE,)),
     Case(Step.CANDIDATE_RESUME, 'candidate-pin', 'verified launch executable and native version', (NATIVE,)),

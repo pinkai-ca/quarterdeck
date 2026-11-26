@@ -177,8 +177,8 @@ the reason `private tmux path too long`.
 
 | Stage | Input budget | Evidence |
 | --- | --- | --- |
-| Baseline start | Zero | Verified executable and version, plus an idle composer frame joined to the launch |
-| Baseline turn | One baseline root input | Exact input, native usage, timed close and old session prefix digest. The owned record binds the initial composer frame |
+| Baseline start | Zero | Verified executable and version, a readable record joined to this launch, and an idle composer frame from the same pane and process |
+| Baseline turn | One baseline root input | Exact input, native usage, timed close and old session prefix digest |
 | Candidate resume | Zero if no provider input | Candidate executable and version, ready composer, same record and old prefix, named remote resume. The first native append is checked here or from the first candidate input. Use a same-digest witness for ordinary Bash restart and its matched stop join |
 | Candidate screen | Zero if no provider input | Empty, held, folded and expanded composer, dated native model and effort results, next native model ID, status callback and measured footer. Prior same-digest evidence can supply a provider-backed control or allowance form |
 | Wrapped input | Candidate slot one | Measured idle wrapped carrier with matching IDs, one leading tab, U+200B and the opening tag on its own line. Start the fixed, bounded foreground Bash probe |
@@ -194,8 +194,12 @@ records the case, form, source, native version, executable digest and
 capture digest. Private raw captures are read in the disposable seat and
 dropped during its cleanup.
 
-Candidate resume requires a saved baseline prefix and a proved baseline
-input and close. A missing resumed record, a changed path, device/inode or
+The collector waits for both startup proofs before reserving the baseline
+input. The ordinary seat join needs a dated row from this launch. An undated
+record alone leaves the join pending. The Door checks that the same idle
+launch still owns a readable record continuing the startup bytes before
+pasting and again before submitting. Candidate resume requires the exact
+baseline input and close in the saved prefix. A missing resumed record, a changed path, device/inode or
 session, and a changed byte prefix have separate hold reasons. Complete rows
 appended to the same record remain outside the saved byte range. Their shapes
 can still affect whether a qualification case has enough evidence.

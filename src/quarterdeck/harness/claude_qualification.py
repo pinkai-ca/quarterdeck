@@ -46,6 +46,7 @@ RECORD_SHAPES = 'record-shapes.json'
 SAFE_STOPS = (*ABORTS, 'sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
               'unreserved launch opening', 'exact submission unconfirmed', 'working tool unconfirmed',
+              'baseline record unavailable', 'baseline composer unproved',
               'baseline prefix unavailable', 'baseline evidence unproved', 'resumed record unavailable',
               'resumed record identity changed', 'baseline prefix changed', 'private cleanup unconfirmed',
               'operator executable unavailable',
@@ -225,6 +226,8 @@ class Attempt:
                 self.observed[name] = item
 
     def collect(self, transport, stage):
+        if stage == Step.BASELINE_INPUT and 'baseline-ready' not in self.observed:
+            raise Stop('baseline evidence unproved')
         cost = COSTS.get(stage, ZERO)
         with self.reserve(stage, cost) as ticket:
             for item in transport.measure(ticket):
