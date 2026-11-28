@@ -20,7 +20,7 @@ from datetime import datetime
 from contextlib import nullcontext
 from pathlib import Path
 
-from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, pool_fence, post, seat as seatmod, seat_files, service, ship as shipmod, standing, watch
+from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, pool_fence, post, seat as seatmod, seat_files, scratch_teardown, service, ship as shipmod, standing, watch
 from . import service_wait
 from .follow_geometry import mark_disposable
 from .post import Attempts, Store
@@ -452,12 +452,16 @@ def run(ship: shipmod.Ship | None, keep: bool = False) -> tuple[bool, list[str]]
     else:
         ship, folder = temporary_copy(ship)
         tmux = Tmux.for_ship(ship)
+    retained, failure = None, None
     try:
         checks = Drill(ship, tmux).run()
         passed = all(c.passed for c in checks)
         # A truncated installed-command log should name its failures before its passes.
         lines = [str(c) for c in sorted(checks, key=lambda c: c.passed is not False)]
         lines.append(f"{'all' if passed else sum(not c.passed for c in checks)} {'passed' if passed else 'failed'} of {len(checks)} checks")
+    except BaseException as error:
+        failure = error
+        raise
     finally:
         try:
             if not keep:
@@ -466,13 +470,19 @@ def run(ship: shipmod.Ship | None, keep: bool = False) -> tuple[bool, list[str]]
                 finally:
                     if private and not tmux.close():
                         raise TmuxError(f'private drill cleanup held: {tmux.held}; retained ship {ship.folder}')
-                    shutil.rmtree(folder, ignore_errors=True)
+                    # Its programs are ended: every renewal is carried before anything of the scratch goes.
+                    _, retained = scratch_teardown.remove(folder)
+                    if retained and failure is not None:
+                        failure.add_note(retained)
         finally:
             if private:
                 if previous_socket is None:
                     os.environ.pop('QD_TMUX_SOCKET', None)
                 else:
                     os.environ['QD_TMUX_SOCKET'] = previous_socket
+    if retained:
+        lines.insert(0, f"FAIL  cleanup: {retained}")
+        passed = False
     if keep:
         session = next(iter(ship.sessions.values())).title
         lines.append(f'kept: ship {ship.folder} · {tmux.attach_command(session)}')

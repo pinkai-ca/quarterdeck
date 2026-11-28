@@ -1835,6 +1835,8 @@ class Seat:
         if not self._finish_retirement(launched):
             closed = f"pane {pane.id} closed" if pane is not None else "no pane"
             proof = f"{self.name} down · {closed} · process ended; credential renewal for {launched.pool} pending"
+            if kept := getattr(self, "carry_kept", None):
+                proof += f" ({kept})"
             if relaunch:
                 raise ShipError(proof)
             return proof
@@ -1859,7 +1861,22 @@ class Seat:
             from . import credential
 
             wait = credential.RESEED_WAIT if background else credential.DOWN_WAIT
-            lines = credential.reseed(self.ship, [self], wait=wait, include_usage=False)
+            from . import pool_fence
+            folder = getattr(self.ship, "folder", None)  # a stand-in with no folder is ordinary, as the fence has it
+            if folder is not None and pool_fence.root_of(folder) is not None:
+                # A throwaway's renewal reaches the shared sign-in at this proved end, before its launch goes. A seat
+                # the carry keeps keeps its launch and home, temporary or not, for the next round or the teardown's
+                # own check (scratch_teardown), and the reason goes back with the down.
+                lines, kept = credential.carry_before_teardown(self.ship, [self],
+                                                               wait=min(wait, credential.TEARDOWN_WAIT))
+                if kept:
+                    self.carry_kept = "; ".join(lines) or "its renewal was not carried"
+                    binding = dict(self._retirement_binding(launched), credential_pool=launched.pool)
+                    durable.replace_file(self.trusted / RETIRING, json.dumps(binding) + "\n")
+                    return False
+                lines = []
+            else:
+                lines = credential.reseed(self.ship, [self], wait=wait, include_usage=False)
             if credential.deferred(lines):
                 if not self.spec.temporary:
                     binding = dict(self._retirement_binding(launched), credential_pool=launched.pool)

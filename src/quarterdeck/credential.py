@@ -155,6 +155,8 @@ def freshness(pool: Pool, path: Path) -> tuple[float, float] | None:
 
 RESEED_WAIT = 2.0  # seconds the service's pass and watch wait for the reseed lock before they skip the round
 DOWN_WAIT = 30.0  # a seat going down waits longer, still bounded: its refresh is in hand
+TEARDOWN_WAIT = 5.0  # a disposable teardown's carry: a lock merely held is polled for a few seconds, then the
+                     # scratch is kept and named, never removed (scratch_teardown)
 SKIPPED = "credential reseed skipped: another reseed held the lock"
 COPY_REFRESHED = "refreshed while its copy was brought up; its refresh kept for the next pass"
 
@@ -807,7 +809,7 @@ def retire_home(ship: Ship, seat: Seat) -> None:
     _hold_record(ship, own.name, own.pool)
 
 
-def carry_before_teardown(ship: Ship, seats: list[Seat], *, wait: float = DOWN_WAIT) -> tuple[list[str], list[str]]:
+def carry_before_teardown(ship: Ship, seats: list[Seat], *, wait: float = TEARDOWN_WAIT) -> tuple[list[str], list[str]]:
     """The ordinary cleanup entry for seats being torn down, a disposable ship's lifetime bound included: before
     anything removes a home, each seat's renewal is reseeded as at its own down, so a disposable seat's newer renewal
     is carried into the sign-in its staged pool shares (pool_fence.approved_source).
@@ -817,9 +819,14 @@ def carry_before_teardown(ship: Ship, seats: list[Seat], *, wait: float = DOWN_W
     program it names is proved ended, by pid and start, so its last refresh can have arrived; a seat whose launch is
     unreadable, whose program still runs or whose end cannot be proved is not judged and keeps its home.
 
+    One round, bounded by ``wait``: the ship's reseed lock, the staged pool's and the shared sign-in's flock are each
+    polled until that one deadline, so a lock that is merely held for a moment settles within it; one held past it
+    keeps the seat. An unproved end, target or freshness is not retried: it keeps the seat at once.
+
     Returns the round's lines and the seats whose homes must stay: those not judged, those whose pool the fence
     refuses, and those whose renewal did not settle (the lock was held, the target or a freshness was unproved, or a
-    local file was retained). A temporary seat among them is held as at its own retirement, named on the status
+    local file was retained). A caller removes nothing of the scratch while this list is not empty
+    (scratch_teardown). A temporary seat among them is held as at its own retirement, named on the status
     line until settle_held finishes it; a declared seat's home is never removed by a teardown. Nothing here removes a
     home, a launch record or a file of the live sign-in other than the one carried into."""
     from .seat import process_alive

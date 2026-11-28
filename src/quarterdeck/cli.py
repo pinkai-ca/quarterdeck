@@ -505,20 +505,47 @@ def caller_of(ship: shipmod.Ship) -> str:
 
 def cmd_down(args: argparse.Namespace) -> list[str] | str:
     ship = load_ship(args)
+    from . import scratch_teardown
+    root = scratch_teardown.bound_root(ship)  # a throwaway's down proves its renewals carried; an ordinary one is as was
     if args.seat:
         if seatmod.is_leftover(ship, args.seat):
-            return seatmod.down_leftover(ship, Tmux.for_ship(ship), args.seat)  # a temporary seat its run left behind
-        if seatmod.is_check_scratch(ship, args.seat):
-            return seatmod.down_check_scratch(ship, Tmux.for_ship(ship), args.seat)
-        relaunch_intent.clear(ship.runtime, args.seat, f'qd down by {caller_of(ship)}')  # the person's word stands
-        return seat_of(ship, args.seat).down()
+            proof = seatmod.down_leftover(ship, Tmux.for_ship(ship), args.seat)  # a temporary seat its run left behind
+        elif seatmod.is_check_scratch(ship, args.seat):
+            # It retires only a check with no home, hold or session left; the same check below proves that holds.
+            proof = seatmod.down_check_scratch(ship, Tmux.for_ship(ship), args.seat)
+        else:
+            relaunch_intent.clear(ship.runtime, args.seat, f'qd down by {caller_of(ship)}')  # the person's word stands
+            proof = seat_of(ship, args.seat).down()
+        if root is None:
+            return proof
+        return [proof, *_carried(args, ship, root, [args.seat])]
     tmux = Tmux.for_ship(ship)
     relaunch_intent.clear_all(ship, f'qd down by {caller_of(ship)}')
     proofs = seatmod.bring_down(ship, tmux) + [service.stop(ship.runtime)]
     if tmux.legacy:
         proofs.append(f"tmux: brought down on tmux's default server {tmux.socket}, which is left running; "
                       f"qd up now starts this ship on its own server {shipsocket(ship)}")
+    if root is not None:
+        proofs += _carried(args, ship, root, None)
     return proofs
+
+
+def _carried(args: argparse.Namespace, ship, root: Path, names: list[str] | None) -> list[str]:
+    """A throwaway's down: once its programs are ended, every renewal its seats hold is carried. The words say
+    whether its scratch may now be removed by hand; a renewal not carried fails the command and names what stays."""
+    from . import scratch_teardown
+    settled = scratch_teardown.settle(ship, names)
+    if settled.clear:
+        if names is not None:
+            return [*settled.lines, f"{', '.join(names)}'s renewal carried; the throwaway {root} stays for its other seats"]
+        if others := scratch_teardown.siblings(ship):
+            return [*settled.lines, f"every seat's renewal of {ship.folder.name} carried; the throwaway {root} must stay "
+                    "until its other ships are down: " + "; ".join(others)]
+        return [*settled.lines, f"every seat's renewal carried and every ship of the throwaway {root} is down · "
+                "it may be removed"]
+    args.exit_code = 1
+    return [*settled.lines, scratch_teardown.retained_words(root, settled.reasons)
+            + "; qd down again once the reason is settled"]
 
 
 def cmd_attach(args: argparse.Namespace) -> None:

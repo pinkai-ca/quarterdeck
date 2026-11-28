@@ -315,10 +315,14 @@ def start_private(tmux: Tmux) -> None:
 
 
 def _release(tmux: Tmux | None, parent: Path | None) -> str | None:
+    """Close the private server, which ends the check's panes, then carry every renewal of the copy before its
+    scratch is removed (scratch_teardown); a copy that keeps one stays whole, and the words say where and why."""
     if tmux is not None and not tmux.close():
         return f"private tmux retained: {tmux.held}; ship retained at {parent}"
     if parent is not None:
-        shutil.rmtree(parent, ignore_errors=False)
+        from . import scratch_teardown
+        _, retained = scratch_teardown.remove(parent)
+        return retained
     return None
 
 
