@@ -31,6 +31,10 @@ TICK = 1.0  # the service's default wait after each pass, in seconds
 TICK_BOUNDS = (0.05, 5.0)  # inclusive; the heartbeat stays well inside servicectl's stale age
 STATUS_REFRESH = 30.0  # unchanged status: seconds after collection finishes
 STATUS_REFRESH_BOUNDS = (5.0, 300.0)
+# A person's seat named on the status line: its turn open with no new step this long, and its inbox watch off.
+# Fifteen minutes: past the longest measured model response (162 s) and the shell's own 600 s bound (stalled_turn.py).
+STALLED_TURN = 900.0
+STALLED_TURN_BOUNDS = (300.0, 86400.0)
 CARRY_BYTES = 100_000  # ship policy, not a provider capacity measurement
 
 
@@ -277,6 +281,7 @@ class Ship:
     push_reminder: str | None = None  # the seat ordered to read the hosted runs after pushes of main; [ship] push_reminder
     pr_screen: PullRequestScreen | None = None  # [pr_screen]; with none, the ship has no pull-request screen
     status_refresh: float = STATUS_REFRESH  # [ship] status_refresh; file changes still request collection
+    stalled_turn: float = STALLED_TURN  # [ship] stalled_turn: seconds an open turn of a person's seat goes without a step
     # The workspace as the declaration writes it, joined to the ship folder but never resolved: ``workspace`` is
     # resolved at load when relative. The jail's work check walks a seat's declared cwd from this one.
     declared_workspace: Path | None = field(default=None, compare=False)
@@ -558,6 +563,7 @@ def _from_text(text: str, folder: Path) -> Ship:
         cascade=declaration(data.get("cascade")),
         tick=_tick(head.get("tick", TICK)),
         status_refresh=_status_refresh(head.get("status_refresh", STATUS_REFRESH)),
+        stalled_turn=_stalled_turn(head.get("stalled_turn", STALLED_TURN)),
         code=code,
         carry_bytes=_carry_bytes(head.get("carry_bytes", CARRY_BYTES)),
         kind=head.get("kind", "crew"),
@@ -651,6 +657,18 @@ def _carry_bytes(value: object) -> int:
 def _status_refresh(value: object) -> float:
     low, high = STATUS_REFRESH_BOUNDS
     refused = ShipError(f"ship.status_refresh must be a number of seconds from {low:g} to {high:g}; got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise refused
+    if isinstance(value, int) and not low <= value <= high:
+        raise refused
+    if not math.isfinite(value) or not low <= value <= high:
+        raise refused
+    return float(value)
+
+
+def _stalled_turn(value: object) -> float:
+    low, high = STALLED_TURN_BOUNDS
+    refused = ShipError(f"ship.stalled_turn must be a number of seconds from {low:g} to {high:g}; got {value!r}")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise refused
     if isinstance(value, int) and not low <= value <= high:

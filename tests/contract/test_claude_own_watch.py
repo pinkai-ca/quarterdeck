@@ -190,7 +190,12 @@ def test_the_resumed_record_admits_the_ordinary_wake_and_restart(tmp_path, monke
     assert seat.defer_opening
 
     record(tmp_path, origin(OLD) + carriers[:-1])
-    assert 'queue' in human_wake.eligible(seat, screen)
+    # A notice the program took but has not delivered, after a turn the record proves ended: the waking line's
+    # composer decides (a program answering it shows its working sign); the restart below still holds.
+    assert human_wake.eligible(seat, screen) is None
+    working = harness.screen('\n'.join(['✻ Synthesizing… (esc to interrupt)', '─' * 80, '❯\xa0', '─' * 80,
+                                         '  ⏵⏵ bypass permissions on (shift+tab to cycle)']))
+    assert 'queue' in human_wake.eligible(seat, working)
     assert idle.check(harness.state_for_relaunch(path, AT + timedelta(seconds=5)), explicit=True).dimension == 'tools-unknown'
     if version == OLD:
         # The explicit restart can use the independently measured old-version footer.

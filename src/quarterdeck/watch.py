@@ -616,6 +616,7 @@ class Facts:
     unsettled: int = 0  # typed into a turn that ended in a recorded error: unacted or uncertain
     needs_human: list[str] = field(default_factory=list)
     unarmed: list[str] = field(default_factory=list)
+    stalled_turns: list[str] = field(default_factory=list)  # a person's seat: open turn, no new step, watch off
     watch_absorptions: list[str] = field(default_factory=list)
     walls: list[str] = field(default_factory=list)
     disks: list[tuple[str, int]] = field(default_factory=list)
@@ -1017,11 +1018,11 @@ def facts(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[tu
 POST, SLOW, DOOR = 'post', 'slow', 'door'
 _HUMAN_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('auth', SLOW),
                 ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('human-held', SLOW),
-                ('human-wake', SLOW), ('unarmed', POST))
+                ('human-wake', SLOW), ('stalled', POST), ('unarmed', POST))
 _CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('auth', SLOW),
                ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('queue', SLOW), ('door', DOOR),
                ('detached', POST))
-_SEAT_LISTS = ('waiting', 'needs_human', 'unarmed', 'pending', 'routes', 'unknown', 'queue_unknown', 'compactions',
+_SEAT_LISTS = ('waiting', 'needs_human', 'unarmed', 'stalled_turns', 'pending', 'routes', 'unknown', 'queue_unknown', 'compactions',
                'turn_errors', 'output_limits', 'sign_in_failures', 'ending', 'pane_obstructions', 'seat_holds')
 
 
@@ -1117,6 +1118,12 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
             if human_wake.action_required(seat, reason):
                 ops.append(('needs_human', name, 'once'))
                 ops.append(('pending', f"{name}: {reason}", 'append'))
+            elif reason in human_wake.RECORD_HOLDS:  # a waiting wake its record holds: named on every line
+                ops.append(('seat_holds', f"{name}: {reason}", 'append'))  # law: nothing-waits-silently
+        elif step == 'stalled':
+            from . import stalled_turn
+            if words := stalled_turn.line(seat):  # the kept fact and the watch alone, never the record
+                ops.append(('stalled_turns', words, 'append'))  # law: nothing-waits-silently
         elif step == 'unarmed':
             watch = post.watch_reading(seat.ship.runtime, name)
             if ctx.get('pending') and watch.armed is False:

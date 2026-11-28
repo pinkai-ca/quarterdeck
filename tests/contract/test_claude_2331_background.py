@@ -677,15 +677,19 @@ def test_the_stopped_notice_name_reaches_wake_status_and_the_move_proof(tmp_path
     monkeypatch.setattr(human_wake, 'candidate_hold', lambda *args: None)
     monkeypatch.setattr('quarterdeck.turn_failure.identity', lambda seat: {'seat': seat.name})
     assert record_follow.reader_class(harness) is not None  # the incremental follower qd status reads through
-    wake = human_wake.eligible(seat, Screen(text='Synthetic composer', box='', working=False))
+    # The record proves the turn completed, so its unresolved notice no longer holds the wake by itself: a composer
+    # read at rest and empty lets it through, and any other screen holds it under the record's named words.
+    assert human_wake.eligible(seat, Screen(text='Synthetic composer', box='', working=False)) is None
+    wake = human_wake.eligible(seat, Screen(text='Synthetic composer', box='', working=True))
     followed = record_follow.state(seat, record)
     hold = idle.check(harness.state(record))
+    busy = '; screen not proved ready and empty'
     if note is None:
-        assert wake == f'human wake held: record activity unknown (tools, queue); {STOPPED_RESUME}'
+        assert wake == f'human wake held: record activity unknown (tools, queue); {STOPPED_RESUME}{busy}'
         assert followed.queue_error == STOPPED_RESUME
         assert hold == idle.Hold('queue-unknown', f'queue unknown: {STOPPED_RESUME}')
     else:  # any other unresolved notice stays unnamed
-        assert wake == 'human wake held: record activity unknown (tools, queue)'
+        assert wake == f'human wake held: record activity unknown (tools, queue){busy}'
         assert followed.queue_error == 'task notification queue unresolved'
         assert hold.reason == 'queue unknown: task notification queue unresolved'
 

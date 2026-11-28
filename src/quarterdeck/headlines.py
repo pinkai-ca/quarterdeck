@@ -145,6 +145,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _count(facts.queued, 'queued', f'{facts.queued} queued behind a turn, oldest {facts.oldest_queued}m'),
         _count(facts.blind, 'blind'),
         _count(facts.unsettled, 'unsettled', f'{facts.unsettled} unsettled after an error'),
+        _named(facts.stalled_turns, 'stalled turns', singular='stalled turn'),
         _named(facts.unarmed, 'unarmed', lambda name: f'{name}: no watch armed'),
         _named(facts.watch_absorptions, 'absorbed inbox messages', singular='absorbed inbox message'),
         _named(facts.pending, 'pending'),

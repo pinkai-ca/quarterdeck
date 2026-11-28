@@ -68,6 +68,7 @@ operator = "Admiral"                 # what this ship calls its human
 workspace = "~/dev/quarterdeck"      # the default working directory of every seat
 tick = 1.0                           # the service's wait after each pass, in seconds: the default
 carry_bytes = 100000                 # policy bound for first message and each index page, UTF-8 bytes
+# stalled_turn = 900                 # seconds a person's seat's open turn may go without a step, watch off, before it is named
 # push_reminder = "reviewer"         # optional: the seat ordered to read the hosted runs after pushes of main
 
 [pools.claude-primary]

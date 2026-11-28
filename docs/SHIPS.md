@@ -153,6 +153,8 @@ After that, [How to use it](../README.md#how-to-use-it) has the everyday command
 
 A fresh start gives an agent a new conversation. The agent receives the agent's brief and an index of the agent's open messages, one line for each message, by thread: the messages the agent still has to answer, and the messages the agent sent that still wait for an answer. The index tells the agent to read a thread whole before acting on any message of that thread, and the agent prints the thread with `qd thread <id>`. A handoff is a note that an agent addresses to itself before a fresh start; the agent receives each handoff that is still open in full, ahead of the index.
 
+`stalled_turn`, under `[ship]` in `ship.toml`, is how many seconds the open turn of a seat in a person's session may go without a new step, with its inbox watch off, before the status line names the seat and the systems seats are told once. It defaults to 900 (fifteen minutes, past the longest measured model response and the shell's 600-second bound) and accepts numbers from 300 through 86400 inclusive. The line is a fact for judgment only; nothing restarts or types because of it.
+
 `carry_bytes`, under `[ship]` in `ship.toml`, bounds the size of an agent's first message after a restart or a fresh start, and of each page of the index. A longer index is split into pages, and a handoff too long for the first message is handed over as a file that the agent reads first.
 
 ```sh

@@ -170,6 +170,7 @@ The modules that the framework table does not list, the module of each part amon
 | `pane_obstruction.py` | one small marker that names why the door held a paste, such as a pane too short |
 | `pending_lifecycle.py` | journal retirement by the journal's writer, and the last exact join of a retiring launch |
 | `person_quiet.py` | a human seat's quiet time, from the seat's record, and one wake per readiness |
+| `stalled_turn.py` | a person's seat whose open turn has had no new step for `[ship] stalled_turn` with its inbox watch off: the service's kept fact of turn progress, the status line's words and the one alarm report, which starts nothing |
 | `post.py` | Post: orders, reports, questions, answers and acknowledgments as immutable files; the store, the inbox, the attempts and the watch |
 | `post_index.py` | disposable metadata index for exact post references and recipient inboxes |
 | `post_dir.py` | every path under `runtime/post` opened folder by folder, so that a link is refused by name and never followed |

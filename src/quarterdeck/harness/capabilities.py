@@ -188,3 +188,21 @@ def named_record_holds(harness: str | None) -> tuple[str, ...]:
         from .claude_background import STOPPED_RESUME
         return (MIXED_REMOTE_INPUT, STOPPED_RESUME)
     return ()
+
+
+def unrelated_record_holds(harness: str | None) -> tuple[str, ...]:
+    """The exact queue reasons an adapter establishes for notices of the program's own background work, which no
+    person typed: where the record proves the turn completed, these alone do not hold a person's waking line, and
+    the composer read on its own decides. Every other unknown, an uncertain queue slot above all, still holds."""
+    if harness in ('claude', 'fake'):  # the synthetic adapter reads the same record shapes with the same reader
+        from .claude_background import STOPPED_RESUME
+        return ('task notification queue unresolved', STOPPED_RESUME)
+    return ()
+
+
+def unrelated_input_skips(harness: str | None) -> frozenset[tuple[str, str]]:
+    """The input reader's skips that name only those same notices: the rows they cover are the program's own
+    notices, never a person's typing, so a fixed line is never among them."""
+    if harness in ('claude', 'fake'):
+        return frozenset({('queue-operation', 'task notification queue unresolved')})
+    return frozenset()

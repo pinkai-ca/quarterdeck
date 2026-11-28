@@ -26,6 +26,11 @@ FAILURE_REASONS = frozenset(
     for phase in ('ownership', 'pass', 'alarm', 'observation')
     for kind in ('I/O', 'metadata', 'ownership', 'operation'))
 NO_SCREEN = object()
+# A record the wake cannot read at all: it holds, and the status line names it while a message waits for the wake.
+RECORD_MISSING = 'human wake owned record unknown; no waking input'
+RECORD_UNREADABLE = 'human wake held: record activity unknown (turn, tools, queue); record unreadable'
+RECEIPT_UNREADABLE = 'human wake prior receipt unknown; no waking input'
+RECORD_HOLDS = (RECORD_MISSING, RECORD_UNREADABLE, RECEIPT_UNREADABLE)
 PHASES = {'prepared', 'pasting', 'submitting', 'submitted', 'queued', 'delivered', 'cancelled'}
 
 
@@ -315,14 +320,18 @@ def prior_receipt(seat, record, since, proof=None) -> str | None:
         inputs = seat.harness.inputs(record)
         diagnostics = getattr(inputs, 'diagnostics', None)
         if diagnostics is not None and diagnostics()['total']:
-            return 'human wake prior receipt parse incomplete; no waking input'
+            from .harness.capabilities import unrelated_input_skips
+            skips = {(item['kind'], item['reason']) for item in diagnostics()['counts']}
+            tolerated = unrelated_input_skips(getattr(seat.harness, 'name', None))
+            if not tolerated or not skips <= tolerated or not notice_queue_alone(seat, record):
+                return 'human wake prior receipt parse incomplete; no waking input'
         result = input_receipt.confirmed(seat.harness, record, LINE, since)
         if record_fingerprint(record) != stamp or seat.record() != record:
             return 'human wake prior receipt source changed; no waking input'
         if result is not None:
             return 'human wake receipt-time boundary ambiguous; no waking input'
     except (OSError, ValueError, KeyError, TypeError):
-        return 'human wake prior receipt unknown; no waking input'
+        return RECEIPT_UNREADABLE
     return None
 
 
@@ -396,6 +405,48 @@ def width_hold(harness, pane) -> str | None:
     return None
 
 
+def record_unknown(state) -> list[str]:
+    """What the record cannot say of its activity: its turn, its tools, its queue."""
+    unknown = []
+    if type(state.turn_open) is not bool:
+        unknown.append('turn')
+    if not isinstance(state.pending_tools, tuple):
+        unknown.append('tools')
+    if not isinstance(state.queued, tuple) or state.queue_error is not None:
+        unknown.append('queue')
+    return unknown
+
+
+def notice_queue_alone(seat, record) -> bool:
+    """The input reader's one skip is the unresolved notice queue, and the record proves its turn completed with
+    its queue unresolved: the same reading the composer decides on. Anything else stays incomplete."""
+    stamp = record_fingerprint(record)
+    state = seat.harness.state(record)
+    unknown = record_unknown(state)
+    return completed_turn(state, unknown, seat.harness) and record_fingerprint(record) == stamp
+
+
+def completed_turn(state, unknown, harness) -> bool:
+    """The record proves its last turn completed, and what it cannot say is only what the adapter declares as
+    notices of the program's own work (harness/capabilities.py: unrelated_record_holds), with the tools they leave
+    unknown.
+
+    The shared idle proof decides, with the tools taken as none: a turn open or unknown, any queued candidate, an
+    uncertain queue slot, an input the adapter holds by name, or a last input without its timed completion still
+    holds. Nothing here reads age.
+    """
+    from .harness.capabilities import unrelated_record_holds
+    if ('turn' in unknown or state.turn_open is not False or 'queue' not in unknown
+            or state.queue_error not in unrelated_record_holds(getattr(harness, 'name', None))):
+        return False
+    from dataclasses import replace
+    from . import idle
+    rest = replace(state, pending_tools=(), active_tools=())
+    if state.queued != ():
+        return False  # a candidate input in the queue may be the person's own: never taken as nothing
+    return idle.check(replace(rest, queue_error=None)) is None
+
+
 def eligible(seat, screen=NO_SCREEN, proof=None) -> str | None:
     """Metadata holds, owned identity, record proof, then the supplied screen last."""
     if reason := candidate_hold(seat, proof):
@@ -406,7 +457,7 @@ def eligible(seat, screen=NO_SCREEN, proof=None) -> str | None:
     joined = seat.join()
     if joined.record is None:
         if joined.reason != 'no record yet':
-            return 'human wake owned record unknown; no waking input'
+            return RECORD_MISSING
     else:
         try:
             stamp = record_fingerprint(joined.record)
@@ -414,21 +465,29 @@ def eligible(seat, screen=NO_SCREEN, proof=None) -> str | None:
             if record_fingerprint(joined.record) != stamp:
                 return 'human wake held: record activity unknown (turn, tools, queue); record changed'
         except (OSError, ValueError, TypeError):
-            return 'human wake held: record activity unknown (turn, tools, queue); record unreadable'
-        unknown = []
-        if type(state.turn_open) is not bool:
-            unknown.append('turn')
-        if not isinstance(state.pending_tools, tuple):
-            unknown.append('tools')
-        if not isinstance(state.queued, tuple) or state.queue_error is not None:
-            unknown.append('queue')
+            return RECORD_UNREADABLE
+        unknown = record_unknown(state)
         if unknown:
             # A hold the adapter names from measured rows is said by its name; any other unknown stays unnamed.
             from .harness.capabilities import named_record_holds
             declared = named_record_holds(getattr(seat.harness, 'name', None))
             named = [fact for fact in (state.queue_error, getattr(state, 'input_hold', None)) if fact in declared]
-            return ('human wake held: record activity unknown (' + ', '.join(unknown) + ')'
+            held = ('human wake held: record activity unknown (' + ', '.join(unknown) + ')'
                     + ''.join(f'; {fact}' for fact in named))
+            if not completed_turn(state, unknown, seat.harness):
+                return held
+            # The record proves the turn completed; only its tools or queue evidence is absent or unresolved, such
+            # as a notice an earlier process queued and never took. The composer, read on its own, decides.
+            if state.failure:
+                from .auth_failure import wakeable
+                if not wakeable(seat, state):
+                    return 'human wake recorded turn error; person must intervene'
+            if proof is not None:
+                if reason := prior_receipt(seat, joined.record, datetime.fromisoformat(proof.data['since']), proof):
+                    return reason
+            if screen is NO_SCREEN:
+                return None  # every caller reads the screen next, and screen_hold decides before any input
+            return f'{held}; screen not proved ready and empty' if screen_hold(screen) else None
         if state.turn_open is not False or state.pending_tools != () or state.queued != ():
             return 'human wake waiting for recorded work to end'
         if state.failure:
@@ -562,7 +621,7 @@ def _run(seat, *, observe_delivery=None) -> str | None:
         return reason
     door = Door(seat)
     screen = door.screen()
-    if reason := screen_hold(screen):
+    if reason := eligible(seat, screen):  # the record read again beside the screen: its own hold names it
         return reason
     reading = door._reading(screen)
     if not reading.open:

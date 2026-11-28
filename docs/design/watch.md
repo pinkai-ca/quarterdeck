@@ -16,7 +16,7 @@ Status and doctor share a read-only diagnosis of a leftover `service.delivery` p
 | --- | --- |
 | idle | Last turn ended, nothing queued. A never-active seat is not stalled. |
 | working | Open turn with steps still arriving; name its open tool and elapsed time. |
-| stalled | Open turn with ten minutes since the last step; keep the tool named. |
+| stalled | Open turn with ten minutes since the last step; keep the tool named. A person's seat has its own line, below. |
 | off | No running program in the owned pane, with the observed exit/crash/missing-pane reason. |
 | refused/failed | Ended turn with a reader-recognized failure kind/code; never relabel it idle. |
 | unknown | The reader could not establish activity, including an unreadable saved record pointer. |
@@ -26,6 +26,9 @@ The door is open only with a known empty box and no obstruction, including a wor
 Text the door did not type is left untouched. It waits in the inbox and raises the seat's human-attention alert; it is not lifted, restored or sent. A scrolled pane can remain open where the measured transport preserves scrollback. The [door](door.md) owns paste verification, pending input, uncertainty bounds, layout and waking rules. [Harnesses](harnesses.md) owns version-specific control dialogs and native screen grammars.
 
 `qd watch` prints the crew table; `qd watch <seat>` gives the full reading. `--save-screen` captures a scrubbed fixture for investigation. Screen-only queued evidence is not a receipt. An unreadable/empty saved pointer reports its join reason; a seat that has not yet obtained a record keeps its initial idle reading.
+
+
+**A person's stalled turn.** The status line names a seat in a human session whose turn is open, with no new step for `[ship] stalled_turn` seconds (default 900, from 300 to 86400), and whose inbox watch is off: `desk: turn open, no new step for 8h46m; inbox watch off`. A step is a change in the reader's own turn progress: a turn opened or ended, a tool called, a result returned, the tools it shows active, the count of ended turns. A queued input or notice, a tool state the reader cannot settle, bookkeeping rows and any other write are not steps and never restart the clock. The service reads the record in its person's-session pass, apart from the wake and the alarms, and keeps the fact in `runtime/trusted/<seat>/stalled-turn.json`: the launch, whether a turn is open, a digest of that progress and since when it has stood unchanged; status and the alarm read only the fact, the launch, the pane and the watch. A changed digest, and the first reading of a launch, are dated at the record's last write and never later than the pass, so the line can be late, never early. A new step, the turn's end, a running watch, a new launch, a dead or replaced pane or the seat down clears it; a turn the record cannot read names nothing here. The bound was measured on twelve days of the crew's records of one program, timings and row kinds only: with no tool open, the longest span between two changes of that progress was 162 s (p99.9 66 s over 35,199); with a tool open, 600 s, the shell's own bound. The same fact goes once, worded to stay the same while it stands, by the person's-seat alarm road to the systems seats and the desk; beside a reason already standing there it is added to the alarm's words, so a new report names both. It is a report for the systems seat's judgment, never a restart, a wake or any other act. The ordinary crew activity `stalled` keeps its own ten minutes.
 
 ### Operational notices from ship-local tools
 

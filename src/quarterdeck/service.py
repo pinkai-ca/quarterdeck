@@ -1072,8 +1072,15 @@ class Service:
         if reason != self.told.get(seat.name):
             self.told[seat.name] = reason
         door_reason = reason if reason and not reason.startswith(unconfirmed_alert.PREFIX) else None
-        alarms.notify(self, seat.name, seat.session.human, door_reason,
-                      f'{seat.name} obstructed, {door_reason}' if door_reason else None,
+        body = f'{seat.name} obstructed, {door_reason}' if door_reason else None
+        if seat.session.human:
+            from . import stalled_turn
+            # The systems seat's to judge: a report only, never a restart, a wake or any other act. Beside a reason
+            # already standing it changes the alarm's words, so a new report says both rather than one hiding it.
+            if stalled := stalled_turn.alarm(seat):
+                door_reason = f'{door_reason}; {stalled}' if door_reason else stalled
+                body = f'{body}; {stalled}' if body else f'{seat.name}: {stalled}'
+        alarms.notify(self, seat.name, seat.session.human, door_reason, body,
                       desk_now=person_only(door_reason) if door_reason else False,
                       initial=self.alarm_recipients(seat, door_reason) if door_reason else [],
                       recover_initial=not renewing, ship=seat.ship)
@@ -2338,8 +2345,9 @@ class Service:
                 self.log('error', step='output-limits', seat=seat.name, error=repr(error))
 
     def person_quiet(self) -> None:
-        """For each seat in a human session: keep the person's quiet time, and post its one wake when due."""
-        from . import person_quiet
+        """For each seat in a human session: keep the person's quiet time, and post its one wake when due; and keep
+        the fact of a turn left open with no new step, which the status line and the alarm read on later passes."""
+        from . import person_quiet, stalled_turn
         for seat in self.resolved_seats():
             if not seat.session.human:
                 continue
@@ -2347,6 +2355,7 @@ class Service:
                 person_quiet.tick(seat, self.store)
             except (OSError, ShipError) as error:
                 self.log('error', step='person_quiet', seat=seat.name, error=repr(error))
+            stalled_turn.observe(seat)  # raises nothing: a failed reading keeps the fact as it was
 
     def request_fresh_handoff(self, seat: Seat, *, reason: str, caller: str | None = None,
                               expected_launch=None):
