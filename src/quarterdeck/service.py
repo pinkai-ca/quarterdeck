@@ -192,8 +192,9 @@ class Service:
         self.legacy_lock: int | None = None  # the earlier service lock, held for that installer until it exits
 
     def run(self) -> None:
-        from . import pool_fence
+        from . import disposable_lease, pool_fence
         pool_fence.require(self.ship, "service start")  # a disposable ship's pools are its staged ones, or nothing runs
+        disposable_lease.admit(self.ship, "service start")  # and its lifetime timer runs, within its life
         self.lock = acquire_lock(self.runtime)  # one service per ship, for its whole life
         from . import install
         if install.EARLIER_INSTALLER is not None:
@@ -327,6 +328,16 @@ class Service:
                 self.log("error", step="pool-fence", error="; ".join(refused))
             return
         self.fence_logged = None
+        from . import disposable_lease
+        try:
+            disposable_lease.admit(self.ship, "service pass")
+        except ShipError as error:
+            # A throwaway past its life does nothing of a pass; its timer ends this service.
+            if getattr(self, 'lease_logged', None) != str(error):
+                self.lease_logged = str(error)
+                self.log("error", step="lifetime", error=str(error))
+            return
+        self.lease_logged = None
         self.rebind()
         self.structure_passes.begin()
         self._accounting_tick = True

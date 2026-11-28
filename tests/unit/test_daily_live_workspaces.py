@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import daily_live, install
+from quarterdeck import daily_live, disposable_lease, install
 from quarterdeck.ship import ShipError, load
 
 
@@ -90,6 +90,7 @@ cwd = "../project"
 
     monkeypatch.setattr(daily_live, 'open_private', private)
     monkeypatch.setattr(daily_live.subprocess, 'run', run)
+    monkeypatch.setattr(disposable_lease, 'pin_server', lambda ship, server: None)  # a stand-in server has no pid
     result = daily_live.invoke(origin, 'fake', scratch, '/synthetic/qd')
     assert result.exit_code == 0 and result.retained is None
     assert len(seen) == 2 and seen[0] == seen[1]
@@ -158,6 +159,9 @@ config_dir = {json.dumps(str(sign_in))}
         assert pool_fence.refusals(copied) == []
         record = json.loads((parent / pool_fence.SCRATCH / pool_fence.RECORD).read_text())
         assert record['ships']['origin']['socket'] == '/synthetic/private/socket'
+        assert record['lease']['deadline'] == record['lease']['armed_at'] + 30 * 60, 'its life began before its server'
+        assert disposable_lease.timer_held(parent), 'its lifetime timer runs before the check does'
+        assert pinned == [(copied.folder, '/synthetic/private/socket')], 'its server pinned before the check'
         checked.append(copied.folder)
         return SimpleNamespace(returncode=0, stdout='synthetic check', stderr='')
 
@@ -165,6 +169,8 @@ config_dir = {json.dumps(str(sign_in))}
         socket='/synthetic/private/socket', close=lambda: True, new_session=lambda name: 'bootstrap',
         kill_session_id=lambda identity: None, run=lambda *args: '80x24\n'))
     monkeypatch.setattr(daily_live.subprocess, 'run', run)
+    pinned = []
+    monkeypatch.setattr(disposable_lease, 'pin_server', lambda ship, server: pinned.append((ship.folder, server.socket)))
     result = daily_live.invoke(origin, 'fake', tmp_path / 'scratch', '/synthetic/qd')
     assert result.exit_code == 0 and result.retained is None and len(checked) == 1
     assert not Path(result.place).exists(), 'the scratch and its staged pools leave with the throwaway'

@@ -11,15 +11,15 @@ from .ship import ShipError
 MAPS = ("payment", "subscription_home", "provider", "key_env", "key_fallback", "endpoint", "model")
 SCALARS = ("programs", "desk", "captain", "engineer", "workspace", "name", "folder",
            "existing", "check", "start", "wait_for_sign_in", "operator", "office", "accept", "use_defaults",
-           "disposable")
+           "disposable", "life")
 ROLES = ("desk", "captain", "engineering")
 SEAT_FIELDS = ("name", "harness", "model", "effort", "model_mode", "effort_mode", "pools")
 MISSING = object()
 # What the office alone reads (setup.first_step, setup_proposal.build with desk_only): its two consents, the use of
 # defaults, and the desk's own answers, which a run with a crew carries into the office the same way: the operator, the
 # office's title, the desk's seat (``desk`` is its program) and that program's pool, in the maps keyed by program.
-OFFICE_SCALARS = ("accept", "start", "use_defaults", "operator", "office", "desk", "disposable")
-CONSENTS = ("accept", "start", "use_defaults", "disposable")  # how a run goes, not what the office declares
+OFFICE_SCALARS = ("accept", "start", "use_defaults", "operator", "office", "desk", "disposable", "life")
+CONSENTS = ("accept", "start", "use_defaults", "disposable", "life")  # how a run goes, not what the office declares
 OFFICE_SEATS = ("desk",)
 # Every other answer only a crew reads, so only such an answer asks for a crew. Derived, so a new answer counts for the
 # crew unless the office reads it too.
@@ -148,6 +148,9 @@ def validate(answers: dict) -> None:
     for name in ("accept", "use_defaults", "check", "start", "wait_for_sign_in", "disposable"):
         if name in answers and answers[name] not in ("yes", "no"):
             raise ShipError(f"answer {name}: choose yes or no")
+    if "life" in answers:
+        from .disposable_lease import life_seconds
+        life_seconds(answers["life"])  # whole minutes, 1 to 480
 
 
 def read_answers(args: argparse.Namespace) -> dict:
@@ -185,7 +188,7 @@ def read_answers(args: argparse.Namespace) -> dict:
     for edit in edits:
         if not isinstance(edit, dict) or set(edit) != {"field", "value"} or not isinstance(edit["field"], str):
             raise ShipError("answer edits must contain exactly field and value")
-        if edit["field"] in ("accept", "check", "start", "disposable"):
+        if edit["field"] in ("accept", "check", "start", "disposable", "life"):
             raise ShipError(f"answer edits: supply {edit['field']} separately as explicit consent")
         revise(answers, edit["field"], edit["value"])
     if args.ship:
@@ -326,7 +329,7 @@ class Conversation:
             if action in ("stop", "no"):
                 return False
             field, equals, raw = action.partition("=")
-            if not equals or not raw or field in ("accept", "check", "start", "disposable"):
+            if not equals or not raw or field in ("accept", "check", "start", "disposable", "life"):
                 raise ShipError("summary edit needs a documented FIELD=VALUE, accept, or stop")
             revise(self.answers, field, text_or_json(raw))
             self.suggestions.discard(field)

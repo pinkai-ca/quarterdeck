@@ -55,6 +55,32 @@ The copies that `qd drill` and the daily live check make are cleaned up in the s
 
 The throwaway is held to its staged pools at every step, not only when it is made. If the declaration of a ship in the project names any other folder for a subscription pool, or names a link or an alias to one, the ship is refused. So is a staged folder that holds any link but the approved one, and a ship folder that the record does not bind. Its service does not start, or stops acting at its next pass. Its seats are not built, `qd check` refuses, `qd doctor` fails the pool, and no usage is read. Nothing falls back to ordinary behavior. A copy that `qd drill` or the daily live check makes of a ship is staged and bound in the same way, inside its own temporary folder.
 
+### A throwaway's life
+
+A throwaway lives 30 minutes from its first start. Choose another life, from 1 to 480 minutes, before anything of it starts:
+
+```sh
+.venv/bin/qd init --disposable --life 90
+.venv/bin/qd setup --disposable yes --life 90
+.venv/bin/qd drill --life 60
+```
+
+In an answers file the life is `"life": "90"`. A later `qd init` or `qd setup` in the same project may choose the life again while nothing of it has started. The first start fixes the life: the first service, seat or check of either ship of the project, which share one deadline. A restart, a rerun or a second start never moves the deadline. The daily live check's copies live the default 30 minutes.
+
+The record holds the life and, from the first start, the time it started and its deadline. A timer of its own keeps the deadline: a separate process that starts before the throwaway's first service or seat, and runs apart from your real ships. If the timer cannot be proved running, nothing of the throwaway starts. When the throwaway's tmux server starts, the record also pins that server: its socket, its process and when that process started.
+
+At the deadline, the timer ends only what the record names, for each ship of the throwaway whose folder is still the one recorded:
+
+- its service, by the ordinary stop of that service, even if the service is stuck;
+- each pinned tmux server, and with it every pane. A server that answers at that place but is not the pinned process is named in the receipt and left alone;
+- each seat program, the ship's own seats and a check's temporary seats alike, that is still running as its launch record names it.
+
+Then each seat's renewal is carried into your real sign-in, as at its own down, once its program is proved ended. This is the same checked cleanup every throwaway's teardown takes. A renewal whose lock is held is waited for a few seconds; if it still cannot be carried, the seat's folder is kept, and the receipt says why.
+
+The timer deletes nothing. It writes a receipt, `.qd-disposable/expiry.json`, that names what was ended, what could not be proved and what cleanup remains. From then on the throwaway takes no new work and starts nothing: `qd up`, `qd restart`, `qd fresh`, `qd post`, `qd check`, `qd service`, `qd sync`, `qd doctor`, interactive `qd attach`, `qd setup`, `qd init` and `qd raise` all refuse, and the service, if it still ran, does nothing more. Reading it and cleaning it up remain: `qd status`, `qd watch`, `qd ls`, `qd thread`, `qd inbox`, `qd brief`, `qd ledger`, `qd controls`, `qd attach --follow` without `--fit`, `qd down`, `qd stop`, `qd credential release` and `qd set-aside`. Remove the folder yourself when you no longer need what it holds.
+
+What keeps running if the timer cannot prove something: a service whose stop is not confirmed, a server that still answers after its end was asked, or a program that outlives its signals keeps running, and the receipt names it. So does anything if the timer itself is stopped or the machine sleeps through the deadline: the deadline still stands, and the next start, or any refused command, starts the timer again to finish. If the scratch's folder is moved or removed, the timer ends with it and ends nothing.
+
 ## Ask your desk for a project ship
 
 The desk chooses the kind (`default`, `forum`, `cascade` or `shuttle`) and the office pools for the new ship, then runs `qd raise`. Declare those pools in `office/ship.toml` first. A template's pool takes the office pool of the same name, or the office pool that `--pool` maps the template's pool to, as in this proposal of a shuttle named `mission`:

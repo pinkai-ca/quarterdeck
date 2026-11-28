@@ -62,6 +62,9 @@ def _main(argv: list[str] | None) -> int:
                             or getattr(args, 'settle_delivery', False))))  # an act, not the service
     if not runs_itself and not (args.run is cmd_controls and getattr(args, "harness", None)):
         handoff(args, argv)
+    if (refused := lease_refusal(args)) is not None:
+        completed_error(f"qd: {refused}")
+        return 2
     try:
         result = args.run(args)
         status = getattr(args, "exit_code", 0)
@@ -99,6 +102,21 @@ TERMINAL_REPLIES_HANDOFF = "terminal-replies-v2"
 HANDED = copy_state.DEFAULT_SHIP_ENV
 
 
+def ship_folder(args: argparse.Namespace) -> Path:
+    """The named ship's folder, resolved once for the command: the handoff, the lease check and the verb share it.
+    A refusal is kept too, so the verb raises the same error the first resolution met."""
+    resolved = getattr(args, 'ship_folder', None)
+    if resolved is None:
+        try:
+            resolved = shipmod.find(args.ship)
+        except ShipError as error:
+            resolved = error
+        args.ship_folder = resolved
+    if isinstance(resolved, ShipError):
+        raise resolved
+    return resolved
+
+
 def needs_ship(args: argparse.Namespace) -> bool:
     """Verbs that act on no ship, or on the practice ship when none is named, never take the default."""
     if args.run is cmd_upgrade and getattr(args, 'all_ships', False):
@@ -128,12 +146,52 @@ def choose_default(args: argparse.Namespace, argv: list[str]) -> list[str]:
     return ["--ship", str(folder), *argv]
 
 
+def takes_named_ship(args: argparse.Namespace) -> bool:
+    """Whether the verb acts on a ship named by --ship or QD_SHIP. Unlike needs_ship, which says whether bare qd may
+    choose the default, a drill takes a named ship (and its own practice ship only when none is named)."""
+    if not (args.ship or os.environ.get("QD_SHIP")):
+        return False
+    return args.run is cmd_drill or needs_ship(args)
+
+
+def lease_refusal(args: argparse.Namespace) -> str | None:
+    """Why a throwaway refuses this verb: past its life, or with no lease proved, it takes no new work, start or
+    restart (disposable_lease). Reading it and exact cleanup remain: the verbs of AFTER_LIFE, the service's settle acts
+    and a follow view without --fit, which reads panes and types nothing. Interactive attach and qd doctor are
+    refused, since one gives a held pane a keyboard and the other runs programs. In a marked project, setup, init and
+    raise are refused before any ship is chosen. An ordinary ship, and a verb that names no ship, pass untouched."""
+    from . import disposable_lease
+    if args.run in (cmd_setup, cmd_init, cmd_raise):
+        return project_lease_refusal()
+    if args.run in AFTER_LIFE or not takes_named_ship(args):
+        return None
+    if args.run is cmd_service and (getattr(args, 'settle_barrier', False) or getattr(args, 'settle_delivery', False)):
+        return None
+    if args.run is cmd_attach and getattr(args, 'follow', False) and not getattr(args, 'fit', False):
+        return None
+    try:
+        folder = ship_folder(args)
+    except ShipError:
+        return None  # the verb says what is wrong with the ship folder
+    return disposable_lease.refusal(folder)
+
+
+def project_lease_refusal() -> str | None:
+    """A marked project past its life, or whose lease is not proved, takes no setup, init or raise at all."""
+    from . import disposable_lease, pool_fence, setup
+    try:
+        project = setup.Operations().project_folder().resolve()
+    except (ShipError, OSError):
+        return None  # the verb says why it has no project
+    return disposable_lease.root_refusal(project) if pool_fence.marked(project) else None
+
+
 def handoff(args: argparse.Namespace, argv: list[str]) -> None:
     """A ship with an installed copy of the framework is run by that copy, whichever qd was typed."""
     if not (args.ship or os.environ.get("QD_SHIP")):
         return
     try:
-        folder = shipmod.find(args.ship)
+        folder = ship_folder(args)
     except ShipError:
         return  # the verb says what is wrong with the ship folder
     if args.default_ship:
@@ -178,8 +236,12 @@ def build_parser() -> argparse.ArgumentParser:
     from . import setup
     p = verb("init", cmd_init, "create the project's office and bring up its desk alone")
     p.add_argument("--disposable", action="store_true",
-                   help="mark this new project a throwaway: its subscription pools are staged inside it, and its "
-                        "services never write a live sign-in; later setup there honors the mark")
+                   help="mark this new project a throwaway: its subscription pools are staged inside it, each linked "
+                        "to your shared sign-in, which receives only a renewal proved newer; later setup there honors "
+                        "the mark")
+    p.add_argument("--life", metavar="MINUTES",
+                   help="the throwaway's life, 1 to 480 minutes (default 30), chosen before its first start; at its "
+                        "end its services, server and programs are ended and it takes no new work")
     from . import raise_ship
     p = verb("raise", cmd_raise, "ask the person, declare a template ship and bring up its crew")
     raise_ship.arguments(p)
@@ -307,6 +369,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "never from a jail")
     p = verb("drill", cmd_drill, "the all-hands drill: on the drydock's simulator, or on --ship with real programs")
     p.add_argument("--keep", action="store_true", help="keep the temporary ship and its tmux server for a look")
+    p.add_argument("--life", metavar="MINUTES",
+                   help="the throwaway ship's life, 1 to 480 minutes (default 30); at its end it is ended")
     p = verb("check", cmd_check, "prove the installed version of a program live, on a throwaway seat (spends tokens)")
     p.add_argument("harness", choices=[n for n in harnesses.NAMES if not harnesses.get(n).synthetic])
     p.add_argument("--model", metavar="ID", help="launch the throwaway seat on this model; require observed confirmation")
@@ -343,7 +407,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def load_ship(args: argparse.Namespace) -> shipmod.Ship:
-    return shipmod.load(shipmod.find(args.ship))
+    return shipmod.load(ship_folder(args))
 
 
 def seat_of(ship: shipmod.Ship, name: str, *, launching: bool = False) -> seatmod.Seat:
@@ -1041,7 +1105,7 @@ def cmd_status(args: argparse.Namespace) -> Reading:
         if not args.json:
             raise ShipError('status --public requires --json')
         try:
-            folder = shipmod.find(args.ship)
+            folder = ship_folder(args)
         except (ShipError, OSError, ValueError):
             raise ShipError('public status unavailable') from None
         if (reading := status_snapshot.public_served(folder, policy)) is None:
@@ -1126,6 +1190,10 @@ def cmd_desk_request(parser: argparse.ArgumentParser, argv: list[str], request: 
                 return help_only()
             raise ShipError(f'this shell is seat {seat}; use qd post order --to <seat> "your request" to post as yourself')
         origin, refusal, scoped = desk_request.origin(request.ship)
+        if origin is not None:
+            from . import disposable_lease
+            if (expired := disposable_lease.refusal(origin.folder)) is not None:
+                raise ShipError(expired)  # a throwaway past its life takes no new request
         if origin is not None and (session := post_sender.seat_session(origin)) is not None:  # law: identity
             if not argv:
                 return help_only()
@@ -1616,7 +1684,14 @@ def cmd_upgrade(args: argparse.Namespace) -> list[str] | Reading:
 
 
 def cmd_drill(args: argparse.Namespace) -> list[str]:
-    ship = shipmod.load(shipmod.find(args.ship)) if args.ship or os.environ.get("QD_SHIP") else None
-    passed, lines = drill.run(ship, keep=args.keep)
+    ship = shipmod.load(ship_folder(args)) if args.ship or os.environ.get("QD_SHIP") else None
+    from . import disposable_lease
+    life = None if args.life is None else disposable_lease.life_seconds(args.life)
+    passed, lines = drill.run(ship, keep=args.keep, life=life)
     args.exit_code = 0 if passed else 1
     return lines
+
+
+# What a throwaway past its life still answers (lease_refusal): readings, and exact cleanup.
+AFTER_LIFE = (cmd_status, cmd_watch, cmd_ls, cmd_thread, cmd_inbox, cmd_brief, cmd_ledger, cmd_laws, cmd_controls,
+              cmd_default, cmd_down, cmd_stop, cmd_credential, cmd_set_aside)

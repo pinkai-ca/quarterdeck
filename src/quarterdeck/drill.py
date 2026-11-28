@@ -416,8 +416,9 @@ def temporary_copy(ship: shipmod.Ship) -> tuple[shipmod.Ship, Path]:
     """A named ship's declaration copied for the live drill: its real accounts and programs, in throwaway
     ``qd-drill`` sessions, with a runtime of its own; the live ship's seats and service are never touched.
 
-    Each subscription pool is staged in the copy's own scratch (pool_fence): one link to the live credential,
-    which the copy's service never writes, replaces, reseeds or relinks."""
+    Each subscription pool is staged in the copy's own scratch (pool_fence): one approved link to the live
+    credential. The copy carries a renewal proved strictly newer into that one shared file and never relinks, reseeds
+    or otherwise writes the live sign-in (credential._carry_pool)."""
     parent = Path(tempfile.mkdtemp(prefix="qd-drill-"))
     folder = parent / ship.folder.name
     try:
@@ -442,8 +443,10 @@ def temporary_copy(ship: shipmod.Ship) -> tuple[shipmod.Ship, Path]:
         raise
 
 
-def run(ship: shipmod.Ship | None, keep: bool = False) -> tuple[bool, list[str]]:
-    """``qd drill``: the exercise and its pass table; the temporary ship is removed unless kept."""
+def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) -> tuple[bool, list[str]]:
+    """``qd drill``: the exercise and its pass table; the temporary ship is removed unless kept.
+
+    Its scratch lives ``life`` seconds from its first start, 30 minutes unless chosen (disposable_lease)."""
     private = ship is None
     previous_socket = os.environ.get('QD_TMUX_SOCKET')
     if private:
@@ -454,6 +457,9 @@ def run(ship: shipmod.Ship | None, keep: bool = False) -> tuple[bool, list[str]]
         tmux = Tmux.for_ship(ship)
     retained, failure = None, None
     try:
+        if life is not None:
+            from . import disposable_lease
+            disposable_lease.set_life(folder, life)  # before anything of it starts
         checks = Drill(ship, tmux).run()
         passed = all(c.passed for c in checks)
         # A truncated installed-command log should name its failures before its passes.

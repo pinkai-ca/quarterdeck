@@ -50,7 +50,11 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--accept", choices=("yes", "no"), help="accept the complete proposal before any writes; separate from check/start consent")
     parser.add_argument("--disposable", choices=("yes", "no"),
                         help="mark this new project a throwaway (as qd init --disposable): every subscription pool is "
-                             "staged inside it, and its services never write a live sign-in")
+                             "staged inside it, linked to your shared sign-in, which receives only a renewal proved "
+                             "newer")
+    parser.add_argument("--life", metavar="MINUTES",
+                        help="a throwaway's life, 1 to 480 minutes (default 30), chosen before its first start; at its "
+                             "end its services, server and programs are ended and it takes no new work")
 
 
 class Operations:
@@ -214,25 +218,46 @@ def make_jailed_work(office: Ship) -> None:
             sandbox.check_own_work(office, name, spec, make=True)
 
 
-def disposable_root(project: Path, requested: bool) -> Path | None:
+def disposable_root(project: Path, requested: bool, life: str | int | None = None) -> Path | None:
     """The project's owned disposable scratch, or None for an ordinary project.
 
     Only an explicit request marks a project (qd init --disposable, qd setup --disposable yes, or the answer
     ``disposable``), and only one that holds neither an office nor a ship of its own yet; a project once marked is
     honored by every later init and setup without a second request. Nothing is inferred from a path or a title.
+
+    ``life`` is the throwaway's life in minutes (--life, or the answer ``life``): 30 unless chosen, and chosen only
+    before anything of the project starts (disposable_lease). A project past its life is refused: it takes no new
+    office, ship or start.
     """
-    from . import pool_fence
+    from . import disposable_lease, pool_fence
     project = project.resolve()
+    seconds = None if life is None else disposable_lease.life_seconds(life)
     if pool_fence.marked(project):
         pool_fence.require_scratch(project)
+        disposable_lease.require_open(project)
+        if seconds is not None:
+            disposable_lease.set_life(project, seconds)
         return project
     if not requested:
+        if seconds is not None:
+            raise ShipError("a life is chosen only for a throwaway: add --disposable to mark this new project; "
+                            "nothing was written")
         return None
     if (project / "office" / "ship.toml").exists() or ships.candidates(project):
         raise ShipError(f"{project} already holds an office or a ship, so it cannot become a throwaway; "
                         "mark a new project with qd init --disposable before its office exists; nothing was written")
-    pool_fence.mark(project)
+    pool_fence.mark(project, life=seconds)
     return project
+
+
+def refuse_expired_project(project: Path) -> None:
+    """A marked project past its life, or whose lease is unproved, takes no setup, init or raise, before anything is
+    asked or chosen. An unmarked project passes untouched."""
+    from . import disposable_lease, pool_fence
+    project = project.resolve()
+    if pool_fence.marked(project):
+        pool_fence.require_scratch(project)
+        disposable_lease.require_open(project)
 
 
 def office_folder(project: Path) -> Path:
@@ -293,20 +318,22 @@ def git_identity(project: Path) -> dict[str, str]:
 
 
 def init_office(args: argparse.Namespace, *, operations: Operations | None = None, start: bool = True,
-                declaration: str | None = None, disposable: bool = False) -> list[str]:
+                declaration: str | None = None, disposable: bool = False, life: str | None = None) -> list[str]:
     """Copy only the office declarations, commit them, then use normal up for its desk.
 
     In a disposable project (``disposable_root``) the office's subscription pools are staged in its scratch and the
     office is bound to it before its desk can start."""
     operations = operations or Operations()
     project = operations.project_folder().resolve()
+    refuse_expired_project(project)
     if getattr(args, "ship", None):
         raise ShipError("qd init initializes the project's office, not --ship; run it without --ship")
     folder = office_folder(project)
     lines = []
     if not (folder / "ship.toml").exists():
         refuse_embedded_office(project)
-    root = disposable_root(project, disposable or bool(getattr(args, "disposable", False)))
+    root = disposable_root(project, disposable or bool(getattr(args, "disposable", False)),
+                           life if life is not None else getattr(args, "life", None))
     if not folder.exists() or (folder.is_dir() and not any(folder.iterdir())):
         if not folder.parent.is_dir():
             raise ShipError(f"office parent {folder.parent} must already exist; create it before qd init")
@@ -375,6 +402,7 @@ def first_step(args: argparse.Namespace, *, operations: Operations | None = None
                conversation: Conversation | None = None):
     """Create the office before the crew, sharing answers and a single acceptance."""
     operations = operations or Operations()
+    refuse_expired_project(operations.project_folder())
     folder = office_folder(operations.project_folder())
     if (folder / "ship.toml").exists():
         if ships.load(folder).kind != "office":
@@ -427,7 +455,8 @@ def first_step(args: argparse.Namespace, *, operations: Operations | None = None
     start = conversation.choice("start", "Start the office's desk? Opening its brief may spend turns. yes or no",
                                 ("yes", "no"))
     return init_office(argparse.Namespace(ship=None), operations=operations, start=start == "yes",
-                       declaration=declaration, disposable=answers.get("disposable") == "yes")
+                       declaration=declaration, disposable=answers.get("disposable") == "yes",
+                       life=answers.get("life"))
 
 
 def program_list(value: str, available: dict) -> list[str]:
@@ -717,7 +746,8 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
         return lines
     if not accepted:
         return finish(["Setup stopped before acceptance; no ship changes were written."])
-    root = disposable_root(operations.project_folder(), conversation.answers.get("disposable") == "yes")
+    root = disposable_root(operations.project_folder(), conversation.answers.get("disposable") == "yes",
+                           conversation.answers.get("life"))
     if root is not None and proposal.mode == "update" and any(
             table.startswith("pools.") and key in ("config_dir", "home") for table, key, _ in proposal.edits):
         raise ShipError("a throwaway's subscription pools are staged when its ship is made; raise a new throwaway "
@@ -756,7 +786,8 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
             from .tmux import ship_socket
             pool_fence.bind(root, folder, staged, socket=str(ship_socket(ship)))
             conversation.say(f"Bound to the disposable scratch {root}: {len(staged)} pool(s) staged inside it; "
-                             "its services never write a live sign-in.")
+                             "a renewal proved newer is carried to the shared sign-in each links to, and nothing "
+                             "else of it is written.")
         ships.mark_default(folder.name, project=operations.project_folder())
         conversation.say(f"{folder.name} marked as your default ship: qd acts on it when no ship is named")
     elif proposal.mode == "update":

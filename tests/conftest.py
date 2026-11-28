@@ -311,6 +311,27 @@ def monkeypatch(synthetic_memory_roots):
 
 
 @pytest.fixture(autouse=True)
+def lease_timer(monkeypatch):
+    """A throwaway's lifetime timer, stood in within the test's process: it takes the scratch's timer lock as the real
+    timer would, so a gate sees it running, and gives it back when the test ends. A test that proves the real timer
+    puts disposable_lease._spawn back itself."""
+    from quarterdeck import disposable_lease
+
+    held = []
+
+    def spawn(root):
+        descriptor = disposable_lease.take(root)
+        if descriptor is not None:
+            held.append(descriptor)
+        return None
+
+    monkeypatch.setattr(disposable_lease, 'spawn', spawn)
+    yield SimpleNamespace(held=held)
+    for descriptor in held:
+        os.close(descriptor)
+
+
+@pytest.fixture(autouse=True)
 def per_test_tmpdir(tmp_path, monkeypatch):
     """Every child starts with temporary files inside this test's lifetime, including tool runs."""
     monkeypatch.setenv('TMPDIR', str(tmp_path))

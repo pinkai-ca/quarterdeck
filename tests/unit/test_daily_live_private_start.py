@@ -163,7 +163,8 @@ def test_startup_failure_is_reported_and_creator_cleanup_runs(tmp_path, monkeypa
     def fail(name):
         events.append('start')
         raise TmuxError('synthetic startup failure')
-    server = SimpleNamespace(new_session=fail, close=lambda: events.append('close') or True)
+    server = SimpleNamespace(new_session=fail, close=lambda: events.append('close') or True,
+                             socket=str(tmp_path / 'private' / 's'))
     monkeypatch.setattr(daily_live, 'open_private', lambda parent: server)
     monkeypatch.setattr(daily_live.subprocess, 'run', lambda *a, **kw: pytest.fail('delegated before ready'))
     result = daily_live.invoke(origin, 'fake', tmp_path / 'scratch', '/synthetic/check')

@@ -373,6 +373,7 @@ def approval_command(args: argparse.Namespace, office: ships.Ship, digest: str) 
 def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
         interactive: bool | None = None, read=None, write=None) -> list[str]:
     operations = operations or setup.Operations()
+    setup.refuse_expired_project(operations.project_folder())
     read, write = read or input, write or print
     office, person = office_for(args, operations)
     if not person and args.accept is not None:

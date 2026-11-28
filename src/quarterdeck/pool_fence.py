@@ -28,7 +28,8 @@ is not its staged one, whose staged directory is reached through a link or has a
 holds a link other than the approved one, is refused: a mutated declaration never falls back to ordinary
 behavior. A ship with no scratch record beside it is ordinary, and nothing here changes it.
 
-An independent lifetime bound may read the same record: the root, each ship and its socket stay as written.
+The lifetime bound (disposable_lease) keeps its lease in the same record and reads the root, each ship and its
+socket as written here.
 """
 
 from __future__ import annotations
@@ -133,19 +134,27 @@ def _write(scratch: Scratch) -> None:
     durable.replace_file(scratch.root / SCRATCH / RECORD, json.dumps(scratch.data, indent=1, sort_keys=True) + "\n")
 
 
-def mark(root: Path) -> Path:
+def mark(root: Path, *, life: int | None = None) -> Path:
     """Declare ``root`` an owned disposable scratch. It must already exist, be this user's own and writable by
-    no one else; the scratch folder is made private. Marking twice keeps the first record."""
+    no one else; the scratch folder is made private. Its lease (disposable_lease) is written with it: ``life``
+    seconds, 30 minutes unless chosen. Marking twice keeps the first record; a life given again is chosen only
+    while nothing of the scratch has started (disposable_lease.set_life)."""
+    from . import disposable_lease
+
     root = _absolute(root)
+    lease = disposable_lease.initial(life)
     info = _owned_directory(root, private=False)
     scratch = root / SCRATCH
     try:
         os.mkdir(scratch, 0o700)
     except FileExistsError:
         _read(root)
+        if life is not None:
+            disposable_lease.set_life(root, life)
         return scratch
     os.chmod(scratch, 0o700)
-    data = dict(version=VERSION, root=dict(path=str(root), identity=_identity(info), uid=os.getuid()), ships={})
+    data = dict(version=VERSION, root=dict(path=str(root), identity=_identity(info), uid=os.getuid()), ships={},
+                lease=lease)
     with _locked(root):
         _write(Scratch(root, data))
     return scratch

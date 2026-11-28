@@ -1698,6 +1698,8 @@ class Seat:
 
     def _open_window(self, argv: list[str], env: dict[str, str], path: str) -> Pane:
         self.server_started = None  # where this launch started the ship's own tmux server, if it did
+        from . import disposable_lease
+        disposable_lease.admit(self.ship, f"{self.name}'s launch")  # a throwaway's timer runs before its panes do
         session = self.session
         ship_env = {"QD_SHIP": str(self.ship.folder)}
         ship_server = getattr(self.tmux, "ship", False)
@@ -1719,6 +1721,7 @@ class Seat:
             self.server_started = getattr(self.tmux, "started_server", None)
             status = shlex.join([str(qd_bin() / "qd"), "--ship", str(self.ship.folder), "status", "--line"])
             self.tmux.status_line(session.title, status)
+        disposable_lease.pin_server(self.ship, self.tmux)  # a throwaway's server, by its exact identity, before a pane
         from .jail_environment import without_refused
 
         env = without_refused({**env, **ship_env, "QD_SEAT": self.name})  # a refused name reaches no pane
@@ -2201,7 +2204,10 @@ def temporary_seat(ship: Ship, tmux: Tmux, spec: SeatSpec, orders: list[post.Mes
                 task_created = True
             lifetime.enter_context(pending.check_inbox_registration(
                 ship.runtime, seat.name, human, enabled=check_inbox))
+            from . import disposable_lease
+            disposable_lease.admit(ship, f"{seat.name}'s launch")
             session_id = tmux.new_session(session.title, env={"QD_SHIP": str(ship.folder)})
+            disposable_lease.pin_server(ship, tmux)
             status = shlex.join([str(qd_bin() / "qd"), "--ship", str(ship.folder), "status", "--line"])
             tmux.status_line(session.title, status)
             seat._check_opening = minimal_opening

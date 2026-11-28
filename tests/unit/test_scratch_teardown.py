@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, credential, daily_live, drill, pool_fence, provenance, scratch_teardown
+from quarterdeck import cli, credential, daily_live, disposable_lease, drill, pool_fence, provenance, scratch_teardown
 from quarterdeck import pending_lifecycle, seat as seatmod, servicectl
 from quarterdeck import ship as shipmod, trusted_files
 from quarterdeck.drill import Check
@@ -291,6 +291,7 @@ def test_the_daily_check_carries_its_copy_before_removing_it(tmp_path, monkeypat
         socket="/synthetic/private/socket", close=lambda: order.append("close server") or True,
         new_session=lambda name: "bootstrap", kill_session_id=lambda identity: None, run=lambda *args: "80x24\n"))
     monkeypatch.setattr(daily_live.subprocess, "run", check)
+    monkeypatch.setattr(disposable_lease, "pin_server", lambda ship, server: None)  # a stand-in server has no pid
     result = daily_live.invoke(origin, "fake", tmp_path / "scratch", "/synthetic/qd")
     assert result.exit_code == 0 and result.retained is None
     assert order == ["check ended", "close server", "carry", f"remove {places[0].name}"]

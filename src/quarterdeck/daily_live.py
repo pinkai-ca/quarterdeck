@@ -362,9 +362,12 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
         else:
             qd = str(install.stage_disposable_copy(origin, copied))
         tmux = open_private(parent)
-        start_private(tmux)
         socket = tmux.socket
         pool_fence.bind_socket(parent, folder, socket)  # the scratch names its server before the check starts
+        from . import disposable_lease
+        disposable_lease.admit(copied, "daily live check")  # its lifetime timer runs before its server does
+        start_private(tmux)
+        disposable_lease.pin_server(copied, tmux)  # the timer ends this exact server and no other
         completed = subprocess.run(
             [qd, "--ship", str(folder), "check", program, "--minimal"],
             env=_child_env(folder, socket),

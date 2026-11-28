@@ -121,8 +121,9 @@ def check(ship: Ship, name: str, tmux: Tmux, *, model: str | None = None,
           minimal: bool = False) -> list[Check]:
     if model is not None and not model.strip():
         raise ShipError("check --model requires a nonempty model identifier")
-    from . import pool_fence
+    from . import disposable_lease, pool_fence
     pool_fence.require(ship, "qd check")  # before its seat, usage read or outcome
+    disposable_lease.admit(ship, "qd check")
     runtime = ship.runtime / 'minimal-checks' if minimal else ship.runtime
     harness = harnesses.get(name)
     check_outcome.publish(runtime, name, check_outcome.event('unknown', reason='incomplete'))
