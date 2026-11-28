@@ -9,13 +9,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cascade, group_post, post, record_owner, structure_outcome as outcome
+from quarterdeck import group_post, post, record_owner, structure_outcome as outcome
 from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.harness.pi_thinking import Client
 from quarterdeck.harness.simulator import Program
 from quarterdeck.harness.types import Inputs, Tokens, Turn
 from quarterdeck.seat import Launched
-from quarterdeck.ship import Cascade, Group, Pool, SeatSpec, Session, Ship
+from quarterdeck.ship import Group, Pool, SeatSpec, Session, Ship
 from quarterdeck.tmux import Pane
 
 
@@ -27,12 +27,11 @@ def structures(tmp_path, monkeypatch):
     monkeypatch.setenv('QD_FAKE_ACCEPT_SECONDS', '0')
     monkeypatch.setattr(Program, 'say', lambda *args: None)
     monkeypatch.setattr(Program, 'draw', lambda *args: None)
-    names = ('alpha', 'beta', 'gamma', 'lead', 'conductor')
-    specs = {name: SeatSpec(name, 'crew', 'ring', 'fake', ('fake',), effort='low') for name in names}
+    names = ('alpha', 'lead')
+    specs = {name: SeatSpec(name, 'crew', 'reviewer', 'fake', ('fake',), effort='low') for name in names}
     ship = Ship(tmp_path, 'synthetic', 'operator', tmp_path, {'fake': Pool('fake', 'synthetic')},
                 {'crew': Session('crew', 'Synthetic')}, specs,
-                groups={'reviewers': Group('reviewers', ('alpha',), 'lead')},
-                cascade=Cascade(('alpha', 'beta', 'gamma'), 'conductor', ('low',)))
+                groups={'reviewers': Group('reviewers', ('alpha',), 'lead')})
     svc = SimpleNamespace(ship=ship, runtime=ship.runtime, store=post.Store(ship.runtime),
                           structure_passes=outcome.Passes())
     seats = {}
@@ -67,24 +66,12 @@ def structures(tmp_path, monkeypatch):
         program.turn(post.typed([order]) if text is None else text)
         return seat, program
 
-    def make(kind):
-        if kind == 'forum':
-            root, copies = group_post.submit(ship, svc.store, 'reviewers', 'operator', 'Review a fictional garden.')
-            order = copies[0]
-            advance = lambda: group_post.advance(ship, svc.store, outcomes=lambda n, m: outcome.observe(svc, n, m))
-            finished = lambda: bool(json_read(ship.runtime / 'post/groups' / f'{root.id}.json')['notice'])
-        else:
-            root = svc.store.new('question', 'operator', 'conductor', 'Improve a fictional garden.')
-            cascade.start(svc, root.id, 'conductor')
-            path = cascade.folder(ship.runtime, root.id)
-            runner = cascade.Runner(ship, svc.store, lambda *args: None,
-                                    lambda n, e: dict(requested=e, actual=e, detail='Synthetic effort.'),
-                                    outcomes=lambda n, m: outcome.observe(svc, n, m))
-            runner.advance(path)
-            order = svc.store.get(cascade.load(path)['steps'][-1]['order'])
-            advance = lambda: runner.advance(path)
-            finished = lambda: cascade.load(path)['status'] == 'stopped'
-        return SimpleNamespace(kind=kind, root=root, order=order, advance=advance, finished=finished,
+    def make():
+        root, copies = group_post.submit(ship, svc.store, 'reviewers', 'operator', 'Review a fictional garden.')
+        order = copies[0]
+        advance = lambda: group_post.advance(ship, svc.store, outcomes=lambda n, m: outcome.observe(svc, n, m))
+        finished = lambda: bool(json_read(ship.runtime / 'post/groups' / f'{root.id}.json')['notice'])
+        return SimpleNamespace(root=root, order=order, advance=advance, finished=finished,
                                service=svc, ship=ship, take=take, seats=seats)
     return make
 
@@ -95,8 +82,7 @@ def json_read(path):
 
 
 def notices(case):
-    who = 'lead' if case.kind == 'forum' else 'conductor'
-    return [m for m in case.service.store.for_seat(who) if m.sender == post.SHIP]
+    return [m for m in case.service.store.for_seat('lead') if m.sender == post.SHIP]
 
 
 def pass_once(case):
@@ -107,14 +93,13 @@ def pass_once(case):
 
 def file_report(case, order=None):
     order = order or case.order
-    body = '## Cascade note\nSynthetic improvement.\n## Answer\nLast FILED whole garden answer.'
+    body = 'Synthetic review of the garden.'
     return case.service.store.new('report', order.to, order.sender, body, re=order.id)
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
 @pytest.mark.parametrize('reason', ['stop', 'length'])
-def test_fake_end_has_one_pass_grace_then_exactly_one_named_outcome(structures, kind, reason):
-    case = structures(kind)
+def test_fake_end_has_one_pass_grace_then_exactly_one_named_outcome(structures, reason):
+    case = structures()
     seat, program = case.take(case.order, reason)
     state = seat.harness.state(program.record.path)
     assert state.completed_turns[-1].end_reason == reason
@@ -136,34 +121,22 @@ def test_fake_end_has_one_pass_grace_then_exactly_one_named_outcome(structures, 
     late = file_report(case)
     pass_once(case)
     assert notices(case) == final and late.id not in final[0].body
-    if kind == 'cascade':
-        data = cascade.load(cascade.folder(case.ship.runtime, case.root.id))
-        assert len(data['steps']) == 1 and data['last'] is None
-        assert 'No ring answer completed.' in final[0].body
-        assert not [m for m in case.service.store.all() if m.kind == 'order' and m.to in ('beta', 'gamma')]
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_report_admitted_during_grace_wins(structures, kind):
-    case = structures(kind)
+def test_report_admitted_during_grace_wins(structures):
+    case = structures()
     seat, _ = case.take(case.order, 'length')
     pass_once(case)
     filed = file_report(case)
     assert outcome.waits(case.ship, [seat]) == []
     pass_once(case)
-    if kind == 'forum':
-        assert len(notices(case)) == 1 and 'all filed' in notices(case)[0].body
-        assert filed.id in notices(case)[0].body
-    else:
-        data = cascade.load(cascade.folder(case.ship.runtime, case.root.id))
-        assert data['status'] == 'running' and data['last'] == filed.id
-        assert len(data['steps']) == 2 and notices(case) == []
+    assert len(notices(case)) == 1 and 'all filed' in notices(case)[0].body
+    assert filed.id in notices(case)[0].body
     assert not outcome.waits(case.ship, [seat])
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_same_pass_reentry_and_service_restart_cannot_age_grace(structures, kind):
-    case = structures(kind)
+def test_same_pass_reentry_and_service_restart_cannot_age_grace(structures):
+    case = structures()
     case.take(case.order)
     tracker = case.service.structure_passes
     tracker.begin()
@@ -178,12 +151,11 @@ def test_same_pass_reentry_and_service_restart_cannot_age_grace(structures, kind
     assert case.finished() and len(notices(case)) == 1
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
 @pytest.mark.parametrize('change', ['working', 'tools', 'queue', 'queue-error', 'screen-queue', 'composer',
                                    'no-completion', 'wrong-input', 'partial', 'reader-unknown', 'new-launch',
                                    'no-pane', 'changed-owner', 'missing-footer'])
-def test_activity_or_unknown_evidence_resets_candidate(structures, monkeypatch, kind, change):
-    case = structures(kind)
+def test_activity_or_unknown_evidence_resets_candidate(structures, monkeypatch, change):
+    case = structures()
     seat, program = case.take(case.order)
     pass_once(case)
     read = seat.harness.state
@@ -219,9 +191,8 @@ def test_activity_or_unknown_evidence_resets_candidate(structures, monkeypatch, 
     assert case.order.id not in case.service.structure_passes.candidates
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_renewed_work_needs_its_own_complete_grace(structures, kind):
-    case = structures(kind)
+def test_renewed_work_needs_its_own_complete_grace(structures):
+    case = structures()
     seat, program = case.take(case.order)
     pass_once(case)
     program.turn(post.typed([case.order]))
@@ -229,25 +200,6 @@ def test_renewed_work_needs_its_own_complete_grace(structures, kind):
     assert not case.finished()
     pass_once(case)
     assert case.finished()
-
-
-def test_cascade_stop_keeps_last_filed_answer_and_notes(structures):
-    case = structures('cascade')
-    case.take(case.order)
-    filed = file_report(case)
-    pass_once(case)
-    path = cascade.folder(case.ship.runtime, case.root.id)
-    order = case.service.store.get(cascade.load(path)['steps'][-1]['order'])
-    case.order = order
-    case.take(order, 'length')
-    notes = (path / 'responses.md').read_bytes()
-    pass_once(case)
-    pass_once(case)
-    data = cascade.load(path)
-    assert data['last'] == filed.id and data['status'] == 'stopped'
-    assert len(data['steps']) == 2 and (path / 'responses.md').read_bytes() == notes
-    assert notices(case)[0].body.endswith(filed.body)
-    assert f'beta: {outcome.LENGTH}' in notices(case)[0].body
 
 
 def test_old_turn_defaults_do_not_invent_steered_membership_or_reason():
@@ -280,10 +232,9 @@ def reserve_continuation(case, seat, original):
     return proof, client, payload
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_reserved_continuation_gets_its_own_grace_without_reusing_original_cap(structures, monkeypatch, kind):
+def test_reserved_continuation_gets_its_own_grace_without_reusing_original_cap(structures, monkeypatch):
     from quarterdeck import recovery
-    case = structures(kind)
+    case = structures()
     seat, program = case.take(case.order, 'length')
     original = seat.harness.state(program.record.path).capped
     assert original is not None
@@ -310,10 +261,9 @@ def test_reserved_continuation_gets_its_own_grace_without_reusing_original_cap(s
     assert meta['source']['work'] == original.work  # no source rewrite or new allowance
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_continuation_with_unknown_lineage_never_becomes_original_no_report_outcome(structures, monkeypatch, kind):
+def test_continuation_with_unknown_lineage_never_becomes_original_no_report_outcome(structures, monkeypatch):
     from quarterdeck import recovery
-    case = structures(kind)
+    case = structures()
     seat, program = case.take(case.order, 'length')
     original = seat.harness.state(program.record.path).capped
     proof, client, payload = reserve_continuation(case, seat, original)
@@ -329,10 +279,9 @@ def test_continuation_with_unknown_lineage_never_becomes_original_no_report_outc
     assert any('thinking recovery unresolved' in line for line in outcome.waits(case.ship, [seat]))
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_supported_cap_still_awaiting_reservation_is_visible_without_settling(structures, monkeypatch, kind):
+def test_supported_cap_still_awaiting_reservation_is_visible_without_settling(structures, monkeypatch):
     from quarterdeck import recovery
-    case = structures(kind)
+    case = structures()
     seat, program = case.take(case.order, 'length')
     cap = seat.harness.state(program.record.path).capped
     evidence = dict(format=1, configuration={'synthetic.txt': '0' * 64}, environment={},
@@ -349,7 +298,7 @@ def test_supported_cap_still_awaiting_reservation_is_visible_without_settling(st
 
 
 def test_aborted_pi_end_and_unsupported_input_diagnostics_remain_unknown(structures, monkeypatch):
-    case = structures('forum')
+    case = structures()
     seat, program = case.take(case.order)
     read = seat.harness.state
     monkeypatch.setattr(seat.harness, 'inputs', lambda p: list(FakeHarness().inputs(p)))
@@ -367,7 +316,7 @@ def test_aborted_pi_end_and_unsupported_input_diagnostics_remain_unknown(structu
 
 def test_status_invalidates_stale_side_state_and_preserves_overflow_category(structures):
     from quarterdeck import headlines, watch
-    case = structures('forum')
+    case = structures()
     seat, program = case.take(case.order)
     pass_once(case)
     path = outcome._path(case.ship.runtime, case.order.id)
@@ -402,7 +351,7 @@ def test_a_lifecycle_claim_made_while_a_status_reading_runs_is_never_refused_by_
     time, and a claim that changed nothing leaves the reading as it was."""
     import threading
     from quarterdeck import lifecycle
-    case = structures('cascade')
+    case = structures()
     seat, _ = case.take(case.order)
     pass_once(case)
     for _ in range(5):
@@ -426,7 +375,7 @@ def test_a_reading_across_a_transition_reads_unknown(structures, monkeypatch):
     word taken as current."""
     import threading
     from quarterdeck import lifecycle
-    case = structures('cascade')
+    case = structures()
     seat, _ = case.take(case.order)
     pass_once(case)
     unknown = ['waiting on alpha: turn outcome unknown (record proof unknown)']

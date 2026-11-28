@@ -58,7 +58,7 @@ def test_a_report_filed_in_a_pass_is_in_the_jailed_seats_view_before_the_passs_n
     # Before every duty of the pass up to the deliveries, record where the report is: in the drop, in the view, or in
     # neither. The pass drains the drops before its first duty and after each, through the same filing step.
     # The filing step itself is not watched: the drains call it too, and each call is where the report may leave.
-    steps = ("server_recovery", "reconcile", "groups", "cascades", "fleet_post", "inboxes", "views",
+    steps = ("server_recovery", "reconcile", "groups", "fleet_post", "inboxes", "views",
              "recoveries", "deliveries")
     for name in steps:
         step = getattr(svc, name)

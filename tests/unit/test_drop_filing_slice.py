@@ -104,7 +104,7 @@ def test_first_and_later_service_duties_file_post_before_the_next_duty(tmp_path,
     ship = synthetic_ship(tmp_path)
     svc = service.Service(ship, SimpleNamespace())
     # No other duties or native work run in this boundary test.
-    names = ('server_recovery', 'reconcile', 'groups', 'cascades', 'fleet_post', 'inboxes',
+    names = ('server_recovery', 'reconcile', 'groups', 'fleet_post', 'inboxes',
              'views', 'recoveries', 'refusals', 'answers', 'looks', 'jailed_watches', 'deliveries', 'follow', 'requests',
              'compactions', 'person_quiet', 'fresh_after_order', 'rebrief', 'push_reminders',
              'credentials', 'authentications', 'model_differences', 'failover', 'account',
@@ -124,7 +124,7 @@ def test_first_and_later_service_duties_file_post_before_the_next_duty(tmp_path,
     def later_duty():
         waiting.append(drop(svc.store)[0])
     svc.server_recovery, svc.reconcile = first_duty, following_duty
-    svc.groups, svc.cascades = later_duty, following_duty
+    svc.groups, svc.fleet_post = later_duty, following_duty
     try:
         for _ in range(2):  # first pass after start, then an ordinary pass
             waiting.append(drop(svc.store)[0])

@@ -83,7 +83,7 @@ def test_busy_owner_does_not_stall_tick_or_dispatch(runtime, busy_owner, monkeyp
     monkeypatch.setattr('quarterdeck.service.shipmod.load', lambda folder: runner.ship)
     runner.structure_passes = SimpleNamespace(begin=lambda: None, finish=lambda: None)
     steps = []
-    for name in ('reconcile', 'account', 'groups', 'cascades', 'inboxes', 'recoveries', 'refusals',
+    for name in ('reconcile', 'account', 'groups', 'inboxes', 'recoveries', 'refusals',
                  'deliveries', 'follow', 'compactions', 'fresh_after_order', 'rebrief', 'credentials',
                  'failover', 'heartbeat', 'status_due'):
         setattr(runner, name, lambda name=name: steps.append(name))

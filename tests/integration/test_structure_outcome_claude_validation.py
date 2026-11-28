@@ -17,9 +17,8 @@ def tree(folder, skip):
     return entries
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_status_from_a_fresh_seat_object_reads_the_wait_and_writes_nothing(setup_structure, tmux, kind):
-    ship, svc, seat, root, order = setup_structure(kind, 'stop')
+def test_status_from_a_fresh_seat_object_reads_the_wait_and_writes_nothing(setup_structure, tmux):
+    ship, svc, seat, root, order = setup_structure('stop')
     svc.tick()
     expected = ['waiting on alpha: turn ended, no report']
     lock = ship.runtime / 'locks/lifecycle/alpha.lock'
@@ -32,6 +31,5 @@ def test_status_from_a_fresh_seat_object_reads_the_wait_and_writes_nothing(setup
         assert structure_outcome.waits(ship, [reader]) == expected
     assert tree(ship.runtime, home) == before
     svc.tick()
-    recipient = 'lead' if kind == 'forum' else 'conductor'
-    assert len([m for m in svc.store.for_seat(recipient) if m.sender == 'ship']) == 1
+    assert len([m for m in svc.store.for_seat('lead') if m.sender == 'ship']) == 1
     assert svc.store.is_open(order) and svc.store.is_open(root)

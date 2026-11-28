@@ -299,9 +299,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = verb("controls", cmd_controls, "list a seat's controls with the form each has")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p.add_argument("--harness", choices=harnesses.NAMES, help="read a program's capabilities without a ship")
-    p = verb("cascade", cmd_cascade, "start the declared ring once for a question to its orchestrator")
-    p.add_argument("--re", required=True, help="the question's id or short id")
-    p.add_argument("--efforts", help="fewer declared effort laps, comma separated, in the order named")
     verb("laws", cmd_laws, "the laws, each with the lines of code and test that carry it")
     p = verb("default", cmd_default, "the default ship a plain qd acts on: print it and how it was chosen, or mark another")
     p.add_argument("name", nargs="?", help="the ship's folder name under ships/")
@@ -464,18 +461,6 @@ def cmd_raise(args: argparse.Namespace) -> list[str]:
         return raise_ship.run(args)
     except (OSError, ValueError) as error:
         raise ShipError(f"raise could not read or save its proposal: {error}; retain the office records and resolve the files before retrying") from None
-
-
-def cmd_cascade(args: argparse.Namespace) -> str:
-    ship = load_ship(args)
-    if ship.cascade is None:
-        raise ShipError("no [cascade] declared in ship.toml")
-    caller = this_seat(ship, None, operator_too=True)
-    if caller not in (ship.cascade.orchestrator, ship.operator.lower()):
-        raise ShipError("only the orchestrator or operator starts the cascade")
-    question = post.Store(ship.runtime).get(args.re)
-    efforts = args.efforts.split(",") if args.efforts is not None else None
-    return service.request(ship.runtime, "cascade", question=question.id, caller=caller, efforts=efforts)
 
 
 @lifecycle.explicit()

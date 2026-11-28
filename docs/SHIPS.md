@@ -8,7 +8,6 @@ A ship is a group of AI agents, with the group's orders and records: a folder un
 - [`ships/drydock/`](../ships/drydock/ship.toml), the practice ship: three stand-in agents on a fake harness, for the drill (`qd drill`), a whole-crew exercise, and for Quarterdeck's own tests. Spends nothing.
 - [`ships/default/`](../ships/default/ship.toml), the smallest real crew: a desk that you talk to, on Claude Code, and on Codex a captain who turns what you say into orders and reviews the work, and an engineer who builds it. Uses the sign-ins already on your machine.
 - [`ships/forum/`](../ships/forum/README.md), a lead and four reviewers: give every reviewer the same order, and get one combined report from the lead. The forum's README has the steps and the limits.
-- [`ships/cascade/`](../ships/cascade/README.md), three agents on Claude Code, Codex and Grok Build: the three take turns on one question before one conclusion. The cascade's README has the steps; the template still needs a live proof on installed harnesses.
 - [`ships/shuttle/`](../ships/shuttle/README.md), a mission crew of three, with no desk: a captain who receives the task, an engineer who builds it, and a first officer who checks the reviewed result and signs it. The shuttle's README has the steps and the limits.
 
 ## Start with your office
@@ -83,7 +82,7 @@ What keeps running if the timer cannot prove something: a service whose stop is 
 
 ## Ask your desk for a project ship
 
-The desk chooses the kind (`default`, `forum`, `cascade` or `shuttle`) and the office pools for the new ship, then runs `qd raise`. Declare those pools in `office/ship.toml` first. A template's pool takes the office pool of the same name, or the office pool that `--pool` maps the template's pool to, as in this proposal of a shuttle named `mission`:
+The desk chooses the kind (`default`, `forum` or `shuttle`) and the office pools for the new ship, then runs `qd raise`. Declare those pools in `office/ship.toml` first. A template's pool takes the office pool of the same name, or the office pool that `--pool` maps the template's pool to, as in this proposal of a shuttle named `mission`:
 
 ```sh
 qd raise shuttle mission --pool anthropic=claude --pool openai=codex --workspace /path/to/project
@@ -93,7 +92,7 @@ A new proposal from the desk shows the complete declaration and the files to cop
 
 For a new yes, `qd raise` reads the command's own process and every parent of that process. The yes counts when `qd raise` reads every one of those processes, and none is a seat program recorded in the office or in a ship under `ships/`. The run that takes your yes raises the ship. The answer records hold your consent, and are writable by every program running as your Unix user: the records are no guard against a hostile agent that edits the records.
 
-With your yes, `qd raise` copies the complete template to `ships/mission`, makes `ships/mission` a git repository of its own, commits the ship's declaration, orders and cards, and brings up the ship's service and declared crew. The folder's name, `mission`, is the ship's fleet address. The fleet finds the ship by reading the ship's declaration: `qd raise` adds no routing configuration and no separate fleet list. Without `--workspace`, the crew works in the folder you cloned. `--model SEAT=MODEL` replaces the template's example model for that seat, and the cascade and forum templates need `--model` for each placeholder model. The new ship's pools copy the office pools' references, such as a sign-in folder, and never a credential. A key pool names the key's environment variable, as `env:NAME`.
+With your yes, `qd raise` copies the complete template to `ships/mission`, makes `ships/mission` a git repository of its own, commits the ship's declaration, orders and cards, and brings up the ship's service and declared crew. The folder's name, `mission`, is the ship's fleet address. The fleet finds the ship by reading the ship's declaration: `qd raise` adds no routing configuration and no separate fleet list. Without `--workspace`, the crew works in the folder you cloned. `--model SEAT=MODEL` replaces the template's example model for that seat, and the forum template needs `--model` for each placeholder model. The new ship's pools copy the office pools' references, such as a sign-in folder, and never a credential. A key pool names the key's environment variable, as `env:NAME`.
 
 A yes stays on record for that exact proposal. The same `qd raise`, run again by the desk or by you, takes that yes and resumes the matching ship, without edits and without a second set of panes. `qd raise` commits the declaration and records your answer before the crew starts: after you install a harness or sign in to one, the same `qd raise` starts the crew. A change to the template, to the pools or to any other part of the declaration makes a new proposal, which waits for your answer. `qd raise` never overwrites a ship: where `ships/` already holds a different ship of that name, keep that ship and choose a new name.
 

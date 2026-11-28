@@ -2,8 +2,8 @@
 
 A mission crew of three: the captain receives the task, the engineer builds it,
 and the first officer checks and signs the reviewed result. There is no desk or
-separate builder. This is a named template beside drydock, default, forum,
-cascade and office.
+separate builder. This is a named template beside drydock, default, forum
+and office.
 
 Copy this entire folder into a ship folder of its own. Edit `ship.toml` for the
 mission workspace and programs actually available. Choose a unique ship name and

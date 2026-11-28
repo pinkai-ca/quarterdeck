@@ -139,8 +139,6 @@ The modules that the framework table does not list, the module of each part amon
 | `auth_failure.py` | recorded sign-in failures: the next delivery first, then bounded resumes once the pool's sign-in is renewed |
 | `carriage.py` | what a launch carries, and the byte checks on the final command |
 | `carriage_plan.py` | the thread index pages, bounded by `carry_bytes`, and a fresh seat's whole handoff to itself |
-| `cascade.py` | a ring of seats that the service relays between, with one run and one notes file per question |
-| `cascade_runtime.py` | a cascade's runtime files, read and appended with checks, and the holds derived from those files |
 | `check_outcome.py` | a check's bounded outcome, kept beside the proven marks |
 | `cli.py` | the `qd` command: one verb per act, a proof line after every act, every reading as JSON |
 | `compaction.py` | fresh starts after compaction: the threshold, the handoff, readiness and the transition journal |
@@ -154,6 +152,7 @@ The modules that the framework table does not list, the module of each part amon
 | `fleet_post.py` | posts between ships: offered by the sender and fetched by the receiver, each writer in its own runtime |
 | `forward_post.py` | recorded forwarding routes from an old address; the original posts stay as they are |
 | `fresh_handoff.py` | durable crew order, report and idle-break proof for a new conversation; an immediate start on a chosen pool only when the current pool is walled, and the same handoff staged on that pool when the current pool is open |
+| `group_journal.py` | a group journal read for its terminal marker: one bounded regular file, reached without following a link, the same identity before and after |
 | `group_post.py` | declared groups: a fixed fanout to the members, and one terminal notice |
 | `human_wake.py` | the one fixed waking line for a human seat, through the door, once per watch |
 | `idle.py` | the one live idle proof that relaunch, failover and selection share |
@@ -209,7 +208,7 @@ The modules that the framework table does not list, the module of each part amon
 | `setup.py` | guided setup, which asks Git for a usable identity before it writes anything, with one replaceable boundary for every machine, account and live operation |
 | `setup_answers.py` | one answer resolver for setup's conversation, flags, file and summary edits |
 | `setup_proposal.py` | read-only setup discovery, and the one renderer of a proposed ship |
-| `ship.py` | the Ship: `ship.toml` read and checked, with its kind, sessions, pools, seats, groups and cascade; the line editor that `qd set` writes with; the runtime's fence |
+| `ship.py` | the Ship: `ship.toml` read and checked, with its kind, sessions, pools, seats and groups; the line editor that `qd set` writes with; the runtime's fence |
 | `shutdown.py` | the service's stop at a durable delivery boundary, held through a relaunch section (`relaunch_intent.py`), and read-only diagnosis of unresolved startup delivery evidence |
 | `stop_barrier.py` | a service stop's process identities, retained until every exit is confirmed |
 | `barrier_settle.py` | `qd service --settle-barrier`: an unreadable stop barrier moved aside unchanged, only when no service, scope member or QD_SHIP carrier of the ship runs |
@@ -272,7 +271,6 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `drydock/` | fake seats, one in each kind of session; the tests and the drill run here |
 | `default/` | the smallest crew on real programs: a desk, a captain and an engineer; copy `default/` for a ship of your own |
 | `forum/` | a lead and independent reviewers, with `roles/lead.md` and `roles/reviewer.md` |
-| `cascade/` | a ring of seats on different providers that the service relays between, and an orchestrator, with `roles/` and a `README.md`; the cascade's notes stay in the runtime, never committed |
 | `shuttle/` | a captain, an engineer and a first officer for reviewed and signed missions, with `roles/`, a `README.md` and `mission-record.md` |
 | `office/` | the template for the project's separate office, with `roles/desk.md` and a `README.md` |
 | `<yours>/` | a ship of your own, a nested repository that the project ignores: `ship.toml`, `orders.md`, `roles/`, `harnesses/`, `homes/` and `runtime/` |

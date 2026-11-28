@@ -180,7 +180,6 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(compacting, 'compaction readings', singular='compaction reading'),
         _named(facts.group_held, 'groups held', singular='group held'),
         _named(facts.drop_held, 'drops held', singular='drop held'),
-        _named(facts.cascade_held, 'cascades held', singular='cascade held'),
         _named(facts.structure_waiting, 'structure waits', singular='structure wait'),
         _named(facts.request_waits, 'request waits', singular='request wait'),
         _named(facts.raises, 'raises', singular='raise'),

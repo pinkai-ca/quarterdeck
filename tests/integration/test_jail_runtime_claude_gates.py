@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import (cascade_runtime, ledger as ledgermod, post, post_view, sandbox, ship as shipmod,
+from quarterdeck import (group_journal, ledger as ledgermod, post, post_view, sandbox, ship as shipmod,
                          trusted_files, watch_broker)
 
 
@@ -144,7 +144,7 @@ def test_a_jail_sees_only_what_a_seat_needs_of_the_runtime_and_every_tmpfs_is_bo
     try:
         seen = wait_for_reading(workspace / 'seen.json', child, 90)
         # While the jail holds every file it can open, the ship reads its evidence outside without a refusal.
-        assert json.loads(cascade_runtime.read_file(store.dir / f'{order.id}.json'))['id'] == order.id
+        assert json.loads(group_journal.read(store.dir / f'{order.id}.json', max_bytes=1024 * 1024))['id'] == order.id
     finally:
         (workspace / 'done').write_text('')
         try:
@@ -165,62 +165,6 @@ def test_a_jail_sees_only_what_a_seat_needs_of_the_runtime_and_every_tmpfs_is_bo
     sizes = seen['sizes']
     assert 0 < sizes['home'] <= sandbox.HOME_BYTES, sizes
     assert all(0 < sizes[name] <= sandbox.HIDDEN_BYTES for name in ('runtime', 'tmux', 'locks')), sizes
-
-
-@pytest.mark.skipif(not namespaces_allowed(), reason='bubblewrap is not installed, or cannot make a namespace here')
-def test_cascade_notes_append_while_a_jail_holds_every_file_it_can_open(drydock: Path, tmp_path):
-    """The appender's exclusion is a ship lock: a jail holding the post's files cannot stop the cascade's notes."""
-    import hashlib
-    ship = shipmod.load(drydock)
-    shipmod.fence(ship)
-    runtime = ship.runtime
-    ring = runtime / 'ring' / 'synthetic-question'
-    ring.mkdir(parents=True)
-    (ring / 'responses.md').write_text('first\n')
-    raw = b'first\n'
-    evidence = dict(size=len(raw), sha256=hashlib.sha256(raw).hexdigest(), pending='second\n')
-    seat = 'worker-1'
-    own = runtime / 'seats' / seat
-    (own / 'home').mkdir(parents=True, exist_ok=True)
-    workspace = tmp_path / 'cascade-work'
-    workspace.mkdir()
-    post.Store(runtime).new('order', 'captain', seat, 'Synthetic order.')
-    jail = sandbox.plan(ship, seat, own, own / 'home', workspace, '/usr/bin/python3', '/usr/bin', home=Path.home())
-    hold = r'''
-import fcntl, json, os, sys, time
-runtime, work = sys.argv[1:3]
-held = 0
-for folder, folders, files in os.walk(runtime, followlinks=False):
-    for name in files:
-        try:
-            descriptor = os.open(os.path.join(folder, name), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            held += 1
-        except OSError:
-            pass
-open(os.path.join(work, 'held.tmp'), 'w').write(json.dumps(held))
-os.replace(os.path.join(work, 'held.tmp'), os.path.join(work, 'held'))
-deadline = time.monotonic() + 60
-while not os.path.exists(os.path.join(work, 'done')) and time.monotonic() < deadline:
-    time.sleep(0.02)
-'''
-    env = {key: value for key, value in os.environ.items() if not key.startswith(('QD_', 'TMUX'))}
-    child = subprocess.Popen(sandbox.command(jail, [sys.executable, '-c', hold, str(runtime), str(workspace)]),
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-    try:
-        assert wait_for_reading(workspace / 'held', child, 60) > 0
-        notes = cascade_runtime.append_notes(ring, evidence)
-    finally:
-        (workspace / 'done').write_text('')
-        try:
-            child.communicate(timeout=60)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=10)
-    assert (ring / 'responses.md').read_text() == 'first\nsecond\n'
-    assert notes['pending'] is None
-    assert not list(ring.glob('*.lock')), 'the notes are never their own lock'
 
 
 def jailed_qd(ship: shipmod.Ship, seat: str, tmp_path: Path):

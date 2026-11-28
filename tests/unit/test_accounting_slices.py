@@ -115,7 +115,7 @@ def test_dead_child_retries_without_counting_partial_work_twice(tmp_path, monkey
 
 def test_deliveries_and_spent_pool_move_do_not_wait_for_backlog(tmp_path, monkeypatch):
     svc, seat, record, _ = world(tmp_path, monkeypatch, 300)
-    steps = ('server_recovery', 'reconcile', 'groups', 'cascades', 'inboxes', 'recoveries', 'refusals',
+    steps = ('server_recovery', 'reconcile', 'groups', 'inboxes', 'recoveries', 'refusals',
              'answers', 'looks', 'refresh_usage', 'follow', 'requests', 'compactions', 'person_quiet',
              'fresh_after_order', 'rebrief', 'push_reminders', 'credentials', 'authentications', 'model_differences')
     for name in steps:

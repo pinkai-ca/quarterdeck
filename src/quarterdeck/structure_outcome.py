@@ -112,55 +112,40 @@ def _wait(service, name, order, reason, signature=None):
     durable.replace_file(path, json.dumps(data) + '\n')
 
 
-def _active_requests(data, kind):
+def _active_requests(data):
     if not isinstance(data, dict) or type(data.get('format')) is not int or data['format'] != 1:
         raise ValueError('invalid structure metadata')
-    if kind == 'group':
-        from .group_post import FAILURE_REASONS
-        copies, failed, notice = data['copies'], data.get('failed', {}), data['notice']
-        if (not isinstance(copies, list) or not copies or not isinstance(failed, dict)
-                or (notice is not None and not isinstance(notice, dict))
-                or any(not isinstance(copy, dict) or not isinstance(copy.get('id'), str) or not copy['id']
-                       or not isinstance(copy.get('to'), str) or not copy['to'] for copy in copies)):
-            raise ValueError('invalid group metadata')
-        members = {copy['id']: copy['to'] for copy in copies}
-        if (len(members) != len(copies) or any(
-                identity not in members or not isinstance(outcome, dict)
-                or outcome.get('member') != members[identity]
-                or not isinstance(outcome.get('reason'), str) or outcome['reason'] not in FAILURE_REASONS
-                for identity, outcome in failed.items())):
-            raise ValueError('invalid group outcomes')
-        return set(members) - set(failed) if notice is None else set()
-    status, steps = data['status'], data['steps']
-    if not isinstance(status, str) or status not in ('running', 'done', 'stopped') or not isinstance(steps, list):
-        raise ValueError('invalid cascade metadata')
-    if not steps:
-        return set()
-    step = steps[-1]
-    if (not isinstance(step, dict) or not isinstance(step.get('seat'), str)
-            or (step.get('order') is not None and not isinstance(step['order'], str))
-            or ('report' in step and (not isinstance(step['report'], str) or not step['report']))):
-        raise ValueError('invalid cascade step')
-    return {step['order']} if status == 'running' and step.get('order') and 'report' not in step else set()
+    from .group_post import FAILURE_REASONS
+    copies, failed, notice = data['copies'], data.get('failed', {}), data['notice']
+    if (not isinstance(copies, list) or not copies or not isinstance(failed, dict)
+            or (notice is not None and not isinstance(notice, dict))
+            or any(not isinstance(copy, dict) or not isinstance(copy.get('id'), str) or not copy['id']
+                   or not isinstance(copy.get('to'), str) or not copy['to'] for copy in copies)):
+        raise ValueError('invalid group metadata')
+    members = {copy['id']: copy['to'] for copy in copies}
+    if (len(members) != len(copies) or any(
+            identity not in members or not isinstance(outcome, dict)
+            or outcome.get('member') != members[identity]
+            or not isinstance(outcome.get('reason'), str) or outcome['reason'] not in FAILURE_REASONS
+            for identity, outcome in failed.items())):
+        raise ValueError('invalid group outcomes')
+    return set(members) - set(failed) if notice is None else set()
 
 
 def _outstanding(runtime):
     active, unreadable = set(), False
-    for kind, folder, pattern in (('group', runtime / 'post' / 'groups', '*.json'),
-                                  ('cascade', runtime / 'ring', '*/state.json')):
+    try:
+        paths = post_dir.json_paths(runtime / 'post' / 'groups')
+    except READ_ERRORS:
+        return active, True
+    for path in paths:
         try:
-            paths = post_dir.json_paths(folder) if kind == 'group' else sorted(folder.glob(pattern))
+            active.update(_active_requests(json.loads(path.read_text())))
+        except FileNotFoundError:
+            if not post_dir.gone(path):
+                unreadable = True
         except READ_ERRORS:
             unreadable = True
-            continue
-        for path in paths:
-            try:
-                active.update(_active_requests(json.loads(path.read_text()), kind))
-            except FileNotFoundError:
-                if kind != 'group' or not post_dir.gone(path):
-                    unreadable = True
-            except READ_ERRORS:
-                unreadable = True
     return active, unreadable
 
 

@@ -20,12 +20,12 @@ from types import SimpleNamespace
 import pytest
 
 import quarterdeck
-from quarterdeck import cascade, group_post, post, record_owner, structure_outcome as outcome, watch
+from quarterdeck import group_post, post, record_owner, structure_outcome as outcome, watch
 from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.harness.simulator import Program
 from quarterdeck.harness.types import Tokens, Turn
 from quarterdeck.seat import Launched
-from quarterdeck.ship import Cascade, Group, Pool, SeatSpec, Session, Ship
+from quarterdeck.ship import Group, Pool, SeatSpec, Session, Ship
 from quarterdeck.ship import ShipError
 from quarterdeck.tmux import Pane
 
@@ -35,7 +35,7 @@ ENDED = 'turn ended, no report'
 
 @pytest.fixture
 def crew(tmp_path, monkeypatch):
-    """A ship with a forum of the given members and a three-seat ring, all on the fake program."""
+    """A ship with a forum of the given members, all on the fake program."""
     serial = count()
     monkeypatch.setattr(post.Store, '_new_id', lambda self, kind, sender, at, **_: f'{kind[:3]}-validation-q{next(serial)}')
     monkeypatch.setenv('QD_FAKE_STEPS', '0')
@@ -43,13 +43,12 @@ def crew(tmp_path, monkeypatch):
     monkeypatch.setattr(Program, 'say', lambda *args: None)
     monkeypatch.setattr(Program, 'draw', lambda *args: None)
 
-    def make(kind, members=('alpha',)):
-        names = ('alpha', 'beta', 'gamma', 'lead', 'conductor')
-        specs = {name: SeatSpec(name, 'crew', 'ring', 'fake', ('fake',), effort='low') for name in names}
+    def make(members=('alpha',)):
+        names = ('alpha', 'beta', 'lead')
+        specs = {name: SeatSpec(name, 'crew', 'reviewer', 'fake', ('fake',), effort='low') for name in names}
         ship = Ship(tmp_path, 'validation', 'operator', tmp_path, {'fake': Pool('fake', 'synthetic')},
                     {'crew': Session('crew', 'Validation')}, specs,
-                    groups={'reviewers': Group('reviewers', tuple(members), 'lead')},
-                    cascade=Cascade(('alpha', 'beta', 'gamma'), 'conductor', ('low',)))
+                    groups={'reviewers': Group('reviewers', tuple(members), 'lead')})
         svc = SimpleNamespace(ship=ship, runtime=ship.runtime, store=post.Store(ship.runtime),
                               structure_passes=outcome.Passes())
         seats = {}
@@ -86,28 +85,13 @@ def crew(tmp_path, monkeypatch):
             program.turn(post.typed([order]))
             return seat, program
 
-        if kind == 'forum':
-            root, copies = group_post.submit(ship, svc.store, 'reviewers', 'operator', 'Review a fictional bridge.')
-            orders = {copy.to: copy for copy in copies}
-            advance = lambda: group_post.advance(ship, svc.store, outcomes=lambda n, m: outcome.observe(svc, n, m))
-            finished = lambda: bool(json.loads((ship.runtime / 'post/groups' / f'{root.id}.json').read_text())['notice'])
-            recipient = 'lead'
-        else:
-            root = svc.store.new('question', 'operator', 'conductor', 'Improve a fictional bridge.')
-            cascade.start(svc, root.id, 'conductor')
-            path = cascade.folder(ship.runtime, root.id)
-            runner = cascade.Runner(ship, svc.store, lambda *args: None,
-                                    lambda n, e: dict(requested=e, actual=e, detail='Validation effort.'),
-                                    outcomes=lambda n, m: outcome.observe(svc, n, m))
-            runner.advance(path)
-            first = svc.store.get(cascade.load(path)['steps'][-1]['order'])
-            orders = {first.to: first}
-            advance = lambda: runner.advance(path)
-            finished = lambda: cascade.load(path)['status'] == 'stopped'
-            recipient = 'conductor'
+        root, copies = group_post.submit(ship, svc.store, 'reviewers', 'operator', 'Review a fictional bridge.')
+        orders = {copy.to: copy for copy in copies}
+        advance = lambda: group_post.advance(ship, svc.store, outcomes=lambda n, m: outcome.observe(svc, n, m))
+        finished = lambda: bool(json.loads((ship.runtime / 'post/groups' / f'{root.id}.json').read_text())['notice'])
 
         def notices():
-            return [m for m in svc.store.for_seat(recipient) if m.sender == post.SHIP]
+            return [m for m in svc.store.for_seat('lead') if m.sender == post.SHIP]
 
         def one_pass():
             svc.structure_passes.begin()
@@ -117,10 +101,10 @@ def crew(tmp_path, monkeypatch):
                 svc.structure_passes.finish()
 
         def report(order):
-            body = '## Cascade note\nValidation note.\n## Answer\nA whole fictional bridge answer.'
+            body = 'A whole fictional bridge review.'
             return svc.store.new('report', order.to, order.sender, body, re=order.id)
 
-        return SimpleNamespace(kind=kind, ship=ship, service=svc, root=root, orders=orders, take=take,
+        return SimpleNamespace(ship=ship, service=svc, root=root, orders=orders, take=take,
                                seats=seats, advance=advance, finished=finished, notices=notices,
                                one_pass=one_pass, report=report)
     return make
@@ -241,7 +225,7 @@ def test_wait_path_refuses_an_unusable_request(tmp_path, request_id):
 # --- the contract, through both structures ----------------------------------------------------------
 
 def test_forum_member_outcome_is_saved_alone_and_the_notice_waits_for_every_member(crew):
-    case = crew('forum', members=('alpha', 'beta'))
+    case = crew(members=('alpha', 'beta'))
     alpha, beta = case.orders['alpha'], case.orders['beta']
     case.take(alpha)
     case.one_pass()
@@ -263,7 +247,7 @@ def test_forum_member_outcome_is_saved_alone_and_the_notice_waits_for_every_memb
 
 
 def test_forum_with_every_member_ended_unfiled_names_each_and_files_none(crew):
-    case = crew('forum', members=('alpha', 'beta'))
+    case = crew(members=('alpha', 'beta'))
     case.take(case.orders['alpha'])
     case.take(case.orders['beta'], 'length')
     case.one_pass()
@@ -277,9 +261,8 @@ def test_forum_with_every_member_ended_unfiled_names_each_and_files_none(crew):
     assert f'- alpha: {outcome.NORMAL}' in body and f'- beta: {outcome.LENGTH}' in body
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_status_line_says_exactly_who_is_waited_on(crew, kind):
-    case = crew(kind)
+def test_status_line_says_exactly_who_is_waited_on(crew):
+    case = crew()
     case.take(case.orders['alpha'])
     case.one_pass()
     lines = outcome.waits(case.ship, list(case.seats.values()))
@@ -287,9 +270,8 @@ def test_status_line_says_exactly_who_is_waited_on(crew, kind):
     assert f'waiting on alpha: {ENDED}' in watch.Facts('ok', 0, 0, 0, structure_waiting=lines).line()
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_status_reading_writes_nothing_and_creates_no_lifecycle_inode(crew, kind):
-    case = crew(kind)
+def test_status_reading_writes_nothing_and_creates_no_lifecycle_inode(crew):
+    case = crew()
     seat, _ = case.take(case.orders['alpha'])
     case.one_pass()
     before = tree(case.ship.folder)
@@ -307,9 +289,8 @@ def test_status_reading_writes_nothing_and_creates_no_lifecycle_inode(crew, kind
     assert case.finished() and len(case.notices()) == 1
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_status_never_waits_on_a_held_lifecycle_and_shows_it_unknown(crew, kind):
-    case = crew(kind)
+def test_status_never_waits_on_a_held_lifecycle_and_shows_it_unknown(crew):
+    case = crew()
     seat, _ = case.take(case.orders['alpha'])
     case.one_pass()
     lock = case.ship.runtime / 'locks/lifecycle/alpha.lock'
@@ -323,9 +304,8 @@ def test_status_never_waits_on_a_held_lifecycle_and_shows_it_unknown(crew, kind)
     assert outcome.waits(case.ship, [seat]) == [f'waiting on alpha: {ENDED}']
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_observer_holds_the_members_report_admission_until_the_coordinator_is_done(crew, kind):
-    case = crew(kind)
+def test_observer_holds_the_members_report_admission_until_the_coordinator_is_done(crew):
+    case = crew()
     order = case.orders['alpha']
     case.take(order)
     case.one_pass()
@@ -341,9 +321,8 @@ def test_observer_holds_the_members_report_admission_until_the_coordinator_is_do
         tracker.finish()
 
 
-@pytest.mark.parametrize('kind', ['forum', 'cascade'])
-def test_a_forged_wait_file_grants_no_head_start(crew, kind):
-    case = crew(kind)
+def test_a_forged_wait_file_grants_no_head_start(crew):
+    case = crew()
     order = case.orders['alpha']
     seat, _ = case.take(order)
     found, unknown = outcome._proof(seat, order)
@@ -356,7 +335,7 @@ def test_a_forged_wait_file_grants_no_head_start(crew, kind):
 
 
 def test_malformed_and_deeply_nested_evidence_never_hides_a_healthy_wait(crew):
-    case = crew('forum')
+    case = crew()
     seat, _ = case.take(case.orders['alpha'])
     case.one_pass()
     deep = '[' * 200000 + ']' * 200000
@@ -368,7 +347,7 @@ def test_malformed_and_deeply_nested_evidence_never_hides_a_healthy_wait(crew):
 
 
 def test_forum_cut_between_saved_notice_and_publication_publishes_it_once(crew, monkeypatch):
-    case = crew('forum')
+    case = crew()
     case.take(case.orders['alpha'])
     case.one_pass()
     publish, cut = group_post._publish, []
@@ -391,35 +370,9 @@ def test_forum_cut_between_saved_notice_and_publication_publishes_it_once(crew, 
     assert [m.id for m in case.notices()] == cut
 
 
-def test_cascade_cut_between_saved_stop_and_notice_publishes_it_once(crew, monkeypatch):
-    case = crew('cascade')
-    case.take(case.orders['alpha'], 'length')
-    case.one_pass()
-    publish, cut = cascade.Runner.publish, []
-
-    def interrupted(self, *args, **kwargs):
-        if not cut:
-            cut.append(True)
-            raise ShipError('validation cut before publication')
-        return publish(self, *args, **kwargs)
-    monkeypatch.setattr(cascade.Runner, 'publish', interrupted)
-    case.service.structure_passes.begin()
-    with pytest.raises(ShipError):
-        case.advance()
-    case.service.structure_passes.finish()
-    data = cascade.load(cascade.folder(case.ship.runtime, case.root.id))
-    assert data['status'] == 'stopped' and data['stop_category'] == 'seat'
-    assert data['reason'] == f'alpha: {outcome.LENGTH} (lap 1)' and case.notices() == []
-    case.one_pass()
-    case.one_pass()
-    final = case.notices()
-    assert len(final) == 1 and f'alpha: {outcome.LENGTH} (lap 1)' in final[0].body
-    assert case.service.store.is_open(case.orders['alpha'])
-
-
 # --- compatibility -------------------------------------------------------------------------------
 
-@pytest.mark.parametrize('module', ['structure_outcome', 'group_post', 'cascade', 'service', 'watch', 'headlines'])
+@pytest.mark.parametrize('module', ['structure_outcome', 'group_post', 'group_journal', 'service', 'watch', 'headlines'])
 def test_each_module_imports_first_in_a_fresh_interpreter(tmp_path, module):
     source = Path(quarterdeck.__file__).resolve().parents[1]
     env = {**os.environ, 'PYTHONPATH': str(source)}
@@ -448,10 +401,8 @@ def test_group_failure_reasons_keep_the_existing_ones_and_add_only_the_two_named
     assert outcome.REASONS == {outcome.NORMAL, outcome.LENGTH}
 
 
-def test_ring_and_reviewer_cards_say_where_to_file_and_that_pane_text_is_not_filed():
-    ring = (ROOT / 'ships/cascade/roles/ring.md').read_text()
+def test_reviewer_card_says_where_to_file_and_that_pane_text_is_not_filed():
     reviewer = (ROOT / 'ships/forum/roles/reviewer.md').read_text()
     sentence = 'An answer typed in the pane is not filed. Only `qd post report` files it.'
-    assert sentence in ring and sentence in reviewer
-    assert '$QD_SHIP/runtime/seats/$QD_SEAT/' in ring and '$QD_SHIP/runtime/seats/$QD_SEAT/' in reviewer
-    assert 'qd post report --re <current-order> --body-file "$QD_SHIP/runtime/seats/$QD_SEAT/' in ring
+    assert sentence in reviewer
+    assert '$QD_SHIP/runtime/seats/$QD_SEAT/' in reviewer

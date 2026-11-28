@@ -12,8 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cascade, check, cli, paste_refusal, post, recovery
-from quarterdeck import watch as watchmod
+from quarterdeck import check, cli, paste_refusal, post, recovery
 from quarterdeck.door import Delivery, Door, Reading
 from quarterdeck.harness.codex import CodexHarness
 from quarterdeck.harness.muse import MuseHarness
@@ -330,22 +329,6 @@ def test_in_session_control_waits_for_known_idle(monkeypatch, working):
         assert typed == ["/synthetic low"]
     else:
         assert typed == [] and result is None  # applied at the turn's end, never into unknown activity
-
-
-@pytest.mark.parametrize("working, detail", [
-    (True, "Previous turn still open; kept current effort."),
-    (None, "Current activity unknown; kept current effort."),
-    (False, "Effort control not confirmed; kept observed effort without retry."),
-])
-def test_cascade_effort_changes_only_a_known_idle_seat(monkeypatch, working, detail):
-    applied = []
-    seat = controlled(working)
-    service = SimpleNamespace(seat=lambda name: seat,
-                              control=lambda seat, name, value: applied.append(value))
-    monkeypatch.setattr(watchmod, "running_settings", lambda seat: {"effort": "high"})
-    answer = cascade.effort(service, "synthetic", "low")
-    assert answer["detail"] == detail and answer["actual"] == "high"
-    assert applied == (["low"] if working is False else [])
 
 
 @pytest.mark.parametrize("working, opening, ready", [

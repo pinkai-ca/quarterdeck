@@ -44,6 +44,19 @@ def test_the_drydock_loads_and_runs_anywhere(drydock: Path):
     assert ship.seat("captain").persona == "Picard" and ship.seat("desk").persona == "Maeve"
 
 
+def test_a_top_level_table_the_reader_does_not_know_is_ignored(drydock: Path):
+    """A retired declaration left in a ship file loads as if it were absent, and is never written back."""
+    before = shipmod.load(drydock)
+    declaration = drydock / "ship.toml"
+    declaration.write_text(declaration.read_text() + (
+        '\n[retired_structure]\nseats = ["captain", "worker-1", "worker-2"]\n'
+        'conductor = "desk"\nefforts = ["low", "high"]\nnote_chars = 800\n'))
+    written = declaration.read_bytes()
+    assert shipmod.load(drydock) == before
+    assert not hasattr(before, "retired_structure")
+    assert declaration.read_bytes() == written
+
+
 def test_ship_loading_derives_untitled_sessions_and_keeps_an_explicit_title(tmp_path: Path):
     (tmp_path / "ship.toml").write_text(
         '[ship]\nname = "Synthetic"\n'

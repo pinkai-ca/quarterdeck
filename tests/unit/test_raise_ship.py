@@ -47,16 +47,14 @@ context = 32768
 
 
 def args(kind="shuttle", name="mission", *extra):
-    mapping = ["--pool", "anthropic=claude", "--pool", "openai=codex"] if kind in ("cascade", "shuttle") else []
-    if kind == "cascade":
-        mapping += ["--pool", "xai=grok", "--model", "third=subscription-model"]
+    mapping = ["--pool", "anthropic=claude", "--pool", "openai=codex"] if kind == "shuttle" else []
     if kind == "forum":
         mapping += ["--model", "reviewer-4=served-model"]
     return cli.build_parser().parse_args(["raise", kind, name, *mapping, *extra])
 
 
 @pytest.mark.parametrize("kind", raise_ship.KINDS)
-def test_all_four_complete_template_proposals_are_read_only_and_loadable(project, kind):
+def test_every_complete_template_proposal_is_read_only_and_loadable(project, kind):
     root, office, calls = project
     source = standing.project_dir() / "ships" / kind
     before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}

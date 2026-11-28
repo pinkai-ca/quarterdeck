@@ -31,7 +31,7 @@ def modeled_project(tmp_path, monkeypatch, *, fail=None, after_failure=None, mar
     project = tmp_path / 'synthetic-project-zzzz'
     crew = ['alpha-crew-zzzz', 'beta-crew-zzzz']
     office = 'aaa-office-zzzz'  # sorts first, but the explicit mark must put it last
-    for name in [*crew, office, 'default', 'drydock', 'forum', 'cascade', 'practice', '.hidden-ship-zzzz']:
+    for name in [*crew, office, 'default', 'drydock', 'forum', 'practice', '.hidden-ship-zzzz']:
         write_ship(project, name)
     write_ship(project, 'checkout-ship-zzzz', checkout=True)
     if marked:
@@ -164,8 +164,8 @@ def test_each_template_and_checkout_ship_is_passed_over_once(tmp_path, monkeypat
     monkeypatch.setattr(shipmod, 'load', load)
     result = sync_all.run(world.project)
     skipped = [row for row in result['ships'] if row['disposition'] == 'passed over']
-    assert {row['ship'] for row in skipped} == {'default', 'drydock', 'forum', 'cascade', 'checkout-ship-zzzz'}
-    assert all(name not in loaded for name in ['default', 'drydock', 'forum', 'cascade'])
+    assert {row['ship'] for row in skipped} == {'default', 'drydock', 'forum', 'checkout-ship-zzzz'}
+    assert all(name not in loaded for name in ['default', 'drydock', 'forum'])
     assert 'checkout-ship-zzzz' not in [name for name, _, _ in world.calls]
     lines = sync_all.render(result)
     for row in skipped:

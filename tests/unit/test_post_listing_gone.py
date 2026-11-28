@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import (cascade_runtime, fleet_post, group_post, pending, post,
+from quarterdeck import (fleet_post, group_post, pending, post,
                          post_dir, post_retirement as retirement, structure_outcome)
 from .test_attempt_scan_progress import archive
 from .test_post_retirement import delivery, service
@@ -207,26 +207,19 @@ def test_present_unreadable_journal_keeps_its_error(tmp_path, monkeypatch):
     assert pending._journals(s.runtime, 'builder') == ([], [victim.name])
 
 
-@pytest.mark.parametrize('kind', ['drop', 'group', 'cascade', 'wait'])
+@pytest.mark.parametrize('kind', ['drop', 'group', 'wait'])
 @pytest.mark.parametrize('operation', ['remove', 'retire'])
 def test_derived_post_scan_does_not_publish_a_phantom_error(tmp_path, monkeypatch, kind, operation):
     runtime = tmp_path / 'runtime'
-    folders = dict(drop='drop-holds', group='group-holds', cascade='cascade-holds', wait='structure-waits')
+    folders = dict(drop='drop-holds', group='group-holds', wait='structure-waits')
     victim = runtime / 'post' / folders[kind] / 'ord-synthetic-sample.json'
     victim.parent.mkdir(parents=True)
     victim.write_text('{')  # a present malformed file must remain an error
     subject = SimpleNamespace(runtime=runtime, seats={})
     readers = dict(drop=lambda: post.drop_alarms(runtime), group=lambda: group_post.holds(runtime),
-                   cascade=lambda: cascade_runtime.holds(runtime), wait=lambda: structure_outcome.waits(subject))
+                   wait=lambda: structure_outcome.waits(subject))
     assert readers[kind]()
-    if kind == 'cascade':
-        original = cascade_runtime.read_file
-        def racing(path):
-            if path == victim:
-                disappear(path, operation)
-            return original(path)
-        monkeypatch.setattr(cascade_runtime, 'read_file', racing)
-    elif kind in ('group', 'wait'):
+    if kind in ('group', 'wait'):
         original = Path.read_text
         def racing(path, *args, **kwargs):
             if path == victim:

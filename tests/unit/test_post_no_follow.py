@@ -168,7 +168,7 @@ def test_pending_journal_directory_link_holds(tmp_path):
 
 @pytest.mark.parametrize('name', [
     'pending', 'retired', 'transient', 'lifecycle', 'groups', 'group-holds',
-    'structure-waits', 'cascade-holds', 'auth-relaunch', 'imports', 'outbound',
+    'structure-waits', 'auth-relaunch', 'imports', 'outbound',
     'fetched', 'addressed',
 ])
 def test_post_subfolder_link_holds_on_write(tmp_path, name):

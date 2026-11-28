@@ -388,7 +388,7 @@ def test_every_pass_step_and_between_duty_drain_reaches_the_numeric_summary(monk
     service.heartbeat = lambda: None
     service.status_due = lambda: None
     service._tick = service._tick_steps
-    steps = ('server_recovery', 'relaunch_intents', 'reconcile', 'file_drops', 'groups', 'cascades', 'fleet_post',
+    steps = ('server_recovery', 'relaunch_intents', 'reconcile', 'file_drops', 'groups', 'fleet_post',
              'inboxes', 'views', 'recoveries', 'refusals', 'set_asides', 'answers', 'looks', 'jailed_watches',
              'write_bound_floor', 'launch_openings', 'deliveries', 'follow', 'requests', 'fresh_handoffs', 'compactions', 'output_limits', 'person_quiet',
              'fresh_after_order',

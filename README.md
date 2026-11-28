@@ -269,7 +269,7 @@ qd --ship office sync  # the same for your office, which --all leaves out
 ## More
 
 - [Harnesses](docs/HARNESSES.md): each supported harness, what it can run on, and what has been proven of it.
-- [Ships](docs/SHIPS.md): the template ships to start from, such as a forum and a cascade, how `qd init` makes your office and `qd raise` a ship from a template, and how to write one by hand.
+- [Ships](docs/SHIPS.md): the template ships to start from, such as a forum and a shuttle, how `qd init` makes your office and `qd raise` a ship from a template, and how to write one by hand.
 - [Seat cards](docs/SEAT-CARDS.md) shows how to open a local HTML page with one card per seat.
 - [The parts of Quarterdeck](docs/PARTS.md): ship, office, seat, harness, provider, pool, post, watch, ledger, orders and laws, in a line each.
 - [The laws](docs/LAWS.md): fourteen guarantees, each enforced in code and tried by a test.

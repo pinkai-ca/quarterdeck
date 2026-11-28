@@ -18,7 +18,7 @@ def test_submit_is_answered_before_later_work_in_the_first_pass(drydock, tmux, t
     wait_for(lambda: Door(seat).reading().open)
     # Keep the real request transport, claim, submit handler and refused answer.
     # All unrelated service duties are synthetic and explicitly controlled.
-    duties = ('server_recovery reconcile file_drops groups cascades fleet_post inboxes views recoveries '
+    duties = ('server_recovery reconcile file_drops groups fleet_post inboxes views recoveries '
               'refusals answers looks jailed_watches deliveries follow compactions person_quiet '
               'fresh_after_order rebrief push_reminders credentials authentications model_differences '
               'failover account refresh_usage pool_forecasts retire_post').split()

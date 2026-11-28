@@ -242,17 +242,6 @@ class Group:
 
 
 @dataclass(frozen=True)
-class Cascade:
-    """An ordered ring; its per-question notes live only under the runtime."""
-
-    seats: tuple[str, str, str]
-    orchestrator: str
-    efforts: tuple[str, ...] = ("low", "medium", "high")
-    notes: str = "ring"
-    note_chars: int = 800
-
-
-@dataclass(frozen=True)
 class PullRequestScreen:
     """[pr_screen]: the pull-request screen's hand, or two hands one on each model, and the seat that reads a clean
     request. The desk, told of a flagged one, is the seat whose role is desk unless ``desk`` names another."""
@@ -272,7 +261,6 @@ class Ship:
     sessions: dict[str, Session]
     seats: dict[str, SeatSpec]
     groups: dict[str, Group] = field(default_factory=dict)
-    cascade: Cascade | None = None
     tick: float = TICK  # seconds the service waits after each pass; [ship] tick
     code: str | None = None
     carry_bytes: int = CARRY_BYTES  # first message and each index page, UTF-8 bytes; [ship] carry_bytes
@@ -344,7 +332,7 @@ def find(argument: str | None = None) -> Path:
 
 
 # The folders under ships/ that travel with the framework: templates, and the practice ship (drydock).
-TEMPLATES = frozenset({"default", "drydock", "forum", "cascade", "shuttle", "office"})
+TEMPLATES = frozenset({"default", "drydock", "forum", "shuttle", "office"})
 MARK = ".default"  # ships/.default: the default ship's folder name, relative to ships/
 
 
@@ -549,7 +537,6 @@ def _from_text(text: str, folder: Path) -> Ship:
     }
     seats = {name: _seat(name, table, folder) for name, table in data.get("seats", {}).items()}
     groups = {name: _group(name, table) for name, table in data.get('groups', {}).items()}
-    from .cascade import declaration
     return Ship(
         folder=folder,
         name=head.get("name", folder.name),
@@ -560,7 +547,6 @@ def _from_text(text: str, folder: Path) -> Ship:
         sessions=sessions,
         seats=seats,
         groups=groups,
-        cascade=declaration(data.get("cascade")),
         tick=_tick(head.get("tick", TICK)),
         status_refresh=_status_refresh(head.get("status_refresh", STATUS_REFRESH)),
         stalled_turn=_stalled_turn(head.get("stalled_turn", STALLED_TURN)),
@@ -823,9 +809,9 @@ def _validate(ship: Ship) -> None:
         if not ship.sessions or any(not session.human for session in ship.sessions.values()):
             raise ShipError('an office has only the person\'s sessions; declare human = true on each')
         crew = {"captain", "first-officer", "engineering", "engineer", "worker", "hand",
-                "operations", "systems", "security", "lead", "reviewer", "orchestrator", "ring"}
-        if any(seat.role in crew for seat in ship.seats.values()) or ship.groups or ship.cascade:
-            raise ShipError('an office has no captain or crew, groups or cascade; declare only the desk and office seats')
+                "operations", "systems", "security", "lead", "reviewer"}
+        if any(seat.role in crew for seat in ship.seats.values()) or ship.groups:
+            raise ShipError('an office has no captain or crew and no groups; declare only the desk and office seats')
 
     if (screen := ship.pr_screen) is not None:
         for name in (*screen.hands, screen.reader, *([screen.desk] if screen.desk else [])):
@@ -945,9 +931,6 @@ def _validate(ship: Ship) -> None:
             raise ShipError(f"seat {seat.name}: fresh = {seat.fresh!r}; the one value is \"after-order\"")
         if seat.fresh_after_compactions is not None and (type(seat.fresh_after_compactions) is not int or seat.fresh_after_compactions < 0):
             raise ShipError(f"seat {seat.name}: fresh_after_compactions must be a nonnegative integer; 0 disables it")
-    if ship.cascade is not None:
-        from .cascade import validate
-        validate(ship)
 
 
 # -- the line editor -------------------------------------------------------------------

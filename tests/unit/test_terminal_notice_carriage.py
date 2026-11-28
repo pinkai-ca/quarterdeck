@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cascade, group_post, post, thread_context
-from quarterdeck.ship import Cascade, Group
+from quarterdeck import group_post, post, thread_context
+from quarterdeck.ship import Group
 
 
 def delivered(store, *messages):
@@ -25,31 +25,6 @@ def group_notice(tmp_path, *, failed=False, sender='issuer'):
         store.new('report', copy.to, 'lead', 'Synthetic review filed.', re=copy.id)
     group_post.advance(ship, store, lambda member, copy: 'owned pane is dead' if failed else None)
     notice, = [m for m in store.for_seat('lead') if m.sender == post.SHIP and m.kind == 'report']
-    return store, root, notice
-
-
-def cascade_notice(tmp_path, *, stopped=False):
-    ship = SimpleNamespace(runtime=tmp_path, operator='operator',
-                           cascade=Cascade(('one', 'two', 'three'), 'lead', ('low',)))
-    store = post.Store(tmp_path)
-    root = store.new('question', 'issuer', 'lead', 'Invent a fictional garden plan.')
-    cascade.start(SimpleNamespace(ship=ship, store=store), root.id, 'lead')
-    path = cascade.folder(tmp_path, root.id)
-    runner = cascade.Runner(ship, store, lambda name, order: None,
-                            lambda name, wanted: dict(requested=wanted, actual=wanted,
-                                                      detail='Synthetic effort confirmed.'),
-                            refusal_check=lambda name, order: None)
-    if stopped:
-        runner.finish(path, cascade.load(path), 'Synthetic seat unavailable.')
-    else:
-        for _ in range(3):
-            runner.advance(path)
-            data = cascade.load(path)
-            order = store.get(data['steps'][-1]['order'])
-            store.new('report', order.to, post.SHIP,
-                      '## Cascade note\nAdd a path.\n## Answer\nA garden with a path.', re=order.id)
-            runner.advance(path)
-    notice, = [m for m in store.for_seat('lead') if m.sender == post.SHIP]
     return store, root, notice
 
 
@@ -77,17 +52,6 @@ def test_real_saved_group_terminal_is_carried_fresh_but_other_same_root_report_i
     assert attempts.latest() == before
 
 
-@pytest.mark.parametrize('stopped', [False, True])
-def test_real_saved_cascade_terminal_is_carried_fresh_but_other_same_root_report_is_history(tmp_path, stopped):
-    store, root, terminal = cascade_notice(tmp_path, stopped=stopped)
-    recovery = store.new('report', post.SHIP, 'lead', 'Synthetic continuation.', re=root.id)
-    delivered(store, root, terminal, recovery)
-    assert thread_context.select(store, 'lead').incoming == [root, terminal]
-    assert thread_context.select(store, 'lead', consumed={root.id, terminal.id}).incoming == [root]
-    store.new('answer', 'lead', 'issuer', 'Concluded.', re=root.id)
-    assert thread_context.select(store, 'lead').incoming == []
-
-
 @pytest.mark.parametrize('queued', [False, True])
 def test_nonterminal_ship_report_still_arrives_once_through_unread_or_queued_extra(tmp_path, queued):
     store, root, terminal = group_notice(tmp_path)
@@ -99,12 +63,10 @@ def test_nonterminal_ship_report_still_arrives_once_through_unread_or_queued_ext
     assert thread_context.select(store, 'lead', [recovery], consumed={recovery.id}).incoming == [root, terminal]
 
 
-def test_running_cascade_report_is_history_and_requester_and_nested_root_rules_still_apply(tmp_path):
+def test_running_group_report_is_history_and_requester_and_nested_root_rules_still_apply(tmp_path):
     store = post.Store(tmp_path)
-    ship = SimpleNamespace(runtime=tmp_path, operator='operator',
-                           cascade=Cascade(('one', 'two', 'three'), 'lead'))
-    root = store.new('question', 'issuer', 'lead', 'Plan a fictional garden.')
-    cascade.start(SimpleNamespace(ship=ship, store=store), root.id, 'lead')
+    ship = SimpleNamespace(runtime=tmp_path, groups={'reviewers': Group('reviewers', ('one', 'two'), 'lead')})
+    root, _ = group_post.submit(ship, store, 'reviewers', 'issuer', 'Plan a fictional garden.')
     recovery = store.new('report', post.SHIP, 'lead', 'Synthetic continuation.', re=root.id)
     amendment = store.new('report', 'issuer', 'lead', 'Include a path.', re=root.id)
     nested = store.new('order', 'another', 'lead', 'Measure the path.', re=root.id)

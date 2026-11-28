@@ -40,7 +40,7 @@ def publish(owner, name, kind, arrival):
 
 def test_only_submit_and_resend_run_between_duties(owner, quick_clock):
     kinds = ['relaunch', 'submit', 'select', 'control', 'resend', 'stop', 'press', 'type',
-             'rebrief', 'cascade', 'fresh-ready']
+             'rebrief', 'fresh-ready']
     paths = [publish(owner, f'example-{i}', kind, i + 1) for i, kind in enumerate(kinds)]
     owner.drain_requests()
     assert [row['kind'] for row in owner.calls] == ['submit', 'resend']

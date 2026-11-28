@@ -2,7 +2,7 @@
 
 A page of [the design](../DESIGN.md).
 
-Forum, cascade and shuttle are mission structures built from ordinary ships, seats and immutable posts. The office is the person's separate working ship. Their templates carry declarations, orders and role cards; the coordinators add only the runtime evidence needed to recover unfinished work. A template is copied before use. Its folder name, rather than its declared display name, determines template exclusion from default selection and bulk sync.
+Forum and shuttle are mission structures built from ordinary ships, seats and immutable posts. The office is the person's separate working ship. Their templates carry declarations, orders and role cards; the coordinators add only the runtime evidence needed to recover unfinished work. A template is copied before use. Its folder name, rather than its declared display name, determines template exclusion from default selection and bulk sync.
 
 ## Forum
 
@@ -24,33 +24,13 @@ The shared post store and group journal remain readable and writable; independen
 
 Each group journal is processed independently. A malformed/unreadable journal or publication failure holds that group while healthy groups continue. Derived `runtime/post/group-holds/ROOT.json` contains fixed reasons and signatures, never provider bodies or usage. Changed holds are logged after the pass; unchanged holds stay quiet across restarts, and recovery clears them. Read-only status shows these holds even with the service down and preserves their count on crowded lines.
 
-## Cascade
-
-`[cascade]` declares three ordered `seats`, a separate `orchestrator`, `efforts` (default low, medium, high), `notes = "ring"` and `note_chars` (default 800, at most 4000). Seats retain their conversations across laps. The real ring starts on three providers; drydock may use one synthetic provider. The orchestrator or operator explicitly starts an open question addressed to the orchestrator with `qd cascade --re QUESTION [--efforts low,high]`. Its canonical post identity starts at most one run. Only the orchestrator's ordinary answer closes the question.
-
-A start requires readable, consistent journals before it can prove that another question is not running. An unreadable, malformed or mismatched journal refuses the start with its ring's `state.json` path and the cause, retaining the evidence. The same diagnostic identifies a damaged journal when resuming its own question.
-
-The service sends child orders as `ship` in that thread. Reports return to ship and close only their child orders. Each has `## Cascade note`, a bounded note, then `## Answer` and the full answer. The next seat receives the whole report. Only the service appends seat/lap notes and requested/observed effort to `runtime/ring/<question>/responses.md`, independently of the workspace.
-
-The journal saves immutable post intents and offset/hash append intents before writing. Recovery publishes missing posts or finishes the missing append suffix. A changed prefix holds the append and produces an early final notice; it is never rewritten. Notes are accessed through one checked regular-file descriptor without following links, under a lock with identity rechecks. Uncertain evidence remains held.
-
-Existing confirmed in-session controls change effort before each next-lap order. Busy, unavailable, interrupted or unconfirmed controls leave the current effort and record the limitation. A possibly typed control is never replayed. The orchestrator must include these limitations in its answer.
-
-Dead-seat and exhausted-pool evidence uses the forum's common observer. Failed-turn evidence must positively belong to this step: canonical inputs naming its order, or, for an input naming no message, a failed turn begun at or after native taking. An input naming another message belongs to that message; posting/attempt clocks alone prove no taking. Consumed queues use consumption time. Unknown evidence holds.
-
-Before accepting a report for onward relay, cascade checks exact current-order exclusion and positively associated reader refusal. A provider-refusal stop withholds the refused input and last full answer from automatic relay. Its fixed notice names the category, seat/lap, notes path and last completed report id for a person. An already filed stopped report remains immutable and separately referenced, not parsed or appended. The orchestrator concludes from completed notes, names the stop and never automatically retypes that report. Dead/limit/generic failures remain report-first. No body-substring classifier establishes a refusal.
-
-One final service report normally carries the last full answer, notes location, observed/unknown efforts and limitations; it does not answer the question. Interrupted children remain open until their addressees report. Late reports cannot resume an ended run.
-
-`cascade_runtime.py` processes runs independently. Malformed, foreign, conflicting or unreadable evidence produces a fixed hold under `runtime/post/cascade-holds/`, visible read-only even with the service down. Changed signatures log once across restarts; recovery clears them. Untyped stopped journals hold instead of guessing a category. Hold readings contain operational facts, never answers or usage.
-
 ## Turns that end without a report
 
-Forum copies and cascade steps may end with `turn ended without a report`, or the measured length-cap variant. This needs the current owned nonhuman launch and pinned reader, native conversation, explicit completed turn containing the exact canonical child input, known-empty tools and record queue, and a positively idle empty composer and visible queue. Direct input must match the turn start; steering needs explicit per-turn membership. Unsupported readers, missing completion/input diagnostics, errors, identity changes and unresolved delivery/recovery remain unknown. Pane prose and elapsed time cannot substitute.
+Forum copies may end with `turn ended without a report`, or the measured length-cap variant. This needs the current owned nonhuman launch and pinned reader, native conversation, explicit completed turn containing the exact canonical child input, known-empty tools and record queue, and a positively idle empty composer and visible queue. Direct input must match the turn start; steering needs explicit per-turn membership. Unsupported readers, missing completion/input diagnostics, errors, identity changes and unresolved delivery/recovery remain unknown. Pane prose and elapsed time cannot substitute.
 
 The first valid observation waits one complete service pass. A later pass rechecks the entire proof before settlement, giving ordinary report publication and thinking recovery a chance. Duplicate calls in one pass do not age it; renewed activity or unknown evidence resets it. Restart grants grace again. Lifecycle and admission coordination cover the final report check and terminal save; a report admitted within grace wins. Forum freezes member/lead admissions in sorted order and publishes its notice after release.
 
-Settlement produces the structure's terminal notice, never a filed answer, delivery receipt or order closure. Cascade retains only the last filed full answer. A later report cannot change an immutable notice. A thinking-recovery continuation needs the same launch, record, conversation, original input and reserved continuation before its final completion can receive this grace; consumed original work gets no new recovery allowance.
+Settlement produces the structure's terminal notice, never a filed answer, delivery receipt or order closure. A later report cannot change an immutable notice. A thinking-recovery continuation needs the same launch, record, conversation, original input and reserved continuation before its final completion can receive this grace; consumed original work gets no new recovery allowance.
 
 Derived `post/structure-waits/` files hold fixed operational categories and observation identities only. They authorize no action. Status validates the active structure/order, report, launch and record generation without joining records, registering ownership or advancing grace. Stale or malformed observations remain unknown independently of healthy waits. Rolling back requires stopping coordination and retaining journals; code that cannot understand a saved reason must hold it.
 
@@ -70,7 +50,7 @@ The template, three cards and reference record are packaged resources. A differe
 
 Init/setup first checks existing project ships. A human-session desk means the office still lives there, so creation refuses by name without starting a second office. While no office folder exists, a setup naming an existing ship with `--existing keep` or `update` runs the crew wizard on that ship, as before offices existed: it makes no office and moves nothing. Moving it remains the person's step after forwarding is proven.
 
-`qd raise <kind> <name>` supports default, forum, cascade and shuttle. `raise_ship.py` uses the office's pool declarations to render and validate a full proposal and hash its files and destination. Pool mapping copies declaration references, never credentials. A desk proposal saves a request and returns a person-shell approval command. Per-name locks serialize requests and successive exact yes/no answers under `office/runtime/raise/<name>/`. An exact previous yes is reusable; changed proposals ask again. Existing matching ships resume unchanged; no existing ship is overwritten.
+`qd raise <kind> <name>` supports default, forum and shuttle. `raise_ship.py` uses the office's pool declarations to render and validate a full proposal and hash its files and destination. Pool mapping copies declaration references, never credentials. A desk proposal saves a request and returns a person-shell approval command. Per-name locks serialize requests and successive exact yes/no answers under `office/runtime/raise/<name>/`. An exact previous yes is reusable; changed proposals ask again. Existing matching ships resume unchanged; no existing ship is overwritten.
 
 A new yes must come from a live process whose `/proc` ancestry, including pid/start identities, is not descended from a recorded seat in any project ship or the office. Unreadable/changing ancestry or launch inventory refuses. A launch record without a readable start time is matched by its pid alone: its pid among the ancestry's pids refuses the yes, naming it as such; otherwise the record is ignored and the answer names it. The same process acts on the yes; there is no queued approval or service handoff. Clearing seat environment variables does not change ancestry.
 

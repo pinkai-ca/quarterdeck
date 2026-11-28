@@ -160,10 +160,10 @@ def _terminal_notice(store: post.Store, message: post.Message, root: post.Messag
                      seat: str, by_id: dict[str, post.Message]) -> bool:
     """Recognize a published terminal intent by metadata only, without repairing it.
 
-    A group's saved notice is its terminal marker. A cascade additionally saves
-    done/stopped. Neither an arbitrary report on the same root nor the existence
-    of a structure alone establishes that this candidate is its terminal notice.
-    Do not call the structures' full validators: those compare message bodies.
+    A group's saved notice is its terminal marker. Neither an arbitrary report on
+    the same root nor the existence of a group alone establishes that this
+    candidate is its terminal notice. Do not call the group's full validator:
+    it compares message bodies.
     """
     if not (message.sender == post.SHIP and message.kind == 'report' and message.to == seat
             and root.to == seat and message.re == root.id):
@@ -171,7 +171,7 @@ def _terminal_notice(store: post.Store, message: post.Message, root: post.Messag
     if re.fullmatch(r'[A-Za-z0-9_-]+', root.id) is None:
         return False
 
-    from . import cascade_runtime, group_post
+    from . import group_journal, group_post
     from .ship import ShipError
 
     def matches(saved, actual):
@@ -185,31 +185,10 @@ def _terminal_notice(store: post.Store, message: post.Message, root: post.Messag
 
     runtime = store.dir.parent.parent
     group = runtime / 'post' / 'groups' / (root.id + '.json')
-    cascade = runtime / 'ring' / root.id / 'state.json'
     try:
-        paths = []
-        for path in (group, cascade):
-            try:
-                path.lstat()
-            except FileNotFoundError:
-                continue
-            paths.append(path)
-        if len(paths) != 1:
-            return False  # no evidence, or competing structures on this root
-        data = json.loads(cascade_runtime.read_file(paths[0], max_bytes=1024 * 1024))
+        data = json.loads(group_journal.read(group, max_bytes=1024 * 1024))  # missing: OSError below, no evidence
         if not isinstance(data, dict) or type(data.get('format')) is not int or data['format'] != 1:
             return False
-        if paths[0] == cascade:
-            ring = data['declaration']
-            if (root.kind != 'question' or data['question'] != root.id
-                    or data['status'] not in ('done', 'stopped') or not isinstance(ring, dict)
-                    or ring['orchestrator'] != seat or not isinstance(ring['seats'], list)
-                    or len(ring['seats']) != 3
-                    or any(not isinstance(name, str) or not name or name == seat for name in ring['seats'])
-                    or len(set(ring['seats'])) != 3 or not isinstance(data['intents'], dict)):
-                return False
-            return matches(data['intents']['final'], message)
-
         if (root.kind != 'order' or data['lead'] != seat
                 or not isinstance(data['group'], str) or not data['group']
                 or not matches(data['root'], root) or not matches(data['notice'], message)

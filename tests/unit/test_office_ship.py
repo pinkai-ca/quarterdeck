@@ -15,7 +15,7 @@ def test_office_template_is_only_a_desk_with_its_own_local_card():
     assert office.workspace == TEMPLATE
     assert list(office.seats) == ["desk"]
     assert office.session_of(office.seat("desk")).human
-    assert not office.groups and office.cascade is None
+    assert not office.groups
     card, path = standing.card(office, "roles", "desk")
     assert path == TEMPLATE / "roles" / "desk.md"
     assert "fleet" in card

@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -30,9 +31,7 @@ TARGET = 'c' * 40
 PRIOR = 'd' * 40
 UNRESOLVED = 'e' * 40
 SENTINEL = 'PRIVATE-SENTINEL-test'
-DECLARED_ROOTS = ('standing-orders', 'ships/drydock', 'ships/default', 'ships/forum', 'ships/cascade', 'ships/shuttle',
-                  'ships/office')
-HISTORICAL_ROOTS = ('standing-orders', 'ships/drydock', 'ships/forum', 'ships/cascade')
+DECLARED_ROOTS = ('standing-orders', 'ships/drydock', 'ships/default', 'ships/forum', 'ships/shuttle', 'ships/office')
 DEFAULT_TEMPLATES = ['ships/default/orders.md', 'ships/default/ship.toml']
 
 LEGACY_INSTALLER = '''
@@ -133,8 +132,8 @@ def test_claude_declared_office_template_is_an_office(tmp_path):
     assert [name for name, seat in ship.seats.items() if seat.role == 'desk'] == ['desk']
     assert ship.sessions and all(session.human for session in ship.sessions.values())
     crew = {'captain', 'first-officer', 'engineering', 'engineer', 'worker', 'hand', 'operations', 'systems', 'security',
-            'lead', 'reviewer', 'orchestrator', 'ring'}
-    assert not any(seat.role in crew for seat in ship.seats.values()) and not ship.groups and not ship.cascade
+            'lead', 'reviewer'}
+    assert not any(seat.role in crew for seat in ship.seats.values()) and not ship.groups
 
 
 INVALID_DECLARATIONS = {
@@ -202,9 +201,12 @@ def test_claude_real_historical_installers_are_read_as_supported(tmp_path, revis
     """The first copy loop and the single-template skip; the predecessor and the tuple skip are ordinary's."""
     source = tmp_path / 'historical'
     source.mkdir()
-    tracked = subprocess.run(['git', '-C', str(ROOT), 'ls-tree', '-r', '--name-only', revision, '--', *HISTORICAL_ROOTS],
+    installer = subprocess.run(['git', '-C', str(ROOT), 'show', f'{revision}:src/quarterdeck/install.py'],
+                               capture_output=True, check=True, text=True).stdout
+    named = tuple(dict.fromkeys(re.findall(r'"(standing-orders|ships/[A-Za-z0-9_.-]+)"', installer)))
+    tracked = subprocess.run(['git', '-C', str(ROOT), 'ls-tree', '-r', '--name-only', revision, '--', *named],
                              capture_output=True, check=True, text=True).stdout.split()
-    listed = [root for root in HISTORICAL_ROOTS if any(name.startswith(root + '/') for name in tracked)]
+    listed = [root for root in named if any(name.startswith(root + '/') for name in tracked)]
     assert listed[:2] == ['standing-orders', 'ships/drydock']
     done = subprocess.run(['git', '-C', str(ROOT), 'archive', revision, 'pyproject.toml', 'src', *listed],
                           capture_output=True, check=True)

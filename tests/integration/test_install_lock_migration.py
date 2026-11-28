@@ -24,15 +24,14 @@ import pytest
 from quarterdeck import route_cutover, servicectl, service as servicemod
 from quarterdeck.tmux import Tmux
 
-from tests.integration.test_upgrade_resources import RESOURCE_ROOTS, archive, commit, environment, git, install
+from tests.integration.test_upgrade_resources import (RESOURCE_ROOTS, archive, commit, declared_roots, environment,
+                                                       git, install)
 
 pytest_plugins = ("tests.shared_install",)
 
 # The copy that moved the heartbeat into its folder, the first that beats there and reads it, and the last that also
 # beats at runtime/service.heartbeat.
 EARLIER = '11ca0ea6'
-EARLIER_ROOTS = ('standing-orders', 'ships/drydock', 'ships/forum', 'ships/cascade', 'ships/default', 'ships/shuttle',
-                 'ships/office')
 
 
 def run(*argv, env, cwd, timeout=600):
@@ -46,7 +45,7 @@ def earlier_ship(tmp_path: Path, tmux: Tmux):
     earlier code, its service running."""
     earlier_commit = EARLIER
     repo = tmp_path / 'repo'
-    archive(earlier_commit, repo, EARLIER_ROOTS)
+    archive(earlier_commit, repo, declared_roots(earlier_commit))
     git(repo, 'init', '--quiet')
     (repo / '.git/info/exclude').write_text('ships/lock-migration/\n*.egg-info/\nbuild/\ndist/\n__pycache__/\n')
     earlier = commit(repo, 'The earlier code, which beats at both places')
@@ -66,7 +65,7 @@ def earlier_ship(tmp_path: Path, tmux: Tmux):
                DBUS_SESSION_BUS_ADDRESS=f'unix:path={tmp_path / "absent-bus"}')
     # The earlier code, installed outside the ship, makes the ship's first copy at the earlier commit.
     source = tmp_path / 'earlier-source'
-    archive(earlier_commit, source, EARLIER_ROOTS)
+    archive(earlier_commit, source, declared_roots(earlier_commit))
     seed = environment(tmp_path / 'earlier-seed', env=env)
     install(seed, source)
     first = run(seed.parent / 'qd', '--ship', ship, 'sync', earlier, env=env, cwd=repo)

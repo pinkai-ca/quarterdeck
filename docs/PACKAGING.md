@@ -4,7 +4,7 @@ For maintainers and packagers: what travels with the code, and how `qd sync` tre
 
 ## What is installed beside the code
 
-- The laws, the role cards and harness cards, and the drydock, forum and cascade templates: exactly the files listed in `pyproject.toml`.
+- The laws, the role cards and harness cards, and the drydock and forum templates: exactly the files listed in `pyproject.toml`.
 - In a ship's copy of the code these files are in `share/quarterdeck`, under the ship's `runtime/venv`. Each sync replaces that folder with the files the commit lists. So a sync brings templates the old copy never had, and going back removes files the earlier commit did not have.
 - `qd sync` is the one command that writes these files, and `qd sync --force` writes them again at the same commit. A command that only reads never repairs them.
 

@@ -247,7 +247,7 @@ def settled(store, seat, *, brief_at=None):
             result[message.id] = 'held restart: settled by a later launch'
         elif request_state(store.dir.parent.parent, request, seat, message.id, cache=cache) in ('applied', 'withdrawn', 'retired'):
             result[message.id] = 'held restart: settled by completion of its request'
-    # A saved group/cascade terminal notice has no further duty after its own
+    # A saved group terminal notice has no further duty after its own
     # root is closed. An arbitrary report on a closed root proves no such thing.
     terminal = [m for m in incoming if m.sender == post.SHIP and m.kind == 'report' and m.re]
     if terminal:

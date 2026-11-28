@@ -83,7 +83,7 @@ def test_the_main_loop_stamps_each_pass_and_each_duty_and_the_slices_beat_does_n
         duty.__name__ = name
         return duty
     names = [s.__name__ for s in (svc.server_recovery, svc.deliveries, svc.account, svc.retire_post)]
-    for name in ('server_recovery', 'relaunch_intents', 'reconcile', 'file_drops', 'groups', 'cascades', 'fleet_post',
+    for name in ('server_recovery', 'relaunch_intents', 'reconcile', 'file_drops', 'groups', 'fleet_post',
                  'inboxes', 'views', 'recoveries', 'refusals', 'answers', 'looks', 'jailed_watches',
                  'write_bound_floor', 'deliveries', 'follow', 'requests', 'compactions', 'output_limits',
                  'person_quiet', 'fresh_after_order', 'rebrief', 'push_reminders', 'credentials', 'authentications',
@@ -132,7 +132,7 @@ def test_the_work_between_duties_is_named_as_itself_and_the_next_duty_by_its_own
             order.append((name, servicectl.read_pass(svc.runtime)[2]))
         run.__name__ = name
         return run
-    for name in ('server_recovery', 'relaunch_intents', 'reconcile', 'file_drops', 'groups', 'cascades', 'fleet_post',
+    for name in ('server_recovery', 'relaunch_intents', 'reconcile', 'file_drops', 'groups', 'fleet_post',
                  'inboxes', 'views', 'recoveries', 'refusals', 'answers', 'looks', 'jailed_watches',
                  'write_bound_floor', 'deliveries', 'follow', 'requests', 'compactions', 'output_limits',
                  'person_quiet', 'fresh_after_order', 'rebrief', 'push_reminders', 'credentials', 'authentications',

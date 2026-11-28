@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,11 +22,10 @@ import pytest
 pytest_plugins = ("tests.shared_install",)
 
 ROOT = Path(__file__).resolve().parents[2]
-# The real historical installer has no forum/cascade copy or target-resource helper.
+# The real historical installer has no forum copy or target-resource helper.
 PREDECESSOR = '5f0f54510c3f65cc05cb2921f79bcb0ec520067d'
 # Single managed-resource catalog for source archives and declaration drift coverage.
-RESOURCE_ROOTS = ('standing-orders', 'ships/drydock', 'ships/forum', 'ships/cascade', 'ships/default', 'ships/shuttle', 'ships/office')
-HISTORICAL_RESOURCE_ROOTS = ('standing-orders', 'ships/drydock', 'ships/forum', 'ships/cascade')
+RESOURCE_ROOTS = ('standing-orders', 'ships/drydock', 'ships/forum', 'ships/default', 'ships/shuttle', 'ships/office')
 
 
 def run(*command, cwd=None, failure=False, env=None):
@@ -40,6 +40,19 @@ def run(*command, cwd=None, failure=False, env=None):
 
 def git(repo, *arguments):
     return run('git', '-C', repo, *arguments).strip()
+
+
+def installer_roots(ref):
+    """The resource folders a historical installer names, read from that revision's own installer."""
+    text = git(ROOT, 'show', f'{ref}:src/quarterdeck/install.py')
+    return tuple(dict.fromkeys(re.findall(r'"(standing-orders|ships/[A-Za-z0-9_.-]+)"', text)))
+
+
+def declared_roots(ref):
+    """The resource folders a revision's own pyproject.toml declares as data files."""
+    data = tomllib.loads(git(ROOT, 'show', f'{ref}:pyproject.toml'))['tool']['setuptools']['data-files']
+    names = (name.split('/') for names in data.values() for name in names)
+    return tuple(dict.fromkeys('/'.join(parts[:2]) if parts[0] == 'ships' else parts[0] for parts in names))
 
 
 def archive(ref, destination, roots):
@@ -164,7 +177,7 @@ def revisions(tmp_path):
     archive(PREDECESSOR, legacy, ('standing-orders', 'ships/drydock'))
     original = (legacy / 'src/quarterdeck/install.py').read_bytes()
     assert b'resources.plan' not in original
-    assert b'"ships/forum"' not in original and b'"ships/cascade"' not in original
+    assert installer_roots(PREDECESSOR) == ('standing-orders', 'ships/drydock')
     repo = tmp_path / 'repo'
     shutil.copytree(legacy, repo)
     git(repo, 'init', '--quiet')
@@ -215,7 +228,6 @@ def test_real_predecessor_bootstraps_target_once(revisions, shared_legacy_instal
     proofs = upgrade(python, ship, ref, hashlib.sha256(original).hexdigest())
     # These templates and the new helper are genuinely absent from the old incumbent.
     assert (share / 'ships/forum/ship.toml').read_bytes() == (target / 'ships/forum/ship.toml').read_bytes()
-    assert (share / 'ships/cascade/ship.toml').read_bytes() == (target / 'ships/cascade/ship.toml').read_bytes()
     assert contents(share) == expected(target)
     assert json.loads((ship / 'runtime/installed.json').read_text())['commit'] == ref
     assert sum(line.startswith('installed ') for line in proofs) == 1
@@ -413,9 +425,12 @@ def test_historical_optional_template_skip(tmp_path):
     from quarterdeck import resources
 
     source = tmp_path / 'historical'
-    archive('6ed33441276232271583a1e193af89dcbb72f62c', source, HISTORICAL_RESOURCE_ROOTS)
+    historical = '6ed33441276232271583a1e193af89dcbb72f62c'
+    roots = installer_roots(historical)
+    assert roots[:3] == ('standing-orders', 'ships/drydock', 'ships/forum') and len(roots) > 3
+    archive(historical, source, roots)
     shutil.rmtree(source / 'ships/forum')
     files = resources.plan(source)
-    wanted = {path.relative_to(source) for root in HISTORICAL_RESOURCE_ROOTS
+    wanted = {path.relative_to(source) for root in roots
               if (source / root).exists() for path in (source / root).rglob('*') if path.is_file()}
     assert files is not None and set(files) == wanted

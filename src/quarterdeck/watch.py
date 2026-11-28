@@ -639,7 +639,6 @@ class Facts:
     output_limits: list[str] = field(default_factory=list)  # a seat stopped at its output limit with an order open
     group_held: list[str] = field(default_factory=list)
     drop_held: list[str] = field(default_factory=list)  # a refused post drop: the folder is named
-    cascade_held: list[str] = field(default_factory=list)
     structure_waiting: list[str] = field(default_factory=list)
     manual_fresh: list[str] = field(default_factory=list)  # no systems recipient: retain names on overflow
     move_holds: list[str] = field(default_factory=list)
@@ -1186,7 +1185,7 @@ def _replay(reading: Collection) -> dict:
 @resting_failover.reading_pass()
 def _post_fields(ship, store, attempts, post_held, records, latest, waiting, reading: Collection) -> dict:
     """Post-dependent facts, beside the seats' replayed appends."""
-    from . import cascade_runtime, group_post, relaunch_intent, structure_outcome, fleet_post
+    from . import group_post, relaunch_intent, structure_outcome, fleet_post
     from . import watch_absorption
     now = post.now()
     oldest = min(waiting, key=lambda message: message.at, default=None)
@@ -1209,7 +1208,6 @@ def _post_fields(ship, store, attempts, post_held, records, latest, waiting, rea
         post_held=list(post_held),
         group_held=group_post.holds(ship.runtime),
         drop_held=post.drop_alarms(ship.runtime),
-        cascade_held=cascade_runtime.holds(ship.runtime),
         structure_waiting=structure_outcome.waits(ship, reading.readable),
     )
 
