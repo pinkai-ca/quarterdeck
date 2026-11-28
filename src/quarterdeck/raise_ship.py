@@ -16,7 +16,7 @@ import re
 import shlex
 import sys
 
-from . import keyfile, setup, ship as ships, standing
+from . import fleet, keyfile, setup, ship as ships, standing
 from .ship import ShipError
 
 KINDS = ("default", "forum", "shuttle")
@@ -224,6 +224,9 @@ def arguments(parser: argparse.ArgumentParser) -> None:
                         help="use a pool declared in the office; unchanged names are reused")
     parser.add_argument("--model", action="append", default=[], metavar="SEAT=MODEL")
     parser.add_argument("--workspace", help="existing project folder for this crew")
+    tending = parser.add_mutually_exclusive_group()
+    tending.add_argument("--tended-by", metavar="NAME", help="canonical fleet address of the ship that tends this one")
+    tending.add_argument("--untended", action="store_true", help="raise this ship without a tender")
     parser.add_argument("--approve", metavar="DIGEST", help="the exact pending proposal the person is answering")
     parser.add_argument("--accept", choices=("yes", "no"), help="the person's explicit answer, from their own shell")
 
@@ -244,6 +247,7 @@ class Proposal:
     name: str
     folder: Path
     files: dict[str, str]
+    tended_by: str | None
 
     @property
     def digest(self) -> str:
@@ -258,6 +262,38 @@ class Proposal:
                 "Complete declaration (credential references only):\n" + self.files["ship.toml"])
 
 
+def choose_tender(args: argparse.Namespace, folder: Path) -> str | None:
+    if args.untended:
+        return None
+    if args.tended_by is not None:
+        return args.tended_by
+    project = folder.parent.parent
+    if origin := os.environ.get("QD_SHIP"):
+        candidate = Path(origin)
+        if _eligible_tender(folder, project, candidate):
+            return candidate.name
+    try:
+        default = ships.default_folder(project)
+    except (ShipError, OSError, ValueError):
+        pass
+    else:
+        if _eligible_tender(folder, project, default):
+            return default.name
+    raise ShipError("no invoking ship or valid project default can tend this ship; choose --tended-by NAME or --untended")
+
+
+def _eligible_tender(folder: Path, project: Path, candidate: Path) -> bool:
+    if candidate != fleet.address_folder(project, candidate.name):
+        return False
+    try:
+        tender = fleet.tender_for(folder, candidate.name)
+        if tender.tended_by is not None:
+            fleet.tender_for(tender.folder, tender.tended_by)
+    except (ShipError, OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
 def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
     """Read and validate a complete template and pool references, without writes."""
     if (args.kind not in KINDS or not ships.valid_name(args.name)
@@ -266,6 +302,7 @@ def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
     folder = office.folder.parent / "ships" / args.name
     if folder.parent.is_symlink() or folder.is_symlink():
         raise ShipError("raised ships need real project folders, not links")
+    tender = choose_tender(args, folder)
     source = standing.project_dir() / "ships" / args.kind
     names = ["ship.toml", "orders.md"]
     names += [name for name in ("README.md", "mission-record.md", "work/README.md") if (source / name).is_file()]
@@ -309,6 +346,8 @@ def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
             text = ships.edit(text, f"pools.{alias}", key, value)
     text = ships.edit(text, "ship", "name", args.name)
     text = ships.edit(text, "ship", "operator", office.operator)
+    if tender is not None:
+        text = ships.edit(text, "ship", "tended_by", tender)
     workspace = Path(args.workspace).expanduser().resolve() if args.workspace else office.folder.parent
     if not workspace.is_dir():
         raise ShipError("--workspace must name an existing folder")
@@ -322,7 +361,7 @@ def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
         raise ShipError("the template needs an available model; pass --model SEAT=MODEL before approval")
     files["ship.toml"] = text
     files[".gitignore"] = "runtime/\n"
-    return Proposal(args.kind, args.name, folder, files)
+    return Proposal(args.kind, args.name, folder, files, tender)
 
 
 def office_for(args: argparse.Namespace, operations: setup.Operations) -> tuple[ships.Ship, bool]:
@@ -360,14 +399,15 @@ def write_once(path: Path, value: dict) -> None:
     ships._write_atomically(path, json.dumps(value, sort_keys=True, indent=2) + "\n")
 
 
-def approval_command(args: argparse.Namespace, office: ships.Ship, digest: str) -> str:
+def approval_command(args: argparse.Namespace, office: ships.Ship, draft: Proposal) -> str:
     command = ["qd", "--ship", str(office.folder), "raise", args.kind, args.name]
     for flag in ("pool", "model"):
         for entry in getattr(args, flag):
             command += [f"--{flag}", entry]
     if args.workspace:
         command += ["--workspace", str(Path(args.workspace).expanduser().resolve())]
-    return shlex.join([*command, "--approve", digest, "--accept", "yes"])
+    command += ["--untended"] if draft.tended_by is None else ["--tended-by", draft.tended_by]
+    return shlex.join([*command, "--approve", draft.digest, "--accept", "yes"])
 
 
 def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
@@ -414,7 +454,7 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
         if not approved:
             state = "declined" if answer is not None else "pending the person's answer"
             return [draft.summary, f"Raise {state}; no ship started. Answer recorded in {records}.",
-                    "From the person's own shell (QD_SEAT absent): " + approval_command(args, office, draft.digest)]
+                    "From the person's own shell (QD_SEAT absent): " + approval_command(args, office, draft)]
         folder = draft.folder
         lines = list(notes)
         if folder.exists():

@@ -37,12 +37,14 @@ def test_person_raises_and_resumes_a_complete_synthetic_shuttle(tmp_path, monkey
     # pytest gives no terminal; the yes's terminal gate is proven on real terminals in test_raise_terminal.py.
     monkeypatch.setattr(raise_ship, "approving_terminal", lambda project: "/dev/pts/synthetic")
     args = cli.build_parser().parse_args([
-        "raise", "shuttle", "mission", "--pool", "anthropic=claude", "--pool", "openai=claude", "--accept", "yes"])
+        "raise", "shuttle", "mission", "--pool", "anthropic=claude", "--pool", "openai=claude",
+        "--tended-by", "office", "--accept", "yes"])
     folder = project / "ships" / "mission"
     try:
         result = raise_ship.run(args)
         raised = ship.load(folder)
         assert set(raised.seats) == {"captain", "engineer", "first-officer"}
+        assert raised.tended_by == "office"
         assert len(tmux.panes("Shuttle")) == 3
         assert servicectl.alive(raised.runtime)
         assert any("service started" in line for line in result)

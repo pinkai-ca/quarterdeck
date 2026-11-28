@@ -8,6 +8,8 @@ A ship is a group of AI agents, with the group's orders and records: a folder un
 
 The inventory reads process identity, Quarterdeck scopes, the exact service and timer command forms, private socket ownership, declared names and the `QD_SHIP` and `QD_SEAT` process markers. Its pane reading is limited to identity metadata from the proved socket. Seat records and terminal contents stay outside the reading. A process with no Quarterdeck scope, arguments, socket or pair of seat markers is outside the inventory. Running rows show service and server state, named down seats and sessions, and any detached process counts. An up seat needs a matching declaration and proved live pane. A down declaration shows its folder, seat count and any retired-seat names. Bound disposable ships also show their lease status, age and expiry. The lease is visible even when its timer cannot be read.
 
+A usable declaration with a tender shows `tended by NAME` in text and the fleet folder name in the JSON field `tended_by`. That field is null for an untended declaration.
+
 ## Ships to start from
 
 - [`ships/office/`](../ships/office/README.md), the person's working office for the fleet: one desk initially, and any additional office seats the person declares. It has `kind = "office"`, no captain or crew, and no project workspace requirement. Creating an office does not move any seat or message from an existing ship.
@@ -91,8 +93,10 @@ What keeps running if the timer cannot prove something: a service whose stop is 
 The desk chooses the kind (`default`, `forum` or `shuttle`) and the office pools for the new ship, then runs `qd raise`. Declare those pools in `office/ship.toml` first. A template's pool takes the office pool of the same name, or the office pool that `--pool` maps the template's pool to, as in this proposal of a shuttle named `mission`:
 
 ```sh
-qd raise shuttle mission --pool anthropic=claude --pool openai=codex --workspace /path/to/project
+qd raise shuttle mission --tended-by office --pool anthropic=claude --pool openai=codex --workspace /path/to/project
 ```
+
+Unless you pass `--tended-by NAME` or `--untended`, `qd raise` uses the invoking `QD_SHIP` when its declaration proves it belongs to this project. Otherwise it uses the project's valid default. If neither is available, it asks you to choose one of the two options. The answer command includes the resolved choice, so running it from your own shell preserves the proposal.
 
 A new proposal from the desk shows the complete declaration and the files to copy, and starts nothing. You answer in your own shell, outside every seat's harness, where `QD_SEAT` is not set. The desk's `qd raise` prints the command for your answer, ending in `--accept yes`: run that command as printed for yes, or with `--accept no` for no. In your shell, `qd raise` with no `--accept` asks you directly. `qd raise` keeps your answer to that exact proposal in `office/runtime/`. Only you and the office desk raise ships, and only you answer a proposal.
 
@@ -101,6 +105,16 @@ For a new yes, `qd raise` reads the command's own process and every parent of th
 With your yes, `qd raise` copies the complete template to `ships/mission`, makes `ships/mission` a git repository of its own, commits the ship's declaration, orders and cards, and brings up the ship's service and declared crew. The folder's name, `mission`, is the ship's fleet address. The fleet finds the ship by reading the ship's declaration: `qd raise` adds no routing configuration and no separate fleet list. Without `--workspace`, the crew works in the folder you cloned. `--model SEAT=MODEL` replaces the template's example model for that seat, and the forum template needs `--model` for each placeholder model. The new ship's pools copy the office pools' references, such as a sign-in folder, and never a credential. A key pool names the key's environment variable, as `env:NAME`.
 
 A yes stays on record for that exact proposal. The same `qd raise`, run again by the desk or by you, takes that yes and resumes the matching ship, without edits and without a second set of panes. `qd raise` commits the declaration and records your answer before the crew starts: after you install a harness or sign in to one, the same `qd raise` starts the crew. A change to the template, to the pools or to any other part of the declaration makes a new proposal, which waits for your answer. `qd raise` never overwrites a ship: where `ships/` already holds a different ship of that name, keep that ship and choose a new name.
+
+## Declare a tender for an existing ship
+
+Set `tended_by = "NAME"` in the tended ship's existing `[ship]` table. Use the tender's fleet folder name under the same project's `ships/`, or `office` for the project's real top-level office. Both declarations must be usable, and each folder and declaration must be real. Templates, links, aliases and self-tending are invalid. A disposable ship can form this relationship only with a ship bound to the same owned scratch and project.
+
+Check the row with `qd --ship ships/mine ls` and commit only the changed declaration in the ship's own repository.
+
+```sh
+git -C ships/mine commit -m "Declare this ship's tender" -- ship.toml
+```
 
 ## A project ship of your own
 

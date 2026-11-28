@@ -2,12 +2,13 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 
 import pytest
 
-from quarterdeck import cli, disposable_lease, install, inventory_processes, pool_fence, scratch_teardown
+from quarterdeck import cli, disposable_lease, fleet, install, inventory_processes, pool_fence, scratch_teardown
 from quarterdeck import servicectl, ship, ship_inventory, standing
 from quarterdeck.tmux import Tmux
 
@@ -115,15 +116,7 @@ def test_no_default_is_required_even_when_the_mark_is_unreadable(drydock, tmp_pa
     assert 'outside the inventory' in ' '.join(capsys.readouterr().out.split())
 
 
-def test_owned_disposable_before_up_and_down_then_cleanup(drydock, tmux, monkeypatch, capsys):
-    project = drydock.parents[1]
-    monkeypatch.setattr(standing, 'checkout_dir', lambda: project)
-    monkeypatch.setenv('QD_SHIP', str(drydock))
-    monkeypatch.setenv('QD_TMUX_SOCKET', tmux.socket)
-    monkeypatch.setattr(disposable_lease, 'spawn', disposable_lease._spawn)
-    pool_fence.mark(project)
-    pool_fence.stage_copy(project, drydock, drydock, socket=tmux.socket)
-    declared = ship.load(drydock)
+def owned_inventory_processes(monkeypatch):
     pids = set()
 
     def owned_processes(proc, uid, excluded):
@@ -136,6 +129,19 @@ def test_owned_disposable_before_up_and_down_then_cleanup(drydock, tmux, monkeyp
                 yield item
 
     monkeypatch.setattr(inventory_processes, 'processes', owned_processes)
+    return pids
+
+
+def test_owned_disposable_before_up_and_down_then_cleanup(drydock, tmux, monkeypatch, capsys):
+    project = drydock.parents[1]
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: project)
+    monkeypatch.setenv('QD_SHIP', str(drydock))
+    monkeypatch.setenv('QD_TMUX_SOCKET', tmux.socket)
+    monkeypatch.setattr(disposable_lease, 'spawn', disposable_lease._spawn)
+    pool_fence.mark(project)
+    pool_fence.stage_copy(project, drydock, drydock, socket=tmux.socket)
+    declared = ship.load(drydock)
+    pids = owned_inventory_processes(monkeypatch)
 
     def snapshot():
         data = json.loads(read(capsys, 'ls', '--json'))
@@ -206,3 +212,73 @@ def test_owned_disposable_before_up_and_down_then_cleanup(drydock, tmux, monkeyp
         if timer is not None:
             pid, start = timer
             assert wait_for(lambda: servicectl.process_start(pid) != start), 'the owned lifetime timer observed removal'
+
+
+def test_tended_pair_runs_in_one_owned_leased_project(drydock, tmp_path, tmux, monkeypatch, capsys):
+    project = tmp_path / 'p'
+    tender, mission = (project / 'ships' / name for name in ('tender', 'mission'))
+    project.mkdir(mode=0o700)
+    pool_fence.mark(project)
+    for folder in (tender, mission):
+        shutil.copytree(drydock, folder)
+        path = folder / 'ship.toml'
+        path.write_text(ship.edit(path.read_text(), 'ship', 'name', folder.name))
+
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: project)
+    monkeypatch.setattr(disposable_lease, 'spawn', disposable_lease._spawn)
+    pids = owned_inventory_processes(monkeypatch)
+
+    def inventory(state):
+        rows = {row['name']: row for row in json.loads(read(capsys, 'ls', '--json'))['ships']}
+        assert set(rows) == {'tender', 'mission'}
+        assert {row['state'] for row in rows.values()} == {state}
+        assert rows['tender']['tended_by'] is None and rows['mission']['tended_by'] == 'tender'
+        assert 'tended by tender' in read(capsys, 'ls')
+        return rows
+
+    peer = tmux.private_peer('-tended')
+    pair = [(tender, tmux), (mission, peer)]
+    marker = project / pool_fence.SCRATCH / disposable_lease.TIMER_RECORD
+    try:
+        for folder, server in pair:
+            pool_fence.stage_copy(project, folder, folder, socket=server.socket)
+        path = mission / 'ship.toml'
+        path.write_text(ship.edit(path.read_text(), 'ship', 'tended_by', 'tender'))
+        assert list(fleet.tended_ships(ship.load(tender))) == ['mission']
+        assert {row['disposable']['status'] for row in inventory('down').values()} == {'unarmed'}
+
+        for folder, server in pair:
+            server.new_session('Synthetic bootstrap')
+            server.kill_session('Synthetic bootstrap')
+            monkeypatch.setenv('QD_TMUX_SOCKET', server.socket)
+            read(capsys, '--ship', str(folder), 'up')
+            service = servicectl.holder(folder / 'runtime')
+            assert service is not None
+            panes = [pane.pid for pane in server.panes() if not pane.dead]
+            assert len(panes) == 3
+            pids.update({service, server.server_pid(), *panes})
+        assert wait_for(marker.is_file)
+        timer = json.loads(marker.read_text())
+        pids.add(timer['pid'])
+        rows = inventory('running')
+        assert {row['running_seats'] for row in rows.values()} == {3}
+        assert {row['disposable']['status'] for row in rows.values()} == {'active'}
+        assert len({row['disposable']['expires_at'] for row in rows.values()}) == 1
+
+        for (folder, server), proof in zip(pair, ('must stay', 'it may be removed')):
+            monkeypatch.setenv('QD_TMUX_SOCKET', server.socket)
+            assert proof in read(capsys, '--ship', str(folder), 'down')
+        assert peer.close()
+        assert tmux.close()
+        inventory('down')
+    finally:
+        for folder, server in reversed(pair):
+            if servicectl.holder(folder / 'runtime') is not None:
+                monkeypatch.setenv('QD_TMUX_SOCKET', server.socket)
+                read(capsys, '--ship', str(folder), 'down')
+            assert server.close()
+        timer = json.loads(marker.read_text()) if marker.is_file() else None
+        _, hold = scratch_teardown.remove(project)
+        assert hold is None and not project.exists()
+        if timer is not None:
+            assert wait_for(lambda: servicectl.process_start(timer['pid']) != timer['start'])

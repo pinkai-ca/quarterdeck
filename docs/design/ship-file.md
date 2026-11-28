@@ -187,6 +187,10 @@ One plain service process belongs to whoever ran `qd up`, outlives that shell an
 
 `ship.push_reminder` optionally names a declared seat. Twenty minutes after the framework checkout's `refs/remotes/origin/main` last moved, the service files that seat one order to read the hosted runs on the pushed tips ([post](post.md) describes it). Without the key the reminder is off and nothing is read or written. A name that is no declared seat is refused when the ship file is loaded.
 
+`ship.tended_by` optionally names the canonical fleet folder that tends a ship under the project's `ships/`. The name is a direct non-template sibling folder or `office` for a real `kind = "office"` declaration at the project root. Validation refuses self-tending and missing, broken, linked, aliased or out-of-project declarations. A disposable relationship requires both folders to be bound by the same verified owned scratch in the same project. Other disposable pairings are refused.
+
+Fleet discovery derives direct tended ships from current declarations under `ships/`. It validates declaration fields without resolving peer workspace or seat-home paths, loading further relationships or writing to peers. `qd ls` includes the tender name in usable declaration rows. `qd raise` writes the chosen tender into the proposed declaration and includes the explicit choice in the command that answers that exact proposal.
+
 `[pr_screen]` declares the pull-request screen (see [working](working.md#a-change-from-outside)): `hands = ["hand-a"]`, the hand that reads an outsider's text, or `hands = ["hand-a", "hand-b"]`, two hands, one on each of two models, and `reader = "reviewer"`, the seat ordered to read a request the hand, or both hands, and the search found clean. A flagged request is told to the seat whose role is desk, unless `desk = "seat"` names another. Loading refuses the table when:
 - `hands` names no seat, more than two, or the same seat twice;
 - any name is not a declared seat;

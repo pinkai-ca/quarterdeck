@@ -5,6 +5,7 @@ Authorization and consent refusal gates are owned separately on Claude.
 import argparse
 import json
 import os
+import shlex
 
 import pytest
 
@@ -46,11 +47,11 @@ context = 32768
     return tmp_path, ship.load(office), calls
 
 
-def args(kind="shuttle", name="mission", *extra):
+def args(kind="shuttle", name="mission", *extra, tending=("--untended",)):
     mapping = ["--pool", "anthropic=claude", "--pool", "openai=codex"] if kind == "shuttle" else []
     if kind == "forum":
         mapping += ["--model", "reviewer-4=served-model"]
-    return cli.build_parser().parse_args(["raise", kind, name, *mapping, *extra])
+    return cli.build_parser().parse_args(["raise", kind, name, *mapping, *tending, *extra])
 
 
 @pytest.mark.parametrize("kind", raise_ship.KINDS)
@@ -108,9 +109,83 @@ def test_desk_reuses_an_exact_person_approval_and_resumes_without_editing(projec
 def test_cli_raise_uses_the_office_entry_in_a_persons_shell(project, monkeypatch, capsys):
     root, office, calls = project
     monkeypatch.setattr(cli, "handoff", lambda *_: pytest.fail("raise is a fleet entry"))
-    assert cli.main(["raise", "default", "new-crew", "--accept", "yes"]) == 0
+    assert cli.main(["raise", "default", "new-crew", "--untended", "--accept", "yes"]) == 0
     assert calls[0].folder == root / "ships" / "new-crew"
     assert "Fleet address: new-crew" in capsys.readouterr().out
+
+
+def add_ship(root, name, text="[ship]\n"):
+    folder = root / "ships" / name
+    folder.mkdir(parents=True)
+    (folder / "ship.toml").write_text(text)
+    return folder
+
+
+def test_raise_chooses_origin_then_the_existing_default_rules(project, monkeypatch):
+    root, office, calls = project
+    request = args(tending=())
+    tender = add_ship(root, "fleet-crew", '[ship]\nname = "Display"\n')
+    assert raise_ship.proposal(request, office).tended_by == "fleet-crew"
+    invoking = add_ship(root, "local-crew")
+    mark = root / "ships" / ship.MARK
+    mark.write_text("fleet-crew\n")
+    monkeypatch.setenv("QD_SHIP", str(invoking))
+    assert raise_ship.proposal(request, office).tended_by == "local-crew"
+    monkeypatch.setenv("QD_SHIP", str(office.folder))
+    assert raise_ship.proposal(request, office).tended_by == "office"
+    foreign = add_ship(root / "another-project", "local-crew")
+    monkeypatch.setenv("QD_SHIP", str(foreign))
+    assert raise_ship.proposal(request, office).tended_by == "fleet-crew"
+    alias = root / "ships" / "alias"
+    alias.symlink_to(invoking, target_is_directory=True)
+    monkeypatch.setenv("QD_SHIP", str(alias))
+    assert raise_ship.proposal(request, office).tended_by == "fleet-crew"
+    mark.write_text("alias\n")
+    with pytest.raises(ship.ShipError, match="--tended-by NAME or --untended"):
+        raise_ship.proposal(request, office)
+    mark.write_text("office\n")
+    with pytest.raises(ship.ShipError, match="--tended-by NAME or --untended"):
+        raise_ship.proposal(request, office)
+    add_ship(root, "broken", '[ship]\ntended_by = "missing"\n')
+    mark.write_text("broken\n")
+    with pytest.raises(ship.ShipError, match="--tended-by NAME or --untended"):
+        raise_ship.proposal(request, office)
+    mark.unlink()
+    with pytest.raises(ship.ShipError, match="--tended-by NAME or --untended"):
+        raise_ship.proposal(request, office)
+    explicit = raise_ship.proposal(args(tending=("--tended-by", tender.name)), office)
+    assert explicit.tended_by == "fleet-crew" and 'tended_by = "fleet-crew"' in explicit.files["ship.toml"]
+    assert raise_ship.proposal(args(), office).tended_by is None
+    assert not calls
+
+
+def test_proposal_from_a_desk_replays_in_a_plain_shell(project, monkeypatch):
+    root, office, calls = project
+    monkeypatch.setenv("QD_SHIP", str(office.folder))
+    monkeypatch.setenv("QD_SEAT", "desk")
+    request = args(tending=())
+    draft = raise_ship.proposal(request, office)
+    lines = raise_ship.run(request, interactive=False)
+    assert not calls
+    words = shlex.split(lines[-1].split("): ", 1)[1])
+    assert words[0] == "qd" and words[-6:] == ["--tended-by", "office", "--approve", draft.digest, "--accept", "yes"]
+    monkeypatch.delenv("QD_SHIP")
+    monkeypatch.delenv("QD_SEAT")
+    add_ship(root, "other")
+    replay = cli.build_parser().parse_args(words[1:])
+    assert raise_ship.proposal(replay, office) == draft
+    assert "synthetic crew up" in raise_ship.run(replay, interactive=False)
+    assert calls[0].tended_by == "office"
+    assert "--untended" in raise_ship.approval_command(args(), office, raise_ship.proposal(args(), office))
+
+
+def test_raise_needs_an_explicit_choice_without_an_origin_or_default(project):
+    root, office, calls = project
+    with pytest.raises(ship.ShipError, match="--tended-by NAME or --untended"):
+        raise_ship.run(args(tending=()), interactive=False)
+    assert not office.runtime.exists() and not (root / "ships").exists() and not calls
+    with pytest.raises(ship.ShipError, match="no usable canonical declaration"):
+        raise_ship.proposal(args(tending=("--tended-by", "missing")), office)
 
 
 def startless_record(root, pid):

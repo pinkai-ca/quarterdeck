@@ -121,6 +121,7 @@ class Row:
     scopes: list[dict] = field(default_factory=list)
     sessions: set[str] | None = None
     disposable: dict | None = None
+    tended_by: str | None = None
 
     def running(self) -> bool:
         return bool(self.services or self.servers or self.trees or self.scopes)
@@ -157,6 +158,8 @@ class Row:
                       unresolved_seat_trees=extra if not seats_known else [], scopes=self.scopes)
         if self.problem is not None:
             result['problem'] = self.problem
+        if self.declared is not None:
+            result['tended_by'] = self.tended_by
         if isinstance(self.retired, list):
             result['retired_seats'] = self.retired
         elif self.retired is not None:
@@ -199,6 +202,7 @@ def _row(folder: Path, uid: int) -> Row:
                 raise ship.ShipError('invalid session name')
             row.declared = {seat.name: declaration.session_of(seat).title for seat in declaration.seats.values()}
             row.titles = titles
+            row.tended_by = declaration.tended_by
         except (ship.ShipError, OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             row.problem = MALFORMED
     retired = _table(folder, 'retired-seats.toml', uid)
@@ -697,6 +701,8 @@ def render(data: dict) -> list[str]:
                 details.append(f"expires {lease['expires_at'].isoformat()}")
         if 'problem' in row:
             details.append(row['problem'])
+        if row.get('tended_by') is not None:
+            details.append(f"tended by {row['tended_by']}")
         if 'retired_seats' in row:
             retired = row['retired_seats']
             details.append(('retired seat ' if len(retired) == 1 else 'retired seats ') + (', '.join(retired) or 'none'))

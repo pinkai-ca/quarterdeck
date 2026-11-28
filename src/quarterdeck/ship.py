@@ -276,6 +276,7 @@ class Ship:
     program_pins: dict[str, ProgramPin] = field(default_factory=dict)
     resting_subscription_hold_unit: str | None = None  # [ship], optional user service or timer
     release_sources: tuple[str, ...] = ()  # [ship], opt-in publisher staging
+    tended_by: str | None = None  # [ship], a canonical address in this project
 
     @property
     def file(self) -> Path:
@@ -395,16 +396,27 @@ def load_marked_ship(folder: Path, *, resolved: Path | None = None) -> Ship:
 
 
 def _default_ship(ships: Path) -> tuple[Path, str]:
+    folder, source = _default_folder(ships)
+    current = load_marked_ship(folder) if source == "mark" else _validate_default(folder)
+    return current.folder, source
+
+
+def default_folder(project: Path) -> Path:
+    """The default candidate before resolution or loading, for callers proving its canonical address."""
+    return _default_folder(ships_folder(project))[0]
+
+
+def _default_folder(ships: Path) -> tuple[Path, str]:
     name = read_default_mark(ships)
     if name is not None:
-        return load_marked_ship(ships / name).folder, "mark"
+        return ships / name, "mark"
     found = _candidates(ships)
     if not found:
         raise ShipError("no ship named: pass --ship <folder>, or make a ship and mark it with qd default <ship>")
     if len(found) > 1:
         raise ShipError(f"no default ship among several: {', '.join(found)}; qd default <ship> sets one, "
                         "or pass --ship <folder>")
-    return _validate_default(ships / found[0]).folder, "only ship"
+    return ships / found[0], "only ship"
 
 
 def candidates(project: Path | None = None) -> list[str]:
@@ -520,11 +532,11 @@ def loopback_endpoint(url: str) -> bool:
         return False
 
 
-def _from_text(text: str, folder: Path) -> Ship:
+def _from_text(text: str, folder: Path, *, resolve_paths: bool = True) -> Ship:
     data, place = toml_table(text)
     if data is None:
         raise ShipError(f"{folder / 'ship.toml'}: not valid TOML at {place}")
-    return _from_table(data, folder)
+    return _from_table(data, folder, resolve_paths=resolve_paths)
 
 
 def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship:
@@ -565,7 +577,18 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         program_pins=_program_pins(data.get("programs", {}), folder),
         release_sources=_release_sources(head.get("release_sources", [])),
         resting_subscription_hold_unit=_resting_subscription_hold_unit(head.get("resting_subscription_hold_unit")),
+        tended_by=_tender_name(head.get("tended_by"), folder),
     )
+
+
+def _tender_name(value: object, folder: Path) -> str | None:
+    if value is not None:
+        if (not isinstance(value, str) or not valid_name(value) or "@" in value
+                or (value in TEMPLATES and value != "office")):
+            raise ShipError("ship.tended_by must name a canonical fleet folder")
+        if value == folder.name:
+            raise ShipError("ship.tended_by cannot name the ship itself")
+    return value
 
 
 def _resting_subscription_hold_unit(value):
@@ -802,7 +825,7 @@ def _declared_path(value: str, folder: Path) -> Path:
     return Path(os.path.normpath(path if path.is_absolute() else folder / path))
 
 
-def _validate(ship: Ship, *, read_homes: bool = True) -> None:
+def _validate(ship: Ship, *, read_homes: bool = True, check_tender: bool = True) -> None:
     """Validate the declaration and, for launch callers, the files that supply its defaults."""
     from . import harness as harnesses  # the adapters import this module, so it is imported here, not above
     from .harness.capabilities import validate_mode, validate_selection
@@ -939,6 +962,10 @@ def _validate(ship: Ship, *, read_homes: bool = True) -> None:
             raise ShipError(f"seat {seat.name}: fresh = {seat.fresh!r}; the one value is \"after-order\"")
         if seat.fresh_after_compactions is not None and (type(seat.fresh_after_compactions) is not int or seat.fresh_after_compactions < 0):
             raise ShipError(f"seat {seat.name}: fresh_after_compactions must be a nonnegative integer; 0 disables it")
+
+    if check_tender and ship.tended_by is not None:
+        from . import fleet
+        fleet.tender_for(ship.folder, ship.tended_by)
 
 
 # -- the line editor -------------------------------------------------------------------
