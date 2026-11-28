@@ -91,6 +91,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `muse_screen.py` | Muse's measured styled composer and activity; unmeasured input forms stay unsupported |
 | `muse_usage.py` | Muse's native allowance decoded without a provider request |
 | `opencode_record.py` | the OpenCode database read session by session: the latest root session is the seat's, and a task's child sessions are accounted on their own |
+| `operational_models.py` | model names measured per program release, for status and model-mismatch comparisons only; no record reader imports it |
 | `pi_responses.ts` | Pi's packaged launch hook that caps OpenAI Responses requests for the selected endpoint pool |
 | `resume_target.py` | launch-only conversation identity from an already joined record, including bounded identity reads of oversized records |
 | `session_markers.py` | what each program sets on every command it runs, measured names only: the markers of the program, its home variables and its process marker, for `post_sender.py`; in no reader's stamp set |
@@ -164,7 +165,7 @@ The modules that the framework table does not list, the module of each part amon
 | `keyfile.py` | the one file of API keys: where it is, whether it may be read, and what a pool's key is |
 | `ledger.py` | the Ledger: turns, tokens, tool calls and machine use, by pool, seat and order; the service writes the Ledger, and every reading opens the Ledger read-only |
 | `lifecycle.py` | the seat-transition claim that lifecycle acts and ordinary delivery share: an explicit act waits a bounded time for it, a delivery never waits |
-| `model_mismatch.py` | differences between a seat's recorded model and the ship file, and one fixed notice to the systems seats for each |
+| `model_mismatch.py` | differences between a seat's observed model and the ship file, and one fixed notice to the systems seats for each |
 | `move_hold.py` | expiring idle observations and the service's decision stage at a wall, kept for display only |
 | `resting_failover.py` | exceptional automatic subscription moves, proven usage eligibility and durable per-generation launch claims |
 | `unit_hold.py` | read-only systemd user unit and timer evidence for the ship's optional resting subscription hold |

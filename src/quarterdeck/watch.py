@@ -23,7 +23,7 @@ from . import keyfile, trusted_files
 from . import post_retirement, accounting_health, acts, check_outcome, credential, idle, ledger, move_hold, server_recovery, pending as pending_delivery, post, post_dir, program_use, providers, quota, record_owner, recovery, request_queue, servicectl as service
 from .door import Door, Reading
 from .harness.capabilities import selection_label
-from .harness import reading_scope
+from .harness import operational_models, reading_scope
 from .harness.base import record_fingerprint
 from . import resting_failover
 from .seat import SEAT_HOLDS, Seat, SelectionChanging, UnresolvedSeat, launch_pool_refusal, leftover_seats, seats
@@ -131,6 +131,7 @@ class SeatReading:
     wake: str | None = None  # all wake states in detailed readings; the line filters actionable ones
     person_quiet: dict | None = None  # human sessions only, from the kept fact alone
     selection_warning: str | None = None
+    model_screen_effort: str | None = None  # only from the same footer as the observed model
 
     @property
     def selection_text(self) -> str | None:
@@ -150,11 +151,11 @@ class SeatReading:
         if self.declared_model is None:
             return self.model
         from .harness import get
+        from .model_mismatch import compare
         try:
-            adapter = get(self.harness)
-            actual = adapter.model_identity(self.model, version=self.version)
-            expected = adapter.model_identity(self.declared_model, version=self.version)
-            if actual is not None and actual == expected:
+            if compare(get(self.harness), self.declared_model, self.model, version=self.version,
+                       source='screen' if self.model_screen_effort else None,
+                       screen_effort=self.model_screen_effort).status == 'match':
                 return self.model
         except (ShipError, ValueError, TypeError):
             pass
@@ -209,7 +210,7 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None) -> Sea
         # row says so first, whatever its record reads (an unreadable hold holds the same).
         act = Activity('screening', f"a pull request · {act}")
         door = Reading(False, pr_screen.SCREENING, "the screen's release")
-    observed = running_settings(seat) if act.state != "off" else {}
+    observed = running_settings(seat, model_footer=True) if act.state != "off" else {}
     running = observed.get("model")
     launched = seat.launched()
     version = launched.version if launched else None
@@ -225,6 +226,7 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None) -> Sea
                        effort=observed.get('effort'), declared_effort=seat.spec.effort,
                        model_mode=seat.spec.model_mode, effort_mode=seat.spec.effort_mode, wake=wake,
                        selection_warning=observed.get('selection_warning'),
+                       model_screen_effort=observed.get('model_screen_effort'),
                        person_quiet=person_quiet(seat) if seat.session.human else None)
 
 
@@ -336,7 +338,7 @@ def setting_sources(seat: Seat, record, *, screen=None):
     return state, screen if screen is not None else Door(seat).screen()
 
 
-def running_settings(seat: Seat, *, screen=None, record=...) -> dict[str, str]:
+def running_settings(seat: Seat, *, screen=None, record=..., model_footer=False) -> dict[str, str]:
     """The model and effort the program reports, from its record first and its screen second (law: record-first)."""
     found: dict[str, str] = {}
     if record is ...:
@@ -348,6 +350,9 @@ def running_settings(seat: Seat, *, screen=None, record=...) -> dict[str, str]:
             found[key] = value
     if screen and (warning := screen.shows.get('selection_warning')):
         found['selection_warning'] = warning
+    if model_footer and screen and (effort := operational_models.footer_effort(
+            seat.harness.name, getattr(state, 'model', None), screen.shows)):
+        found['model_screen_effort'] = effort
     return found
 
 

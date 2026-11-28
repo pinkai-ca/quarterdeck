@@ -15,6 +15,7 @@ import time
 from . import trusted_files
 from . import durable, post, record_owner
 from .door import Door
+from .harness import operational_models
 from .harness.base import RecordError
 from .ship import ShipError
 
@@ -26,6 +27,7 @@ class Reading:
     running: str | None = None
     source: str | None = None
     reason: str = ''
+    version: str | None = None
 
 
 class RecordModels:
@@ -77,13 +79,20 @@ class RecordModels:
         return model
 
 
-def compare(harness, declared, running, *, version=None, source=None) -> Reading:
-    """Only the adapter's identity rule equates names; no generic prefix/punctuation aliases."""
-    expected = harness.model_identity(declared, version=version)
-    actual = harness.model_identity(running, version=version)
+def _identity(harness, value, *, version, screen_effort=None):
+    label = operational_models.identity(getattr(harness, 'name', None), value, version=version,
+                                        screen_effort=screen_effort)
+    return label if label is not None else harness.model_identity(value, version=version)
+
+
+def compare(harness, declared, running, *, version=None, source=None, screen_effort=None) -> Reading:
+    """Compare explicit catalogue names or the adapter's own identities."""
+    expected = _identity(harness, declared, version=version)
+    actual = _identity(harness, running, version=version,
+                       screen_effort=screen_effort if source == 'screen' else None)
     if expected is None or actual is None:
         return Reading('unknown', reason='model identity is not proved by the adapter')
-    return Reading('match' if expected == actual else 'mismatch', expected, actual, source)
+    return Reading('match' if expected == actual else 'mismatch', expected, actual, source, version=version)
 
 
 def observe(seat, *, records=None) -> Reading:
@@ -100,16 +109,18 @@ def observe(seat, *, records=None) -> Reading:
                      seat.harness.record_model(record) if record is not None else None)
         except (OSError, ValueError, TypeError, RecordError):
             model = None
-        source = 'record'
+        source, screen_effort = 'record', None
         if model is None:
             screen = Door(seat).screen()
             model = screen.shows.get('model') if screen is not None else None
+            screen_effort = screen.shows.get('effort') if screen is not None else None
             source = 'screen'
         current = seat.pane()
         if (seat.launched() != launched or current is None or current.dead
                 or (current.id, current.pid) != (pane.id, pane.pid)):
             return Reading('unknown', reason='model source changed while reading')
-        return compare(seat.harness, seat.spec.model, model, version=launched.version, source=source)
+        return compare(seat.harness, seat.spec.model, model, version=launched.version, source=source,
+                       screen_effort=screen_effort)
     except (OSError, ValueError, TypeError, ShipError):
         return Reading('unknown', reason='model source unreadable')
 
@@ -204,14 +215,15 @@ def step(service, seat, pending_model):
         active = reading.status == 'mismatch'
         if active:
             key = [seat.harness.name, reading.declared, reading.running]
-            if key != prior['key']:
+            if key != operational_models.journal_key(prior['key'], reading.version):
                 prior = dict(version=1, key=key, active=True, reports=[])
             prior['source'] = reading.source
             prior['active'] = True
             told = {post.Message.from_json(intent).to for intent in prior['reports']}
             planned = {post.Message.from_json(intent).short for intent in prior['reports']}
-            body = (f'{seat.name}: model mismatch; ship declares {reading.declared}, '
-                    f'program reports {reading.running} in its {reading.source}')
+            _, declared, running = prior['key']
+            body = (f'{seat.name}: model mismatch; ship declares {declared}, '
+                    f'program reports {running} in its {reading.source}')
             for name in recipients:
                 if name not in told:
                     while True:
@@ -239,14 +251,20 @@ def unrouted(ship, selected, pending_model=None):
             continue
         try:
             data = load(ship.runtime, seat.name)
-            key = data['key']
             launched = seat.launched()
-            expected = seat.harness.model_identity(seat.spec.model, version=launched.version if launched else None)
+            version = launched.version if launched else None
+            expected = seat.harness.model_identity(seat.spec.model, version=version)
             if (expected is not None and pending_model is not None
                     and pending_model(seat, expected) is True):
                 continue
+            key = operational_models.journal_key(data['key'], version)
+            if data['active'] and key and len(key) == 3 and key[1] == key[2]:
+                # The saved difference names one identity twice once mapped: no alert. The journal stays
+                # as it is until a proved reading clears it in step.
+                continue
             if (data['active'] and key and seat.spec.model_mode != 'program-default'
-                    and key[0] == seat.harness.name and key[1] == expected):
+                    and key[0] == seat.harness.name
+                    and key[1] == _identity(seat.harness, seat.spec.model, version=version)):
                 lines.append(f'{seat.name}: model mismatch {key[2]} / declared {key[1]}; no systems seat up')
         except (OSError, ValueError, TypeError, ShipError):
             lines.append(f'{seat.name}: model mismatch reading unknown; no systems seat up')
