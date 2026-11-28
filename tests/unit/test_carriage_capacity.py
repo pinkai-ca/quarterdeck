@@ -83,7 +83,8 @@ def test_carried_index_pages_fit_the_tool_even_with_a_large_ship_budget():
     entries = index_rows(result)
     assert [entry['id'] for entry in entries] == [entry.id for entry in rows]
     assert entries[0]['active']['count'] == len(ids)
-    assert f'cat -- {result.index_path}' in result.opening
+    assert f'thread index: {result.index_path};' in result.opening
+    assert 'use cat -- with that path' in result.opening
     assert 'run each qd > next command in order' in result.opening
 
 

@@ -153,6 +153,8 @@ def record_part(runtime: Path, seat: str, snapshot: str, number: int, total: int
             progress = _document(cursor, 4096)
         except FileNotFoundError:
             progress = {}
+        except (OSError, ValueError, TypeError) as error:
+            raise ShipError('thread part receipts unreadable; retained for inspection') from error
         if (not isinstance(progress, dict) or len(progress) > PARTS_KEPT
                 or not all(len(key) == 64 and type(value) is int and value > 0
                            for key, value in progress.items())):

@@ -259,11 +259,11 @@ def read_part(thread: Thread, command: list[str], *, number: int | None = None,
     # At most one part per byte. Reserve all headings, separators, and the emitter's possible default-ship note.
     maximum = len(document)
     overhead = (heading(maximum, maximum, TOOL_OUTPUT.bytes, '0' * 64, next_part=True)
-                + ending(maximum, maximum) + note + '\n')
-    room = TOOL_OUTPUT.bytes - len(overhead.encode('utf-8'))
-    if room < 4:
+                + ending(maximum, maximum) + note + '\n').encode('utf-8')
+    room = Budget(TOOL_OUTPUT.bytes - len(overhead), TOOL_OUTPUT.lines - overhead.count(b'\n'))
+    if room.bytes < 4 or room.lines < 1:
         raise ShipError('thread part command is too long for a bounded reading')
-    chunks = Budget(room, TOOL_OUTPUT.lines - 4).split(document)
+    chunks = room.split(document)
     fingerprint = hashlib.sha256(document)
     # Partition boundaries and readable ids can change independently of the rendered text.
     fingerprint.update(b'\0' + repr((tuple(map(len, chunks)), thread.readable)).encode('utf-8'))

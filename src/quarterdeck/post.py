@@ -1459,7 +1459,7 @@ def inbox_reading(store: Store, seat: str, *, recent: bool = False, open_only: b
 
 def _older_line(count: int) -> str:
     return (f"Older received messages: {count}. Read the whole history with `qd inbox --all`. "
-            "`qd thread <id>` reads a thread, as far as the seat sent or received it. Follow any numbered parts.")
+            "`qd thread <id>` prints a thread whole, as far as the seat sent or received it.")
 
 
 class ViewRefusals:

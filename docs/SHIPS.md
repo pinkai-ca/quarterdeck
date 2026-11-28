@@ -238,11 +238,11 @@ After that, [How to use it](../README.md#how-to-use-it) has the everyday command
 
 ## Fresh starts
 
-A fresh start gives an agent a new conversation. The agent receives the agent's brief and an index of the agent's open messages, one line for each message, by thread: the messages the agent still has to answer, and the messages the agent sent that still wait for an answer. The index tells the agent to read a thread whole before acting on any message of that thread, and the agent prints the thread with `qd thread <id>`. A handoff is a note that an agent addresses to itself before a fresh start; the agent receives each handoff that is still open in full, ahead of the index.
+A fresh start gives an agent a new conversation. The agent receives its brief and an index of its open messages, one line for each message, by thread. The index includes messages it still has to answer and messages it sent that still wait for an answer. Before acting on a message, run `qd thread <id>` and follow each `qd > next` command until the last part. In a shell outside a seat, `qd thread <id>` still prints the whole thread at once. Use `qd thread <id> --whole` for one complete text result inside a seat. `qd --json thread <id>` keeps the complete structured reading. A handoff is a note the agent addresses to itself before a fresh start. Each open handoff comes in full, ahead of the index.
 
 `stalled_turn`, under `[ship]` in `ship.toml`, is how many seconds the open turn of a seat in a person's session may go without a new step, with its inbox watch off, before the status line names the seat and the systems seats are told once. It defaults to 900 (fifteen minutes, past the longest measured model response and the shell's 600-second bound) and accepts numbers from 300 through 86400 inclusive. The line is a fact for judgment only; nothing restarts or types because of it.
 
-`carry_bytes`, under `[ship]` in `ship.toml`, bounds the size of an agent's first message after a restart or a fresh start, and of each page of the index. A longer index is split into pages, and a handoff too long for the first message is handed over as a file that the agent reads first.
+`carry_bytes`, under `[ship]` in `ship.toml`, bounds the first message and each index page after a restart or a fresh start. Index pages also fit the tool output limit. When the first message names an index file, read it and follow its page paths in order. A handoff too long for the first message is handed over as a file that the agent reads first.
 
 ```sh
 qd fresh engineering  # by hand, at any time; in the middle of a turn, the fresh start waits for the turn to end

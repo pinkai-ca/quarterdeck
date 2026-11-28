@@ -153,9 +153,9 @@ def build(rows: tuple[IndexRow, ...], *, handoff: str, header: str, directory: P
 
     root = pages(sorted(lines), 'threads')
     files['index.txt'] = files.pop(Path(root).name)
-    index_command = shlex.join(['cat', '--', str(directory / 'index.txt')])
-    index_account = (instructions + f'qd > thread index: {index_command}\n'
-                     'qd > for each path or index field, run cat -- with that path, one page at a time in order.\n')
+    index_path = shlex.quote(str(directory / 'index.txt'))
+    index_account = (instructions + f'qd > thread index: {index_path}; start here\n'
+                     'qd > use cat -- with that path and each path or index field, one page at a time in order.\n')
     opening = prefix + inline_handoff + index_account
     if handoff and (force_files or size(opening) > budget):
         files['handoff.txt'] = handoff
