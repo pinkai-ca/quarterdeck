@@ -176,6 +176,12 @@ def test_proposal_from_a_desk_replays_in_a_plain_shell(project, monkeypatch):
     assert raise_ship.proposal(replay, office) == draft
     assert "synthetic crew up" in raise_ship.run(replay, interactive=False)
     assert calls[0].tended_by == "office"
+    folder = root / "ships" / "mission"
+    head = ship._git(folder, "rev-parse", "HEAD")
+    monkeypatch.setenv("QD_SHIP", str(office.folder))
+    monkeypatch.setenv("QD_SEAT", "desk")
+    assert "resuming without edits" in raise_ship.run(request, interactive=False)[0]
+    assert ship._git(folder, "rev-parse", "HEAD") == head and len(calls) == 2
     assert "--untended" in raise_ship.approval_command(args(), office, raise_ship.proposal(args(), office))
 
 
@@ -186,6 +192,16 @@ def test_raise_needs_an_explicit_choice_without_an_origin_or_default(project):
     assert not office.runtime.exists() and not (root / "ships").exists() and not calls
     with pytest.raises(ship.ShipError, match="no usable canonical declaration"):
         raise_ship.proposal(args(tending=("--tended-by", "missing")), office)
+
+
+def test_untended_writes_no_line_and_a_bad_tender_is_refused_before_any_record(project):
+    root, office, calls = project
+    assert "tended_by" not in raise_ship.proposal(args(), office).files["ship.toml"]
+    add_ship(root, "forum")
+    for name in ("mission", "forum", "../office", "ship@fleet"):
+        with pytest.raises(ship.ShipError, match="tended_by"):
+            raise_ship.run(args(tending=("--tended-by", name)), interactive=False)
+    assert not office.runtime.exists() and not (root / "ships" / "mission").exists() and not calls
 
 
 def startless_record(root, pid):

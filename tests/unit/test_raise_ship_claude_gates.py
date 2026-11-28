@@ -105,7 +105,7 @@ def test_a_seat_cannot_answer_by_dropping_its_own_environment(project, monkeypat
     root, office, calls = project
     go = tmp_path / 'go'
     command = ['--ship', str(office.folder), 'raise', 'shuttle', 'mission', '--pool', 'anthropic=claude',
-               '--pool', 'openai=codex', '--accept', 'yes']
+               '--pool', 'openai=codex', '--untended', '--accept', 'yes']
     env = dict(os.environ, QD_SHIP=str(office.folder), QD_SEAT='desk',
                PYTHONPATH=os.pathsep.join(filter(None, [str(ROOT / 'src'), str(ROOT), os.environ.get('PYTHONPATH')])))
     program = subprocess.Popen([sys.executable, '-c', PROGRAM, str(go), *command], env=env)

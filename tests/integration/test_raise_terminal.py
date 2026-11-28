@@ -28,7 +28,7 @@ from quarterdeck.ship import ShipError
 office, out = sys.argv[1], sys.argv[2]
 started = []
 setup.Operations.up = lambda self, current: started.append(str(current.folder)) or ["synthetic crew up"]
-args = cli.build_parser().parse_args(["--ship", office, "raise", "default", "mission", "--accept", "yes"])
+args = cli.build_parser().parse_args(["--ship", office, "raise", "default", "mission", "--untended", "--accept", "yes"])
 try:
     result = dict(ok=True, lines=raise_ship.run(args, interactive=False), started=started)
 except ShipError as error:
