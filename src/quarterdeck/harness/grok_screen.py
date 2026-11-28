@@ -48,6 +48,13 @@ FRESH = "Grok composer with no hint row: idle only after this launch answered it
 TRAINING_NEAR = 8  # rows above the composer's top border in which an altered question is looked for
 PASTE_FOLD_LINES = 4
 PASTE_LABEL = re.compile(r"\[Pasted: ([1-9][0-9]*) lines\]")
+# A long paste's chip names its size instead of its lines. Measured on 28 November on 1.0.77 at 120 x 30 with
+# truecolor, through the door: 16,498 and 204,915 bytes of LF prose drew "[Pasted: 16 KB]" and "[Pasted: 204 KB]"
+# in the line chip's own palette, while 4,209 and 8,305 bytes still drew "[Pasted: N lines]". 204,915 bytes reading
+# 204 is decimal thousands, rounded down. N counts UTF-8 bytes: 16,522 characters of prose with 3,595 three-byte marks,
+# 23,710 bytes, drew "[Pasted: 23 KB]". Only these one- to three-digit labels were seen; any other is unknown.
+PASTE_SIZE_LABEL = re.compile(r"\[Pasted: ([1-9][0-9]{0,2}) KB\]")
+SIZED_WORKING = "Grok size-labelled paste chip outside the measured idle draft hint"
 XAI_KEY_PANE_ROWS = 24
 XAI_KEY_BODY_ROWS = 10  # 1.0.77 at 80 × 24, including the final blank row
 # A queued response without the foreground-tool shortcut, measured at 256 columns.
@@ -337,9 +344,36 @@ class ScrolledDraft:
         return len(expected) > len(self.tail) and tuple(expected[-len(self.tail):]) == self.tail
 
 
+@dataclass(frozen=True)
+class SizedPaste:
+    """A chip that names the paste's size, "[Pasted: N KB]", read as the payload's own projection.
+
+    N is the payload's UTF-8 bytes in thousands, rounded down: measured on a payload whose bytes and characters lay
+    seven thousand apart, the label named its bytes. Like the line chip it is a visual comparison only: the exact
+    record confirms delivery.
+
+    A size cannot say what a draft holds. Right after the door's own paste into the empty box it checked, the chip is
+    that paste; a chip left from an earlier paste is not proved to be any payload, so qd submit and the door's second
+    look never press Enter on it (``proves_contents``).
+    """
+
+    kilobytes: int
+    proves_contents = False
+
+    def matches(self, box: Box, _columns: int | None, _slack: int, _height: int | None) -> bool:
+        text = box.text
+        return (lf_layout(text) and paste_lines(text) >= PASTE_FOLD_LINES
+                and len(text.encode()) // 1000 == self.kilobytes)
+
+
 @dataclass(frozen=True, kw_only=True)
 class KeyedDraft(Screen):
     draft_evidence: FoldPreview | ScrolledDraft
+
+
+@dataclass(frozen=True, kw_only=True)
+class SizedDraft(Screen):
+    draft_evidence: SizedPaste
 
 
 def scrolled_composer(body: list[tuple[str, list[Style]]], right: int, *, keyed: bool) -> bool:
@@ -604,9 +638,19 @@ def read(text: str) -> Screen:
         # bright copy stays content, including when it spells the hint exactly.
         box = "/model " if hint else content
         return Screen(plain, box=box, interruption=MODEL_PICKER, shows=shows)
-    fold_preview = None
+    fold_preview = sized = None
     for content, attributes in body:
         token = content.rstrip(" ")
+        sized_label = PASTE_SIZE_LABEL.fullmatch(token) if len(body) == 1 and keyed is None else None
+        if sized_label:
+            # Only the truecolor palette was measured for this chip; the padding after it is the composer's own.
+            bracket, label = FOLDED_CHIP_STYLES[0]
+            if (attributes[0] == bracket and attributes[len(token) - 1] == bracket
+                    and all(attribute == label for attribute in attributes[1:len(token) - 1])
+                    and all(attribute == Style((225, 225, 225), (20, 20, 20))
+                            for attribute in attributes[len(token):])):
+                sized = SizedPaste(int(sized_label[1]))
+                continue
         folded_label = PASTE_LABEL.fullmatch(token) if len(body) == 1 else None
         if folded_label:
             palettes = FOLDED_CHIP_STYLES if keyed is None else FOLDED_CHIP_STYLES[:1]
@@ -667,6 +711,13 @@ def read(text: str) -> Screen:
     working = hint_working(below, native_queue=bool(queued) and len(body) == 1 and not box.strip(" "))
     if working is None:
         return Screen(plain, box=None, unknown=UNKNOWN_HINT, shows=shows)
+    if sized is not None:
+        # Measured only as an idle draft under its draft hint; while working, its queue preview is unmeasured.
+        draft_hint = ("Enter:send", "Alt+Enter:newline", "Shift+Tab:mode", "Ctrl+x:shortcuts")
+        shown = [row.strip(" ") for row in below if row.strip(" ")]
+        if working is not False or queued or tuple(part.strip(" ") for part in shown[0].split("│")) != draft_hint:
+            return Screen(plain, box=None, unknown=SIZED_WORKING, shows=shows)
+        return SizedDraft(plain, box=box, working=False, shows=shows, draft_evidence=sized)
     return Screen(plain, box=box, working=working, shows=shows, queued=len(queued or ()))
 
 

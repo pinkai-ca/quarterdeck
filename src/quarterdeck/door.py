@@ -962,7 +962,13 @@ class Door:
                     and scroll.matches(box, screen.box, columns, self.harness.wrap_slack))
 
     def held_matches(self, box, screen: Screen) -> bool:
-        """qd submit and the second look compare the whole composer, allowing supported soft wraps."""
+        """qd submit and the second look compare the whole composer, allowing supported soft wraps.
+
+        Draft evidence that does not prove a draft's contents (a chip that names only the paste's size) matches a
+        paste the door has just made into the empty box it read, never a draft held from an earlier paste."""
+        evidence = getattr(screen, "draft_evidence", None)
+        if evidence is not None and not getattr(evidence, "proves_contents", True):
+            return False
         if self.matches(box, screen):
             return True
         if getattr(screen, "draft_evidence", None) is not None or getattr(self.harness, 'exact_input_text', False):
