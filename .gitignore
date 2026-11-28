@@ -11,6 +11,8 @@ ships/*
 ships/*/runtime/
 # The live office is its own repository, separate from the tracked office template.
 /office/
+# A project marked a throwaway (qd init --disposable) keeps its scratch record and staged pools here.
+/.qd-disposable/
 # Worktrees for work on the framework itself live here, inside the project folder.
 work/
 !ships/forum/work/

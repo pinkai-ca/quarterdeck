@@ -308,7 +308,11 @@ def framework_check(ship: Ship) -> Check:
 def pool_check(pool: Pool) -> Check:
     """A pool is ready when the credential it names is there, or its endpoint answers; expiry is read as metadata, never a token.
 
-    A pool paid by a key is ready when its key is in the key file and one call that spends nothing does not refuse it."""
+    A pool paid by a key is ready when its key is in the key file and one call that spends nothing does not refuse it.
+    A disposable ship's pool that is not its staged one (pool_fence) fails before anything of it is read."""
+    from . import pool_fence
+    if (refused := pool_fence.refusal(pool)) is not None:
+        return Check(f"pool {pool.name}", False, refused)
     if pool.paid_by_key:
         line = keyfile.status_line(pool).removeprefix(f"pool {pool.name}: ")
         if keyfile.problem(pool) is not None:

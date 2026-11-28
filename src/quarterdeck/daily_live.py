@@ -348,6 +348,10 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
         for name in copied.seats:
             declaration = shipmod.edit(declaration, f'seats.{name}', 'cwd', str(workspace))
         durable.replace_file(folder / 'ship.toml', declaration)
+        from . import pool_fence
+        pool_fence.mark(parent)
+        pool_fence.stage_copy(parent, folder, origin.folder, socket=None)  # before anything of it starts
+        copied = shipmod.load(folder)
         shipmod.stage_program_pin(origin, copied, program)
         if origin.code == "checkout":
             qd = qd or installed_qd(origin)
@@ -356,6 +360,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
         tmux = open_private(parent)
         start_private(tmux)
         socket = tmux.socket
+        pool_fence.bind_socket(parent, folder, socket)  # the scratch names its server before the check starts
         completed = subprocess.run(
             [qd, "--ship", str(folder), "check", program, "--minimal"],
             env=_child_env(folder, socket),

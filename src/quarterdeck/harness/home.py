@@ -29,8 +29,12 @@ def credential(pool: Pool, link: Path, variable: str, *, copy: bool = False, ada
     """How a pool's credential reaches a seat home: a key by environment, a subscription by one link, or by one copy
     for a program that writes its refresh through the link into the pool's own file (``copy``).
 
-    A refreshed file in the link's place is left alone: the service reseeds the pool from it.
+    A refreshed file in the link's place is left alone: the service reseeds the pool from it. A disposable ship's
+    pool that is not its staged one (pool_fence) reaches no seat home.
     """
+    from .. import pool_fence
+    if (reason := pool_fence.refusal(pool)) is not None:
+        raise ShipError(f"{reason}; the seat home was not built")
     if pool.api_key:
         if _newer(pool, link, None, adapter=adapter):
             raise ShipError(f"{link} holds a detached subscription credential and is not deleted: it may hold the only "

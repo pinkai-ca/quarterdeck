@@ -23,6 +23,10 @@ takes the ship's lock in runtime/locks, then an exclusive flock on the existing 
 Ships that resolve the same directory share that second lock. A reseed has one bounded acquisition budget
 for both locks. The directory descriptor pins the target of the atomic install even if the path is replaced.
 A retired seat whose reseed is deferred keeps its source binding for a later pass.
+
+A disposable ship's staged pool (pool_fence) shares its source's sign-in by one approved link. A strictly newer
+renewal of one of its seats is carried into that source file alone, under the source directory's own flock, and
+the staged link stays (_carry_pool). carry_before_teardown is the entry a teardown takes before any home goes.
 Without an adapter freshness reader, detached credentials are kept in place for human review.
 """
 
@@ -46,7 +50,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
-from . import durable, harness as harnesses, seat_files, trusted_files
+from . import durable, harness as harnesses, pool_fence, seat_files, trusted_files
 from .harness import claude_sign_in
 from .harness.home import credential_aliases, credential_review_adapter
 from .seat import Seat
@@ -113,7 +117,9 @@ def participants(ship: Ship, seats: list[Seat], *, include_usage: bool = True) -
 
 
 def pool_file(pool: Pool) -> Path | None:
-    if pool.kind != "subscription":
+    """The pool's shared credential; None for a pool that shares none, and for a disposable ship's pool that is
+    not its staged one (pool_fence): such a pool takes part in no reseed, relink, hold or release."""
+    if pool.kind != "subscription" or pool_fence.refusal(pool) is not None:
         return None
     name = harnesses.native_for(pool.provider).credential_file
     return pool.config_dir / name if pool.config_dir and name else None
@@ -216,8 +222,10 @@ class PoolHome:
 
 
 @contextmanager
-def _pool_home(path: Path, deadline: float):
-    """Acquire a lock on the directory itself. Never create a lock file or a missing subscription home."""
+def _pool_home(path: Path, deadline: float, pool: Pool | None = None):
+    """Acquire a lock on the directory itself. Never create a lock file or a missing subscription home.
+
+    A disposable ship's pool must open its staged directory itself, whatever the path names by now."""
     try:
         canonical = path.resolve(strict=True)
         descriptor = os.open(canonical, seat_files.DIRECTORY)
@@ -225,6 +233,8 @@ def _pool_home(path: Path, deadline: float):
         raise Changed("subscription home unavailable") from None
     try:
         home = PoolHome(descriptor, os.fstat(descriptor))
+        if pool is not None and (reason := pool_fence.opened_refusal(pool, home.identity)) is not None:
+            raise Changed(reason)
         try:
             _lock(descriptor, deadline)
         except OSError:
@@ -418,11 +428,14 @@ def _reseed_of(ship: Ship, discover, deadline: float) -> list[str]:
         directories.setdefault((info.st_dev, info.st_ino), []).append(pool)
     for pools in directories.values():
         try:
-            with _pool_home(pools[0].config_dir, deadline) as home:
+            with _pool_home(pools[0].config_dir, deadline, pools[0]) as home:
                 for pool in pools:
+                    if pool is not pools[0] and (reason := pool_fence.opened_refusal(pool, home.identity)):
+                        proofs.append(_deferred(pool.name, reason))
+                        continue
                     try:
                         found = [seat for seat in discover() if seat.pool == pool.name]
-                        _reseed_pool(ship, pool, home, found, proofs)
+                        _reseed_pool(ship, pool, home, found, proofs, deadline)
                     except Changed as reason:
                         proofs.append(_deferred(pool.name, str(reason)))
         except Busy:
@@ -444,11 +457,18 @@ def _source_state(path: Path):
     return _file_state(path), _file_state(path, follow=True)
 
 
-def _reseed_pool(ship: Ship, pool: Pool, home: PoolHome, found: list[Participant], proofs: list[str]) -> None:
+def _reseed_pool(ship: Ship, pool: Pool, home: PoolHome, found: list[Participant], proofs: list[str],
+                 deadline: float) -> None:
     target = pool_file(pool)
     source = home.file(target.name)
     adapter = harnesses.native_for(pool.provider)
     home.check(target.parent)
+    approved = pool_fence.approved_source(pool)
+    if isinstance(approved, str):
+        raise Changed(approved)  # an unproved target is never guessed: every refresh stays where it is
+    if approved is not None:
+        _carry_pool(ship, pool, home, approved, found, proofs, deadline)
+        return
     state = _source_state(source)
     current = freshness(pool, source) if state[1] is not None else None
     candidates = []
@@ -510,6 +530,120 @@ def _reseed_pool(ship: Ship, pool: Pool, home: PoolHome, found: list[Participant
             except CandidateChanged as reason:
                 proof = _deferred(pool.name, str(reason))
             proofs.append(proof)
+
+
+@contextmanager
+def _live_home(approved: pool_fence.Approved, deadline: float):
+    """The live sign-in directory a staged pool's approved link names, opened without following a link, proved to be
+    the directory staged, and locked by the same flock its own ship's reseed takes on it."""
+    try:
+        descriptor = os.open(approved.directory, seat_files.DIRECTORY)
+    except OSError:
+        raise Changed("the shared sign-in directory is unavailable") from None
+    try:
+        home = PoolHome(descriptor, os.fstat(descriptor))
+        if [home.identity.st_dev, home.identity.st_ino] != approved.identity:
+            raise Changed("the shared sign-in directory is not the one staged")
+        try:
+            _lock(descriptor, deadline)
+        except Busy:
+            raise Changed("the shared sign-in's lock was held; the newer renewal stays in the throwaway") from None
+        except OSError:
+            raise Changed("the shared sign-in directory could not be locked") from None
+        home.check(approved.directory)
+        yield home
+    finally:
+        os.close(descriptor)
+
+
+def _carry_pool(ship: Ship, pool: Pool, staged: PoolHome, approved: pool_fence.Approved,
+                found: list[Participant], proofs: list[str], deadline: float) -> None:
+    """A staged pool whose approved link names the live credential shares that sign-in: a strictly newer renewal of
+    a throwaway seat is carried into that one file, and nowhere else.
+
+    Under the live directory's own flock, taken after the staged directory's, the live file is judged by the
+    adapter's freshness and replaced atomically by the newest live candidate, checked again just before the rename:
+    the staged link, the live file and the candidate are each as judged. No backup is kept, no other name in the live
+    directory is touched, and the staged link stays. Seats are then relinked to the staged link, or their copies
+    brought up, as an ordinary pool's are. A live file that is not a plain file or whose freshness cannot be read is
+    refused, and so is a lock that stays held: every candidate stays in its seat's home for the next round."""
+    target = pool_file(pool)
+    link = staged.file(target.name)
+    adapter = harnesses.native_for(pool.provider)
+    with _live_home(approved, deadline) as live:
+        shared = live.file(approved.leaf)
+        state = _file_state(shared)
+        if state is None or not stat.S_ISREG(state[-1]):
+            raise Changed("the shared sign-in holds no plain credential to judge a renewal against")
+        current = freshness(pool, shared)
+        if current is None:
+            raise Changed("the shared sign-in's freshness cannot be read; no renewal is carried")
+        expected = str(approved.directory / approved.leaf)
+        bound = _file_state(link)
+        if os.readlink(link) != expected:
+            raise Changed("the staged link is not the approved one")
+        candidates = []
+        for seat in found:
+            path = seat.home / target.name
+            judged = _file_state(path)
+            if judged is not None and stat.S_ISREG(judged[-1]):
+                candidates.append((freshness(pool, path), path, seat, judged))
+
+        def check():
+            staged.check(target.parent)
+            live.check(approved.directory)
+            if _file_state(link) != bound or os.readlink(link) != expected:
+                raise Changed("the staged link is not the approved one")
+            if _file_state(shared) != state:
+                raise Changed("pool credential changed")
+
+        newer = [row for row in candidates if row[0] is not None and row[0] > current]
+        if newer:
+            _, winner, participant, judged = max(newer, key=lambda row: row[0])
+
+            def check_install():
+                check()
+                if _file_state(winner) != judged:
+                    raise Changed("refresh candidate changed")
+
+            check_install()
+            data = seat_files.read_with_times(winner)
+            if data is None:
+                raise Changed("refresh candidate changed")
+            content, times = data
+            # law: one-folder is kept by the live directory's own descriptor: the temporary and the rename stay in it
+            seat_files.write_bytes_at(live.descriptor, approved.leaf, content, mode=0o600, times=times,
+                                      before_replace=check_install)
+            live.check(approved.directory)
+            state = _file_state(shared)
+            current = freshness(pool, shared)
+            if current is None:
+                raise Changed("the carried renewal could not be read back")
+            proofs.append(f"{pool.name}: {participant.name}'s newer renewal carried into the shared sign-in it stages"
+                          " · the staged link kept")
+        check()
+        copies = getattr(adapter, "credential_copy", False)
+        for held, path, seat, judged in candidates:
+            if held is None:
+                # Only a renewal affirmatively older than, or as fresh as, the shared sign-in may be discarded: one
+                # that cannot be judged may be the only live token, so it stays where it is, unresolved.
+                proofs.append(_deferred(pool.name, f"{seat.name}'s renewal cannot be judged; it stays in its home"))
+            elif copies and held >= current:
+                continue  # as fresh as the shared sign-in; a newer one waits for the next pass
+            elif held > current:
+                raise Changed("pool credential no longer matches the judged refresh")
+            else:
+                try:
+                    if copies:
+                        proof = _bring_up(link, path, seat.name, pool.name, judged=judged, check=check)
+                    else:
+                        _reconcile(link, target, path, judged, seat.name, check, copy=False)
+                        proof = f"{seat.name} relinked to {pool.name}"
+                except CandidateRetained as reason:
+                    proof = f"{seat.name} credential not relinked to {pool.name}: {reason}; retained"
+                except CandidateChanged as reason:
+                    proof = _deferred(pool.name, str(reason))
+                proofs.append(proof)
 
 
 # A retired temporary seat's home is removed after its reseed. If the reseed skipped a detached credential, the
@@ -635,9 +769,9 @@ def _settle_home(ship: Ship, seat: Participant, deadline: float, lines: list[str
     if candidate is None or not stat.S_ISREG(candidate[-1]):
         _remove_home(ship, seat)
         return True  # there is no detached plain file to reconcile
-    with _pool_home(source.parent, deadline) as home:
+    with _pool_home(source.parent, deadline, pool) as home:
         proofs = []
-        _reseed_pool(ship, pool, home, [seat], proofs)
+        _reseed_pool(ship, pool, home, [seat], proofs, deadline)
         lines.extend(proofs)
         # A local refusal can settle the watch while the temporary home's files still need to stay.
         if deferred(proofs) or any(line.endswith("; retained") for line in proofs) or (held and _due_of(ship, [seat])):
@@ -656,6 +790,9 @@ def retire_home(ship: Ship, seat: Seat) -> None:
     if own is None:
         _remove_home(ship, Participant(seat.name, seat.home, seat.pool.name))
         return
+    if pool_fence.refusal(ship.pools[own.pool]) is not None:
+        _hold_record(ship, own.name, own.pool)  # a refused staged pool judges nothing: its renewal is kept, not lost
+        return
     source = pool_file(ship.pools[own.pool])
     candidate = _file_state(seat.home / source.name) if source is not None else None
     if candidate is None or not stat.S_ISREG(candidate[-1]):
@@ -668,6 +805,54 @@ def retire_home(ship: Ship, seat: Seat) -> None:
     except (Busy, Changed):
         pass
     _hold_record(ship, own.name, own.pool)
+
+
+def carry_before_teardown(ship: Ship, seats: list[Seat], *, wait: float = DOWN_WAIT) -> tuple[list[str], list[str]]:
+    """The ordinary cleanup entry for seats being torn down, a disposable ship's lifetime bound included: before
+    anything removes a home, each seat's renewal is reseeded as at its own down, so a disposable seat's newer renewal
+    is carried into the sign-in its staged pool shares (pool_fence.approved_source).
+
+    The caller ends the seats' programs first and calls this before any launch record or home is removed. Each seat's
+    launch binding is read here, once: it names the pool the renewal belongs to. A seat is reseeded only once the
+    program it names is proved ended, by pid and start, so its last refresh can have arrived; a seat whose launch is
+    unreadable, whose program still runs or whose end cannot be proved is not judged and keeps its home.
+
+    Returns the round's lines and the seats whose homes must stay: those not judged, those whose pool the fence
+    refuses, and those whose renewal did not settle (the lock was held, the target or a freshness was unproved, or a
+    local file was retained). A temporary seat among them is held as at its own retirement, named on the status
+    line until settle_held finishes it; a declared seat's home is never removed by a teardown. Nothing here removes a
+    home, a launch record or a file of the live sign-in other than the one carried into."""
+    from .seat import process_alive
+
+    lines, kept, ended = [], [], []
+    for seat in seats:
+        try:
+            launched = seat.launched()
+        except ShipError as error:
+            lines.append(f"{seat.name}: launch unreadable ({error}); its home is kept unjudged")
+            kept.append(seat.name)
+            continue
+        if launched is not None and (getattr(launched, "start", None) is None
+                                     or process_alive(launched.pid, launched.start)):
+            lines.append(f"{seat.name}: its program's end is not proved; its home is kept unjudged")
+            kept.append(seat.name)
+            continue
+        ended.append(seat)
+    lines += reseed(ship, ended, wait=wait, include_usage=False) if ended else []
+    for seat in ended:
+        own = next((found for found in participants(ship, [seat], include_usage=False) if found.name == seat.name), None)
+        if own is None:
+            continue
+        pool = ship.pools.get(own.pool)
+        refused = pool is not None and (reason := pool_fence.refusal(pool)) is not None
+        if refused:
+            lines.append(f"{seat.name}: {reason}; its home is kept unjudged")
+        elif not _due_of(ship, [own]):
+            continue
+        kept.append(seat.name)
+        if getattr(getattr(seat, "spec", None), "temporary", False):
+            _hold_record(ship, own.name, own.pool)
+    return lines, kept
 
 
 def settle_held(ship: Ship, *, wait: float = RESEED_WAIT) -> list[str]:

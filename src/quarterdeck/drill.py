@@ -20,7 +20,7 @@ from datetime import datetime
 from contextlib import nullcontext
 from pathlib import Path
 
-from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, post, seat as seatmod, seat_files, service, ship as shipmod, standing, watch
+from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, pool_fence, post, seat as seatmod, seat_files, service, ship as shipmod, standing, watch
 from . import service_wait
 from .follow_geometry import mark_disposable
 from .post import Attempts, Store
@@ -404,15 +404,20 @@ def temporary_drydock() -> tuple[shipmod.Ship, Tmux, Path]:
         for key, value in harnesses.get(spec.harness).drill_settings(name == slow).items():
             text = shipmod.edit(text, f"seats.{name}.settings", key, value)
     ship.file.write_text(text)
-    ship = shipmod.load(folder)
     tmux = Tmux.private(standing.PROJECT_DIR / 'work')
+    pool_fence.mark(folder.parent)
+    pool_fence.stage_copy(folder.parent, folder, DRYDOCK, socket=tmux.socket)  # before anything of it starts
+    ship = shipmod.load(folder)
     mark_disposable(ship, tmux)
     return ship, tmux, folder.parent
 
 
 def temporary_copy(ship: shipmod.Ship) -> tuple[shipmod.Ship, Path]:
-    """A named ship's declaration copied for the live drill: its real pools and programs, in throwaway
-    ``qd-drill`` sessions, with a runtime of its own; the live ship's seats and service are never touched."""
+    """A named ship's declaration copied for the live drill: its real accounts and programs, in throwaway
+    ``qd-drill`` sessions, with a runtime of its own; the live ship's seats and service are never touched.
+
+    Each subscription pool is staged in the copy's own scratch (pool_fence): one link to the live credential,
+    which the copy's service never writes, replaces, reseeds or relinks."""
     parent = Path(tempfile.mkdtemp(prefix="qd-drill-"))
     folder = parent / ship.folder.name
     try:
@@ -422,12 +427,15 @@ def temporary_copy(ship: shipmod.Ship) -> tuple[shipmod.Ship, Path]:
         for name, session in ship.sessions.items():
             text = shipmod.edit(text, f"sessions.{name}", "title", f"qd-drill {session.title}")
         (folder / "ship.toml").write_text(text)
+        from .tmux import ship_socket
+        socket = str(ship_socket(shipmod.load(folder)))
+        pool_fence.mark(parent)
+        pool_fence.stage_copy(parent, folder, ship.folder, socket=socket)  # before anything of it starts
         copied = shipmod.load(folder)
         programs = {spec.for_pool(pool).harness for spec in copied.seats.values() for pool in spec.pools}
         for program in sorted(programs & (ship.program_pins.keys() | copied.program_pins.keys())):
             shipmod.stage_program_pin(ship, copied, program)
-        from .tmux import ship_socket
-        mark_disposable(copied, Tmux(str(ship_socket(copied)), ship=True, name=copied.name))
+        mark_disposable(copied, Tmux(socket, ship=True, name=copied.name))
         return copied, parent
     except BaseException:
         shutil.rmtree(parent)

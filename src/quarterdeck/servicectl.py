@@ -408,6 +408,8 @@ def start(ship: Ship, qd: Path | None = None, *, expected: dict | None = None,
                 raise ShipError('service already owns the ship but its loaded copy identity is unknown or different')
         beat, late = read_heartbeat(ship.runtime), stale(ship.runtime)
         return f"service alive · pid {beat[0] if beat else '?'}" + (f" · busy, last tick {int(late)}s ago" if late else "")
+    from . import pool_fence
+    pool_fence.require(ship, "service start")
     log_dir = ship.runtime / "log"
     log_dir.mkdir(parents=True, exist_ok=True)
     from .tmux import Tmux, TmuxError

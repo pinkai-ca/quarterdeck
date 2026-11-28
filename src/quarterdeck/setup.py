@@ -48,6 +48,9 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--edit", action="append", metavar="FIELD=VALUE", help="revise a proposal field; JSON for structured values")
     parser.add_argument("--use-defaults", choices=("yes", "no"), help="explicitly use established suggestions for missing declaration answers")
     parser.add_argument("--accept", choices=("yes", "no"), help="accept the complete proposal before any writes; separate from check/start consent")
+    parser.add_argument("--disposable", choices=("yes", "no"),
+                        help="mark this new project a throwaway (as qd init --disposable): every subscription pool is "
+                             "staged inside it, and its services never write a live sign-in")
 
 
 class Operations:
@@ -211,6 +214,27 @@ def make_jailed_work(office: Ship) -> None:
             sandbox.check_own_work(office, name, spec, make=True)
 
 
+def disposable_root(project: Path, requested: bool) -> Path | None:
+    """The project's owned disposable scratch, or None for an ordinary project.
+
+    Only an explicit request marks a project (qd init --disposable, qd setup --disposable yes, or the answer
+    ``disposable``), and only one that holds neither an office nor a ship of its own yet; a project once marked is
+    honored by every later init and setup without a second request. Nothing is inferred from a path or a title.
+    """
+    from . import pool_fence
+    project = project.resolve()
+    if pool_fence.marked(project):
+        pool_fence.require_scratch(project)
+        return project
+    if not requested:
+        return None
+    if (project / "office" / "ship.toml").exists() or ships.candidates(project):
+        raise ShipError(f"{project} already holds an office or a ship, so it cannot become a throwaway; "
+                        "mark a new project with qd init --disposable before its office exists; nothing was written")
+    pool_fence.mark(project)
+    return project
+
+
 def office_folder(project: Path) -> Path:
     """The single office lives at the project top; no alias or alternate location."""
     project = project.resolve()
@@ -269,8 +293,11 @@ def git_identity(project: Path) -> dict[str, str]:
 
 
 def init_office(args: argparse.Namespace, *, operations: Operations | None = None, start: bool = True,
-                declaration: str | None = None) -> list[str]:
-    """Copy only the office declarations, commit them, then use normal up for its desk."""
+                declaration: str | None = None, disposable: bool = False) -> list[str]:
+    """Copy only the office declarations, commit them, then use normal up for its desk.
+
+    In a disposable project (``disposable_root``) the office's subscription pools are staged in its scratch and the
+    office is bound to it before its desk can start."""
     operations = operations or Operations()
     project = operations.project_folder().resolve()
     if getattr(args, "ship", None):
@@ -279,6 +306,7 @@ def init_office(args: argparse.Namespace, *, operations: Operations | None = Non
     lines = []
     if not (folder / "ship.toml").exists():
         refuse_embedded_office(project)
+    root = disposable_root(project, disposable or bool(getattr(args, "disposable", False)))
     if not folder.exists() or (folder.is_dir() and not any(folder.iterdir())):
         if not folder.parent.is_dir():
             raise ShipError(f"office parent {folder.parent} must already exist; create it before qd init")
@@ -292,6 +320,10 @@ def init_office(args: argparse.Namespace, *, operations: Operations | None = Non
             files["ship.toml"] = declaration
         declared = ships._from_text(files["ship.toml"], folder)
         ships._validate(declared)
+        staged = None
+        if root is not None:
+            from . import pool_fence
+            files["ship.toml"], staged = pool_fence.stage(root, folder, files["ship.toml"], folder)
         # A jailed seat's own working folder under work/ is ignored with the runtime: nothing in it is the office's.
         ignored = "/runtime/\n" + ("/work/\n" if jailed_work_folders(declared) else "")
         identity = git_identity(project)
@@ -314,6 +346,11 @@ def init_office(args: argparse.Namespace, *, operations: Operations | None = Non
             raise ShipError(f"office files saved in {folder}, but its first commit is unfinished: {error}; "
                             "resolve git identity and commit only its declaration, orders, cards, README and .gitignore before rerunning qd init") from None
         lines.append(f"office created at {folder} · committed {commit} · runtime ignored")
+        if staged is not None:
+            from . import pool_fence
+            from .tmux import ship_socket
+            pool_fence.bind(root, folder, staged, socket=str(ship_socket(ships.load(folder))))
+            lines.append(f"office bound to the disposable scratch {root} · {len(staged)} pool(s) staged inside it")
     office = ships.load(folder)
     if office.kind != "office":
         raise ShipError(f"{folder} is not kind = \"office\"; choose the project's office, not a crew ship")
@@ -390,7 +427,7 @@ def first_step(args: argparse.Namespace, *, operations: Operations | None = None
     start = conversation.choice("start", "Start the office's desk? Opening its brief may spend turns. yes or no",
                                 ("yes", "no"))
     return init_office(argparse.Namespace(ship=None), operations=operations, start=start == "yes",
-                       declaration=declaration)
+                       declaration=declaration, disposable=answers.get("disposable") == "yes")
 
 
 def program_list(value: str, available: dict) -> list[str]:
@@ -680,6 +717,11 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
         return lines
     if not accepted:
         return finish(["Setup stopped before acceptance; no ship changes were written."])
+    root = disposable_root(operations.project_folder(), conversation.answers.get("disposable") == "yes")
+    if root is not None and proposal.mode == "update" and any(
+            table.startswith("pools.") and key in ("config_dir", "home") for table, key, _ in proposal.edits):
+        raise ShipError("a throwaway's subscription pools are staged when its ship is made; raise a new throwaway "
+                        "ship for another sign-in; nothing was written")
     identity = git_identity(operations.project_folder()) if proposal.mode == "new" else None
     if proposal.mode == "update" and ships.commits(proposal.existing, proposal.edits):
         # Only where the update will commit, by the rule its writes commit by (ship.set_values): an update that
@@ -704,8 +746,17 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
     rerun = shlex.join(["qd", "--ship", str(folder), "setup", "--existing", "keep",
                        "--use-defaults", "yes", "--accept", "yes"])
     if proposal.mode == "new":
-        ship = ships.create(folder, proposal.text, proposal.orders, identity=identity)
+        text, staged = proposal.text, None
+        if root is not None:
+            from . import pool_fence
+            text, staged = pool_fence.stage(root, folder, text, folder)
+        ship = ships.create(folder, text, proposal.orders, identity=identity)
         conversation.say(f"Created and committed {ship.file} and orders.md; runtime is ignored.")
+        if staged is not None:
+            from .tmux import ship_socket
+            pool_fence.bind(root, folder, staged, socket=str(ship_socket(ship)))
+            conversation.say(f"Bound to the disposable scratch {root}: {len(staged)} pool(s) staged inside it; "
+                             "its services never write a live sign-in.")
         ships.mark_default(folder.name, project=operations.project_folder())
         conversation.say(f"{folder.name} marked as your default ship: qd acts on it when no ship is named")
     elif proposal.mode == "update":

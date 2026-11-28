@@ -192,6 +192,8 @@ class Service:
         self.legacy_lock: int | None = None  # the earlier service lock, held for that installer until it exits
 
     def run(self) -> None:
+        from . import pool_fence
+        pool_fence.require(self.ship, "service start")  # a disposable ship's pools are its staged ones, or nothing runs
         self.lock = acquire_lock(self.runtime)  # one service per ship, for its whole life
         from . import install
         if install.EARLIER_INSTALLER is not None:
@@ -316,6 +318,15 @@ class Service:
             self.ship_stamp = stamp
         except ShipError as error:
             self.log("error", step="load", error=str(error))
+        from . import pool_fence
+        if refused := pool_fence.refusals(self.ship):
+            # A disposable ship whose declaration no longer names its staged pools does nothing of a pass:
+            # no reseed, usage read, launch or delivery falls back to ordinary behavior.
+            if getattr(self, 'fence_logged', None) != refused:
+                self.fence_logged = refused
+                self.log("error", step="pool-fence", error="; ".join(refused))
+            return
+        self.fence_logged = None
         self.rebind()
         self.structure_passes.begin()
         self._accounting_tick = True

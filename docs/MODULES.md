@@ -38,6 +38,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `post_view.py` | a jailed seat's view of the post: copies of what it sent or received, a refused message only as its notice, its own inbox, the shorts taken; kept by the service, bound in the post's place |
 | `pr_screen.py` | a pull request from outside screened by a program before any seat reads it: fetched under made-up names, searched, read by its hand (or two hands, one on each model) with a planted check whose posts are held, judged by the answer's shape, and the desk or the First Officer told without quoting it |
 | `pr_screen_patterns.py` | the screen's one list of patterns: known forms of an instruction to a reader and of a harmful command |
+| `pool_fence.py` | a disposable ship's private pools: the owned scratch record binding its root, ships, sockets and staged pools, each staged folder holding one approved link to the source credential that a newer renewal is carried into, and the refusal every credential action, usage read, seat home, check and service start asks first |
 | `pricing.py` | a pool's stated rates, and the price saved beside a launch or a model choice |
 | `hand_door.py` | a hand's one order at a time at the door: its order in hand, read as its fresh start reads it; what does not belong to it waits, unread and named on the status line, for the report and the fresh start that carries the next |
 | `hand_transcripts.py` | accounted, closed hand transcripts retained outside the seat's write allowance |

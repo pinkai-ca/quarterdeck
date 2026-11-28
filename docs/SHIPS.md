@@ -34,6 +34,23 @@ Further office seats are yours to declare. Add each seat to `office/ship.toml` w
 
 While no office exists, `qd setup` makes the office first, then goes on to a project ship and its crew unless you stop at the office. An answers file stops at the office unless it holds an answer only a crew needs, such as a ship name, a workspace or a captain.
 
+## A throwaway project
+
+For a recording, a demonstration or a test, raise the office and a crew in a project of their own: a fresh clone in a folder that you own and that no one else can write. Mark that project as a throwaway before its office exists:
+
+```sh
+.venv/bin/qd init --disposable
+.venv/bin/qd setup --answers answers.json
+```
+
+`qd setup --disposable yes`, or `"disposable": "yes"` in the answers file, marks the project in the same way when setup creates the office. Once a project is marked, every later `qd init` and `qd setup` there honors the mark, with no second option. A project that already holds an office or a ship of its own is never marked, and the mark is never taken from a folder's name or a ship's title. The supported way to raise a crew in a throwaway project is `qd setup`. A ship that `qd raise` adds there is not bound to the project, so it is refused like any other unbound ship.
+
+The mark is the folder `.qd-disposable/` at the project's top. The repository ignores this folder. It holds one record, `scratch.json`, and a staged folder for each subscription pool, `.qd-disposable/pools/<ship>/<pool>/`. The record names the project folder, each ship folder of the project and its tmux socket, and each pool's staged folder and its source sign-in. A staged folder holds one link, named as the program names its credential, to the credential file in the sign-in folder you answered, such as `~/.claude/.credentials.json`. The throwaway's declaration names the staged folder as the pool's folder. Setup stages the pools of the office and of the crew ship, and binds each ship, before anything of it starts. Staging reads only folder metadata: the credential itself is never opened or copied.
+
+The throwaway shares your real sign-in, and keeps it renewed. The account is the same account: the throwaway's seats spend your subscription. When a throwaway seat renews its sign-in, the renewal retires the token your real sign-in still holds. So the throwaway's service carries a renewal that is strictly newer than your real credential into that one file, the one the staged link names, and nowhere else. It takes the same lock on your sign-in folder that your own ship takes there. It compares the renewal with your real credential while it holds that lock, and replaces the file in one atomic step. The staged link stays as it is. No other file in your sign-in folder is written, no backup is made, and none of your own seats is touched. An older renewal is never carried. If the lock stays held, or your sign-in folder is no longer the one that was staged, or either credential cannot be judged, nothing is carried. The renewal then stays in the throwaway seat's folder, and the next round tries again. A seat that is torn down carries its renewal first. If the renewal cannot be carried, the seat's folder is kept until it can be. A check's temporary seat is named on the status line while it waits. A renewal that cannot be judged is never thrown away: it stays in its seat's folder. If the link in a staged folder goes missing, or a file or another link takes its place, the throwaway is refused, as described below, and nothing is carried. Its renewals stay in its seats' folders. Use a throwaway briefly.
+
+The throwaway is held to its staged pools at every step, not only when it is made. If the declaration of a ship in the project names any other folder for a subscription pool, or names a link or an alias to one, the ship is refused. So is a staged folder that holds any link but the approved one, and a ship folder that the record does not bind. Its service does not start, or stops acting at its next pass. Its seats are not built, `qd check` refuses, `qd doctor` fails the pool, and no usage is read. Nothing falls back to ordinary behavior. A copy that `qd drill` or the daily live check makes of a ship is staged and bound in the same way, inside its own temporary folder.
+
 ## Ask your desk for a project ship
 
 The desk chooses the kind (`default`, `forum`, `cascade` or `shuttle`) and the office pools for the new ship, then runs `qd raise`. Declare those pools in `office/ship.toml` first. A template's pool takes the office pool of the same name, or the office pool that `--pool` maps the template's pool to, as in this proposal of a shuttle named `mission`:

@@ -130,3 +130,42 @@ def test_install_preparation_failure_removes_the_partial_throwaway(tmp_path, mon
     assert result.retained is None and result.socket is None
     assert not Path(result.place).exists()
     assert not origin.runtime.exists()
+
+
+def test_the_daily_copy_stages_its_pools_and_binds_its_server_before_the_check(tmp_path, monkeypatch):
+    from quarterdeck import pool_fence
+
+    sign_in = tmp_path / 'sign-in'
+    sign_in.mkdir()
+    origin_folder = tmp_path / 'origin'
+    origin_folder.mkdir()
+    (origin_folder / 'ship.toml').write_text(f'''[ship]
+name = "synthetic"
+code = "checkout"
+
+[pools.claude]
+provider = "anthropic"
+config_dir = {json.dumps(str(sign_in))}
+''')
+    origin = load(origin_folder)
+    checked = []
+
+    def run(argv, **kwargs):
+        copied = load(Path(argv[argv.index('--ship') + 1]))
+        parent = copied.folder.parent
+        assert copied.pools['claude'].config_dir == (
+            parent / pool_fence.SCRATCH / pool_fence.POOLS / 'origin' / 'claude'), 'named by its folder in the scratch'
+        assert pool_fence.refusals(copied) == []
+        record = json.loads((parent / pool_fence.SCRATCH / pool_fence.RECORD).read_text())
+        assert record['ships']['origin']['socket'] == '/synthetic/private/socket'
+        checked.append(copied.folder)
+        return SimpleNamespace(returncode=0, stdout='synthetic check', stderr='')
+
+    monkeypatch.setattr(daily_live, 'open_private', lambda parent: SimpleNamespace(
+        socket='/synthetic/private/socket', close=lambda: True, new_session=lambda name: 'bootstrap',
+        kill_session_id=lambda identity: None, run=lambda *args: '80x24\n'))
+    monkeypatch.setattr(daily_live.subprocess, 'run', run)
+    result = daily_live.invoke(origin, 'fake', tmp_path / 'scratch', '/synthetic/qd')
+    assert result.exit_code == 0 and result.retained is None and len(checked) == 1
+    assert not Path(result.place).exists(), 'the scratch and its staged pools leave with the throwaway'
+    assert sorted(p.name for p in sign_in.iterdir()) == [] and load(origin_folder).pools['claude'].config_dir == sign_in

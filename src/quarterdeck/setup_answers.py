@@ -10,14 +10,16 @@ from .ship import ShipError
 
 MAPS = ("payment", "subscription_home", "provider", "key_env", "key_fallback", "endpoint", "model")
 SCALARS = ("programs", "desk", "captain", "engineer", "workspace", "name", "folder",
-           "existing", "check", "start", "wait_for_sign_in", "operator", "office", "accept", "use_defaults")
+           "existing", "check", "start", "wait_for_sign_in", "operator", "office", "accept", "use_defaults",
+           "disposable")
 ROLES = ("desk", "captain", "engineering")
 SEAT_FIELDS = ("name", "harness", "model", "effort", "model_mode", "effort_mode", "pools")
 MISSING = object()
 # What the office alone reads (setup.first_step, setup_proposal.build with desk_only): its two consents, the use of
 # defaults, and the desk's own answers, which a run with a crew carries into the office the same way: the operator, the
 # office's title, the desk's seat (``desk`` is its program) and that program's pool, in the maps keyed by program.
-OFFICE_SCALARS = ("accept", "start", "use_defaults", "operator", "office", "desk")
+OFFICE_SCALARS = ("accept", "start", "use_defaults", "operator", "office", "desk", "disposable")
+CONSENTS = ("accept", "start", "use_defaults", "disposable")  # how a run goes, not what the office declares
 OFFICE_SEATS = ("desk",)
 # Every other answer only a crew reads, so only such an answer asks for a crew. Derived, so a new answer counts for the
 # crew unless the office reads it too.
@@ -35,7 +37,7 @@ def asks_for_crew(answers: dict) -> bool:
 def names_office(answers: dict) -> bool:
     """Whether an answer of the office's own declaration was given, beyond its consents and the use of defaults."""
     seats = answers.get("seats")
-    return (any(answers.get(name) for name in OFFICE_SCALARS if name not in ("accept", "start", "use_defaults"))
+    return (any(answers.get(name) for name in OFFICE_SCALARS if name not in CONSENTS)
             or isinstance(seats, dict) and any(role in OFFICE_SEATS for role in seats)
             or any(answers.get(name) for name in MAPS))
 
@@ -143,7 +145,7 @@ def validate(answers: dict) -> None:
                     raise ShipError(f"answer seats.{role}.pools must be a nonempty ordered list")
             elif not isinstance(value, str) or not value.strip():
                 raise ShipError(f"answer seats.{role}.{name} must be nonempty text")
-    for name in ("accept", "use_defaults", "check", "start", "wait_for_sign_in"):
+    for name in ("accept", "use_defaults", "check", "start", "wait_for_sign_in", "disposable"):
         if name in answers and answers[name] not in ("yes", "no"):
             raise ShipError(f"answer {name}: choose yes or no")
 
@@ -183,7 +185,7 @@ def read_answers(args: argparse.Namespace) -> dict:
     for edit in edits:
         if not isinstance(edit, dict) or set(edit) != {"field", "value"} or not isinstance(edit["field"], str):
             raise ShipError("answer edits must contain exactly field and value")
-        if edit["field"] in ("accept", "check", "start"):
+        if edit["field"] in ("accept", "check", "start", "disposable"):
             raise ShipError(f"answer edits: supply {edit['field']} separately as explicit consent")
         revise(answers, edit["field"], edit["value"])
     if args.ship:
@@ -324,7 +326,7 @@ class Conversation:
             if action in ("stop", "no"):
                 return False
             field, equals, raw = action.partition("=")
-            if not equals or not raw or field in ("accept", "check", "start"):
+            if not equals or not raw or field in ("accept", "check", "start", "disposable"):
                 raise ShipError("summary edit needs a documented FIELD=VALUE, accept, or stop")
             revise(self.answers, field, text_or_json(raw))
             self.suggestions.discard(field)

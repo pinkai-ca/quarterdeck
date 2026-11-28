@@ -177,6 +177,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     from . import setup
     p = verb("init", cmd_init, "create the project's office and bring up its desk alone")
+    p.add_argument("--disposable", action="store_true",
+                   help="mark this new project a throwaway: its subscription pools are staged inside it, and its "
+                        "services never write a live sign-in; later setup there honors the mark")
     from . import raise_ship
     p = verb("raise", cmd_raise, "ask the person, declare a template ship and bring up its crew")
     raise_ship.arguments(p)

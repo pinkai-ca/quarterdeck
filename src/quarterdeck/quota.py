@@ -590,6 +590,9 @@ def strict_ready(service, pool, reader) -> bool:
 def read_usage(service, pool, reader) -> Usage | None:
     """One context for background, live and destination reads; only native clients create it."""
     service.ledger.prepare_usage()  # settle prior intended pacing before another provider attempt
+    from . import pool_fence
+    if (refused := pool_fence.refusal(pool)) is not None:
+        return Usage((), datetime.now(timezone.utc), refused, called=False)
     if not strict_ready(service, pool, reader):
         return None  # not a new attempt: callers must not record or slide its floor
     if (getattr(reader, "sign_in_metadata", None) is not None and pool.kind == "subscription"
