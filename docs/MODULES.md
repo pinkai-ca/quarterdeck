@@ -184,6 +184,7 @@ The modules that the framework table does not list, the module of each part amon
 | `post_reads.py` | the bodies a seat has read whole through `qd thread`: claimed as `thread-reads.json` in its own writable folder only after the thread's complete output, then taken by an unjailed qd (the service's pass, a launch) into a receipt in its trusted folder, dated no later than the take; a receipt settles a read notice without changing any attempt's verdict |
 | `post_retirement.py` | finished delivery evidence moved, unchanged, out of the service's working folders into batches that every reader still resolves |
 | `retirement_gate.py` | a completed retirement sweep may wait; its certificate never permits a move |
+| `post_output.py` | byte and line bounds for post tool output and UTF-8 partitioning at line boundaries |
 | `post_threads.py` | the thread indexes, and a thread read whole for `qd thread` |
 | `operational_notices.py` | read-only status lines from ship-local tools, with bounded data, expiry and writer identity checks |
 | `presentation.py` | published operational text, independent service liveness, stale age and bounded fallback to current facts; never lifecycle, receipt or usage evidence |
