@@ -54,6 +54,8 @@ MAX_LIFE = 8 * 60 * 60
 TIMER_LOCK = "timer.lock"
 TIMER_RECORD = "timer.json"
 TIMER_OUT = "timer.out"
+TIMER_COMMAND = ("import sys; sys.path.insert(0, sys.argv[1]); from quarterdeck import disposable_lease; "
+                 "sys.exit(disposable_lease.main(sys.argv[2]))")
 RECEIPT = "expiry.json"
 POLL = 5.0  # the timer's longest sleep: how soon it sees its root removed
 TIMER_WAIT = 10.0  # how long a gate waits for a new timer to hold its lock before it refuses the start
@@ -289,9 +291,7 @@ def _spawn(root: Path):
     for name in ("QD_SHIP", "QD_DEFAULT_SHIP", "QD_TMUX_SOCKET", "TMUX", "TMUX_PANE"):
         environment.pop(name, None)
     package = str(Path(__file__).resolve().parent.parent)
-    code = ("import sys; sys.path.insert(0, sys.argv[1]); from quarterdeck import disposable_lease; "
-            "sys.exit(disposable_lease.main(sys.argv[2]))")
-    command = [sys.executable, "-I", "-c", code, package, str(root)]
+    command = [sys.executable, "-I", "-c", TIMER_COMMAND, package, str(root)]
     scope, _ = servicectl.scoped(SimpleNamespace(name=f"throwaway-{root.name}"), environment, kind="lifetime")
     out = os.open(_scratch_folder(root) / TIMER_OUT,
                   os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)

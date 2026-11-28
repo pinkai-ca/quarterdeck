@@ -1,155 +1,208 @@
-"""qd ls reads only the selected ship's running sessions on a private tmux server."""
+"""The machine inventory through the CLI and an owned disposable ship on the fake harness."""
 
 import json
-from datetime import datetime, timezone
-from pathlib import Path
-from subprocess import CompletedProcess
+import os
+import subprocess
+import sys
 
 import pytest
 
-from quarterdeck import cli, ship, standing, tmux as transport
+from quarterdeck import cli, disposable_lease, install, inventory_processes, pool_fence, scratch_teardown
+from quarterdeck import servicectl, ship, ship_inventory, standing
+from quarterdeck.tmux import Tmux
 
-from .waiting import attached_client
+from .test_upgrade_resources import RESOURCE_ROOTS, archive, environment, install as install_package
+from .waiting import wait_for
 
 
 @pytest.fixture(autouse=True)
 def unseated(monkeypatch):
-    for name in ("QD_SHIP", "QD_SEAT", "QD_TMUX_SOCKET", cli.HANDED):
+    for name in ('QD_SHIP', 'QD_SEAT', 'QD_TMUX_SOCKET', cli.HANDED):
         monkeypatch.delenv(name, raising=False)
 
 
-def read(capsys, *args, status=0):
+def read(capsys, *args):
     code = cli.main(list(args))
     out, err = capsys.readouterr()
-    assert code == status, err or out
-    if status == 0:
-        assert not err
-    return out, err
+    assert code == 0, err or out
+    assert not err
+    return out
 
 
-def test_lists_running_declared_sessions_with_creation_and_attachment(drydock, tmux, monkeypatch, capsys):
-    monkeypatch.setenv("QD_TMUX_SOCKET", tmux.socket)
-    declaration = drydock / "ship.toml"
-    text = ship.edit(declaration.read_text(), "sessions.crew", "title", "Bridge")
-    declaration.write_text(ship.edit(text, "seats.worker-1", "up", False))
-    bridge = tmux.new_session("Bridge")
-    office = tmux.new_session("Office")
-    tmux.new_session("Bridge Annex")
-
-    def created(session):
-        timestamp = int(tmux.run("display-message", "-p", "-t", session.id, "#{session_created}"))
-        return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
-
-    bridge_created, office_created = created(bridge), created(office)
-
-    def bridge_attachment_is_listed():
-        rows = tmux.run("list-sessions", "-F", "#{session_id}\t#{session_name}\t#{session_attached}")
-        return f"{bridge.id}\tBridge\t1" in rows.splitlines()
-
-    event = f"one attached client for Bridge ({bridge.id}) in list-sessions"
-    with attached_client(tmux.attach_command("Bridge"), bridge_attachment_is_listed, event=event):
-        text, _ = read(capsys, "--ship", str(drydock), "ls")
-        assert text.splitlines() == [
-            f"bridge (Bridge) · 2 declared seats · created {bridge_created} · attached",
-            f"office (Office) · 1 declared seat · created {office_created} · detached",
-        ]
-        result, _ = read(capsys, "--ship", str(drydock), "ls", "--json")
-        assert json.loads(result) == {
-            "ship": "drydock",
-            "server_running": True,
-            "seat_count_basis": "declared",
-            "sessions": [
-                {"name": "bridge", "title": "Bridge", "seat_count": 2, "created_at": bridge_created, "attached": True},
-                {"name": "office", "title": "Office", "seat_count": 1, "created_at": office_created, "attached": False},
-            ],
-        }
-    assert not (drydock / "runtime").exists()
+def forbidden(*args, **kwargs):
+    pytest.fail('inventory tried to select or hand off to a ship')
 
 
-def test_lists_the_default_ship_and_an_explicit_selection(drydock, tmux, monkeypatch, capsys):
-    monkeypatch.setenv("QD_TMUX_SOCKET", tmux.socket)
-    monkeypatch.setattr(standing, "PROJECT_DIR", drydock.parents[1])
-    default = drydock.with_name("endeavour")
-    default.mkdir()
-    text = (drydock / "ship.toml").read_text()
-    text = ship.edit(text, "ship", "name", "Endeavour")
-    (default / "ship.toml").write_text(ship.edit(text, "sessions.bridge", "title", "Endeavour Bridge"))
-    (drydock.parent / ship.MARK).write_text("endeavour\n")
-    tmux.new_session("Bridge")
-    tmux.new_session("Endeavour Bridge")
+def test_installed_copy_and_seat_use_the_same_machine_inventory(drydock, tmp_path, monkeypatch, capsys):
+    other = drydock.with_name('other')
+    other.mkdir()
+    (other / 'ship.toml').write_text('[ship]\nname = "other"\n')
+    project = drydock.parents[1]
+    (project / 'ships' / ship.MARK).write_text('other\n')
+    external = tmp_path / 'elsewhere' / 'live'
+    external.mkdir(parents=True)
+    (external / 'ship.toml').write_text('[ship]\nname = "live"\n')
+    worker = inventory_processes.Process(73, 72, 1, 73, 73, seat=(external, 'fake'))
+    missing = tmp_path / 'removed-project' / 'ships' / 'legacy'
+    orphan = inventory_processes.Process(99, 98, 1, 99, 99, command=('service', missing))
+    monkeypatch.setattr(inventory_processes, 'processes', lambda *args: iter((worker, orphan)))
+    monkeypatch.setattr(inventory_processes, 'listeners', lambda *args: {})
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: None)
+    monkeypatch.setattr(sys, 'prefix', str(drydock / 'runtime/venv'))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(install, 'handoff', forbidden)
+    monkeypatch.setattr(ship, 'find', forbidden)
+    monkeypatch.setattr(Tmux, 'for_ship', forbidden)
 
-    out, _ = read(capsys, "ls")
-    assert out.startswith("bridge (Endeavour Bridge) ")
-    assert out.rstrip().endswith("(default ship: endeavour)")
-    out, _ = read(capsys, "--json", "ls")
-    assert json.loads(out)["default_ship"] == "endeavour"
-    out, _ = read(capsys, "--ship", str(drydock), "--json", "ls")
-    result = json.loads(out)
-    assert "default_ship" not in result
-    assert result["ship"] == "drydock"
-    assert [row["title"] for row in result["sessions"]] == ["Bridge"]
-    monkeypatch.setenv("QD_SHIP", str(drydock))
-    out, _ = read(capsys, "ls", "--json")
-    assert json.loads(out) == result
-
-
-def test_legacy_listing_requires_an_exact_declared_title_and_its_ship(drydock, tmux, monkeypatch, capsys):
-    monkeypatch.setattr(transport, "_default_sockets", lambda: [Path(tmux.socket)])
-    tmux.new_session("Bridge", env={"QD_SHIP": str(drydock)})
-    tmux.new_session("Bridge Annex", env={"QD_SHIP": str(drydock)})
-    tmux.new_session("Crew", env={"QD_SHIP": str(drydock.with_name("other"))})
-    tmux.new_session("Office")
-
-    out, _ = read(capsys, "--ship", str(drydock), "ls", "--json")
-    assert [row["title"] for row in json.loads(out)["sessions"]] == ["Bridge"]
-
-
-def test_an_absent_server_has_an_empty_reading_and_is_never_started(drydock, tmux, monkeypatch, capsys):
-    monkeypatch.setenv("QD_TMUX_SOCKET", tmux.socket)
-    out, _ = read(capsys, "--ship", str(drydock), "ls")
-    assert out == "drydock: no tmux server is running\n"
-    out, _ = read(capsys, "--ship", str(drydock), "ls", "--json")
-    assert json.loads(out) == {
-        "ship": "drydock", "server_running": False, "seat_count_basis": "declared", "sessions": [],
-    }
-    assert not Path(tmux.socket).exists()
-    assert not (drydock / "runtime").exists()
+    plain = json.loads(read(capsys, '--json', 'ls'))
+    assert plain['project'] == str(project) and plain['selected'] == str(other)
+    assert [(row['name'], row['state']) for row in plain['ships']] == [
+        ('live', 'running'), ('legacy', 'orphan'), ('drydock', 'down'), ('other', 'down')]
+    assert any(line.startswith(f'legacy · orphan · {missing} · service running')
+               and 'service pid 99' in line for line in read(capsys, 'ls').splitlines())
+    monkeypatch.setenv('QD_SHIP', str(drydock))
+    monkeypatch.setenv('QD_SEAT', 'captain')
+    monkeypatch.setenv('QD_TMUX_SOCKET', '/unused/elsewhere')
+    seated = json.loads(read(capsys, 'ls', '--json'))
+    assert seated == {**plain, 'selected': str(drydock)}
+    selected = json.loads(read(capsys, '--ship', str(other), 'ls', '--json'))
+    assert selected == plain
+    assert 'other · down · ' + str(other) + ' · selected' in read(capsys, '--ship', str(other), 'ls')
 
 
-def test_a_running_server_without_matching_sessions_is_distinct(drydock, tmux, monkeypatch, capsys):
-    monkeypatch.setenv("QD_TMUX_SOCKET", tmux.socket)
-    tmux.new_session("Unrelated")
-    out, _ = read(capsys, "--ship", str(drydock), "ls")
-    assert out == "drydock: no declared sessions are running\n"
-    tmux.kill_session("Unrelated")
-    out, _ = read(capsys, "--ship", str(drydock), "ls", "--json")
-    result = json.loads(out)
-    assert result["server_running"] is True and result["sessions"] == []
+def test_plain_shell_outside_a_checkout_uses_its_installed_copy_project(drydock, tmp_path):
+    source = tmp_path / 'source'
+    archive('HEAD', source, RESOURCE_ROOTS)
+    python = environment(drydock / 'runtime/venv')
+    install_package(python, source)
+    project = drydock.parents[1]
+    selected = drydock.with_name('selected')
+    selected.mkdir()
+    (selected / 'ship.toml').write_text('[ship]\nname = "selected"\n')
+    (drydock.parent / ship.MARK).write_text('selected\n')
+
+    # Use the installed import and real sys.prefix while admitting no host processes to the fixture.
+    check = (
+        'from quarterdeck import cli, inventory_processes as process, standing; '
+        'assert standing.checkout_dir() is None; '
+        'process.processes = lambda *args: iter(()); '
+        'process.listeners = lambda *args: {}; '
+        'raise SystemExit(cli.main(["ls", "--json"]))'
+    )
+    child = subprocess.run([python, '-I', '-c', check], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert child.returncode == 0, child.stderr
+    data = json.loads(child.stdout)
+    assert data['project'] == str(project) and data['selected'] == str(selected)
+    assert [(row['name'], row['state']) for row in data['ships']] == [('drydock', 'down'), ('selected', 'down')]
 
 
-def test_a_legacy_probe_error_is_distinct_from_no_server(drydock, tmux, monkeypatch, capsys):
-    tmux.new_session("Bridge", env={"QD_SHIP": str(drydock)})
-    monkeypatch.setattr(transport, "_default_sockets", lambda: [Path(tmux.socket)])
-    run = transport.subprocess.run
+def test_no_default_is_required_even_when_the_mark_is_unreadable(drydock, tmp_path, monkeypatch, capsys):
+    (drydock.parent / ship.MARK).write_text('broken\nmark\n')
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: drydock.parents[1])
+    monkeypatch.setattr(inventory_processes, 'processes', lambda *args: iter(()))
+    monkeypatch.setattr(inventory_processes, 'listeners', lambda *args: {})
+    assert json.loads(read(capsys, 'ls', '--json'))['selected'] is None
+    missing = tmp_path / 'missing'
+    selected = json.loads(read(capsys, '--ship', str(missing), 'ls', '--json'))
+    assert selected['selected'] == str(missing)
+    broken, = [row for row in selected['ships'] if row['folder'] == str(missing)]
+    assert broken['state'] == 'broken' and broken['problem'] == 'missing'
+    assert (f'missing · broken · {missing} · selected · service unavailable'
+            in read(capsys, '--ship', str(missing), 'ls'))
+    with pytest.raises(SystemExit) as help_exit:
+        cli.main(['ls', '--help'])
+    assert help_exit.value.code == 0
+    assert 'outside the inventory' in ' '.join(capsys.readouterr().out.split())
 
-    def fail_listing(argv, *args, **kwargs):
-        if argv[:6] == ["tmux", "-u", "-S", tmux.socket, "-N", "list-sessions"]:
-            return CompletedProcess(argv, 1, "", f"error connecting to {tmux.socket} (Permission denied)")
-        return run(argv, *args, **kwargs)
 
-    monkeypatch.setattr(transport.subprocess, "run", fail_listing)
-    out, err = read(capsys, "--ship", str(drydock), "ls", "--json", status=2)
-    assert out == ""
-    assert err.startswith("qd: tmux list-sessions: error connecting")
-    assert "Permission denied" in err
+def test_owned_disposable_before_up_and_down_then_cleanup(drydock, tmux, monkeypatch, capsys):
+    project = drydock.parents[1]
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: project)
+    monkeypatch.setenv('QD_SHIP', str(drydock))
+    monkeypatch.setenv('QD_TMUX_SOCKET', tmux.socket)
+    monkeypatch.setattr(disposable_lease, 'spawn', disposable_lease._spawn)
+    pool_fence.mark(project)
+    pool_fence.stage_copy(project, drydock, drydock, socket=tmux.socket)
+    declared = ship.load(drydock)
+    pids = set()
 
+    def owned_processes(proc, uid, excluded):
+        for pid in sorted(pids):
+            try:
+                item = inventory_processes._process(proc / str(pid), uid, excluded)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if item is not None:
+                yield item
 
-@pytest.mark.parametrize("args, expected", [
-    (("--help",), "list running tmux sessions of the selected ship"),
-    (("ls", "--help"), "--json"),
-])
-def test_help_describes_the_command_without_a_ship(capsys, args, expected):
-    with pytest.raises(SystemExit) as exit_:
-        cli.main(list(args))
-    assert exit_.value.code == 0
-    assert expected in capsys.readouterr().out
+    monkeypatch.setattr(inventory_processes, 'processes', owned_processes)
+
+    def snapshot():
+        data = json.loads(read(capsys, 'ls', '--json'))
+        row, = data['ships']
+        assert row['folder'] == str(drydock) and data['selected'] == str(drydock)
+        return row, data['timers']
+
+    before, timers = snapshot()
+    assert before['state'] == 'down'
+    assert before['declared_seats'] == 3 and before['running_seats'] == before['sessions'] == 0
+    assert before['service_state'] == before['server_state'] == 'down' and before['session_names'] == []
+    assert before['down_seats'] == ['captain', 'desk', 'worker-1']
+    assert before['disposable'] == {'status': 'unarmed', 'age_seconds': None, 'expires_at': None}
+    assert not timers
+
+    timer = None
+    try:
+        tmux.new_session('Synthetic bootstrap')
+        tmux.kill_session('Synthetic bootstrap')
+        read(capsys, 'up')
+        runtime = declared.runtime
+        service_pid = servicectl.holder(runtime)
+        server_pid = tmux.server_pid()
+        record = project / pool_fence.SCRATCH / disposable_lease.TIMER_RECORD
+        assert wait_for(record.is_file), 'the owned timer published its identity'
+        timer_record = json.loads(record.read_text())
+        timer = timer_record['pid'], timer_record['start']
+        seat_pids = {pane.pid for pane in tmux.panes() if not pane.dead}
+        assert service_pid and server_pid and len(seat_pids) == 3
+        pids.update({service_pid, server_pid, timer[0], *seat_pids})
+        up, timers = snapshot()
+        assert up['state'] == 'running'
+        assert up['root_identity'] == before['root_identity']
+        assert up['declared_seats'] == up['running_seats'] == up['sessions'] == 3
+        assert up['service_state'] == up['server_state'] == 'running'
+        assert up['session_names'] == ['Bridge', 'Crew', 'Office'] and up['down_seats'] == []
+        human = read(capsys, 'ls')
+        assert '3 of 3 seats up · 3 sessions (Bridge, Crew, Office)' in human
+        assert ' · down:' not in human
+        assert not up['detached_seats'] and not up['unresolved_seat_trees']
+        assert {row['pane_pid'] for row in up['seats']} == seat_pids
+        assert all(row['pane_id'].startswith('%') and row['server_pid'] == server_pid for row in up['seats'])
+        assert up['disposable']['status'] == 'active' and up['disposable']['age_seconds'] >= 0
+        assert up['disposable']['expires_at'] is not None
+        assert {row['name'] for row in up['seats']} == {'captain', 'desk', 'worker-1'}
+        assert {row['pid'] for row in up['seats']} == seat_pids
+        assert [row['pid'] for row in up['services']] == [service_pid]
+        assert [row['pid'] for row in up['servers']] == [server_pid]
+        assert len(timers) == 1 and timers[0]['pid'] == timer[0] and timers[0]['deadline'] > 0
+
+        read(capsys, 'down')
+        assert tmux.close()
+        down, timers = snapshot()
+        lease = down.pop('disposable')
+        assert {**down, 'disposable': before['disposable']} == before
+        assert lease['status'] == 'active' and lease['expires_at'] == up['disposable']['expires_at']
+        assert lease['age_seconds'] >= 0
+        assert len(timers) == 1 and timers[0]['pid'] == timer[0]
+        pids.remove(timer[0])
+        without_timer, timers = snapshot()
+        assert not timers and without_timer['disposable']['expires_at'] == lease['expires_at']
+    finally:
+        if servicectl.holder(declared.runtime) is not None:
+            servicectl.stop(declared.runtime)
+        tmux.close()
+        _, hold = scratch_teardown.remove(project)
+        assert hold is None and not project.exists()
+        if timer is not None:
+            pid, start = timer
+            assert wait_for(lambda: servicectl.process_start(pid) != start), 'the owned lifetime timer observed removal'

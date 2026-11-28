@@ -2,6 +2,12 @@
 
 A ship is a group of AI agents, with the group's orders and records: a folder under `ships/`, in the Quarterdeck folder you cloned, or `office/`, beside `ships/`, for your office. Each ship has its own service, runtime and tmux server. Each agent runs in a harness, a terminal coding program such as Claude Code or Codex. [The parts of Quarterdeck](PARTS.md) explains the other words.
 
+## List ships on this machine
+
+`qd ls` lists this user's running Quarterdeck ships, then down declarations under the selected project's `ships/`. It also shows identifiable orphans and disposable lifetime timers. `--ship <folder>` selects a row and its project. A seat selects its own ship, and a plain shell selects the project default when available. The other running ships stay visible. An unreadable or missing selection gets a broken row.
+
+The inventory reads process identity, Quarterdeck scopes, the exact service and timer command forms, private socket ownership, declared names and the `QD_SHIP` and `QD_SEAT` process markers. Its pane reading is limited to identity metadata from the proved socket. Seat records and terminal contents stay outside the reading. A process with no Quarterdeck scope, arguments, socket or pair of seat markers is outside the inventory. Running rows show service and server state, named down seats and sessions, and any detached process counts. An up seat needs a matching declaration and proved live pane. A down declaration shows its folder, seat count and any retired-seat names. Bound disposable ships also show their lease status, age and expiry. The lease is visible even when its timer cannot be read.
+
 ## Ships to start from
 
 - [`ships/office/`](../ships/office/README.md), the person's working office for the fleet: one desk initially, and any additional office seats the person declares. It has `kind = "office"`, no captain or crew, and no project workspace requirement. Creating an office does not move any seat or message from an existing ship.

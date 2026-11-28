@@ -524,6 +524,12 @@ def _from_text(text: str, folder: Path) -> Ship:
     data, place = toml_table(text)
     if data is None:
         raise ShipError(f"{folder / 'ship.toml'}: not valid TOML at {place}")
+    return _from_table(data, folder)
+
+
+def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship:
+    """Parse a declaration. Metadata readers can keep its paths lexical."""
+    path_at = _path if resolve_paths else _declared_path
     head = data.get("ship", {})
     from .copy_state import code_mode
     try:
@@ -535,13 +541,13 @@ def _from_text(text: str, folder: Path) -> Ship:
         name: _session(name, table, head.get("name", folder.name))
         for name, table in data.get("sessions", {}).items()
     }
-    seats = {name: _seat(name, table, folder) for name, table in data.get("seats", {}).items()}
+    seats = {name: _seat(name, table, folder, path_at=path_at) for name, table in data.get("seats", {}).items()}
     groups = {name: _group(name, table) for name, table in data.get('groups', {}).items()}
     return Ship(
         folder=folder,
         name=head.get("name", folder.name),
         operator=head.get("operator", "operator"),
-        workspace=_path(head.get("workspace", "."), folder),
+        workspace=path_at(head.get("workspace", "."), folder),
         declared_workspace=_declared_path(head.get("workspace", "."), folder),
         pools=pools,
         sessions=sessions,
@@ -726,7 +732,7 @@ def _pool(name: str, table: dict, folder: Path | None = None) -> Pool:
     )
 
 
-def _seat(name: str, table: dict, folder: Path) -> SeatSpec:
+def _seat(name: str, table: dict, folder: Path, *, path_at=None) -> SeatSpec:
     if "sandbox" in table and type(table["sandbox"]) is not bool:
         raise ShipError(f"seat {name}: sandbox must be true or false (a TOML boolean)")
     pool = table.get("pool", [])
@@ -767,7 +773,7 @@ def _seat(name: str, table: dict, folder: Path) -> SeatSpec:
         model=table.get("model"),
         effort=table.get("effort"),
         persona=table.get("persona"),
-        cwd=_path(table["cwd"], folder) if "cwd" in table else None,
+        cwd=(path_at or _path)(table["cwd"], folder) if "cwd" in table else None,
         declared_cwd=_declared_path(table["cwd"], folder) if "cwd" in table else None,
         up=bool(table.get("up", True)),
         fresh=table.get("fresh"),
@@ -796,7 +802,8 @@ def _declared_path(value: str, folder: Path) -> Path:
     return Path(os.path.normpath(path if path.is_absolute() else folder / path))
 
 
-def _validate(ship: Ship) -> None:
+def _validate(ship: Ship, *, read_homes: bool = True) -> None:
+    """Validate the declaration and, for launch callers, the files that supply its defaults."""
     from . import harness as harnesses  # the adapters import this module, so it is imported here, not above
     from .harness.capabilities import validate_mode, validate_selection
 
@@ -920,7 +927,8 @@ def _validate(ship: Ship) -> None:
             harness = harnesses.get(selected.harness)
             try:
                 validate_selection(selected, harness)
-                harness.check_defaults(selected, ship.folder / 'homes' / harness.name)
+                home = ship.folder / 'homes' / harness.name if read_homes else None
+                harness.check_defaults(selected, home)
             except ShipError as error:
                 raise ShipError(f"pool {pool}: {error}") from None
             if reason := keyfile.accepts(harness, ship.pools[pool], selected):

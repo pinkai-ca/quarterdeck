@@ -214,7 +214,7 @@ Bring the crew up, and down:
 
 ```sh
 qd up      # start the service and the agents, each resuming its conversation if it has one
-qd ls      # list the ship's running sessions, with a count of declared seats in each
+qd ls      # list running ships and the current project's down declarations
 qd attach  # open the crew in this terminal; qd --ship <office folder> attach opens your office
 qd down    # end every agent and the service; qd down captain ends one
 qd init    # bring your office's desk up again; qd up and qd down act on the crew's ship

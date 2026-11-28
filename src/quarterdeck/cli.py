@@ -14,7 +14,6 @@ import shlex
 import signal
 import sqlite3
 import sys
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +56,7 @@ def _main(argv: list[str] | None) -> int:
         parser.print_help()
         return 0
     argv = choose_default(args, argv)
-    runs_itself = (args.run in (cmd_upgrade, cmd_service, cmd_setup, cmd_init, cmd_raise, cmd_default)
+    runs_itself = (args.run in (cmd_upgrade, cmd_service, cmd_setup, cmd_init, cmd_raise, cmd_default, cmd_ls)
                    and not (args.run is cmd_service and (getattr(args, 'settle_barrier', False)
                             or getattr(args, 'settle_delivery', False))))  # an act, not the service
     if not runs_itself and not (args.run is cmd_controls and getattr(args, "harness", None)):
@@ -121,7 +120,7 @@ def needs_ship(args: argparse.Namespace) -> bool:
     """Verbs that act on no ship, or on the practice ship when none is named, never take the default."""
     if args.run is cmd_upgrade and getattr(args, 'all_ships', False):
         return False
-    return (args.run not in (cmd_laws, cmd_drill, cmd_default, cmd_setup, cmd_init, cmd_raise)
+    return (args.run not in (cmd_laws, cmd_drill, cmd_default, cmd_setup, cmd_init, cmd_raise, cmd_ls)
             and not (args.run is cmd_controls and getattr(args, 'harness', None)))
 
 
@@ -313,7 +312,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fit", action="store_true", help="fit every followed seat's window to its strip on a framework-created throwaway ship")
     p.epilog = ("Follow crops live windows in the display. On throwaway ships it temporarily narrows crew windows. "
                 "Press q or Ctrl-C to quit.")
-    p = verb("ls", cmd_ls, "list running tmux sessions of the selected ship, counting declared seats")
+    p = verb("ls", cmd_ls, "list running and declared ships on this machine")
+    p.epilog = ("Use --ship to select a row and its project. A process with no qd scope, no qd service or "
+                "lifetime argument, no qd socket and no pair of QD_SHIP and QD_SEAT markers is outside the inventory.")
     p = verb("status", cmd_status, "every seat on one screen, then the open orders")
     status_view = p.add_mutually_exclusive_group()
     status_view.add_argument("--line", action="store_true", help="published operational alerts; stale or unavailable readings are marked")
@@ -631,33 +632,9 @@ def cmd_attach(args: argparse.Namespace) -> None:
 
 
 def cmd_ls(args: argparse.Namespace) -> Reading:
-    ship = load_ship(args)
-    names = {}
-    for session in ship.sessions.values():
-        names.setdefault(session.title, session.name)  # attach also takes the first declaration of an exact title
-    try:
-        tmux = Tmux.for_ship(ship, strict=True)
-        details = tmux.session_details(names.keys(), owner=str(ship.folder) if tmux.legacy else None)
-    except (OSError, UnicodeError) as error:
-        raise TmuxError(f"cannot read tmux sessions for {ship.name}: {error}") from None
-    counts = Counter(ship.session_of(seat).title for seat in ship.seats.values())
-    sessions = []
-    for title, name in names.items():
-        if (detail := (details or {}).get(title)) is not None:
-            sessions.append(dict(name=name, title=title, seat_count=counts[title],
-                                 created_at=detail.created_at, attached=detail.attached))
-    return Reading(dict(ship=ship.name, server_running=details is not None, seat_count_basis="declared",
-                        sessions=sessions), render_sessions)
+    from . import ship_inventory
 
-
-def render_sessions(data: dict) -> list[str]:
-    if not data["server_running"]:
-        return [f"{data['ship']}: no tmux server is running"]
-    if not data["sessions"]:
-        return [f"{data['ship']}: no declared sessions are running"]
-    return [f"{row['name']} ({row['title']}) · {row['seat_count']} declared "
-            f"{'seat' if row['seat_count'] == 1 else 'seats'} · created {row['created_at'].isoformat()} · "
-            f"{'attached' if row['attached'] else 'detached'}" for row in data["sessions"]]
+    return ship_inventory.reading(args.ship, os.environ.get('QD_SHIP'))
 
 
 def cmd_restart(args: argparse.Namespace) -> str:
