@@ -6,6 +6,7 @@ import pytest
 
 from quarterdeck import carriage_plan as cp, doctor, ship
 from quarterdeck.drill import Check
+from quarterdeck.post_output import TOOL_OUTPUT
 from quarterdeck.post_threads import IndexRow
 
 
@@ -71,6 +72,19 @@ def test_many_threads_form_complete_bounded_index_pages():
     assert {entry['id'] for entry in actual} == {entry.id for entry in rows}
     assert len(actual) == 150
     assert len([name for name in result.files if name.startswith('threads-')]) > 2
+
+
+def test_carried_index_pages_fit_the_tool_even_with_a_large_ship_budget():
+    rows = [row(f'order-item-{n:04}', subject='Synthetic é 🦉') for n in range(400)]
+    ids = tuple(f'rep-20261128-1500-reader-{n:06x}' for n in range(300))
+    rows[0] = row(rows[0].id, active=ids)
+    result = plan(rows, limit=100_000)
+    assert all(TOOL_OUTPUT.fits(text.encode('utf-8')) for text in result.files.values())
+    entries = index_rows(result)
+    assert [entry['id'] for entry in entries] == [entry.id for entry in rows]
+    assert entries[0]['active']['count'] == len(ids)
+    assert f'cat -- {result.index_path}' in result.opening
+    assert 'run each qd > next command in order' in result.opening
 
 
 def test_small_handoff_is_full_and_first_before_the_index():

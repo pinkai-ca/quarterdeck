@@ -388,6 +388,10 @@ def build_parser() -> argparse.ArgumentParser:
     speed.add_argument("--interrupt", action="store_const", const="interrupt", dest="speed", help="interrupt the turn, then deliver")
     p = verb("thread", cmd_thread, "print a thread in order, as far as this seat sent or received it")
     p.add_argument("message", help="a full or short message id")
+    thread_output = p.add_mutually_exclusive_group()
+    thread_output.add_argument("--part", type=int, help="print one numbered text part, starting at 1")
+    thread_output.add_argument("--whole", action="store_true", help="print the complete text in one result")
+    p.add_argument("--snapshot", help="require the same thread content as the preceding part")
     p = verb("inbox", cmd_inbox, "print a seat's inbox, or wait for what arrives next")
     p.add_argument("seat", nargs="?", help="default: this seat")
     inbox_mode = p.add_mutually_exclusive_group()
@@ -1513,13 +1517,26 @@ def cmd_thread(args: argparse.Namespace) -> Reading:
 
     ship = load_ship(args)
     reader = this_seat(ship, None, operator_too=True)
+    local_reader = os.environ.get('QD_SEAT') == reader and reader in ship.seats
+    if (args.json and args.part is not None) or (args.snapshot is not None and args.part is None):
+        raise ShipError('--part is for text output and --snapshot requires --part')
     thread = post_threads.whole(post.Store(ship.runtime), args.message, reader)
+    part = None
+    if not args.json and not args.whole and (local_reader or args.part is not None):
+        command = ['qd', '--ship', str(ship.folder), 'thread', thread.requested]
+        part = post_threads.read_part(thread, command, number=args.part, snapshot=args.snapshot,
+                                      ship_name=ship.folder.name)
     args.after_emit = None
-    if os.environ.get('QD_SEAT') == reader and reader in ship.seats and thread.readable:
+    if local_reader and thread.readable:
         def received():
             shipmod.fence(ship)
-            post_reads.record(ship.runtime, reader, thread.readable)
+            if part is None:
+                post_reads.record(ship.runtime, reader, thread.readable)
+            else:
+                post_reads.record_part(ship.runtime, reader, part.snapshot, part.number, part.total, thread.readable)
         args.after_emit = received  # only main's complete output and flush authorize this receipt
+    if part is not None:
+        return Reading(part, lambda result: result.text)
     return Reading(thread, post_threads.render)
 
 

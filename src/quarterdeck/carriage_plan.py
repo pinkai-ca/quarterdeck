@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import tempfile
 import unicodedata
@@ -14,6 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from . import durable
+from .post_output import TOOL_OUTPUT
 from .post_threads import IndexRow
 
 
@@ -59,11 +61,12 @@ def build(rows: tuple[IndexRow, ...], *, handoff: str, header: str, directory: P
     if not rows and not handoff and not history:
         return Plan(None, {}, directory, limit)  # an empty index adds no model turn; the native brief still loads
     budget = min(limit, inline_limit)
+    page_limit = min(limit, TOOL_OUTPUT.bytes)
     files: dict[str, str] = {}
     serial = 0
 
     def put(name: str, text: str) -> str:
-        if size(text) > limit:
+        if size(text) > page_limit:
             raise ImpossibleBudget('carry_bytes cannot hold a minimal index entry')
         files[name] = text
         return str(directory / name)
@@ -78,9 +81,9 @@ def build(rows: tuple[IndexRow, ...], *, handoff: str, header: str, directory: P
             packed, page, used = [], [], 0
             for first, last, line in level:
                 amount = size(line)
-                if amount > limit:
+                if amount > page_limit:
                     raise ImpossibleBudget('carry_bytes cannot hold a minimal index entry')
-                if page and used + amount > limit:
+                if page and (used + amount > page_limit or len(page) == TOOL_OUTPUT.lines):
                     packed.append(page)
                     page, used = [], 0
                 page.append((first, last, line))
@@ -123,7 +126,7 @@ def build(rows: tuple[IndexRow, ...], *, handoff: str, header: str, directory: P
             data['subject'] = prefix + '...'
             data['subject_truncated'] = True
         line = _line(data)
-        if size(line) > limit:
+        if size(line) > page_limit:
             # The one thread line still names every long id list through bounded pages.
             for key in ('amendments', 'active', 'awaiting', 'withheld', 'settled'):
                 values = data.get(key, ())
@@ -132,23 +135,27 @@ def build(rows: tuple[IndexRow, ...], *, handoff: str, header: str, directory: P
                                   for n, value in enumerate(values)], key)
                     data[key] = {'count': len(values), 'index': path}
             line = _line(data)
-        if size(line) > limit:
+        if size(line) > page_limit:
             raise ImpossibleBudget('carry_bytes cannot hold a minimal thread-index entry')
         lines.append((row.id, line))
 
     instructions = (f'qd > open threads: {len(rows)}; carry_bytes={limit} (policy bound)\n'
                     'qd > before acting on any message, run qd thread ID and read that thread whole. '
+                    'For numbered parts, run each qd > next command in order. '
                     'Sent, awaiting threads hold no duty. Every message stays a file.\n')
     inline_handoff = f'qd > your handoff, in full; read it first\n{handoff}\n' if handoff else ''
     prefix = header + '\n' + (history + '\n' if history else '')
     ending = idle + '\n' if idle and not rows else ''  # nothing open: the opening ends by saying so, plainly (a hand's)
-    inline = prefix + inline_handoff + instructions + ''.join(line for _, line in lines) + ending
-    if not force_files and not files and size(inline) <= budget:
+    entries = ''.join(line for _, line in lines)
+    inline = prefix + inline_handoff + instructions + entries + ending
+    if not force_files and not files and size(inline) <= budget and TOOL_OUTPUT.fits(entries.encode('utf-8')):
         return Plan(inline, {}, directory, limit)
 
     root = pages(sorted(lines), 'threads')
     files['index.txt'] = files.pop(Path(root).name)
-    index_account = instructions + f'qd > thread index: {directory / "index.txt"}; follow bounded pages by id as needed\n'
+    index_command = shlex.join(['cat', '--', str(directory / 'index.txt')])
+    index_account = (instructions + f'qd > thread index: {index_command}\n'
+                     'qd > for each path or index field, run cat -- with that path, one page at a time in order.\n')
     opening = prefix + inline_handoff + index_account
     if handoff and (force_files or size(opening) > budget):
         files['handoff.txt'] = handoff

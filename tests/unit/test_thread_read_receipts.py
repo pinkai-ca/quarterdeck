@@ -3,12 +3,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 import json
+import re
+import shlex
 import sys
 from types import SimpleNamespace
 
 import pytest
 
 from quarterdeck import cli, post, post_reads, post_threads, ship as shipmod, trusted_files
+from quarterdeck.post_output import TOOL_OUTPUT
 from quarterdeck.seat import Seat
 from quarterdeck.ship import ShipError
 
@@ -54,6 +57,75 @@ def rows(world):
 
 def command(world, reference, *, json_output=False):
     return cli.main(['--ship', str(world.ship.folder), *(['--json'] if json_output else []), 'thread', reference])
+
+
+def tool_part(capsys):
+    raw = capsys.readouterr().out.encode('utf-8')
+    assert TOOL_OUTPUT.fits(raw), 'bound includes headings, next command, and emitted newline'
+    head, _, rest = raw.partition(b'\n')
+    part, total, size = map(int, re.search(rb'part (\d+)/(\d+) .*? (\d+) UTF-8 payload bytes', head).groups())
+    next_command = None
+    if part < total:
+        next_line, _, rest = rest.partition(b'\n')
+        next_command = shlex.split(next_line.decode().removeprefix('qd > next: '))[1:]
+    assert rest[size:] == f'\nqd > end of part {part}/{total}\n'.encode()
+    return part, total, rest[:size], next_command
+
+
+def test_numbered_cli_parts_reproduce_whole_output_and_receipt_only_after_completion(world, capsys):
+    order, _ = indexed(world, 'order')
+    book = 'Ordinary short line with trailing spaces  \n' * 90 + 'é🦉' * 1900 + '\n\tEnding  \n'
+    response = world.store.new('answer', post.SHIP, 'builder', book, re=order.id)
+    foreign = world.store.new('answer', post.SHIP, 'peer', 'A separate reader’s synthetic words.', re=order.id)
+    assert command(world, response.id) == 0
+    first = tool_part(capsys)
+    assert first[0] == 1 and first[1] > 2
+    assert order.id.encode() in first[2]
+    assert response.id not in post_reads.claimed(world.ship.runtime, 'builder')
+    payloads = []
+    current = first
+    for number in range(1, first[1] + 1):
+        part, total, payload, next_command = current
+        assert (part, total) == (number, first[1])
+        assert payload.decode('utf-8').encode('utf-8') == payload
+        payloads.append(payload)
+        if next_command is not None:
+            assert response.id in next_command
+            assert response.id not in post_reads.claimed(world.ship.runtime, 'builder')
+            assert cli.main(next_command) == 0
+            current = tool_part(capsys)
+    assert response.id in post_reads.claimed(world.ship.runtime, 'builder')
+    assert cli.main(['--ship', str(world.ship.folder), 'thread', response.id, '--whole']) == 0
+    whole = capsys.readouterr().out.encode('utf-8')
+    assert b''.join(payloads) == whole
+    assert book.encode() in whole
+    assert foreign.id.encode() in whole and foreign.body.encode() not in whole
+
+
+def test_skipping_parts_cannot_receipt_and_a_changed_snapshot_refuses_the_next_command(world, capsys):
+    message = world.store.new('report', post.SHIP, 'builder', 'Synthetic text.\n' * 500)
+    assert command(world, message.id) == 0
+    _, total, _, next_command = tool_part(capsys)
+    assert total > 2
+    assert cli.main(['--ship', str(world.ship.folder), 'thread', message.id, '--part', str(total)]) == 0
+    assert tool_part(capsys)[0] == total
+    assert not post_reads.claimed(world.ship.runtime, 'builder')
+    world.store.new('report', post.SHIP, 'builder', 'Another synthetic message.', re=message.id)
+    assert cli.main(next_command) == 2
+    output = capsys.readouterr()
+    assert not output.out and 'read it from part 1 again' in output.err
+    assert not post_reads.claimed(world.ship.runtime, 'builder')
+
+
+def test_large_json_and_plain_shell_keep_a_single_complete_result(world, capsys, monkeypatch):
+    body = 'Synthetic plain output 🦉.\n' * 850
+    incoming = world.store.new('order', world.ship.operator.lower(), 'builder', body)
+    assert command(world, incoming.id, json_output=True) == 0
+    assert json.loads(capsys.readouterr().out)['messages'][0]['body'] == body
+    monkeypatch.delenv('QD_SEAT')
+    assert command(world, incoming.id) == 0
+    output = capsys.readouterr().out
+    assert body in output and 'part 1/' not in output
 
 
 @pytest.mark.parametrize('json_output', [False, True])

@@ -24,6 +24,8 @@ from . import durable, post_dir, trusted_files
 from .ship import ShipError
 
 NAME = 'thread-reads.json'
+PARTS = 'thread-read-parts.json'
+PARTS_KEPT = 16
 LIMIT = 16 << 20
 WAIT = 2.0  # only this seat's CLI writers share the lock; service readers never take it
 
@@ -41,14 +43,17 @@ def receipts_path(runtime: Path, seat: str) -> Path:
     return trusted_files.path(runtime, seat, NAME)
 
 
+def _document(target: Path, limit: int) -> object:
+    parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        return json.loads(post_dir._read_nofollow(parent, target.name, target, limit))
+    finally:
+        os.close(parent)
+
+
 def _load(target: Path, seat: str) -> dict[str, str]:
     try:
-        parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            raw = post_dir._read_nofollow(parent, target.name, target, LIMIT)
-        finally:
-            os.close(parent)
-        data = json.loads(raw)
+        data = _document(target, LIMIT)
     except FileNotFoundError:
         return {}
     if (not isinstance(data, dict) or data.get('format') != 1 or data.get('seat') != seat
@@ -118,16 +123,51 @@ def record(runtime: Path, seat: str, identifiers) -> None:
     target = path(runtime, seat)
     descriptor = _locked(target, WAIT)
     try:
-        try:
-            received = _load(target, seat)
-        except (ValueError, TypeError) as error:
-            raise ShipError('thread read receipts unreadable; retained for inspection') from error
-        missing = identifiers - received.keys()
-        if not missing:
-            return
+        _record_locked(target, seat, identifiers)
+    finally:
+        os.close(descriptor)
+
+
+def _record_locked(target: Path, seat: str, identifiers: frozenset[str]) -> None:
+    try:
+        received = _load(target, seat)
+    except (ValueError, TypeError) as error:
+        raise ShipError('thread read receipts unreadable; retained for inspection') from error
+    missing = identifiers - received.keys()
+    if missing:
         moment = datetime.now().astimezone().isoformat()
         received.update((identifier, moment) for identifier in sorted(missing))
         _write(target, seat, received)
+
+
+def record_part(runtime: Path, seat: str, snapshot: str, number: int, total: int, identifiers) -> None:
+    """Only a fully emitted sequence for one snapshot claims the messages in it."""
+    if total == 1:
+        record(runtime, seat, identifiers)
+        return
+    target = path(runtime, seat)
+    cursor = target.with_name(PARTS)
+    descriptor = _locked(target, WAIT)
+    try:
+        try:
+            progress = _document(cursor, 4096)
+        except FileNotFoundError:
+            progress = {}
+        if (not isinstance(progress, dict) or len(progress) > PARTS_KEPT
+                or not all(len(key) == 64 and type(value) is int and value > 0
+                           for key, value in progress.items())):
+            raise ShipError('thread part receipts unreadable; retained for inspection')
+        previous = progress.get(snapshot, 0)
+        if number != 1 and number != previous + 1:
+            return
+        progress.pop(snapshot, None)
+        if number == total:
+            _record_locked(target, seat, frozenset(identifiers))
+        else:
+            progress[snapshot] = number
+        if len(progress) > PARTS_KEPT:
+            del progress[next(iter(progress))]
+        durable.replace_file(cursor, json.dumps(progress) + '\n')
     finally:
         os.close(descriptor)
 

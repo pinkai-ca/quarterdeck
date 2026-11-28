@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import heapq
+import shlex
 
 from . import post
+from .post_output import Budget, TOOL_OUTPUT
 from .ship import ShipError
 
 INDEXED_LAUNCH_DETAIL = 'indexed at launch; body not confirmed read'
@@ -223,4 +226,55 @@ def render(thread: Thread) -> str:
         parts.append(post.typed([message], whole=True))
     parts += [f'qd > {other} {NOT_YOURS}\n' for other in thread.others]
     return ''.join(parts) + f'qd > end of thread {thread.root}\n'
+
+
+@dataclass(frozen=True)
+class Part:
+    number: int
+    total: int
+    snapshot: str
+    text: str
+
+
+def read_part(thread: Thread, command: list[str], *, number: int | None = None,
+              snapshot: str | None = None, ship_name: str | None = None) -> Part | None:
+    """One bounded tool result. The numbered payloads reproduce ordinary stdout byte for byte."""
+    document = (render(thread) + '\n').encode('utf-8')  # output.emit's newline is part of the ordinary result
+    note = f' (default ship: {ship_name})' if ship_name else ''
+    if number is None and TOOL_OUTPUT.fits(document + note.encode('utf-8')):
+        return None
+    number = 1 if number is None else number
+    def heading(current: int, total: int, size: int, digest: str, *, next_part: bool) -> str:
+        text = (f'qd > thread {thread.root} · message {thread.requested} · part {current}/{total} · '
+                f'{size} UTF-8 payload bytes\n')
+        if next_part:
+            following = shlex.join([*command, '--part', str(current + 1), '--snapshot', digest])
+            text += f'qd > next: {following}\n'
+        return text
+
+    def ending(current: int, total: int) -> str:
+        # A shell tool may trim final newlines. Its framing can only trim the notice after the payload.
+        return f'\nqd > end of part {current}/{total}'
+
+    # At most one part per byte. Reserve all headings, separators, and the emitter's possible default-ship note.
+    maximum = len(document)
+    overhead = (heading(maximum, maximum, TOOL_OUTPUT.bytes, '0' * 64, next_part=True)
+                + ending(maximum, maximum) + note + '\n')
+    room = TOOL_OUTPUT.bytes - len(overhead.encode('utf-8'))
+    if room < 4:
+        raise ShipError('thread part command is too long for a bounded reading')
+    chunks = Budget(room, TOOL_OUTPUT.lines - 4).split(document)
+    fingerprint = hashlib.sha256(document)
+    # Partition boundaries and readable ids can change independently of the rendered text.
+    fingerprint.update(b'\0' + repr((tuple(map(len, chunks)), thread.readable)).encode('utf-8'))
+    digest = fingerprint.hexdigest()
+    if snapshot is not None and snapshot != digest:
+        restart = shlex.join([*command, '--part', '1'])
+        raise ShipError(f'thread {thread.root} changed; read it from part 1 again with {restart}')
+    if not 1 <= number <= len(chunks):
+        raise ShipError(f'thread {thread.root} has {len(chunks)} parts; use a part number from 1 to {len(chunks)}')
+    payload = chunks[number - 1]
+    text = (heading(number, len(chunks), len(payload), digest, next_part=number < len(chunks))
+            + payload.decode('utf-8') + ending(number, len(chunks)))
+    return Part(number, len(chunks), digest, text)
 
