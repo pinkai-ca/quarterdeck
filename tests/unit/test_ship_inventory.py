@@ -1,16 +1,19 @@
 """Same-user ownership and the read-only Quarterdeck evidence boundary."""
 
 from datetime import datetime, timezone
+from functools import partial
 import io
 import json
 import os
 from pathlib import Path
 import socket
+import stat
 from unittest.mock import Mock
 
 import pytest
 
-from quarterdeck import disposable_lease, inventory_processes as process, pool_fence, ship, ship_inventory
+from quarterdeck import cli, disposable_lease, inventory_processes as process, pool_fence, ship, ship_inventory, standing
+from quarterdeck.tmux import Tmux
 
 
 class Chunks(io.BytesIO):
@@ -106,6 +109,141 @@ def listener(proc, path, inode):
 
 def service_argv(folder):
     return ('/usr/bin/python3', '/test/bin/qd', '--ship', folder, 'service')
+
+
+def tree_snapshot(root):
+    """Record each directory entry without following links or comparing atime."""
+    entries = {}
+
+    def visit(path):
+        info = path.lstat()
+        content = None
+        if stat.S_ISLNK(info.st_mode):
+            content = path.readlink()
+        elif stat.S_ISREG(info.st_mode):
+            content = path.read_bytes()
+        elif stat.S_ISDIR(info.st_mode):
+            for child in path.iterdir():
+                visit(child)
+        entries[path.relative_to(root)] = (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns,
+                                           info.st_ctime_ns, content)
+
+    visit(root)
+    return entries
+
+
+def test_inventory_cli_preserves_the_complete_trees_of_every_ship(proc, tmp_path, monkeypatch, capsys):
+    project = tmp_path / 'project'
+    fleet = project / 'ships'
+    scoped = declare(fleet / 'scoped', 'Scoped')
+    down = declare(fleet / 'down', 'Down')
+    broken = declare(fleet / 'broken', 'Broken')
+    (broken / 'ship.toml').write_text('[ship\n')
+    (down / 'retired-seats.toml').write_text('[seats.zed]\n[seats.alpha]\n')
+    (fleet / ship.MARK).write_text('scoped\n')
+    legacy = declare(tmp_path / 'legacy' / 'ships' / 'unscoped', 'Unscoped')
+    legacy_socket = legacy.parents[1] / f'tmux-{os.getuid()}' / 'recording'
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir(mode=0o700)
+    disposable = declare(scratch / 'ships' / 'disposable', 'Disposable')
+    orphan = tmp_path / 'independent' / 'orphan'
+
+    # Populate even down and broken trees with synthetic entries beyond their declarations.
+    for folder in (scoped, down, broken, legacy, disposable, orphan):
+        runtime = folder / 'runtime'
+        (runtime / 'empty').mkdir(parents=True)
+        record = runtime / 'record'
+        record.write_bytes(b'synthetic\0record\n')
+        record.chmod(0o640)
+        (runtime / 'record-link').symlink_to(record.name)
+
+    pool_fence.mark(scratch, life=1800)
+    pool_fence.bind(scratch, disposable, [], socket=None)
+    lease = pool_fence._read(scratch)
+    lease.data['lease'].update(armed_at=100, deadline=1900)
+    pool_fence._write(lease)
+    (scratch / pool_fence.SCRATCH / disposable_lease.TIMER_RECORD).write_text(json.dumps({'pid': 81, 'start': '82'}))
+    timer = ('/usr/bin/python3', '-I', '-c', disposable_lease.TIMER_COMMAND, '/test/package', scratch)
+    timer_unit = 'qd-lifetime-disposable-aabbccdd.scope'
+    add_process(proc, 81, start=82, command=timer, cwd='/', unit=timer_unit)
+    service_unit = 'qd-service-scoped-12345678.scope'
+    server_unit = 'qd-tmux-server-scoped-12345678.scope'
+    add_process(proc, 20, command=service_argv(scoped), cwd=scoped, unit=service_unit)
+    add_process(proc, 30, command=service_argv(legacy), cwd=legacy)
+    add_process(proc, 80, command=service_argv(disposable), cwd=disposable)
+    add_process(proc, 90, command=service_argv(orphan), cwd=orphan)
+
+    responses = {}
+    for folder, path, pid, unit in (
+        (scoped, scoped / 'runtime/tmux/server', 21, server_unit),
+        (legacy, legacy_socket, 31, None),
+    ):
+        title = f'{folder.name.capitalize()} Crew'
+        pane_pid, inode = pid + 1, pid + 100
+        path.parent.mkdir(mode=0o700)
+        with monkeypatch.context() as bind, socket.socket(socket.AF_UNIX) as endpoint:
+            bind.chdir(path.parent)
+            endpoint.bind(path.name)
+        add_process(proc, pid, exe='tmux', socket_inode=inode, unit=unit)
+        add_process(proc, pane_pid, parent=pid, env=markers(folder, 'worker'), unit=unit)
+        listener(proc, path, inode)
+        responses[str(path)] = {
+            ('display-message', '-p', '#{pid}'): str(pid),
+            ('list-sessions', '-F', '#{session_created}\t#{session_attached}\t#{session_name}'): f'100\t0\t{title}',
+            ('show-environment', '-t', f'={title}:', 'QD_SHIP'): f'QD_SHIP={folder}',
+            ('list-panes', '-s', '-t', f'={title}:', '-F', '#{pane_id}\t#{pane_pid}\t#{pane_dead}'): f'%1\t{pane_pid}\t0',
+        }
+
+    def tmux_read(client, *args, stdin=None, start=False):
+        assert stdin is None and not start
+        return responses[client.socket][args]
+
+    monkeypatch.setattr(Tmux, '_run', tmux_read)
+    monkeypatch.setattr(ship_inventory, 'collect', partial(ship_inventory.collect, proc=proc, now=125))
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: project)
+    for key in ('QD_SHIP', 'QD_SEAT', 'QD_TMUX_SOCKET', 'TMUX', cli.HANDED):
+        monkeypatch.delenv(key, raising=False)
+
+    before = tree_snapshot(tmp_path)
+
+    def read(*args):
+        code = cli.main(['ls', *args])
+        out, err = capsys.readouterr()
+        assert tree_snapshot(tmp_path) == before
+        assert code == 0 and not err, err
+        return out
+
+    assert read().splitlines() == [
+        f'Disposable · running · {disposable} · service running · server down · 0 of 1 seat up · down: worker · '
+        '0 sessions · disposable active · age 25s · expires 1970-01-01T00:31:40+00:00',
+        f'Scoped · running · {scoped} · selected · service running · server running · '
+        '1 of 1 seat up · 1 session (Scoped Crew)',
+        f'Unscoped · running · {legacy} · service running · server running · 1 of 1 seat up · 1 session (Unscoped Crew)',
+        f'orphan · orphan · {orphan} · service running · server unavailable · seats up unavailable · '
+        'sessions unavailable · service pid 90 · missing',
+        f'broken · broken · {broken} · service unavailable · server unavailable · seats up unavailable · '
+        'sessions unavailable · malformed',
+        f'Down · down · {down} · 1 declared seat · retired seats alpha, zed',
+        f'lifetime timer pid 81 in {timer_unit} · {scratch}',
+    ]
+
+    data = json.loads(read('--json'))
+    assert (data['project'], data['selected'], data['process_metadata']) == (str(project), str(scoped), 'read')
+    assert [(row['folder'], row['state']) for row in data['ships']] == [
+        (str(disposable), 'running'), (str(scoped), 'running'), (str(legacy), 'running'),
+        (str(orphan), 'orphan'), (str(broken), 'broken'), (str(down), 'down'),
+    ]
+    leased, bound, unscoped, lost, malformed, stopped = data['ships']
+    assert leased['disposable'] == {'status': 'active', 'age_seconds': 25, 'expires_at': '1970-01-01T00:31:40+00:00'}
+    assert bound['services'] == [{'pid': 20, 'start_ticks': 20, 'unit': service_unit}]
+    assert [server['unit'] for server in bound['servers']] == [server_unit]
+    assert unscoped['services'] == [{'pid': 30, 'start_ticks': 30}]
+    assert unscoped['servers'] == [{'pid': 31, 'start_ticks': 31, 'socket': str(legacy_socket)}]
+    assert [bound['running_seats'], unscoped['running_seats']] == [1, 1]
+    assert lost['problem'] == 'missing' and malformed['problem'] == 'malformed'
+    assert stopped['retired_seats'] == ['alpha', 'zed']
+    assert data['timers'] == [{'pid': 81, 'start_ticks': 82, 'unit': timer_unit, 'folder': str(scratch),
+                               'deadline': 1900, 'root_identity': lease.data['root']['identity']}]
 
 
 def test_inventory_joins_sources_keeps_orphans_and_lists_each_down_declaration(proc, tmp_path, monkeypatch):
