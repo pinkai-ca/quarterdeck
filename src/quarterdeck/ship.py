@@ -825,7 +825,7 @@ def _declared_path(value: str, folder: Path) -> Path:
     return Path(os.path.normpath(path if path.is_absolute() else folder / path))
 
 
-def _validate(ship: Ship, *, read_homes: bool = True, check_tender: bool = True) -> None:
+def _validate(ship: Ship, *, read_homes: bool = True) -> None:
     """Validate the declaration and, for launch callers, the files that supply its defaults."""
     from . import harness as harnesses  # the adapters import this module, so it is imported here, not above
     from .harness.capabilities import validate_mode, validate_selection
@@ -963,10 +963,6 @@ def _validate(ship: Ship, *, read_homes: bool = True, check_tender: bool = True)
         if seat.fresh_after_compactions is not None and (type(seat.fresh_after_compactions) is not int or seat.fresh_after_compactions < 0):
             raise ShipError(f"seat {seat.name}: fresh_after_compactions must be a nonnegative integer; 0 disables it")
 
-    if check_tender and ship.tended_by is not None:
-        from . import fleet
-        fleet.tender_for(ship.folder, ship.tended_by)
-
 
 # -- the line editor -------------------------------------------------------------------
 
@@ -1076,7 +1072,9 @@ def set_values(ship: Ship, edits: list[tuple[str, str, object]]) -> list[str]:
     text, original, lines, changed = _edited(ship, edits)
     if text == original:
         return [f"{line} already" for line, _ in lines]
-    _validate(_from_text(text, ship.folder))  # the file never holds a declaration qd cannot load
+    declared = _from_text(text, ship.folder)
+    _validate(declared)  # the file never holds a declaration qd cannot load
+    _prove_added_tender(ship.folder, declared, original)
     _write_atomically(ship.file, text)
     if _commit_follows(ship, text, original):
         import os
@@ -1090,6 +1088,22 @@ def set_values(ship: Ship, edits: list[tuple[str, str, object]]) -> list[str]:
     return [line + (suffix if edited else " already") for line, edited in lines]
 
 
+def _prove_added_tender(folder: Path, declared: Ship, before: str | None) -> None:
+    """Prove the tender a write adds or changes, against the file's own text before it, never a loaded Ship.
+
+    Loading checks only the line; a write that keeps the same ``tended_by`` is not refused for its tender's state.
+    """
+    if declared.tended_by is None:
+        return
+    if before is not None:
+        data, _ = toml_table(before)
+        head = data.get("ship") if isinstance(data, dict) else None
+        if isinstance(head, dict) and head.get("tended_by") == declared.tended_by:
+            return
+    from . import fleet
+    fleet.tender_for(folder, declared.tended_by)
+
+
 def _write_atomically(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text)
@@ -1098,7 +1112,9 @@ def _write_atomically(path: Path, text: str) -> None:
 
 def create(folder: Path, text: str, orders: str, *, identity: dict[str, str] | None = None) -> Ship:
     """Create one new ship from a validated declaration; never replace an existing folder."""
-    _validate(_from_text(text, folder))
+    declared = _from_text(text, folder)
+    _validate(declared)
+    _prove_added_tender(folder, declared, None)
     try:
         folder.mkdir()  # exclusive creation; its parent must already exist
     except FileExistsError:

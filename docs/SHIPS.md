@@ -8,7 +8,7 @@ A ship is a group of AI agents, with the group's orders and records: a folder un
 
 The inventory reads process identity, Quarterdeck scopes, the exact service and timer command forms, private socket ownership, declared names and the `QD_SHIP` and `QD_SEAT` process markers. Its pane reading is limited to identity metadata from the proved socket. Seat records and terminal contents stay outside the reading. A process with no Quarterdeck scope, arguments, socket or pair of seat markers is outside the inventory. Running rows show service and server state, named down seats and sessions, and any detached process counts. An up seat needs a matching declaration and proved live pane. A down declaration shows its folder, seat count and any retired-seat names. Bound disposable ships also show their lease status, age and expiry. The lease is visible even when its timer cannot be read.
 
-A usable declaration with a tender shows `tended by NAME` in text and the fleet folder name in the JSON field `tended_by`. That field is null for an untended declaration.
+A usable declaration with a tender shows `tended by NAME` in text and the fleet folder name in the JSON field `tended_by`. That field is null for an untended declaration. It reads the tended ship's own line, as declared: it does not say that the tender's declaration can be read now, or that the relationship can be proved.
 
 ## Ships to start from
 
@@ -110,11 +110,15 @@ A yes stays on record for that exact proposal. The same `qd raise`, run again by
 
 Set `tended_by = "NAME"` in the tended ship's existing `[ship]` table. Use the tender's fleet folder name under the same project's `ships/`, or `office` for the project's real top-level office. Both declarations must be usable, and each folder and declaration must be real. Templates, links, aliases and self-tending are invalid. A disposable ship can form this relationship only with a ship bound to the same owned scratch and project.
 
-Check the row with `qd --ship ships/mine ls` and commit only the changed declaration in the ship's own repository.
+The declaration and the tender's availability are two different things. Loading, status and starting a ship check only its own line: a name in the right form, not the ship itself, and no template other than the project's office. They never open the tender's declaration, so a tended ship runs whatever state its tender is in. The routes that add or use the relationship prove it in full: `qd raise` and the declaration edit below refuse a tender they cannot prove before writing anything, and discovery of the ships a tender tends leaves out every relationship it cannot prove.
+
+Write and commit the line through Quarterdeck's own declaration edit, which proves the relationship before it writes, then commits only `ship.toml` in the ship's own repository. A bare `git commit` of a hand edit checks nothing. Run it with the Python of the installed copy that runs the ship, here for a ship at `ships/mine` tended by `office`:
 
 ```sh
-git -C ships/mine commit -m "Declare this ship's tender" -- ship.toml
+ships/mine/runtime/venv/bin/python -I -c 'from pathlib import Path; from quarterdeck import ship; print(ship.set_value(ship.load(Path("ships/mine").resolve()), "ship", "tended_by", "office"))'
 ```
+
+Check the row afterwards with `qd --ship ships/mine ls`.
 
 ## A project ship of your own
 

@@ -198,7 +198,8 @@ def test_untended_writes_no_line_and_a_bad_tender_is_refused_before_any_record(p
     root, office, calls = project
     assert "tended_by" not in raise_ship.proposal(args(), office).files["ship.toml"]
     add_ship(root, "forum")
-    for name in ("mission", "forum", "../office", "ship@fleet"):
+    add_ship(root, "broken", "[ship")
+    for name in ("mission", "forum", "../office", "ship@fleet", "broken", "absent"):
         with pytest.raises(ship.ShipError, match="tended_by"):
             raise_ship.run(args(tending=("--tended-by", name)), interactive=False)
     assert not office.runtime.exists() and not (root / "ships" / "mission").exists() and not calls

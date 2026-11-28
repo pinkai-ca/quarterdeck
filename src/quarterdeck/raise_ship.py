@@ -356,6 +356,8 @@ def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
         text = ships.edit(text, f"seats.{seat}", "model", model)
     current = ships._from_text(text, folder)
     ships._validate(current)
+    if tender is not None:
+        fleet.tender_for(folder, tender)  # load checks only the line; raise proves the relation it adds
     if any(spec.model and ("REPLACE_" in spec.model or spec.model == "local-model")
            for spec in current.seats.values()):
         raise ShipError("the template needs an available model; pass --model SEAT=MODEL before approval")

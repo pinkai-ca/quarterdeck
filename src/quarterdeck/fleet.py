@@ -64,7 +64,7 @@ def _read_declaration(folder: Path) -> shipmod.Ship:
         raise ShipError("invalid ship name")
     if folder.name == "office" and current.kind != "office":
         raise ShipError("the project office must declare kind = \"office\"")
-    shipmod._validate(current, read_homes=False, check_tender=False)
+    shipmod._validate(current, read_homes=False)
     return current
 
 
