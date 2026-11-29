@@ -16,6 +16,22 @@ else was changed.
 Ultra is an effort the pinned program declares: its bundled model catalog lists `"effort": "ultra"` ("Maximum
 reasoning with automatic task delegation") beside low to max.
 
+Each screen keeps every row of the 30-row (or 24-row) pane as captured. In `ultra-draft.txt` and
+`ultra-paste-3-lines.txt` the last row is the empty row under the status line where the shortcuts hint stands when
+the box is empty, so those files end with a blank line, as `paste-6-lines-shown.txt` and `paste-long-folded.txt` do;
+`git diff --check` reports it as a blank line at the end of the file, and it is kept deliberately.
+
+## Effort vocabulary
+
+The adapter's installed effort levels for 0.166.0 are the program's own effort names: none, minimal, low, medium,
+high, xhigh, max, ultra and persistent. The binary names them as its reasoning-effort values, with a custom form
+beside them. Each was launched on the pinned binary in the same throwaway home, without input. `none` drew
+`default` on the status line and every other name drew itself. A made-up value also launched and drew itself, so a
+launch proves only that the program takes a value, not that a model offers it. The bundled catalog offers low to
+ultra (low to max on a few models), and so does the downloaded catalog that the crew's Codex home holds, written by
+a later client. The installed levels are therefore the program's named values. A custom string is refused on
+0.166.0, and every other release stays unmeasured.
+
 `ultra-working-fabricated.txt` is not a recording. A working state needs a submitted input, which this measurement
 did not make. It is `working.txt` (native 0.166.0 at low effort) with only its composer row and status line drawn as
 the measured ultra idle screen draws them. Unmeasured: whether the echoes of the turn's prompt and of a queued

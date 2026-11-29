@@ -749,7 +749,11 @@ class CodexHarness(Harness):
     def headline_windows(self):
         return ((None, "5h"), (None, "7d"))
 
-    efforts = EffortCapability()  # CLI vocabulary is not measured
+    # 0.166.0's own effort names (its ReasoningEffort values), each launched on the pinned binary without input:
+    # none (drawn as default), and minimal to persistent, each drawn by name. The program also passes any other
+    # string through as a custom effort, which no model it lists offers; its bundled catalog offers low to ultra.
+    efforts = EffortCapability("levels", ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                                          "persistent"), ("0.166.0",), complete=False)
     defaults = DefaultMetadata(model_default=True, model=SuggestedValue(DEFAULT_MODEL, "named"),
                                effort=SuggestedValue(DEFAULT_EFFORT, "named"))
     effort_selectors = ("model_reasoning_effort",)

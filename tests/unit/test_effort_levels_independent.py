@@ -126,7 +126,10 @@ def test_load_keeps_unmeasured_effort_and_legacy_model_strings(tmp_path, no_prog
     selected = ship.seat("worker-example")
     assert (selected.model, selected.effort) == ("default", "max")
     assert selected.model_mode is None and selected.effort_mode is None
-    assert harness.get(name).effort_capability().kind == "unknown"
+    # Codex's vocabulary is measured for 0.166.0 alone (test_codex_effort_levels.py); with no version it is not.
+    facts = harness.get(name).effort_capability()
+    assert facts.measured is False and not facts.complete
+    assert facts.kind == ("levels" if name == "codex" else "unknown")
     assert not ship.runtime.exists()
 
 
@@ -209,13 +212,14 @@ def test_unmeasured_version_passes_even_outside_historical_tuple(fixture_vocabul
 
 
 @pytest.mark.parametrize("name,version", [
-    ("claude", "2.1.317"), ("codex", "0.166.0"),
+    ("claude", "2.1.317"), ("codex", "0.165.0"),
     ("grok", "1.0.77"), ("antigravity", "1.5.5"),
 ])
 def test_native_model_suggestions_do_not_prove_a_complete_program_vocabulary(name, version):
     reader = harness.get(name)
     facts = reader.effort_capability(version)
-    assert facts.kind == "unknown" and facts.measured is False and not facts.complete
+    # Codex 0.166.0 is measured (test_codex_effort_levels.py); another release keeps its levels unproved.
+    assert facts.kind == ("levels" if name == "codex" else "unknown") and facts.measured is False and not facts.complete
     note = validate_effort(reader, "max", version=version, installed=True)
     assert reader.program in note
     assert f"{version} not measured; 'max' unchecked" in note
