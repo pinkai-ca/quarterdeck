@@ -186,6 +186,13 @@ def test_a_busy_service_reads_busy_not_dead_and_qd_down_still_stops_it(ship: shi
     monkeypatch.setattr(servicectl, "ANSWER_SECONDS", 1.0)
     qd(capsys, "up", "captain")
     pid, _ = service.read_heartbeat(ship.runtime)
+    now = datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+    class HeartbeatClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
     from quarterdeck.tmux_socket import locked
     def pause():
         # Request publication needs admission even while the service is paused.
@@ -195,22 +202,26 @@ def test_a_busy_service_reads_busy_not_dead_and_qd_down_still_stops_it(ship: shi
                 held.enter_context(post.admission(ship.runtime, name))
             held.enter_context(locked(tmux.socket, tmux._owned.namespace))
             os.kill(pid, signal.SIGSTOP)
+            wait_for(lambda: os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG))
     # Model actor work that never ends, between native namespace operations.
     # Holding an actual namespace lease is separately tested as ownership uncertainty.
-    pause()  # the service lock stays held while the heartbeat ages
     try:
-        stamp = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
-        service.heartbeat_path(ship.runtime).write_text(f"{pid} {stamp}\n")  # aged where the service beats
-        assert service.alive(ship.runtime) and 29 < service.stale(ship.runtime) < 40, "the lock says alive, the heartbeat says busy"
-        assert qd(capsys, "status", "--line").startswith("service busy 3")  # law: nothing-waits-silently
-        assert qd(capsys, "status").splitlines()[0].startswith("service busy 3")
-        assert qd(capsys, "up").splitlines()[-1].startswith(f"service alive · pid {pid} · busy, last tick 3"), "nobody is told to qd down"
-        filed = qd(capsys, "set", "captain", "effort=low").splitlines()[1]
-        assert filed.startswith("  pending: the service has not answered within 1s") and "; it last ticked 3" in filed, "filed, not refused"
+        pause()
+        stamp = (now - timedelta(seconds=30)).isoformat()
+        service.heartbeat_path(ship.runtime).write_text(f"{pid} {stamp}\n")
+        # The CLI parses the real heartbeat against this clock. The service and request timeout keep their own clocks.
+        with monkeypatch.context() as clock:
+            clock.setattr(servicectl, "datetime", HeartbeatClock)
+            assert service.alive(ship.runtime) and service.stale(ship.runtime) == 30
+            assert qd(capsys, "status", "--line").startswith("service busy 30s")  # law: nothing-waits-silently
+            assert qd(capsys, "status").splitlines()[0].startswith("service busy 30s")
+            assert qd(capsys, "up").splitlines()[-1] == f"service alive · pid {pid} · busy, last tick 30s ago"
+            filed = qd(capsys, "set", "captain", "effort=low").splitlines()[1]
+            assert filed.startswith("  pending: the service has not answered within 1s")
+            assert "; it last ticked 30s ago;" in filed
     finally:
         os.kill(pid, signal.SIGCONT)
-    wait_for(lambda: service.stale(ship.runtime) is None)
-    assert qd(capsys, "status", "--line").startswith("service ok")
+    wait_for(lambda: qd(capsys, "status", "--line").startswith("service ok"))
     captain = seatmod.Seat(ship, ship.seat("captain"), tmux)
     wait_for(lambda: captain.harness.screen(tmux.capture(captain.pane().id)).shows.get("effort") == "low", seconds=15)
     # A stopped service never answers SIGTERM: its grace is shortened for this test alone (production 3 s); the
@@ -218,7 +229,7 @@ def test_a_busy_service_reads_busy_not_dead_and_qd_down_still_stops_it(ship: shi
     from quarterdeck import shutdown
     monkeypatch.setattr(shutdown, "ORDINARY_GRACE", 0.5)
     pause()
-    proof = service.stop(ship.runtime)
+    proof = qd(capsys, "down").splitlines()[-1]
     assert proof.startswith(f"service killed · pid {pid} · processes re-read: ")
     assert proof.endswith(" · it did not answer SIGTERM within 0.5s") and not service.alive(ship.runtime)
 
