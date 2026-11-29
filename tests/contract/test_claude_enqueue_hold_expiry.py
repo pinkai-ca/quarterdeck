@@ -360,3 +360,44 @@ def test_both_walks_stay_conservative_on_an_unproved_callback_turn(tmp_path, fau
     assert not found or (found[0].successful is None and found[0] not in state.completed_turns)
     if fault == 'not-at-head':
         assert 'a person input ahead' in state.queued  # kept, beside the event the queue did not take
+    # The later notice gets no ownership from the carrier's turn: where that turn opened provisionally, the
+    # settlement that used its Bash rests on it and holds; where it never opened, the live walk has no such task.
+    live = claude._Reader(record)
+    owners = live.task_queue.provisional_owners
+    if fault in ('duplicate', 'second-carrier', 'unrelated-duration'):
+        assert 'dequeued-bash-owner-unproved' in live.task_queue.causes and owners
+    elif fault in ('no-launch', 'later-launch'):
+        (rested,) = owners.values()
+        assert rested in live.task_queue.expiry_spans()  # proved by the record, then refused by its launch
+        assert state.queue_error == UNRESOLVED
+    else:
+        assert not owners and BASH_CALL not in live.background.tasks  # no turn opened: nothing registered live
+        assert 'dequeued-bash-owner-unproved' in live.task_queue.causes
+    if owners:
+        assert callback_turn(turns).tokens.written == 7  # an opened turn keeps its observed usage
+
+
+def test_a_proved_carrier_turn_is_revoked_by_later_evidence(tmp_path):
+    from .test_claude_monitor_callback import monitor_payload
+    start, rows, later = held_callback_with_bash()
+    record, state, _ = read(tmp_path, start + rows + later)
+    assert claude._Reader(record).task_queue.causes == {'monitor-callback-owner-unproved'}
+    _, turns = claude.read(record)
+    assert callback_turn(turns) in state.completed_turns
+    history = trusted_files.folder(record.parents[5], 'quill') / trusted_files.LAUNCHES
+    saved = history.read_text()
+    history.unlink()  # a warm reading after the launch history goes
+    state, turns = claude.read(record)
+    assert state.queue_error == UNRESOLVED and state.pending_tools is None
+    assert callback_turn(turns) not in state.completed_turns and reasons(claude.inputs(record)) == [UNRESOLVED]
+    history.write_text(saved)
+    state, turns = claude.read(record)
+    assert callback_turn(turns) in state.completed_turns
+    write(record, [queue(30, 'enqueue', content=monitor_payload())], 'a')  # a duplicate of the event, appended later
+    state, turns = claude.read(record)
+    live = claude._Reader(record)
+    assert 'dequeued-bash-owner-unproved' in live.task_queue.causes
+    assert callback_turn(turns) not in state.completed_turns and callback_turn(turns).tokens.written == 7
+    appended = start_rows = start + rows + later + [queue(30, 'enqueue', content=monitor_payload())]
+    agree(tmp_path, record, appended, (-1,))  # the warm reading equals a cold one of the same bytes and launch
+    assert claude._Reader(seat_record(tmp_path / 'cold', start_rows)).task_queue.causes == live.task_queue.causes

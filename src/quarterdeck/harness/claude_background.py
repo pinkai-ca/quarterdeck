@@ -630,6 +630,9 @@ class TaskNoticeQueue:
         self.holds = {}  # (cause, slot) -> Hold: each hold with the native enqueue it belongs to, where known
         self.ledger = QueueLedger(self.session)
         self.carrier_slot = None  # the slot of a held carrier that just opened its own consuming turn
+        self.provisional = []  # every slot whose held carrier opened such a turn, in both walks
+        self.provisional_owners = {}  # (cause, notice slot) -> carrier slot: a settlement resting on that turn
+        background.carrier_of = self.carrier_of_row
         self.stopped = []  # (carrier time, call id, native task id), preserved across launch views
         self.earlier_calls = set()
         self.last_call = None  # the latest root assistant row that called tools: (its uuid, its calls still open)
@@ -688,6 +691,7 @@ class TaskNoticeQueue:
         if task is None:
             self.hold('failed-bash-acknowledgement-unproved', pending)
             return False
+        self.rests_on('failed-bash-acknowledgement-unproved', task, pending)
         self.background.end(task, 'failed', pending.at)
         return True
 
@@ -716,16 +720,22 @@ class TaskNoticeQueue:
 
     @property
     def causes(self):
-        """The causes still held from the record alone; a discharged hold still needs its launch, read beside it."""
-        return {hold.cause for hold in self.holds.values() if not self.discharged(hold)}
+        """The causes still held from the record alone; a discharged hold still needs its launch, read beside it. A
+        settlement resting on a provisional carrier turn holds as its own ownership cause until the record proves
+        that turn's consumption."""
+        return ({hold.cause for hold in self.holds.values() if not self.discharged(hold)}
+                | {cause for (cause, _), carrier in self.provisional_owners.items() if not self.ledger.proved(carrier)})
 
     @property
     def unknown(self):
         return bool(self.causes)
 
     def expiry_spans(self):
-        """Each discharged hold's enqueue, from its enqueue to its consuming turn's end, for the launch proof."""
-        return list({id(hold.slot): hold.slot for hold in self.holds.values() if self.discharged(hold)}.values())
+        """Each discharged hold's enqueue, and each carrier turn a settlement rests on, from its enqueue to its
+        consuming turn's end, for the launch proof read beside the record."""
+        slots = [hold.slot for hold in self.holds.values() if self.discharged(hold)]
+        slots += [carrier for carrier in self.provisional_owners.values() if self.ledger.proved(carrier)]
+        return list({id(slot): slot for slot in slots}.values())
 
     def hold_details(self, *, stopped, also=()):
         causes = self.causes - {'stopped'} | set(also)
@@ -805,7 +815,21 @@ class TaskNoticeQueue:
                 or dated_row(at, row) is None):
             return True, None
         self.carrier_slot = slot
+        self.provisional.append(slot)
         return True, TakenTaskNotice(TaskNotice('carrier', '', None, ''), slot.at)
+
+    def carrier_of_row(self, uuid):
+        """The provisional carrier turn a row belongs to, by the ledger's chain of that turn, while it is followed."""
+        for slot in self.provisional:
+            if slot in self.ledger.following and uuid in slot.chain:
+                return slot
+        return None
+
+    def rests_on(self, cause, task, pending):
+        """A settlement used a task whose call was made in a provisional carrier turn: it holds as this cause
+        unless a reading proves that turn's whole consumption and launch."""
+        if task is not None and task.carrier is not None:
+            self.provisional_owners[cause, pending.slot] = task.carrier
 
     def notice_callback(self, row, at, pending):
         prompt, uuid = row['promptId'], row.get('uuid')
@@ -880,6 +904,7 @@ class TaskNoticeQueue:
         if pending is not None and pending.absorption is not None:
             disposition = pending.absorption.advance(entry, at, pending, self.background, complete=complete)
             if disposition == 'settled':
+                self.rests_on('absorbed-carrier-unproved', pending.absorption.task, pending)
                 self.background.end(pending.absorption.task, 'completed', pending.at)
                 self.pending = None
                 return True, None
@@ -890,6 +915,7 @@ class TaskNoticeQueue:
         if pending is not None and pending.completion is not None:
             disposition = pending.completion.advance(entry, at, pending, self.background, complete=complete)
             if disposition == 'settled':
+                self.rests_on('removed-carrier-unproved', pending.completion.task, pending)
                 self.background.end(pending.completion.task, 'completed', pending.at)
                 self.pending = None
                 return True, None
@@ -944,6 +970,7 @@ class TaskNoticeQueue:
                 self.turn = RootTurn(entry['promptId'], at) if notice.kind != 'monitor' else None
                 watch = False
                 if notice.kind == 'bash':
+                    self.rests_on('dequeued-bash-owner-unproved', self.background.tasks.get(notice.call), pending)
                     if notice.call in self.earlier_calls or not self.background.complete_dequeued_notice(pending):
                         self._unknown('dequeued-bash-owner-unproved', pending)
                     else:
@@ -1207,6 +1234,7 @@ class Task:
     bash_ack: BashAcknowledgement | None = None
     absorption_ack: BashAcknowledgement | None = None
     timeout_ack: BashAcknowledgement | None = None
+    carrier: object = None  # the provisional carrier turn's slot its call was made in, if any
 
 
 def ship_watch_commands(record: Path | None) -> frozenset[str]:
@@ -1258,6 +1286,8 @@ class BackgroundBash:
         self.calls = {}
         self.bash_calls = []
         self.tasks = {}  # includes terminal identities so later duplicate carriers can be joined
+        self.carrier_of = None  # the task queue's lookup: the provisional carrier turn a row was written in
+        self.call_carriers = {}
         self.task_calls = {}
         self.unknown_calls = set()
         self.unbound = False
@@ -1319,6 +1349,8 @@ class BackgroundBash:
         if name == 'Bash':
             self.bash_calls.append((call, at))
         self.calls[call] = name, wanted, at, version, watch, linked, command, arguments.get('description'), row_uuid
+        if self.carrier_of is not None and (carrier := self.carrier_of(row_uuid)) is not None:
+            self.call_carriers[call] = carrier
         if name == 'Bash' and (not isinstance(wanted, bool) or wanted and version not in CALL_VERSIONS):
             self.unknown_calls.add(call)
 
@@ -1381,7 +1413,8 @@ class BackgroundBash:
                                                           with_cwd_hint=True)
             self.tasks[call] = Task(call, task, at, at, other_evidence_at=at, version=version, called_at=called_at,
                                     acknowledged_at=at, inbox_watch_started=called_at if watch else None,
-                                    watch=origin, bash_ack=ack, absorption_ack=absorption_ack, timeout_ack=timeout_ack)
+                                    watch=origin, bash_ack=ack, absorption_ack=absorption_ack, timeout_ack=timeout_ack,
+                                    carrier=self.call_carriers.get(call))
             self.task_calls[task] = call
             for early in self.early.pop(call, ()):
                 self.notice(self.tasks[call], *early)
