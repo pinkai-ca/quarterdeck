@@ -41,4 +41,4 @@ class Budget:
 
 
 # Leave room for tool framing. These common bounds also apply to unmeasured programs.
-TOOL_OUTPUT = Budget(bytes=4096, lines=80)
+TOOL_OUTPUT = Budget(bytes=16384, lines=400)

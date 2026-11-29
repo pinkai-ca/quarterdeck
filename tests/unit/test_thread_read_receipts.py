@@ -18,7 +18,9 @@ from quarterdeck.ship import ShipError
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    (tmp_path/'ship.toml').write_text('''[ship]
+    folder = tmp_path / "reader's ship"
+    folder.mkdir()
+    (folder/'ship.toml').write_text('''[ship]
 code="checkout"
 name="synthetic"
 [pools.fake]
@@ -38,7 +40,7 @@ model="fake-1"
     for key in ('QD_SHIP', 'QD_SEAT', 'QD_TMUX_SOCKET', 'TMUX', 'TMUX_PANE'):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv('QD_SEAT', 'builder')
-    ship = shipmod.load(tmp_path)
+    ship = shipmod.load(folder)
     trusted_files.make(ship.runtime, 'builder')  # a launched seat's trusted folder, where its receipts are kept
     return SimpleNamespace(ship=ship, seat=Seat(ship, ship.seat('builder'), SimpleNamespace()),
                            store=post.Store(ship.runtime), attempts=post.Attempts(ship.runtime))
@@ -67,14 +69,14 @@ def tool_part(capsys):
     next_command = None
     if part < total:
         next_line, _, rest = rest.partition(b'\n')
-        next_command = shlex.split(next_line.decode().removeprefix('qd > next: '))[1:]
+        next_command = shlex.split(next_line.decode().removeprefix('qd > next: '))
     assert rest[size:] == f'\nqd > end of part {part}/{total}\n'.encode()
     return part, total, rest[:size], next_command
 
 
 def test_numbered_cli_parts_reproduce_whole_output_and_receipt_only_after_completion(world, capsys):
     order, _ = indexed(world, 'order')
-    book = 'Ordinary short line with trailing spaces  \n' * 90 + 'é🦉' * 1900 + '\n\tEnding  \n'
+    book = 'Ordinary short line with trailing spaces  \n' * 440 + 'é🦉' * 3900 + '\n\tEnding  \n'
     response = world.store.new('answer', post.SHIP, 'builder', book, re=order.id)
     foreign = world.store.new('answer', post.SHIP, 'peer', 'A separate reader’s synthetic words.', re=order.id)
     assert command(world, response.id) == 0
@@ -92,7 +94,7 @@ def test_numbered_cli_parts_reproduce_whole_output_and_receipt_only_after_comple
         if next_command is not None:
             assert response.id in next_command
             assert response.id not in post_reads.claimed(world.ship.runtime, 'builder')
-            assert cli.main(next_command) == 0
+            assert cli.main(next_command[1:]) == 0
             current = tool_part(capsys)
     assert response.id in post_reads.claimed(world.ship.runtime, 'builder')
     assert cli.main(['--ship', str(world.ship.folder), 'thread', response.id, '--whole']) == 0
@@ -102,19 +104,31 @@ def test_numbered_cli_parts_reproduce_whole_output_and_receipt_only_after_comple
     assert foreign.id.encode() in whole and foreign.body.encode() not in whole
 
 
-def test_skipping_parts_cannot_receipt_and_a_changed_snapshot_refuses_the_next_command(world, capsys):
-    message = world.store.new('report', post.SHIP, 'builder', 'Synthetic text.\n' * 500)
+@pytest.mark.parametrize('installed', [False, True])
+def test_skipping_parts_cannot_receipt_and_a_changed_snapshot_refuses_the_next_command(world, capsys, installed):
+    launcher = world.ship.runtime / 'bin/qd'
+    if installed:
+        launcher.parent.mkdir()
+        launcher.write_text('#!/bin/sh\n')
+        launcher.chmod(0o755)
+    message = world.store.new('report', post.SHIP, 'builder', 'Synthetic text.\n' * 900)
     assert command(world, message.id) == 0
     _, total, _, next_command = tool_part(capsys)
+    command_prefix = [str(launcher) if installed else 'qd', '--ship', str(world.ship.folder), 'thread', message.id]
+    assert next_command[:5] == command_prefix
     assert total > 2
     assert cli.main(['--ship', str(world.ship.folder), 'thread', message.id, '--part', str(total)]) == 0
     assert tool_part(capsys)[0] == total
     assert not post_reads.claimed(world.ship.runtime, 'builder')
     world.store.new('report', post.SHIP, 'builder', 'Another synthetic message.', re=message.id)
-    assert cli.main(next_command) == 2
+    assert cli.main(next_command[1:]) == 2
     output = capsys.readouterr()
-    assert not output.out and 'read it from part 1 again' in output.err
+    assert not output.out
+    restart = output.err.split('read it from part 1 again with ', 1)[1]
+    assert shlex.split(restart) == [*command_prefix, '--part', '1']
     assert not post_reads.claimed(world.ship.runtime, 'builder')
+    assert cli.main(shlex.split(restart)[1:]) == 0
+    assert tool_part(capsys)[0] == 1
 
 
 def test_large_json_and_plain_shell_keep_a_single_complete_result(world, capsys, monkeypatch):

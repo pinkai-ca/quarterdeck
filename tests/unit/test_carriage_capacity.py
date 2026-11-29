@@ -76,7 +76,7 @@ def test_many_threads_form_complete_bounded_index_pages():
 
 def test_carried_index_pages_fit_the_tool_even_with_a_large_ship_budget():
     rows = [row(f'order-item-{n:04}', subject='Synthetic é 🦉') for n in range(400)]
-    ids = tuple(f'rep-20261128-1500-reader-{n:06x}' for n in range(300))
+    ids = tuple(f'rep-20261128-1500-reader-{n:06x}' for n in range(1000))
     rows[0] = row(rows[0].id, active=ids)
     result = plan(rows, limit=100_000)
     assert all(TOOL_OUTPUT.fits(text.encode('utf-8')) for text in result.files.values())

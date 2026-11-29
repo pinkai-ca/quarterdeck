@@ -1523,7 +1523,8 @@ def cmd_thread(args: argparse.Namespace) -> Reading:
     thread = post_threads.whole(post.Store(ship.runtime), args.message, reader)
     part = None
     if not args.json and not args.whole and (local_reader or args.part is not None):
-        command = ['qd', '--ship', str(ship.folder), 'thread', thread.requested]
+        installed = ship.runtime / 'bin/qd'
+        command = [str(installed) if installed.is_file() else 'qd', '--ship', str(ship.folder), 'thread', thread.requested]
         part = post_threads.read_part(thread, command, number=args.part, snapshot=args.snapshot,
                                       ship_name=ship.folder.name)
     args.after_emit = None
