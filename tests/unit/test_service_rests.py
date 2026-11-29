@@ -523,10 +523,11 @@ def test_a_declined_post_refresh_collects_in_full(scheduled, monkeypatch):
     monkeypatch.setattr(servicemod.presentation, 'publish_collected',
                         lambda *args, **kwargs: calls.append('post') or (None, kwargs['kept']))
     monkeypatch.setattr(servicemod.presentation, 'publish',
-                        lambda *args: calls.append('full') or args[5].append('a new collection') or True)
+                        lambda *args, line_only: calls.append(('full', line_only)) or args[5].append('a new collection')
+                        or True)
     service.status_kept, service.status_request = 'a kept collection', ('post', frozenset())
     assert service.publish_status() is True
-    assert calls == ['post', 'full'] and service.status_done == 'full'
+    assert calls == ['post', ('full', False)] and service.status_done == 'full', 'an attended fallback is whole'
     assert service.status_kept == 'a new collection' and service.status_request[0] == 'full', 'a request is used once'
 
 
