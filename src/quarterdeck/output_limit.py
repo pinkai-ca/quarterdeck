@@ -6,6 +6,11 @@ ordinary reading shows only 'idle'. The reader names such a turn where it has me
 status line while the stop stands; both clear when a new turn starts or the order closes. Nothing here types into the
 seat: a systems seat nudges it or starts it fresh (law: one-door).
 
+A stop is paired only with the orders filed by the input of the turn that stopped (``State.last_input_at``): the
+orders the seat had been given when that turn began. One filed later is the door's to deliver, and its delivery
+starts a new turn, whose stop is a stop of its own; a delivery that does not go has the door's own alarm. So one stop
+is told once: an order filed after it, while an earlier one stands or after it closed, never tells it again.
+
 The alarm to the systems seats waits for the thinking recovery, which runs earlier in the same pass and takes such a
 stop itself where it can (``recovery``). It goes, once, when the recovery has declined the stop: no recovery for the
 seat, no capped turn it reads, one it does not take, or a mode it does not take; or when its proof is held. One whose
@@ -31,8 +36,9 @@ WAIT_SECONDS = 600
 
 
 def reading(seat, store: post.Store | None = None) -> dict | None:
-    """The standing stop as a key (the record and its turn count), or None: no such stop, a turn running, no order
-    of the seat's own open, a form the reader has not measured, or a seat in a human's session."""
+    """The standing stop as a key (the record, its turn count and the orders it stopped with), or None: no such
+    stop, a turn running, no order of the seat's own open that was filed by the stopped turn's input, a form the
+    reader has not measured, or a seat in a human's session."""
     return _stop(seat, store)[0]
 
 
@@ -53,10 +59,25 @@ def _stop(seat, store: post.Store | None = None):
         return None, state
     if store is None:
         store = post.Store(seat.ship.runtime)
-    orders = sorted(m.id for m in store.open_for(seat.name) if m.kind == 'order')
+    given = state.last_input_at  # the stopped turn's input: an order filed after it is not this stop's
+    orders = sorted(m.id for m in store.open_for(seat.name) if m.kind == 'order' and _given(m, given))
     if not orders:
         return None, state
     return dict(record=str(record), turns=state.turns, orders=orders), state
+
+
+def _given(message, given) -> bool:
+    """Whether the order was filed by the stopped turn's input. Every reader that measures such a stop times an input
+    to the millisecond, and the post times a filing to the microsecond, so the filing is taken at its millisecond:
+    one filed within the input's own millisecond counts. Where the reader gives no input time, or the
+    two times cannot be compared, every open order counts, as before."""
+    if given is None:
+        return True
+    at = message.at
+    try:
+        return at.replace(microsecond=at.microsecond - at.microsecond % 1000) <= given
+    except (TypeError, AttributeError):
+        return True
 
 
 def line(seat, store: post.Store | None = None) -> str | None:  # law: nothing-waits-silently
