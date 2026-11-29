@@ -16,12 +16,19 @@ and refuses the start unless the timer is proved running (it holds ``timer.lock`
 start, restart and new work; ``refusal`` says so to the CLI, where only inspection and exact cleanup remain. A marked
 root whose record names no lease, or an unreadable one, is refused the same way: it never runs as an ordinary ship.
 
+A gate proves a running timer without ever taking ``timer.lock`` itself (``timer_owner``): ``timer.json`` names a pid and
+start that are alive now, and that very process holds a write flock on an open descriptor of this scratch's
+``timer.lock`` file, as one fdinfo reading of that descriptor shows it: the descriptor's mount and inode, matched to the
+gate's own read-only descriptor of the file, and the lock's inode, all in the same reading. A stale record, a live process alone, or any other holder of the lock
+proves nothing. Only timers ever take the lock, so no observer can drive a starting timer out or pass for one.
+
 Once a throwaway's tmux server runs, ``pin_server`` records its exact identity in the scratch: the socket, the
 server's pid and start, and the socket's own identity. No other record of a server's birth outlives its creator.
 
 The timer is a process of its own, in a systemd scope of its own where the user's manager answers (else its own
 session), working from ``/``. It holds ``timer.lock`` for its life, so a second one exits at once. It exits when the
-root is gone or is another folder. At the deadline, for each bound ship whose folder is still the bound one, it ends:
+root is gone or is another folder. A second timer exits at once with DUPLICATE, which tells its gate to wait, within
+the same bound, for the first to prove itself. At the deadline, for each bound ship whose folder is still the bound one, it ends:
 its service, by the ordinary scoped stop of that runtime's lock holder (servicectl.stop); each pinned server, by a
 kill-server guarded by the pinned pid through its own socket while that socket is the pinned one, then SIGTERM to the
 pinned pid and start (a server at that path with another pid or start is held and named, never acted on, and a failed
@@ -57,8 +64,11 @@ TIMER_OUT = "timer.out"
 TIMER_COMMAND = ("import sys; sys.path.insert(0, sys.argv[1]); from quarterdeck import disposable_lease; "
                  "sys.exit(disposable_lease.main(sys.argv[2]))")
 RECEIPT = "expiry.json"
+DUPLICATE = 3  # a timer's exit when another timer holds the lock: its gate waits, within TIMER_WAIT, for that one
+RECORD_LIMIT = 4096  # timer.json, read bounded
 POLL = 5.0  # the timer's longest sleep: how soon it sees its root removed
 TIMER_WAIT = 10.0  # how long a gate waits for a new timer to hold its lock before it refuses the start
+STOP_WAIT = 2.0  # how long a refusing gate waits for its unproved child to end after SIGKILL before it retains it
 END_WAIT = 10.0  # how long the timer watches an ended server or program go before it signals it
 QUERY_WAIT = 5.0  # one tmux client command to the recorded socket
 
@@ -269,16 +279,145 @@ def _open_lock(root: Path) -> int:
     return descriptor
 
 
-def timer_held(root: Path) -> bool:
-    """Whether a timer holds this scratch's lock now. A probe that takes the lock gives it back at once."""
-    descriptor = _open_lock(root)
+def _lock_identity(root: Path) -> tuple[int, int] | None:
+    """The timer lock file's own identity, never following a link or creating it; None while there is none."""
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
+        info = os.lstat(_scratch_folder(root) / TIMER_LOCK)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _recorded_timer(root: Path) -> tuple[int, str] | None:
+    """The pid and start timer.json names, read bounded and without following a link; None for anything else."""
+    try:
+        descriptor = os.open(_scratch_folder(root) / TIMER_RECORD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > RECORD_LIMIT:
+            return None
+        data = json.loads(os.read(descriptor, RECORD_LIMIT + 1))
+    except (OSError, ValueError, UnicodeError):
+        return None
     finally:
         os.close(descriptor)
+    if not isinstance(data, dict):
+        return None
+    pid, start = data.get("pid"), data.get("start")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or not isinstance(start, str) or not start:
+        return None
+    return pid, start
+
+
+def _fdinfo(text: str) -> tuple[int | None, int | None, list[list[str]]]:
+    """A descriptor's fdinfo, as one reading gives it: its mount id, its inode, and its held locks' words."""
+    mount = inode = None
+    locks = []
+    for line in text.splitlines():
+        words = line.split()
+        if words[:1] == ["mnt_id:"] and len(words) == 2 and words[1].isdigit():
+            mount = int(words[1])
+        elif words[:1] == ["ino:"] and len(words) == 2 and words[1].isdigit():
+            inode = int(words[1])
+        elif words[:1] == ["lock:"] and "->" not in words:  # "->" marks a waiter, not a holder
+            locks.append(words)
+    return mount, inode, locks
+
+
+def _write_flock_on(text: str, mount: int, inode: int) -> bool:
+    """Whether one fdinfo reading shows a held write flock on that very file: the descriptor's own mount and inode,
+    and the lock's own inode, all from the same reading, so a descriptor replaced between reads cannot pass."""
+    found_mount, found_inode, locks = _fdinfo(text)
+    if found_mount != mount or found_inode != inode:
+        return False
+    for words in locks:
+        identity = next((word for word in words if word.count(":") == 2), None)
+        if "FLOCK" in words and "WRITE" in words and identity is not None and identity.rsplit(":", 1)[1] == str(inode):
+            return True
     return False
+
+
+def _lock_mount(root: Path, identity: tuple[int, int]) -> tuple[int, int] | None:
+    """The lock file's mount id and inode, from this process's own read-only descriptor of it and that descriptor's
+    fdinfo: opening takes no lock. None unless that descriptor is the very file ``identity`` names."""
+    try:
+        descriptor = os.open(_scratch_folder(root) / TIMER_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or (info.st_dev, info.st_ino) != identity):
+            return None
+        with open(f"/proc/self/fdinfo/{descriptor}", encoding="ascii", errors="replace") as fdinfo:
+            mount, inode, _ = _fdinfo(fdinfo.read(RECORD_LIMIT))
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    return (mount, inode) if mount is not None and inode == identity[1] else None
+
+
+def _holds_lock(pid: int, mount: int, inode: int) -> bool:
+    """Whether that process has an open descriptor of the lock file with a write flock on it: each descriptor judged
+    from a single fdinfo reading of its own."""
+    try:
+        names = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
+    for name in names:
+        try:
+            with open(f"/proc/{pid}/fdinfo/{name}", encoding="ascii", errors="replace") as fdinfo:
+                text = fdinfo.read(RECORD_LIMIT)
+        except OSError:
+            continue
+        if _write_flock_on(text, mount, inode):
+            return True
+    return False
+
+
+def timer_owner(root: Path) -> int | None:
+    """The pid of the timer proved to hold this scratch's lock now, or None. It takes no lock: timer.json's pid and
+    start are alive, and that process holds a write flock on the lock file, read again after the start is checked."""
+    from .seat import process_alive
+
+    identity = _lock_identity(root)
+    recorded = _recorded_timer(root)
+    if identity is None or recorded is None:
+        return None
+    reference = _lock_mount(root, identity)
+    if reference is None:
+        return None
+    pid, start = recorded
+    if not process_alive(pid, start) or not _holds_lock(pid, *reference):
+        return None
+    if not process_alive(pid, start) or _lock_identity(root) != identity:
+        return None  # the pid ended or was reused while its descriptors were read, or the lock file was replaced
+    return pid
+
+
+def timer_held(root: Path) -> bool:
+    """Whether a timer is proved holding this scratch's lock now. Observes only: it never takes the lock."""
+    return timer_owner(root) is not None
+
+
+def _note(root: Path, line: str) -> None:
+    """One line of the gate's own into timer.out, beside the timer's: what started where, and how it ended."""
+    try:
+        out = os.open(_scratch_folder(root) / TIMER_OUT,
+                      os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return
+    try:
+        os.write(out, f"gate {os.getpid()}: {line}\n".encode())
+    except OSError:
+        pass
+    finally:
+        os.close(out)
 
 
 def _spawn(root: Path):
@@ -292,7 +431,10 @@ def _spawn(root: Path):
         environment.pop(name, None)
     package = str(Path(__file__).resolve().parent.parent)
     command = [sys.executable, "-I", "-c", TIMER_COMMAND, package, str(root)]
-    scope, _ = servicectl.scoped(SimpleNamespace(name=f"throwaway-{root.name}"), environment, kind="lifetime")
+    scope, why = servicectl.scoped(SimpleNamespace(name=f"throwaway-{root.name}"), environment, kind="lifetime")
+    unit = next((word.removeprefix("--unit=") for word in scope if word.startswith("--unit=")), None)
+    _note(root, f"starting the lifetime timer in scope {unit}" if scope else f"starting the lifetime timer standalone "
+          f"in a session of its own ({why})")
     out = os.open(_scratch_folder(root) / TIMER_OUT,
                   os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -306,18 +448,46 @@ spawn = _spawn  # replaced in tests by a stand-in that holds the lock
 
 
 def ensure_timer(root: Path) -> None:
-    """A timer holds this scratch's lock, or one is started and proved holding it; else the start is refused."""
+    """A timer is proved holding this scratch's lock, or one is started and proved so within TIMER_WAIT; else the
+    start is refused. A child that exits before proving itself refuses at once, unless it left as a DUPLICATE: then
+    another timer holds the lock and the gate waits, within the same bound, for that one's proof. A child still
+    unproved at the bound is killed and waited on for at most STOP_WAIT; the refusal stands either way and says whether
+    the child ended or is retained for cleanup."""
     if timer_held(root):
         return
     process = spawn(root)
     deadline = time.monotonic() + TIMER_WAIT
+    status = None
+    child = getattr(process, "pid", None)
     while not timer_held(root):
-        if process is not None and process.poll() is not None and not timer_held(root):
-            raise ShipError(f"the throwaway's lifetime timer exited at once (see {_scratch_folder(root) / TIMER_OUT}); "
-                            "nothing was started")
+        if process is not None and status is None and (status := process.poll()) is not None and not timer_held(root):
+            _note(root, f"the timer pid {child} exited with status {status} before it proved its lock")
+            if status != DUPLICATE:
+                raise ShipError(f"the throwaway's lifetime timer exited at once with status {status} "
+                                f"(see {_scratch_folder(root) / TIMER_OUT}); nothing was started")
         if time.monotonic() >= deadline:
-            raise ShipError(f"the throwaway's lifetime timer did not start within {TIMER_WAIT:g}s; nothing was started")
+            refusal = f"the throwaway's lifetime timer did not start within {TIMER_WAIT:g}s; nothing was started"
+            if process is not None and status is None:
+                outcome = _stop_child(process)
+                _note(root, f"the timer pid {child} {outcome}: unproved within {TIMER_WAIT:g}s")
+                refusal += f"; its child pid {child} {outcome}"
+            raise ShipError(refusal)
         time.sleep(0.02)
+
+
+def _stop_child(process) -> str:
+    """End a refused start's unproved child, waiting at most STOP_WAIT: what became of it, in words. Never raises, so
+    the refusal stands; a child that does not end in time is named as retained for cleanup, never waited on."""
+    try:
+        if process.poll() is not None:
+            return "had exited"
+        process.kill()  # unreaped, so the pid is still this child's own
+        process.wait(timeout=STOP_WAIT)
+        return "was ended"
+    except subprocess.TimeoutExpired:
+        return f"was signalled but had not ended within {STOP_WAIT:g}s and is retained for cleanup"
+    except (OSError, ValueError) as error:
+        return f"could not be stopped ({type(error).__name__}) and is retained for cleanup"
 
 
 def _finish(root: Path) -> None:
@@ -376,9 +546,14 @@ def run_timer(root: Path) -> str:
         sleep(min(POLL, lease["deadline"] - now))
 
 
-def main(root: str) -> int:
+def record_owner(root: Path) -> None:
+    """timer.json, written by the process that has just taken the lock: its pid and start, the owner a gate proves."""
     from .seat import process_start
 
+    _write_json(_scratch_folder(root) / TIMER_RECORD, dict(pid=os.getpid(), start=process_start(os.getpid()), at=clock()))
+
+
+def main(root: str) -> int:
     path = Path(os.path.abspath(root))
     try:
         descriptor = take(path)
@@ -386,10 +561,10 @@ def main(root: str) -> int:
         print(f"lifetime timer: {error}", file=sys.stderr)
         return 1
     if descriptor is None:
-        return 0  # another timer keeps this scratch's lease: a duplicate is harmless
+        print("lifetime timer: another timer holds the lock", file=sys.stderr)
+        return DUPLICATE  # another timer keeps this scratch's lease: a duplicate is harmless
     try:
-        _write_json(_scratch_folder(path) / TIMER_RECORD,
-                    dict(pid=os.getpid(), start=process_start(os.getpid()), at=clock()))
+        record_owner(path)
         print(f"lifetime timer: {run_timer(path)}", file=sys.stderr)
         return 0
     finally:

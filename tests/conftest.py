@@ -323,6 +323,7 @@ def lease_timer(monkeypatch):
         descriptor = disposable_lease.take(root)
         if descriptor is not None:
             held.append(descriptor)
+            disposable_lease.record_owner(root)  # as the real timer names itself once its lock is held
         return None
 
     monkeypatch.setattr(disposable_lease, 'spawn', spawn)

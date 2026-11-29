@@ -437,8 +437,9 @@ def test_a_server_at_the_pinned_path_with_another_identity_is_held_untouched(wor
 def test_a_second_timer_exits_at_once_and_the_timer_leaves_with_its_root(world, lease_timer, monkeypatch):
     t = world.throwaway("a")
     lease.admit(t.ship, "service start")
-    assert lease.main(str(t.root)) == 0 and not (t.root / pool_fence.SCRATCH / lease.TIMER_RECORD).exists(), \
-        "the fixture's stand-in holds the lock: a duplicate does nothing"
+    named = (t.root / pool_fence.SCRATCH / lease.TIMER_RECORD).read_text()
+    assert lease.main(str(t.root)) == lease.DUPLICATE, "the fixture's stand-in holds the lock: a duplicate says so"
+    assert (t.root / pool_fence.SCRATCH / lease.TIMER_RECORD).read_text() == named, "and names no owner of its own"
     monkeypatch.setattr(lease, "sleep", lambda seconds: os.rename(t.root, world.tmp / "moved"))
     assert lease.run_timer(t.root) == "root gone"
     assert not (world.tmp / "moved" / pool_fence.SCRATCH / lease.RECEIPT).exists()
@@ -478,7 +479,9 @@ def test_the_real_timer_starts_detached_and_ends_an_expired_scratch(world, monke
         assert row["server"] == [f"server {server_pid} on {own.socket} ended"]
         assert not seatmod.process_alive(server_pid, record(t.root)["ships"]["throwaway"]["servers"][0]["start"])
         assert adjacent.sessions() == ["Adjacent"]
-        assert "lifetime timer: expired" in (t.root / pool_fence.SCRATCH / lease.TIMER_OUT).read_text()
+        out = (t.root / pool_fence.SCRATCH / lease.TIMER_OUT).read_text()
+        assert "lifetime timer: expired" in out
+        assert f"gate {os.getpid()}: starting the lifetime timer " in out, "the gate records where it started the timer"
         with pytest.raises(lease.Expired):
             lease.admit(t.ship, "service start")
     finally:
