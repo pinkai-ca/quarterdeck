@@ -35,7 +35,7 @@ from .claude_record import input_rows, inspect_entries
 from .types import AUTHENTICATION, Inputs, State, TurnFailure, ControlAnswer, ControlContext, ControlInterruption
 from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejected_limit_info
 from .claude_background import (notification as background_notification, BackgroundBash, BRIDGE_EVENT_ID, LINKED_VERSION,
-                                STOPPED_RESUME,
+                                STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH,
                                 AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
                                 bridge_link_event, bridge_pointer, bridge_status, dated_row, linked_notice_origin,
                                 linked_root, native_task_id, root_tool_result, user_notice)
@@ -614,13 +614,18 @@ def inputs(record: Path, snapshot) -> list[Input]:
     remote_input = _RemoteTypedInput(record.stem)
     remote_line = None
     for line, row in input_rows(record, _Reader.kinds, _Reader.label, found, parse=lambda _: snapshot):
-        if (not snapshot.ends_newline and line == snapshot.line_count
+        complete = snapshot.ends_newline or line != snapshot.line_count
+        if (not complete
                 and (bash_relaunch.pending or bash_relaunch.after_link is not None or remote_input.pending
-                     or watch_completion.pending is not None)):
+                     or watch_completion.pending is not None or task_queue.callback is not None)):
             continue  # a partially appended row cannot finish a join
         kind = row.get('type')
         at = when(row.get('timestamp'))
-        if kind == 'derived-from' and (snapshot.ends_newline or line != snapshot.line_count):
+        if task_queue.callback is not None:
+            task_queue.advance_callback(row, at, complete=complete,
+                                        metadata=row.get('sessionId') == record.stem and data_flow_metadata(row)
+                                        and kind != 'derived-from')
+        if kind == 'derived-from' and complete:
             task_queue.observe_lineage(row)
         remote_disposition = remote_input.take(row, at)
         if remote_disposition == 'event':
@@ -647,7 +652,7 @@ def inputs(record: Path, snapshot) -> list[Input]:
                 found.skip(line, kind, MIXED_REMOTE_INPUT if mixed_remote_input(row)
                            else 'unknown native data-flow metadata')
             continue
-        private, _ = task_queue.take(row, at, complete=snapshot.ends_newline or line != snapshot.line_count)
+        private, _ = task_queue.take(row, at, complete=complete)
         if private:
             continue  # the native task queue produces no receipt for a person
         if kind == 'ai-title' and not ai_title(row):
@@ -733,9 +738,12 @@ def inputs(record: Path, snapshot) -> list[Input]:
     found.extend(entry for entry, phase in queued if phase == 'queued')
     if remote_input.pending:
         found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
-    if (task_queue.pending is not None or task_queue.unknown or bash_relaunch.pending or bash_relaunch.unknown
-            or watch_completion.pending is not None or watch_completion.unknown):
-        found.skip(0, 'queue-operation', 'task notification queue unresolved')
+    other = (bash_relaunch.pending or bash_relaunch.unknown
+             or watch_completion.pending is not None or watch_completion.unknown)
+    if task_queue.pending is not None or task_queue.callback is not None or task_queue.unknown or other:
+        reason = UNPROVED_MONITOR_LAUNCH if not other and task_queue.monitor_launch_unproved() else (
+            'task notification queue unresolved')
+        found.skip(0, 'queue-operation', reason)
     return found
 
 
@@ -1078,13 +1086,18 @@ class _Reader(JsonLinesReader):
         if state.queue_error is None and any(slot.uncertain and slot.phase in ('queued', 'pending')
                                              for slot in self.queue_slots):
             state = replace(state, queue_error='unknown queue operation')
-        other_notice = 'other' in self.task_queue.causes or self.task_queue.pending is not None
+        other_notice = (self.task_queue.causes - {'stopped'} or self.task_queue.pending is not None
+                        or self.task_queue.callback is not None)
         other_queue = (other_notice or self.bash_relaunch.pending or bash_unknown
                        or self.watch_completion.pending is not None or self.watch_completion.unknown)
         if stopped or other_queue:
             named = stopped and not other_queue
-            state = replace(state, pending_tools=None, queue_error=state.queue_error or (
-                STOPPED_RESUME if named else 'task notification queue unresolved'))
+            monitor = (not stopped and not self.bash_relaunch.pending and not bash_unknown
+                       and self.watch_completion.pending is None and not self.watch_completion.unknown
+                       and self.task_queue.monitor_launch_unproved())
+            reason = STOPPED_RESUME if named else (UNPROVED_MONITOR_LAUNCH if monitor else
+                                                 'task notification queue unresolved')
+            state = replace(state, pending_tools=None, queue_error=state.queue_error or reason)
         if self.answering_notice():
             state = replace(state, turn_open=None)
         if self.open is None and self.orphan_auth:
@@ -1111,14 +1124,22 @@ class _Reader(JsonLinesReader):
 
     def take(self, entry: dict) -> None:
         watch_turn = self.open.get('watch_turn') if self.open is not None else None
+        task_callback = self.open is not None and self.open.get('task_callback')
         if (entry is self.unterminated
                 and (self.bash_relaunch.pending or self.bash_relaunch.after_link is not None
-                     or self.remote_input.pending or self.watch_completion.pending is not None or watch_turn is not None)):
+                     or self.remote_input.pending or self.watch_completion.pending is not None
+                     or watch_turn is not None or task_callback)):
             self.tools_known = False
             return
         kind = entry.get("type")
         at = when(entry.get('timestamp'))
         duration = kind == 'system' and entry.get('subtype') == 'turn_duration'
+        callback_end = False
+        if self.task_queue.callback is not None:
+            callback_end = self.task_queue.advance_callback(
+                entry, at, complete=entry is not self.unterminated,
+                metadata=entry.get('sessionId') == self.record.stem and data_flow_metadata(entry)
+                and kind != 'derived-from')
         if watch_turn is not None and not duration:
             watch_turn.advance(entry, at, self.record.stem)
             if kind in ('user', 'assistant'):
@@ -1165,6 +1186,8 @@ class _Reader(JsonLinesReader):
                         self.start_notice_turn(at, watch=entry if evidence.watch else None)
                     else:
                         self.background.delivered_to_child(notice, enqueued_at, self.children.compacted_at)
+                elif notice.kind == 'failed-bash':
+                    self.start_notice_turn(at, task_callback=True)
                 else:
                     self.children.notice(notice, enqueued_at)
                     self.start_notice_turn(at)
@@ -1203,17 +1226,20 @@ class _Reader(JsonLinesReader):
             self.notice_input = None
             self.notice_unanswered = False
             if self.open is not None:
-                proved = watch_turn is None or watch_turn.ends(entry, at, self.record.stem)
+                proved = (callback_end if task_callback else
+                          watch_turn is None or watch_turn.ends(entry, at, self.record.stem))
                 self.end(at, completed=proved, native_end=proved)
-                if watch_turn is None:
+                if watch_turn is None and not task_callback:
                     self.complete_queue(entry)
         elif kind not in ('system', *INPUT_IGNORED):
             self.tools_known = False
 
-    def start_notice_turn(self, at, *, watch=None):
+    def start_notice_turn(self, at, *, watch=None, task_callback=False):
         if self.open is None:
             self.start_turn(dict(started=at, input='', usage={}, tools=[],
                                  reply='', model=None, subagents=self.subagent_turns))
+            if task_callback:
+                self.open['task_callback'] = True
             if (watch is not None and native_task_id(watch.get('uuid')) and native_task_id(watch.get('promptId'))
                     and dated_row(at, watch) is not None):
                 self.last_input, self.last_input_at = '', at
@@ -1514,7 +1540,7 @@ class _Reader(JsonLinesReader):
                 failure=turn.get('auth_failure'),
                 successful=(False if turn.get('api_error') else
                             True if native_end and turn.get('normal_output') else None),
-            ), at if completed and ('watch_turn' not in turn or native_end) else None
+            ), at if completed and (not (turn.keys() & {'watch_turn', 'task_callback'}) or native_end) else None
         )
 
 state = _Reader.read_state

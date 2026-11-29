@@ -861,3 +861,215 @@ def test_only_the_adapters_measured_reasons_are_declared_for_naming():
     assert named_record_holds('claude') == (claude.MIXED_REMOTE_INPUT, STOPPED_RESUME)
     assert named_record_holds('codex') == named_record_holds(None) == ()
     assert 'task notification queue unresolved' not in named_record_holds('claude')
+
+
+def assert_notice_readings_agree(tmp_path, record, rows):
+    warm, turns = claude.read(record)
+    cold_record = fixture(tmp_path / 'cold', rows)
+    cold, cold_turns = claude.read(cold_record)
+    assert replace(warm, last_write=cold.last_write) == cold and turns == cold_turns
+    receipts, cold_receipts = claude.inputs(record), claude.inputs(cold_record)
+    assert receipts == cold_receipts and receipts.skipped == cold_receipts.skipped
+    return warm, receipts
+
+
+@pytest.mark.parametrize('case', ['one-ms', 'exact', 'two-ms', 'later', 'embedded-time', 'wrong-result',
+                                 'wrong-delivery', 'earlier-prompt'])
+def test_remove_first_bash_attachment_only_accepts_the_measured_lead(tmp_path, case):
+    start, sequence, tail = absorbed_bash_transcript()
+    enqueue, thinking, text, call, removal, result, attachment = sequence
+    lead = {'one-ms': -1, 'exact': 0, 'two-ms': -2, 'later': 1}.get(case, -1)
+    stamp = (AT + timedelta(seconds=5, milliseconds=lead)).isoformat()
+    attachment['attachment']['timestamp'] = enqueue['timestamp'] if case == 'embedded-time' else stamp
+    attachment['timestamp'] = stamp
+    if case == 'wrong-result':
+        result['sourceToolAssistantUUID'] = 'another-call-row'
+    elif case == 'wrong-delivery':
+        attachment['attachment']['delivery_id'] = 'another-delivery'
+    elif case == 'earlier-prompt':
+        start[2]['promptId'] = 'another-prompt'
+    rows = [enqueue, removal, thinking, text, call, result, attachment]
+    if case not in ('one-ms', 'exact'):
+        assert_absorbed_notice_hold(tmp_path, start, rows, tail)
+        return
+    record = fixture(tmp_path, start)
+    for entry in rows[:-1]:
+        write(record, [entry], 'a')
+        assert claude.state(record).queue_error and claude.inputs(record).skipped
+    write(record, [attachment, *tail], 'a')
+    state, receipts = assert_notice_readings_agree(tmp_path, record, start + rows + tail)
+    assert state.queue_error is None and not receipts.skipped
+    assert state.pending_tools == state.queued == state.consumed == ()
+
+
+def text_first_bash_transcript():
+    start, sequence, tail = absorbed_bash_transcript()
+    enqueue, _, text, call, removal, result, attachment = sequence
+    context = dict(attachment)
+    context.update(uuid='synthetic-result-context', parentUuid=start[2]['uuid'],
+                   timestamp=row('attachment', 3)['timestamp'], slug='synthetic',
+                   attachment=dict(type='synthetic_context', text='Synthetic context.'))
+    del context['renderedInHumanTurn']
+    start[-1] = context
+    text.update(parentUuid=context['uuid'], requestId='synthetic-request-id')
+    call.update(requestId=text['requestId'])
+    attachment['slug'] = 'synthetic'
+    return start, [enqueue, text, call, removal, result, attachment], tail
+
+
+@pytest.mark.parametrize('fault', [None, 'no-owned-context', 'text-parent', 'request-id', 'request-ref',
+                                  'foreground-parent', 'result-prompt', 'source-id', 'timestamp', 'mixed'])
+def test_text_first_absorption_follows_the_own_result_and_request(tmp_path, fault):
+    start, sequence, tail = text_first_bash_transcript()
+    enqueue, text, call, removal, result, attachment = sequence
+    if fault == 'no-owned-context':
+        start[-1]['parentUuid'] = 'unrelated-result'
+    elif fault == 'text-parent':
+        text['parentUuid'] = 'unrelated-context'
+    elif fault in ('request-id', 'request-ref', 'foreground-parent'):
+        call[{'request-id': 'requestId', 'request-ref': 'requestRef', 'foreground-parent': 'parentUuid'}[fault]] = (
+            'unrelated-request')
+    elif fault == 'result-prompt':
+        result['promptId'] = 'unrelated-prompt'
+    elif fault == 'source-id':
+        attachment['attachment']['source_uuid'] = 'unrelated-removal'
+    elif fault == 'timestamp':
+        attachment['timestamp'] = (AT + timedelta(seconds=4.999)).isoformat()
+    elif fault == 'mixed':
+        independent = monitor_payload(task_only=True)
+        sequence.insert(1, queue(5.01, 'enqueue', content=independent))
+        record = fixture(tmp_path, start + sequence + tail)
+        state, receipts = assert_notice_readings_agree(tmp_path, record, start + sequence + tail)
+        assert state.queue_error and state.queued == (independent,) and receipts.skipped
+        return
+    if fault is not None:
+        assert_absorbed_notice_hold(tmp_path, start, sequence, tail)
+        return
+    record = fixture(tmp_path, start)
+    for entry in sequence[:-1]:
+        write(record, [entry], 'a')
+        assert claude.state(record).queue_error and claude.inputs(record).skipped
+    write(record, [attachment, *tail], 'a')
+    state, receipts = assert_notice_readings_agree(tmp_path, record, start + sequence + tail)
+    assert state.queue_error is None and not receipts.skipped
+    assert state.pending_tools == state.queued == state.consumed == ()
+
+
+MONITOR_CALL = 'synthetic-monitor-call'
+MONITOR_TASK = 'synthetic-monitor-task'
+
+
+def monitor_payload(*, task_only=False):
+    header = f'<task-id>{MONITOR_TASK}</task-id>\n'
+    if not task_only:
+        header += (f'<tool-use-id>{MONITOR_CALL}</tool-use-id>\n'
+                   '<output-file>/synthetic/monitor.output</output-file>\n<status>completed</status>\n')
+    return (f'<task-notification>\n{header}<summary>Synthetic Monitor</summary>\n'
+            '<event>Synthetic event</event>\n</task-notification>')
+
+
+def native_end(second, uuid, parent):
+    return row('system', second, subtype='turn_duration', uuid=uuid, parentUuid=parent, durationMs=1000)
+
+
+def standalone_task_callback(text, *, task_only=False):
+    enqueue, dequeue, carrier = agent_notice(7)
+    enqueue['content'] = carrier['message']['content'] = text
+    if task_only:
+        del carrier['origin']['runId']
+    carrier.update(uuid='synthetic-callback', parentUuid='synthetic-previous-end')
+    reply = row('assistant', 8, uuid='synthetic-callback-reply', parentUuid=carrier['uuid'],
+                message=dict(role='assistant', content=[dict(type='text', text='Synthetic callback reply.')]))
+    finish = native_end(9, 'synthetic-callback-end', reply['uuid'])
+    return [enqueue, dequeue, carrier, reply, finish]
+
+
+@pytest.mark.parametrize('task_only', [False, True], ids=['terminal', 'task-only'])
+def test_a_recorded_monitor_callback_keeps_the_launch_hold(tmp_path, task_only):
+    start, _, _ = absorbed_bash_transcript()
+    monitor = tool(4, MONITOR_CALL, 'Monitor', command='synthetic', timeout_ms=300000)
+    monitor.update(uuid='synthetic-monitor-start', parentUuid=start[-1]['uuid'])
+    acknowledgement = result(4.5, MONITOR_CALL, f'Monitor started: {MONITOR_TASK}',
+                             persistent=False, timeoutMs=300000, taskId=MONITOR_TASK)
+    acknowledgement.update(uuid='synthetic-monitor-ack', parentUuid=monitor['uuid'],
+                           sourceToolAssistantUUID=monitor['uuid'], promptId='synthetic-prompt')
+    start.extend([monitor, acknowledgement, native_end(5, 'synthetic-previous-end', acknowledgement['uuid'])])
+    payload = monitor_payload(task_only=task_only)
+    rows = standalone_task_callback(payload, task_only=task_only)
+    record = fixture(tmp_path, start + rows[:2])
+    claude.state(record)
+    claude.inputs(record)
+    for entry in rows[2:]:
+        write(record, [entry], 'a')
+        assert claude.state(record).queue_error == 'monitor callback: launch unproved'
+        assert claude.inputs(record).skipped[-1]['reason'] == 'monitor callback: launch unproved'
+    state, receipts = assert_notice_readings_agree(tmp_path, record, start + rows)
+    assert state.queued == (payload,) and state.consumed == ()
+    assert [item.text for item in receipts if item.kind == 'accepted'] == ['synthetic prompt']
+    assert claude._Reader(record).background.tasks[SHELL_CALL].terminal is None
+
+
+@pytest.mark.parametrize('fault', [None, 'wrong-summary', 'wrong-output', 'no-timeout-ack', 'wrong-dequeue',
+                                  'carrier-mismatch', 'wrong-parent', 'wrong-end-parent', 'undated-end',
+                                  'resume', 'independent-input'])
+def test_failed_timeout_bash_is_only_settled_by_its_own_finished_callback(tmp_path, fault):
+    start, sequence, _ = timeout_bash_transcript()
+    payload = sequence[0]['content'].replace('<status>completed', '<status>failed').replace(
+        'completed (exit code 0)', 'failed with exit code 17')
+    if fault == 'wrong-summary':
+        payload = payload.replace('"Synthetic"', '"Unrelated"')
+    elif fault == 'wrong-output':
+        payload = payload.replace('/synthetic/shell.output', '/synthetic/wrong.output')
+    elif fault == 'no-timeout-ack':
+        start[2]['toolUseResult'].pop('timedOutAfterMs')
+    start.append(native_end(5, 'synthetic-previous-end', start[-1]['uuid']))
+    rows = standalone_task_callback(payload)
+    if fault == 'wrong-dequeue':
+        rows[1]['sessionId'] = 'foreign-session'
+    elif fault == 'carrier-mismatch':
+        rows[2]['message']['content'] += '\n'
+    elif fault == 'wrong-parent':
+        rows[2]['parentUuid'] = 'other-turn-end'
+    elif fault == 'wrong-end-parent':
+        rows[-1]['parentUuid'] = 'other-reply'
+    elif fault == 'undated-end':
+        rows[-1]['timestamp'] = rows[-1]['timestamp'].split('+')[0]
+    elif fault == 'resume':
+        start.insert(-1, metadata('derived-from', sessions=[dict(type='claude_code_session', id=SESSION,
+                                                               via='resume')]))
+    elif fault == 'independent-input':
+        rows.insert(-1, queue(8.5, 'enqueue', content='independent person input'))
+    record = fixture(tmp_path, start)
+    for entry in rows[:-1]:
+        write(record, [entry], 'a')
+        claude.state(record)
+        claude.inputs(record)
+    assert claude.state(record).queue_error and claude.inputs(record).skipped
+    with record.open('a') as stream:
+        stream.write(json.dumps(rows[-1]))
+    assert claude.state(record).queue_error and claude.inputs(record).skipped
+    with record.open('a') as stream:
+        stream.write('\n')
+    state, receipts = assert_notice_readings_agree(tmp_path, record, start + rows)
+    task = claude._Reader(record).background.tasks.get(SHELL_CALL)
+    if fault not in (None, 'independent-input'):
+        assert state.queue_error and receipts.skipped
+        assert task is None or task.terminal is None
+        return
+    assert state.queue_error is None and state.turn_open is False and not receipts.skipped
+    assert task.terminal == 'failed' and state.pending_tools == ()
+    assert state.queued == (('independent person input',) if fault else ()) and state.consumed == ()
+
+
+def test_mid_turn_failed_bash_uses_the_existing_ordinary_queue_path(tmp_path):
+    start, sequence, tail = timeout_bash_transcript()
+    enqueue = sequence[0]
+    remove, _, attachment = sequence[-3:]
+    payload = enqueue['content'].replace('<status>completed', '<status>failed').replace(
+        'completed (exit code 0)', 'failed with exit code 17')
+    enqueue['content'] = remove['content'] = attachment['attachment']['prompt'] = payload
+    record = fixture(tmp_path, start + sequence + tail)
+    state, receipts = assert_notice_readings_agree(tmp_path, record, start + sequence + tail)
+    assert state.queue_error is None and not receipts.skipped
+    assert state.queued == () and state.consumed == (payload,)
+    assert claude._Reader(record).background.tasks[SHELL_CALL].terminal is None
