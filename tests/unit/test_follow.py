@@ -135,10 +135,12 @@ def test_viewer_schedules_30_hz_despite_render_time_and_early_wakes(monkeypatch)
     terminal.fileno = lambda: 9
     arrivals = SimpleNamespace(fd=post_fd, recipients=lambda: [mail.pop()] if mail else [], close=lambda: None)
     records = SimpleNamespace(current=({}, start), close=lambda: None)
-    viewer = SimpleNamespace(ship=None, specs={}, tmux=None, room=SimpleNamespace(activity={'seat': activity}),
-                             running=lambda: True, paint=paint)
+    viewer = SimpleNamespace(ship=None, specs={}, tmux=None, checker=None, room=SimpleNamespace(activity={'seat': activity}),
+                             presence=None, hold=lambda *_: None, paint=paint)
     monkeypatch.setattr(follow, 'Arrivals', lambda *_: arrivals)
     monkeypatch.setattr(follow, 'Records', lambda *_: records)
+    monkeypatch.setattr(follow, 'Liveness', lambda *_: SimpleNamespace(current=follow.Presence(follow.RUNNING),
+                                                                       close=lambda: None))
     monkeypatch.setattr(follow.os, 'get_terminal_size', lambda _: os.terminal_size((80, 24)))
     monkeypatch.setattr(follow.os, 'read', lambda *_: b'q')
     monkeypatch.setattr(follow.select, 'select', wait)
