@@ -798,7 +798,9 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     class PrivateSeat(seat.Seat):
         def __init__(self, copied, spec, tmux, *, resumed=False):
             super().__init__(copied, spec, tmux)
-            self.raw = self.home / 'projects' / str(copied.workspace).replace('/', '-') / (SESSION + '.jsonl')
+            # The reader scans every project folder of the home, so the folder name is the fixture's own: one
+            # derived from the temporary path could pass the 255-byte name limit under a longer test root.
+            self.raw = self.home / 'projects' / 'qualification-workspace' / (SESSION + '.jsonl')
             self.resumed = resumed
 
         def publish_launch(self):
