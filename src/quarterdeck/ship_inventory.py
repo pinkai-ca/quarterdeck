@@ -54,8 +54,6 @@ def _project_of(folder: Path) -> Path:
 
 def anchors(named: str | None, from_ship: str | None) -> tuple[Path | None, Path | None]:
     """An installed ship's venv supplies its own folder when neither the caller nor cwd names a project."""
-    installed = Path(sys.prefix)
-    own = installed.parent.parent if installed.name == 'venv' and installed.parent.name == ship.RUNTIME else None
     if selected := named or from_ship:
         candidate = Path(selected)
         try:
@@ -63,15 +61,26 @@ def anchors(named: str | None, from_ship: str | None) -> tuple[Path | None, Path
         except (OSError, RuntimeError):
             folder = Path(os.path.abspath(candidate))
         return _project_of(folder), folder
+    project = project_anchor(allow_standalone=True)
+    return project, _selection(project)
+
+
+def project_anchor(*, allow_standalone: bool = False) -> Path | None:
+    """Find the source checkout, a checkout at cwd, or the project of the installed copy."""
     project = standing.checkout_dir()
     if project is None:
         here = Path.cwd()
         project = next((candidate for candidate in (here, *here.parents)
                         if (candidate / '.git').exists() and (candidate / 'src/quarterdeck/install.py').is_file()
                         and (candidate / 'pyproject.toml').is_file()), None)
-    if project is None and own is not None:
-        project = _project_of(own)
-    return project, _selection(project)
+    if project is not None:
+        return project
+    installed = Path(sys.prefix)
+    if installed.name == 'venv' and installed.parent.name == ship.RUNTIME:
+        own = installed.parent.parent
+        if allow_standalone or own.parent.name == 'ships':
+            return _project_of(own)
+    return None
 
 
 def _selection(project: Path | None) -> Path | None:

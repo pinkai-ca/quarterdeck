@@ -32,6 +32,7 @@ def project(tmp_path, monkeypatch):
     root = Project(tmp_path / "project")
     (root / "ships").mkdir(parents=True)
     monkeypatch.setattr(standing, "PROJECT_DIR", root)
+    monkeypatch.setattr(standing, "checkout_dir", lambda: root)
     handed = []
     monkeypatch.setattr(install, "handoff", lambda folder, argv: handed.append(
         (Path(folder), list(argv), os.environ.get(cli.HANDED))))
@@ -533,9 +534,8 @@ raise SystemExit(cli.main())
     assert len(result.stderr.splitlines()) == 1
 
 
-def test_the_installed_copy_requires_a_named_ship_and_has_no_default_mark(project, tmp_path):
+def test_other_verbs_in_the_installed_copy_keep_requiring_a_named_ship(project, tmp_path):
     folder = ship(project, "endeavour")
-    other = ship(project, "defiant")
     qd = synthetic_copy(folder, capable=True)
     mark(project, "endeavour\n")
     refusal = "qd: this is a ship's own copy; name its ship with --ship or QD_SHIP\n"
@@ -544,17 +544,82 @@ def test_the_installed_copy_requires_a_named_ship_and_has_no_default_mark(projec
         return subprocess.run([str(qd), *argv], cwd=project, capture_output=True, text=True,
                               env={**os.environ, **env})
 
-    for argv in (("ledger",), ("default",), ("default", "defiant")):
-        result = invoke(*argv)
-        assert (result.returncode, result.stdout, result.stderr) == (2, "", refusal)
-    for argv in (("default",), ("default", "defiant")):
-        result = invoke(*argv, QD_SHIP=str(other))
-        assert (result.returncode, result.stdout, result.stderr) == (2, "", refusal)
+    result = invoke("ledger")
+    assert (result.returncode, result.stdout, result.stderr) == (2, "", refusal)
     assert invoke("ledger", QD_SHIP=str(folder)).returncode == 0
     result = invoke("--ship", str(folder), "ledger", QD_SHIP=str(tmp_path / "absent"))
     assert result.returncode == 0 and "(default ship:" not in result.stdout
     assert invoke("laws").returncode == 0
     assert (project / "ships/.default").read_bytes() == b"endeavour\n"
+
+
+@pytest.mark.parametrize(("ship_override", "seat", "notice"), [
+    (False, False, ""),
+    (True, False, "QD_SHIP is set in this shell and wins over the default ship; unset it to use the default\n"),
+    (True, True, "this shell is a seat: it acts on its own QD_SHIP and never on the default ship\n"),
+    (False, True, "this shell is a seat: it acts on its own QD_SHIP and never on the default ship\n"),
+])
+def test_installed_default_uses_its_project_for_both_forms(project, tmp_path, ship_override, seat, notice):
+    folder = ship(project, "endeavour")
+    other = ship(project, "defiant")
+    qd = synthetic_copy(folder, capable=True)
+    separate = tmp_path / "separate"
+    (separate / "ships").mkdir(parents=True)
+    override = ship(separate, "voyager")
+    mark(separate, "voyager\n")
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    if ship_override:
+        env["QD_SHIP"] = str(override)
+    if seat:
+        env["QD_SEAT"] = "worker-1"
+
+    def invoke(*argv):
+        result = subprocess.run([str(qd), "default", *argv], cwd=tmp_path, capture_output=True, text=True, env=env)
+        assert result.stderr == ""
+        return result.returncode, result.stdout
+
+    mark_file = project / "ships/.default"
+
+    def snapshot():
+        return {path: path.read_bytes() if path.is_file() and not path.is_symlink() else None
+                for path in tmp_path.rglob("*") if path != mark_file}
+
+    before = snapshot()
+    code, out = invoke()
+    assert code == 1 and out.startswith("no default ship · no default ship among several: defiant, endeavour")
+    assert out.splitlines(keepends=True)[1:] == ([notice] if notice else [])
+    assert not mark_file.exists() and snapshot() == before
+
+    assert invoke("defiant") == (0, f"default ship: defiant · now marked in ships/.default · {other}\n{notice}")
+    assert mark_file.read_bytes() == b"defiant\n"
+    assert invoke() == (0, f"default ship: defiant · marked in ships/.default · {other}\n{notice}")
+    assert mark_file.read_bytes() == b"defiant\n"
+    assert snapshot() == before  # law: one-folder
+
+
+def test_standalone_copy_without_a_checkout_explains_how_to_use_default(project, tmp_path):
+    standalone = ship(project, "standalone")
+    standalone = standalone.rename(project / standalone.name)
+    alternate = ship(project, "endeavour")
+    ship(project, "defiant")
+    qd = synthetic_copy(standalone, capable=True)
+    mark(project, "endeavour\n")
+    env = {**os.environ, "QD_SHIP": str(alternate)}
+    for argv in ([], ["defiant"]):
+        result = subprocess.run([str(qd), "default", *argv], cwd=tmp_path, capture_output=True, text=True, env=env)
+        assert (result.returncode, result.stdout, result.stderr) == (
+            2, "", "qd: cannot find the default ship's project; run this command from a Quarterdeck checkout "
+                   "or use the installed qd of a ship under the project's ships/ folder\n",
+        )
+    assert (project / "ships/.default").read_bytes() == b"endeavour\n"
+
+    (project / ".git").touch()
+    (project / "pyproject.toml").touch()
+    (project / "src/quarterdeck").mkdir(parents=True)
+    (project / "src/quarterdeck/install.py").touch()
+    result = subprocess.run([str(qd), "default", "defiant"], cwd=alternate, capture_output=True, text=True, env=env)
+    assert result.returncode == 0 and result.stderr == ""
+    assert (project / "ships/.default").read_bytes() == b"defiant\n"
 
 
 # -- doctor -----------------------------------------------------------------------------

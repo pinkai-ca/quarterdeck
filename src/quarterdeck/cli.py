@@ -1077,19 +1077,24 @@ def cmd_laws(args: argparse.Namespace) -> Reading:
 
 
 def cmd_default(args: argparse.Namespace) -> Reading:
+    from . import ship_inventory
+
     if args.ship is not None:
         raise ShipError("name the ship as the argument")
-    ships = shipmod.ships_folder()
+    project = ship_inventory.project_anchor()
+    if project is None:
+        raise ShipError("cannot find the default ship's project; run this command from a Quarterdeck checkout "
+                        "or use the installed qd of a ship under the project's ships/ folder")
     if args.name:
         name = args.name
         given = Path(name).expanduser()
-        if len(given.parts) > 1 and given.resolve().parent == ships.resolve():
+        if len(given.parts) > 1 and given.resolve().parent == shipmod.ships_folder(project).resolve():
             name = given.name  # ships/<name> or its full path names the same folder
-        folder = shipmod.mark_default(name)
+        folder = shipmod.mark_default(name, project=project)
         data = dict(ship=folder.name, folder=folder, how="mark", marked=True, reason=None)
     else:
         try:
-            folder, how = shipmod.default_ship()
+            folder, how = shipmod.default_ship(project=project)
             data = dict(ship=folder.name, folder=folder, how=how, marked=False, reason=None)
         except ShipError as error:
             args.exit_code = 1
