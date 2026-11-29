@@ -37,8 +37,8 @@ from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejec
 from .claude_background import (notification as background_notification, BackgroundBash, BRIDGE_EVENT_ID, LINKED_VERSION,
                                 STOPPED_RESUME,
                                 AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
-                                bridge_link_event, bridge_pointer, bridge_status, linked_notice_origin,
-                                linked_root, native_task_id, user_notice)
+                                bridge_link_event, bridge_pointer, bridge_status, dated_row, linked_notice_origin,
+                                linked_root, native_task_id, root_tool_result, user_notice)
 from .claude_children import Children, fingerprint as children_fingerprint
 
 from .. import durable, seat_files
@@ -982,6 +982,40 @@ class _ClaudeState(State):
     input_hold: str | None = None  # an input the record holds by name, of unknown time; no screen lifts it
 
 
+@dataclass
+class _WatchTurn:
+    """The root lineage from a proved recorded watch callback to its own timed end."""
+
+    prompt: str
+    parent: str | None
+    latest: datetime
+    answered: bool = False
+
+    def linked(self, row, at, session):
+        return (self.parent is not None and row.get('version') == TYPED_PASTE_VERSION
+                and linked_root(row, session) and row.get('session_id', session) == session
+                and row.get('parentUuid') == self.parent and native_task_id(row.get('uuid'))
+                and row['uuid'] != self.parent and dated_row(at, row) is not None and at >= self.latest)
+
+    def advance(self, row, at, session):
+        kind = row.get('type')
+        if kind == 'derived-from':
+            self.parent = None
+        if kind not in ('assistant', 'user', 'attachment', 'system'):
+            return
+        if (not self.linked(row, at, session)
+                or kind == 'user' and (root_tool_result(row) is None or row.get('promptId') != self.prompt
+                                       or row.get('sourceToolAssistantUUID') != self.parent)):
+            self.parent = None
+            return
+        self.parent, self.latest = row['uuid'], at
+        self.answered |= kind == 'assistant'
+
+    def ends(self, row, at, session):
+        return (self.answered and self.linked(row, at, session)
+                and type(row.get('durationMs')) is int and row['durationMs'] > 0)
+
+
 class _Reader(JsonLinesReader):
     parse_snapshot = staticmethod(claude_record.parse)
     kinds = ('assistant', 'queue-operation', 'system', 'user')
@@ -1017,6 +1051,7 @@ class _Reader(JsonLinesReader):
         self.extra_usage = []
         self.notice_input = None  # accounting candidate only: a notice cannot open a turn
         self.notice_unanswered, self.notice_at = False, None  # a notice no assistant row has followed, and its time
+        self.watch_input_id = None  # input identity is distinct from a person's prompt or a receipt
         super().__init__(record, snapshot)
 
     def state(self, *, launched_at=None):
@@ -1034,7 +1069,7 @@ class _Reader(JsonLinesReader):
         bash_unknown = self.bash_relaunch.unresolved(boundary, settled_calls)
         state = replace(self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
                                               launched_at=launched_at, settled_watches=settled_calls),
-                        walls=tuple(self.walls))
+                        walls=tuple(self.walls), input_id=self.watch_input_id)
         startup = self.remote_control_startup
         if (self.remote_input.pending
                 or self.metadata_session is not None and self.children.sessions != {self.metadata_session}
@@ -1075,13 +1110,17 @@ class _Reader(JsonLinesReader):
         return (self.clock() - at).total_seconds() < NOTICE_GRACE_SECONDS
 
     def take(self, entry: dict) -> None:
+        watch_turn = self.open.get('watch_turn') if self.open is not None else None
         if (entry is self.unterminated
                 and (self.bash_relaunch.pending or self.bash_relaunch.after_link is not None
-                     or self.remote_input.pending or self.watch_completion.pending is not None)):
+                     or self.remote_input.pending or self.watch_completion.pending is not None or watch_turn is not None)):
             self.tools_known = False
             return
         kind = entry.get("type")
         at = when(entry.get('timestamp'))
+        duration = kind == 'system' and entry.get('subtype') == 'turn_duration'
+        if watch_turn is not None and not duration:
+            watch_turn.advance(entry, at, self.record.stem)
         remote_disposition = self.remote_input.take(entry, at)
         if remote_disposition == 'unbound':
             self.tools_known = False
@@ -1115,10 +1154,10 @@ class _Reader(JsonLinesReader):
         private, evidence = self.task_queue.take(entry, at, complete=entry is not self.unterminated)
         if private:
             if evidence is not None:
-                notice, enqueued_at = evidence
+                notice, enqueued_at = evidence.notice, evidence.at
                 if notice.kind == 'bash':
                     if kind == 'user':
-                        self.start_notice_turn(at)  # a recorded callback can own later root tool calls
+                        self.start_notice_turn(at, watch=entry if evidence.watch else None)
                     else:
                         self.background.delivered_to_child(notice, enqueued_at, self.children.compacted_at)
                 else:
@@ -1155,19 +1194,28 @@ class _Reader(JsonLinesReader):
                 self.consume_queued(text, receipt=entry)
         elif kind == "assistant":
             self.assistant(entry)
-        elif kind == "system" and entry.get("subtype") == "turn_duration":
+        elif duration:
             self.notice_input = None
             self.notice_unanswered = False
             if self.open is not None:
-                self.end(when(entry.get("timestamp")), native_end=True)
-                self.complete_queue(entry)
+                proved = watch_turn is None or watch_turn.ends(entry, at, self.record.stem)
+                self.end(at, completed=proved, native_end=proved)
+                if watch_turn is None:
+                    self.complete_queue(entry)
         elif kind not in ('system', *INPUT_IGNORED):
             self.tools_known = False
 
-    def start_notice_turn(self, at):
+    def start_notice_turn(self, at, *, watch=None):
         if self.open is None:
             self.start_turn(dict(started=at, input='', usage={}, tools=[],
                                  reply='', model=None, subagents=self.subagent_turns))
+            if (watch is not None and native_task_id(watch.get('uuid')) and native_task_id(watch.get('promptId'))
+                    and dated_row(at, watch) is not None):
+                self.last_input, self.last_input_at = '', at
+                self.watch_input_id = watch['promptId']
+                self.open['watch_turn'] = _WatchTurn(self.watch_input_id, watch['uuid'], at)
+            elif self.watch_input_id is not None:
+                self.last_input_at = self.watch_input_id = None
         else:
             self.tools_known = False  # this native notice belongs to a separate root turn
 
@@ -1313,6 +1361,7 @@ class _Reader(JsonLinesReader):
             self.notice_unanswered = False
             self.orphan_auth = None
             self.last_input, self.last_input_at = text, when(entry.get("timestamp"))
+            self.watch_input_id = None
             self.consume_queued(text)
             if self.open is not None:
                 self.end(self.last_input_at, completed=False)  # a later prompt bounds accounting, not terminal evidence
@@ -1460,7 +1509,7 @@ class _Reader(JsonLinesReader):
                 failure=turn.get('auth_failure'),
                 successful=(False if turn.get('api_error') else
                             True if native_end and turn.get('normal_output') else None),
-            ), at if completed else None
+            ), at if completed and ('watch_turn' not in turn or native_end) else None
         )
 
 state = _Reader.read_state

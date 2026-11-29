@@ -456,6 +456,87 @@ def test_a_delivered_watch_can_rearm_with_a_known_empty_queue(tmp_path):
     assert not claude.inputs(path).skipped
 
 
+def standalone_watch_callback():
+    immediate_rows = immediate()
+    enqueue, dequeue, callback = immediate_rows[0], immediate_rows[3], immediate_rows[6]
+    enqueue['timestamp'] = stamp(3.5)  # the preceding turn is already closed
+    context = row('attachment', 4.15, NEW, uuid='callback-context', parentUuid=callback['uuid'],
+                  session_id=SESSION, attachment=dict(type='session_context'))
+    reply, ending = immediate_rows[-2:]
+    reply.update(parentUuid=context['uuid'], madeBy='model')
+    return [enqueue, dequeue, callback, context, reply, ending]
+
+
+def test_a_dequeued_watch_callback_owns_its_timed_turn_without_queuing_input(tmp_path):
+    prefix, delivery = started_watch(), standalone_watch_callback()
+    path = record(tmp_path, prefix)
+    original = claude.state(path)
+    assert original.last_input_at.isoformat() == stamp(0)
+    with path.open('a') as stream:
+        for entry in delivery[:2]:
+            stream.write(json.dumps(entry) + '\n')
+            stream.flush()
+            state = claude.state(path)
+            assert state.queue_error == 'task notification queue unresolved'
+            assert state.last_input_at == original.last_input_at
+        for entry in delivery[2:-1]:
+            stream.write(json.dumps(entry) + '\n')
+            stream.flush()
+        asking = claude.state(path)
+        assert asking.turn_open is True and asking.queued == ()
+        assert asking.last_input_at.isoformat() == stamp(4.1)
+        assert asking.input_id == 'prompt-callback'
+        stream.write(json.dumps(delivery[-1]))
+        stream.flush()
+        assert claude.state(path).turn_open is True
+        stream.write('\n')
+    state, turns = claude.read(path)
+    cold, cold_turns = claude.read(record(tmp_path / 'cold', prefix + delivery))
+    assert replace(state, last_write=cold.last_write) == cold and turns == cold_turns
+    assert state.turn_open is False and state.queued == state.consumed == state.pending_tools == ()
+    assert state.queue_error is None
+    assert (state.last_input_at, state.input_id) == (asking.last_input_at, asking.input_id)
+    ending = state.completed_turns[-1]
+    assert ending.timed and ending.started == asking.last_input_at and ending.ended.isoformat() == stamp(5.1)
+    assert [entry.text for entry in claude.inputs(path)] == ['Arm the inbox watch.']
+    assert not claude.inputs(path).skipped
+    assert claude.person_inputs(path, ()) == [original.last_input_at]
+
+
+@pytest.mark.parametrize('fault', ['no-dequeue', 'wrong-output', 'earlier-launch', 'wrong-end-parent',
+                                   'foreign-end', 'queued-input', 'independent-stop'])
+def test_a_watch_callback_keeps_unproved_turns_and_independent_queue_work_held(tmp_path, fault):
+    prefix, delivery = started_watch(), standalone_watch_callback()
+    if fault == 'no-dequeue':
+        del delivery[1]
+    elif fault == 'wrong-output':
+        delivery[0]['content'] = delivery[0]['content'].replace(OUT, '/synthetic/other')
+        delivery[2]['message']['content'] = delivery[0]['content']
+    elif fault == 'earlier-launch':
+        prefix.append(dict(type='derived-from', v=1, sessionId=SESSION,
+                           sessions=[dict(type='claude_code_session', id=SESSION, via='resume')]))
+    elif fault == 'wrong-end-parent':
+        delivery[-1]['parentUuid'] = END
+    elif fault == 'foreign-end':
+        delivery[-1]['sessionId'] = 'other-session'
+    elif fault == 'queued-input':
+        delivery.insert(-1, queue('enqueue', 5.05, content='Concurrent input.'))
+    else:
+        prefix = [resume_notice(task='prior-task', call='prior-call')] + prefix
+    state = claude.state(record(tmp_path, prefix + delivery))
+    if fault == 'queued-input':
+        assert state.queued == ('Concurrent input.',) and state.queue_error is None
+        assert state.completed_turns[-1].started == state.last_input_at
+    elif fault in ('wrong-end-parent', 'foreign-end'):
+        assert state.input_id == 'prompt-callback'
+        assert len(state.completed_turns) == 1 and state.completed_turns[-1].ended < state.last_input_at
+    elif fault == 'independent-stop':
+        assert state.input_id == 'prompt-callback'
+        assert state.queue_error == claude_background.STOPPED_RESUME
+    else:
+        assert state.input_id is None and state.queue_error == 'task notification queue unresolved'
+
+
 @pytest.mark.parametrize('fault', ['unrelated-tool', 'later-user', 'foreign-session', 'dequeue-before-enqueue',
                                    'wrong-parent', 'unbound-notice', 'intervening-queue', 'no-timed-end'])
 def test_unmeasured_immediate_dispositions_keep_the_queue_unknown(tmp_path, fault):

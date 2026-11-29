@@ -273,6 +273,13 @@ class PendingNotice:
     unmeasured: bool = False  # a row since the enqueue that no measured absorption admits before its opening row
 
 
+@dataclass(frozen=True)
+class DequeuedNotice:
+    notice: TaskNotice
+    at: datetime
+    watch: bool = False
+
+
 ABSORPTION_CONTEXT = frozenset({
     'environment', 'model', 'deferred_tools_delta', 'agent_listing_delta', 'mcp_instructions_delta', 'skill_listing',
     'total_tokens_reminder', 'session_context', 'date', 'credential_org', 'prompt_snapshot',
@@ -394,10 +401,15 @@ class TaskNoticeQueue:
                     return True, None
                 self.pending = None
                 self.turn = RootTurn(entry['promptId'], at)
-                if notice.kind == 'bash' and (notice.call in self.earlier_calls
-                                             or not self.background.complete_dequeued_notice(pending)):
-                    self._unknown()
-                return True, (notice, pending.at)
+                watch = False
+                if notice.kind == 'bash':
+                    if notice.call in self.earlier_calls or not self.background.complete_dequeued_notice(pending):
+                        self._unknown()
+                    else:
+                        origin = self.background.tasks[notice.call].watch
+                        watch = (origin is not None and origin.exact_acknowledgement
+                                 and native_task_id(origin.prompt) and origin.prompt != entry['promptId'])
+                return True, DequeuedNotice(notice, pending.at, watch)
             stopped = stopped_resume_notice(entry, self.session) if pending is None else None
             if stopped is not None:
                 self.stopped.append((dated_row(at, entry) if complete else None, *stopped))
@@ -443,7 +455,7 @@ class TaskNoticeQueue:
                 and entry.get('reason') == 'delivered_to_agent' and pending.notice.kind == 'bash'
                 and pending.text == text):
             self.pending = None
-            return True, (pending.notice, pending.at)
+            return True, DequeuedNotice(pending.notice, pending.at)
         if operation == 'remove' and complete and self._absorb_completion(entry, at, pending, 'private'):
             return True, None
         self._unknown()
