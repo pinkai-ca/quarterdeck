@@ -355,6 +355,93 @@ def test_the_service_names_the_protocol_in_its_identity(tmp_path):
     assert json.loads((tmp_path / 'service.identity.json').read_text())['protocols'] == [tended_access.PROTOCOL]
 
 
+# -- restart and fresh by an admitted actor -------------------------------------------------------------------------
+
+
+def admitted(fleet_pair, monkeypatch, *words):
+    """The target's copy has admitted spock@tender for ``words``, as its own qd does before running the verb."""
+    monkeypatch.setenv(tended_access.ACTOR_ENV, 'spock@tender')
+    capable_service(monkeypatch)
+    args = parsed('--ship', str(fleet_pair.mission), *words)
+    assert cli.tended_admit(args) is None and tended_access.actor() == 'spock@tender'
+    return args
+
+
+def lifecycle_calls(monkeypatch):
+    """Every call relaunch makes that changes a seat's state, recorded; the hold and intent ones still run."""
+    from quarterdeck import request_queue, resting_failover, seat as seatmod, write_bound, relaunch_intent
+    calls = []
+
+    def spy(owner, name, result=None, through=False):
+        original = getattr(owner, name)
+
+        def recorded(*args, **kwargs):
+            calls.append((name, args, kwargs))
+            return original(*args, **kwargs) if through else result
+        monkeypatch.setattr(owner, name, recorded)
+
+    spy(write_bound, 'lift', through=True)
+    spy(relaunch_intent, 'clear', through=True)
+    spy(resting_failover, 'require_clear')
+    spy(cli.service, 'request', result='filed')
+    spy(request_queue, 'direct')
+    spy(request_queue, 'cancel')
+    spy(seatmod.Seat, 'restart')
+    spy(seatmod.Seat, 'fresh')
+    monkeypatch.setattr(request_queue, 'launch_binding', lambda seat: None)
+    return calls
+
+
+def held_fixtures(runtime: Path, seat: str) -> dict:
+    """A synthetic write-bound hold and relaunch intent for ``seat``, as bytes."""
+    from quarterdeck import relaunch_intent, write_bound
+    written = {write_bound.path(runtime, seat): json.dumps(dict(seat=seat, outcome='held')).encode() + b'\n',
+               relaunch_intent.path(runtime, seat): json.dumps(dict(seat=seat, kind='relaunch')).encode() + b'\n'}
+    for path, data in written.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return written
+
+
+@pytest.mark.parametrize('verb', ['restart', 'fresh'])
+def test_an_actors_relaunch_of_a_human_session_seat_is_refused_before_any_change(fleet_pair, monkeypatch, verb):
+    args = admitted(fleet_pair, monkeypatch, verb, 'desk')
+    runtime = ship.load(fleet_pair.mission).runtime
+    written = held_fixtures(runtime, 'desk')
+    calls = lifecycle_calls(monkeypatch)
+    with pytest.raises(ShipError) as refused:
+        args.run(args)
+    assert str(refused.value) == "refused: desk sits in a human's session; spock@tender acts on no seat there"
+    assert calls == [], 'no hold lifted, no intent cleared, nothing asked of the service or the seat'
+    assert {path: path.read_bytes() for path in written} == written, 'hold and intent byte for byte as they were'
+    assert not (runtime / 'log' / 'service.jsonl').exists()
+
+
+def test_an_actors_restart_of_a_crew_seat_keeps_the_lifecycle_path(fleet_pair, monkeypatch):
+    args = admitted(fleet_pair, monkeypatch, 'restart', 'worker1')
+    runtime = ship.load(fleet_pair.mission).runtime
+    calls = lifecycle_calls(monkeypatch)
+    assert args.run(args) == 'filed'
+    names = [name for name, _, _ in calls]
+    assert names == ['require_clear', 'lift', 'request'], names
+    assert calls[1][1] == (runtime, 'worker1', 'qd restart by spock@tender')
+    _, positional, keywords = calls[2]
+    assert positional == (runtime, 'relaunch')
+    assert keywords == dict(seat='worker1', resume=True, caller='spock@tender', origin=None)
+
+
+def test_a_local_relaunch_takes_no_actor_check(fleet_pair, monkeypatch):
+    """With no admitted actor, a seat of the ship itself (or its operator) relaunches as before."""
+    monkeypatch.setenv('QD_SEAT', 'spock')
+    monkeypatch.setenv('QD_SHIP', str(fleet_pair.mission))
+    monkeypatch.setattr(tended_access, 'authority', lambda *a, **k: pytest.fail('no actor to judge'))
+    calls = lifecycle_calls(monkeypatch)
+    monkeypatch.setattr(cli.seatmod.Seat, 'is_working', lambda self: True)
+    assert cli.relaunch(ship.load(fleet_pair.mission), 'desk', resume=True) == 'filed'
+    assert [name for name, _, _ in calls] == ['require_clear', 'lift', 'request']
+    assert calls[2][2]['caller'] == 'spock'
+
+
 # -- the tender's status -------------------------------------------------------------------------------------------
 
 

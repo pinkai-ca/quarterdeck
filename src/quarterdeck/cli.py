@@ -718,6 +718,12 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
     seat's own word that what it has running may be lost: only the seat itself can give it, for itself."""
     from . import request_queue, tended_access
     target = this_seat(ship, name)
+    if (actor := tended_access.actor()) is not None:
+        # A tended ship's actor is judged for this seat before anything below changes its state: a seat in a
+        # human's session keeps its hold and its intent. The service judges the request again when it comes.
+        verb = 'restart' if resume else 'fresh'
+        if (refused := tended_access.authority(ship, actor, verb, seat_of(ship, target))) is not None:
+            raise ShipError(refused)
     if cancel is not None:
         return request_queue.cancel(ship.runtime, target, None if cancel == '*' else cancel)
     seat = seat_of(ship, target)
