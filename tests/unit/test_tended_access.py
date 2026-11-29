@@ -55,6 +55,15 @@ SEAT_ENVIRONMENT = ('QD_SEAT', 'QD_SHIP', 'TMUX', 'TMUX_PANE', 'QD_TMUX_SOCKET',
                     tended_access.ACTOR_ENV)
 
 
+@pytest.fixture(autouse=True)
+def actor_left_behind(monkeypatch):
+    """A routed command sets the actor in this process's environment, as a seat's qd does before its handoff; an
+    in-process test that never reaches the target's admission would leave it for the next test in this process.
+    Recorded here, it is gone when each test ends."""
+    monkeypatch.setenv(tended_access.ACTOR_ENV, '')
+    monkeypatch.delenv(tended_access.ACTOR_ENV)
+
+
 def declare(project: Path, name: str, tended_by: str | None = None) -> Path:
     folder = project / 'ships' / name
     folder.mkdir(parents=True)
@@ -402,6 +411,29 @@ def test_qd_check_asks_for_one_tended_read_when_its_ship_tends_one(fleet_pair):
     body = check._task_body(Path('/p.txt'), 'qd-check-1', minimal=True, tended=(fleet_pair.mission, read_file))
     assert (f'qd --ship {fleet_pair.mission} status --line; echo "tended-read $?" > {read_file}\n') in body
     assert 'tended' not in check._task_body(Path('/p.txt'), 'qd-check-1', minimal=True)
+
+
+def test_qd_check_tended_read_quotes_a_project_path_with_a_space_and_an_apostrophe(tmp_path):
+    """The seat runs the step through its shell exactly as written: each path stays one word."""
+    import subprocess
+    from quarterdeck import check
+    project = tmp_path / "the crew's project"
+    target = project / 'ships' / 'mission'
+    read_file = project / 'ships' / 'tender' / 'runtime' / 'check' / 'read.txt'
+    for folder in (target, read_file.parent):
+        folder.mkdir(parents=True)
+    body = check._task_body(Path('/p.txt'), 'qd-check-1', minimal=True, tended=(target, read_file))
+    command = body.split('exactly as written, and nothing else for this step:\n', 1)[1].split('\n', 1)[0]
+    stub = tmp_path / 'bin'
+    stub.mkdir()
+    words = tmp_path / 'words.json'
+    (stub / 'qd').write_text(f'#!{sys.executable}\nimport json, sys\n'
+                             f'json.dump(sys.argv[1:], open({str(words)!r}, "w"))\n')
+    (stub / 'qd').chmod(0o755)
+    environment = dict(os.environ, PATH=f'{stub}{os.pathsep}{os.environ["PATH"]}')
+    subprocess.run(['/bin/sh', '-c', command], check=True, env=environment)
+    assert json.loads(words.read_text()) == ['--ship', str(target), 'status', '--line']
+    assert read_file.read_text() == 'tended-read 0\n'
 
 
 @pytest.mark.parametrize('written, receipt, jailed, passed', [

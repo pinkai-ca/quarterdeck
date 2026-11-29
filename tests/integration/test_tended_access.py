@@ -16,6 +16,14 @@ from .test_list_sessions import owned_inventory_processes, read
 from .waiting import wait_for
 
 
+@pytest.fixture(autouse=True)
+def actor_left_behind(monkeypatch):
+    """A routed command sets the actor in this process's environment before its handoff to the target's copy;
+    recorded here, it never reaches the next test in this process."""
+    monkeypatch.setenv(tended_access.ACTOR_ENV, '')
+    monkeypatch.delenv(tended_access.ACTOR_ENV)
+
+
 def fake_ship(drydock, folder, *, tended=False):
     shutil.copytree(drydock, folder)
     (folder / 'ship.toml').write_text(f'''[ship]

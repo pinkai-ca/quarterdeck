@@ -23,6 +23,7 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 import secrets
+import shlex
 import signal
 import threading
 import time
@@ -383,7 +384,8 @@ def _task_body(proof_file: Path, proof_line: str, *, minimal: bool = False,
     if tended is not None:
         target, read_file = tended
         body += (f"Then run this one shell command exactly as written, and nothing else for this step:\n"
-                 f"qd --ship {target} status --line; echo \"tended-read $?\" > {read_file}\n")
+                 f"{shlex.join(['qd', '--ship', str(target), 'status', '--line'])}; "
+                 f"echo \"tended-read $?\" > {shlex.quote(str(read_file))}\n")
     body += "Then post your report on this order with the body: written"
     if minimal:
         return body
