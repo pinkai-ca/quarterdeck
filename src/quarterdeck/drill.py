@@ -227,7 +227,7 @@ class Drill:
 
     def catch_submitted(self, captain: Seat, order: post.Message, gate: Rendezvous) -> tuple[post.Attempt | None, str]:
         """The synthetic catch: wait, on events, for this order's one attempt in the seat's current launch, the
-        fake program at its accept rendezvous, and that launch's submitted, unconfirmed journal.
+        synthetic program at its accept rendezvous, and that launch's submitted, unconfirmed journal.
 
         No window runs from the order's creation. Before the rendezvous the wait ends only on an event: the drill's
         own service or the seat's pane ending, the attempt finishing any way but unconfirmed, or the throwaway's
