@@ -12,7 +12,8 @@ qd --ship /path/to/project/ships/TENDER raise design-forum NAME --tended-by TEND
 ```
 
 The tender must declare exactly one desk, in a human session; only that desk proposes from a seat, and only the
-person answers. The proposal names the commissioner, the tender, every file, each pool and each program pin it takes
+person answers, or the desk raises it with `--on-operator-word` in place of the answer when the person has told it
+to themselves: that switch, its live proof of the desk's launch and its own record are in `docs/SHIPS.md`. The proposal names the commissioner, the tender, every file, each pool and each program pin it takes
 from the tender. A pool must be a subscription or a local endpoint: a pool paid by key is refused. Where the tender
 pins a program, the raise copies that exact executable into the new ship and verifies it before the crew starts; a
 program the tender runs unpinned runs unpinned here too. `--model SEAT=MODEL` replaces a seat's model, for another

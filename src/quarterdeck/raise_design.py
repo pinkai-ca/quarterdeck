@@ -4,7 +4,8 @@
 belongs to a ship under ``ships/`` rather than to the project's office. The tender is found by the canonical fleet
 path (fleet.tender_for) and must declare exactly one desk, in a human session: only that desk proposes from a seat,
 and the person answers in their own shell under raise_ship's unchanged consent check. The tender's runtime keeps the
-request and answer records, and its desk is told of the start, as the office's is for the other kinds.
+request and answer records, and its desk is told of the start, as the office's is for the other kinds. The kind is registered for reviews
+(raise_ship.REVIEW_KINDS), so the tender's desk may instead raise it on the operator's word (raise_desk).
 
 The proposal binds, beside every file: the tender, the commissioner the lead's card checks, and the name, file name
 and SHA-256 of each executable the tender pins for a program these seats run. Its pools come from the tender's
@@ -121,6 +122,21 @@ def declare(text: str, args: argparse.Namespace, tender: ships.Ship, template: d
 def args_pool(args: argparse.Namespace) -> dict[str, str]:
     from .raise_ship import assignments
     return assignments(args.pool, "pool")
+
+
+def verify_bound_pins(tender: ships.Ship, selected: tuple) -> None:
+    """Each pin the proposal binds is still the tender's, and the tender's copy verifies: checked before a desk's
+    decision is recorded, so a decision is never written for a pin that could not start."""
+    for program, filename, digest in selected:
+        origin = tender.program_pins.get(program)
+        if origin is None or (origin.path.name, origin.sha256) != (filename, digest):
+            raise ShipError(f"{program}: the pin bound by the proposal is no longer the tender's; no decision recorded, "
+                            "no ship started")
+        try:
+            origin.verified()
+        except ships.ProgramPinError as error:
+            raise ShipError(f"{error} No decision recorded, no ship started; the same raise retries once it is "
+                            "restored") from None
 
 
 def stage(tender: ships.Ship, current: ships.Ship, selected: tuple) -> list[str]:

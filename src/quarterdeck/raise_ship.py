@@ -16,11 +16,15 @@ import re
 import shlex
 import sys
 
-from . import fleet, keyfile, raise_design, setup, ship as ships, standing
+from . import fleet, keyfile, raise_desk, raise_design, setup, ship as ships, standing
 from .ship import ShipError
 
 KINDS = ("default", "forum", "shuttle")
 DESIGN = raise_design.KIND  # proposed by its tender's desk, not the office's (raise_design)
+# The kinds raised for reviews: their tender's one desk may raise one on the operator's word (raise_desk). Registration
+# is this line of the installed code alone, and only a tender-owned kind can be registered here; a template, a ship
+# file, a display name or a flag never makes a kind eligible. Every other kind keeps the person's yes.
+REVIEW_KINDS = frozenset({DESIGN})
 
 
 def process_ancestry(pid: int, *, proc: Path = Path("/proc")) -> tuple[tuple[int, str, int], ...]:
@@ -55,13 +59,22 @@ def recorded_programs(project: Path) -> tuple[set[tuple[int, str]], tuple[tuple[
     Returns the (pid, start) identities, and each record whose start is missing or not a
     decimal start time with its pid: such a record can be matched by its pid alone.
     """
+    inventory = launch_inventory(project)
+    return ({(pid, start) for pid, start, _ in inventory if start is not None},
+            tuple((pid, path) for pid, start, path in inventory if start is None))
+
+
+def launch_inventory(project: Path) -> tuple[tuple[int, str | None, Path], ...]:
+    """Every current seat launch record in the project, the office's included: (pid, start or None, record path).
+
+    A start that is missing or not decimal is None. Two records naming the same identity are both kept."""
     def entries(folder):
         try:
             return sorted(folder.iterdir())
         except FileNotFoundError:
             return []
 
-    programs, startless = set(), []
+    found = []
     try:
         folders = [project / "office", *[p for p in entries(project / "ships") if p.is_dir()]]
         for folder in folders:
@@ -76,14 +89,11 @@ def recorded_programs(project: Path) -> tuple[set[tuple[int, str]], tuple[tuple[
                 pid, start = data.get("pid"), data.get("start")
                 if type(pid) is not int or pid <= 0:
                     raise ValueError("unreadable launch process identity")
-                if isinstance(start, str) and start.isdecimal():
-                    programs.add((pid, start))
-                else:
-                    startless.append((pid, path))
+                found.append((pid, start if isinstance(start, str) and start.isdecimal() else None, path))
     except (OSError, UnicodeError, ValueError, AttributeError) as error:
         raise ShipError(f"cannot read the project's recorded seat programs ({type(error).__name__}); "
                         "no yes accepted; retain the launch records for inspection") from None
-    return programs, tuple(startless)
+    return tuple(found)
 
 
 def require_person_process(project: Path) -> list[str]:
@@ -195,16 +205,28 @@ def person_approval(project: Path) -> dict:
             "ancestry": [list(entry) for entry in ancestry], "notes": notes}
 
 
-def tell_desk(office: ships.Ship, draft: "Proposal", answer: Path | None) -> str:
-    """Post a crew's start to the office's desk before it starts; the open order shows on the status line."""
+def tell_desk(office: ships.Ship, draft: "Proposal", answer: Path | None, *, raiser: str | None = None) -> str:
+    """Post a crew's start to the office's desk before it starts; the open order shows on the status line.
+
+    ``raiser``: the qualified desk that raised it on the operator's word, whose ``answer`` is its decision record."""
     from . import post, raise_notice
     desks = sorted(name for name, spec in office.seats.items() if spec.role == "desk")
     if len(desks) != 1:
         raise ShipError(f"the office needs one desk to tell of a raise; found {len(desks)}; no crew started")
     store = post.Store(office.runtime)
     if (earlier := raise_notice.told(office.runtime, draft.name, answer, store=store, desk=desks[0],
-                                     ship_folder=draft.folder)) is not None:
+                                     ship_folder=draft.folder, by_desk=raiser is not None)) is not None:
         return earlier  # one notice per ship and yes: a rerun resuming on the same yes posts no second order
+    if raiser is not None:
+        operator = office.operator or "the person"
+        body = (f"Ship {draft.name} was raised at {draft.folder} and its crew is starting, raised by the desk "
+                f"{raiser} on the operator's word (decision record {answer}). No terminal gave a yes: the desk "
+                f"attested that {operator} told it to raise this ship. Tell {operator} in plain words that you raised "
+                f"it, before you report on this order. If {operator} did not ask for it, stop it with "
+                f"qd --ship {draft.folder} down and tell them. Your report on this order clears it from the status line.")
+        message = store.new("order", post.SHIP, desks[0], body, subject=raise_notice.SUBJECT)
+        raise_notice.record(office.runtime, draft.name, message.id, None, answer, raiser=raiser)
+        return message.id
     saved = json.loads(answer.read_text()) if answer is not None else {}
     terminal = saved.get("terminal", "a terminal not recorded")
     yes = (f"a yes from {terminal}" if "terminal" in saved  # a hand-written record has none: said outright
@@ -232,6 +254,9 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     tending.add_argument("--untended", action="store_true", help="raise this ship without a tender")
     parser.add_argument("--approve", metavar="DIGEST", help="the exact pending proposal the person is answering")
     parser.add_argument("--accept", choices=("yes", "no"), help="the person's explicit answer, from their own shell")
+    parser.add_argument(raise_desk.SWITCH, dest="on_operator_word", action="store_true",
+                        help=f"{', '.join(sorted(REVIEW_KINDS))} only, from the tender's desk: raise on the operator's "
+                             "own word, proved by the desk's live launch and recorded as the desk's decision")
 
 
 def assignments(values: list[str], label: str) -> dict[str, str]:
@@ -438,18 +463,35 @@ def approval_command(args: argparse.Namespace, office: ships.Ship, draft: Propos
     return shlex.join([*command, "--approve", draft.digest, "--accept", "yes"])
 
 
+def matches(draft: Proposal) -> bool:
+    """The proposal's ship folder exists and holds every proposed file unchanged."""
+    folder = draft.folder
+    try:
+        return folder.is_dir() and all((folder / name).is_file() and (folder / name).read_text() == text
+                                       for name, text in draft.files.items())
+    except (OSError, UnicodeError):
+        return False
+
+
 def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
         interactive: bool | None = None, read=None, write=None) -> list[str]:
     operations = operations or setup.Operations()
     setup.refuse_expired_project(operations.project_folder())
     read, write = read or input, write or print
     design = args.kind == DESIGN
+    word = bool(getattr(args, "on_operator_word", False))
+    if word:
+        raise_desk.refuse_switch(args, REVIEW_KINDS & {DESIGN})  # only a tender-owned kind can be one
     office, person = raise_design.owner_for(args, operations) if design else office_for(args, operations)
     if not person and args.accept is not None:
         raise ShipError("the desk cannot answer for the person; use the person's own shell")
+    if word and person:
+        raise ShipError(f"{raise_desk.SWITCH} is taken only from the tender's desk; no ship was raised")
     draft = proposal(args, office)
     if args.approve and args.approve != draft.digest:
         raise ShipError("the proposal changed; ask the person again using the new proposal digest")
+    if word:  # a caller that is not the desk's live launch writes nothing at all
+        raise_desk.prove(office, raise_design.only_desk(office), office.folder.parent.parent)
     ships.fence(office)
     records = office.runtime / "raise" / draft.name
     records.mkdir(parents=True, exist_ok=True)
@@ -458,8 +500,13 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
         answers = sorted(records.glob(f"{draft.digest}.answer-*.json"))
         answer = answers[-1] if answers else None
         write_once(request, {"format": 1, "digest": draft.digest, "summary": draft.summary})
-        approved, notes = False, []
-        if answer is not None:
+        approved, notes, desk, proof = False, [], None, None
+        if word:  # the desk's own decision: a person's answer never stands in for its live proof
+            desk = raise_design.only_desk(office)
+            answer, proof, kept = raise_desk.decide(office, desk, draft, records, resumes=matches(draft))
+            approved = True
+            notes = [f"raised by {raise_desk.BY}: {'reusing' if kept else 'recorded'} the desk's decision {answer}"]
+        elif answer is not None:
             saved = json.loads(answer.read_text())
             if saved.get("format") != 1 or saved.get("digest") != draft.digest or saved.get("answer") not in ("yes", "no"):
                 raise ShipError("unreadable office raise answer; retain it and ask the person to inspect it")
@@ -489,8 +536,7 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
         folder = draft.folder
         lines = list(notes)
         if folder.exists():
-            if any(not (folder / name).is_file() or (folder / name).read_text() != text
-                   for name, text in draft.files.items()):
+            if not matches(draft):
                 raise ShipError(f"{folder} differs from the approved proposal; nothing is overwritten. "
                                 "Ask the person again about those changes; retain this ship and choose a new name")
             current = ships.load(folder)
@@ -515,7 +561,9 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
             lines.append(f"{draft.name} created at {folder} · committed {commit} · runtime ignored")
         if design:  # each bound pin staged and verified before anything starts
             lines += raise_design.stage(office, current, draft.pins)
-        told = tell_desk(office, draft, answer)
+        if word:  # the desk's authority, read once more before any seat starts
+            raise_desk.recheck(office, desk, office.folder.parent.parent, proof)
+        told = tell_desk(office, draft, answer, raiser=proof.desk if word else None)
         lines.append(f"the desk is told on {told}; its report on that order clears it from the status line")
         result = operations.up(current)
         return lines + ([result] if isinstance(result, str) else result) + [f"Fleet address: {draft.name}"]
