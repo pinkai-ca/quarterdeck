@@ -309,7 +309,7 @@ class TaskNoticeQueue:
         if resume_lineage(row, self.session):
             self.earlier_calls = self.background.tasks.keys() | self.background.calls.keys()
             if (self.pending is not None and self.pending.completion is not None
-                    and self.pending.completion.timeout is not None):
+                    and self.pending.completion.shell is not None):
                 self._unknown()
 
     def track_turn(self, row, at):
@@ -477,7 +477,8 @@ class TaskNoticeQueue:
                 or pending.unmeasured):
             return False
         completion = TaskNoticeAbsorption.start(pending, self.background, self.last_call, self.turn,
-                                                prior_call=pending.notice.call in self.earlier_calls)
+                                                prior_call=pending.notice.call in self.earlier_calls,
+                                                remove_first=expected == 'private')
         if completion is None or completion.advance(entry, at, pending, self.background, complete=True) != expected:
             return False
         pending.completion = completion
@@ -1734,7 +1735,7 @@ WATCH_METADATA = ('api-request', 'api-request-blob', 'api-request-shape', 'data-
 
 @dataclass
 class TaskNoticeAbsorption:
-    """A registered inbox watch or a timed-out root Bash task completed during a running turn.
+    """A registered inbox watch or an acknowledged root Bash task completed during a running turn.
 
     Measured on 2.1.331 person seats: the enqueue, the turn's own rows, a remove with reason absorbed_mid_turn and
     the queued_command attachment, with no dequeue. The remove may be written before the turn's assistant rows
@@ -1744,33 +1745,39 @@ class TaskNoticeAbsorption:
     are one and the enqueue's (in the late-bound form alone, up to 1 ms before it), and its parent is the turn's
     tool result just before it. The notice is the one pending: its text is the exact completion of the task
     this record registered, by call, task and output file. Unmeasured intervening rows leave the queue unknown.
-    A timed-out Bash call must belong to the turn that absorbs its notice."""
+    An ordinary Bash notice opens this form on the remove. Both explicit background and timed-out Bash calls must
+    belong to the turn that absorbs their notice."""
 
     task: Task
     calls: dict  # assistant row uuid -> its calls still open: the last row before the enqueue, and the turn's since
     removal: tuple[str, str] | None = None
     result: str | None = None  # the turn's latest tool result since the enqueue, the attachment's parent
     late: bool = False  # the late-bound form measured two more bookkeeping rows in its metadata run
-    timeout: BashAcknowledgement | None = None
+    shell: BashAcknowledgement | None = None
+    assistant: tuple[str, str] | None = None  # row and request reference of the last model block
 
     @classmethod
-    def start(cls, pending, background, last_call, turn, *, prior_call):
+    def start(cls, pending, background, last_call, turn, *, prior_call, remove_first):
         task = background.tasks.get(pending.notice.call) if pending.notice.kind == 'bash' else None
-        timeout = task.timeout_ack if task is not None else None
-        if timeout is not None and (prior_call or turn is None or turn.prompt != timeout.prompt
-                                    or task.called_at < turn.started):
+        if task is None:
             return None
-        if cls.owns(task, pending, background, timeout):
-            return cls(task, dict([last_call]) if last_call else {}, timeout=timeout)
+        shell = task.timeout_ack
+        if shell is None and remove_first:
+            shell = task.bash_ack or task.absorption_ack
+        if shell is not None and (prior_call or turn is None or turn.prompt != shell.prompt
+                                  or task.called_at < turn.started):
+            return None
+        if cls.owns(task, pending, background, shell):
+            return cls(task, dict([last_call]) if last_call else {}, shell=shell)
 
     @staticmethod
-    def owns(task, pending, background, timeout=None):
-        source = timeout or (task.watch if task is not None else None)
+    def owns(task, pending, background, shell=None):
+        source = shell or (task.watch if task is not None else None)
         return background.owns_completion(task, pending, source)
 
     def advance(self, row, at, pending, background, *, complete):
         """'ordinary' for the turn's own rows, 'private' for the remove, 'settled' for the attachment, else None."""
-        if not complete or not self.owns(self.task, pending, background, self.timeout):
+        if not complete or not self.owns(self.task, pending, background, self.shell):
             return None
         kind = row.get('type')
         if kind == 'queue-operation':
@@ -1789,15 +1796,18 @@ class TaskNoticeAbsorption:
             return None
         if kind == 'assistant':
             # Its time may be earlier than the enqueue's though it is written after: file order is the order.
-            if self.turn_assistant(row, at, background.session):
+            if self.turn_assistant(row, at, background.session) or self.request_text(row, at, background.session):
                 self.result = None
+                request = row.get('requestRef')
+                self.assistant = (row['uuid'], request) if native_task_id(request) else None
                 if calls := tool_calls(row, background.session):
                     self.calls[row['uuid']] = calls
                 return 'ordinary'
             return None
         if kind == 'user':
             # The result closes a call proved by its own row: one read in this turn, or the last before the enqueue.
-            if not self.turn_result(row, at, background.session):
+            if (not self.turn_result(row, at, background.session)
+                    or self.shell is not None and self.shell.prompt != row.get('promptId')):
                 return None
             call, source = root_tool_result(row)['tool_use_id'], row['sourceToolAssistantUUID']
             if call in self.calls.get(source, ()):
@@ -1832,6 +1842,15 @@ class TaskNoticeAbsorption:
                 and row.get('madeBy') == 'model' and isinstance(message, dict) and message.get('role') == 'assistant'
                 and message.get('stop_reason') == 'tool_use' and isinstance(content, list) and bool(content)
                 and all(isinstance(block, dict) and block.get('type') in ('thinking', 'tool_use') for block in content))
+
+    def request_text(self, row, at, session):
+        if (self.assistant is None or at is None or not BashAbsorption.root(row, session)
+                or row.get('madeBy') != 'model'
+                or (row.get('parentUuid'), row.get('requestRef')) != self.assistant
+                or row.get('uuid') == row['parentUuid']):
+            return False
+        block = BashAbsorption.assistant_block(row)
+        return block is not None and block.get('type') == 'text' and isinstance(block.get('text'), str)
 
     @staticmethod
     def turn_result(row, at, session):

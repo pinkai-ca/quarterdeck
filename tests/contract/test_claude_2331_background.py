@@ -750,6 +750,60 @@ def test_a_timed_out_bash_completion_leaves_other_queue_work_pending(tmp_path, o
         assert state.queue_error == 'task notification queue unresolved'
 
 
+def remove_first_bash_transcript(foreground_started=False):
+    start, sequence, tail = absorbed_bash_transcript()
+    enqueue, thinking, speech, call, removal, result, attachment = sequence
+    if foreground_started:
+        return start + [thinking, speech, call], [enqueue, removal, result, attachment], tail
+    return start, [enqueue, removal, thinking, speech, call, result, attachment], tail
+
+
+@pytest.mark.parametrize('foreground_started', [False, True])
+def test_an_acknowledged_bash_completion_can_begin_with_its_native_remove(tmp_path, foreground_started):
+    prefix, body, tail = remove_first_bash_transcript(foreground_started)
+    record = fixture(tmp_path, prefix)
+    for entry in body[:-1]:
+        write(record, [entry], 'a')
+        assert claude.state(record).queue_error == 'task notification queue unresolved'
+    with record.open('a') as stream:
+        stream.write(json.dumps(body[-1]))
+    assert claude.state(record).queue_error == 'task notification queue unresolved'
+    with record.open('a') as stream:
+        stream.write('\n')
+    settled = claude.state(record)
+    assert settled.queue_error is None and settled.pending_tools == ()
+    assert settled.turn_open and settled.queued == settled.consumed == ()
+    write(record, tail, 'a')
+    state, turns = claude.read(record)
+    cold, cold_turns = claude.read(fixture(tmp_path / 'cold', prefix + body + tail))
+    assert replace(state, last_write=cold.last_write) == cold and turns == cold_turns
+    assert state.turn_open is False and not claude.inputs(record).skipped
+
+
+@pytest.mark.parametrize('fault', ['unmatched-ack', 'different-turn', 'unrelated-text', 'result-in-other-turn',
+                                   'missing-attachment', 'independent-notice'])
+def test_remove_first_bash_still_requires_its_own_complete_turn_and_queue_chain(tmp_path, fault):
+    prefix, body, tail = remove_first_bash_transcript()
+    if fault == 'unmatched-ack':
+        tool_result = prefix[2]['message']['content'][0]
+        tool_result['content'] = tool_result['content'].replace('/synthetic/shell.output', '/synthetic/other.output')
+    elif fault == 'different-turn':
+        prefix.append(prompt(4.5, 'A later prompt.'))
+        prefix[-1].update(promptId='another-turn', turnPromptId='another-turn',
+                          turnOrigin='human', promptSource='typed', origin=dict(kind='human'))
+    elif fault == 'unrelated-text':
+        body[3]['requestRef'] = 'another-request'
+    elif fault == 'result-in-other-turn':
+        body[-2]['promptId'] = 'another-turn'
+    elif fault == 'missing-attachment':
+        body.pop()
+    else:
+        tail.append(queue(9, 'enqueue', content=notice_text('bash', task='other-task', call='other-call')))
+    path = fixture(tmp_path, prefix + body + tail)
+    state = claude.state(path)
+    assert state.queue_error == 'task notification queue unresolved' and claude.inputs(path).skipped
+
+
 def stopped_notice(second, note=None, *, task=SHELL, call=SHELL_CALL):
     from quarterdeck.harness.claude_background import STOPPED_NOTE
     text = (f'<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{call}</tool-use-id>\n'
