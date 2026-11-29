@@ -241,9 +241,10 @@ def _peer_reading(ship):
         return dict(service='service evidence unavailable', alerts=[])
 
 
-def fleet_reading(ship):
-    """Private presentation only. A peer's own publication never includes its peers."""
-    from . import fleet
+def fleet_reading(ship, *, now=None):
+    """Private presentation only. A peer's own publication never includes its peers. ``now`` is the clock the
+    behind hour is measured on (tended_copies)."""
+    from . import fleet, tended_copies
 
     reading = {}
     if ship.tended_by is not None and fleet.declared_tender(ship) is None:
@@ -255,6 +256,20 @@ def fleet_reading(ship):
         reading['tended_ships_alert'] = 'tended ships unavailable'
     if peers:
         reading['tended_ships'] = {name: _peer_reading(peer) for name, peer in peers.items()}
+        own = tended_copies.observe(ship.runtime)
+        tender_commit = own['commit'] if own['source'] == 'service' else None
+        kept = tended_copies.read(ship.runtime)
+        for name, peer in peers.items():
+            if getattr(peer, 'code', None) == 'checkout':
+                continue  # it runs the checkout itself: no copy of its own to be behind
+            row = reading['tended_ships'][name]
+            try:
+                copy = tended_copies.alert(tender_commit, peer.runtime, kept.get(name), now=now,
+                                           service_ok=row['service'] == 'service ok')
+            except (OSError, ValueError, TypeError):
+                copy = tended_copies.INSTALLED_UNREADABLE
+            if copy is not None:
+                row['copy'] = copy
     return reading
 
 
@@ -267,6 +282,9 @@ def fleet_groups(reading):
     for name, peer in reading.get('tended_ships', {}).items():
         if peer['service'] != 'service ok':
             text = f'{name}: {peer["service"]}'
+            groups.append(headlines.note(text, text))
+        if copy := peer.get('copy'):
+            text = f'{name}: {copy}'
             groups.append(headlines.note(text, text))
         if alerts := peer['alerts']:
             details = tuple(f'{name}: {alert}' for alert in alerts)

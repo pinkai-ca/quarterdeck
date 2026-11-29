@@ -78,6 +78,14 @@ def wait_for_end(pid: int, start: str | None, seconds: float) -> bool:
     return True
 
 
+class StrictResumeHeld(ShipError):
+    """A strict restart (Seat.strict_resume) that would not continue the conversation on its program and pin."""
+
+    def __init__(self, dimension: str, reason: str):
+        super().__init__(reason)
+        self.dimension = dimension
+
+
 @dataclass(frozen=True)
 class Launched:
     """What ``qd up`` wrote the moment a seat's program started."""
@@ -1996,12 +2004,18 @@ class Seat:
                 return f"{self.name} retired · process {held['pid']} ended · credential reseeded, launch removed"
             return None
 
-    def restart(self) -> str:
-        """Relaunch with resume: the conversation continues in a new process."""
+    def restart(self, *, strict: tuple[str, str] | None = None) -> str:
+        """Relaunch with resume: the conversation continues in a new process.
+
+        ``strict``, a (program, SHA-256) pair, is a pin rollout's restart: the conversation continues on that program,
+        on that declared pin, or nothing happens. Its check (strict_resume) runs under the lifecycle claim, before any
+        down or selection write, and refuses with StrictResumeHeld what an ordinary restart would do instead."""
         with self._lifecycle(resting_clear=True):
             self._accept_pool()
             from .recovery import require_clear
             require_clear(self)
+            if strict is not None:
+                return self._strict_restart(*strict)
             hand = self._never_resumed()
             if moved := self._relaunch_off_wall(resume=not hand):
                 return moved
@@ -2079,6 +2093,63 @@ class Seat:
             if target != self.pool.name:
                 return target, why
         return None
+
+    def _strict_restart(self, program: str, sha256: str) -> str:
+        """The committing branch of a strict restart, under the caller's lifecycle claim. The pool and the resume
+        target are proved once (strict_resume), proved again at the last boundary before the seat is retired, and
+        must be unchanged; the down, the pool move and the launch then use exactly those proved values. Nothing here
+        decides anew, so a changed fallback or resume fact holds the restart before anything of the seat changes."""
+        pool, target = self.strict_resume(program, sha256)
+        selected = self.declaration.for_pool(pool) if pool is not None else self.spec
+        observation = (self._observe_selection(selected, self.ship.pool(pool)) if pool is not None
+                       else self._observe_selection())
+        if self.strict_resume(program, sha256) != (pool, target):  # the last boundary before retirement
+            raise StrictResumeHeld('changed', f'{self.name}: its pool choice or resume target changed while the '
+                                   'restart was prepared; a pin restart never starts a new conversation')
+        from . import relaunch_intent
+        if pool is None:
+            relaunch_intent.record_destination(self, True, target=target)
+        else:
+            relaunch_intent.record_destination(self, True, pool=pool, harness=selected.harness, target=target)
+        came_from = self.pool.name
+        stopped = self._relaunch_down()
+        if pool is not None:
+            self.move_to(pool)
+            self.spec = selected
+        proof = self._up(resume=True, observation=observation, target=target)
+        if pool is not None:
+            proof = f"{self.name}: relaunched on {pool}, not on its walled {came_from}\n" + proof
+        return stopped + "\n" + proof
+
+    def strict_resume(self, program: str, sha256: str) -> tuple[str | None, resume_target.Target]:
+        """The pool (None: its own) and resume target a restart would continue this conversation with, on
+        ``program``'s declared pin ``sha256``; else StrictResumeHeld, naming why. Read only: an ordinary restart starts
+        a hand or a screened record fresh, and a walled pool may move it to a choice that runs another program; a pin
+        rollout does neither."""
+        def held(dimension: str, reason: str):
+            raise StrictResumeHeld(dimension, f'{self.name}: {reason}; a pin restart never starts a new conversation')
+
+        if self._never_resumed():
+            held('fresh-only', 'a hand starts fresh on every launch')
+        if self._screened():
+            held('fresh-only', 'a record of a screened pull request is still in its home, so it would start fresh')
+        launched = self.launched()
+        running = launched.harness if launched is not None and launched.harness else self.spec.harness
+        if running != program or self.spec.harness != program:
+            held('program', f'it runs {running}, not {program}')
+        pin = self.ship.program_pins.get(program)
+        if pin is None or pin.sha256 != sha256:
+            held('superseded', f'the declared {program} pin is no longer {sha256[:12]}')
+        destination = self._off_wall_destination()
+        if destination is not None and self.declaration.for_pool(destination[0]).harness != program:
+            held('fallback', f'its pool is walled and its next choice, {destination[0]}, runs another program')
+        pool = destination[0] if destination is not None else None
+        try:
+            if pool is None:
+                return None, self._require_resume()
+            return pool, self._require_resume(self.declaration.for_pool(pool), pool=pool)
+        except resume_target.Unproved as error:
+            held('continuity', f'its conversation is not proved resumable ({error.reason})')
 
     def require_restart_target(self) -> None:
         """Diagnose missing identity when the service cannot read the current turn."""

@@ -355,6 +355,32 @@ class Service:
                 self.stage_program_releases()
             except Exception as error:
                 self.log('error', step='program_releases', error=watch_cause(error))
+        self.observe_tended_copies()
+
+    def observe_tended_copies(self, *, clock=time.monotonic) -> None:
+        """Each tended ship's copy against this ship's own, every tended_copies.PERIOD (the behind hour)."""
+        from . import fleet, tended_copies
+
+        ship, runtime = self.__dict__.get('ship'), self.__dict__.get('runtime')
+        if ship is None or runtime is None:
+            return  # a partial service built for one step's test tends nothing
+        at = clock()
+        last = self.__dict__.get('tended_copies_at')
+        if last is not None and at - last < tended_copies.PERIOD:
+            return
+        self.tended_copies_at = at
+        try:
+            peers = fleet.tended_ships(ship)
+            if peers or tended_copies.read(runtime):
+                self.loop_stamp('tended_copies')
+                from .install import source_repo
+                try:
+                    repo = source_repo(ship)
+                except ShipError:
+                    repo = None  # every new pair reads unproved until a checkout can be found
+                tended_copies.update(ship, peers, repo=repo)
+        except Exception as error:
+            self.log('error', step='tended_copies', error=watch_cause(error))
 
     def stage_program_releases(self) -> None:
         from .harness.claude_release import Schedule
@@ -1817,6 +1843,8 @@ class Service:
         if data.get('origin') is not None and data['origin'] != origin:
             return f'refused: {seat.name} launch changed; request retired without applying'
         resting_failover.require_clear(seat)
+        if isinstance(data.get('program_pin'), dict):
+            return self.pin_restart(seat, data['program_pin'])
         released = self.released_at(seat, data, origin)
         if not seat.session.human:
             return self.relaunch(seat, bool(data['resume']), released=released,
@@ -1899,6 +1927,67 @@ class Service:
                       for form in post.delivered_forms(message)))
         return person_quiet.read(seat, post.now(), excluded=excluded)
 
+    def pin_restart(self, seat: Seat, pin: dict) -> str | None:
+        """A restart filed by qd sync --tended once a carried program pin is declared (tended_sync.reconcile_restarts):
+        the seat's own conversation resumed on that program's pin at its quiet moment, and never a new conversation.
+
+        The request is bound to its program and digest. One the declaration has since superseded, a seat that now
+        runs another program, and a seat already on the pin are answered and retired, never applied. A seat that is
+        down needs nothing: its next launch starts the pin. A seat in a human session, an unreadable launch, a
+        conversation that would not continue on that program (Seat.strict_resume) and a moment not yet proved quiet
+        (an open group round, then the handoff rule) are measured waits: named in status, read again each pass, and
+        cancellable. The same strict check is made again under the seat's lifecycle claim before anything changes.
+        """
+        from . import tended_sync
+        from .seat import LaunchUnreadable, StrictResumeHeld
+        program, digest = pin.get('program'), pin.get('sha256')
+        if not isinstance(program, str) or not isinstance(digest, str):
+            return f'refused: {seat.name} pin restart names no program and digest; never applied'
+        try:
+            declared = shipmod.load(self.ship.folder).program_pins.get(program)
+        except (ShipError, OSError) as error:
+            self.request_wait = ('declaration', f'{seat.name}: the ship file could not be read ({type(error).__name__})')
+            return None
+        if declared is None or declared.sha256 != digest:
+            return f'{seat.name}: superseded: the declared {program} pin is no longer {digest[:12]}; not applied'
+        if seat.session.human:
+            self.request_wait = ('human-session', f'{seat.name} is in a human session: the {program} pin waits for '
+                                 f'its person to restart it (qd restart {seat.name})')
+            return None
+        live, why = tended_sync.seat_live(seat)
+        if live == 'uncertain':
+            self.request_wait = ('launch-unreadable', f'{seat.name}: {why}')
+            return None
+        if live == 'down':
+            return f'{seat.name} is down; its next launch starts the {program} pin'
+        try:
+            launched = seat.launched()
+        except (LaunchUnreadable, OSError, ValueError) as error:
+            self.request_wait = ('launch-unreadable', f'{seat.name}: its launch record is unreadable ({error})')
+            return None
+        running = tended_sync.launch_program(launched, seat)
+        if running is None:
+            self.request_wait = ('launch-unreadable', f'{seat.name}: its launch does not say which program it runs')
+            return None
+        if running != program:
+            return f'{seat.name} runs {running or "an unknown program"}, not {program}; not applied'
+        if tended_sync.runs_pin(launched, declared):
+            return f'{seat.name} already runs the {program} pin {digest[:12]}; nothing to do'
+        try:
+            seat.strict_resume(program, digest)
+        except StrictResumeHeld as error:
+            self.request_wait = (error.dimension, str(error))
+            return None
+        if (found := tended_sync.open_round(self.runtime)) is not None:
+            self.request_wait = ('group-round' if found[0] == 'busy' else 'quiet-unproved', found[1])
+            return None
+        reading = idle.reading(seat, explicit=True, relaunch=True)
+        state, hold = reading
+        self.request_wait = self.handoff_quiet(seat, state, hold, action=f'{program} pin restart')
+        if self.request_wait is not None:
+            return None
+        return self.relaunch(seat, True, reading=reading, strict=(program, digest))
+
     @staticmethod
     def released_at(seat: Seat, data: dict, origin) -> datetime | None:
         """When the seat itself released what it has running, or None. Only the seat's own request can: one that
@@ -1969,18 +2058,32 @@ class Service:
         return None
 
     @resting_failover.reading_pass()
-    def relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, caller=None) -> str | None:
+    def relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, caller=None,
+                 strict=None) -> str | None:
         from . import fresh_handoff
         from .harness import resume_target
+        from .seat import StrictResumeHeld
         try:
+            if strict is not None:
+                return Service._relaunch(self, seat, resume, reading=reading, released=released, strict=strict)
             return Service._relaunch(self, seat, resume, reading=reading, released=released)
+        except StrictResumeHeld as error:
+            if self is None or strict is None:
+                raise
+            # Refused at the last boundary, under the seat's lifecycle claim: a measured wait, never a new conversation.
+            self.request_wait = (error.dimension, str(error))
+            return None
         except resume_target.Unproved as error:
+            if strict is not None and self is not None:
+                self.request_wait = ('continuity', f'{seat.name}: its conversation is not proved resumable '
+                                     f'({error.reason}); a pin restart never starts a new conversation')
+                return None
             if self is None or seat.session.human:
                 raise
             return fresh_handoff.resume_unproved(seat, error, caller=caller or seat.ship.operator.lower(),
                                                  service=self).proof
 
-    def _relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None) -> str | None:
+    def _relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, strict=None) -> str | None:
         """Explicit recovery alone may interrupt a proven question-only wait. ``released`` is when the seat
         itself released what it has running, by its own proved request: it lifts a hold of the tool state alone,
         at the end of the turn it was given in."""
@@ -2009,7 +2112,7 @@ class Service:
         seat.defer_opening = True
         with relaunch_intent.section(self, seat, 'relaunch', resume=resume):
             if resume:
-                proof = seat.restart()
+                proof = seat.restart(strict=strict) if strict is not None else seat.restart()
             elif getattr(seat, 'withdrawn_pool', None) is not None:
                 proof = seat.fresh(explicit=True)
             else:

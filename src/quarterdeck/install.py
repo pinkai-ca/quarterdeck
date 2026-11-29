@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import ast
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
@@ -766,6 +767,14 @@ def _activate(ship: Ship, data: dict, fact: dict, tmux: Tmux | None) -> list[str
     return proofs
 
 
+class NotQuiet(ShipError):
+    """The ship was not proved quiet at the installer's last safe boundary; nothing was journalled or stopped."""
+
+    def __init__(self, reason: str, proofs: list[str] | None = None):
+        super().__init__(reason)
+        self.reason, self.proofs = reason, list(proofs or ())
+
+
 def resolve_target(repo: Path, ref: str = 'HEAD') -> tuple[Path, str]:
     """Pin one local commit for a single sync or a whole sequential project sync."""
     repo = repo.resolve()
@@ -789,8 +798,13 @@ def preflight_route_sync(ship: Ship, commit: str, *,
 def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
             back: bool = False, force: bool = False,
             target: tuple[Path, str] | None = None, enroll_route_guard: bool = False,
-            skip_route_guard: bool = False, archive: SyncArchive | None = None) -> list[str]:
-    """Stable internal API for canonical sync and its shared upgrade alias handler."""
+            skip_route_guard: bool = False, archive: SyncArchive | None = None,
+            quiet: Callable[[], str | None] | None = None) -> list[str]:
+    """Stable internal API for canonical sync and its shared upgrade alias handler.
+
+    ``quiet``, when given, is asked once more under the install lock, after recovery and before the operation is
+    journalled or the service stopped: the last boundary at which a ship can still be left as it was. A reason it
+    returns refuses the operation (NotQuiet) with nothing written."""
     if ship.code == 'checkout':
         raise ShipError(copy_state.CHECKOUT_REFUSAL)
     mode = 'enroll' if enroll_route_guard else 'virgin' if skip_route_guard else None
@@ -848,6 +862,8 @@ def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
                         f'already runs {commit[:7]}; nothing to do']
             fact = dict(commit=commit, ref=ref, at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
                         instance=uuid4().hex, proof='unproven')
+        if quiet is not None and (reason := quiet()) is not None:
+            raise NotQuiet(reason, recovered)
         pending = _snapshot_operation(ship, data, 'back' if back else 'sync', fact)
         proofs = [*recovered, *([] if back else dirty_notice(ship, fact))]
         cause = 'source archive unavailable'

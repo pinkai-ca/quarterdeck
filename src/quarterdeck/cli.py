@@ -437,6 +437,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument('--all', dest='all_ships', action='store_true',
                        help='sync project ships one at a time, default last, stopping on failure')
         if name == 'sync':
+            p.add_argument('--tended', action='store_true',
+                           help="bring each proved tended ship to the commit this ship's service runs, with its tested "
+                                'program pins, each at a proved quiet moment; from a plain shell')
+            p.add_argument('--wait', type=float, default=0.0, metavar='SECONDS',
+                           help='with --tended: wait up to this long (at most 1200) for each ship to be quiet')
             cutover = p.add_mutually_exclusive_group()
             cutover.add_argument(install.route_cutover.ENROLL, action='store_true',
                                  help='record the first provider-route guard activation on this installed ship')
@@ -1680,6 +1685,17 @@ def cmd_upgrade(args: argparse.Namespace) -> list[str] | Reading:
     skip = getattr(args, 'skip_provider_route_cutover', False)
     if (enroll or skip) and (back or force or getattr(args, 'all_ships', False)):
         raise ShipError('provider route enrollment is a single forward sync without --force')
+    if getattr(args, 'tended', False):
+        if back or force or args.ref is not None or getattr(args, 'all_ships', False) or enroll or skip:
+            raise ShipError("--tended takes the commit this ship's service runs; it takes no target, --back, --force, "
+                            '--all or route enrollment')
+        from . import tended_sync
+
+        data = tended_sync.run(load_ship(args), wait=args.wait)
+        args.exit_code = data['exit']
+        return Reading(data, tended_sync.render)
+    if getattr(args, 'wait', 0.0):
+        raise ShipError('--wait goes with --tended')
     if getattr(args, 'all_ships', False):
         if back:
             raise ShipError('--all cannot be combined with --back; go back one ship at a time')

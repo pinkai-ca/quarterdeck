@@ -172,7 +172,12 @@ def program_observation(name: str, runtime: Path | None = None, *, ship: Ship | 
         return Check(f"program {name}", False, f"{name} pin {pin.path}: version could not be read"), None
     proven = runtime is not None and version is not None and (
         pin.proof(runtime, version) if pin is not None else runtime / "proven" / f"{name}-{version}").exists()
-    note = "synthetic program" if reader.synthetic else ("proven by qd check" if proven else f"unproven: qd check {name} proves it")
+    from .tended_pins import carried
+    # A check on the tender, carried with the pin at a tended sync (tended_pins): named as the tender's, never as ours.
+    brought = (None if proven or pin is None or runtime is None else carried(runtime, name, version, pin.sha256))
+    note = ("synthetic program" if reader.synthetic else "proven by qd check" if proven
+            else f"proven by qd check on {brought['tender']} at {brought['checked_at']}, carried with its pin" if brought
+            else f"unproven: qd check {name} proves it")
     if pin is not None:
         note += f" · runs {pin.path}"
     return Check(f"program {name}", True, f"{reader.program} {version or 'version unknown'} · {note}"), version

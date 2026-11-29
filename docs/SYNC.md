@@ -11,6 +11,8 @@ qd sync   # move your ship onto that code
 - Typed in any folder, a `qd` command for a ship runs that ship's copy, so pulling or editing the cloned folder does not affect the running crew until you sync.
 - Only committed code goes into the ship's copy: sync says when the cloned folder holds uncommitted changes, and leaves them out.
 
+- `qd sync --tended` is the First Officer's sync of the ships this ship tends. It is run from a plain shell, with none of `QD_SEAT`, `QD_SHIP`, `TMUX`, `TMUX_PANE`, `QD_TMUX_SOCKET` or `QD_ACTOR` set, as `qd --ship ships/enterprise sync --tended`. See [Syncing tended ships](#syncing-tended-ships).
+
 ## What a sync does
 
 1. Builds a new copy from the cloned folder's current commit, and downloads nothing. If the ship already runs that commit, sync says so and does nothing.
@@ -32,6 +34,26 @@ qd sync --back  # return to the commit the ship ran before
 Nothing changes. Your ship keeps running the old copy, and sync says why the new copy failed. You do not need to type anything to have a running ship again.
 
 A ship's first copy is the exception. `qd setup` makes it, or the first `qd up` of a ship written by hand. If that first copy fails its check, the ship is left with no copy and nothing half-made: the command stops and says why. Fix what the message names, and run the command again.
+
+## Syncing tended ships
+
+`qd sync --tended` reads the commit this ship's own service runs, once: the service's acknowledged identity and the ship's copy record must agree. Then it takes each ship that names this one as its tender, and whose relationship is proved, on its own, one after another. It prints one line for this ship and one for each tended ship.
+
+1. It proves a quiet moment from that ship's own evidence: no copy operation pending, and no request held by its service. Its own pin restarts are the exception, while proved unclaimed; one that is claimed, or whose claim is unknown, is work in flight. No group round may be open: a journal with no terminal notice is busy, and one whose notice is malformed or does not match its round is uncertain. Every seat with a live pane must have a closed turn, with a timed end after its latest input. Nothing may be queued in its program and no tool pending, every delivery to it must be confirmed, and its box must read empty and at rest. A seat is down, and so quiet, only by its launch record: no launch at all, or a launch whose checked pane is gone or dead and whose program has ended. A launch that cannot be read, that does not prove its pane, or that is an older launch with no saved process start while a process still runs under its pid, is uncertain. A review carried across turns is not something the framework can see. `--wait SECONDS`, at most 1200, waits that long for the moment. A ship that is busy, or whose quiet cannot be proved, is left as it is, and its line says why.
+2. It installs the commit through the ordinary single-ship sync, with that sync's own compatibility check, lock and recovery. The installer asks for the quiet moment once more under its lock, before it writes or stops anything.
+3. It carries this ship's tested program pins for the programs the tended ship runs. A pin is carried only when this ship has a full `qd check` mark for that exact executable (its SHA-256) and one version. The executable is copied under the same name into the tended ship's `runtime/programs` and verified by its digest. A record of this ship's check goes beside it, and only then, at a quiet moment, is the tended ship's declaration changed and committed. The tended ship's doctor names the check as its tender's, never as its own. A pin with no such mark is named untested, and nothing changes. A file already in the tended ship under that name must verify, and is never replaced. Every step can be retried: running the command again goes on from what was done. A pin of the tended ship's own, for a program this ship has no tested pin of, is named and kept: nothing is selected or removed on uncertain evidence.
+
+   Every run then compares each seat's saved launch with the tested pin of the program that launch actually runs. A seat already on the pin, or down, needs nothing: a down seat starts the pin at its next launch. A seat on another program, such as a fallback, is not disturbed. Any other seat gets one strict restart, filed with the tended ship's own service and bound to that seat's launch, the program and the pin's digest. A restart already waiting for the same is not filed twice, so a run that stopped partway is finished by the next one. The service applies it at that seat's own quiet moment, once no group round is open. The restart resumes the seat's conversation on that program, or does nothing: it never starts a new conversation. A pin the declaration has since replaced, a seat now on another program, and a seat already on the pin are answered and the request retired. Until a restart applies, the tended ship's status names why it waits, and this ship's status carries that reason with the ship's other alerts:
+   - a seat in a human session waits for its person, who restarts it with `qd restart SEAT`;
+   - a seat whose conversation would not continue waits: a hand, a screened pull request still in its home, a walled pool whose next choice runs another program, or a conversation not proved resumable;
+   - a seat whose launch or quiet cannot be read waits, with the reason named.
+
+   Any of these restarts can be cancelled with `qd restart SEAT --cancel ID`.
+4. It runs the tended ship's own doctor, on its own installed copy, and names its verdict. Each line also counts the tended ship's open orders and names the oldest. They are shown for information, and nothing waits for them.
+
+A failure on one ship never stops the next, and a ship whose own evidence cannot be read is named in its own line. Each line ends `done` or `still to do`. The exit status is 0 only when every ship is on the commit, its pins are carried, current or kept, every seat is on its pin or down, and its doctor passed. It is 2 when a ship failed, and 1 otherwise.
+
+This ship's private status, and its status line, name a tended ship running another commit. A ship proved older by git ancestry is named behind once it has been older for one continuous hour. This ship's own later syncs do not restart that hour while the ship stays older. A ship ahead, divergent, or of unproved ancestry has its own reading. An unreadable running copy and an unreadable installed copy are named apart.
 
 ## For maintainers
 

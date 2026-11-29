@@ -54,7 +54,10 @@ the active pin appears as one informational rollback notice in status while
 that is the latest known version. Equality produces no notice.
 
 Staging leaves the active declaration and running seats as they are.
-Qualification and adoption are separate operations. The pin declaration above
+Qualification and adoption are separate operations. A tended ship adopts its tender's tested pin at
+`qd sync --tended` (`tended_pins`): only a pin with the tender's own full check mark for its exact SHA-256, with a
+carried record of that check beside it, the declaration written last. `tended_pins.admitted` is where admission and
+rollout read the evidence for a ship's active pin. The pin declaration above
 continues to accept a direct child of `runtime/programs`.
 
 ### Example ship
