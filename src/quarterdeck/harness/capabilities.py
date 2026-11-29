@@ -69,6 +69,9 @@ class EffortCapability:
     complete: bool = False
     version: str | None = None
     measured: bool = False
+    # The measured program also takes any string outside its named levels as a custom effort of its own (Codex
+    # 0.166.0). On a measured, incomplete vocabulary such a string passes with an unchecked note, never a refusal.
+    custom: bool = False
 
 
 _CLAUDE_CLI_EFFORTS = EffortCapability(
@@ -117,6 +120,9 @@ def validate_effort(harness, effort, mode=None, *, version=None, installed=False
     if facts.kind == "unrestricted":
         return None
     if facts.kind == "levels" and (facts.complete or installed and facts.measured):
+        if effort not in facts.levels and facts.custom and not facts.complete:
+            return (f"{effort!r} is not one of {harness.program} {version}'s named efforts "
+                    f"({', '.join(facts.levels)}); the program takes it as a custom effort; unchecked")
         if effort not in facts.levels:
             raise ShipError(f"{context}: effort {effort!r} is not supported by {harness.name}; "
                             f"the levels are {', '.join(facts.levels)}")

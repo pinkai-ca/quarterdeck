@@ -6,7 +6,7 @@ import pytest
 
 from quarterdeck import endpoint, harness, seat as seatmod, ship as shipmod
 from quarterdeck.harness import base
-from quarterdeck.harness.capabilities import validate_effort
+from quarterdeck.harness.capabilities import EffortCapability, validate_effort
 
 LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
@@ -69,15 +69,47 @@ def test_the_0166_facts_are_exact_and_version_scoped():
     reader = harness.get("codex")
     facts = reader.effort_capability("0.166.0")
     assert facts.kind == "levels" and facts.levels == LEVELS and facts.measured and not facts.complete
+    assert facts.custom
     for version in (None, "0.165.0", "0.172.0"):
         assert reader.effort_capability(version).measured is False
 
 
-def test_a_custom_effort_is_refused_on_0166_with_its_levels_named(tmp_path, no_programs, monkeypatch):
-    ship = codex_ship(tmp_path, "custom-example")  # the program would pass it through; no model offers it
-    with pytest.raises(shipmod.ShipError) as caught:
-        launch_selection(ship, monkeypatch, "0.166.0")
-    assert "'custom-example'" in str(caught.value) and ", ".join(LEVELS) in str(caught.value)
+@pytest.mark.parametrize("effort", ("custom-example", "bogus"))
+def test_a_custom_effort_launches_on_0166_with_an_explicit_unchecked_note(tmp_path, no_programs, monkeypatch, effort):
+    """0.166.0 takes any other string as a custom effort and draws it by name (the measured "bogus" launch)."""
+    ship = codex_ship(tmp_path, effort)
+    observed, note = launch_selection(ship, monkeypatch, "0.166.0")
+    assert observed == "0.166.0"
+    assert note == (f"{effort!r} is not one of codex 0.166.0's named efforts ({', '.join(LEVELS)}); "
+                    "the program takes it as a custom effort; unchecked")
+    assert ship.seat("worker-example").effort == effort, "the string reaches the launch unchanged"
+
+
+@pytest.mark.parametrize("version", (None, "0.165.0", "0.172.0"))
+def test_a_custom_effort_on_an_unmeasured_codex_keeps_the_ordinary_note(tmp_path, no_programs, monkeypatch, version):
+    observed, note = launch_selection(codex_ship(tmp_path, "custom-example"), monkeypatch, version)
+    assert note == f"levels of codex {version or 'version unknown'} not measured; 'custom-example' unchecked"
+
+
+@pytest.mark.parametrize("complete", (True, False))
+def test_a_measured_vocabulary_without_custom_acceptance_still_refuses(monkeypatch, complete):
+    reader = harness.get("fake")
+    monkeypatch.setattr(reader, "efforts", EffortCapability("levels", ("fixture-light",), ("fixture-version",),
+                                                            complete=complete))
+    with pytest.raises(shipmod.ShipError, match="the levels are fixture-light"):
+        validate_effort(reader, "custom-example", version="fixture-version", installed=True)
+
+
+def test_custom_acceptance_never_loosens_a_complete_vocabulary(monkeypatch):
+    reader = harness.get("fake")
+    monkeypatch.setattr(reader, "efforts", EffortCapability("levels", ("fixture-light",), ("fixture-version",),
+                                                            complete=True, custom=True))
+    with pytest.raises(shipmod.ShipError, match="the levels are fixture-light"):
+        validate_effort(reader, "custom-example", version="fixture-version", installed=True)
+
+
+def test_only_codex_declares_custom_acceptance():
+    assert [name for name in harness.NAMES if harness.get(name).effort_capability("0.166.0").custom] == ["codex"]
 
 
 def test_a_pure_load_refuses_no_codex_effort(tmp_path, no_programs):
