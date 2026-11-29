@@ -223,28 +223,48 @@ The collector compares the saved launch, pane and process across the ready
 capture. Readiness can be established before Claude writes a transcript.
 The baseline reservation names the payload and both binaries. Immediately
 before Enter, the Door checks the exact idle draft on the same launch and
-captures the submit time. If a record has joined, it also captures the
-identity, length and digest of its complete prefix. An empty inventory
-supplies an empty boundary. An unreadable or competing record holds the probe.
-The ordinary seat join, independent of the prompt text, identifies the
-transcript after Enter. The first ordinary input must match the reserved
-payload, session and version, be unique, and be dated at or after the submit
-boundary. Native usage and the timed close must belong to that turn. Only
-then is the prefix saved for resume. A missing resumed record, a changed
-path, device/inode or session, and a changed byte prefix have separate hold
-reasons. Complete rows appended to the same record remain outside the saved
-byte range.
+captures the submit time. The collector briefly waits for an initial write or
+partial tail within one readiness window. An empty inventory supplies an
+empty boundary. Complete undated rows can supply a boundary when the one
+new file belongs to the fresh private launch and its native session matches
+the file name. A wait on a pasted draft ends with a fresh check of the owned
+idle pane and exact draft before Enter.
+
+After the key-send command returns, a separate 25-second window observes
+the ordinary seat join. A verified empty inventory, undated rows, or a tail
+whose observed bytes only grow can wait within that window. Only a complete,
+dated record joined by the seat can establish the turn. Its path, device,
+inode, native session and bytes must agree with the boundary. The first
+ordinary input must match the reserved payload, session and version, be
+unique, and be dated at or after the submit boundary. Native usage and the
+timed close must belong to that turn. An ambiguous file, changed file or
+prefix, or unreadable, malformed or contradictory evidence holds the step.
+Only an accepted turn supplies the prefix saved for resume. A missing
+resumed record, a changed path, device/inode or session, and a changed byte
+prefix have separate hold reasons. Complete rows appended to the same
+record remain outside the saved byte range.
 
 Before retiring the disposable seat, the collector saves `record-shapes.json`
 in the attempt's runtime directory. A held attempt retains the file. A complete
-qualification removes it. Format 2 distinguishes an accepted prefix from an
-unconfirmed baseline reading. The file shows available readings in file order from
-the saved prefix, the resume comparison and just before cleanup. It marks the
-saved byte range, equal and changed rows by position, trailing rows and omitted
-rows. The shape uses fixed field names, JSON types, allowlisted enums, offsets
-from the observed baseline input and equality numbers local to the file.
-Unrecognized keys are counted by type. Text, native identifiers, paths and
-raw captures stay in the disposable seat and are removed by ordinary cleanup.
+qualification removes it. Format 3 records whether the baseline stopped before
+paste, before Enter, in submit transport, at a post-Enter poll or timeout, or on
+a guard. It marks an accepted baseline turn separately. A returned key-send
+command establishes transport success. Turn acceptance comes from the record.
+The submit boundary is a millisecond offset from launch. The poll trace keeps
+the first fifteen observations and the latest, with times relative to the
+start of the post-Enter window. Each poll distinguishes a present file, an
+absent file, an unreadable inventory and a home the poll has yet to observe.
+The full poll count and whether a file was ever seen are retained. Format 2
+remains earlier evidence without these fields.
+
+Both formats distinguish an accepted prefix from an unconfirmed baseline
+reading. They show available readings in file order from the saved prefix,
+the resume comparison and just before cleanup. They mark the saved byte range,
+equal and changed rows by position, trailing rows and omitted rows. The shape
+uses fixed field names, JSON types, allowlisted enums, offsets from the
+observed baseline input and equality numbers local to the file. Unrecognized
+keys are counted by type. Text, native identifiers, paths and raw captures
+stay in the disposable seat and are removed by ordinary cleanup.
 
 An independently reviewed native witness can settle a case when its
 canonical receipt has the exact digest declared for that case. Its

@@ -133,6 +133,7 @@ class Door:
         self.before_submit = None
         self.after_paste = None
         self.submit_frame = None
+        self.paste_started = False
         self.captured_pane = None
         self._comparison_pane = None
         self.captured_text: str | None = None
@@ -742,6 +743,7 @@ class Door:
         self.before_submit = None
         self.after_paste = None
         self.submit_frame = None
+        self.paste_started = False
         self.since = datetime.now(timezone.utc)
         from .turn_failure import obstruction
         if reason := obstruction(self.seat):
@@ -813,6 +815,7 @@ class Door:
         owned=paste_refusal.owner(self,text,screen)
         if proof:
             proof.save(phase="pasting")
+        self.paste_started = True
         self.tmux.paste(pane.id, text)
         self._box_wait_timed_out = False
         box = self.harness.box(text)

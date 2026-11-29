@@ -109,6 +109,22 @@ def baseline_prompt(row):
     return None
 
 
+def baseline_input_index(rows, session, launch, start, submitted):
+    inputs = [(i, text.strip()) for i, row in enumerate(rows)
+              if (text := baseline_prompt(row)) is not None]
+    if not inputs:
+        return None
+    if len(inputs) != 1 or inputs[0][0] < start or inputs[0][1] != BASELINE:
+        raise ValueError('baseline input contradicts reservation')
+    first = inputs[0][0]
+    root = rows[first]
+    if (not _error_root(root, launch, session) or when(root['timestamp']) < submitted
+            or (root.get('parentUuid') is not None
+                and not any(row.get('uuid') == root['parentUuid'] for row in rows[:first]))):
+        raise ValueError('baseline input contradicts reservation')
+    return first
+
+
 def _baseline_turn(data, launch, rows):
     boundary = data['submission']
     raw = data['record'].encode()
@@ -121,29 +137,28 @@ def _baseline_turn(data, launch, rows):
     if (prefix and not prefix.endswith(b'\n')) or hashlib.sha256(prefix).hexdigest() != boundary['sha256']:
         return False
     start = prefix.count(b'\n')
-    inputs = [(i, text.strip()) for i, row in enumerate(rows)
-              if (text := baseline_prompt(row)) is not None]
-    if len(inputs) != 1 or inputs[0][0] < start or inputs[0][1] != BASELINE:
+    first = baseline_input_index(rows, data['session'], launch, start, submitted)
+    return baseline_turn_closed(rows, data['session'], launch, first)
+
+
+def baseline_turn_closed(rows, session, launch, first):
+    """A missing linked end may be appended. A contradictory linked row cannot be repaired by append."""
+    if first is None:
         return False
-    first = inputs[0][0]
-    root = rows[first]
-    session = data['session']
-    if (not _error_root(root, launch, session) or when(root['timestamp']) < submitted
-            or (root.get('parentUuid') is not None
-                and not any(row.get('uuid') == root['parentUuid'] for row in rows[:first]))):
-        return False
-    chain = [root]
+    chain = [rows[first]]
     for row in rows[first + 1:]:
         if row.get('parentUuid') != chain[-1]['uuid']:
             continue
         uid = row.get('uuid')
         if (not _fresh(row, launch, session) or when(row['timestamp']) < when(chain[-1]['timestamp'])
                 or not isinstance(uid, str) or not uid):
-            return False
+            raise ValueError('baseline turn has a contradictory linked row')
         chain.append(row)
         if row.get('subtype') == 'turn_duration':
-            return (_ended(chain) and all(sum(item.get('uuid') == member['uuid'] for item in rows) == 1
-                                          for member in chain))
+            if not _ended(chain) or any(sum(item.get('uuid') == member['uuid'] for item in rows) != 1
+                                        for member in chain):
+                raise ValueError('baseline turn ended without unique linked native evidence')
+            return True
     return False
 
 

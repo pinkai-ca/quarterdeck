@@ -49,15 +49,21 @@ REMOTE_UNREADABLE = 'remote control evidence unreadable'
 REMOTE_CONTRADICTORY = 'remote control evidence contradictory'
 REMOTE_TEARDOWN = 'remote control teardown unconfirmed'
 REMOTE_HOLDS = (REMOTE_DISCONNECTED, REMOTE_UNREADABLE, REMOTE_CONTRADICTORY, REMOTE_TEARDOWN)
-SAFE_STOPS = (*ABORTS, 'sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
+GUARD_STOPS = ('sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
+               'service stopping')
+BASELINE_RECORD_STOPS = ('baseline record file still missing', 'baseline record still undated',
+                         'baseline record tail still pending', 'baseline record session unproved',
+                         'baseline record unreadable', 'baseline record malformed', 'baseline record contradictory')
+SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
-              'unreserved launch opening', 'exact submission unconfirmed', 'working tool unconfirmed',
+              'unreserved launch opening', 'exact submission unconfirmed', 'baseline submit transport unconfirmed',
+              'working tool unconfirmed',
               'baseline record unavailable', 'baseline record ambiguous', 'baseline record changed',
               'baseline composer unproved', 'qualification launch changed',
               'baseline prefix unavailable', 'baseline evidence unproved', 'resumed record unavailable',
               'resumed record identity changed', 'baseline prefix changed', 'private cleanup unconfirmed',
               'operator executable unavailable',
-              'operator executable changed', 'qualification interrupted', 'service stopping', WRAPPED_UNCONFIRMED,
+              'operator executable changed', 'qualification interrupted', WRAPPED_UNCONFIRMED,
               PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD)
 MAX_CAPTURE = 256 * 1024
 
@@ -347,13 +353,20 @@ def _measure(runtime, folder, candidate, baseline, *, prior, transport, executab
     except Stop as error:
         reason = str(error)
         reasons = (reason if reason in SAFE_STOPS else 'witness held',)
-        if reason == PRIVATE_RENEWAL_HELD and isinstance(error.__context__, Stop):
-            # The cleanup's hold names itself first; the stop that began the cleanup is kept beside it.
-            earlier = str(error.__context__)
+        previous = error.__cause__ or error.__context__
+        if (reason == PRIVATE_RENEWAL_HELD or stage == Step.BASELINE_INPUT) and isinstance(previous, Stop):
+            # The cleanup's hold names itself first; retain the reason that began the cleanup.
+            earlier = str(previous)
             reasons += (earlier if earlier in SAFE_STOPS else 'witness held',)
         return Result('held', stage, (*reasons, *state.missing()))
-    except Exception:
-        return Result('held', stage, ('private transport failed', *state.missing()))
+    except Exception as error:
+        reasons = ('private transport failed',)
+        previous = error.__cause__ or error.__context__
+        if stage == Step.BASELINE_INPUT and isinstance(previous, Stop):
+            earlier = str(previous)
+            if earlier in SAFE_STOPS:
+                reasons += (earlier,)
+        return Result('held', stage, (*reasons, *state.missing()))
 
     if missing := state.missing():
         return Result('held', 'evidence', missing)

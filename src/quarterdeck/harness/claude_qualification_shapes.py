@@ -185,8 +185,13 @@ def _view(snapshot, lines, *, aliases, zero, prefix=None, base_lines=(), saved=F
     return result
 
 
+def input_attempt():
+    return {'stage': 'not reached', 'submit': 'never attempted', 'submit_offset_ms': None,
+            'home_file': 'unseen', 'file_seen': False, 'poll_count': 0, 'polls': [], 'hold': None}
+
+
 def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False, ready=False,
-                resume=None, resume_checked=False, cleanup=None):
+                resume=None, resume_checked=False, cleanup=None, attempt=None):
     base_lines, baseline_lines, resume_lines, cleanup_lines = map(_lines, (prefix, baseline, resume, cleanup))
     zero = _input_time(baseline_launch, prefix, base_lines) or _input_time(baseline_launch, baseline, baseline_lines)
     aliases = {}
@@ -197,6 +202,7 @@ def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False,
     resumed = _view(resume, resume_lines, **common) if resume_checked else {'status': 'not compared'}
     final = {'status': 'same as resume'} if cleanup is not None and cleanup == resume else _view(
         cleanup, cleanup_lines, **common)
-    return {'format': 2, 'baseline_input_time': 'observed' if zero else 'unavailable',
+    return {'format': 3, 'baseline_input_attempt': attempt if attempt is not None else input_attempt(),
+            'baseline_input_time': 'observed' if zero else 'unavailable',
             'baseline_turn_proved': turn, 'baseline_ready_proved': ready,
             'saved_prefix': saved, 'resume_comparison': resumed, 'before_cleanup': final}
