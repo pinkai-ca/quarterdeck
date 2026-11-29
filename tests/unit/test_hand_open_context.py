@@ -59,11 +59,12 @@ model = "fake-1"
 def test_worker_inbox_and_fresh_index_keep_the_original_bytes(tmp_path, monkeypatch):
     monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=30))
     w = world(tmp_path / 'ship', 'worker')
-    # Captured on the unchanged implementation by tests/measure_hand_context.py.
+    # Measured by tests/measure_hand_context.py. The inbox keeps its original bytes.
     inbox = post.inbox_text(w.store, w.seat.name)
     assert hashlib.sha256(inbox.encode()).hexdigest() == '76d0a6020bda3f1c45f8569e6818fa599a3729acde0797796e45191b8238734d'
     opening, _ = w.seat.first_message()
-    assert hashlib.sha256(opening.encode()).hexdigest() == '68a266d282061b7219ef96f5e7111833e532ed04458d1b7324449c4bda74967d'
+    # The fresh worker index also tells the worker how to read numbered parts.
+    assert hashlib.sha256(opening.encode()).hexdigest() == '0750e3f35c46008eeb660d76defbd75f2a5fdb9d8fecffcf4eb41767d5c9efc6'
     path = post.render_inbox(w.ship.runtime, w.store, w.seat.name)
     assert path.read_text() == inbox
     service.Service.inboxes(SimpleNamespace(runtime=w.ship.runtime, ship=w.ship, store=w.store))

@@ -62,7 +62,8 @@ def test_mixed_widths_resolve_in_store_thread_cli_inbox_and_view(tmp_path, monke
     assert all(item.short in post_threads.render(thread) for item in messages)
     monkeypatch.setattr(cli, 'load_ship', lambda args: SimpleNamespace(runtime=runtime,seats={}))
     monkeypatch.setattr(cli, 'this_seat', lambda *args,**kwargs:'ordinary-worker')
-    reading = cli.cmd_thread(SimpleNamespace(message=target.short))
+    args = SimpleNamespace(message=target.short, json=False, part=None, snapshot=None, whole=False)
+    reading = cli.cmd_thread(args)
     assert reading.data.requested == target.id
     assert all(item.short in reading.render(reading.data) for item in messages)
     monkeypatch.setattr(cli,'_inbox_target',lambda *args:('ordinary-worker',True,None))
