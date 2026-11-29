@@ -191,6 +191,16 @@ def _metadata(path, bound=4096):
     return record_file.read_bytes(path, bound)[0].decode('utf-8')
 
 
+# The saved launch alone (seat.Launched.write: indented JSON with ASCII escapes) is read within the 1 MiB envelope that
+# seat_migration reads it in. Its large parts are argv and the inline records_before list of prior record paths. Of
+# argv only the first message carries text, one word of at most 131,071 bytes (MAX_ARG_STRLEN with its NUL, 4 KiB
+# pages; carriage.refused), and an escape writes at most six bytes for each: 786,428 with its quotes. No launch
+# measured passed 170,708 bytes whole, its inline list included; with both beside each other, 91,440 bytes remain for
+# the other fields, paths and names. Every other read here keeps its own bound: the record pin, the retained history,
+# the watch bindings and their markers.
+LAUNCH_BOUND = 1 << 20
+
+
 def _timestamp(value):
     moment = datetime.fromisoformat(value)
     if moment.utcoffset() is None:
@@ -208,7 +218,7 @@ def joined_launches(record):
     if folder is None:
         return None
     try:
-        raw = _metadata(folder / trusted_files.LAUNCH)
+        raw = _metadata(folder / trusted_files.LAUNCH, LAUNCH_BOUND)
         launch = json.loads(raw)
         if (launch['harness'] != 'claude' or launch['version'] not in CALL_VERSIONS
                 or launch['resume'] not in (None, record.stem)
@@ -233,7 +243,7 @@ def joined_launches(record):
             history[stamp] = entry['pool']
         if (history and max(history) == at and history[at] == launch['pool']
                 and _metadata(folder / trusted_files.LAUNCHES, 1 << 20) == journal
-                and _metadata(folder / trusted_files.LAUNCH) == raw
+                and _metadata(folder / trusted_files.LAUNCH, LAUNCH_BOUND) == raw
                 and _metadata(folder / trusted_files.RECORD).strip() == str(record)):
             return launch, sorted(history.items())
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):

@@ -20,16 +20,34 @@ from .test_claude_own_watch import (AT, CALL, NEW, OLD, SESSION, TASK, origin, r
 UNRESOLVED = 'task notification queue unresolved'
 
 
-def launch(path, second, *, version=NEW, resume=False, proved=True):
+def launch(path, second, *, version=NEW, resume=False, proved=True, size=None):
     folder = trusted_files.make(path.parents[5], 'quill')
     data = dict(at=stamp(second), pane=f'%{int(second) + 20}', pid=52345 + int(second),
                 pool='synthetic', harness='claude', version=version, resume=SESSION if resume else None)
-    (folder / trusted_files.LAUNCH).write_text(json.dumps(data))
+    (folder / trusted_files.LAUNCH).write_text(json.dumps(data) if size is None else legacy(path, data, size))
     (folder / trusted_files.RECORD).write_text(str(path) + '\n')
     if proved:
         with (folder / trusted_files.LAUNCHES).open('a') as stream:
             stream.write(json.dumps(dict(record=str(path), at=data['at'], pool=data['pool'], harness='claude')) + '\n')
     return SimpleNamespace(**data, when=datetime.fromisoformat(data['at']))
+
+
+def legacy(path, data, size):
+    """A launch exactly ``size`` bytes long, as seat.Launched.write saves one: indented JSON with ASCII escapes, the
+    whole argv with a first message of controls, accents and astral text, and an inline list of prior records."""
+    prior = sorted(str(path.with_name(f'synthetic-prior-{index:05d}.jsonl')) for index in range(size // 1200))
+    first = 'Synthetic carried opening:\n\t\x01 caf\u00e9 \u6587 \U0001f600 "quoted" \\ '
+    argv = ['/synthetic/claude', '--setting-sources', 'user', '--append-system-prompt-file', '/synthetic/brief',
+            '--name', 'quill', *(['--resume', SESSION] if data['resume'] else []), first]
+    whole = dict(data, argv=argv, records_before=prior, start='4242')
+
+    def text():
+        return json.dumps(whole, indent=2) + '\n'
+
+    argv[-1] += 'x' * (size - len(text().encode()))
+    raw = text()
+    assert len(raw.encode()) == size and json.loads(raw)['argv'][-1] == argv[-1]
+    return raw
 
 
 def current_seat(path, current):
@@ -223,3 +241,77 @@ def test_the_successor_keeps_unresolved_bash_work_and_its_own_latch(tmp_path):
     launch(path, -1, version=OLD)
     launch(path, 5, resume=True)
     assert claude.state(path).queue_error == UNRESOLVED
+
+
+LONG = (8_765, 170_708, 1 << 20)  # the measured range and the bound itself, written out
+
+
+def settled_stop(tmp_path, monkeypatch, size, fault=None):
+    """A watch bound under one long launch, retired, and stopped by a resume under another of the same size."""
+    path = record(tmp_path, started_watch())
+    current = [launch(path, -1, size=size)]
+    seat = current_seat(path, current)
+    first = register(seat, 1.5, monkeypatch)
+    bind(seat)
+    saved = json.loads((claude_watch.bindings_path(path) / (first['generation'] + '.json')).read_text())
+    assert (saved['task'], saved['call'], saved['launch_at']) == (TASK, CALL, current[0].at)
+    inbox_watch.retire(seat.ship.runtime, seat.name, first)
+    current[0] = launch(path, 5, resume=True, size=size + (fault == 'over-bound'))
+    folder = trusted_files.folder(path.parents[5], 'quill')
+    if fault == 'malformed':
+        saved_launch = folder / trusted_files.LAUNCH
+        saved_launch.write_bytes(saved_launch.read_bytes()[:-3] + b'  \n')  # its closing brace gone, same size
+    elif fault == 'pin':
+        (folder / trusted_files.RECORD).write_text(str(path) + ' ' * 4096 + '\n')  # the record pin keeps 4 KiB
+    elif fault == 'history':
+        with (folder / trusted_files.LAUNCHES).open('a') as stream:
+            stream.write('\n' * (1 << 20))  # the retained history keeps its 1 MiB
+    elif fault == 'binding':
+        for binding in claude_watch.bindings_path(path).glob('*.json'):
+            binding.write_text(binding.read_text() + ' ' * 4096)  # each watch binding keeps 4 KiB
+    monkeypatch.setattr(claude_watch, '_watch_ended', lambda *_: True)
+    append(path, resume_notice())
+    return path
+
+
+@pytest.mark.parametrize('size', LONG, ids=['smallest-measured', 'largest-measured', 'at-bound'])
+def test_a_long_legacy_launch_binds_its_watch_and_settles_the_stop(tmp_path, monkeypatch, size):
+    path = settled_stop(tmp_path, monkeypatch, size)
+    saved = trusted_files.folder(path.parents[5], 'quill') / trusted_files.LAUNCH
+    assert saved.stat().st_size == size
+    launch, history = claude_watch.joined_launches(path)
+    assert launch == json.loads(saved.read_text())  # read whole, in the format the writer saved
+    assert [at for at, _ in history] == [datetime.fromisoformat(stamp(-1)), datetime.fromisoformat(stamp(5))]
+    before = path.read_bytes()
+    state = claude.state(path)
+    assert state.queue_error is None and state.pending_tools == state.consumed == ()
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('fault', ['over-bound', 'malformed', 'pin', 'history', 'binding'])
+def test_over_bound_or_malformed_launch_evidence_keeps_the_stop_held(tmp_path, monkeypatch, fault):
+    path = settled_stop(tmp_path, monkeypatch, LONG[2] if fault == 'over-bound' else LONG[1], fault)
+    assert (claude_watch.joined_launches(path) is None) is (fault != 'binding')
+    assert claude.state(path).queue_error == STOPPED_RESUME
+    assert claude.state(path).pending_tools is None
+
+
+@pytest.mark.parametrize('changed', ['launch', 'history', 'pin'])
+def test_a_launch_changed_between_its_reads_is_refused(tmp_path, monkeypatch, changed):
+    path = settled_stop(tmp_path, monkeypatch, LONG[1])
+    folder = trusted_files.folder(path.parents[5], 'quill')
+    name = {'launch': trusted_files.LAUNCH, 'history': trusted_files.LAUNCHES, 'pin': trusted_files.RECORD}[changed]
+    read, bounds = claude_watch._metadata, []
+
+    def changing(target, bound=4096):
+        if target.name == trusted_files.LAUNCH:
+            bounds.append(bound)
+        raw = read(target, bound)
+        if target == folder / name and not hasattr(changing, 'done'):
+            changing.done = True  # once, after the first read: the reread must see a different file
+            target.write_text(raw.replace('synthetic', 'Synthetic', 1))
+        return raw
+
+    monkeypatch.setattr(claude_watch, '_metadata', changing)
+    assert claude_watch.joined_launches(path) is None
+    assert bounds == [claude_watch.LAUNCH_BOUND] * len(bounds) and bounds
