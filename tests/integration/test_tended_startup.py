@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import sys
 import time
@@ -129,7 +130,6 @@ def began(file):
         return None
 
 
-@pytest.mark.skipif(shutil.which('script') is None, reason='no pty helper to attach a client')
 def test_two_disposable_ships_route_and_render_systems_alarms(drydock, tmp_path, tmux, monkeypatch, capsys):
     project = tmp_path / 'alarm-proof'
     project.mkdir(mode=0o700)
@@ -201,14 +201,18 @@ def test_two_disposable_ships_route_and_render_systems_alarms(drydock, tmp_path,
         assert 'ship report to sentry@tender: queued' in qd(mission, 'status')
         assert not alarms(destination)
 
-        # Watched, the tended ship publishes its whole reading, the public companion with it; unwatched again, the
-        # periodic line-only publication must leave that file as it was and never write another.
         public, line = status_snapshot.path(mission.runtime, status_snapshot.PUBLIC), mission.runtime / presentation.NAME
-        attach = f"stty cols 80 rows 24; exec tmux -S {peer.socket} -N attach -t =Crew:"
-        with attached_client(attach, lambda: 'Crew' in peer.run('list-clients', '-F', '#{client_session}').split()):
-            wait_for(public.exists, seconds=30)
-        assert json.loads(public.read_bytes()).keys() == status_snapshot.PUBLIC_ENVELOPE
-        wait_for(lambda: 'Crew' not in peer.run('list-clients', '-F', '#{client_session}').split(), seconds=30)
+        if shutil.which('script') is not None:  # the optional pty helper; without it the alarm checks still run
+            # Watched, the tended ship publishes its whole reading, the public companion with it; unwatched again,
+            # the periodic line-only publication must leave that file as it was and never write another.
+            def clients():
+                return peer.run('list-clients', '-F', '#{client_session}').split()
+            attach = f"stty cols 80 rows 24; exec tmux -S {shlex.quote(peer.socket)} -N attach -t =Crew:"
+            with attached_client(attach, lambda: 'Crew' in clients()):
+                watched = time.monotonic_ns()  # the client is proved attached: only a later collection counts
+                wait_for(lambda: (began(public) or 0) >= watched, seconds=30)
+            assert json.loads(public.read_bytes()).keys() == status_snapshot.PUBLIC_ENVELOPE
+            wait_for(lambda: 'Crew' not in clients(), seconds=30)
 
         up(tender)
         # This test's own launches take the private namespace that both servers share, exclusively. A demand check of
@@ -224,6 +228,9 @@ def test_two_disposable_ships_route_and_render_systems_alarms(drydock, tmp_path,
             raise AssertionError((qd(tender, 'status', '--line'), presentation.fleet_reading(tender),
                                   qd(mission, 'status', '--line'))) from error
         wait_for(lambda: (began(line) or 0) >= quiet, seconds=30)  # a line-only collection begun after the quiet
+        # Its line is written before its companion would be: the collection has ended only once the service's loop,
+        # which runs it, has answered requests filed after the line was seen.
+        service_progress(mission, seconds=30)
         assert (began(public) or 0) < quiet, 'a headless collection wrote the public companion'
         assert '    worker: its last turn stopped at its output limit' in qd(tender, 'status')
         assert 'ship report to sentry@tender: fetched by destination ship' in qd(mission, 'status')
