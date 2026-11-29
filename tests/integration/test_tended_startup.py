@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import time
 
 import pytest
 
@@ -12,7 +13,7 @@ from quarterdeck import status_snapshot
 
 from .progress import service_progress
 from .test_list_sessions import owned_inventory_processes, read, unseated  # noqa: F401
-from .waiting import wait_for
+from .waiting import attached_client, wait_for
 
 WATCHED = {'path': None, 'opened': []}
 
@@ -120,6 +121,15 @@ end_reason = "length"
     return ship.load(folder)
 
 
+def began(file):
+    """The monotonic start of the collection a service publication carries; None while there is none."""
+    try:
+        return json.loads(file.read_bytes())['monotonic']
+    except FileNotFoundError:
+        return None
+
+
+@pytest.mark.skipif(shutil.which('script') is None, reason='no pty helper to attach a client')
 def test_two_disposable_ships_route_and_render_systems_alarms(drydock, tmp_path, tmux, monkeypatch, capsys):
     project = tmp_path / 'alarm-proof'
     project.mkdir(mode=0o700)
@@ -191,7 +201,20 @@ def test_two_disposable_ships_route_and_render_systems_alarms(drydock, tmp_path,
         assert 'ship report to sentry@tender: queued' in qd(mission, 'status')
         assert not alarms(destination)
 
+        # Watched, the tended ship publishes its whole reading, the public companion with it; unwatched again, the
+        # periodic line-only publication must leave that file as it was and never write another.
+        public, line = status_snapshot.path(mission.runtime, status_snapshot.PUBLIC), mission.runtime / presentation.NAME
+        attach = f"stty cols 80 rows 24; exec tmux -S {peer.socket} -N attach -t =Crew:"
+        with attached_client(attach, lambda: 'Crew' in peer.run('list-clients', '-F', '#{client_session}').split()):
+            wait_for(public.exists, seconds=30)
+        assert json.loads(public.read_bytes()).keys() == status_snapshot.PUBLIC_ENVELOPE
+        wait_for(lambda: 'Crew' not in peer.run('list-clients', '-F', '#{client_session}').split(), seconds=30)
+
         up(tender)
+        # This test's own launches take the private namespace that both servers share, exclusively. A demand check of
+        # mission's service that meets one cannot list its clients, and unknown demand takes the whole publication by
+        # design. After the last of them, every collection of mission's is headless and known to be.
+        quiet = time.monotonic_ns()
         attempts = post.Attempts(tender.runtime)
         wait_for(lambda: any(row.result == 'delivered' for row in attempts.for_message(relayed.id)), seconds=30)
         try:
@@ -200,7 +223,8 @@ def test_two_disposable_ships_route_and_render_systems_alarms(drydock, tmp_path,
         except AssertionError as error:
             raise AssertionError((qd(tender, 'status', '--line'), presentation.fleet_reading(tender),
                                   qd(mission, 'status', '--line'))) from error
-        assert not status_snapshot.path(mission.runtime, status_snapshot.PUBLIC).exists()
+        wait_for(lambda: (began(line) or 0) >= quiet, seconds=30)  # a line-only collection begun after the quiet
+        assert (began(public) or 0) < quiet, 'a headless collection wrote the public companion'
         assert '    worker: its last turn stopped at its output limit' in qd(tender, 'status')
         assert 'ship report to sentry@tender: fetched by destination ship' in qd(mission, 'status')
         service_progress(mission, seconds=30)
