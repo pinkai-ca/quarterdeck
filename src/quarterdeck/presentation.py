@@ -47,22 +47,22 @@ def fresh(wall, monotonic):
     return 0 <= wall_age <= MAX_AGE_NS and 0 <= age <= MAX_AGE_NS and abs(wall_age - age) <= CLOCK_SKEW_NS
 
 
-def _render(data, *, lead=None, notes=(), extra=()):
+def _render(data, *, lead=None, notes=(), fleet=None):
     line = data['line']
-    if (lead is None and not notes and not extra and line.endswith(headlines.SEPARATOR + headlines.POINTER)
+    if (lead is None and not notes and not fleet and line.endswith(headlines.SEPARATOR + headlines.POINTER)
             and headlines.columns(line) <= headlines.WIDTH):
         return line
     if data.get('headline') is not None:
         try:
             document = headlines.recover_document(data['headline'])
             if headlines.render(document) == line:
-                return headlines.render(document, lead=lead, notes=notes, extra=extra)
+                return _render_fleet(document, fleet, lead=lead, notes=notes)
         except (ValueError, TypeError):
             pass  # an older or malformed layout still has its plain publication
-    return headlines.bound_text(line, lead=lead, notes=notes, extra=extra)
+    return _render_fleet(headlines.text_document(line), fleet, lead=lead, notes=notes)
 
 
-def cached_line(folder, *, extra=()):
+def cached_line(folder, *, fleet=None):
     """A fast presentation may never hide death, a busy owner or unverified freshness."""
     folder = Path(folder).expanduser().resolve()
     runtime = folder / 'runtime'
@@ -102,7 +102,7 @@ def cached_line(folder, *, extra=()):
         if ('accounting' not in data or current == accounting_health.UNKNOWN
                 or data['accounting'] != current):
             return None  # derived text cannot outrank changed or unavailable accounting evidence
-        return _render(data, extra=extra) if fresh(data['wall'], data['monotonic']) else None
+        return _render(data, fleet=fleet) if fresh(data['wall'], data['monotonic']) else None
     except (OSError, ValueError, TypeError, KeyError, UnicodeError):
         return None
 
@@ -112,7 +112,7 @@ def published_line(folder):
     return published_reading(folder)[0]
 
 
-def published_reading(folder, *, status_refresh=None, notes=(), extra=()):
+def published_reading(folder, *, status_refresh=None, notes=(), fleet=None):
     """Return text and, when a publication expired, its age for the collector's lead.
 
     The lock/heartbeat are read independently even when the publication is old.
@@ -123,7 +123,7 @@ def published_reading(folder, *, status_refresh=None, notes=(), extra=()):
     runtime = folder / 'runtime'
     if stop_barrier.status(runtime):
         return None, None
-    line = cached_line(folder, extra=extra) if not notes else None
+    line = cached_line(folder, fleet=fleet) if not notes else None
     if line is not None:
         return line, None
     lead = service_lead(runtime)
@@ -164,26 +164,25 @@ def published_reading(folder, *, status_refresh=None, notes=(), extra=()):
                     and process_start(beat[0]) == data['process_start']
                     and data['ship'] == fingerprint(folder / 'ship.toml')
                     and data['framework'] == framework_stamp()):
-                return _render(data, notes=notes, extra=extra), None
+                return _render(data, notes=notes, fleet=fleet), None
         dated = f'published {age // 1_000_000_000}s ago'
         freshness = headlines.note(f'status stale: {dated}', 'status stale')
-        return _render(data, lead=lead, notes=(freshness, *notes), extra=extra), None
+        return _render(data, lead=lead, notes=(freshness, *notes), fleet=fleet), None
     except (OSError, ValueError, TypeError, KeyError, UnicodeError):
         return None, None
 
 
-def collected_line(value, publication_age, *, notes=(), extra=()):
+def collected_line(value, publication_age, *, notes=(), fleet=None):
     """Keep fresh alerts, explicitly saying why the independent collector ran."""
     if publication_age is not None:
         age = f'publication {publication_age}s old'
         freshness = headlines.note(f'{age}, collected here', 'collected here')
         notes = (freshness, *notes)
     if isinstance(value, str):
-        return headlines.bound_text(value, notes=notes, extra=extra)
+        return _render_fleet(headlines.text_document(value), fleet, notes=notes)
     from .watch import Facts
-    if isinstance(value, Facts):
-        return headlines.status_line(value, notes=notes, extra=extra)
-    return headlines.bound_text(value.line(), notes=notes, extra=extra)
+    document = headlines.cache_document(value) if isinstance(value, Facts) else headlines.text_document(value.line())
+    return _render_fleet(document, fleet, notes=notes)
 
 
 def _peer_publication(ship, beat):
@@ -273,7 +272,7 @@ def fleet_reading(ship, *, now=None):
     return reading
 
 
-def fleet_groups(reading):
+def fleet_groups(reading, *, shared=frozenset()):
     groups = []
     if relation := reading.get('tender_alert'):
         groups.append(headlines.note(relation, relation))
@@ -286,12 +285,30 @@ def fleet_groups(reading):
         if copy := peer.get('copy'):
             text = f'{name}: {copy}'
             groups.append(headlines.note(text, text))
-        if alerts := peer['alerts']:
+        if peer['alerts'] == ['alerts unavailable']:
+            text = f'{name}: alerts unavailable'
+            groups.append(headlines.note(text, text))
+        elif alerts := [alert for alert in peer['alerts'] if alert not in shared]:
             details = tuple(f'{name}: {alert}' for alert in alerts)
-            count = len(details)
-            summary = details[0] if alerts == ['alerts unavailable'] else f'{name}: {count} alerts'
-            groups.append(headlines.Group(details, summary, count))
+            groups.append(headlines.Group(details, f'{name}: {len(details)} alerts', len(details)))
     return groups
+
+
+def _render_fleet(document, fleet, *, lead=None, notes=()):
+    if not fleet:
+        return headlines.render(document, lead=lead, notes=notes)
+    local = {item for group in (*document.immediate, *document.lower) if group.count
+             for item in (*group.details, *group.short_details, group.fallback) if item}
+    shared = local.intersection(alert for peer in fleet.get('tended_ships', {}).values() for alert in peer['alerts'])
+    while shared:
+        shown = set()
+        line = headlines.render(document, lead=lead, notes=notes, extra=fleet_groups(fleet, shared=shared),
+                                shown_alerts=shown)
+        if shared <= shown:
+            return line
+        # Restore peer alerts whose local wording was shortened or hidden to fit.
+        shared.intersection_update(shown)
+    return headlines.render(document, lead=lead, notes=notes, extra=fleet_groups(fleet))
 
 
 def publish(ship, tmux, framework, store, attempts, keep: list | None = None, *, line_only=False) -> bool:
@@ -411,15 +428,15 @@ def command_line(argv):
     if selected.warning or (selected.qd is not None
                             and Path(sys.executable).parent.resolve() != selected.qd.parent.resolve()):
         return None
-    extra = fleet_groups(fleet_reading(ship))
-    line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh, extra=extra)
+    fleet = fleet_reading(ship)
+    line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh, fleet=fleet)
     if line is not None:
         return line
     from . import watch
     from .tmux import Tmux, TmuxError
 
     try:
-        return collected_line(watch.facts(ship, Tmux.for_ship(ship)), publication_age, extra=extra)
+        return collected_line(watch.facts(ship, Tmux.for_ship(ship)), publication_age, fleet=fleet)
     except (TmuxError, shipmod.ShipError):
         return None  # preserve the CLI's native failure exit and independent alarm
     except (OSError, ValueError, KeyError, TypeError):

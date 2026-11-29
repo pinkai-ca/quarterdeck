@@ -223,14 +223,17 @@ def _short_lead(lead):
     return 'service unknown'
 
 
-def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False) -> str:
-    """Reserve service state, provenance and the pointer before spending space on names."""
+def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False, shown_alerts=None) -> str:
+    """Reserve service state, provenance and the pointer. Optionally collect the local alert items shown."""
     shown_lead = _plain(lead or headline.lead)
     immediate = [*headline.immediate, *extra]
     later_groups = headline.lower
     named = [_preferred(group) for group in (*notes, *immediate, *later_groups)]
     full = (shown_lead, *(item for group in named for item in group), POINTER)
     if not compact and _fits(full):
+        if shown_alerts is not None:
+            shown_alerts.update(item for group in (*headline.immediate, *later_groups) if group.count
+                                for item in _preferred(group))
         return SEPARATOR.join(full)
 
     front = [shown_lead, *(group.summary for group in notes)]
@@ -280,12 +283,17 @@ def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False) 
         if not _fits(line()):
             front[index] = group.summary
 
+    if shown_alerts is not None:
+        local_count = sum(bool(group.count) for group in headline.immediate)
+        shown_alerts.update(item for items in choices[:local_count] for item in items)
     for group in later_groups:
         preferred = (group.summary,) if compact else _preferred(group)
         for items in (preferred, (group.summary,)):
             if _fits(line(later=(*after, *items), more=hidden - group.count)):
                 after.extend(items)
                 hidden -= group.count
+                if shown_alerts is not None:
+                    shown_alerts.update(items)
                 break
     return SEPARATOR.join(line())
 
@@ -337,9 +345,14 @@ def recover_document(raw):
     return Headline(lead, unpack(immediate), unpack(lower))
 
 
-def bound_text(text, *, lead=None, notes=(), extra=()):
-    """Bound an older publication or a plain status error without slicing text."""
+def text_document(text):
+    """Recover the display items of an older publication or a plain status error."""
     first, *items = text.split(SEPARATOR)
     items = [item for item in items if item not in (POINTER, 'details: qd status')]
     groups = tuple(Group((_plain(item),), _plain(item), 1) for item in items if _plain(item))
-    return render(Headline(first, (), groups), lead=lead, notes=notes, extra=extra)
+    return Headline(first, (), groups)
+
+
+def bound_text(text, *, lead=None, notes=(), extra=()):
+    """Bound an older publication or a plain status error without slicing text."""
+    return render(text_document(text), lead=lead, notes=notes, extra=extra)

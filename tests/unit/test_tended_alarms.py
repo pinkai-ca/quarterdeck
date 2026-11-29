@@ -1,9 +1,12 @@
 from datetime import timedelta
+import json
+import os
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import alarms, fleet_post, model_mismatch, post, presentation, record_growth, server_recovery, ship
+from quarterdeck import accounting_health, alarms, cli, copy_state, fleet_post, headlines, model_mismatch, post
+from quarterdeck import presentation, record_growth, server_recovery, servicectl, ship
 from quarterdeck import usage_forecast, watch
 from quarterdeck.harness import record_file
 
@@ -15,6 +18,7 @@ def pair(tmp_path):
         folder.mkdir(parents=True)
         (folder / 'ship.toml').write_text(f'''[ship]
 name = "{name}"
+code = "checkout"
 {relation}
 [pools.fake]
 provider = "synthetic"
@@ -63,9 +67,114 @@ def test_live_peer_with_missing_publication_has_independent_health(pair, monkeyp
     assert presentation.fleet_reading(tender)['tended_ships'] == {
         'mission': {'service': 'service ok', 'alerts': ['alerts unavailable']},
     }
-    line = presentation.collected_line('SERVICE DOWN', None, extra=presentation.fleet_groups(
-        presentation.fleet_reading(tender)))
+    line = presentation.collected_line('SERVICE DOWN', None, fleet=presentation.fleet_reading(tender))
     assert line.startswith('SERVICE DOWN') and 'mission: alerts unavailable' in line
+
+
+DISK = 'disk: root 90%'
+PEER_ONLY = 'sentry: synthetic pending work'
+
+
+@pytest.fixture
+def published_pair(pair, monkeypatch):
+    mission, tender = pair
+    clock = SimpleNamespace(wall=1_999_000_000_000_000_000, monotonic=100_000_000_000)
+    for name in ('QD_SEAT', copy_state.DEFAULT_SHIP_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(presentation.time, 'time_ns', lambda: clock.wall)
+    monkeypatch.setattr(presentation.time, 'monotonic_ns', lambda: clock.monotonic)
+    monkeypatch.setattr(presentation, 'process_start', lambda pid: 'synthetic start')
+    monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
+    monkeypatch.setattr(servicectl, 'read_heartbeat', lambda runtime: (os.getpid(), 0))
+    monkeypatch.setattr(servicectl, 'read_pass', lambda runtime, **kwargs: (os.getpid(), 0, 'pass'))
+    monkeypatch.setattr(accounting_health, 'reading', lambda runtime: None)
+    monkeypatch.setattr(cli.Tmux, 'for_ship', classmethod(lambda cls, ship: None))
+    facts = {
+        tender.folder: watch.Facts('ok', 0, 0, 0, disks=[('root', 90)]),
+        mission.folder: watch.Facts('ok', 0, 0, 0, disks=[('root', 90)], pending=[PEER_ONLY]),
+    }
+    monkeypatch.setattr(watch, 'facts', lambda ship, *args, **kwargs: facts[ship.folder])
+    framework = presentation.framework_stamp()
+    for current in pair:
+        current.runtime.mkdir()
+        assert presentation.publish(current, None, framework, post.Store(current.runtime),
+                                    post.Attempts(current.runtime), line_only=True)
+    return mission, tender, facts[tender.folder], clock
+
+
+@pytest.mark.parametrize('route', ['cached', 'older-plain', 'stale', 'bootstrap-cold',
+                                  'parser-published', 'parser-cold', 'in-process'])
+def test_private_short_routes_show_shared_alert_once(published_pair, monkeypatch, route):
+    _, tender, _, clock = published_pair
+    publication = tender.runtime / presentation.NAME
+    if route == 'cached':
+        assert presentation.cached_line(tender.folder) is not None
+    if route in ('bootstrap-cold', 'parser-cold'):
+        publication.unlink()
+    if route == 'older-plain':
+        data = json.loads(publication.read_text())
+        del data['headline']
+        publication.write_text(json.dumps(data))
+    if route == 'stale':
+        clock.wall += 46_000_000_000
+        clock.monotonic += 46_000_000_000
+    if route not in ('bootstrap-cold', 'parser-cold', 'in-process'):
+        def unexpected_collection(*args, **kwargs):
+            pytest.fail('the tender should use its publication')
+        monkeypatch.setattr(watch, 'facts', unexpected_collection)
+    if route.startswith('parser'):
+        monkeypatch.setattr(cli, 'load_ship', lambda args: tender)
+        result = cli.cmd_status(SimpleNamespace(line=True, json=False))
+        line = result.render(result.data)
+    elif route == 'in-process':
+        line = watch.line(tender, None)
+    else:
+        line = presentation.command_line(['--ship', str(tender.folder), 'status', '--line'])
+    items = line.split(headlines.SEPARATOR)
+    assert items.count(DISK) == 1
+    assert f'mission: {DISK}' not in items
+    assert f'mission: {PEER_ONLY}' in items
+    if route == 'stale':
+        assert 'status stale: published 46s ago' in items
+
+
+@pytest.mark.parametrize('peer_state,expected', [('down', 'service down'), ('unreadable', 'alerts unavailable'),
+                                                ('unknown', 'service evidence unavailable')])
+def test_private_short_line_keeps_independent_peer_health(published_pair, monkeypatch, peer_state, expected):
+    mission, tender, facts, _ = published_pair
+    facts.pending.append(expected)
+    if peer_state == 'down':
+        monkeypatch.setattr(servicectl, 'alive', lambda runtime: runtime != mission.runtime)
+    elif peer_state == 'unreadable':
+        (mission.runtime / presentation.NAME).write_text('{invalid')
+    else:
+        def unreadable_health(runtime):
+            raise OSError('synthetic unavailable service evidence')
+        monkeypatch.setattr(watch, 'service_state', unreadable_health)
+    items = watch.line(tender, None).split(headlines.SEPARATOR)
+    assert expected in items and f'mission: {expected}' in items
+
+
+def test_compacted_local_alert_does_not_hide_peer_detail(published_pair):
+    _, tender, facts, _ = published_pair
+    facts.disks.insert(0, ('x' * 105, 91))
+    facts.needs_human.append('synthetic worker')
+    items = watch.line(tender, None).split(headlines.SEPARATOR)
+    assert '2 disk alerts' in items and DISK not in items
+    assert f'mission: {DISK}' in items and f'mission: {PEER_ONLY}' in items
+
+
+def test_detailed_status_keeps_all_peer_alerts(published_pair, monkeypatch):
+    _, tender, facts, _ = published_pair
+    monkeypatch.setattr(cli, 'load_ship', lambda args: tender)
+    monkeypatch.setattr(watch, 'status_reading', lambda *_: dict(service='ok', facts=facts, seats=[],
+                                                               open_orders=[], usage=[]))
+    result = cli.cmd_status(SimpleNamespace(line=False, json=False))
+    assert result.data['tended_ships']['mission'] == dict(service='service ok', alerts=[DISK, PEER_ONLY])
+    rows = result.render(result.data)
+    assert rows.count(f'    {DISK}') == 2
+    start = rows.index('  mission: service ok')
+    assert rows[start + 1:start + 3] == [f'    {DISK}', f'    {PEER_ONLY}']
 
 
 @pytest.fixture

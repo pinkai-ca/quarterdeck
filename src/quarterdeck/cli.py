@@ -1142,21 +1142,20 @@ def cmd_status(args: argparse.Namespace) -> Reading:
     if args.line:
         warning = copy_state.select(ship.folder, mode=ship.code, mode_known=True).warning
         from .headlines import note
-        from .presentation import collected_line, fleet_groups
+        from .presentation import collected_line
         notes = (note(warning, 'copy warning'),) if warning else ()
-        extra = fleet_groups(fleet)
         publication_age = None
         if not getattr(args, 'json', False):
             from .presentation import published_reading
             line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh,
-                                                      notes=notes, extra=extra)
+                                                      notes=notes, fleet=fleet)
             if line is not None:
                 return Reading(dict(line=line, copy_warning=warning), lambda d: d['line'])
         try:
             facts = watch.facts(ship, Tmux.for_ship(ship))
             if warning or fleet:
                 return Reading({**output.value(facts), **fleet, **({'copy_warning': warning} if warning else {})},
-                               lambda _: collected_line(facts, publication_age, notes=notes, extra=extra))
+                               lambda _: collected_line(facts, publication_age, notes=notes, fleet=fleet))
             return Reading(facts, lambda f: collected_line(f, publication_age))
         except sqlite3.DatabaseError as error:
             from .ledger_recovery import malformed
@@ -1166,14 +1165,14 @@ def cmd_status(args: argparse.Namespace) -> Reading:
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
             reason = 'ledger malformed; stop the service, then qd ledger --recover'
             return Reading(dict(service=state, facts=None, error=reason, **fleet),
-                           lambda _: collected_line(lead + ' · ' + reason, publication_age, notes=notes, extra=extra))
+                           lambda _: collected_line(lead + ' · ' + reason, publication_age, notes=notes, fleet=fleet))
         except (OSError, ValueError, TypeError, KeyError):
             state = watch.service_state(ship.runtime)
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
             return Reading(dict(service=state, facts=None, error='status evidence unavailable',
                                 copy_warning=warning, **fleet),
                            lambda _: collected_line(lead + ' · status unknown: evidence unavailable',
-                                                   publication_age, notes=notes, extra=extra))
+                                                   publication_age, notes=notes, fleet=fleet))
     if getattr(args, 'json', False):
         from . import status_snapshot
         import time
