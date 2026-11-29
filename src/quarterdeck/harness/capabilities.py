@@ -79,10 +79,23 @@ _CLAUDE_CLI_EFFORTS = EffortCapability(
 )
 
 
+# Codex 0.166.0's own effort names (its ReasoningEffort values), each launched on the pinned binary without input:
+# none (drawn as default), and minimal to persistent, each drawn by name. The program also takes any other string as
+# a custom effort and draws it by name, so a custom string launches with an unchecked note. These are the program's
+# vocabulary, not what a model offers: its bundled catalog offers low to ultra. They are facts of that exact release
+# alone; the adapter's own capability, which the shipless controls reading shows, stays unknown.
+_CODEX_CLI_EFFORTS = EffortCapability(
+    "levels", ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"), ("0.166.0",),
+    complete=False, custom=True,
+)
+
+
 def effort_facts(harness, version: str | None = None) -> EffortCapability:
-    """Use the measured Claude CLI vocabulary only for the release it describes."""
+    """Use a measured CLI vocabulary (Claude's, Codex's) only for the release it describes."""
     if harness.name == "claude" and version in _CLAUDE_CLI_EFFORTS.measured_versions:
         return replace(_CLAUDE_CLI_EFFORTS, version=version, measured=True)
+    if harness.name == "codex" and version in _CODEX_CLI_EFFORTS.measured_versions:
+        return replace(_CODEX_CLI_EFFORTS, version=version, measured=True)
     return harness.effort_capability(version)
 
 

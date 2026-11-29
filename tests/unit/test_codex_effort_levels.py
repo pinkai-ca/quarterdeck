@@ -6,7 +6,7 @@ import pytest
 
 from quarterdeck import endpoint, harness, seat as seatmod, ship as shipmod
 from quarterdeck.harness import base
-from quarterdeck.harness.capabilities import EffortCapability, validate_effort
+from quarterdeck.harness.capabilities import EffortCapability, effort_facts, validate_effort
 
 LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
@@ -67,11 +67,22 @@ def test_every_named_0166_effort_passes_installed_validation(effort):
 
 def test_the_0166_facts_are_exact_and_version_scoped():
     reader = harness.get("codex")
-    facts = reader.effort_capability("0.166.0")
+    facts = effort_facts(reader, "0.166.0")
     assert facts.kind == "levels" and facts.levels == LEVELS and facts.measured and not facts.complete
-    assert facts.custom
+    assert facts.custom and facts.version == "0.166.0"
     for version in (None, "0.165.0", "0.172.0"):
-        assert reader.effort_capability(version).measured is False
+        other = effort_facts(reader, version)
+        assert (other.kind, other.levels, other.custom, other.measured, other.complete) == \
+            ("unknown", (), False, False, False)
+        assert other.version == version
+
+
+@pytest.mark.parametrize("version", (None, "0.165.0", "0.166.0", "0.172.0"))
+def test_the_adapter_capability_stays_unknown(version):
+    """The adapter's own reading, which `qd controls --harness codex` shows with no version, holds no vocabulary."""
+    facts = harness.get("codex").effort_capability(version)
+    assert (facts.kind, facts.levels, facts.custom, facts.measured, facts.complete) == \
+        ("unknown", (), False, False, False)
 
 
 @pytest.mark.parametrize("effort", ("custom-example", "bogus"))
@@ -109,7 +120,9 @@ def test_custom_acceptance_never_loosens_a_complete_vocabulary(monkeypatch):
 
 
 def test_only_codex_declares_custom_acceptance():
-    assert [name for name in harness.NAMES if harness.get(name).effort_capability("0.166.0").custom] == ["codex"]
+    assert [name for name in harness.NAMES if effort_facts(harness.get(name), "0.166.0").custom] == ["codex"]
+    assert not any(harness.get(name).effort_capability(version).custom
+                   for name in harness.NAMES for version in (None, "0.166.0"))
 
 
 def test_a_pure_load_refuses_no_codex_effort(tmp_path, no_programs):

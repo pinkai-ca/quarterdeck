@@ -31,8 +31,9 @@ launch proves only that the program takes a value, not that a model offers it. T
 ultra (low to max on a few models), and so does the downloaded catalog that the crew's Codex home holds, written by
 a later client. The installed levels are therefore the program's named values: its vocabulary, not what a model
 offers. On 0.166.0 a named effort launches with no note. A custom string launches too, as the program takes it, with
-a note that it is not one of the named efforts and is unchecked. Every other release keeps the ordinary unchecked
-note, and a pure load refuses nothing.
+a note that it is not one of the named efforts and is unchecked. Only the launch check of that exact installed
+release uses these facts: with no version or any other release the effort capability is unknown, with no levels
+and no custom acceptance, so every other release keeps the ordinary unchecked note, and a pure load refuses nothing.
 
 `ultra-working-fabricated.txt` is not a recording. A working state needs a submitted input, which this measurement
 did not make. It is `working.txt` (native 0.166.0 at low effort) with only its composer row and status line drawn as
