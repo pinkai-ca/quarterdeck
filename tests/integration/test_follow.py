@@ -13,12 +13,19 @@ import struct
 import subprocess
 import sys
 import termios
+import time
 
 import pytest
 
 from quarterdeck import cli, follow_geometry, lifecycle, post, seat, servicectl, ship as shipmod, shutdown, trusted_files
 
 from .waiting import wait_for
+
+
+# Every wait here on another process (the viewer, or the throwaway's service that applies and restores geometry on
+# its own pass) synchronizes on that process's own evidence. Each is bounded generously so a loaded runner slows the
+# test without failing it; the exact sizes and restoration are still asserted once the evidence is there.
+PATIENCE = 120.0
 
 
 @pytest.fixture
@@ -65,7 +72,7 @@ def running_service(ship):
                 beat = servicectl.read_heartbeat(ship.runtime)
                 return beat is not None and beat[0] == process.pid
 
-            wait_for(ready)
+            wait_for(ready, PATIENCE)
             yield
         finally:
             if process.poll() is None:
@@ -115,7 +122,7 @@ def viewer(ship, *args, dimensions=(81, 30)):
         return result
 
     def waited():
-        wait_for(lambda: poll() is not None)
+        wait_for(lambda: poll() is not None, PATIENCE)
         return result, output.decode('utf-8', errors='replace')
 
     try:
@@ -132,6 +139,72 @@ def size(tmux, pane):
     return (latest.width, latest.height) if latest is not None else None
 
 
+def evidence(ship, tmux, panes, poll=None, output=b''):
+    """What each process has shown so far, for a failure: the viewer, its intent, the service's journal, the sizes."""
+    try:
+        intent = follow_geometry.Intent.read(ship.runtime)
+        published = None if intent is None else dict(closing=intent.closing, targets={
+            name: values[1:] for name, values in intent.targets.items()})
+    except Exception as error:  # the evidence of a failure must not hide it
+        published = f'unreadable: {error}'
+    journal = follow_geometry.journal_path(ship.runtime)
+    try:
+        saved = json.loads(journal.read_text()) if journal.exists() else None
+        saved = None if saved is None else dict(owned=saved.get('owner') == getattr(intent, 'token', None),
+                                                seats=sorted(saved.get('seats', {})))
+    except Exception as error:
+        saved = f'unreadable: {error}'
+    log = ship.folder / 'synthetic-service.log'
+    tail = log.read_text(errors='replace')[-1500:] if log.exists() else ''
+    return (f'viewer exit={poll() if poll else None}; intent={published}; journal={saved}; '
+            f'sizes={ {name: size(tmux, pane) for name, pane in panes.items()} }; '
+            f'viewer output tail={bytes(output)[-800:].decode(errors="replace")!r}; service log tail={tail!r}')
+
+
+def stage(name, predicate, deadline, explain):
+    """One stage of a cross-process wait, within the test's overall deadline, failing with all the evidence."""
+    try:
+        return wait_for(predicate, max(0.1, deadline - time.monotonic()))
+    except AssertionError as error:
+        raise AssertionError(f'{name} not reached within the bound: {explain()}') from error
+
+
+def fitted(ship, tmux, panes, poll, output, expected):
+    """Wait on the fit's own evidence, in order: the viewer's published intent for every pane at the expected size,
+    then the service's journal of the original geometry owned by that intent, then the panes at that size."""
+    deadline = time.monotonic() + PATIENCE
+    explain = lambda: evidence(ship, tmux, panes, poll, output)
+
+    def published():
+        assert poll() is None, explain()
+        intent = follow_geometry.Intent.read(ship.runtime)
+        return (intent is not None and not intent.closing and set(intent.targets) == set(panes)
+                and all(tuple(values[1:]) == expected for values in intent.targets.values()) and intent)
+
+    intent = stage('the viewer intent', published, deadline, explain)
+
+    def journalled():
+        assert poll() is None, explain()
+        journal = follow_geometry.journal_path(ship.runtime)
+        if not journal.exists():
+            return False
+        saved = json.loads(journal.read_text())
+        return saved['owner'] == intent.token and set(saved['seats']) == set(panes)
+
+    stage('the service journal owned by that intent', journalled, deadline, explain)
+    stage('the fitted panes', lambda: poll() is None and all(size(tmux, pane) == expected for pane in panes.values()),
+          deadline, explain)
+
+
+def restored(ship, tmux, panes, expected=(130, 42)):
+    """After the viewer exits, the service restores on its own pass: wait for the journal and intent to go and the
+    panes to return, then the caller asserts the exact geometry."""
+    stage('the restoration', lambda: not follow_geometry.journal_path(ship.runtime).exists()
+          and not follow_geometry.intent_path(ship.runtime).exists()
+          and all(size(tmux, pane) == expected for pane in panes.values()),
+          time.monotonic() + PATIENCE, lambda: evidence(ship, tmux, panes))
+
+
 @pytest.mark.parametrize('key', [b'q', b'\x03'])
 def test_clip_other_sessions_and_restore_on_q_or_ctrl_c(disposable_rig, key):
     ship, tmux, panes = disposable_rig
@@ -143,12 +216,12 @@ def test_clip_other_sessions_and_restore_on_q_or_ctrl_c(disposable_rig, key):
             assert poll() is None, output.decode(errors='replace')
             return size(tmux, crew) == (81, 42)
 
-        wait_for(narrowed)
+        wait_for(narrowed, PATIENCE)
         assert follow_geometry.Intent.read(ship.runtime).pid == child
         with lifecycle.claim(ship.runtime, 'worker-1', wait=1):
             assert size(tmux, crew) == (81, 42), 'an open viewer owns no seat claim'
         post.Store(ship.runtime).new('order', 'operator', 'worker-1', 'synthetic arrival')
-        wait_for(lambda: poll() is None and b'worker-1' in output and b'incoming' in output)
+        wait_for(lambda: poll() is None and b'worker-1' in output and b'incoming' in output, PATIENCE)
         assert size(tmux, human) == (130, 42)
         assert tmux.clients_attached(['Crew', 'Office']) is False
         assert set(tmux.sessions()) == {'Crew', 'Office'}
@@ -156,6 +229,7 @@ def test_clip_other_sessions_and_restore_on_q_or_ctrl_c(disposable_rig, key):
         result, output = waited()
         assert result == 0, output
         assert '\x1b[?1049l' in output
+    restored(ship, tmux, panes)
     assert not journal.exists() and not follow_geometry.intent_path(ship.runtime).exists()
     assert size(tmux, crew) == (130, 42)
     assert tmux.window_geometry(crew).sizing == ''
@@ -202,11 +276,13 @@ def test_live_shaped_view_crops_every_window_and_creates_no_geometry_intent(rig,
     assert '--fit requires a framework-created throwaway ship' in capsys.readouterr().err
     cast = ship.folder / 'live-shaped.cast'
     with viewer(ship, '--record', cast) as (_, terminal, poll, waited, output):
-        wait_for(lambda: poll() is None and b'Maeve' in output and b'worker-1' in output and b'Picard' in output)
+        wait_for(lambda: poll() is None and b'Maeve' in output and b'worker-1' in output and b'Picard' in output,
+                 PATIENCE)
         store = post.Store(ship.runtime)
         store.new('order', 'operator', 'worker-1', 'synthetic crew arrival')
         store.new('order', 'operator', 'desk', 'synthetic office arrival')
-        wait_for(lambda: poll() is None and b'synthetic screen worker-1' in output and b'synthetic screen desk' in output)
+        wait_for(lambda: poll() is None and b'synthetic screen worker-1' in output
+                 and b'synthetic screen desk' in output, PATIENCE)
         assert all(size(tmux, pane) == (130, 42) for pane in panes.values())
         assert not follow_geometry.intent_path(ship.runtime).exists()
         assert not follow_geometry.journal_path(ship.runtime).exists()
@@ -218,11 +294,13 @@ def test_live_shaped_view_crops_every_window_and_creates_no_geometry_intent(rig,
 
 def test_fit_changes_all_selected_disposable_windows(disposable_rig):
     ship, tmux, panes = disposable_rig
-    with viewer(ship, '--fit', 'crew', 'office', dimensions=(81, 20)) as (_, terminal, poll, waited, _):
-        wait_for(lambda: poll() is None and all(size(tmux, pane) == (40, 19) for pane in panes.values()))
+    with viewer(ship, '--fit', 'crew', 'office', dimensions=(81, 20)) as (_, terminal, poll, waited, output):
+        fitted(ship, tmux, panes, poll, output, (40, 19))
+        assert all(size(tmux, pane) == (40, 19) for pane in panes.values())
         os.write(terminal, b'q')
-        result, output = waited()
-        assert result == 0, output
+        result, text = waited()
+        assert result == 0, text
+    restored(ship, tmux, panes)
     assert all(size(tmux, pane) == (130, 42) for pane in panes.values())
 
 
@@ -269,12 +347,13 @@ def test_follow_floors_native_claude_geometry_for_human_and_alternate_seats(rig)
                 assert poll() is None, output.decode(errors='replace')
                 return all(size(tmux, pane) == expected for pane in panes.values())
 
-            wait_for(lambda: at_size((80, 34)))
+            wait_for(lambda: at_size((80, 34)), PATIENCE)
             fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 201, 0, 0))
-            wait_for(lambda: at_size((100, 35)))
+            wait_for(lambda: at_size((100, 35)), PATIENCE)
             os.write(terminal, b'q')
             result, output = waited()
             assert result == 0, output
+        restored(ship, tmux, panes)
         assert all(size(tmux, pane) == (130, 42) for pane in panes.values())
         assert not follow_geometry.journal_path(ship.runtime).exists()
     header = json.loads(cast.read_text().splitlines()[0])
@@ -301,18 +380,18 @@ def test_crash_recovery_and_down_do_not_require_the_viewer(disposable_rig):
     crew = panes['worker-1']
     journal = follow_geometry.journal_path(ship.runtime)
     with viewer(ship, 'crew') as (child, _, poll, waited, _):
-        wait_for(lambda: poll() is None and size(tmux, crew) == (81, 42))
+        wait_for(lambda: poll() is None and size(tmux, crew) == (81, 42), PATIENCE)
         os.kill(child, signal.SIGKILL)
         assert waited()[0] == -signal.SIGKILL
-    wait_for(lambda: not journal.exists() and size(tmux, crew) == (130, 42))
-    wait_for(lambda: not follow_geometry.intent_path(ship.runtime).exists())
+    wait_for(lambda: not journal.exists() and size(tmux, crew) == (130, 42), PATIENCE)
+    wait_for(lambda: not follow_geometry.intent_path(ship.runtime).exists(), PATIENCE)
     with viewer(ship, 'crew') as (_, _, poll, waited, output):
         # The new view restores the journal before taking a fresh width.
-        wait_for(lambda: poll() is None and b'worker-1' in output and size(tmux, crew) == (81, 42))
+        wait_for(lambda: poll() is None and b'worker-1' in output and size(tmux, crew) == (81, 42), PATIENCE)
         result = cli.main(['--ship', str(ship.folder), 'down'])
         assert result == 0
         result, output = waited()
         assert result == 0, output
     assert tmux.sessions() == []
     with running_service(ship):
-        wait_for(lambda: not journal.exists() and not follow_geometry.intent_path(ship.runtime).exists())
+        wait_for(lambda: not journal.exists() and not follow_geometry.intent_path(ship.runtime).exists(), PATIENCE)
