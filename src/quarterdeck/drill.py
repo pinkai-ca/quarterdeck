@@ -34,6 +34,9 @@ DRYDOCK = standing.PROJECT_DIR / "ships" / "drydock"
 DRILL_TICK = 0.1  # seconds: the generated drydock's service passes quickly; ships/drydock keeps the default
 SETTLEMENT_GUARD = 180.0  # seconds per seat, independent of the matrix patience
 SETTLEMENT_FALLBACK = 1.0  # a flock release need not generate a directory notification
+EVIDENCE_VARIABLE = "QD_DRILL_EVIDENCE"  # a test's folder for a copy of the drill's scratch before it is removed
+EVIDENCE_FILE_LIMIT = 4 * 1024 * 1024  # bytes: a larger file is named in the skipped list, not copied
+EVIDENCE_TOTAL_LIMIT = 64 * 1024 * 1024
 
 
 
@@ -550,6 +553,72 @@ def temporary_copy(ship: shipmod.Ship) -> tuple[shipmod.Ship, Path]:
         raise
 
 
+def keep_evidence(folder: Path, destination: Path) -> Path | None:
+    """Copy the scratch's regular files, bounded, into a new folder of its name under ``destination``: what a test
+    keeps when it fails, timer.out among them. Links are never followed and other file types never read. Each file is
+    judged by its opened descriptor: a regular file of this user's own, the same one the walk saw, with one link; and
+    the bounds hold on the bytes actually read, so a file that grows meanwhile is refused, not copied past them. A file
+    refused is named in ``evidence-skipped.txt`` and nothing of its content is kept. Never raises: the drill's own
+    result stands."""
+    import stat
+
+    try:
+        destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+        kept = destination / folder.name
+        kept.mkdir(mode=0o700)
+    except OSError:
+        return None
+    skipped, total = [], 0
+    for top, folders, names in os.walk(folder, followlinks=False):
+        folders.sort()  # one order, so the total bound always keeps the same files
+        here = Path(top)
+        for name in sorted(names):
+            path = here / name
+            relative = path.relative_to(folder)
+            try:
+                seen = path.lstat()
+                if not stat.S_ISREG(seen.st_mode):
+                    skipped.append(f"{relative}: not a regular file")
+                    continue
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    info = os.fstat(descriptor)
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                        skipped.append(f"{relative}: not a regular file of this user's own")
+                        continue
+                    if (info.st_dev, info.st_ino) != (seen.st_dev, seen.st_ino):
+                        skipped.append(f"{relative}: replaced while it was read")
+                        continue
+                    if info.st_nlink != 1:
+                        skipped.append(f"{relative}: {info.st_nlink} links")
+                        continue
+                    bound = min(EVIDENCE_FILE_LIMIT, EVIDENCE_TOTAL_LIMIT - total)
+                    data = bytearray()
+                    while len(data) <= bound:
+                        chunk = os.read(descriptor, min(1 << 16, bound + 1 - len(data)))
+                        if not chunk:
+                            break
+                        data += chunk
+                finally:
+                    os.close(descriptor)
+                if len(data) > bound:
+                    skipped.append(f"{relative}: more than {bound} bytes, past the bound")
+                    continue
+                target = kept / relative
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with open(target, "xb") as copy:
+                    copy.write(data)
+                total += len(data)
+            except OSError as error:
+                skipped.append(f"{relative}: {type(error).__name__}")
+    if skipped:
+        try:
+            (kept / "evidence-skipped.txt").write_text("\n".join(skipped) + "\n")
+        except OSError:
+            pass
+    return kept
+
+
 def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) -> tuple[bool, list[str]]:
     """``qd drill``: the exercise and its pass table; the temporary ship is removed unless kept.
 
@@ -581,6 +650,10 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                 try:
                     seatmod.bring_down(ship, tmux)
                 finally:
+                    if evidence := os.environ.get(EVIDENCE_VARIABLE):
+                        # A test's copy of the whole scratch, timer.out included, kept only if that test fails. It is
+                        # taken before the private server's close, which may raise, and it never raises itself.
+                        keep_evidence(pool_fence.root_of(folder) or folder, Path(evidence))
                     if private and not tmux.close():
                         raise TmuxError(f'private drill cleanup held: {tmux.held}; retained ship {ship.folder}')
                     # Its programs are ended: every renewal is carried before anything of the scratch goes.

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -333,6 +335,16 @@ def lease_timer(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def drill_evidence(tmp_path, monkeypatch):
+    """Where a drill this test runs copies its scratch before removing it (drill.EVIDENCE_VARIABLE). The copy stays in
+    the test's own tmp_path and goes with it; only a failed test's copy is moved out, and only where the workflow
+    names a folder for it (DRILL_RETAINED)."""
+    folder = tmp_path / 'drill-evidence'
+    monkeypatch.setenv('QD_DRILL_EVIDENCE', str(folder))
+    yield folder
+
+
+@pytest.fixture(autouse=True)
 def per_test_tmpdir(tmp_path, monkeypatch):
     """Every child starts with temporary files inside this test's lifetime, including tool runs."""
     monkeypatch.setenv('TMPDIR', str(tmp_path))
@@ -344,7 +356,45 @@ def pytest_runtest_makereport(item, call):
     if call.excinfo is not None and call.excinfo.errisinstance(MemoryError):
         call.excinfo.value.add_note(f'test memory limit: RLIMIT_AS {item.config._qd_memory_limit} bytes; '
                                   'allocation refused within this test process')
-    yield
+    outcome = yield
+    retain_drill_evidence(item, outcome.get_result())
+
+
+# A failed drill-backed test's scratch, kept for the workflow's screened upload. Every test is given a folder of its
+# own, in its tmp_path, where a drill it runs copies its scratch before removing it (drill_evidence,
+# drill.EVIDENCE_VARIABLE). When a phase of a test fails and the workflow names a retention folder in DRILL_RETAINED,
+# that copy is moved there under the test's name; a passing test's copy, a failed test that ran no drill, and every run
+# without DRILL_RETAINED (the local test tool's among them) move nothing. The workflow's own step then screens the
+# folder for sign-in files and credential-like content before anything is uploaded.
+DRILL_RETAINED = "QD_CI_DRILL_EVIDENCE"  # the workflow's folder for a failed drill-backed test's scratch
+
+
+def _retained_name(nodeid: str, when: str) -> str:
+    return (re.sub(r"[^A-Za-z0-9_.-]+", "_", nodeid).strip("_")[:160] or "test") + f"-{when}"
+
+
+def retain_drill_evidence(item, report) -> Path | None:
+    """Move this test's drill scratch copies into DRILL_RETAINED when this phase failed; the folder they went to, or None.
+    Never raises: a test's own result stands whatever happens here."""
+    retained = os.environ.get(DRILL_RETAINED)
+    if not retained or not report.failed:
+        return None
+    folder = getattr(item, "funcargs", {}).get("drill_evidence")
+    try:
+        if not isinstance(folder, Path) or folder.is_symlink() or not folder.is_dir() or not any(folder.iterdir()):
+            return None
+        destination = Path(retained)
+        destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = destination / _retained_name(item.nodeid, report.when)
+        for number in range(2, 100):
+            if not os.path.lexists(target):
+                break
+            target = destination / f"{_retained_name(item.nodeid, report.when)}-{number}"
+        shutil.move(str(folder), str(target))
+        return target
+    except OSError as error:
+        print(f"drill scratch of {item.nodeid} not retained: {type(error).__name__}", file=sys.stderr)
+        return None
 
 
 def socket_container_entries(descriptor):

@@ -68,6 +68,10 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install -e '.[dev]'
       - name: Unit, contract and integration tests
+        id: pytest
+        env:
+          # A failed drill-backed test moves its drill's scratch here (tests/conftest.py); nothing else does.
+          QD_CI_DRILL_EVIDENCE: ${{ runner.temp }}/qd-failed-drill-tests
         run: |
           . .venv/bin/activate
           # Keep the existing socket-length guard independent of the checkout path.
@@ -89,6 +93,77 @@ jobs:
           trap cleanup_ci_socket_anchor EXIT
           export TMUX_TMPDIR="$ci_socket_anchor"
           env -u QD_SHIP -u QD_SEAT python -m pytest -q -rs -n 8
+      - name: Collect failed drill-backed test scratch
+        id: test_drill_evidence
+        if: failure() && steps.pytest.outcome == 'failure'
+        env:
+          RETAINED: ${{ runner.temp }}/qd-failed-drill-tests
+        run: |
+          "$PYTHON" - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import tarfile
+
+          sign_in = {"auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
+                     "keys.toml", ".env", ".netrc", ".git-credentials", "hosts.yml", "id_ed25519", "id_rsa"}
+          credential = re.compile(
+              rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+              rb"\b(?:gh[pousr]_|github_pat_|sk-|xai-|AIza)[A-Za-z0-9_-]{20,}|"
+              rb"Authorization:[ \t]*(?:Bearer|Basic)[ \t]+[A-Za-z0-9_+/=-]{8,}", re.I
+          )
+
+          try:
+              retained = Path(os.environ["RETAINED"])
+              if not retained.is_absolute() or retained.is_symlink():
+                  raise RuntimeError("retention folder unavailable")
+              if not retained.exists() or not any(retained.iterdir()):
+                  print("No failed drill-backed test kept its scratch; nothing to upload.")
+                  raise SystemExit(0)
+              if retained.resolve() != retained or not retained.is_dir():
+                  raise RuntimeError("retention folder is not a plain folder")
+              archive = retained.parent / "failed-drill-test-scratch.tar.gz"
+              tails = []
+              with tarfile.open(archive, "x:gz") as tar:
+                  for path in sorted(retained.rglob("*")):
+                      rel = path.relative_to(retained)
+                      if rel.name.lower() in sign_in:
+                          raise RuntimeError("sign-in or key file found in the retained scratch")
+                      if path.is_symlink():
+                          raise RuntimeError("unexpected link in the retained scratch")
+                      if path.is_file():
+                          if path.stat().st_nlink != 1:
+                              raise RuntimeError("unexpected hard link in the retained scratch")
+                          data = path.read_bytes()
+                          if credential.search(data):
+                              raise RuntimeError("credential-like content found in the retained scratch")
+                          if rel.name == "timer.out":
+                              tails.append((rel, data[-4096:]))
+                      elif not path.is_dir():
+                          raise RuntimeError("unexpected file type in the retained scratch")
+                      tar.add(path, arcname=f"failed-drill-tests/{rel}", recursive=False)
+              print("Retained drill scratch (files by failed test):")
+              for test in sorted(retained.iterdir()):
+                  print(f"  {test.name}: {sum(1 for path in test.rglob('*') if path.is_file())}")
+              for rel, data in tails:
+                  print(f"{rel}:")
+                  for line in data.decode(errors="replace").splitlines()[-40:]:
+                      print(f"| {line}")
+          except RuntimeError as error:
+              print(f"Failed drill-backed test upload held: {error}")
+          except (OSError, ValueError, tarfile.TarError) as error:
+              print(f"Failed drill-backed test upload held: {type(error).__name__}")
+          else:
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print(f"archive={archive}", file=output)
+          PY
+      - name: Upload failed drill-backed test scratch
+        if: failure() && steps.pytest.outcome == 'failure' && steps.test_drill_evidence.outputs.archive != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: failed-drill-test-scratch-${{ matrix.python }}
+          path: ${{ steps.test_drill_evidence.outputs.archive }}
+          if-no-files-found: error
       - name: Fake-harness drill
         if: matrix.python != 'system'
         run: |

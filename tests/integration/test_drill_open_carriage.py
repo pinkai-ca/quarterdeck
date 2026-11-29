@@ -26,7 +26,7 @@ print(json.dumps(dict(passed=passed, lines=lines)))
 '''
 
 
-def test_installed_drill_carries_open_orders_before_service_delivery(tmp_path, private_socket_root):
+def test_installed_drill_carries_open_orders_before_service_delivery(tmp_path, private_socket_root, drill_evidence):
     source = tmp_path / 'source'
     archive(git(ROOT, 'rev-parse', 'HEAD'), source, RESOURCE_ROOTS)
     outside = tmp_path / 'outside'
@@ -54,3 +54,6 @@ def test_installed_drill_carries_open_orders_before_service_delivery(tmp_path, p
         assert any(line.startswith(f'PASS  {name} briefed with its open order') for line in result['lines'])
     assert not list(Path(env['TMPDIR']).glob('qd-drill-*'))
     assert not list(private_socket_root.glob('qd-pt-*'))
+    # The drill copied its scratch for this test before removing it, its timer's output among it (conftest.retain_drill_evidence).
+    timer_out, = drill_evidence.glob('qd-drill-*/.qd-disposable/timer.out')
+    assert 'starting the lifetime timer standalone' in timer_out.read_text()
