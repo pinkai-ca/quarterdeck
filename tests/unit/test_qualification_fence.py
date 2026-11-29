@@ -9,8 +9,11 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
+import fcntl
 import json
 import os
+import secrets
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
@@ -21,6 +24,7 @@ from quarterdeck import (check, credential, disposable_lease as lease, pool_fenc
                          ship as shipmod, trusted_files)
 from quarterdeck.harness import claude_admission as forms
 from quarterdeck.harness import claude_qualification as qualification
+from quarterdeck.harness import claude_qualification_seat as collector
 from quarterdeck.harness import claude_release as release
 from quarterdeck.harness.claude import ClaudeHarness
 from tests.unit.test_claude_qualification import staged_world
@@ -37,8 +41,7 @@ config_dir = "{claude}"
 CARRIED = "claude-x: release-check's newer renewal carried into the shared sign-in it stages · the staged link kept"
 
 
-@pytest.fixture
-def fenced(tmp_path, monkeypatch):
+def make_fenced(root: Path, tmp_path: Path, monkeypatch):
     """A disposable origin whose one subscription pool is staged with an approved link to a synthetic live sign-in,
     holding a staged release candidate and a baseline pin."""
     monkeypatch.setattr(ClaudeHarness, "freshness", metadata_freshness)
@@ -48,17 +51,43 @@ def fenced(tmp_path, monkeypatch):
     source = tmp_path / "source"
     source.mkdir()
     (source / "ship.toml").write_text(DECLARATION.format(claude=live))
-    root = tmp_path / "scratch"
-    root.mkdir(mode=0o700)
-    folder = root / "origin"
+    folder = root / "o"
     shutil.copytree(source, folder)
     pool_fence.mark(root)
     pool_fence.stage_copy(root, folder, source, socket=None)
     staged = staged_world(folder)
     origin = replace(shipmod.load(folder), program_pins=staged.origin.program_pins)
     pool = origin.pools["claude-x"]
-    yield SimpleNamespace(root=root, folder=folder, live=live, origin=origin, pool=pool, staged=pool.config_dir,
-                          link=(pool.config_dir / LEAF).lstat(), world=staged, tmp=tmp_path)
+    return SimpleNamespace(root=root, folder=folder, live=live, origin=origin, pool=pool, staged=pool.config_dir,
+                           link=(pool.config_dir / LEAF).lstat(), world=staged, tmp=tmp_path)
+
+
+@pytest.fixture
+def fenced(tmp_path, monkeypatch):
+    root = tmp_path / "scratch"
+    root.mkdir(mode=0o700)
+    return make_fenced(root, tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def short_fenced(tmp_path, monkeypatch, private_socket_root):
+    """The same origin under a short root, so the collector's own private server fits its socket path."""
+    root = private_socket_root / ("f" + secrets.token_hex(3))
+    root.mkdir(mode=0o700)
+    try:
+        yield make_fenced(root, tmp_path, monkeypatch)
+    finally:
+        for path in [root, *root.rglob("*")]:
+            if path.is_dir() and not path.is_symlink():
+                path.chmod(0o700)
+        shutil.rmtree(root)
+
+
+def lock_live(fenced) -> int:
+    """The shared sign-in's own lock, held as an ordinary seat's renewal would hold it."""
+    descriptor = os.open(fenced.live, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return descriptor
 
 
 def assert_link_kept(fenced):
@@ -170,12 +199,58 @@ def test_bind_nested_refuses_a_folder_outside_its_origins_runtime(fenced):
     assert pool_fence.bind_nested(ordinary, ordinary / "runtime" / "x" / "ship", ["claude-x"], socket=None) is False
 
 
-def test_the_lease_ends_the_private_server_and_seat_and_the_attempt_settles_interrupted(fenced, monkeypatch):
-    """The origin's deadline arrives mid-attempt: the private server and the temporary seat's program are ended as
-    the scratch's own, and the claim left behind settles as an interrupted qualification."""
+@pytest.mark.parametrize("held", [False, True])
+def test_the_collector_keeps_a_held_private_renewal_with_its_binding(short_fenced, monkeypatch, held):
+    """Through the real temporary seat's teardown: a renewal the fence carries lets the scratch go; one whose carry is
+    held keeps the home, the scratch and the binding, and the attempt holds by name."""
+    f = short_fenced
+    monkeypatch.setattr(check, "check_pool", lambda origin, adapter: (origin.pools["claude-x"], None))
+    monkeypatch.setattr(credential, "DOWN_WAIT", 0.3)
+    # As the throwaway origin's own startup does before any seat of it opens: its lease armed (its timer stood in for).
+    monkeypatch.setattr(lease, "ensure_timer", lambda root: None)
+    lease.admit(f.origin, "synthetic origin startup")
+    forms.location(f.origin.runtime, f.world.candidate.sha256).mkdir(mode=0o700, parents=True)
+    before = snapshot(f.live)
+    seen = {}
+    with ExitStack() as locks:
+        if held:
+            locks.callback(os.close, lock_live(f))
+        try:
+            with release.verified_executable(f.origin.runtime, f.world.candidate) as stream:
+                with collector.open_collector(f.origin, f.world.candidate, stream) as found:
+                    seat = found.host.baseline
+                    seen.update(folder=seat.ship.folder, home=seat.home)
+                    seat.home.mkdir(parents=True, exist_ok=True)  # as its program would, with a renewal it made
+                    write(seat.home / LEAF, b"synthetic renewal", T0 + 10**9)
+        except qualification.Stop as stop:
+            seen["stop"] = str(stop)
+    folder = seen["folder"]
+    relative = folder.relative_to(f.root).as_posix()
+    bound = json.loads((f.root / pool_fence.SCRATCH / pool_fence.RECORD).read_text())["ships"]
+    assert_link_kept(f)
+    assert pool_fence.refusal(f.pool) is None
+    if held:
+        assert seen["stop"] == qualification.PRIVATE_RENEWAL_HELD
+        assert (seen["home"] / LEAF).read_bytes() == b"synthetic renewal", "the only copy of the renewal survives"
+        assert list((folder / "runtime" / credential.HELD).glob("*.json")), "its hold is recorded"
+        assert relative in bound and pool_fence.ship_entry(folder) is not None, "the binding stays for the fence"
+        assert snapshot(f.live) == before
+    else:
+        assert "stop" not in seen
+        assert (f.live / LEAF).read_bytes() == b"synthetic renewal", "carried to the live sign-in"
+        assert not folder.exists() and relative not in bound, "then removed and released"
+    assert qualification.PRIVATE_RENEWAL_HELD in qualification.SAFE_STOPS
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_the_lease_ends_the_private_server_and_seat_and_carries_or_keeps_its_renewal(fenced, monkeypatch, held):
+    """The origin's deadline arrives mid-attempt: the private server and the temporary seat's program end as the
+    scratch's own; with no stub, the seat's renewal is carried to the live sign-in or held with its home kept; and the
+    claim left behind settles as an interrupted qualification."""
     clock = SimpleNamespace(now=1_000_000.0)
     monkeypatch.setattr(lease, "clock", lambda: clock.now)
     monkeypatch.setattr(lease, "sleep", lambda seconds: setattr(clock, "now", clock.now + seconds))
+    monkeypatch.setattr(credential, "TEARDOWN_WAIT", 0.3)
     own = private_server("Private")
     program = sleeper()
     stack = ExitStack()
@@ -192,33 +267,39 @@ def test_the_lease_ends_the_private_server_and_seat_and_the_attempt_settles_inte
         lease.admit(nested, "release-check's launch")  # the temporary seat's own gates, on the private ship
         lease.pin_server(nested, own)
         name = "release-check-test"
-        (nested.runtime / "seats" / name).mkdir(parents=True)
+        home = nested.runtime / "seats" / name / "home"
+        home.mkdir(parents=True)
+        write(home / LEAF, b"synthetic renewal", T0 + 10**9)
         trusted_files.make(nested.runtime, name)
         trusted_files.path(nested.runtime, name, seatmod.TEMPORARY).write_text(json.dumps(
             dict(purpose="release qualification", harness="claude", pool="claude-x", human=False)))
         started = seatmod.process_start(program.pid)
-        monkeypatch.setattr(seatmod, "_temporary_launch", lambda ship, seat: dict(
-            pid=program.pid, start=started, pool="claude-x", harness="claude"))
-
-        class Seat:
-            def __init__(self, ship, spec, tmux):
-                self.name, self.spec = spec.name, spec
-
-            def launched(self):
-                return SimpleNamespace(pid=program.pid, start=started) if self.name == name else None
-
-        monkeypatch.setattr(seatmod, "Seat", Seat)
-        monkeypatch.setattr(credential, "carry_before_teardown", lambda ship, seats, *, wait: ([], []))
+        seatmod.Launched("%1", program.pid, datetime.now(timezone.utc).isoformat(), "claude-x", None,
+                         ["synthetic-program"], "2.1.317", "claude", start=started).write(
+            trusted_files.path(nested.runtime, name, trusted_files.LAUNCH))
         server_pid = own.server_pid()
         server_start = seatmod.process_start(server_pid)
+        before = snapshot(fenced.live)
+        if held:
+            stack.callback(os.close, lock_live(fenced))
         clock.now += 30 * 60
         assert lease.run_timer(fenced.root) == "expired"
+        stack.close()
         program.wait(timeout=SAFETY)
         assert not seatmod.process_alive(server_pid, server_start), "no private server answers"
         receipt = json.loads((fenced.root / pool_fence.SCRATCH / lease.RECEIPT).read_text())
         row = receipt["ships"][folder.relative_to(fenced.root).as_posix()]
         assert row["server"] == [f"server {server_pid} on {own.socket} ended"]
         assert row["programs"] == [f"{name}: program {program.pid} ended"]
+        assert_link_kept(fenced)
+        if held:
+            assert snapshot(fenced.live) == before
+            assert (home / LEAF).read_bytes() == b"synthetic renewal", "the renewal stays with its home"
+            assert any(name in reason for reason in row["kept"]), row["kept"]
+        else:
+            assert (fenced.live / LEAF).read_bytes() == b"synthetic renewal", "carried before anything removes it"
+            assert any("carried into the shared sign-in" in line for line in row["carry"]), row["carry"]
+        assert home.is_dir(), "expiry deletes nothing"
         assert qualification.saved_result(fenced.origin.runtime, digest).state == "claimed"
         settled = qualification._settle_interrupted(fenced.origin.runtime, digest)
         assert (settled.state, settled.details) == ("held", ("qualification interrupted",))

@@ -42,6 +42,7 @@ MISSING_RUNTIME_SUPPORT = (
 )
 WRAPPED_UNCONFIRMED = 'wrapped-paste: exact submission unconfirmed'
 PRIVATE_PATH_TOO_LONG = 'private tmux path too long'
+PRIVATE_RENEWAL_HELD = 'private renewal held'
 RECORD_SHAPES = 'record-shapes.json'
 SAFE_STOPS = (*ABORTS, 'sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
@@ -51,7 +52,7 @@ SAFE_STOPS = (*ABORTS, 'sweep state unavailable', 'old sweep is running', 'old s
               'resumed record identity changed', 'baseline prefix changed', 'private cleanup unconfirmed',
               'operator executable unavailable',
               'operator executable changed', 'qualification interrupted', 'service stopping', WRAPPED_UNCONFIRMED,
-              PRIVATE_PATH_TOO_LONG)
+              PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD)
 MAX_CAPTURE = 256 * 1024
 
 
@@ -282,7 +283,12 @@ def _measure(runtime, folder, candidate, baseline, *, prior, transport, executab
                     return Result('held', stage, errors)
     except Stop as error:
         reason = str(error)
-        return Result('held', stage, (reason if reason in SAFE_STOPS else 'witness held', *state.missing()))
+        reasons = (reason if reason in SAFE_STOPS else 'witness held',)
+        if reason == PRIVATE_RENEWAL_HELD and isinstance(error.__context__, Stop):
+            # The cleanup's hold names itself first; the stop that began the cleanup is kept beside it.
+            earlier = str(error.__context__)
+            reasons += (earlier if earlier in SAFE_STOPS else 'witness held',)
+        return Result('held', stage, (*reasons, *state.missing()))
     except Exception:
         return Result('held', stage, ('private transport failed', *state.missing()))
 

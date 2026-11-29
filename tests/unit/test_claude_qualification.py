@@ -886,6 +886,9 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         finally:
             assert shape_path.exists()
             assert instance.raw.exists() == (missing not in ('no-record', 'no-prefix', 'join-lost-before-submit'))
+            # As the real teardown does once the program is proved ended: its launch record goes, then its home.
+            (instance.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
+            shutil.rmtree(instance.home, ignore_errors=True)
 
     class Wire:
         """Raise no process. Deliver the prescribed native records at each transport event."""

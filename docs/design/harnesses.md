@@ -188,8 +188,13 @@ staged pool and the private endpoint. A renewal in the private seat is then
 carried to the origin's live sign-in, as the origin's own would be, and the
 staged link stays. The origin's lease ends the private server and the
 temporary seat's program at its deadline, and the claim left behind settles as
-`qualification interrupted`. The binding is dropped once the private folder is
-gone. A ship found anywhere in a disposable ship's runtime without that binding
+`qualification interrupted`, after its renewal is carried or held with its home.
+At cleanup the collector removes the private folder only when no home, hold
+record or standing launch is left in it. Otherwise the folder and its binding
+stay, so the fence can still carry the renewal later (at `qd down`, settlement
+or the lease's end), and the attempt holds as `private renewal held`, named on
+the origin's status line. The qualification never clears that hold itself. The
+binding is dropped once the private folder is gone. A ship found anywhere in a disposable ship's runtime without that binding
 is refused, never run as an ordinary ship. No ordinary reseed writes over a
 staged link.
 

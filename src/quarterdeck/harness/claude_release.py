@@ -653,7 +653,10 @@ def status(ship) -> tuple[list[str], list[str]]:
             return [f'{SOURCE} release qualification held (candidate receipt is unreadable)'], []
         if candidate is not None and (result := saved_result(ship.runtime, candidate.sha256)) is not None:
             if result.state == 'held':
-                return [f'{SOURCE} release qualification held at {result.stage}'], []
+                from .claude_qualification import PRIVATE_RENEWAL_HELD
+
+                named = f' ({PRIVATE_RENEWAL_HELD})' if PRIVATE_RENEWAL_HELD in result.details else ''
+                return [f'{SOURCE} release qualification held at {result.stage}{named}'], []
             if result.state == EVIDENCE_ONLY:
                 return [], [f'{SOURCE} release qualification {result.state}; {result.details[0]}']
             return [], [f'{SOURCE} release qualification {result.state}']

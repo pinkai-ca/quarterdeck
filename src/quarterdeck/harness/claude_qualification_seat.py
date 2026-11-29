@@ -3,6 +3,7 @@
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -15,8 +16,8 @@ from . import claude_qualification_evidence as evidence
 from . import claude_qualification_shapes as shapes
 from . import claude_release as releases
 from .base import program_version
-from .claude_qualification import (Capture, MAX_CAPTURE, PRIVATE_PATH_TOO_LONG, RECORD_SHAPES, Stop,
-                                   WRAPPED_UNCONFIRMED)
+from .claude_qualification import (Capture, MAX_CAPTURE, PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD, RECORD_SHAPES,
+                                   Stop, WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, private_seat
 from .claude_qualification_hook import FOREGROUND
 from .claude_children import child_paths
@@ -48,6 +49,21 @@ def joined_record(seat):
     return record, (info.st_dev, info.st_ino), seat.harness.session_id(record), raw
 
 
+def private_retained(folder: Path) -> bool:
+    """Whether the private ship still holds a renewal or a seat: a hold record, a standing launch or a seat home."""
+    from .. import credential, trusted_files
+
+    runtime = folder / 'runtime'
+    if any((runtime / credential.HELD).glob('*.json')):
+        return True
+    try:
+        seats = [entry.name for entry in (runtime / 'seats').iterdir()]
+    except FileNotFoundError:
+        return False
+    return any(os.path.lexists(trusted_files.folder(runtime, name) / trusted_files.LAUNCH)
+               or os.path.lexists(runtime / 'seats' / name / 'home') for name in seats)
+
+
 @contextmanager
 def open_collector(origin, candidate, executable):
     parent = forms.location(origin.runtime, candidate.sha256)
@@ -74,6 +90,10 @@ def open_collector(origin, candidate, executable):
         def close_server():
             if not tmux.close():
                 raise Stop('private cleanup unconfirmed')  # a fenced origin's lease still names it
+            if private_retained(scratch / 'ship'):
+                # A renewal not yet carried, or a seat not proved ended: the scratch and its binding stay, so the
+                # fence can still carry it (qd down, settlement or the lease); the attempt never clears it itself.
+                raise Stop(PRIVATE_RENEWAL_HELD)
             shutil.rmtree(scratch)
             from .. import pool_fence
 
