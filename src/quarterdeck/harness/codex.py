@@ -603,8 +603,12 @@ read = _Reader.read
 # -- the adapter -----------------------------------------------------------------------------
 
 BOX_START = re.compile(r"^› (.*)$")
+# 0.166.0 at ultra effort draws its composer's first row with » in place of ›, measured with the empty box, an
+# unsubmitted draft and a pasted three-line draft; low to max keep ›. Ultra is an effort the pinned program declares
+# in its bundled model catalog. The alternate glyph is read only where the status line names ultra.
+ULTRA_BOX_START = re.compile(r"^» (.*)$")
 PLACEHOLDER = "Ask Codex to do anything"
-STATUS_LINE = re.compile(r"^\s+(\S+) (low|medium|high|xhigh|max) · ")
+STATUS_LINE = re.compile(r"^\s+(\S+) (low|medium|high|xhigh|max|ultra) · ")
 WORKING = re.compile(r"• Working \([^)]*esc to interrupt")  # the elapsed time reads 10s, then 1m 05s
 # Complete logo captured on 0.166.0, not a Braille character class. Its position
 # varies with pane size; a ready composer may still have this logo above it.
@@ -827,7 +831,7 @@ class CodexHarness(Harness):
     reader = staticmethod(read)
 
     def screen(self, text: str) -> Screen:
-        """The box is the last ``› `` block above the status line, blank lines inside it and all."""
+        """The box is the last ``› `` block above the status line, blank lines inside it and all (``» `` at ultra)."""
         lines = text.rstrip("\n").split("\n")
         status_at = next((i for i in range(len(lines) - 1, -1, -1) if STATUS_LINE.match(lines[i])), None)
         if status_at is None and _starting(lines):
@@ -838,9 +842,10 @@ class CodexHarness(Harness):
             shows = {"model": status.group(1), "effort": status.group(2)}
         box = None
         if status_at is not None:
-            start_at = next((i for i in range(status_at - 1, -1, -1) if BOX_START.match(lines[i])), None)
+            box_start = ULTRA_BOX_START if shows["effort"] == "ultra" else BOX_START
+            start_at = next((i for i in range(status_at - 1, -1, -1) if box_start.match(lines[i])), None)
             if start_at is not None:
-                body = [BOX_START.match(lines[start_at]).group(1)] + [l[2:] if l.startswith("  ") else l for l in lines[start_at + 1:status_at]]
+                body = [box_start.match(lines[start_at]).group(1)] + [l[2:] if l.startswith("  ") else l for l in lines[start_at + 1:status_at]]
                 body = trimmed(body)
                 box = "" if len(body) == 1 and body[0].rstrip(" ") == PLACEHOLDER else "\n".join(body)
         working = bool(WORKING.search(text))

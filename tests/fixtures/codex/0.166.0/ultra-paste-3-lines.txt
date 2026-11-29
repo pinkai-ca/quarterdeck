@@ -1,0 +1,30 @@
+
+  >_ OpenAI Codex (v0.166.0)
+     /srv/ship/work
+  permissions: YOLO mode
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+» paste line one
+  paste line two
+  paste line three
+
+  GPT-6-Astra ultra · /srv/ship/work
+
