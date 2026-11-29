@@ -4,6 +4,7 @@ from collections import deque
 from io import StringIO
 import json
 import os
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -62,7 +63,7 @@ def test_room_lingers_after_turn_and_leaves_idle_seats_as_labels():
     opening = room.update(3, 12)
     assert opening == [{'seat': 11}, {None: 12}]
     rows = follow_view.compose(room.columns, opening, [25, 25], {'seat': 'Seat'}, {}, room.activity, 3)
-    assert 'Seat unread' in rows[-1]
+    assert 'Seat unread' in rows[0]  # an open window's bar is its first row
     state.observe(False, 4)
     assert room.update(6.99, 12)[0] == {'seat': 11}
     room.update(7, 12)
@@ -237,3 +238,122 @@ def test_record_observation_does_not_discover_or_capture_a_screen(drydock, monke
     monkeypatch.setattr(follow, 'read_seat', lambda *_: Synthetic('pinned'))
     reading = follow.observe(ship, (spec,), None)[spec.name]
     assert reading.turn_open is True and reading.model == 'observed' and seen == ['pinned']
+
+
+STYLE = re.compile(r'\x1b\[[0-9;]*m')
+SCREEN = '\n'.join(f'line {index}' for index in range(1, 8)) + '\n❯ prompt'
+
+
+def _scene(times, *, opening=True):
+    """A fabricated room: one column, the captain over the engineer, the captain opening (or closing) at 10 s."""
+    activity = {'cap': follow_view.Activity(), 'eng': follow_view.Activity()}
+    room = follow_view.Room((('cap', 'eng'),), activity)
+    if not opening:
+        activity['cap'].observe(True, 0)
+    room.update(0, 12)
+    activity['cap'].observe(opening, 10)
+    frames = []
+    for now in times:
+        plans = room.update(now, 12)
+        rows = follow_view.compose(room.columns, plans, [30], {'cap': 'Captain', 'eng': 'Engineer'},
+                                   {'cap': SCREEN}, activity, now, room.extents)
+        frames.append([STYLE.sub('', row) for row in rows])
+    return frames
+
+
+def _bar_and_text(rows):
+    bar = next(index for index, row in enumerate(rows) if row.startswith('── Captain'))
+    text = next((index for index, row in enumerate(rows) if row.startswith('line ')), None)
+    return bar, text, [row.strip() for row in rows if row.startswith(('line ', '❯'))]
+
+
+def test_an_opening_window_bar_glides_up_carrying_its_text():
+    frames = _scene([10 + step / 30 for step in range(31)])
+    bars = [_bar_and_text(rows)[0] for rows in frames]
+    assert bars[0] == 10 and bars[-1] == 0 and bars == sorted(bars, reverse=True), bars
+    assert len(set(bars)) >= 8, 'the bar passes through the rows between, over the second'
+    final = _bar_and_text(frames[-1])[2]
+    for rows in frames:
+        bar, text, shown = _bar_and_text(rows)
+        if text is not None:
+            # The text keeps its place under the bar: the window shows the top of its text and never draws it
+            # from the bottom up.
+            assert text - bar == 3 and shown == final[:len(shown)], (bar, text, shown)
+    assert all(rows[-1].startswith('── Engineer') for rows in frames)
+
+
+def test_a_closing_window_bar_glides_down_carrying_its_text():
+    # A finished turn lingers three seconds before its window closes.
+    frames = _scene([10 + follow_view.LINGER + step / 30 for step in range(31)], opening=False)
+    activity_bars = [_bar_and_text(rows)[0] for rows in frames]
+    assert activity_bars[-1] == 10 and activity_bars == sorted(activity_bars)
+    first = _bar_and_text(frames[0])
+    for rows in frames:
+        bar, text, shown = _bar_and_text(rows)
+        if text is not None:
+            assert text - bar == first[1] - first[0] and shown == first[2][:len(shown)]
+
+
+def test_each_seat_has_its_own_colour_and_the_divider_its_own():
+    activity = {name: follow_view.Activity() for name in ('a', 'b', 'c')}
+    rows = follow_view.compose((('a', 'b'), ('c',)), [{None: 4}, {None: 5}], [20, 20],
+                               {name: name.upper() for name in activity}, {}, activity, 0)
+    painted = follow_view.colours((('a', 'b'), ('c',)))
+    assert len(set(painted.values())) == 3
+    for name in activity:
+        bar = next(row for row in rows if f'{name.upper()}' in STYLE.sub('', row) and '──' in row)
+        assert f'{follow_view.BOLD}{painted[name]}{name.upper()}' in bar
+    assert all(f'{follow_view.DIVIDER}│{follow_view.RESET}' in row for row in rows)
+
+
+def test_a_recorded_move_is_the_painted_move_frame_for_frame():
+    terminal, cast = StringIO(), StringIO()
+    times = [10 + step / 30 for step in range(31)]
+    now = [0.0]
+    frames = follow_view.TerminalFrames(terminal, cast, clock=lambda: now[0])
+    scene = _scene(times)
+    for time, rows in zip(times, scene):
+        now[0] = time
+        frames.paint((30, 12), tuple(rows))
+    now[0] = 11.5
+    frames.close()
+    _, *events = map(json.loads, cast.getvalue().splitlines())
+    output = [event for event in events if event[1] == 'o' and event[2]]
+    assert ''.join(event[2] for event in events if event[1] == 'o') == terminal.getvalue()
+    # Every distinct painted layout is recorded, at the moment it was painted, and no other.
+    changes = [time for index, (time, rows) in enumerate(zip(times, scene)) if index == 0 or rows != scene[index - 1]]
+    assert [event[0] for event in output] == pytest.approx(changes)
+    assert len(changes) == 11  # whole rows: ten rows of travel over the second, plus the first frame
+
+
+TALL = '\n'.join(f'source {index}' for index in range(1, 41)) + '\n'
+
+
+@pytest.mark.parametrize('ends', ['first', 'second'])
+def test_two_open_windows_keep_their_latest_rows_across_both_ends_of_a_move(ends):
+    """Both seats open, 11 rows each in a 24-row column; one ends and its linger expires, so the other grows.
+    Every frame, from rest through the move to rest, shows the other window's latest rows: no crop switch at either
+    boundary, before or after the allocation changes."""
+    names = ('first', 'second')
+    activity = {name: follow_view.Activity() for name in names}
+    for name in names:
+        activity[name].observe(True, 0)
+    room = follow_view.Room((names,), activity)
+    assert room.update(0, 24) == [{'first': 11, 'second': 11}]
+    other = 'second' if ends == 'first' else 'first'
+    activity[ends].observe(False, 0.99)
+    start = 0.99 + follow_view.LINGER
+    shown_before = None
+    for now in [start - 1 / 30, start - 0.01, *(start + step / 300 for step in range(301)), start + 1.01]:
+        plans = room.update(now, 24)
+        rows = [STYLE.sub('', row) for row in follow_view.compose(
+            room.columns, plans, [30], {name: name.title() for name in names}, {name: TALL for name in names},
+            activity, now, room.extents)]
+        bar = next(index for index, row in enumerate(rows) if row.startswith(f'── {other.title()}'))
+        height = plans[0][other]
+        window = [row.strip() for row in rows[bar + 1:bar + 1 + height]]
+        assert window == [f'source {index}' for index in range(41 - height, 41)], (now, height, window)
+        if shown_before is not None and height == shown_before[0]:
+            assert window == shown_before[1], 'the same allocation shows the same rows'
+        shown_before = (height, window)
+    assert room.target == [{other: 22}]

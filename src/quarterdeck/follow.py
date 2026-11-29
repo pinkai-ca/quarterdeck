@@ -287,7 +287,8 @@ class Viewer:
             for name in showing:
                 if name not in self.screens:
                     self.screens[name] = self.display(name)
-        return follow_view.compose(self.room.columns, plans, sizes, titles, self.screens, activity, now)
+        return follow_view.compose(self.room.columns, plans, sizes, titles, self.screens, activity, now,
+                                   self.room.extents)
 
     def run(self, descriptor, stdout, cast, *, clock=time.monotonic):
         with ExitStack() as stack:

@@ -16,6 +16,11 @@ ARRIVAL_STRIP = 10
 
 RESET = '\033[0m'
 PINK = '\033[95m'
+BOLD = '\033[1m'
+# One colour per seat, for its bar and its name, in column order; the divider between columns has its own.
+SEAT_COLOURS = ('\033[38;5;212m', '\033[38;5;81m', '\033[38;5;150m', '\033[38;5;215m', '\033[38;5;141m',
+                '\033[38;5;222m', '\033[38;5;210m', '\033[38;5;117m')
+DIVIDER = '\033[38;5;67m'
 ESCAPES = re.compile(
     r'\x1b\[[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)'
     r'|\x1b[P^_X][^\x1b\x9c]*(?:\x1b\\|\x9c|$)|\x1b[ -/]*[0-~]'
@@ -61,6 +66,7 @@ class Room:
     previous: list[dict] = field(default_factory=list)
     target: list[dict] = field(default_factory=list)
     changed: float = float('-inf')
+    extents: list[dict] = field(default_factory=list)  # while moving: the open height a carried window's text is drawn at
 
     def _plan(self, now, rows):
         result = []
@@ -98,7 +104,17 @@ class Room:
                 self.previous, self.target = self.target, target
                 self.changed = now
         if now >= self.changed + MOVE:
+            self.extents = []  # at rest every window shows its latest rows
             return self.target
+        # A window that opens from its bar alone, or closes to it, keeps its text drawn at its open height under the
+        # bar, so the text travels with the bar and is clipped by the window's edge instead of being revealed or
+        # removed one line at a time. At both ends that drawing equals the window at rest (its latest bottom rows),
+        # so nothing jumps. A window moving between two open heights keeps its latest rows at its bottom throughout:
+        # carrying its text there would switch the crop at the start or the end of the move.
+        self.extents = [{key: max(before.get(key, 0), after.get(key, 0))
+                         if min(before.get(key, 0), after.get(key, 0)) == 0 else 0
+                         for key in (*before, *after)}
+                        for before, after in zip(self.previous, self.target)]
         progress = (now - self.changed) / MOVE
         # Smoothstep eases in and out. Largest-remainder rounding preserves the total row count.
         weight = progress * progress * (3 - 2 * progress)
@@ -141,15 +157,22 @@ def _clip(text, width):
     return ''.join(output), used, False
 
 
-def label(title, width, badge=''):
+def label(title, width, badge='', colour=PINK):
     rule = '── '
     if badge and width >= len(badge) + 8:
         name, used, _ = _clip(title, width - len(rule) - len(badge) - 1)
-        name += ' ' + badge
+        shown = f'{BOLD}{colour}{name} {badge}{RESET}'
         used += len(badge) + 1
     else:
         name, used, _ = _clip(title, max(0, width - len(rule) - 1))
-    return f'{PINK}{rule}{RESET}{name} {PINK}{"─" * max(0, width - len(rule) - used - 1)}{RESET}'
+        shown = f'{BOLD}{colour}{name}{RESET}'
+    return f'{colour}{rule}{RESET}{shown} {colour}{"─" * max(0, width - len(rule) - used - 1)}{RESET}'
+
+
+def colours(columns):
+    """Each seat's own colour, by its place across the columns: stable for as long as the room is."""
+    names = [name for column in columns for name in column]
+    return {name: SEAT_COLOURS[index % len(SEAT_COLOURS)] for index, name in enumerate(names)}
 
 
 def screen_rows(text, width, height):
@@ -181,20 +204,27 @@ def screen_rows(text, width, height):
     return [' ' * width] * (height - len(visible)) + visible
 
 
-def compose(columns, plans, sizes, titles, screens, activity, now):
+def compose(columns, plans, sizes, titles, screens, activity, now, extents=None):
+    """Each window is its bar, then its text. ``extents`` gives the height each window's text is drawn at while
+    the room moves; the window shows the top of that drawing, so a bar carries its text as it glides."""
     output = []
-    for column, plan, width in zip(columns, plans, sizes):
+    painted = colours(columns)
+    for index, (column, plan, width) in enumerate(zip(columns, plans, sizes)):
+        drawn = extents[index] if extents else {}
         rows = [' ' * width] * plan.get(None, 0)
         for name in column:
-            height = plan.get(name, 0)
-            if height:
-                rows.extend(screen_rows(screens.get(name, ''), width, height))
             state = activity[name]
             badge = ('working' if state.active and state.known else 'incoming' if state.arriving(now)
                      else 'unread' if state.active else '')
-            rows.append(label(titles[name], width, badge))
+            rows.append(label(titles[name], width, badge, painted[name]))
+            height = plan.get(name, 0)
+            if height:
+                full = drawn.get(name, 0)
+                # Carried text shows the top of its open drawing; otherwise the window keeps its latest rows.
+                rows.extend(screen_rows(screens.get(name, ''), width, full)[:height] if full > height
+                            else screen_rows(screens.get(name, ''), width, height))
         output.append(rows)
-    return tuple(f'{PINK}│{RESET}'.join(row) for row in zip(*output))
+    return tuple(f'{DIVIDER}│{RESET}'.join(row) for row in zip(*output))
 
 
 class TerminalFrames:
