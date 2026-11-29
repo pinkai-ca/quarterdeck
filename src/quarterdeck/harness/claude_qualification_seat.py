@@ -73,8 +73,11 @@ def open_collector(origin, candidate, executable):
 
         def close_server():
             if not tmux.close():
-                raise Stop('private cleanup unconfirmed')
+                raise Stop('private cleanup unconfirmed')  # a fenced origin's lease still names it
             shutil.rmtree(scratch)
+            from .. import pool_fence
+
+            pool_fence.release_nested(scratch / 'ship')
 
         cleanup.callback(close_server)
         with releases._directory(parent, 0o700) as attempt:

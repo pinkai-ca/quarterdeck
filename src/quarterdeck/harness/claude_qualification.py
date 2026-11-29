@@ -351,7 +351,7 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
     starts a program or submits input. Both pins have ordinary flat filenames
     inside the private ship. The baseline uses the shared pin-copy path.
     """
-    from .. import check, ship as shipmod
+    from .. import check, pool_fence, ship as shipmod
     from ..seat import temporary_seat
     from .claude import ClaudeHarness
 
@@ -371,15 +371,22 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
     pool, _ = check.check_pool(replace(origin, pools=subscriptions), ClaudeHarness())
     if pool is None:
         raise Stop('sign-in required')
+    # A fenced origin's pool is its staged folder: the private ship shares it as written, and is bound below.
+    fenced = pool_fence.root_of(origin.folder) is not None
+    config_dir = os.path.abspath(pool.config_dir) if fenced else str(pool.config_dir.resolve())
     declaration = ''
     for table, values in (
         ('ship', {'name': folder.name, 'workspace': str(workspace)}),
-        (f'pools.{pool.name}', {'provider': pool.provider, 'config_dir': str(pool.config_dir.resolve())}),
+        (f'pools.{pool.name}', {'provider': pool.provider, 'config_dir': config_dir}),
         (f'programs.{forms.PROGRAM}', {'path': str(old_path.relative_to(folder)), 'sha256': pin.sha256}),
     ):
         for key, value in values.items():
             declaration = shipmod.edit(declaration, table, key, value)
     (folder / 'ship.toml').write_text(declaration)
+    if fenced:
+        # Before any seat or server of it starts: renewals carry to the origin's live sign-in, and the origin's lease
+        # ends this ship's private server and seat programs too.
+        pool_fence.bind_nested(origin.folder, folder, [pool.name], socket=tmux.socket)
     copied = shipmod.load(folder)
     shipmod.stage_program_pin(origin, copied, forms.PROGRAM)
     target = old_path.parent / f'{forms.PROGRAM}-{candidate.version}'

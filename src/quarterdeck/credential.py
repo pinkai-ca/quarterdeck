@@ -471,6 +471,9 @@ def _reseed_pool(ship: Ship, pool: Pool, home: PoolHome, found: list[Participant
     if approved is not None:
         _carry_pool(ship, pool, home, approved, found, proofs, deadline)
         return
+    if source.is_symlink() and pool_fence.inside_staging(target.parent):
+        # A staged link only the fence may carry through: never parked or written over by an ordinary reseed.
+        raise Changed("a disposable scratch's staged link is carried only by its fence; the renewal is held")
     state = _source_state(source)
     current = freshness(pool, source) if state[1] is not None else None
     candidates = []

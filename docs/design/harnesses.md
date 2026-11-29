@@ -181,6 +181,18 @@ before the server starts. The collector removes the socket directory after
 confirming server shutdown. If the endpoint is still too long, the hold gives
 the reason `private tmux path too long`.
 
+When the origin is itself a disposable ship, the private ship lives in that
+ship's runtime and keeps its fence (`pool_fence.bind_nested`). Before any seat
+or server starts, it is bound to the origin's scratch with the origin's own
+staged pool and the private endpoint. A renewal in the private seat is then
+carried to the origin's live sign-in, as the origin's own would be, and the
+staged link stays. The origin's lease ends the private server and the
+temporary seat's program at its deadline, and the claim left behind settles as
+`qualification interrupted`. The binding is dropped once the private folder is
+gone. A ship found anywhere in a disposable ship's runtime without that binding
+is refused, never run as an ordinary ship. No ordinary reseed writes over a
+staged link.
+
 | Stage | Input budget | Evidence |
 | --- | --- | --- |
 | Baseline start | Zero | Verified executable and version, a readable record joined to this launch, and an idle composer frame from the same pane and process |

@@ -28,6 +28,11 @@ is not its staged one, whose staged directory is reached through a link or has a
 holds a link other than the approved one, is refused: a mutated declaration never falls back to ordinary
 behavior. A ship with no scratch record beside it is ordinary, and nothing here changes it.
 
+A release qualification's private ship, made in the runtime of a bound ship, is bound in the same record with that
+ship's own staged pools (``bind_nested``): its renewals carry to the same live file and its server and seats end with
+the same lease. A ship anywhere in a bound ship's runtime without that binding is refused like any unbound ship, and
+no ordinary reseed writes over a staged link (credential._reseed_pool).
+
 The lifetime bound (disposable_lease) keeps its lease in the same record and reads the root, each ship and its
 socket as written here.
 """
@@ -67,13 +72,33 @@ def _absolute(path: Path) -> Path:
     return Path(os.path.abspath(path))
 
 
-def root_of(folder: Path) -> Path | None:
-    """The scratch root a ship folder sits beside (a drill copy) or under (a marked project's ships/), if any."""
-    folder = _absolute(folder)
+def _direct_root(folder: Path) -> Path | None:
     for candidate in (folder.parent, folder.parent.parent):
         if os.path.lexists(candidate / SCRATCH):
             return candidate
     return None
+
+
+def root_of(folder: Path) -> Path | None:
+    """The scratch root a ship folder sits beside (a drill copy) or under (a marked project's ships/), if any.
+
+    A ship folder nested anywhere in the runtime of such a ship (a release qualification's private ship) belongs to
+    the same root: it is fenced as the ship that holds it, bound by ``bind_nested`` or refused, never ordinary."""
+    folder = _absolute(folder)
+    if (root := _direct_root(folder)) is not None:
+        return root
+    for holder in folder.parents:
+        if holder.name == "runtime" and (root := _direct_root(holder.parent)) is not None:
+            return root
+    return None
+
+
+def inside_staging(path: Path) -> bool:
+    """Whether a path lies in some marked scratch's own record folder, where every staged pool lives."""
+    for holder in _absolute(path).parents:
+        if holder.name == SCRATCH and os.path.lexists(holder / RECORD):
+            return True
+    return False
 
 
 def _owned_directory(path: Path, *, private: bool) -> os.stat_result:
@@ -279,6 +304,41 @@ def bind_socket(root: Path, folder: Path, socket: str) -> None:
             raise ShipError(f"{relative} is not bound to the disposable scratch {root} without a socket")
         entry["socket"] = socket
         _write(scratch)
+
+
+def bind_nested(origin: Path, folder: Path, pools: list[str], *, socket: str | None) -> bool:
+    """Bind a private ship created in a bound ship's runtime to the origin's own staged pools: its named pools share
+    the origin's staged folders and approved links, so every renewal is carried to the same live sign-in, and its
+    server and seats are inside the same lease. False for an ordinary origin, where nothing is fenced."""
+    found = ship_entry(origin)
+    if found is None:
+        return False
+    scratch, entry = found
+    origin, folder = _absolute(origin), _absolute(folder)
+    if not folder.is_relative_to(origin / "runtime") or root_of(folder) != scratch.root:
+        raise ShipError(f"{folder} is not inside the runtime of its fenced origin {origin}")
+    staged = []
+    for name in pools:
+        item = entry["pools"].get(name)
+        if not isinstance(item, dict):
+            raise ShipError(f"pool {name} was never staged for {origin.name}; nothing was bound")
+        staged.append(Staged(name, item.get("provider"), item.get("staged"), item.get("identity"),
+                             item.get("credential"), item.get("source"), item.get("source_home")))
+    bind(scratch.root, folder, staged, socket=socket)
+    return True
+
+
+def release_nested(folder: Path) -> None:
+    """Drop the binding of a nested private ship once its folder is gone; a standing folder stays bound."""
+    folder = _absolute(folder)
+    root = root_of(folder)
+    if root is None or os.path.lexists(folder):
+        return
+    relative = _relative(root, folder)
+    with _locked(root):
+        scratch = _read(root)
+        if scratch.data["ships"].pop(relative, None) is not None:
+            _write(scratch)
 
 
 def stage_copy(root: Path, folder: Path, anchor: Path, *, socket: str | None) -> None:
