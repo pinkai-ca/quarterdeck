@@ -1113,10 +1113,12 @@ class _Reader(JsonLinesReader):
         """(launch unproved, owner unproved) for the Monitor callbacks read so far, proved again now: the owner from
         the record as read, the launch from the saved launch beside it. Records the turns no proof covers."""
         spans = self.task_queue.monitor_evidence()
-        scope = monitor_launch_scope(self.record) if spans else None
+        scope = monitor_launch_scope(self.record) if spans or self.carrier_turns else None
         launch = [span for span in spans if not launch_window_owns(span, scope)]
         owner = [span for span in spans if not self.task_queue.monitor_owned(span)]
-        self.unproved_turns = frozenset(span.turn for span in launch + owner if span.turn is not None)
+        carriers = {index for slot, index in self.carrier_turns
+                    if not (self.task_queue.ledger.proved(slot) and launch_window_owns(slot, scope))}
+        self.unproved_turns = frozenset(span.turn for span in launch + owner if span.turn is not None) | carriers
         return bool(launch), bool(owner)
 
     def __init__(self, record: Path, snapshot=None):
@@ -1132,6 +1134,7 @@ class _Reader(JsonLinesReader):
         self.background = BackgroundBash(record)
         self.task_queue = TaskNoticeQueue(self.background)
         self.unproved_turns = frozenset()  # Monitor callback turns the latest state reading could not prove
+        self.carrier_turns = []  # (slot, turn index) of each ended turn a held carrier opened
         self.bash_relaunch = BashRelaunchQueue(self.background)
         self.watch_completion = WatchCompletionQueue(self.background)
         self.children = Children(record)
@@ -1290,6 +1293,11 @@ class _Reader(JsonLinesReader):
                         self.background.delivered_to_child(notice, enqueued_at, self.children.compacted_at)
                 elif notice.kind in ('failed-bash', 'monitor'):
                     self.start_notice_turn(at, task_callback=True)
+                elif notice.kind == 'carrier':
+                    opened = self.open is None
+                    self.start_notice_turn(at, task_callback=True)
+                    if opened:
+                        self.open['carrier_slot'] = self.task_queue.carrier_slot
                 else:
                     self.children.notice(notice, enqueued_at)
                     self.start_notice_turn(at)
@@ -1328,9 +1336,15 @@ class _Reader(JsonLinesReader):
             self.notice_input = None
             self.notice_unanswered = False
             if self.open is not None:
-                proved = (callback_end if task_callback else
-                          watch_turn is None or watch_turn.ends(entry, at, self.record.stem))
+                slot = self.open.get('carrier_slot')
+                if slot is not None:
+                    proved = slot.last == at  # the ledger read this row first: its own linked end, or not
+                else:
+                    proved = (callback_end if task_callback else
+                              watch_turn is None or watch_turn.ends(entry, at, self.record.stem))
                 self.end(at, completed=proved, native_end=proved)
+                if slot is not None:
+                    self.carrier_turns.append((slot, self.turns[-1].index))
                 spans = self.task_queue.monitor_spans
                 if task_callback and callback_end and spans and spans[-1].turn is None and spans[-1].last == at:
                     spans[-1].turn = self.turns[-1].index  # its completion stands only where a reading proves it

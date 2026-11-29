@@ -54,6 +54,20 @@ def dequeued(text=None):
     return start, rows
 
 
+def delayed(text=None):
+    """The same dequeue at the head, but a typed turn comes before the carrier: the queue holds at that turn, and the
+    late carrier is still this enqueue's own one consumption, ending in its own turn."""
+    text = text or notice()
+    start, rows = dequeued(text)
+    enqueue, dequeue, deliver, answered, end = rows
+    between = typed(5.5, 'synthetic-between-prompt', 'synthetic-between')
+    between_reply = reply(5.7, 'synthetic-between-reply', between['uuid'])
+    between_end = native_end(5.9, 'synthetic-between-end', between_reply['uuid'])
+    deliver.update(parentUuid=between_end['uuid'], timestamp=row('x', 6.02)['timestamp'])
+    answered['timestamp'], end['timestamp'] = row('x', 6.5)['timestamp'], row('x', 7)['timestamp']
+    return start, [enqueue, dequeue, between, between_reply, between_end, deliver, answered, end]
+
+
 def absorbed(text=None):
     """A notice enqueued during a typed turn, held at the next model row, then removed as absorbed_mid_turn and bound
     through its one attachment to that turn's own tool result, and the turn's own end."""
@@ -92,9 +106,9 @@ def held(state, receipts):
     return state.queue_error == UNRESOLVED and state.pending_tools is None and reasons(receipts) == [UNRESOLVED]
 
 
-@pytest.mark.parametrize('form', ['dequeued', 'absorbed'])
+@pytest.mark.parametrize('form', ['delayed', 'absorbed'])
 def test_a_hold_is_discharged_by_its_own_consumption_at_its_turns_end(tmp_path, form):
-    start, rows = dequeued() if form == 'dequeued' else absorbed()
+    start, rows = delayed() if form == 'delayed' else absorbed()
     record = seat_record(tmp_path, start + rows[:-1])
     launch(record, -1)
     for count in range(len(rows) - 1):
@@ -111,7 +125,7 @@ def test_a_hold_is_discharged_by_its_own_consumption_at_its_turns_end(tmp_path, 
     reader = claude._Reader(record)
     assert reader.task_queue.holds and not reader.task_queue.causes  # discharged, never forgotten
     assert state.queue_error is None and not receipts.skipped and state.queued == ()
-    if form == 'dequeued':
+    if form == 'delayed':
         assert state.pending_tools == ()  # its private carrier names a call this record never started
     else:
         # The absorbed remove and attachment reach the Bash reading, which keeps a notice for a call it never saw
@@ -124,7 +138,7 @@ def test_a_hold_is_discharged_by_its_own_consumption_at_its_turns_end(tmp_path, 
                                    'ahead-input', 'unattributed', 'undated-enqueue', 'popall'])
 def test_a_dequeued_hold_stays_without_its_exact_consumption(tmp_path, fault):
     text = notice()
-    start, rows = dequeued(text)
+    start, rows = delayed(text)
     launches = (-1,)
     if fault == 'still-queued':
         rows = rows[:1] + [typed(6, 'synthetic-next', 'synthetic-next-typed')]
@@ -137,7 +151,7 @@ def test_a_dequeued_hold_stays_without_its_exact_consumption(tmp_path, fault):
     elif fault == 'zero-end':
         rows[-1]['durationMs'] = 0
     elif fault == 'compacted':
-        rows.insert(4, row('system', 6.5, uuid='synthetic-compact', parentUuid='synthetic-callback-reply',
+        rows.insert(7, row('system', 6.7, uuid='synthetic-compact', parentUuid='synthetic-callback-reply',
                            subtype='compact_boundary', compactMetadata=dict(trigger='auto')))
     elif fault == 'resume':
         rows.insert(1, dict(type='derived-from', v=1, sessionId=SESSION,
@@ -151,7 +165,7 @@ def test_a_dequeued_hold_stays_without_its_exact_consumption(tmp_path, fault):
     elif fault == 'ahead-input':
         rows.insert(0, queue(4, 'enqueue', content='a person input ahead'))
     elif fault == 'unattributed':
-        rows = rows[2:]  # a carrier and turn with no enqueue of their own
+        rows = rows[5:]  # a carrier and turn with no enqueue of their own
         rows[0]['parentUuid'] = 'synthetic-previous-end'
     elif fault == 'undated-enqueue':
         rows[0]['timestamp'] = rows[0]['timestamp'].split('+')[0]
@@ -218,7 +232,7 @@ def test_an_absorbed_hold_needs_the_exact_result_turn_and_end(tmp_path, fault):
 
 def test_two_successive_holds_keep_their_own_enqueues(tmp_path):
     first_text, second_text = notice('synthetic-one', 'synthetic-one-call'), notice('synthetic-two', 'synthetic-two-call')
-    start, rows = dequeued(first_text)
+    start, rows = delayed(first_text)
     later = [queue(10, 'enqueue', content=second_text), typed(11, 'synthetic-next', 'synthetic-next-typed')]
     record, state, receipts = read(tmp_path, start + rows + later)
     assert held(state, receipts)
@@ -236,7 +250,7 @@ def test_a_discharged_notice_keeps_the_tool_it_names_unknown(tmp_path):
                  interrupted=False, isImage=False, noOutputExpected=False, stdout='', stderr='')
     ack.update(uuid='synthetic-shell-ack', parentUuid=shell['uuid'], sourceToolAssistantUUID=shell['uuid'],
                promptId=PROMPT)
-    start, rows = dequeued(notice('synthetic-shell', 'synthetic-shell-call'))
+    start, rows = delayed(notice('synthetic-shell', 'synthetic-shell-call'))
     start[1]['parentUuid'] = ack['uuid']
     start[1:1] = [shell, ack]
     record, state, receipts = read(tmp_path, start + rows)
@@ -247,7 +261,7 @@ def test_a_discharged_notice_keeps_the_tool_it_names_unknown(tmp_path):
 
 
 def test_a_warm_reading_discharges_when_the_end_arrives(tmp_path):
-    start, rows = dequeued()
+    start, rows = delayed()
     record = seat_record(tmp_path, start + rows[:-1])
     launch(record, -1)
     assert claude.state(record).queue_error == UNRESOLVED and reasons(claude.inputs(record)) == [UNRESOLVED]
@@ -268,3 +282,81 @@ def test_the_measured_settlements_are_unchanged(tmp_path):
     _, state, receipts = read(tmp_path, rows)
     assert state.queue_error is None and not receipts.skipped
     assert claude._Reader(seat_record(tmp_path / 'again', rows)).task_queue.holds == {}
+
+
+def test_a_consumed_notice_whose_bash_owner_is_unproved_stays_held(tmp_path):
+    """Its enqueue is consumed at the head by its one carrier and its own ended turn, but no Bash task of this walk
+    owns the notice: the ownership hold is not a queue hold, and consumption never discharges it."""
+    start, rows = dequeued()
+    record, state, receipts = read(tmp_path, start + rows)
+    assert held(state, receipts)
+    queue_reader = claude._Reader(record).task_queue
+    assert queue_reader.causes == {'dequeued-bash-owner-unproved'}
+    (hold,) = queue_reader.holds.values()
+    assert queue_reader.ledger.proved(hold.slot) and not queue_reader.discharged(hold)
+
+
+def held_callback_with_bash():
+    """A Monitor callback held for its owner (no acknowledgement), consumed at the exact head by its one recorded
+    carrier, whose own turn starts a Bash with its own acknowledgement; that Bash later reports by its own dequeued
+    notice and turn."""
+    from .test_claude_monitor_callback import callback, downstream_bash, monitor_payload, monitor_start
+    start = monitor_start()
+    del start[2]
+    start[-1]['parentUuid'] = start[1]['uuid']
+    rows = callback(monitor_payload())
+    call, ack, later = downstream_bash()
+    rows[3]['parentUuid'] = ack['uuid']
+    rows[3]['message'].update(model='synthetic-model', usage=dict(input_tokens=5, output_tokens=7))
+    rows[3:3] = [call, ack]
+    return start, rows, later
+
+
+def callback_turn(turns):
+    found = [turn for turn in turns if turn.started == AT + timedelta(seconds=7.02)]
+    assert len(found) == 1
+    return found[0]
+
+
+def test_a_bash_from_a_consumed_held_callback_is_read_in_both_walks(tmp_path):
+    from .test_claude_monitor_callback import BASH_CALL
+    start, rows, later = held_callback_with_bash()
+    record, state, receipts = read(tmp_path, start + rows + later)
+    live = claude._Reader(record)
+    # The Monitor's own owner hold stays in both walks; the Bash it started is owned by its own proof in both.
+    assert live.task_queue.causes == {'monitor-callback-owner-unproved'}
+    assert live.background.tasks[BASH_CALL].terminal == 'completed' and live.tools_known
+    assert state.queue_error == UNRESOLVED and reasons(receipts) == [UNRESOLVED]
+    _, turns = claude.read(record)
+    turn = callback_turn(turns)
+    assert turn in state.completed_turns and turn.input == '' and turn.tokens.written == 7
+    assert [item.text for item in receipts] == ['synthetic prompt']  # no person's input credit
+
+
+@pytest.mark.parametrize('fault', ['duplicate', 'second-carrier', 'unrelated-duration', 'no-launch', 'later-launch',
+                                   'foreign-dequeue', 'not-at-head'])
+def test_both_walks_stay_conservative_on_an_unproved_callback_turn(tmp_path, fault):
+    from .test_claude_monitor_callback import BASH_CALL, monitor_payload
+    start, rows, later = held_callback_with_bash()
+    launches = (-1,)
+    if fault == 'duplicate':
+        later.append(queue(20, 'enqueue', content=monitor_payload()))
+    elif fault == 'second-carrier':
+        later.append(carrier(20, monitor_payload(), 'synthetic-downstream-end', 'synthetic-late'))
+    elif fault == 'unrelated-duration':
+        rows[-1]['parentUuid'] = 'synthetic-unrelated-reply'
+    elif fault == 'no-launch':
+        launches = None
+    elif fault == 'later-launch':
+        launches = (-1, 7.5)
+    elif fault == 'foreign-dequeue':
+        rows[1]['sessionId'] = 'synthetic-other-session'
+    elif fault == 'not-at-head':
+        rows.insert(0, queue(6.5, 'enqueue', content='a person input ahead'))
+    record, state, receipts = read(tmp_path, start + rows + later, launches)
+    assert state.queue_error is not None and state.pending_tools is None and receipts.skipped
+    _, turns = claude.read(record)
+    found = [turn for turn in turns if turn.started == AT + timedelta(seconds=7.02)]
+    assert not found or (found[0].successful is None and found[0] not in state.completed_turns)
+    if fault == 'not-at-head':
+        assert 'a person input ahead' in state.queued  # kept, beside the event the queue did not take

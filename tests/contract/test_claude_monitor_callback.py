@@ -270,7 +270,10 @@ def test_the_callback_needs_its_queue_position_and_both_durations(tmp_path, faul
     if fault in CONSUMED:
         # Not the Monitor's measured callback, but its queue item was consumed at the exact head by its one carrier,
         # whose own turn ended: the per-enqueue hold is discharged. The event names no outcome.
-        assert state.queue_error is None and state.pending_tools == () and not receipts.skipped
+        assert state.queue_error is None and not receipts.skipped
+        # With no preceding end, an earlier turn is still open in the live reading, so the carrier's turn cannot open
+        # beside it and the tools stay unknown.
+        assert state.pending_tools is None if fault == 'no-previous-end' else state.pending_tools == ()
         return
     assert state.pending_tools is None and receipts.skipped
     expected = LAUNCH if fault == 'resume-in-callback' else UNRESOLVED

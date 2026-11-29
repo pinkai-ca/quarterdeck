@@ -629,6 +629,7 @@ class TaskNoticeQueue:
         self.pending = None
         self.holds = {}  # (cause, slot) -> Hold: each hold with the native enqueue it belongs to, where known
         self.ledger = QueueLedger(self.session)
+        self.carrier_slot = None  # the slot of a held carrier that just opened its own consuming turn
         self.stopped = []  # (carrier time, call id, native task id), preserved across launch views
         self.earlier_calls = set()
         self.last_call = None  # the latest root assistant row that called tools: (its uuid, its calls still open)
@@ -691,8 +692,11 @@ class TaskNoticeQueue:
         return True
 
     NAMED = frozenset({'stopped', UNPROVED_MONITOR_LAUNCH})  # holds with their own proofs, never discharged here
-    # Attribution no consumption can settle and no other reading keeps: whose event a Monitor callback is.
-    ATTRIBUTION = frozenset({'monitor-callback-owner-unproved'})
+    # Ownership and attribution that no consumption settles: whose event a Monitor callback is, which Bash task a
+    # dequeued notice or a failed callback belongs to, and which watch an early notice binds. The enqueue may be
+    # consumed while these stay held, in each walk by its own evidence.
+    ATTRIBUTION = frozenset({'monitor-callback-owner-unproved', 'dequeued-bash-owner-unproved',
+                             'failed-bash-acknowledgement-unproved', 'early-watch-binding-unproved'})
 
     def hold(self, cause, pending=None, *, text=None):
         """Hold the queue for this cause, against the native enqueue it belongs to where that is identifiable: the
@@ -784,6 +788,24 @@ class TaskNoticeQueue:
             return False
         self.callback = FailedBashCallback(pending, prompt, uuid, at, owner=start)
         return True
+
+    def carrier_turn(self, row, at):
+        """A held carrier that is its enqueue's own consumption so far opens its own turn: a native recorded carrier,
+        own and dated, of the one enqueue of its text, taken by a textless dequeue at the exact head, and the first
+        carrier of it. The turn lends nothing: its completion stands only where a reading proves the whole
+        consumption and its launch, and every hold stays as it is."""
+        self.carrier_slot = None
+        message = row.get('message')
+        content = message.get('content') if isinstance(message, dict) else None
+        slot = self.ledger.unique(content)
+        text = recorded_task_notice_text(row)
+        text = text if text is not None else recorded_task_notice_text(row, task_only=True)
+        if (slot is None or text is None or text != content or slot.position != 'dequeued' or slot.opened != 1
+                or slot.chain != {row.get('uuid')} or not linked_root(row, self.session)
+                or dated_row(at, row) is None):
+            return True, None
+        self.carrier_slot = slot
+        return True, TakenTaskNotice(TaskNotice('carrier', '', None, ''), slot.at)
 
     def notice_callback(self, row, at, pending):
         prompt, uuid = row['promptId'], row.get('uuid')
@@ -915,9 +937,9 @@ class TaskNoticeQueue:
                     return True, None
                 self.pending = None
                 if notice.kind == 'failed-bash' and not self.notice_callback(entry, at, pending):
-                    return True, None
+                    return self.carrier_turn(entry, at)
                 if notice.kind == 'monitor' and not self.monitor_callback(entry, at, pending):
-                    return True, None
+                    return self.carrier_turn(entry, at)
                 # A Monitor's callback turn lends no turn ownership: a tool in it stands on its own proof.
                 self.turn = RootTurn(entry['promptId'], at) if notice.kind != 'monitor' else None
                 watch = False
@@ -944,7 +966,7 @@ class TaskNoticeQueue:
             else:
                 content = entry.get('message', {}).get('content') if isinstance(entry.get('message'), dict) else None
                 self.hold('recorded-carrier-unmatched', text=content)
-            return True, None
+            return (True, None) if stopped is not None else self.carrier_turn(entry, at)
         if kind in ('user', 'assistant') or entry.get('subtype') == 'compact_boundary':
             # Only the measured assistant chain can carry a notice through a turn already in progress.
             if pending is not None:
