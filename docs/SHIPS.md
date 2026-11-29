@@ -120,6 +120,23 @@ ships/mine/runtime/venv/bin/python -I -c 'from pathlib import Path; from quarter
 
 Check the row afterwards with `qd --ship ships/mine ls`.
 
+## Crew commands on a tended ship
+
+A seat of the tender can run a few commands on a ship it tends by naming that ship: `qd --ship ships/mine status`. The tended ship must be named explicitly, and the relationship must be proved at that moment. The seat's `qd` then clears the seat's own selection (`QD_SEAT`, `TMUX`, `TMUX_PANE`, `QD_TMUX_SOCKET` and `QD_DEFAULT_SHIP`). It names the tended ship in `QD_SHIP` and the seat, qualified by its ship, in `QD_ACTOR` (for example `sentry@tender`). It then hands the command to the tended ship's own installed copy, as any command on that ship is handed.
+
+| Verbs | Roles in the tender's declaration |
+| --- | --- |
+| reads: `status`, `watch`, `ledger`, `controls`, `brief` | captain, first-officer, engineering, worker, operations, systems, security |
+| acts: `restart`, `fresh`, `stop`, `submit`, `press`, `type`, `set-aside` | systems |
+
+Some forms of these verbs are refused on this route because they write or speak for a seat itself: `status --public`, `watch --save-screen`, `ledger --recover` and `--clear-recovery`, and `--release` or `--cancel` on a restart or fresh start. Every other verb is refused, and so is every other role, by name. `qd sync` is never routed from a seat. The First Officer syncs a tended ship from a plain environment, as before: `qd --ship ships/mine sync`, from a shell with none of the variables above set.
+
+Reads run on the tended ship's copy at any version. A copy older than this route ignores `QD_ACTOR` and reads as a person's shell would. An act needs the `tended-actor-v1` protocol in both the tended ship's copy and its running service, which names the protocol in its identity file when it starts. Without it, the act is refused before anything runs, and the refusal names the sync it needs. The tended ship's copy proves the actor again from the tender's declaration. So does its service, for every request. An act is filed only through the tended ship's service. That includes a restart of a dead seat, which resumes the seat's own conversation. The service names the qualified actor in the request and in its log line. No act reaches a seat in a human session.
+
+A ship whose declaration names this tender but whose relationship cannot be proved is refused by name, and nothing runs there. Both ships keep their own commands. The tender's status names that ship under `tended ships unproved`, with the missing proof. A seat that runs in a jail is refused too, because the jail shows no other ship's runtime, so its reading would see none of the tended ship's evidence. Naming any other ship from a seat is refused as before by that ship's own tmux selection, and the short path for the text status line steps aside for a seat that names a ship other than its own.
+
+When the checked ship tends a ship, `qd check` adds one tended read, `qd --ship ... status --line`, to its task. The read is verified by the route's receipt in the check seat's own folder. In a jailed check seat, this step is marked not applicable and the refusal is named.
+
 ## A project ship of your own
 
 Once the office exists, `qd setup` is the crew wizard, and writes a project ship for you. To write a ship by hand, install Quarterdeck as the README's [Quick start](../README.md#quick-start) says, then run these steps from the folder you cloned, where `qd` is `.venv/bin/qd`.

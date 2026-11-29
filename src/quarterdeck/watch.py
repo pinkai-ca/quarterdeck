@@ -684,6 +684,7 @@ class Facts:
     release_failures: list[str] = field(default_factory=list)
     credential_recoveries: list[str] = field(default_factory=list)
     release_notices: list[str] = field(default_factory=list)
+    tended_relations: list[str] = field(default_factory=list)  # a ship naming this tender, unproved (tended_access)
     pane_exits: dict[str, tuple[datetime | None, int | None]] = field(default_factory=dict)
 
     def line(self) -> str:  # law: nothing-waits-silently
@@ -1274,6 +1275,8 @@ def _facts(reading: Collection, lists: dict, fields: dict) -> Facts:
     values = dict(reading.slow)
     values.update(fields)
     values['operational_notices'] = operational_notices.readings(reading.ship.runtime)
+    from . import tended_access
+    values['tended_relations'] = tended_access.relation_alerts(reading.ship)
     if values['service'] == 'down':
         values['startup_delivery'] = shutdown.startup_diagnosis(reading.ship.runtime)
     for name in _SEAT_LISTS:

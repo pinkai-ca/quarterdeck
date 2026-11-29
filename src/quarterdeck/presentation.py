@@ -367,6 +367,13 @@ def command_folder(argv):
     return folder
 
 
+def seat_elsewhere(folder) -> bool:
+    """A seat's shell naming a ship other than its own: never a tmux status job, so neither short path serves it."""
+    home = os.environ.get('QD_SHIP')
+    return bool(os.environ.get('QD_SEAT') and home
+                and Path(folder).expanduser().resolve() != Path(home).expanduser().resolve())
+
+
 def command_line(argv):
     """Only the plain canonical text command bypasses the normal parser/handoff."""
     if os.environ.get(copy_state.DEFAULT_SHIP_ENV):
@@ -374,6 +381,8 @@ def command_line(argv):
     folder = command_folder(argv)
     if folder is None:
         return None
+    if seat_elsewhere(folder):
+        return None  # a seat naming another ship: the CLI routes a ship its own tends, or refuses (tended_access)
     from . import ship as shipmod
 
     try:
@@ -417,8 +426,8 @@ def service_lead(runtime):
 def unavailable_line(argv):
     """Even a declaration/reader refusal must not leave tmux showing cached health."""
     folder = command_folder(argv)
-    if folder is None:
-        return None
+    if folder is None or seat_elsewhere(folder):
+        return None  # the CLI's refusal stands alone: no other ship's health is guessed for a seat
     try:
         folder = Path(folder).expanduser().resolve()
         if folder.is_file():

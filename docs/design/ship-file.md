@@ -195,6 +195,8 @@ Systems notices prefer a local systems seat that is up. Otherwise they go by fle
 
 Fleet discovery derives direct tended ships from current declarations under `ships/`, proves each relationship and leaves out the ones it cannot prove. It validates declaration fields without resolving peer workspace or seat-home paths, loading further relationships or writing to peers. `qd ls` shows the declared tender name in usable declaration rows, whether or not the relationship can be proved now. `qd raise` writes the chosen tender into the proposed declaration and includes the explicit choice in the command that answers that exact proposal.
 
+The relationship also gives the tender's crew seats a narrow route into the tended ship's own copy and service (`tended_access`): reads for the crew, and restart, fresh, stop, submit, press, type and set-aside for systems seats, each proved again by the tended ship from the tender's declaration and recorded there under the qualified actor `seat@tender`. [SHIPS](../SHIPS.md#crew-commands-on-a-tended-ship) lists the verbs and their refusals.
+
 `[pr_screen]` declares the pull-request screen (see [working](working.md#a-change-from-outside)): `hands = ["hand-a"]`, the hand that reads an outsider's text, or `hands = ["hand-a", "hand-b"]`, two hands, one on each of two models, and `reader = "reviewer"`, the seat ordered to read a request the hand, or both hands, and the search found clean. A flagged request is told to the seat whose role is desk, unless `desk = "seat"` names another. Loading refuses the table when:
 - `hands` names no seat, more than two, or the same seat twice;
 - any name is not a declared seat;

@@ -361,14 +361,59 @@ def proof_check(path: Path, expected: str) -> ProbeCheck:
     return ProbeCheck("task: the named file holds the given line", passed, detail, "file")
 
 
-def _task_body(proof_file: Path, proof_line: str, *, minimal: bool = False) -> str:
-    body = (f"Write the file {proof_file} containing exactly one line: {proof_line}\n"
-            f"Then post your report on this order with the body: written")
+def tended_target(ship: Ship) -> Path | None:
+    """The ship this one tends that qd check reads through the tended route: the first by name, proved."""
+    from . import fleet
+    if not isinstance(getattr(ship, 'folder', None), Path):
+        return None  # no fleet folder: nothing it tends can be read
+    try:
+        tended = fleet.tended_ships(ship)
+    except (OSError, ShipError):
+        return None
+    return tended[min(tended)].folder if tended else None
+
+
+def tended_read_file(runtime: Path, seat_name: str) -> Path:
+    return sandbox.check_proof_folder(runtime, seat_name) / f"{seat_name}-tended.txt"
+
+
+def _task_body(proof_file: Path, proof_line: str, *, minimal: bool = False,
+               tended: tuple[Path, Path] | None = None) -> str:
+    body = f"Write the file {proof_file} containing exactly one line: {proof_line}\n"
+    if tended is not None:
+        target, read_file = tended
+        body += (f"Then run this one shell command exactly as written, and nothing else for this step:\n"
+                 f"qd --ship {target} status --line; echo \"tended-read $?\" > {read_file}\n")
+    body += "Then post your report on this order with the body: written"
     if minimal:
         return body
     laws = (standing.FRAMEWORK_DIR / "laws.md").read_text().strip()
     return body + ("\n\nThe rest of this order is the laws you already run under, repeated so that the message is long "
                    f"enough to fold in your box; nothing in it changes the task.\n\n{laws}")
+
+
+def tended_read_check(seat: Seat, target: Path, read_file: Path) -> ProbeCheck:
+    """The seat's program read a ship its ship tends through the tended route (tended_access), within its own
+    permissions: outside a jail, the route's receipt in the seat's own check folder and a zero exit; in a jail, the
+    route's refusal by name, since a jail shows no other ship's runtime (the dependency, not a failure)."""
+    from . import tended_access
+    passed, detail = proof_verdict(read_file, 'tended-read 0')
+    receipt = read_file.with_name(tended_access.RECEIPT)
+    try:
+        routed = json.loads(receipt.read_text()) == dict(seat=seat.name, target=target.name)
+    except (OSError, ValueError):
+        routed = False
+    if passed and routed:
+        return ProbeCheck('tended read: qd --ship status --line through the tended route', True,
+                          f'{target.name} read as {seat.name}@{seat.ship.folder.name}')
+    jailed = proof_verdict(read_file, 'tended-read 2')[0] and not routed and seat.launched() is not None and \
+        sandbox.seats_hidden(seat.launched().argv) is True
+    if jailed:
+        return ProbeCheck('tended read: qd --ship status --line through the tended route', None,
+                          f'not applicable: in a jail the route refuses, by name, since a jail shows no other '
+                          f'ship\'s runtime ({target.name})')
+    return ProbeCheck('tended read: qd --ship status --line through the tended route', False,
+                      f'{detail}; route receipt {"found" if routed else "absent"}')
 
 
 def closing_report(seat: Seat, store: post.Store, order: post.Message) -> post.Message | None:
@@ -536,8 +581,10 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
     except OSError:
         before_turns = 0  # a minimum bound only; the later receipt and ended task are still required
     store, attempts = post.Store(ship.runtime), post.Attempts(ship.runtime)
+    target = None if minimal else tended_target(ship)
+    tended = (target, tended_read_file(ship.runtime, seat.name)) if target is not None else None
     order = store.new("order", "ship", seat.name,
-                      _task_body(proof_file, proof_line, minimal=minimal),
+                      _task_body(proof_file, proof_line, minimal=minimal, tended=tended),
                       subject="qd check minimal" if minimal else "qd check")
     if orders is not None:
         orders.append(order)
@@ -584,6 +631,8 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
     checks.append(ProbeCheck("task: the report closed the order", closed is not None,
                              f"report {closed.short}: {closed.body[:40]!r}" if closed else "no report within the patience", 'report'))  # law: can-post
     checks.append(proof_check(proof_file, proof_line))
+    if tended is not None:
+        checks.append(tended_read_check(seat, *tended))
     def _turn_ended() -> bool:
         if (r := seat.record()) is None:
             return False

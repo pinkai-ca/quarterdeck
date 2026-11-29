@@ -1575,7 +1575,8 @@ class Service:
                         answer += f'; retired pending {data["kind"]} request(s): {", ".join(retired)}'
                     Service.complete_request_notice(self, path, data, meta, answer, dispatched=True)
                     request_queue.answer(path, answer)
-                    self.log("request", **data, answer=answer)
+                    from . import tended_access
+                    self.log("request", **data, **tended_access.logged(data, meta), answer=answer)
                     request_queue.retire(path)
                     self.clear_request_claim(claim)
                 except request_queue.RequestHold as hold:
@@ -1676,6 +1677,10 @@ class Service:
 
     def answer(self, data: dict) -> str | None:
         kind = data["kind"]
+        from . import tended_access
+        # A tended ship's qualified actor is proved here again, for this act and seat, by the tender's declaration.
+        if (refused := tended_access.service_refusal(self, data, getattr(self, 'request_metadata', None))) is not None:
+            return refused
         if kind == "profile-status":  # one full status collection of its own, profiled (status_profile)
             from . import status_profile
             return status_profile.ask(self, data.get("caller"))

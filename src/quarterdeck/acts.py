@@ -228,6 +228,9 @@ def authority(ship: Ship, caller: str | None, seat=None, *, action: str = "acts 
         return f"refused: {seat.name} sits in a human's session; nothing is pressed or typed there, whoever asks"
     if not caller:
         return f"refused: only a systems seat {action}, and QD_SEAT names no seat here"
+    from . import tended_access
+    if tended_access.qualified(caller):  # a tended ship's actor: its role is read from its own ship, proved here
+        return tended_access.authority(ship, caller, None, seat)
     spec = ship.seats.get(caller)
     if spec is None:
         return f"refused: {caller} is not a seat of {ship.name}; only a systems seat {action}"

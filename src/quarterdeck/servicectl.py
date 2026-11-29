@@ -381,8 +381,10 @@ def service_identity(runtime: Path) -> dict | None:
 
 def acknowledge(runtime: Path, identity: dict | None, token: str | None) -> None:
     """Called after the service lock, using identity captured when its code loaded."""
+    from .tended_access import PROTOCOL
     durable.replace_file(runtime / 'service.identity.json', json.dumps(dict(
-        pid=os.getpid(), process_start=process_start(os.getpid()), copy=identity, startup_token=token)) + '\n')
+        pid=os.getpid(), process_start=process_start(os.getpid()), copy=identity, startup_token=token,
+        protocols=[PROTOCOL])) + '\n')  # what this service checks and records for a tended ship's actor
 
 
 def append_log(runtime: Path, event: str, **data) -> None:

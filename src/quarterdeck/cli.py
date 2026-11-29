@@ -56,11 +56,17 @@ def _main(argv: list[str] | None) -> int:
         parser.print_help()
         return 0
     argv = choose_default(args, argv)
+    if (refused := tended_route(args)) is not None:
+        completed_error(f"qd: {refused}")
+        return 2
     runs_itself = (args.run in (cmd_upgrade, cmd_service, cmd_setup, cmd_init, cmd_raise, cmd_default, cmd_ls)
                    and not (args.run is cmd_service and (getattr(args, 'settle_barrier', False)
                             or getattr(args, 'settle_delivery', False))))  # an act, not the service
     if not runs_itself and not (args.run is cmd_controls and getattr(args, "harness", None)):
         handoff(args, argv)
+    if (refused := tended_admit(args)) is not None:
+        completed_error(f"qd: {refused}")
+        return 2
     if (refused := lease_refusal(args)) is not None:
         completed_error(f"qd: {refused}")
         return 2
@@ -98,6 +104,7 @@ def completed_error(text, *, flush=False):
 DEFAULT_HANDOFF = "default-label-v1"
 DESK_REQUEST_HANDOFF = "desk-request-v1"
 TERMINAL_REPLIES_HANDOFF = "terminal-replies-v2"
+TENDED_ACTOR_HANDOFF = "tended-actor-v1"  # this copy proves and records a tended ship's qualified actor (tended_access)
 HANDED = copy_state.DEFAULT_SHIP_ENV
 
 
@@ -183,6 +190,43 @@ def project_lease_refusal() -> str | None:
     except (ShipError, OSError):
         return None  # the verb says why it has no project
     return disposable_lease.root_refusal(project) if pool_fence.marked(project) else None
+
+
+def tended_route(args: argparse.Namespace) -> str | None:
+    """A seat's command on a ship its own ship tends, named by --ship: routed there (tended_access), or why not."""
+    from . import tended_access
+    if not args.ship or not os.environ.get("QD_SEAT") or not takes_named_ship(args):
+        return None
+    try:
+        folder = ship_folder(args)
+    except ShipError:
+        return None  # the verb says what is wrong with the ship folder
+    try:
+        tended_access.route(args, folder)
+    except ShipError as error:
+        return str(error)
+    return None
+
+
+def tended_admit(args: argparse.Namespace) -> str | None:
+    """In the copy that runs the command: prove a tended ship's qualified actor here, or refuse before the verb."""
+    from . import tended_access
+    tended_access.forget()
+    if not os.environ.get(tended_access.ACTOR_ENV):
+        return None
+    if not takes_named_ship(args):
+        os.environ.pop(tended_access.ACTOR_ENV, None)  # a verb on no ship has no actor to prove
+        return None
+    try:
+        folder = ship_folder(args)
+    except ShipError as error:
+        os.environ.pop(tended_access.ACTOR_ENV, None)
+        return str(error)
+    try:
+        tended_access.admit(args, folder)
+    except ShipError as error:
+        return str(error)
+    return None
 
 
 def handoff(args: argparse.Namespace, argv: list[str]) -> None:
@@ -549,8 +593,9 @@ def where(tmux: Tmux) -> str:
 
 
 def caller_of(ship: shipmod.Ship) -> str:
-    """Who runs this qd: the seat it runs in, else the ship's human."""
-    return os.environ.get('QD_SEAT') or getattr(ship, 'operator', None) or 'the operator'
+    """Who runs this qd: the seat it runs in, else a tended ship's admitted actor, else the ship's human."""
+    from . import tended_access
+    return tended_access.caller() or getattr(ship, 'operator', None) or 'the operator'
 
 
 def cmd_down(args: argparse.Namespace) -> list[str] | str:
@@ -671,7 +716,7 @@ def cmd_fresh_ready(args: argparse.Namespace) -> str:
 def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, release=False) -> str:
     """Retain known-idle manual recovery; working seats use the service's queued proof. ``release`` is the
     seat's own word that what it has running may be lost: only the seat itself can give it, for itself."""
-    from . import request_queue
+    from . import request_queue, tended_access
     target = this_seat(ship, name)
     if cancel is not None:
         return request_queue.cancel(ship.runtime, target, None if cancel == '*' else cancel)
@@ -691,7 +736,7 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
         origin = request_queue.launch_binding(seat)
         try:
             return service.request(ship.runtime, 'relaunch', seat=seat.name, resume=resume, **word,
-                                   caller=os.environ.get('QD_SEAT'), origin=origin)
+                                   caller=tended_access.caller(), origin=origin)
         except ShipError:
             if not resume or service.alive(ship.runtime):
                 raise
@@ -704,8 +749,8 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
                 return restart_needs_handoff(ship, seat, error)
             raise
 
-    if seat.is_working() is not False:
-        return ask_service()
+    if tended_access.actor() is not None or seat.is_working() is not False:
+        return ask_service()  # a tended ship's actor acts only through this ship's service, which records it
     kind = 'restart' if resume else 'fresh'
     with request_queue.direct(ship.runtime, seat.name, kind) as retired:
         suffix = f'; retired pending relaunch request(s): {", ".join(retired)}' if retired else ''
@@ -745,7 +790,7 @@ def cmd_stop(args: argparse.Namespace) -> str:
     if seat.session.human:
         raise ShipError(f"{seat.name} sits in a human's session; the ship sends no controls into a human's session")
     relaunch_intent.clear(ship.runtime, seat.name, f'qd stop by {caller_of(ship)}')  # stays as the person left it
-    return service.request(ship.runtime, "stop", seat=seat.name)
+    return service.request(ship.runtime, "stop", seat=seat.name, **actor_field())
 
 
 def cmd_submit(args: argparse.Namespace) -> str:
@@ -753,7 +798,13 @@ def cmd_submit(args: argparse.Namespace) -> str:
     seat = seat_of(ship, args.seat)
     if seat.session.human:
         raise ShipError(f"{seat.name} sits in a human's session; nothing is pressed in a human's session")
-    return service.request(ship.runtime, "submit", seat=seat.name)
+    return service.request(ship.runtime, "submit", seat=seat.name, **actor_field())
+
+
+def actor_field() -> dict:
+    """A tended ship's admitted actor, named in the request so that this ship's service checks and records it."""
+    from . import tended_access
+    return {'caller': tended_access.actor()} if tended_access.actor() is not None else {}
 
 
 def _act(args: argparse.Namespace, kind: str, **data) -> str:
@@ -761,7 +812,8 @@ def _act(args: argparse.Namespace, kind: str, **data) -> str:
     from . import acts
     ship = load_ship(args)
     seat = seat_of(ship, args.seat)
-    caller = os.environ.get("QD_SEAT") or None
+    from . import tended_access
+    caller = tended_access.caller() or None
     if reason := acts.authority(ship, caller, seat):
         raise ShipError(reason)
     return service.request(ship.runtime, kind, seat=seat.name, caller=caller, **data)
