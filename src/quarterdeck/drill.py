@@ -21,10 +21,10 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, pool_fence, post, seat as seatmod, seat_files, scratch_teardown, service, ship as shipmod, standing, watch
-from . import service_wait
+from . import disposable_lease, service_wait
 from .follow_geometry import mark_disposable
 from .post import Attempts, Store
-from .pending import journals
+from .pending import WAIT_SECONDS, current_identity, journals
 from .harness.synthetic_control import Rendezvous, events
 from .harness.types import Input
 from .seat import Seat
@@ -225,6 +225,106 @@ class Drill:
         return gate is None or bool(reached and reached["text"] in {form.strip() for form in forms} and
                                     reached["pid"] == captain.pane().pid)
 
+    def catch_submitted(self, captain: Seat, order: post.Message, gate: Rendezvous) -> tuple[post.Attempt | None, str]:
+        """The synthetic catch: wait, on events, for this order's one attempt in the seat's current launch, the
+        fake program at its accept rendezvous, and that launch's submitted, unconfirmed journal.
+
+        No window runs from the order's creation. Before the rendezvous the wait ends only on an event: the drill's
+        own service or the seat's pane ending, the attempt finishing any way but unconfirmed, or the throwaway's
+        lifetime. From the arrival the program holds its acceptance, and so the attempt unconfirmed (open, or
+        ``pending`` once the door's own confirmation wait ends; neither reconcile nor the look settles a held
+        journal of the live launch before it is WAIT_SECONDS old, which the catch proves the whole hold stays
+        within), until the rendezvous release limit, which bounds the rest."""
+        runtime = self.ship.runtime
+        notifications = service_wait.Arrivals(runtime)
+        clock = self.settlement_clock or time.monotonic
+        forms = post.delivered_forms(order)  # any form it is typed in, a second delivery's too
+        texts = {form.strip() for form in forms}
+        arrived = arrived_at = None
+        reason = "no attempt opened"
+
+        def stage():
+            nonlocal reason, arrived, arrived_at
+            # Subscribe before reading, so a write between the reading and the wait leaves a wake queued.
+            # The rendezvous folder too: the program's arrival can follow the submitted journal.
+            notifications.refresh((captain.name,), extra=(runtime / 'post/attempts', runtime / 'post/pending',
+                                                          runtime / 'post/pending' / captain.name, gate.folder))
+            attempts = self.attempts.for_message(order.id)
+            if not attempts:
+                reason = "no attempt opened"
+                return None
+            if len(attempts) != 1:
+                return None, f"{len(attempts)} attempts opened"
+            attempt, = attempts
+            if attempt.result not in (None, "pending"):
+                return None, f"its attempt closed {attempt.result}: {attempt.detail}"
+            bound = current_identity(captain)
+            if bound is None:
+                reason = "seat identity unproved"
+                return None
+            if (attempt.pane, attempt.pid, attempt.launched_at) != (bound['pane'], bound['pid'], bound['launch']):
+                return None, "its attempt belongs to another pane, process or launch"
+            reached = gate.reached()
+            if reached is None:
+                reason = "attempt open; accept rendezvous not reached"
+                return None
+            if arrived is None:
+                arrived, arrived_at = clock(), post.now()
+            pane = captain.pane()
+            if pane is None:
+                reason = "rendezvous reached; seat pane unread"
+                return None
+            if reached["text"] not in texts or reached["pid"] != pane.pid:
+                return None, "the accept rendezvous was reached by another input or process"
+            proofs, errors = journals(captain)
+            proof = next((p for p in proofs if attempt.path.name in p.data["attempts"]), None)
+            if errors or proof is None:
+                reason = "its journal is unreadable" if errors else "no journal names its attempt"
+                return None
+            if proof.data["phase"] != "submitted" or not proof.same_launch(captain):
+                reason = f"journal {proof.data['phase']}" + ("" if proof.same_launch(captain) else " of another launch")
+                return None
+            if proof.data["payload"] not in forms:
+                return None, "its journal holds another payload"
+            if proof.confirmed(captain):
+                return None, "the record confirmed it before the catch"
+            # The look leaves a submitted journal of the live launch alone until it is WAIT_SECONDS old. The hold
+            # ends by its release limit from the arrival, seen here no earlier than it happened: a paste or an
+            # arrival so late that the hold could outlast that rule is no catch.
+            try:
+                held = (arrived_at - datetime.fromisoformat(proof.data["at"])).total_seconds() + gate.seconds
+            except (KeyError, TypeError, ValueError):
+                return None, "its journal names no readable start"
+            if held >= WAIT_SECONDS:
+                return None, (f"the hold could end {held:.0f}s after its journal began, past the look's "
+                              f"{WAIT_SECONDS}s rule")
+            return attempt, f"attempt {attempt.result or 'open'}"
+
+        def ended():
+            """The events that end a catch which has not happened; none of them is a clock from the order."""
+            if not service.alive(runtime):
+                return "the drill's service ended"
+            pane = captain.pane()
+            if pane is None or pane.dead:
+                return "the seat's pane ended"
+            if lease := disposable_lease.refusal(self.ship):
+                return f"the throwaway's lifetime ended: {lease}"
+            if arrived is not None and clock() >= arrived + gate.seconds:
+                return f"the accept rendezvous release limit of {gate.seconds:g}s passed"
+            return None
+
+        try:
+            while True:
+                outcome = stage()
+                if outcome is not None:
+                    return outcome
+                if why := ended():
+                    return None, f"{why}: {reason}"
+                wait = SETTLEMENT_FALLBACK if arrived is None else arrived + gate.seconds - clock()
+                notifications.wait(min(SETTLEMENT_FALLBACK, wait))
+        finally:
+            notifications.close()
+
     def crash(self) -> None:
         """Catch a submitted, unconfirmed transport; kill its owner and recover it exactly once."""
         captain = next(s for s in self.seats() if not s.session.human)
@@ -237,12 +337,18 @@ class Drill:
                 self.check("service killed mid-delivery, recovered", False, "seat never became idle; no crash claimed")
                 return
             order = self.store.new("order", "ship", captain.name, marker + "\n$ qd post report --re {this} survived")
-            caught = wait_for(lambda: self.crash_attempt(captain, order, gate), self.patience, step=0.02)
-            if not caught:
+            if gate:
+                attempt, caught = self.catch_submitted(captain, order, gate)
+            else:  # a named ship's real program: its native path, unchanged
+                attempt = None
+                if wait_for(lambda: self.crash_attempt(captain, order, gate), self.patience, step=0.02):
+                    attempt, = self.attempts.for_message(order.id)
+                caught = "within the drill's patience"
+            if attempt is None:
                 self.check("service killed mid-delivery, recovered", False,
-                           "no submitted open attempt caught before confirmation; no crash claimed")
+                           "no submitted open attempt caught before confirmation; no crash claimed" +
+                           (f": {caught}" if gate else ""))
                 return
-            attempt, = self.attempts.for_message(order.id)
             beat = service.read_heartbeat(self.ship.runtime)
             os.kill(beat[0], signal.SIGKILL)
             if not wait_for(lambda: not service.alive(self.ship.runtime), self.patience):
@@ -266,7 +372,8 @@ class Drill:
                           for e in events(captain.home)) if gate else None
             once = delivered and typed == 1 and (submits == 1 if gate else True)
             self.check("service killed mid-delivery, recovered", bool(settled) and once,
-                       f"caught submitted open attempt before record acceptance; attempts {results}; "
+                       "caught submitted open attempt before record acceptance" + (f" ({caught})" if gate else "") +
+                       f"; attempts {results}; "
                        f"in the record {typed} time(s); submissions {submits}; {restarted}")
 
     def fresh_after_delivery(self, seat: Seat, order: post.Message) -> tuple[str | None, str]:

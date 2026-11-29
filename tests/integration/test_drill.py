@@ -94,6 +94,41 @@ def test_the_drill_carries_a_second_typing_that_went_blind(private_socket, monke
     assert seen['after_fresh'] == seen['at_end'] == ['blind', 'blind', 'launch']  # carried once, never typed again
 
 
+def test_the_drill_catches_a_held_delivery_after_the_service_has_looked_at_it(private_socket, monkeypatch):
+    """The door ends its own wait as pending, then a whole later pass runs reconcile and the look over the held
+    journal: neither settles it, and the catch still takes the same attempt, unconfirmed."""
+    from datetime import datetime
+    import json
+    from quarterdeck import servicectl
+    original = drill.Drill.catch_submitted
+    seen = {}
+
+    def after_a_look(self, captain, order, gate):
+        def pending():
+            attempts = self.attempts.for_message(order.id)
+            return len(attempts) == 1 and attempts[0].result == 'pending' and drill.post.now()
+        seen['pending'] = drill.wait_for(pending, gate.seconds, step=0.02)
+
+        def later_pass():
+            # A pass stamps each duty as it begins it; reconcile and the look come before deliveries. A
+            # deliveries stamp begun after the door closed the attempt pending is a later pass's, whole.
+            try:
+                data = json.loads(servicectl.pass_path(self.ship.runtime).read_text())
+            except (OSError, ValueError):
+                return None  # between its writes, or before the first: the next reading decides
+            return data['duty'] == 'deliveries' and datetime.fromisoformat(data['at']) > seen['pending']
+        seen['looked'] = bool(seen['pending']) and drill.wait_for(later_pass, gate.seconds, step=0.01)
+        return original(self, captain, order, gate)
+
+    monkeypatch.setattr(drill.Drill, 'catch_submitted', after_a_look)
+    passed, lines = drill.run(None)
+    assert seen['pending'] and seen['looked'], seen
+    assert passed, "\n".join(lines)
+    crash = next(line for line in lines if 'service killed mid-delivery' in line)
+    assert crash.startswith('PASS  ') and 'before record acceptance (attempt pending)' in crash, crash
+    assert "in the record 1 time(s); submissions 1;" in crash and "attempts ['delivered']" in crash, crash
+
+
 def test_a_between_attempts_kill_cannot_pass_for_mid_delivery(tmp_path, monkeypatch):
     """Negative control: even a later delivery cannot replace the missing crash observation."""
     from types import SimpleNamespace
@@ -104,8 +139,7 @@ def test_a_between_attempts_kill_cannot_pass_for_mid_delivery(tmp_path, monkeypa
                               harness=SimpleNamespace(synthetic=True))
     exercise = drill.Drill(ship, Mock(), patience=0.1)
     monkeypatch.setattr(exercise, "seats", lambda: [captain])
-    monkeypatch.setattr(exercise.store, "new", Mock())
-    monkeypatch.setattr(drill, "wait_for", Mock(side_effect=[True, None]))
+    monkeypatch.setattr(drill, "wait_for", Mock(side_effect=[True]))
     kill = Mock(side_effect=AssertionError("no transport was caught; do not claim a crash"))
     monkeypatch.setattr(drill.os, "kill", kill)
     exercise.crash()

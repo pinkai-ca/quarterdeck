@@ -35,8 +35,8 @@ def crash(tmp_path, monkeypatch):
     def caught(_, order, gate):
         state.order = order
         state.attempt = exercise.attempts.open(order, captain.name, '%synthetic', 123, 'synthetic launch')
-        return True  # Crash-observation refusal is tested independently in test_drill.py.
-    monkeypatch.setattr(exercise, 'crash_attempt', caught)
+        return state.attempt, 'attempt open'  # The catch is tested in test_drill_crash_catch.py.
+    monkeypatch.setattr(exercise, 'catch_submitted', caught)
 
     def restart(_):
         payload = post.typed([state.order]).strip()

@@ -84,3 +84,23 @@ def test_the_drills_crash_catches_a_submission_typed_in_the_earlier_form(tmp_pat
     assert run.crash_attempt(SimpleNamespace(), order, None)
     gate = SimpleNamespace(reached=lambda: {'text': earlier(order).strip(), 'pid': 7})
     assert run.crash_attempt(SimpleNamespace(pane=lambda: SimpleNamespace(pid=7)), order, gate)
+
+
+def test_the_synthetic_crash_catch_takes_a_submission_typed_in_the_earlier_form(tmp_path, monkeypatch):
+    store = post.Store(tmp_path / 'runtime')
+    order = store.new('order', 'ship', 'captain-seat', BODY)
+    attempt = SimpleNamespace(result=None, pane='%7', pid=7, launched_at='synthetic launch',
+                              path=SimpleNamespace(name='synthetic-attempt.json'))
+    proof = SimpleNamespace(data={'phase': 'submitted', 'attempts': ['synthetic-attempt.json'],
+                                  'payload': earlier(order), 'at': post.now().isoformat()},
+                            same_launch=lambda seat: True, confirmed=lambda seat: None)
+    monkeypatch.setattr(drill, 'journals', lambda seat: ([proof], []))
+    monkeypatch.setattr(drill, 'current_identity', lambda seat: dict(pane='%7', pid=7, launch='synthetic launch'))
+    monkeypatch.setattr(drill.service_wait, 'Arrivals', lambda runtime: SimpleNamespace(
+        refresh=lambda *args, **kwargs: None, wait=lambda seconds: False, close=lambda: None))
+    run = drill.Drill(SimpleNamespace(runtime=tmp_path / 'runtime'), None)
+    run.attempts = SimpleNamespace(for_message=lambda identifier: [attempt])
+    captain = SimpleNamespace(name='captain-seat', pane=lambda: SimpleNamespace(pid=7))
+    gate = SimpleNamespace(reached=lambda: {'text': earlier(order).strip(), 'pid': 7}, seconds=60,
+                           folder=tmp_path / 'rendezvous')
+    assert run.catch_submitted(captain, order, gate) == (attempt, 'attempt open')
