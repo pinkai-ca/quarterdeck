@@ -7,6 +7,7 @@ Each evidence form trusts only the exact versions measured to record it the same
 an unmeasured version, including any later one, stays unknown.
 """
 
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -358,6 +359,7 @@ class PendingNotice:
     unmeasured: bool = False  # a row since the enqueue that no measured absorption admits before its opening row
     previous_end: tuple[str, datetime] | None = None
     assistant_parent: tuple[str, str, datetime] | None = None
+    slot: 'QueueSlot | None' = None  # the native enqueue this notice was read from
 
 
 @dataclass(frozen=True)
@@ -426,6 +428,190 @@ class FailedBashCallback:
         return 'open'
 
 
+@dataclass(eq=False)
+class QueueSlot:
+    """One native enqueue of this record, followed to its own consumption: a textless dequeue at the exact head and
+    its one recorded carrier, or the exact item removed as absorbed_mid_turn into the turn open at its enqueue
+    through its one bound attachment. Either way the consuming turn must reach its own linked, dated end."""
+    text: str
+    at: datetime | None
+    index: int  # its row's place in the record
+    exact: bool  # own session, dated, the measured enqueue keys
+    turn: str | None  # the prompt of the root turn open at the enqueue, if any
+    position: str = 'queued'  # queued, dequeued, removed, disposed or uncertain
+    moved_at: datetime | None = None  # its dequeue or removal
+    removal: tuple[str, str] | None = None  # (command, delivery) of an absorbed_mid_turn removal
+    opened: int = 0  # carriers or bound attachments that opened its consuming turn
+    opened_at: datetime | None = None
+    chain: set = field(default_factory=set)
+    last: datetime | None = None  # its consuming turn's own end
+    crossed: bool = False  # a resume or compaction came before that end
+
+    @property
+    def first(self):
+        return self.at
+
+
+class QueueLedger:
+    """Every native enqueue of the record in its own FIFO, from all queue operations, before any reader takes them.
+    Positions stay exact only while every operation is this session's own measured one; anything else leaves the
+    items then queued uncertain, never guessed. Only complete rows are observed."""
+
+    QUEUE_KEYS = frozenset({'type', 'operation', 'timestamp', 'sessionId'})
+    REMOVE_KEYS = QUEUE_KEYS | {'content', 'reason', 'commandUuid', 'deliveryId'}
+
+    def __init__(self, session):
+        self.session = session
+        self.count = 0
+        self.queue = []
+        self.by_text = defaultdict(list)
+        self.calls = {}  # root assistant row -> its tool-use IDs
+        self.results = {}  # root tool-result row -> (index, prompt), or None where its links are not exact
+        self.prompts = defaultdict(int)  # root input rows per prompt
+        self.open_turn = None  # the prompt of the root turn now open
+        self.removal_ids = defaultdict(int)
+        self.following = []  # slots whose consuming turn is being followed to its end
+        self.current = None  # the slot of the enqueue row just observed
+
+    def proved(self, slot):
+        return (slot is not None and slot.exact and slot.position in ('dequeued', 'removed') and slot.opened == 1
+                and slot.last is not None and not slot.crossed and len(self.by_text[slot.text]) == 1
+                and (slot.removal is None or all(self.removal_ids[value] == 1 for value in slot.removal)))
+
+    def unique(self, text):
+        slots = self.by_text.get(text, ()) if isinstance(text, str) else ()
+        return slots[0] if len(slots) == 1 else None
+
+    def observe(self, row, at):
+        self.current = None
+        self.count += 1
+        kind = row.get('type')
+        if kind == 'derived-from':
+            for slot in self.queue + self.following:
+                slot.crossed = True  # a resume: no consumption may span it
+            self.following, self.open_turn = [], None
+            return
+        if kind == 'queue-operation':
+            self._operation(row, at)
+            return
+        if not linked_root(row, self.session):
+            return
+        uuid, parent = row.get('uuid'), row.get('parentUuid')
+        dated = dated_row(at, row) is not None
+        if kind == 'system' and row.get('subtype') == 'compact_boundary':
+            for slot in self.following:
+                slot.crossed = True
+            self.following, self.open_turn = [], None
+            return
+        if kind == 'system' and row.get('subtype') == 'turn_duration':
+            self.open_turn = None
+        for slot in list(self.following):
+            if parent not in slot.chain:
+                continue
+            if kind == 'system' and row.get('subtype') == 'turn_duration':
+                if (dated and type(row.get('durationMs')) is int and row['durationMs'] > 0
+                        and at >= slot.opened_at):
+                    slot.last = at
+                else:
+                    slot.crossed = True  # its own end is not a complete, dated native duration
+                self.following.remove(slot)
+            elif native_task_id(uuid):
+                slot.chain.add(uuid)
+        if kind == 'assistant' and native_task_id(uuid):
+            message = row.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            self.calls[uuid] = {block.get('id') for block in content or () if isinstance(block, dict)
+                                and block.get('type') == 'tool_use'} if isinstance(content, list) else set()
+        if kind == 'user' and native_task_id(uuid):
+            result = root_tool_result(row)
+            prompt = row.get('promptId')
+            if result is not None:
+                call = result.get('tool_use_id')
+                exact = (uuid not in self.results and native_task_id(prompt) and native_task_id(call)
+                         and parent == row.get('sourceToolAssistantUUID') and call in self.calls.get(parent, ()))
+                self.results[uuid] = (self.count, prompt) if exact else None
+            elif native_task_id(prompt):
+                self.prompts[prompt] += 1
+                self.open_turn = prompt
+                text = recorded_task_notice_text(row)
+                text = text if text is not None else recorded_task_notice_text(row, task_only=True)
+                for slot in self.by_text.get(text, ()) if text is not None and dated else ():
+                    if slot.position == 'dequeued' and at > slot.moved_at:
+                        self._open(slot, uuid, at)
+        if kind == 'attachment' and native_task_id(uuid) and dated:
+            attachment = row.get('attachment')
+            result = self.results.get(parent)
+            if (isinstance(attachment, dict) and attachment.get('type') == 'queued_command'
+                    and isinstance(attachment.get('prompt'), str)):
+                for slot in self.by_text.get(attachment['prompt'], ()):
+                    if (slot.position == 'removed' and at >= slot.moved_at
+                            and slot.removal == (attachment.get('source_uuid'), attachment.get('delivery_id'))):
+                        if (result is not None and result[0] > slot.index and result[1] == slot.turn
+                                and self.prompts[slot.turn] == 1):
+                            self._open(slot, uuid, at)
+                        else:
+                            slot.crossed = True  # bound to another turn's or an inexact result
+
+    def _open(self, slot, uuid, at):
+        slot.opened += 1
+        if slot.opened == 1:
+            slot.chain, slot.opened_at = {uuid}, at
+            self.following.append(slot)
+        elif slot in self.following:
+            self.following.remove(slot)  # a second carrier: the consumption is ambiguous and never proved
+
+    def _uncertain(self):
+        for slot in self.queue:
+            slot.position = 'uncertain'
+
+    def _operation(self, row, at):
+        operation, text = row.get('operation'), row.get('content')
+        if row.get('sessionId') != self.session or row.get('isSidechain'):
+            self._uncertain()
+            return
+        dated = dated_row(at, row) is not None
+        if operation == 'enqueue' and isinstance(text, str):
+            slot = QueueSlot(text, at if dated else None, self.count,
+                             dated and set(row) == self.QUEUE_KEYS | {'content'}, self.open_turn)
+            self.queue.append(slot)
+            self.by_text[text].append(slot)
+            self.current = slot
+        elif operation == 'dequeue' and 'content' not in row:
+            if not self.queue:
+                return
+            slot = self.queue.pop(0)
+            exact = (dated and set(row) == self.QUEUE_KEYS and slot.at is not None and at > slot.at
+                     and slot.position == 'queued')
+            slot.position, slot.moved_at = ('dequeued', at) if exact else ('uncertain', None)
+        elif operation in ('dequeue', 'remove') and isinstance(text, str):
+            match = next((index for index, slot in enumerate(self.queue) if slot.text == text), None)
+            if match is None:
+                return
+            slot = self.queue.pop(match)
+            command, delivery = row.get('commandUuid'), row.get('deliveryId')
+            if operation == 'remove':
+                for value in (command, delivery):
+                    if isinstance(value, str):
+                        self.removal_ids[value] += 1
+            if (operation == 'remove' and set(row) == self.REMOVE_KEYS and row['reason'] == 'absorbed_mid_turn'
+                    and dated and slot.at is not None and at > slot.at and slot.position == 'queued'
+                    and slot.turn is not None and native_task_id(command) and native_task_id(delivery)
+                    and command != delivery):
+                slot.position, slot.moved_at, slot.removal = 'removed', at, (command, delivery)
+            else:
+                slot.position = 'disposed'
+        else:
+            self._uncertain()
+            if operation == 'popAll':
+                self.queue = []
+
+
+@dataclass(eq=False)
+class Hold:
+    cause: str
+    slot: QueueSlot | None
+
+
 ABSORPTION_CONTEXT = frozenset({
     'environment', 'model', 'deferred_tools_delta', 'agent_listing_delta', 'mcp_instructions_delta', 'skill_listing',
     'total_tokens_reminder', 'session_context', 'date', 'credential_org', 'prompt_snapshot',
@@ -441,8 +627,8 @@ class TaskNoticeQueue:
         self.version = None
         self.turn = None
         self.pending = None
-        self.unknown = False
-        self.causes = set()
+        self.holds = {}  # (cause, slot) -> Hold: each hold with the native enqueue it belongs to, where known
+        self.ledger = QueueLedger(self.session)
         self.stopped = []  # (carrier time, call id, native task id), preserved across launch views
         self.earlier_calls = set()
         self.last_call = None  # the latest root assistant row that called tools: (its uuid, its calls still open)
@@ -451,14 +637,13 @@ class TaskNoticeQueue:
         self.callback = None
         self.monitor_spans = []  # each ended Monitor callback's MonitorSpan, proved again on every reading
 
-    def _unknown(self, cause):
-        if cause not in ('stopped', 'callback-crossed-launch') and (
-                self.pending is not None and self.pending.notice.kind == 'failed-bash'):
+    def _unknown(self, cause, pending=None):
+        pending = pending or self.pending
+        if cause not in ('stopped', 'callback-crossed-launch', *self.ATTRIBUTION) and (
+                pending is not None and pending.notice.kind == 'failed-bash'):
             cause = 'failed-bash-queue-carrier-unproved'
-        if cause == 'other' and self.pending is not None and self.pending.notice.kind == 'monitor':
-            cause = 'monitor-callback-carrier-unproved'
         self.pending = None
-        self.hold(cause)
+        self.hold(cause, pending)
 
     def observe_lineage(self, row):
         if resume_lineage(row, self.session):
@@ -489,7 +674,7 @@ class TaskNoticeQueue:
             return False
         self.callback = None
         if step != 'ended':
-            self.hold('monitor-callback-end-unproved' if monitor else 'task-callback-end-unproved')
+            self.hold('monitor-callback-end-unproved' if monitor else 'task-callback-end-unproved', callback.pending)
             return False
         pending = callback.pending
         if monitor:
@@ -500,14 +685,43 @@ class TaskNoticeQueue:
             return True
         task = self.background.failed_notice_task(pending)
         if task is None:
-            self.hold('failed-bash-acknowledgement-unproved')
+            self.hold('failed-bash-acknowledgement-unproved', pending)
             return False
         self.background.end(task, 'failed', pending.at)
         return True
 
-    def hold(self, cause):
-        self.unknown = True
-        self.causes.add(cause)
+    NAMED = frozenset({'stopped', UNPROVED_MONITOR_LAUNCH})  # holds with their own proofs, never discharged here
+    # Attribution no consumption can settle and no other reading keeps: whose event a Monitor callback is.
+    ATTRIBUTION = frozenset({'monitor-callback-owner-unproved'})
+
+    def hold(self, cause, pending=None, *, text=None):
+        """Hold the queue for this cause, against the native enqueue it belongs to where that is identifiable: the
+        pending notice's own, or the one enqueue of a carrier's exact text. Whatever its notice names among the
+        Bash tasks stays unknown: a discharged hold proves the notice consumed, never what it ended."""
+        slot = pending.slot if pending is not None else self.ledger.unique(text)
+        if cause in self.NAMED:
+            slot = None
+        if (cause, slot) not in self.holds:
+            self.holds[cause, slot] = Hold(cause, slot)
+            if cause not in self.NAMED:
+                notice = pending.text if pending is not None else text
+                self.background.held_notice(notice if notice is not None else slot.text if slot else None)
+
+    def discharged(self, hold):
+        return hold.cause not in self.NAMED | self.ATTRIBUTION and self.ledger.proved(hold.slot)
+
+    @property
+    def causes(self):
+        """The causes still held from the record alone; a discharged hold still needs its launch, read beside it."""
+        return {hold.cause for hold in self.holds.values() if not self.discharged(hold)}
+
+    @property
+    def unknown(self):
+        return bool(self.causes)
+
+    def expiry_spans(self):
+        """Each discharged hold's enqueue, from its enqueue to its consuming turn's end, for the launch proof."""
+        return list({id(hold.slot): hold.slot for hold in self.holds.values() if self.discharged(hold)}.values())
 
     def hold_details(self, *, stopped, also=()):
         causes = self.causes - {'stopped'} | set(also)
@@ -559,14 +773,14 @@ class TaskNoticeQueue:
                 or not BashAbsorption.root(row, self.session)
                 or row.get('parentUuid') != pending.previous_end[0] or pending.at < pending.previous_end[1]
                 or not native_task_id(prompt) or not native_task_id(uuid) or uuid == row['parentUuid']):
-            self.hold('monitor-callback-turn-unproved')
+            self.hold('monitor-callback-turn-unproved', pending)
             return False
         start = self.background.monitor_owner(pending.notice.task, pending.notice.call)
         if start is not None and start.call in self.background.monitor_lineage:
             self.hold(UNPROVED_MONITOR_LAUNCH)  # its Monitor was called before a resume
             return False
         if (start is None or start.prompt == prompt or not start.acknowledged_at <= pending.previous_end[1]):
-            self.hold('monitor-callback-owner-unproved')
+            self.hold('monitor-callback-owner-unproved', pending)
             return False
         self.callback = FailedBashCallback(pending, prompt, uuid, at, owner=start)
         return True
@@ -577,11 +791,11 @@ class TaskNoticeQueue:
                 or not BashAbsorption.root(row, self.session)
                 or row.get('parentUuid') != pending.previous_end[0] or pending.at < pending.previous_end[1]
                 or not native_task_id(prompt) or not native_task_id(uuid) or uuid == row['parentUuid']):
-            self.hold('task-callback-turn-unproved')
+            self.hold('task-callback-turn-unproved', pending)
             return False
         task = self.background.failed_notice_task(pending)
         if pending.notice.call in self.earlier_calls or task is None or task.timeout_ack.prompt == prompt:
-            self.hold('failed-bash-acknowledgement-unproved')
+            self.hold('failed-bash-acknowledgement-unproved', pending)
             return False
         self.callback = FailedBashCallback(pending, prompt, uuid, at)
         return True
@@ -709,7 +923,7 @@ class TaskNoticeQueue:
                 watch = False
                 if notice.kind == 'bash':
                     if notice.call in self.earlier_calls or not self.background.complete_dequeued_notice(pending):
-                        self._unknown('dequeued-bash-owner-unproved')
+                        self._unknown('dequeued-bash-owner-unproved', pending)
                     else:
                         origin = self.background.tasks[notice.call].watch
                         watch = (origin is not None and origin.exact_acknowledgement
@@ -724,9 +938,12 @@ class TaskNoticeQueue:
                 # Not the adjacent measured callback of a pending event: a delayed or absorbed form stays held.
                 if pending is not None:
                     self._unknown('monitor-carrier-unmatched')
-                self.hold('monitor-callback-unmeasured')
-            else:
+                self.hold('monitor-callback-unmeasured', text=entry['message']['content'])
+            elif pending is not None:
                 self._unknown('recorded-carrier-unmatched')
+            else:
+                content = entry.get('message', {}).get('content') if isinstance(entry.get('message'), dict) else None
+                self.hold('recorded-carrier-unmatched', text=content)
             return True, None
         if kind in ('user', 'assistant') or entry.get('subtype') == 'compact_boundary':
             # Only the measured assistant chain can carry a notice through a turn already in progress.
@@ -754,13 +971,13 @@ class TaskNoticeQueue:
         if (operation == 'enqueue' and fresh and queue_empty and self.previous_end is not None
                 and own and dated_row(at, entry) is not None and set(entry) == keys | {'content'}
                 and (notice := queued_monitor_event(text)) is not None):
-            self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end)
+            self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end, slot=self.ledger.current)
             return True, None
         if operation == 'enqueue' and (notice := queued_task_notice(text)) is not None:
             if notice.kind != 'failed-bash' or self.previous_end is not None:
                 if own and dated_row(at, entry) is not None and set(entry) == keys | {'content'} and pending is None:
                     self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end,
-                                                 assistant_parent=self.assistant_parent)
+                                                 assistant_parent=self.assistant_parent, slot=self.ledger.current)
                 else:
                     self._unknown('enqueue-unproved')
                 return True, None
@@ -1202,6 +1419,14 @@ class BackgroundBash:
                 or task in self.task_calls or task in self.monitor_tasks):
             return None
         return start
+
+    def held_notice(self, text):
+        """A notice the queue could not take: a tracked Bash task it names by either identity stays unknown, as an
+        unparsed notice leaves it, even once the notice's own consumption is proved."""
+        for identity in identities(text):
+            target = identity if identity in self.tasks else self.task_calls.get(identity)
+            if target is not None and self.tasks[target].phase != 'ended':
+                self.invalidate(self.tasks[target], 'held-task-notification')
 
     def delivered_to_child(self, notice, at, compacted_at):
         # Only the child projection can bind a delivered_to_agent carrier to its own Bash start.

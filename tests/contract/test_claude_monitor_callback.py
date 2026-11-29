@@ -267,9 +267,17 @@ def test_the_callback_needs_its_queue_position_and_both_durations(tmp_path, faul
     record = seat_record(tmp_path, start + rows)
     launch(record, -1)
     state, _, receipts = agree(tmp_path, record, start + rows, (-1,))
+    if fault in CONSUMED:
+        # Not the Monitor's measured callback, but its queue item was consumed at the exact head by its one carrier,
+        # whose own turn ended: the per-enqueue hold is discharged. The event names no outcome.
+        assert state.queue_error is None and state.pending_tools == () and not receipts.skipped
+        return
     assert state.pending_tools is None and receipts.skipped
     expected = LAUNCH if fault == 'resume-in-callback' else UNRESOLVED
     assert state.queue_error == expected and reasons(receipts) == [expected]
+
+
+CONSUMED = ('unrelated-previous', 'no-previous-end', 'zero-previous', 'late-dequeue')
 
 
 def test_independent_queued_input_is_kept(tmp_path):

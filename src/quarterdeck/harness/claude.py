@@ -605,7 +605,7 @@ class _ClaudeInputs(Inputs):
         super().__init__()
         self.remote_events: dict[int, bool] = {}  # line -> whether the event reports undated person input
         self.queue_holds: tuple[str, ...] = ()
-        self.monitor = None  # (named launch hold, open callback, evidence spans, causes) when only Monitor waits
+        self.monitor = None  # (launch hold, open callback, evidence and expiry spans, causes) when only Monitor waits
 
     def diagnostics(self):
         result = super().diagnostics()
@@ -643,6 +643,8 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
             continue  # a partially appended row cannot finish a join
         kind = row.get('type')
         at = when(row.get('timestamp'))
+        if complete:
+            task_queue.ledger.observe(row, at)  # every complete row, before any reader takes it
         if task_queue.callback is not None:
             task_queue.advance_callback(row, at, complete=complete,
                                         metadata=row.get('sessionId') == record.stem and data_flow_metadata(row)
@@ -766,7 +768,7 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
     if not other and not owner_failed and task_queue.monitor_only():
         # Settled by the launch evidence beside the record, which this cached reading does not hold: see inputs().
         found.monitor = (UNPROVED_MONITOR_LAUNCH in task_queue.causes, task_queue.callback is not None,
-                         tuple(task_queue.monitor_evidence()),
+                         tuple(task_queue.monitor_evidence()), tuple(task_queue.expiry_spans()),
                          tuple(task_queue.hold_details(stopped=False)))
     elif (task_queue.pending is not None or task_queue.callback is not None or task_queue.unknown or other
           or owner_failed):
@@ -781,14 +783,18 @@ def inputs(record: Path) -> list[Input]:
     """The receipts, with any Monitor callback's launch proof read fresh from the saved launch beside the record."""
     found = recorded_inputs(record)
     if found.monitor is not None:
-        named, active, spans, causes = found.monitor
-        held = launch_window_held(spans, monitor_launch_scope(record) if spans else None)
-        if named or held:
+        named, active, spans, expired, causes = found.monitor
+        scope = monitor_launch_scope(record) if spans or expired else None
+        expired_held, held = launch_window_held(expired, scope), launch_window_held(spans, scope)
+        if expired_held:  # a discharged hold whose enqueue and end are not in one launch
+            found.skip(0, 'queue-operation', 'task notification queue unresolved')
+        elif named or held:
             found.skip(0, 'queue-operation', UNPROVED_MONITOR_LAUNCH)
         elif active:
             found.skip(0, 'queue-operation', 'task notification queue unresolved')
-        if named or held or active:
-            also = {*causes, *((UNPROVED_MONITOR_LAUNCH,) if held else ())}
+        if expired_held or named or held or active:
+            also = {*causes, *((UNPROVED_MONITOR_LAUNCH,) if held else ()),
+                    *(('consumption-launch-unproved',) if expired_held else ())}
             found.queue_holds = _hold_lines((('task queue', sorted(also)),))
     return found
 
@@ -1165,6 +1171,13 @@ class _Reader(JsonLinesReader):
                                              for slot in self.queue_slots):
             state = replace(state, queue_error='unknown queue operation')
         monitor_held, owner_failed = self.monitor_proof()
+        expiry = self.task_queue.expiry_spans()
+        expiry_held = launch_window_held(
+            expiry, monitor_launch_scope(self.record) if expiry else None)  # a discharged hold outside one launch
+        proof_causes = ((UNPROVED_MONITOR_LAUNCH,) if monitor_held else ()) + (
+            ('monitor-callback-owner-unproved',) if owner_failed else ()) + (
+            ('consumption-launch-unproved',) if expiry_held else ())
+        owner_failed = owner_failed or expiry_held
         if self.unproved_turns:
             state = replace(state, completed_turns=tuple(turn for turn in state.completed_turns
                                                          if turn.index not in self.unproved_turns))
@@ -1186,11 +1199,9 @@ class _Reader(JsonLinesReader):
             state = replace(state, failure=self.orphan_auth)
         absorbed = None if self.unterminated is not None else self.watch_completion.absorbed_watch()
         held = MIXED_REMOTE_INPUT if self.mixed_remote else None
-        monitor_causes = ((UNPROVED_MONITOR_LAUNCH,) if monitor_held else ()) + (
-            ('monitor-callback-owner-unproved',) if owner_failed else ())
         queue_holds = (_queue_hold_details(self.task_queue, self.bash_relaunch, self.watch_completion,
                                           stopped=stopped, boundary=boundary, settled_calls=settled_calls,
-                                          also=monitor_causes)
+                                          also=proof_causes)
                        if stopped or other_queue else ())
         if self.extra_usage or absorbed is not None or held is not None or queue_holds:
             return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
@@ -1221,6 +1232,8 @@ class _Reader(JsonLinesReader):
             return
         kind = entry.get("type")
         at = when(entry.get('timestamp'))
+        if entry is not self.unterminated:
+            self.task_queue.ledger.observe(entry, at)  # every complete row, before any reader takes it
         duration = kind == 'system' and entry.get('subtype') == 'turn_duration'
         callback_end = False
         if self.task_queue.callback is not None:
