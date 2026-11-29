@@ -94,6 +94,17 @@ def tender_for(folder: Path, name: str) -> shipmod.Ship:
     return tender
 
 
+def declared_tender(ship: shipmod.Ship) -> shipmod.Ship | None:
+    """Prove a declared tender when using the relation, leaving an unproved ship independent."""
+    name = getattr(ship, 'tended_by', None)
+    if name is None:
+        return None
+    try:
+        return tender_for(ship.folder, name)
+    except (ShipError, OSError, ValueError, TypeError, RuntimeError):
+        return None
+
+
 def tended_ships(tender: shipmod.Ship) -> dict[str, shipmod.Ship]:
     """Current direct declarations under project/ships that name this tender, by fleet address."""
     project = project_of(tender)

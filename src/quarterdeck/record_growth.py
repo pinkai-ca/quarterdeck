@@ -7,7 +7,7 @@ from pathlib import Path
 import stat
 import time
 
-from . import compaction_alert, durable, human_wake, post, seat_files
+from . import alarms, compaction_alert, durable, human_wake, post, seat_files
 from .harness import record_file
 from .ship import ShipError
 
@@ -85,20 +85,19 @@ def _save(path, data):
     durable.replace_file(path, json.dumps(data, sort_keys=True) + '\n')
 
 
-def _publish(service, path, data, recipient):
+def _publish(service, path, data, recipients):
     message = post.Message.from_json(data['report'])
-    if (message.kind != 'report' or message.sender != post.SHIP or message.re is not None
-            or message.to != recipient):
+    if not alarms.report_from_ship(service.runtime, message) or message.to not in recipients:
         raise ShipError('record growth report intent unsupported')
-    with post.admission(service.runtime, recipient), post.fixed_report(service.store, message):
+    with post.admission(service.runtime, message.to), post.fixed_report(service.store, message):
         compaction_alert.publish(service.runtime, data['report'])
     data['published'] = True
     _save(path, data)
 
 
-def _finish(service, seat, path, data, recipient, launch):
+def _finish(service, seat, path, data, recipients, launch):
     if not data['published']:
-        _publish(service, path, data, recipient)
+        _publish(service, path, data, recipients)
     if launch is None or data['crew_accepted']:
         return
     message = post.Message.from_json(data['report'])
@@ -124,8 +123,9 @@ def _forecast(size, bound, first, last, now):
 def observe(service, seat, now):
     human = seat.session.human
     role = 'desk' if human else 'systems'
-    recipient = next((spec.name for spec in service.ship.seats.values() if spec.role == role), None)
-    if recipient is None:
+    declared = [spec.name for spec in service.ship.seats.values() if spec.role == role]
+    recipients = declared[:1] if human else alarms.systems(service, dormant=True)[:1]
+    if not recipients:
         return
     launch = None if human else seat.launched()
     observation = getattr(getattr(service, 'ledger', None), 'projection_usage', None)
@@ -144,7 +144,8 @@ def observe(service, seat, now):
             _save(path, data)
             return
     if data['report'] is not None:  # the same immutable report survives a service restart or interrupted post
-        _finish(service, seat, path, data, recipient, launch)
+        allowed = recipients if human else declared + alarms.tender_systems(service.ship)
+        _finish(service, seat, path, data, allowed, launch)
         return
     first, last = data['first'], data['last']
     forecast = _forecast(size, bound, first, last, now)
@@ -177,9 +178,9 @@ def observe(service, seat, now):
         body += '\nAsk the Admiral for his yes before starting it fresh at a natural break.'
     else:
         body += '\nAllow time for the crew handoff and a fresh start at a natural break.'
-    data['report'] = service.store.prepare('report', post.SHIP, recipient, body).to_json()
+    data['report'] = service.store.prepare('report', post.SHIP, recipients[0], body).to_json()
     _save(path, data)
-    _finish(service, seat, path, data, recipient, launch)
+    _finish(service, seat, path, data, recipients, launch)
 
 
 def notify(service):

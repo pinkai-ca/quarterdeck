@@ -68,7 +68,7 @@ def load(runtime, name, channel):
             raise ValueError('alarm publication identities invalid')
         for intent in data['reports']:
             message = compaction.decode(intent)
-            if message.kind != 'report' or message.sender != post.SHIP or message.re is not None:
+            if not report_from_ship(runtime, message):
                 raise ValueError('alarm report identity invalid')
     except (ValueError, TypeError, ShipError) as error:
         raise JournalError('alarm evidence invalid; reports held') from error
@@ -84,10 +84,43 @@ def save(runtime, name, channel, data):
     durable.replace_file(target, text)
 
 
-def systems(service, name, *, ship=None):
+def tender_systems(ship):
+    """The tender's declared systems addresses. Fleet post takes care of waiting seats."""
+    from .fleet import declared_tender
+    tender = declared_tender(ship)
+    if tender is None:
+        return []
+    return [f'{spec.name}@{tender.folder.name}' for spec in tender.seats.values() if spec.role == 'systems']
+
+
+def systems(service, name=None, *, ship=None, dormant=False):
     ship = service.ship if ship is None else ship
-    return [spec.name for spec in ship.seats.values()
-            if spec.role == 'systems' and spec.name != name and service._up(spec.name)]
+    declared = [spec.name for spec in ship.seats.values() if spec.role == 'systems' and spec.name != name]
+    is_up = getattr(service, '_up', lambda _: False)
+    local = [seat for seat in declared if is_up(seat)]
+    return local or tender_systems(ship) or (declared if dormant else [])
+
+
+def report_from_ship(runtime, message):
+    """Recognize the local or qualified wire form of one standalone service report."""
+    if message.kind != 'report' or message.re is not None or not isinstance(message.to, str):
+        return False
+    from .fleet_post import wire_parties
+    try:
+        return (message.sender, message.to) == wire_parties(runtime, post.SHIP, message.to)
+    except ShipError:
+        return False
+
+
+def route_words(data, runtime):
+    """Name only qualified reports already filed by this ship."""
+    store = post.Store(runtime)
+    destinations = set()
+    for intent in data['reports']:
+        message = compaction.decode(intent)
+        if '@' in message.to and post_dir.exists(store.dir / f'{message.id}.json'):
+            destinations.add(message.to)
+    return f'notice filed to {", ".join(sorted(destinations))}' if destinations else 'no systems seat up'
 
 
 def recipients(service, name, human, *, elapsed=0, taken=False, ship=None, up=None, desk_now=False):
@@ -100,7 +133,7 @@ def recipients(service, name, human, *, elapsed=0, taken=False, ship=None, up=No
             if human or desk_now or elapsed >= ESCALATE_SECONDS and not taken else up)
 
 
-def taking(service, reports, *, ship=None):
+def taking(service, reports, *, ship=None, relays=()):
     """Only routing metadata: a systems sender anywhere below an alarm report.
 
     An acknowledgment takes the alarm without closing a human's order. Other
@@ -109,7 +142,7 @@ def taking(service, reports, *, ship=None):
     ship = service.ship if ship is None else ship
     if not hasattr(ship, 'seats'):
         return None  # a callback-only view supplies no role evidence for taking
-    senders = {spec.name for spec in ship.seats.values() if spec.role == 'systems'}
+    senders = {spec.name for spec in ship.seats.values() if spec.role == 'systems'} | set(relays)
     store = service.store if isinstance(service.store, post.Store) else post.Store(ship.runtime)
     pending = [compaction.decode(intent) for intent in reports]
     visited = {message.id for message in pending}
@@ -127,6 +160,13 @@ def taking(service, reports, *, ship=None):
 REPORT_ID = re.compile(r'rep-[A-Za-z0-9-]{1,80}')  # a report's plain name; an existing one is only compared
 
 
+def _report_id(message):
+    if '@' not in message.sender:
+        return REPORT_ID.fullmatch(message.id)
+    return re.fullmatch(rf'rep-\d{{8}}-\d{{4}}-{re.escape(message.sender)}-[a-f0-9]{{{2 * post.SHORT_ID_BYTES}}}',
+                        message.id)
+
+
 def _rebuilt(service, runtime, name, channel, prior, intent, current, allowed, accepts=None) -> str | None:
     """The report to publish for a saved one: rebuilt by the service, or None when refused (logged once).
 
@@ -138,10 +178,9 @@ def _rebuilt(service, runtime, name, channel, prior, intent, current, allowed, a
     message = compaction.decode(intent)
     if post_dir.exists(post.Store(runtime).dir / f'{message.id}.json'):
         return intent  # filed before: the store's own bytes decide, and nothing new is filed
-    reason = ('not a plain report from ship' if (message.kind != 'report' or message.sender != post.SHIP
-                                                 or message.re is not None or message.subject is not None
+    reason = ('not a plain report from ship' if (not report_from_ship(runtime, message) or message.subject is not None
                                                  or message.due is not None or message.speed is not None
-                                                 or REPORT_ID.fullmatch(message.id) is None) else
+                                                 or not _report_id(message)) else
               f'recipient {message.to!r} is not one the ship file names for alarms' if message.to not in allowed else
               None)
     if reason is not None:
@@ -155,7 +194,7 @@ def _rebuilt(service, runtime, name, channel, prior, intent, current, allowed, a
     if message.body == current or (accepts is not None and accepts(message.body)):
         return intent  # the very words the service builds for this standing reading
     stamp = message.at if abs((now() - message.at).total_seconds()) < 86400 else now()
-    rebuilt = post.Message(message.id, 'report', post.SHIP, message.to, stamp, current).to_json()
+    rebuilt = post.Message(message.id, 'report', message.sender, message.to, stamp, current).to_json()
     if rebuilt != intent:
         prior['reports'][prior['reports'].index(intent)] = rebuilt
         save(runtime, name, channel, prior)  # the service's own bytes, saved before they are filed
@@ -191,8 +230,12 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
     # the ship file names for alarms (a systems seat or the desk, or the caller's own list). Anything else is
     # refused, logged once, and never published.
     current = (body() if callable(body) else body) if key is not UNKNOWN and key is not None else None
-    allowed = set(initial or ()) | {spec.name for spec in getattr(ship, 'seats', {}).values()
-                                     if spec.role in ('systems', 'desk') and spec.name != name}
+    declared = getattr(ship, 'seats', {})
+    relays = tender_systems(ship)
+    systems_names = {spec.name for spec in declared.values() if spec.role == 'systems' and spec.name != name}
+    systems_names.update(relays)
+    allowed = {recipient for recipient in initial or () if '@' not in recipient} | systems_names | {
+        spec.name for spec in declared.values() if spec.role == 'desk' and spec.name != name}
     # Recover initial reports through the existing sink while their reading stands: across a changed or cleared
     # reading the old words are only in the file, which its seat's jail can write, so they are not published.
     # Timed desk escalation is deliberately excluded from this recovery.
@@ -223,7 +266,7 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
     if human is not None:
         prior['human'] = human
     if key is not None and not prior['taken'] and prior['reports']:
-        prior['taken'] = taking(service, prior['reports'], ship=ship)
+        prior['taken'] = taking(service, prior['reports'], ship=ship, relays=relays)
     elapsed = (observed - datetime.fromisoformat(prior['first_at'])).total_seconds() if key is not None else 0
     # Some notification views supply only an explicit recipient callback, with
     # no session metadata. Keep that port authoritative rather than inventing
@@ -234,9 +277,7 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
         eligible = list(initial)
         # The existing callback also supports views without a role declaration;
         # their supplied audience stays authoritative, with no invented roles.
-        declared = getattr(ship, 'seats', {})
-        up = [recipient for recipient in initial
-              if recipient in {spec.name for spec in declared.values() if spec.role == 'systems'}]
+        up = [recipient for recipient in initial if recipient in systems_names]
         if up and elapsed >= ESCALATE_SECONDS and not prior['taken']:
             eligible += [spec.name for spec in declared.values()
                          if spec.role == 'desk' and spec.name != name and spec.name not in eligible]

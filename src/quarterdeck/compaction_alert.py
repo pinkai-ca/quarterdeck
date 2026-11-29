@@ -27,6 +27,7 @@ def path(runtime, name):
 
 
 def load(runtime, name):
+    from . import alarms
     try:
         data = json.loads(path(runtime, name).read_text())
     except FileNotFoundError:
@@ -48,7 +49,7 @@ def load(runtime, name):
         if not isinstance(intent, str):
             raise ShipError('manual fresh alert intent invalid; reports held')
         message = compaction.decode(intent)
-        if (message.kind != 'report' or message.sender != post.SHIP
+        if (not alarms.report_from_ship(runtime, message)
                 or message.to == name and not data.get('human')):
             raise ShipError('manual fresh alert recipient invalid; reports held')
     return data
@@ -110,7 +111,8 @@ def publish(runtime, intent):
     if not target.exists():
         # The caller owns sorted subject/recipient admission. A newly published
         # alarm is ordinary incoming work for its recipient; recovery is not.
-        compaction.admitting(runtime, message)
+        if '@' not in message.to:
+            compaction.admitting(runtime, message)
         sink = post.report_sink(message, post.Store(runtime))
         with post.fixed_report(sink, message):
             sink.new(message.kind, message.sender, message.to, message.body)
@@ -166,6 +168,7 @@ def _kind(error: BaseException) -> str:
 
 def unrouted(ship, selected):
     """Named fallback alarms from journals, without probing native records or screens."""
+    from .alarms import route_words
     up_systems = {seat.name for seat in selected
                   if seat.spec.role == 'systems' and seat.is_up}
     lines = []
@@ -175,7 +178,8 @@ def unrouted(ship, selected):
         # An unreadable journal says so, by its seat and the kind of its error, never its content: the cause is
         # the journal, not the routing. 'No systems seat up' stays for a readable alert with nobody to take it.
         try:
-            key = load(ship.runtime, seat.name)['key']
+            alarm = load(ship.runtime, seat.name)
+            key = alarm['key']
         except (OSError, ShipError) as error:
             lines.append(f'{seat.name}: manual fresh alert journal could not be read ({_kind(error)})')
             continue
@@ -188,7 +192,7 @@ def unrouted(ship, selected):
             if (key and data and seat.spec.fresh_after_compactions
                     and key['generation'] == data['generation'] and key['source'] == data['source']
                     and key['reading'] == compaction.status(seat, alerts_only=True)):
-                lines.append(f'{seat.name}: {key["reading"]}; no systems seat up')
+                lines.append(f'{seat.name}: {key["reading"]}; {route_words(alarm, ship.runtime)}')
         except (OSError, ShipError) as error:
             lines.append(f'{seat.name}: manual fresh alert unknown ({_kind(error)}); no systems seat up')
     return lines

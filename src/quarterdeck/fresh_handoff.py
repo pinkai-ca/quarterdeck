@@ -420,7 +420,7 @@ def tick(service, seat):
                 save(runtime, name, data)  # claim under the same admission used by input delivery and post
         if refusal is not None:
             reason = f'return to {pool} held: {refusal}' if returning else f'staged pool move held. {refusal}'
-            systems = [spec.name for spec in seat.ship.seats.values() if spec.role == 'systems' and spec.name != name]
+            systems = alarms.systems(service, name, ship=seat.ship, dormant=True)
             alarms.notify(service, name, None, [order.id, pool, refusal], f'{name}: {reason}',
                           channel='staged-move', up=systems)
             raise ShipError(reason)  # the service's seat guard publishes the named hold

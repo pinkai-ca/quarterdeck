@@ -848,21 +848,21 @@ def _run(ship, store, *, worklist=None):
     return sorted(set(errors))
 
 
-def waiting(ship, store=None):
+def waiting(ship, store=None, *, reports=None):
     """Read-only outbound state, including messages not offered yet by a down sender."""
     if not (ship.runtime / 'post' / 'outbound').exists():
         return []
     from . import post
     store = store or post.Store(ship.runtime)
-    fleet, pending = peers(ship), {}
+    fleet, pending, latest_reports = peers(ship), {}, {}
     # Only what export's worklist keeps can have an offer: an imported message, a report not proved local, '@' in the
     # sender or the addressee, a declared or recorded forward. Every other local message is skipped unread, so a
     # store's size costs the status line nothing. Uncertainty keeps a message, as export keeps it.
     worklist, candidates = ExportWorklist(), []
-    with _LocalReports(ship) as reports:
+    with _LocalReports(ship) as local_reports:
         for message in store.all():
             try:
-                keep = worklist.retained(ship, message, provenance(ship.runtime, message.id), reports)
+                keep = worklist.retained(ship, message, provenance(ship.runtime, message.id), local_reports)
             except (OSError, ValueError, KeyError, TypeError, ShipError):
                 keep = True
             if keep:
@@ -875,26 +875,38 @@ def waiting(ship, store=None):
             if here != ship.folder.name or seat not in getattr(ship, 'forward', {}):
                 continue
         for target in destinations(ship, store, message):
+            outcome = 'queued'
             try:
                 path = ship.runtime / 'post' / 'outbound' / target / (message.id + '.json')
                 value, _ = _offer(ship, target, path)
                 done = target in fleet and fetched(ship, fleet[target], value)
+                if done:
+                    outcome = 'fetched by destination ship'
             except Settled:
                 done = True  # fetched, refused there, and its notice back here: not waiting
+                outcome = 'settled'
             except (OSError, ValueError, KeyError, TypeError, ShipError):
                 done = False
+            label = f'post to {target}'
+            if (message.sender == post.SHIP and message.kind == 'report' and message.re is None
+                    and address(message.to, ship.folder.name)[1] == target):
+                label = f'ship report to {message.to}'
+                if reports is not None and (label not in latest_reports or latest_reports[label][0] < message.at):
+                    latest_reports[label] = (message.at, outcome)
             if not done:
-                pending.setdefault(target, []).append(message)
-    return [f'post to {name}: {len(messages)} waiting to be fetched, oldest '
+                pending.setdefault(label, []).append(message)
+    if reports is not None:
+        reports.extend(f'{label}: {outcome}' for label, (_, outcome) in sorted(latest_reports.items()))
+    return [f'{label}: {len(messages)} waiting to be fetched, oldest '
             f'{max(0, int(max((post.now() - m.at).total_seconds() for m in messages) // 60))}m'
-            for name, messages in sorted(pending.items())]
+            for label, messages in sorted(pending.items())]
 
 
-def status(ship, store=None):
+def status(ship, store=None, *, reports=None):
     if not (ship.runtime / 'post' / 'outbound').exists():
         return []
     try:
-        lines = waiting(ship, store)
+        lines = waiting(ship, store, reports=reports)
         try:
             lines += json.loads(stable_bytes(ship.runtime / 'post' / 'transport-holds.json'))
         except FileNotFoundError:

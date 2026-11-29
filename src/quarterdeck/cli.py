@@ -1074,22 +1074,26 @@ def cmd_status(args: argparse.Namespace) -> Reading:
             raise ShipError('public status unavailable')
         return Reading(reading, lambda data: '')
     ship = load_ship(args)
+    from .presentation import fleet_reading
+    fleet = fleet_reading(ship)
     if args.line:
         warning = copy_state.select(ship.folder, mode=ship.code, mode_known=True).warning
         from .headlines import note
-        from .presentation import collected_line
+        from .presentation import collected_line, fleet_groups
         notes = (note(warning, 'copy warning'),) if warning else ()
+        extra = fleet_groups(fleet)
         publication_age = None
         if not getattr(args, 'json', False):
             from .presentation import published_reading
-            line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh, notes=notes)
+            line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh,
+                                                      notes=notes, extra=extra)
             if line is not None:
                 return Reading(dict(line=line, copy_warning=warning), lambda d: d['line'])
         try:
             facts = watch.facts(ship, Tmux.for_ship(ship))
-            if warning:
-                return Reading({**output.value(facts), 'copy_warning': warning},
-                               lambda _: collected_line(facts, publication_age, notes=notes))
+            if warning or fleet:
+                return Reading({**output.value(facts), **fleet, **({'copy_warning': warning} if warning else {})},
+                               lambda _: collected_line(facts, publication_age, notes=notes, extra=extra))
             return Reading(facts, lambda f: collected_line(f, publication_age))
         except sqlite3.DatabaseError as error:
             from .ledger_recovery import malformed
@@ -1098,31 +1102,33 @@ def cmd_status(args: argparse.Namespace) -> Reading:
             state = watch.service_state(ship.runtime)
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
             reason = 'ledger malformed; stop the service, then qd ledger --recover'
-            return Reading(dict(service=state, facts=None, error=reason),
-                           lambda _: collected_line(lead + ' · ' + reason, publication_age, notes=notes))
+            return Reading(dict(service=state, facts=None, error=reason, **fleet),
+                           lambda _: collected_line(lead + ' · ' + reason, publication_age, notes=notes, extra=extra))
         except (OSError, ValueError, TypeError, KeyError):
             state = watch.service_state(ship.runtime)
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
-            return Reading(dict(service=state, facts=None, error='status evidence unavailable', copy_warning=warning),
+            return Reading(dict(service=state, facts=None, error='status evidence unavailable',
+                                copy_warning=warning, **fleet),
                            lambda _: collected_line(lead + ' · status unknown: evidence unavailable',
-                                                   publication_age, notes=notes))
+                                                   publication_age, notes=notes, extra=extra))
     if getattr(args, 'json', False):
         from . import status_snapshot
         import time
         # A jail cannot reach the real status folder; its served reading is absent.
         # An unwritable demand destination also keeps the independent reader.
         if status_snapshot.request(ship) and (served := status_snapshot.served(ship)) is not None:
-            return Reading(served, watch.render_table)
+            return Reading({**served, **fleet}, watch.render_table)
         wall = time.time_ns()
         reading = watch.status_reading(ship, Tmux.for_ship(ship))
-        return Reading(status_snapshot.labelled(reading, 'cold', wall), watch.render_table)
-    return Reading(watch.status_reading(ship, Tmux.for_ship(ship)), watch.render_table)
+        return Reading({**status_snapshot.labelled(reading, 'cold', wall), **fleet}, watch.render_table)
+    return Reading({**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet}, watch.render_table)
 
 
 def cmd_watch(args: argparse.Namespace) -> Reading | str:
     ship = load_ship(args)
     if not args.seat:
-        return Reading(watch.status_reading(ship, Tmux.for_ship(ship)), watch.render_table)
+        from .presentation import fleet_reading
+        return Reading({**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet_reading(ship)}, watch.render_table)
     seat = seatmod.read_seat(ship, ship.seat(args.seat), Tmux.for_ship(ship))
     if args.save_screen:
         if isinstance(seat, seatmod.UnresolvedSeat):

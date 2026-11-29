@@ -12,6 +12,7 @@ from . import headlines
 from .procstat import EXITED
 
 NAME = 'status-line.json'
+MAX_BYTES = 65536
 MAX_AGE_NS = 3_000_000_000  # covers long actor duties; independent owner checks still run on every job
 CLOCK_SKEW_NS = 50_000_000
 
@@ -46,22 +47,22 @@ def fresh(wall, monotonic):
     return 0 <= wall_age <= MAX_AGE_NS and 0 <= age <= MAX_AGE_NS and abs(wall_age - age) <= CLOCK_SKEW_NS
 
 
-def _render(data, *, lead=None, notes=()):
+def _render(data, *, lead=None, notes=(), extra=()):
     line = data['line']
-    if (lead is None and not notes and line.endswith(headlines.SEPARATOR + headlines.POINTER)
+    if (lead is None and not notes and not extra and line.endswith(headlines.SEPARATOR + headlines.POINTER)
             and headlines.columns(line) <= headlines.WIDTH):
         return line
     if data.get('headline') is not None:
         try:
             document = headlines.recover_document(data['headline'])
             if headlines.render(document) == line:
-                return headlines.render(document, lead=lead, notes=notes)
+                return headlines.render(document, lead=lead, notes=notes, extra=extra)
         except (ValueError, TypeError):
             pass  # an older or malformed layout still has its plain publication
-    return headlines.bound_text(line, lead=lead, notes=notes)
+    return headlines.bound_text(line, lead=lead, notes=notes, extra=extra)
 
 
-def cached_line(folder):
+def cached_line(folder, *, extra=()):
     """A fast presentation may never hide death, a busy owner or unverified freshness."""
     folder = Path(folder).expanduser().resolve()
     runtime = folder / 'runtime'
@@ -74,7 +75,7 @@ def cached_line(folder):
         return None  # the ordinary CLI performs the existing installed-copy handoff
     try:
         path = runtime / NAME
-        if path.stat().st_size > 65536:
+        if path.stat().st_size > MAX_BYTES:
             return None
         data = json.loads(path.read_text())
         line = data['line']
@@ -101,7 +102,7 @@ def cached_line(folder):
         if ('accounting' not in data or current == accounting_health.UNKNOWN
                 or data['accounting'] != current):
             return None  # derived text cannot outrank changed or unavailable accounting evidence
-        return _render(data) if fresh(data['wall'], data['monotonic']) else None
+        return _render(data, extra=extra) if fresh(data['wall'], data['monotonic']) else None
     except (OSError, ValueError, TypeError, KeyError, UnicodeError):
         return None
 
@@ -111,7 +112,7 @@ def published_line(folder):
     return published_reading(folder)[0]
 
 
-def published_reading(folder, *, status_refresh=None, notes=()):
+def published_reading(folder, *, status_refresh=None, notes=(), extra=()):
     """Return text and, when a publication expired, its age for the collector's lead.
 
     The lock/heartbeat are read independently even when the publication is old.
@@ -122,7 +123,7 @@ def published_reading(folder, *, status_refresh=None, notes=()):
     runtime = folder / 'runtime'
     if stop_barrier.status(runtime):
         return None, None
-    line = cached_line(folder) if not notes else None
+    line = cached_line(folder, extra=extra) if not notes else None
     if line is not None:
         return line, None
     lead = service_lead(runtime)
@@ -137,7 +138,7 @@ def published_reading(folder, *, status_refresh=None, notes=()):
     collect_ns = round(3 * status_refresh * 1_000_000_000)
     try:
         path = runtime / NAME
-        if path.stat().st_size > 65536:
+        if path.stat().st_size > MAX_BYTES:
             raise ValueError('publication too large')
         data = json.loads(path.read_text())
         line = data['line']
@@ -163,51 +164,141 @@ def published_reading(folder, *, status_refresh=None, notes=()):
                     and process_start(beat[0]) == data['process_start']
                     and data['ship'] == fingerprint(folder / 'ship.toml')
                     and data['framework'] == framework_stamp()):
-                return _render(data, notes=notes), None
+                return _render(data, notes=notes, extra=extra), None
         dated = f'published {age // 1_000_000_000}s ago'
         freshness = headlines.note(f'status stale: {dated}', 'status stale')
-        return _render(data, lead=lead, notes=(freshness, *notes)), None
+        return _render(data, lead=lead, notes=(freshness, *notes), extra=extra), None
     except (OSError, ValueError, TypeError, KeyError, UnicodeError):
         return None, None
 
 
-def collected_line(value, publication_age, *, notes=()):
+def collected_line(value, publication_age, *, notes=(), extra=()):
     """Keep fresh alerts, explicitly saying why the independent collector ran."""
     if publication_age is not None:
         age = f'publication {publication_age}s old'
         freshness = headlines.note(f'{age}, collected here', 'collected here')
         notes = (freshness, *notes)
     if isinstance(value, str):
-        return headlines.bound_text(value, notes=notes)
+        return headlines.bound_text(value, notes=notes, extra=extra)
     from .watch import Facts
     if isinstance(value, Facts):
-        return headlines.status_line(value, notes=notes)
-    return headlines.bound_text(value.line(), notes=notes)
+        return headlines.status_line(value, notes=notes, extra=extra)
+    return headlines.bound_text(value.line(), notes=notes, extra=extra)
 
 
-def publish(ship, tmux, framework, store, attempts, keep: list | None = None) -> bool:
+def _peer_publication(ship, beat):
+    """Read only the bounded alert publication of the current service owner."""
+    from .status_snapshot import _bounded_bytes
+
+    try:
+        raw = _bounded_bytes(ship.runtime / NAME, MAX_BYTES, flags=os.O_NOFOLLOW)
+        data = json.loads(raw) if raw is not None else {}
+        if (type(data['format']) is not int or data['format'] != 1
+                or type(data['written']) is not int
+                or not 0 <= time.time_ns() - data['written'] <= 3 * ship.status_refresh * 1_000_000_000
+                or type(data['pid']) is not int or beat is None or data['pid'] != beat[0]
+                or beat[1] < 0 or not data['process_start']
+                or data['process_start'] != process_start(beat[0])
+                or data['ship'] != fingerprint(ship.file)):
+            return None
+        line = data['line']  # an earlier copy published only the rendered line and (sometimes) its groups
+        if (not isinstance(line, str) or not line.isprintable() or not line.startswith('service ok · ')
+                or not line.endswith(headlines.SEPARATOR + headlines.POINTER)
+                or headlines.columns(line) > headlines.WIDTH):
+            return None
+        if 'alerts' in data:
+            alerts = data['alerts']
+            if isinstance(alerts, list) and all(isinstance(item, str) and item.isprintable() for item in alerts):
+                return alerts
+            return None
+        if data.get('headline') is not None:
+            document = headlines.recover_document(data['headline'])
+            if headlines.render(document) != line:
+                return None
+            return [item for group in (*document.immediate, *document.lower) if group.count
+                    for item in (group.details or (group.summary,))]
+        return [item for item in line.split(headlines.SEPARATOR)[1:-1] if item != '0 waiting']
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def _peer_reading(ship):
+    from .watch import service_state
+
+    runtime = ship.runtime
+    try:
+        health_paths = (servicectl.lock_path(runtime), servicectl.legacy_lock_path(runtime),
+                        servicectl.heartbeat_path(runtime), servicectl.pass_path(runtime))
+        if (runtime.resolve() != runtime or not runtime.is_dir()
+                or any(path.resolve() != path for path in health_paths)):
+            raise OSError('unavailable service evidence')
+        state = service_state(runtime)
+        if state == 'down':
+            return dict(service='service down', alerts=[])
+        alerts = _peer_publication(ship, servicectl.read_heartbeat(runtime))
+        return dict(service=f'service {state}', alerts=alerts if alerts is not None else ['alerts unavailable'])
+    except (OSError, RuntimeError):
+        return dict(service='service evidence unavailable', alerts=[])
+
+
+def fleet_reading(ship):
+    """Private presentation only. A peer's own publication never includes its peers."""
+    from . import fleet
+
+    reading = {}
+    if ship.tended_by is not None and fleet.declared_tender(ship) is None:
+        reading['tender_alert'] = f'tender {ship.tended_by} unproved'
+    try:
+        peers = fleet.tended_ships(ship)
+    except OSError:
+        peers = {}
+        reading['tended_ships_alert'] = 'tended ships unavailable'
+    if peers:
+        reading['tended_ships'] = {name: _peer_reading(peer) for name, peer in peers.items()}
+    return reading
+
+
+def fleet_groups(reading):
+    groups = []
+    if relation := reading.get('tender_alert'):
+        groups.append(headlines.note(relation, relation))
+    if unavailable := reading.get('tended_ships_alert'):
+        groups.append(headlines.note(unavailable, unavailable))
+    for name, peer in reading.get('tended_ships', {}).items():
+        if peer['service'] != 'service ok':
+            text = f'{name}: {peer["service"]}'
+            groups.append(headlines.note(text, text))
+        if alerts := peer['alerts']:
+            details = tuple(f'{name}: {alert}' for alert in alerts)
+            count = len(details)
+            summary = details[0] if alerts == ['alerts unavailable'] else f'{name}: {count} alerts'
+            groups.append(headlines.Group(details, summary, count))
+    return groups
+
+
+def publish(ship, tmux, framework, store, attempts, keep: list | None = None, *, line_only=False) -> bool:
     """A failed/refused collection cannot leave its prior healthy rendering available. ``keep``, a list, receives
     the full collection a post refresh reuses, when one was published."""
-    written, collection = publish_collected(ship, tmux, framework, store, attempts)
+    written, collection = publish_collected(ship, tmux, framework, store, attempts, line_only=line_only)
     if keep is not None and written is True and collection is not None:
         keep.append(collection)
     return written is True
 
 
-def publish_collected(ship, tmux, framework, store, attempts, *, kept=None, door_seats=frozenset()):
+def publish_collected(ship, tmux, framework, store, attempts, *, kept=None, door_seats=frozenset(), line_only=False):
     """As publish. Without ``kept``, a full collection: returns (written, the collection a post refresh reuses).
     With ``kept``, a post refresh over it (watch.refresh_post); (None, kept) when it declines and a full collection
     is owed, which leaves the rendering as it was."""
     written = False
     try:
-        written, collection = _publish(ship, tmux, framework, store, attempts, kept, door_seats)
+        written, collection = _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only)
         return written, collection
     finally:
         if written is False:
             (ship.runtime / NAME).unlink(missing_ok=True)
 
 
-def _publish(ship, tmux, framework, store, attempts, kept=None, door_seats=frozenset()):
+def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only):
     """Only the service writes this rendering, dating collection and publication separately."""
     from . import post, record_owner, ship as shipmod, status_snapshot, watch
     from .harness import reading_scope
@@ -216,15 +307,16 @@ def _publish(ship, tmux, framework, store, attempts, kept=None, door_seats=froze
     stamp = fingerprint(ship.file)
     whole_reading = None
     if kept is None:
-        status_snapshot.invalidate(ship.runtime)
+        if not line_only:
+            status_snapshot.invalidate(ship.runtime)
         current = shipmod.load(ship.folder)
-        observe_store = ((current.runtime / 'post' / 'store').absolute(),
-                         lambda: status_snapshot.post_generation(current.runtime))
+        observe_store = None if line_only else ((current.runtime / 'post' / 'store').absolute(),
+                                                lambda: status_snapshot.post_generation(current.runtime))
         keep = []
         with (post.reading_pass(store=store, attempts=attempts, observe_store=observe_store),
               reading_scope.reading_pass(), record_owner.reader_pass()):
             facts = watch.facts(current, tmux, store=store, attempts=attempts, keep=keep)
-            if isinstance(facts, watch.Facts):
+            if not line_only and isinstance(facts, watch.Facts):
                 whole_reading = watch.status_reading(current, tmux, store=store, collected=facts)
                 post_observation = post.store_observation(current.runtime)
         collection = keep[0] if keep else None  # none kept: the next post change collects in full
@@ -245,9 +337,15 @@ def _publish(ship, tmux, framework, store, attempts, kept=None, door_seats=froze
                 ledger_recovery=getattr(facts, 'ledger_recovery', []),
                 retirement=getattr(facts, 'retirement', None),
                 operational_notices=getattr(facts, 'operational_notices', []))
+    if headline is not None:
+        data['alerts'] = headlines.details(facts)
+    text = json.dumps(data, allow_nan=False) + '\n'
+    if len(text.encode('utf-8')) > MAX_BYTES and 'alerts' in data:
+        del data['alerts']  # the bounded headline remains usable on unusually crowded ships
+        text = json.dumps(data, allow_nan=False) + '\n'
     path = ship.runtime / NAME
     temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(data, allow_nan=False) + '\n')
+    temporary.write_text(text)
     os.replace(temporary, path)
     if whole_reading is not None:
         status_snapshot.publish(current, whole_reading, wall=wall, monotonic=monotonic,
@@ -286,14 +384,15 @@ def command_line(argv):
     if selected.warning or (selected.qd is not None
                             and Path(sys.executable).parent.resolve() != selected.qd.parent.resolve()):
         return None
-    line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh)
+    extra = fleet_groups(fleet_reading(ship))
+    line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh, extra=extra)
     if line is not None:
         return line
     from . import watch
     from .tmux import Tmux, TmuxError
 
     try:
-        return collected_line(watch.facts(ship, Tmux.for_ship(ship)), publication_age)
+        return collected_line(watch.facts(ship, Tmux.for_ship(ship)), publication_age, extra=extra)
     except (TmuxError, shipmod.ShipError):
         return None  # preserve the CLI's native failure exit and independent alarm
     except (OSError, ValueError, KeyError, TypeError):

@@ -514,15 +514,18 @@ class Service:
             sessions = [session.title for session in self.ship.sessions.values()]
             demand = self.tmux.clients_attached(sessions) if hasattr(self.tmux, 'clients_attached') else None
             profile = getattr(self, 'status_profile', None)  # an asked profile collects whether or not anyone watches
-            if demand is False and profile is None:
+            line_only = False
+            headless = demand is False and profile is None
+            if headless:
                 from . import status_snapshot
-                if not status_snapshot.requested(self.ship):
+                line_only = not status_snapshot.requested(self.ship)
+                if line_only and getattr(self.ship, 'tended_by', None) is None:
                     return
-                # Headless callers need the periodic whole reading only; post
-                # traffic does not start extra collections between its periods.
-                if (not reversed_clock and self.status_inputs is not None
-                        and now < getattr(self, 'status_refresh', 0.0)):
-                    return
+            whole_owed = not line_only and getattr(self, 'status_last_line_only', False)
+            # Headless readers use the periodic publication. A newly requested whole reading is due at once.
+            if (headless and not whole_owed and not reversed_clock and self.status_inputs is not None
+                    and now < getattr(self, 'status_refresh', 0.0)):
+                return
             files = service_status.inputs(self.ship)
             # The post's traffic (store, attempts, journals, drops) refreshes only the post facts, over the last full
             # collection; any other change collects in full, at most once every FULL_STATUS_INTERVAL; the periodic
@@ -534,7 +537,8 @@ class Service:
                                    else ((), files))
             last = getattr(self, 'status_inputs', None)
             # (A post refresh with no kept collection collects in full: publish_status falls back.)
-            forced = reversed_clock or files is None or last is None or now >= getattr(self, 'status_refresh', 0.0)
+            forced = (whole_owed or reversed_clock or files is None or last is None
+                      or now >= getattr(self, 'status_refresh', 0.0))
             other_due = last is not None and other_now != last[1] and now >= getattr(self, 'status_full_after', 0.0)
             post_changed = last is not None and (post_now != last[0] or accounting != last[2])
             if forced or other_due:
@@ -545,6 +549,7 @@ class Service:
                 return
             self.heartbeat()
             self.status_request, self.status_done = request, None
+            self.status_line_only = line_only
             with self.timings().measure('status' if request[0] == 'full' else 'status_post'):
                 if profile is not None and request[0] == 'full':
                     from . import status_profile
@@ -557,6 +562,7 @@ class Service:
             # collection renews the rendering. A post refresh keeps the other inputs owed as they were.
             finished = time.monotonic()
             if (self.status_done or request[0]) == 'full':
+                self.status_last_line_only = line_only
                 self.status_inputs = (post_now, other_now, accounting)
                 self.status_refresh = finished + self.ship.status_refresh
                 self.status_full_after = finished + FULL_STATUS_INTERVAL
@@ -575,6 +581,8 @@ class Service:
         if getattr(self, 'journal_reader', None) is None:
             self.journal_reader = pending_delivery.JournalReader()
         mode, door_seats = getattr(self, 'status_request', ('full', frozenset()))
+        line_only = getattr(self, 'status_line_only', False)
+        self.status_line_only = False
         self.status_request = ('full', frozenset())  # a request is used once; a direct call collects in full
         kept = getattr(self, 'status_kept', None)
         if getattr(self, 'status_readings', None) is None:
@@ -591,7 +599,7 @@ class Service:
                     return written
             keep = []
             written = presentation.publish(self.ship, self.tmux, self.status_framework, self.store, self.attempts,
-                                           keep)
+                                           keep, line_only=line_only)
             self.status_done = 'full'
             self.status_kept = keep[0] if keep else None
             return written
@@ -1145,9 +1153,9 @@ class Service:
             self.log('error', step='jail-sweep-alarm', seat=spec.name, error=repr(error))
 
     def systems_recipients(self, seat: Seat) -> list[str]:
-        """Every up systems seat, excluding the subject of its own alarm."""
-        return [spec.name for spec in self.ship.seats.values()
-                if spec.role == 'systems' and spec.name != seat.name and self._up(spec.name)]
+        """Prefer up local systems seats, with the proved tender as fallback."""
+        from . import alarms
+        return alarms.systems(self, seat.name)
 
     def model_differences(self) -> None:
         from . import model_mismatch, request_queue

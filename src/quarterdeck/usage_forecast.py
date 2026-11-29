@@ -178,6 +178,7 @@ def _legacy_window(body):
 
 def notify(service):
     """Save fixed report intents before publishing; retain deduplication until reset."""
+    from . import alarms, post_dir
     from .compaction_alert import publish
     runtime = service.ship.runtime
     target = runtime / 'pool-forecast-alerts.json'
@@ -201,14 +202,14 @@ def notify(service):
             raise ShipError('pool forecast alarm period unsupported')
         for intent in period['reports']:
             message = post.Message.from_json(intent)
-            if message.kind != 'report' or message.sender != post.SHIP or message.re is not None:
+            if not alarms.report_from_ship(runtime, message):
                 raise ShipError('pool forecast alarm intent unsupported')
             reserved.add(message.short)
             if window is None:
                 window = _legacy_window(message.body)
         known.append((period['pool'], window, reset))
     # Publish saved alarms even after the reading cleared or the service restarted.
-    recipients = sorted(spec.name for spec in service.ship.seats.values() if spec.role == 'systems')
+    recipients = sorted(alarms.systems(service, dormant=True))
     taken = None
     for forecast in readings(service.ship, now):
         # If a legacy row has no recoverable window, retain its original pool-wide deduplication.
@@ -229,12 +230,18 @@ def notify(service):
     text = json.dumps(journal, sort_keys=True) + '\n'
     if not target.exists() or target.read_text() != text:
         durable.replace_file(target, text)
+    relays = None
     for period in journal['periods']:
         for intent in period['reports']:
             message = post.Message.from_json(intent)
+            if '@' in message.to and not post_dir.exists(service.store.dir / f'{message.id}.json'):
+                if relays is None:
+                    relays = alarms.tender_systems(service.ship)
+                if message.to not in relays:
+                    continue
             with post.admission(runtime, message.to), post.fixed_report(service.store, message):
                 publish(runtime, intent)
-    # Expired identities can retire after their reports have reached the immutable store.
+    # Expired identities can retire once published or when their saved relay can no longer be proved.
     remaining = [period for period in journal['periods'] if parse(period['reset']) > now]
     if remaining != journal['periods']:
         durable.replace_file(target, json.dumps(dict(version=1, periods=remaining), sort_keys=True) + '\n')

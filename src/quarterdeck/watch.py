@@ -472,6 +472,15 @@ def render_table(data: dict) -> list[str]:
     rows += data.get('check_outcome_errors', [])
     if extra := [line for line in dict.fromkeys(alerts) if line not in rows]:
         rows.extend(['  operational alerts:', *(f'    {line}' for line in extra)])
+    for name, peer in data.get('tended_ships', {}).items():
+        rows.append(f'  {name}: {peer["service"]}')
+        rows.extend(f'    {alert}' for alert in peer['alerts'])
+    if relation := data.get('tender_alert'):
+        rows.append(f'  {relation}')
+    if unavailable := data.get('tended_ships_alert'):
+        rows.append(f'  {unavailable}')
+    reports = facts.get('fleet_reports', []) if isinstance(facts, dict) else getattr(facts, 'fleet_reports', [])
+    rows.extend(f'  {report}' for report in reports)
     rows.append(f"open orders: {len(data['open_orders'])}")
     for m in data["open_orders"]:
         rows.append(f"  {m.short} {m.sender} → {m.to} · {m.at.strftime('%m-%d %H:%M')}" + (f" · {m.subject}" if m.subject else ""))
@@ -667,6 +676,7 @@ class Facts:
     pane_obstructions: list[str] = field(default_factory=list)  # preserve named geometry diagnostics on overflow
     post_held: list[str] = field(default_factory=list)  # an error that stops the store listing, or a link at imports
     post_waits: list[str] = field(default_factory=list)
+    fleet_reports: list[str] = field(default_factory=list)  # transport evidence, detailed private status only
     pool_forecasts: list[str] = field(default_factory=list)
     pool_forecast_headlines: list[str] = field(default_factory=list)
     oldest_waiting_seat: str | None = None
@@ -1192,10 +1202,13 @@ def _post_fields(ship, store, attempts, post_held, records, latest, waiting, rea
     queued = [a for a in records if a.result == "queued" and latest.get(a.message) == 'queued']
     state = service_state(ship.runtime)
     resolved = {seat.name: seat for seat in reading.selected if not isinstance(seat, UnresolvedSeat)}
+    fleet_reports = []
+    post_waits = fleet_post.status(ship, store, reports=fleet_reports)
     return dict(
         service=state,
         accounting=accounting_reading(ship.runtime, state),  # said by the service's state, read with it
-        post_waits=fleet_post.status(ship, store) + post.filing_waits(ship.runtime) + post.drop_waits(ship.runtime),
+        post_waits=post_waits + post.filing_waits(ship.runtime) + post.drop_waits(ship.runtime),
+        fleet_reports=fleet_reports,
         waiting=len(waiting),
         oldest=int((now - oldest.at).total_seconds() // 60) if oldest else 0,
         oldest_waiting_seat=oldest.to if oldest else None,
@@ -1444,4 +1457,5 @@ def service_holds(runtime) -> list[str]:
 
 
 def line(ship: Ship, tmux: Tmux) -> str:
-    return facts(ship, tmux).line()
+    from .presentation import collected_line, fleet_groups, fleet_reading
+    return collected_line(facts(ship, tmux), None, extra=fleet_groups(fleet_reading(ship)))

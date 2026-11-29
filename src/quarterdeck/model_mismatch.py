@@ -13,7 +13,7 @@ import stat
 import time
 
 from . import trusted_files
-from . import durable, post, record_owner
+from . import alarms, durable, post, record_owner
 from .door import Door
 from .harness import operational_models
 from .harness.base import RecordError
@@ -129,13 +129,12 @@ def path(runtime, name):
     return trusted_files.path(runtime, name, trusted_files.MODEL_MISMATCH)
 
 
-def report_intent(intent):
+def report_intent(runtime, intent):
     try:
         message = post.Message.from_json(intent)
         if (not isinstance(message.id, str) or not message.id or Path(message.id).name != message.id
-                or message.kind != 'report' or message.sender != post.SHIP
-                or not isinstance(message.to, str) or not message.to
-                or message.re is not None or message.speed is not None or message.at.tzinfo is None):
+                or not alarms.report_from_ship(runtime, message)
+                or message.speed is not None or message.at.tzinfo is None):
             raise ValueError('report intent')
         return message
     except (ValueError, TypeError, AttributeError, KeyError):
@@ -162,7 +161,7 @@ def load(runtime, name):
     bodies = ({f'{name}: model mismatch; ship declares {key[1]}, program reports {key[2]} in its {source}'
                for source in ('record', 'screen')} if key else set())
     for intent in data['reports']:
-        message = report_intent(intent)
+        message = report_intent(runtime, intent)
         if message.to == name or message.body not in bodies:
             raise ShipError('model mismatch notification recipient unsupported; reports held')
     return data
@@ -177,17 +176,22 @@ def save(runtime, name, data):
     durable.replace_file(target, text)
 
 
-def publish(store, intent):
+def publish(ship, store, intent):
     """Recover the same immutable report under recipient admission, without generating another ID."""
-    message = report_intent(intent)
+    runtime = store.dir.parent.parent
+    message = report_intent(runtime, intent)
     target = store.dir / (message.id + '.json')
     if target.exists():
         if target.read_text() != intent:
             raise ShipError('model mismatch immutable report conflict; retained')
+        return
+    if '@' in message.to:
+        if message.to not in alarms.tender_systems(ship):
+            return
     else:
         from . import compaction
-        compaction.admitting(store.dir.parent.parent, message)
-        store._write(message)
+        compaction.admitting(runtime, message)
+    store._write(message)
 
 
 def step(service, seat, pending_model):
@@ -200,7 +204,7 @@ def step(service, seat, pending_model):
         for name in sorted(names):
             held.enter_context(post.admission(runtime, name))
         for intent in prior['reports']:
-            publish(service.store, intent)
+            publish(seat.ship, service.store, intent)
         launched = seat.launched()
         expected = seat.harness.model_identity(seat.spec.model, version=launched.version if launched else None)
         if expected is not None and pending_model(seat, expected) is True:
@@ -239,7 +243,7 @@ def step(service, seat, pending_model):
             return
         save(runtime, seat.name, prior)  # fixed intents precede all publication, including after restart
         for intent in prior['reports']:
-            publish(service.store, intent)
+            publish(seat.ship, service.store, intent)
 
 
 def unrouted(ship, selected, pending_model=None):
@@ -265,7 +269,9 @@ def unrouted(ship, selected, pending_model=None):
             if (data['active'] and key and seat.spec.model_mode != 'program-default'
                     and key[0] == seat.harness.name
                     and key[1] == _identity(seat.harness, seat.spec.model, version=version)):
-                lines.append(f'{seat.name}: model mismatch {key[2]} / declared {key[1]}; no systems seat up')
+                from .alarms import route_words
+                route = route_words(data, ship.runtime)
+                lines.append(f'{seat.name}: model mismatch {key[2]} / declared {key[1]}; {route}')
         except (OSError, ValueError, TypeError, ShipError):
             lines.append(f'{seat.name}: model mismatch reading unknown; no systems seat up')
     return lines

@@ -269,10 +269,10 @@ def _settle_unknown(runtime: Path, data: dict, reason: str | None) -> str | None
 
 
 def _report(service, text: str) -> None:
+    from . import alarms
     ship = service.ship
-    systems = [spec.name for spec in ship.seats.values() if spec.role == 'systems' and service._up(spec.name)]
     desks = [spec.name for spec in ship.seats.values() if spec.role == 'desk']
-    for name in systems or desks:
+    for name in alarms.systems(service) or desks:
         service.store.new('report', 'ship', name, text)
 
 

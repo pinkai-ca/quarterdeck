@@ -222,10 +222,10 @@ def _short_lead(lead):
     return 'service unknown'
 
 
-def render(headline: Headline, *, lead=None, notes=(), compact=False) -> str:
+def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False) -> str:
     """Reserve service state, provenance and the pointer before spending space on names."""
     shown_lead = _plain(lead or headline.lead)
-    immediate = list(headline.immediate)
+    immediate = [*headline.immediate, *extra]
     later_groups = headline.lower
     named = [_preferred(group) for group in (*notes, *immediate, *later_groups)]
     full = (shown_lead, *(item for group in named for item in group), POINTER)
@@ -289,8 +289,9 @@ def render(headline: Headline, *, lead=None, notes=(), compact=False) -> str:
     return SEPARATOR.join(line())
 
 
-def status_line(facts, alerts=None, *, notes=()) -> str:
-    return render(cache_document(facts), notes=notes, compact=alerts is not None and not _fits(alerts))
+def status_line(facts, alerts=None, *, notes=(), extra=()) -> str:
+    return render(cache_document(facts), notes=notes, extra=extra,
+                  compact=alerts is not None and not _fits(alerts))
 
 
 def cache_document(facts):
@@ -335,9 +336,9 @@ def recover_document(raw):
     return Headline(lead, unpack(immediate), unpack(lower))
 
 
-def bound_text(text, *, lead=None, notes=()):
+def bound_text(text, *, lead=None, notes=(), extra=()):
     """Bound an older publication or a plain status error without slicing text."""
     first, *items = text.split(SEPARATOR)
     items = [item for item in items if item not in (POINTER, 'details: qd status')]
     groups = tuple(Group((_plain(item),), _plain(item), 1) for item in items if _plain(item))
-    return render(Headline(first, (), groups), lead=lead, notes=notes)
+    return render(Headline(first, (), groups), lead=lead, notes=notes, extra=extra)
