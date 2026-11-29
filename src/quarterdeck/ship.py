@@ -333,7 +333,7 @@ def find(argument: str | None = None) -> Path:
 
 
 # The folders under ships/ that travel with the framework: templates, and the practice ship (drydock).
-TEMPLATES = frozenset({"default", "drydock", "forum", "shuttle", "office"})
+TEMPLATES = frozenset({"default", "drydock", "forum", "design-forum", "shuttle", "office"})
 MARK = ".default"  # ships/.default: the default ship's folder name, relative to ships/
 
 

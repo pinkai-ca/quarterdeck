@@ -1,0 +1,64 @@
+# A forum for reviews of page designs: one lead and three independent reviewers, one on each subscription.
+# `qd raise design-forum NAME --tended-by TENDER --commissioner SEAT@TENDER` copies this declaration. The raise
+# names the commissioner, takes each pool's reference from the tender's declaration and adds the tender's
+# executable pins for the programs these seats run. These are examples, not discovered sign-ins or models.
+[ship]
+name = "design-forum"
+operator = "operator"
+workspace = "work"
+commissioner = "REPLACE_SEAT@SHIP" # the one qualified seat whose order this forum takes; the lead's card checks it
+
+[pools.claude]
+provider = "anthropic"
+config_dir = "~/.claude"
+
+[pools.codex]
+provider = "openai"
+config_dir = "~/.codex"
+
+[pools.grok]
+provider = "xai"
+config_dir = "~/.grok"
+
+[sessions.forum]
+title = "Design forum"
+
+[groups.reviewers]
+lead = "lead"
+members = ["reviewer-claude", "reviewer-codex", "reviewer-grok"]
+
+[seats.lead]
+session = "forum"
+role = "lead"
+harness = "claude"
+pool = "claude"
+model = "claude-sonnet-5-5"
+effort = "medium"
+fresh = "after-order"
+
+[seats.reviewer-claude]
+session = "forum"
+role = "reviewer"
+harness = "claude"
+pool = "claude"
+model = "claude-opus-5-5"
+effort = "high"
+fresh = "after-order"
+
+[seats.reviewer-codex]
+session = "forum"
+role = "reviewer"
+harness = "codex"
+pool = "codex"
+model = "gpt-6.2-astra"
+effort = "high"
+fresh = "after-order"
+
+[seats.reviewer-grok]
+session = "forum"
+role = "reviewer"
+harness = "grok"
+pool = "grok"
+model = "grok-4.7"
+effort = "high"
+fresh = "after-order"

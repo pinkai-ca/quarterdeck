@@ -106,6 +106,17 @@ With your yes, `qd raise` copies the complete template to `ships/mission`, makes
 
 A yes stays on record for that exact proposal. The same `qd raise`, run again by the desk or by you, takes that yes and resumes the matching ship, without edits and without a second set of panes. `qd raise` commits the declaration and records your answer before the crew starts: after you install a harness or sign in to one, the same `qd raise` starts the crew. A change to the template, to the pools or to any other part of the declaration makes a new proposal, which waits for your answer. `qd raise` never overwrites a ship: where `ships/` already holds a different ship of that name, keep that ship and choose a new name.
 
+## Raise a design forum from the ship that tends it
+
+The `design-forum` kind is a forum for reviews of page designs: a lead and three reviewers that read images, on Claude Code, Codex and Grok Build. It takes commissions from one seat, which the raise names, and returns one combined report, whole, to that seat. Its proposal belongs to the ship that will tend it, not to the office. That ship must declare exactly one desk, in a human session; only that desk proposes from a seat, and only you answer:
+
+```sh
+qd --ship /path/to/project/ships/harbor raise design-forum atelier --tended-by harbor \
+  --commissioner curator@harbor --pool claude=harbor-claude
+```
+
+The tender's own `--ship` is required of the desk. The proposal shows the tender, the commissioner, every file, and the name, file name and SHA-256 of each executable the tender pins for a program these seats run; the digest binds all of them, and the printed answer command repeats them. That command names the tender's own installed `qd` by its absolute path, `runtime/bin/qd`, where one is installed, since an older `qd` earlier on your `PATH` may not know this kind; before an install it names `qd`. Pools come from the tender's declaration, mapped as above, and each must be a subscription or a local endpoint: a pool paid by key is refused. The commissioner must be a declared seat of the tender. The forum keeps its own packet workspace, so `--workspace` is refused. A program the tender pins is copied from the tender's verified executable into the new ship's `runtime/programs/` and verified again before the crew starts; one that cannot be staged starts nothing and says why, and the same command resumes once the tender's copy is restored. A program the tender runs unpinned runs unpinned in the forum. The records of the proposal and your answer are kept in the tender's `runtime/raise/`, and the tender's desk is told of the start. The other kinds and the office's route are unchanged.
+
 ## Declare a tender for an existing ship
 
 Set `tended_by = "NAME"` in the tended ship's existing `[ship]` table. Use the tender's fleet folder name under the same project's `ships/`, or `office` for the project's real top-level office. Both declarations must be usable, and each folder and declaration must be real. Templates, links, aliases and self-tending are invalid. A disposable ship can form this relationship only with a ship bound to the same owned scratch and project.

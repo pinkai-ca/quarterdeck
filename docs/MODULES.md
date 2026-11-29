@@ -192,6 +192,7 @@ The modules that the framework table does not list, the module of each part amon
 | `program_use.py` | each program's current activity, and its last use bound to saved launch evidence |
 | `push_reminder.py` | after a push of `main`, seen on the local tracking ref alone, one order twenty quiet minutes later to the seat that `push_reminder` under `[ship]` names, where one is declared, to read the hosted runs of the pushed tips |
 | `raise_ship.py` | a template ship, declared after the person approves its exact proposal |
+| `raise_design.py` | the design forum's raise: proposed by its tender's one desk in a human session, binding commissioner, subscription or local pools and the tender's pins, staged and verified before its crew starts |
 | `raise_notice.py` | every raise seen: the order that told the office's desk of a crew qd raise started, kept beside the raise's records; the status line names the raise while that order is open, and the desk's report on it clears it |
 | `receipt_refresh.py` | the service's progress through one closed-record receipt pass per framework revision |
 | `recovery.py` | one native continuation after a proved thinking exhaustion, through the door's journal |
