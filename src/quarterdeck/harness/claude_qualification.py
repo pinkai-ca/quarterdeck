@@ -44,10 +44,16 @@ WRAPPED_UNCONFIRMED = 'wrapped-paste: exact submission unconfirmed'
 PRIVATE_PATH_TOO_LONG = 'private tmux path too long'
 PRIVATE_RENEWAL_HELD = 'private renewal held'
 RECORD_SHAPES = 'record-shapes.json'
+REMOTE_DISCONNECTED = 'remote control did not connect'
+REMOTE_UNREADABLE = 'remote control evidence unreadable'
+REMOTE_CONTRADICTORY = 'remote control evidence contradictory'
+REMOTE_TEARDOWN = 'remote control teardown unconfirmed'
+REMOTE_HOLDS = (REMOTE_DISCONNECTED, REMOTE_UNREADABLE, REMOTE_CONTRADICTORY, REMOTE_TEARDOWN)
 SAFE_STOPS = (*ABORTS, 'sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
               'unreserved launch opening', 'exact submission unconfirmed', 'working tool unconfirmed',
-              'baseline record unavailable', 'baseline composer unproved',
+              'baseline record unavailable', 'baseline record ambiguous', 'baseline record changed',
+              'baseline composer unproved', 'qualification launch changed',
               'baseline prefix unavailable', 'baseline evidence unproved', 'resumed record unavailable',
               'resumed record identity changed', 'baseline prefix changed', 'private cleanup unconfirmed',
               'operator executable unavailable',
@@ -81,6 +87,12 @@ class Capture:
 
     observation: forms.Observation
     evidence: bytes
+
+
+@dataclass(frozen=True)
+class CaseHold:
+    name: str
+    reason: str
 
 
 class Stop(Exception):
@@ -134,8 +146,21 @@ class Ticket:
     baseline_inputs: int
     candidate_inputs: int
     children: int
+    reservation: str
+    clock: Callable = field(repr=False, compare=False)
     input: Callable = field(repr=False, compare=False)
     guard: Callable = field(repr=False, compare=False)
+
+
+def reservation_bytes(step, cost, candidate, baseline):
+    fields = dict(contract=forms.CONTRACT, stage=step, baseline_inputs=cost[0],
+                  candidate_inputs=cost[1], children=cost[2])
+    if step == Step.BASELINE_INPUT:
+        from .claude_qualification_evidence import BASELINE
+
+        fields.update(payload_sha256=hashlib.sha256(BASELINE.encode()).hexdigest(),
+                      candidate=candidate.sha256, baseline=baseline.sha256)
+    return forms.canonical(fields)
 
 
 class Attempt:
@@ -147,6 +172,8 @@ class Attempt:
         self.clock = clock
         self.observed = {}
         self.errors = {}
+        self.holds = {}
+        self.baseline_launch = self.candidate_launch = None
         self.spent = ZERO
 
     @contextmanager
@@ -156,9 +183,8 @@ class Attempt:
         if any(total > limit for total, limit in zip(spent, LIMITS, strict=True)):
             raise Stop('input or child budget exhausted')
         index = list(Step).index(step)
-        _publish(self.folder, f'{index:02d}.json', forms.canonical({
-            'stage': step, 'baseline_inputs': cost[0], 'candidate_inputs': cost[1], 'children': cost[2],
-        }))
+        raw = reservation_bytes(step, cost, self.candidate, self.baseline)
+        _publish(self.folder, f'{index:02d}.json', raw)
         self.spent = spent
         expired = False
         submitted = False
@@ -172,7 +198,7 @@ class Attempt:
             return action()
 
         try:
-            yield Ticket(step, *cost, send_once, self.guard)
+            yield Ticket(step, *cost, hashlib.sha256(raw).hexdigest(), self.clock, send_once, self.guard)
         finally:
             expired = True
 
@@ -184,9 +210,17 @@ class Attempt:
         if reason := _blocked(self.sweep, self.clock):
             raise Stop(reason)
 
-    def observe(self, capture, step):
+    def observe(self, capture, ticket):
         from .claude_qualification_evidence import matches
 
+        step = ticket.step
+        if isinstance(capture, CaseHold):
+            case = forms.BY_NAME.get(capture.name)
+            if (case is None or case.step != step or case.name not in ('remote-resume', 'remote-cleanup')
+                    or capture.reason not in REMOTE_HOLDS or case.name in self.observed or case.name in self.holds):
+                raise Stop('malformed observation')
+            self.holds[case.name] = capture.reason
+            return
         if not isinstance(capture, Capture):
             raise Stop('malformed observation')
         item = capture.observation
@@ -195,13 +229,13 @@ class Attempt:
         case = forms.BY_NAME.get(item.name)
         if case is None:
             raise Stop('undeclared observation case')
-        if item.name in self.observed or item.name in self.errors:
+        if item.name in self.observed or item.name in self.errors or item.name in self.holds:
             self.errors[item.name] = 'duplicate observation'
             return
         if item.source == forms.NATIVE and step != case.step:
             self.errors[item.name] = 'native observation arrived in the wrong stage'
             return
-        if item.source != forms.NATIVE and step is not None:
+        if item.source != forms.NATIVE:
             self.errors[item.name] = 'prior evidence must be supplied before launch'
             return
         artifact = self.baseline if case.step in forms.BASELINE_STEPS else self.candidate
@@ -210,11 +244,32 @@ class Attempt:
         elif (not isinstance(capture.evidence, bytes) or not 0 < len(capture.evidence) <= MAX_CAPTURE
               or hashlib.sha256(capture.evidence).hexdigest() != item.evidence):
             self.errors[item.name] = 'evidence bytes do not match the reported digest'
-        elif step is None or not matches(case, artifact, capture.evidence, baseline=self.baseline):
+        elif not matches(case, artifact, capture.evidence, baseline=self.baseline):
             self.errors[item.name] = 'native evidence differs from the contract'
+        elif not self.bound(case, capture.evidence, ticket):
+            self.errors[item.name] = 'native evidence is not bound to the accepted launch and reservation'
         else:
             self.observed[item.name] = forms.Observation(case.name, artifact.version, artifact.sha256,
                                                         forms.NATIVE, case.form, item.evidence)
+
+    def bound(self, case, raw, ticket):
+        if case.step not in forms.BASELINE_STEPS and case.name not in ('candidate-pin', 'remote-resume', 'remote-cleanup'):
+            return True
+        data = json.loads(raw)
+        if case.name == 'baseline-pin':
+            self.baseline_launch = data['launch']
+            return True
+        if case.name == 'candidate-pin':
+            self.candidate_launch = data['launch']
+            return True
+        if case.name == 'remote-resume':
+            return (data['launch'] == self.candidate_launch
+                    and data['baseline_remote']['launch'] == self.baseline_launch)
+        if case.name == 'remote-cleanup':
+            return data['launch'] == self.candidate_launch
+        if data['launch'] != self.baseline_launch:
+            return False
+        return case.name != 'baseline-turn' or data['submission']['reservation'] == ticket.reservation
 
     def prior(self, runtime, receipts):
         for name, digest in receipts.items():
@@ -227,7 +282,11 @@ class Attempt:
                 self.observed[name] = item
 
     def collect(self, transport, stage):
-        if stage == Step.BASELINE_INPUT and 'baseline-ready' not in self.observed:
+        required = {
+            Step.BASELINE_INPUT: ('baseline-pin', 'baseline-ready'),
+            Step.CANDIDATE_RESUME: ('baseline-pin', 'baseline-ready', 'baseline-turn'),
+        }.get(stage, ())
+        if any(name not in self.observed for name in required):
             raise Stop('baseline evidence unproved')
         cost = COSTS.get(stage, ZERO)
         with self.reserve(stage, cost) as ticket:
@@ -237,12 +296,15 @@ class Attempt:
                         and (prior := self.observed.get(item.observation.name)) is not None
                         and prior.source == forms.WITNESS):
                     continue
-                self.observe(item, stage)
+                self.observe(item, ticket)
 
     def missing(self):
-        return tuple(f'{case.name}: {self.errors.get(case.name, "missing observation")} '
+        return tuple(f'{case.name}: {self.errors.get(case.name, self.holds.get(case.name, "missing observation"))} '
                      f'({case.form})'
                      for case in forms.CASES if case.name not in self.observed or case.name in self.errors)
+
+    def remote_holds(self):
+        return tuple(f'{name}: {reason} ({forms.BY_NAME[name].form})' for name, reason in self.holds.items())
 
     def rejects(self):
         return tuple(f'{case.name}: {self.errors[case.name]} ({case.form})'
@@ -253,6 +315,7 @@ def _terminal(folder, result):
     if result.state == EVIDENCE_ONLY:
         (folder.path / RECORD_SHAPES).unlink(missing_ok=True)
     _publish(folder, 'result.json', forms.canonical({
+        'contract': forms.CONTRACT,
         'state': result.state, 'stage': result.stage, 'details': result.details, 'admission': result.admission,
     }))
     return result
@@ -280,7 +343,7 @@ def _measure(runtime, folder, candidate, baseline, *, prior, transport, executab
                     continue
                 state.collect(private, step)
                 if errors := state.rejects():
-                    return Result('held', stage, errors)
+                    return Result('held', stage, (*errors, *state.remote_holds()))
     except Stop as error:
         reason = str(error)
         reasons = (reason if reason in SAFE_STOPS else 'witness held',)
@@ -450,10 +513,23 @@ class PrivateSeat:
             target = resumed.harness.session_id(record) if record is not None else None
             if not target or resumed.first_message(resume_id=target)[0] is not None:
                 raise Stop('unreserved launch opening')
-            resumed.restart()
+            resumed.restart(strict=(forms.PROGRAM, self.candidate_pin.sha256))
         except (OSError, ShipError, TmuxError):
             raise Stop('launch failed') from None
         return resumed
+
+
+
+def _saved_metadata(path):
+    fd = releases._owned_file(path, releases.FILE_READ, 0o400)
+    with os.fdopen(fd, 'rb') as stream:
+        raw = stream.read(forms.METADATA_LIMIT + 1)
+    if len(raw) > forms.METADATA_LIMIT:
+        raise ValueError('oversized qualification receipt')
+    fields = json.loads(raw)
+    if not isinstance(fields, dict) or forms.canonical(fields) != raw:
+        raise ValueError('invalid qualification receipt')
+    return fields
 
 
 
@@ -463,16 +539,18 @@ def saved_result(runtime: Path, digest: str) -> Result | None:
     if not os.path.lexists(folder / 'started.json'):
         return None
     try:
-        fd = releases._owned_file(folder / 'result.json', releases.FILE_READ, 0o400)
-        with os.fdopen(fd, 'rb') as stream:
-            raw = stream.read(forms.METADATA_LIMIT + 1)
-        if len(raw) > forms.METADATA_LIMIT:
-            raise ValueError('oversized outcome')
-        fields = json.loads(raw)
-        if (fields['state'] not in ('held', EVIDENCE_ONLY, 'admitted') or not isinstance(fields['stage'], str)
+        claim = _saved_metadata(folder / 'started.json')
+        if claim.get('contract') != forms.CONTRACT:
+            return Result('held', 'storage', ('earlier qualification receipt; no automatic retry',))
+    except (OSError, ValueError, TypeError, RecursionError, releases.Held):
+        return Result('held', 'storage', ('qualification claim unreadable',))
+    try:
+        fields = _saved_metadata(folder / 'result.json')
+        if (fields.get('contract') != forms.CONTRACT or fields['state'] not in ('held', EVIDENCE_ONLY)
+                or not isinstance(fields['stage'], str)
                 or not isinstance(fields['details'], list) or not all(isinstance(item, str) for item in fields['details'])):
             raise ValueError('invalid outcome')
-        if fields['state'] in (EVIDENCE_ONLY, 'admitted'):
+        if fields['state'] == EVIDENCE_ONLY:
             if forms.read(runtime, digest, fields['admission']) is None:
                 raise ValueError('invalid evidence')
             return _evidence_result(fields['admission'])
@@ -595,6 +673,10 @@ def report_hold(ship, digest, result):
             details = f' The reason was {reason}.' if reason else ''
             if names:
                 details += f' Evidence is still needed for {", ".join(names)}.'
+            for name in ('remote-resume', 'remote-cleanup'):
+                for hold in REMOTE_HOLDS:
+                    if f'{name}: {hold} ({forms.BY_NAME[name].form})' in result.details:
+                        details += f' {name}: {hold}.'
             for label, recipient in (('captain', config.captain), ('desk', config.desk)):
                 body = f'The staged release qualification stopped at {result.stage}.{details}'
                 message = _saved_message(folder, label, store, recipient, body)

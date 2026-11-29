@@ -1,27 +1,32 @@
 """Collect unattended qualification evidence from one owned disposable Claude seat."""
 
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import time
 
 from ..door import Door
+from ..jail_environment import service_environment
+from ..seat import process_alive
 from ..tmux import PrivateTmuxPathTooLong, Tmux, TmuxError
 from . import claude_admission as forms
 from . import claude_qualification_evidence as evidence
 from . import claude_qualification_shapes as shapes
 from . import claude_release as releases
 from .base import program_version
-from .claude_qualification import (Capture, MAX_CAPTURE, PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD, RECORD_SHAPES,
-                                   Stop, WRAPPED_UNCONFIRMED)
+from .claude_qualification import (Capture, CaseHold, MAX_CAPTURE, PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD,
+                                   RECORD_SHAPES, REMOTE_CONTRADICTORY, REMOTE_DISCONNECTED, REMOTE_TEARDOWN,
+                                   REMOTE_UNREADABLE, Stop, WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, private_seat
 from .claude_qualification_hook import FOREGROUND
 from .claude_children import child_paths
-from .record_file import PastBound, read_bytes
+from .record_file import PastBound, open_record, read_bytes
 
 TAKE_SECONDS = 25
 RECORD_BYTES = MAX_CAPTURE // 2
@@ -39,14 +44,37 @@ def operator_program():
     return [str(link), str(target), version]
 
 
-def joined_record(seat):
-    record = seat.record()
+def joined_record(seat, record):
     if record is None:
         return None
     raw, info = read_bytes(record, RECORD_BYTES)
-    if not raw.endswith(b'\n') or seat.record() != record:
-        return None  # partial append or changed join
-    return record, (info.st_dev, info.st_ino), seat.harness.session_id(record), raw
+    session = seat.harness.session_id(record)
+    descriptor, after = open_record(record)
+    os.close(descriptor)
+    if (not raw.endswith(b'\n') or len(raw) != info.st_size
+            or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+        return None
+    return record, (info.st_dev, info.st_ino), session, raw
+
+
+def baseline_inventory(home):
+    """List native root transcript names, surfacing a directory read failure as an unknown join."""
+    projects = home / 'projects'
+    try:
+        mode = projects.lstat().st_mode
+    except FileNotFoundError:
+        return set()
+    if not stat.S_ISDIR(mode):
+        raise ValueError('unreadable projects directory')
+    paths = set()
+    for folder in projects.iterdir():
+        mode = folder.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            paths.update(path for path in folder.iterdir() if path.name.endswith('.jsonl'))
+        elif stat.S_ISLNK(mode):
+            raise ValueError('unreadable project directory')
+    return paths
 
 
 def private_retained(folder: Path) -> bool:
@@ -81,7 +109,7 @@ def open_collector(origin, candidate, executable):
         finish.callback(cleanup.close)
         finish.callback(save_shapes)
         try:
-            tmux = Tmux.private(origin.runtime, use_environment=False)
+            tmux = Tmux.private(origin.runtime, use_environment=False, environment=service_environment(os.environ))
         except TmuxError as error:
             scratch.rmdir()
             reason = PRIVATE_PATH_TOO_LONG if isinstance(error, PrivateTmuxPathTooLong) else 'launch failed'
@@ -101,7 +129,7 @@ def open_collector(origin, candidate, executable):
 
         cleanup.callback(close_server)
         with releases._directory(parent, 0o700) as attempt:
-            _publish(attempt, 'socket.json', forms.canonical({'socket': tmux.socket}))
+            _publish(attempt, 'socket.json', forms.canonical({'contract': forms.CONTRACT, 'socket': tmux.socket}))
         host = cleanup.enter_context(private_seat(origin, candidate, executable, tmux=tmux, folder=scratch / 'ship',
                                                   geometry=evidence.GEOMETRY))
         pin = origin.program_pins[forms.PROGRAM]
@@ -123,7 +151,8 @@ class Collector:
         self.baseline = baseline
         self.candidate = candidate
         self.operator = operator
-        self.seat = self.door = self.launch = self.baseline_before = self.prefix = None
+        self.seat = self.door = self.launch = self.saved = self.prefix = None
+        self.baseline_seen = self.baseline_submission = None
         self.baseline_launch = self.baseline_record = self.resume_record = None
         self.baseline_turn = self.baseline_ready = self.resume_checked = False
         self.wrapped_before = self.wrapped_seen = None
@@ -144,20 +173,37 @@ class Collector:
             time.sleep(0.2)
 
     def inspect(self):
+        self.require_launch()
         if screen := self.door.screen():
-            if 'Not logged in' in screen.text or screen.interruption and screen.interruption.name in ('login', 'sign in'):
-                raise Stop('sign-in required')
-            if screen.unknown or screen.interruption:
-                raise Stop('unfamiliar account question')
             pane = self.door.captured_pane
-            if pane is None or self.launch is None or (pane.id, pane.pid) != (self.launch['pane'], self.launch['pid']):
-                return None
+            if not self.owned_pane(pane):
+                raise Stop('qualification launch changed')
+            self.require_launch()
+            self.check_account(screen)
             return screen, dict(pane=pane.id, pid=pane.pid, width=pane.width, height=pane.height,
                                 text=self.door.captured_text)
-        pane = self.seat.pane()
-        if pane is None or pane.dead:
-            raise Stop('launch failed')
+        self.require_launch()
         return None
+
+    @staticmethod
+    def check_account(screen):
+        if 'Not logged in' in screen.text or screen.interruption and screen.interruption.name in ('login', 'sign in'):
+            raise Stop('sign-in required')
+        if screen.unknown or screen.interruption:
+            raise Stop('unfamiliar account question')
+
+    def owned_pane(self, pane):
+        return (pane is not None and not pane.dead
+                and (pane.id, pane.pid) == (self.saved.pane, self.saved.pid))
+
+    def require_launch(self):
+        try:
+            same = (self.seat.launched() == self.saved and process_alive(self.saved.pid, self.saved.start)
+                    and self.owned_pane(self.seat.pane()))
+        except (OSError, ValueError, TmuxError):
+            same = False
+        if not same:
+            raise Stop('qualification launch changed')
 
     def ready(self):
         found = self.inspect()
@@ -172,25 +218,27 @@ class Collector:
         saved = seat.launched()
         pin = seat.ship.program_pins[forms.PROGRAM]
         if (saved is None or saved.version != artifact.version or pin.sha256 != artifact.sha256
-                or not saved.argv or saved.argv[0] != str(pin.verified())
-                or not seat.spec.remote_control or (saved.resume is not None) != resumed):
+                or saved.harness != forms.PROGRAM or not seat.spec.remote_control
+                or (saved.resume is not None) != resumed):
             raise Stop('launch failed')
-        index = saved.argv.index('--remote-control') if '--remote-control' in saved.argv else -1
-        if index < 0 or saved.argv[index + 1:index + 2] != [seat.spec.display]:
+        brief = seat.ship.runtime / 'brief' / f'{seat.name}.md'
+        expected = seat.harness.launch(seat.adapter_spec(), seat.pool, seat.home, brief, saved.resume, None)
+        if saved.argv != list(expected.argv) or saved.argv[0] != str(pin.path):
             raise Stop('launch failed')
-        self.launch = dict(pane=saved.pane, pid=saved.pid, at=saved.at, version=saved.version, sha256=artifact.sha256,
-                           remote=seat.spec.display, resume=saved.resume)
+        self.saved = saved
+        self.require_launch()
+        self.launch = dict(pane=saved.pane, pid=saved.pid, start=saved.start, at=saved.at, version=saved.version,
+                           sha256=artifact.sha256, remote=seat.spec.display, resume=saved.resume)
 
     def record(self):
         if self.launch is None:
             return None
         try:
-            saved = self.seat.launched()
-            if (saved is None or (saved.pane, saved.pid, saved.at, saved.version, saved.resume)
-                    != tuple(self.launch[key] for key in ('pane', 'pid', 'at', 'version', 'resume'))):
+            if self.saved != self.seat.launched():
                 return None
-            snapshot = joined_record(self.seat)
-            if snapshot is None or self.seat.launched() != saved:
+            path = self.seat.record()
+            snapshot = joined_record(self.seat, path)
+            if snapshot is None or self.seat.record() != path or self.seat.launched() != self.saved:
                 return None
             _, _, session, raw = snapshot
             data = dict(launch=self.launch, session=session, record=raw.decode())
@@ -243,8 +291,8 @@ class Collector:
             if inspected is None:
                 return False
             if baseline:
-                # The exact draft is checked by the Door. The record and idle pane must still belong to this launch.
-                return inspected[0].working is False and self.continued_baseline() is not None
+                screen, frame = inspected
+                return screen.working is False and (frame['width'], frame['height']) == evidence.GEOMETRY
             if wrapped:
                 # The Door runs this check again after the paste, just before submitting.
                 found = self.record()
@@ -253,6 +301,34 @@ class Collector:
                     return False
                 self.wrapped_before = found[0]
             return True
+
+        if baseline:
+            if not self.baseline_ready or self.ready_frame() is None:
+                raise Stop('baseline composer unproved')
+            self.baseline_snapshot(before_submit=True)
+
+            def before_enter(screen, pane):
+                ticket.guard()
+                self.check_account(screen)
+                captured = self.door.captured_pane
+                if (not self.owned_pane(pane) or not self.owned_pane(captured) or pane.in_mode
+                        or (pane.width, pane.height) != evidence.GEOMETRY
+                        or (captured.width, captured.height) != evidence.GEOMETRY
+                        or screen.working is not False or screen.queued or screen.starting
+                        or not self.door.matches(self.seat.harness.box(payload), screen)):
+                    return False
+                snapshot = self.baseline_snapshot(before_submit=True)
+                raw = snapshot[0][3] if snapshot else b''
+                self.baseline_submission = dict(reservation=ticket.reservation, length=len(raw),
+                                                sha256=hashlib.sha256(raw).hexdigest(),
+                                                at=datetime.fromtimestamp(ticket.clock(), timezone.utc).isoformat())
+                return True
+
+            result = ticket.input(lambda: self.door.deliver(payload, confirm=False, verify=verify,
+                                                             before_enter=before_enter))
+            if result.result != 'typed' or self.baseline_submission is None:
+                raise Stop('exact submission unconfirmed')
+            return
 
         if wrapped:
             # The staged build has no admission yet. Confirm this probe with its joined native record below.
@@ -272,46 +348,75 @@ class Collector:
         self.started(self.host.start(), self.baseline, resumed=False)
         self.baseline_launch = self.launch
         yield self.capture('baseline-pin', {'launch': self.launch})
-        reason = 'baseline record unavailable'
-
-        def observe():
-            nonlocal reason
-            found = self.record()
-            frame = self.ready()
-            if found is None or not evidence.baseline_joined(found[1]):
-                reason = 'baseline record unavailable'
-                return None
-            reason = 'baseline composer unproved'
-            if frame is not None and (proof := self.capture('baseline-ready', found[1] | {'frame': frame})):
-                self.baseline_before = found[0]
-                return proof
-            return None
-
-        proof = self.wait(ticket, observe)
+        proof = self.wait(ticket, self.ready_frame)
         if proof is None:
-            raise Stop(reason)
+            raise Stop('baseline composer unproved')
         self.baseline_ready = True
         yield proof
 
-    def continued_baseline(self):
-        found = self.record()
-        if (found is None or self.baseline_before is None or not self.same_prefix(found[0], self.baseline_before)
-                or not evidence.baseline_joined(found[1])):
-            return None
-        return found
+    def ready_frame(self):
+        found = self.inspect()
+        if found is not None:
+            return self.capture('baseline-ready', {'launch': self.launch, 'frame': found[1]})
+        return None
+
+    def baseline_snapshot(self, *, before_submit=False):
+        """Distinguish an empty inventory from an unreadable or competing early join."""
+        self.require_launch()
+        excluded = set(map(Path, self.saved.records_before))
+
+        def inventory():
+            return baseline_inventory(self.seat.home) - excluded
+
+        try:
+            paths = inventory()
+            if len(paths) > 1:
+                raise Stop('baseline record ambiguous')
+            joined = self.seat.join()
+            if joined.reason == 'no record yet' and not paths and self.baseline_seen is None:
+                if inventory():
+                    raise Stop('baseline record changed')
+                self.require_launch()
+                return None
+            path = joined.record
+            if path is None:
+                raise Stop('baseline record changed' if self.baseline_seen is not None else 'baseline record unavailable')
+            if paths != {path}:
+                raise Stop('baseline record changed')
+            snapshot = joined_record(self.seat, path)
+            if snapshot is None:
+                raise Stop('baseline record unavailable')
+            if self.baseline_seen is not None and not self.same_prefix(snapshot, self.baseline_seen):
+                raise Stop('baseline record changed')
+            if self.seat.join().record != path or inventory() != paths:
+                raise Stop('baseline record changed')
+            data = dict(launch=self.launch, session=snapshot[2], record=snapshot[3].decode())
+            rows = evidence.decode_record(data['record'])
+            if not evidence.baseline_joined(data):
+                raise Stop('baseline record unavailable')
+            if before_submit and any(evidence.baseline_prompt(row) is not None for row in rows):
+                raise Stop('baseline evidence unproved')
+        except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+            raise Stop('baseline record unavailable') from None
+        self.require_launch()
+        self.baseline_seen = self.baseline_record = snapshot
+        return snapshot, data
 
     def baseline_input(self, ticket):
         self.press_input(ticket)
 
         def observe():
             self.inspect()
-            found = self.continued_baseline()
-            self.prefix = found[0] if found is not None else None
-            return self.capture('baseline-turn', found[1]) if found is not None else None
+            if found := self.baseline_snapshot():
+                proof = self.capture('baseline-turn', found[1] | {'submission': self.baseline_submission})
+                if proof is not None:
+                    self.prefix = found[0]
+                    return proof
+            return None
 
         proof = self.wait(ticket, observe)
         if proof is None:
-            raise Stop('baseline prefix unavailable' if self.prefix is None else 'baseline evidence unproved')
+            raise Stop('baseline prefix unavailable' if self.baseline_record is None else 'baseline evidence unproved')
         self.baseline_turn = True
         yield proof
 
@@ -327,6 +432,12 @@ class Collector:
         if not (self.baseline_turn and self.baseline_ready):
             raise Stop('baseline evidence unproved')
         ticket.guard()
+        before = self.baseline_snapshot()
+        if before is None or not self.same_prefix(before[0], self.prefix):
+            raise Stop('baseline prefix changed')
+        if before[0] != self.prefix and self.capture('baseline-turn', before[1] | {'submission': self.baseline_submission}) is None:
+            raise Stop('baseline evidence unproved')
+        old_remote, _, old_reason = self.remote_observation(before)
         self.started(self.host.resume(), self.candidate, resumed=True)
         if frame := self.wait(ticket, self.ready):
             if proof := self.wait(ticket, lambda: self.record_capture('candidate-ready', frame=frame)):
@@ -338,20 +449,66 @@ class Collector:
         self.resume_record = current[0] if current is not None else None
         if self.resume_record is None or not self.resume_record[2]:
             raise Stop('resumed record unavailable')
-        if self.resume_record[:3] != self.prefix[:3]:
+        if self.resume_record[:3] != self.prefix[:3] or self.launch['resume'] != self.prefix[2]:
             raise Stop('resumed record identity changed')
         if not self.same_prefix(self.resume_record, self.prefix):
             raise Stop('baseline prefix changed')
         yield self.capture('candidate-pin', {'launch': self.launch})
-        remote = self.seat.home / 'sessions' / f"{self.launch['pid']}.json"
-        try:
-            raw, _ = read_bytes(remote, 16 * 1024)
-            native = json.loads(raw)
-            fields = {key: native[key] for key in ('sessionId', 'bridgeSessionId', 'pid')}
-        except (OSError, ValueError, KeyError, TypeError):
-            return
-        if proof := self.record_capture('remote-resume', remote=fields):
+
+        reason = REMOTE_DISCONNECTED
+
+        def observe_remote():
+            nonlocal reason
+            self.inspect()
+            current = self.record()
+            remote, _, reason = self.remote_observation(current)
+            return current[1] | {'remote': remote} if remote is not None else None
+
+        resumed = self.wait(ticket, observe_remote)
+        if resumed is None or old_remote is None:
+            # Contradictory or unreadable evidence must survive an absent connection on the other launch.
+            reasons = (old_reason, reason)
+            yield CaseHold('remote-resume', next(item for item in (
+                REMOTE_CONTRADICTORY, REMOTE_UNREADABLE, REMOTE_DISCONNECTED) if item in reasons))
+        elif proof := self.capture('remote-resume', resumed | {
+                'baseline_remote': {'launch': self.baseline_launch, 'remote': old_remote}}):
             yield proof
+        else:
+            yield CaseHold('remote-resume', REMOTE_CONTRADICTORY)
+
+    def remote_observation(self, found):
+        if found is None:
+            return None, None, REMOTE_UNREADABLE
+        snapshot, data = found
+        start = 0
+        if self.launch['resume'] is not None:
+            if not self.same_prefix(snapshot, self.prefix):
+                return None, None, REMOTE_CONTRADICTORY
+            start = self.prefix[3].count(b'\n')
+        path = self.seat.home / 'sessions' / f"{self.launch['pid']}.json"
+        try:
+            rows = evidence.decode_record(data['record'])
+            try:
+                raw, _ = read_bytes(path, 16 * 1024)
+                native = json.loads(raw, object_pairs_hook=evidence._unique)
+                if not isinstance(native, dict):
+                    return None, None, REMOTE_UNREADABLE
+            except FileNotFoundError:
+                native = None
+            fields = {key: native.get(key) for key in ('sessionId', 'bridgeSessionId', 'pid')} if native is not None else None
+            if fields is not None and (fields['sessionId'] != data['session'] or type(fields['pid']) is not int
+                                       or fields['pid'] != self.launch['pid']):
+                return None, None, REMOTE_CONTRADICTORY
+            if fields is not None and fields['bridgeSessionId'] is not None:
+                if event := evidence.bridge_connection(rows, data['session'], self.launch, fields):
+                    self.require_launch()
+                    return fields, event, None
+                return None, None, REMOTE_CONTRADICTORY
+            if any(row.get('type') == 'bridge-session' or row.get('subtype') == 'bridge_status' for row in rows[start:]):
+                return None, None, REMOTE_CONTRADICTORY
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+            return None, None, REMOTE_UNREADABLE
+        return None, None, REMOTE_DISCONNECTED
 
     def wrapped_input(self, ticket):
         (self.seat.ship.workspace / '.qualification-foreground').touch(exist_ok=False)
@@ -441,10 +598,20 @@ class Collector:
                 yield proof
 
     def closed(self, ticket):
+        found = self.record()
+        remote, event, reason = self.remote_observation(found)
         self.close()
         launch = self.launch
-        evidence = dict(pane=launch['pane'], pid=launch['pid'], remote=launch['remote'], server_removed=True)
-        yield self.capture('remote-cleanup', {'launch': launch, 'closed': evidence})
+        if remote is None:
+            yield CaseHold('remote-cleanup', reason)
+        elif process_alive(launch['pid'], launch['start']) or self.seat.home.exists():
+            yield CaseHold('remote-cleanup', REMOTE_TEARDOWN)
+        else:
+            teardown = dict(pane=launch['pane'], pid=launch['pid'], start=launch['start'],
+                            sessionId=remote['sessionId'], bridgeSessionId=remote['bridgeSessionId'], event=event,
+                            seat_retired=True, server_removed=True)
+            proof = self.capture('remote-cleanup', found[1] | {'remote': remote, 'closed': teardown})
+            yield proof if proof is not None else CaseHold('remote-cleanup', REMOTE_CONTRADICTORY)
         self.check_operator()
         yield self.capture('operator-program', {'operator': [self.operator_before, self.operator_after]})
 

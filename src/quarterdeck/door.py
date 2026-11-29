@@ -682,7 +682,8 @@ class Door:
             screen = self.screen()
         return screen
 
-    def deliver(self, text: str, speed: str | None = None, confirm: bool = True, proof=None, verify=None, *, human_wake: bool = False) -> Delivery:
+    def deliver(self, text: str, speed: str | None = None, confirm: bool = True, proof=None, verify=None, *,
+                human_wake: bool = False, before_enter=None) -> Delivery:
         from . import post_view, pr_screen, shutdown
         runtime = getattr(getattr(self.seat, 'ship', None), 'runtime', None)
         if runtime is not None:
@@ -703,7 +704,8 @@ class Door:
         with shutdown.delivery(proof):
             if proof and shutdown.requested():
                 return Delivery('withheld', 'service stopping before paste')
-            delivery = self._deliver(text, speed, confirm, proof, verify, human_wake=human_wake)
+            delivery = self._deliver(text, speed, confirm, proof, verify, human_wake=human_wake,
+                                     before_enter=before_enter)
             if (proof is not None and self.after_paste is not None and runtime is not None
                     and getattr(self.harness, 'synthetic', False) is True):
                 with suppress(Exception):  # diagnostics from the generated drill never decide delivery
@@ -720,11 +722,12 @@ class Door:
             captures[name] = capture
         proof.save(drill_box_captures=captures)
 
-    def _deliver(self, text: str, speed: str | None = None, confirm: bool = True, proof=None, verify=None, *, human_wake: bool = False) -> Delivery:
+    def _deliver(self, text: str, speed: str | None = None, confirm: bool = True, proof=None, verify=None, *,
+                human_wake: bool = False, before_enter=None) -> Delivery:
         """Type ``text`` once and confirm it, or withhold it and say why.
 
-        A slash command is typed with ``confirm=False``: the control's own confirmation
-        follows, since a local command leaves no input in the record.
+        With ``confirm=False`` the caller supplies confirmation. A bound submit also checks
+        its final draft through ``before_enter`` and leaves any newly shown dialog alone.
         """
         self.proof = proof
         self.human_wake = human_wake
@@ -732,7 +735,7 @@ class Door:
             from .human_wake import authorized
             if not human_wake or not authorized(self.seat, proof, text):
                 return Delivery("withheld", "a human's session; only the reserved fixed waking line may be typed")
-            if speed is not None or not confirm or verify is not None:
+            if speed is not None or not confirm or verify is not None or before_enter is not None:
                 return Delivery("withheld", "human wake cannot send a control or alter receipt semantics")
         elif human_wake:
             return Delivery("withheld", "human wake requires a human-owned session")
@@ -758,7 +761,8 @@ class Door:
             return Delivery('withheld', reason)
         if not self.human_wake and (reason:=paste_refusal.refused(self.seat,text,screen)):
             return Delivery('withheld',reason)
-        screen = self.clear_known(screen)  # law: one-door
+        if before_enter is None:
+            screen = self.clear_known(screen)  # law: one-door
         if wall := self.wall(screen):
             return Delivery("withheld", wall)
         if hold := pending.held(self.seat, screen, proof):
@@ -880,7 +884,8 @@ class Door:
             if current is None or current.in_mode or not proof.same_launch(self.seat):
                 return Delivery('blind', 'human wake pane changed after paste; not submitted or cleared')
         try:
-            reason = self.submit(pane.id)
+            reason = (self.submit(pane.id) if before_enter is None
+                      else self.submit(pane.id, before_enter=before_enter))
         except BaseException as error:
             if proof is None:
                 raise
@@ -1121,7 +1126,7 @@ class Door:
         except OSError:
             pass  # a log line never decides a delivery
 
-    def submit(self, pane_id: str) -> str | None:
+    def submit(self, pane_id: str, *, before_enter=None) -> str | None:
         """Enter, or a raw carriage return when the pane is in copy mode, which swallows keys."""
         current = self.activity_screen()
         self.submit_frame = current
@@ -1140,6 +1145,8 @@ class Door:
         if self.proof and not self.proof.same_launch(self.seat):
             return "launch changed before submit; no key sent"
         pane = self.tmux.pane(pane_id)
+        if before_enter is not None and not before_enter(current, pane):
+            return "bound input unconfirmed before submit; no key sent"
         if pane and pane.in_mode:
             self.tmux.paste(pane_id, "\r", bracketed=False)
         else:

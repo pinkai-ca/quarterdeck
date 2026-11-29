@@ -177,7 +177,9 @@ uses the ordinary subscription selection, pin and temporary-seat paths.
 Its conversation and workspace belong to the disposable check. Its private
 tmux server gets a fresh mode-0700 socket directory directly under the runtime
 that owns the attempt. The attempt records the endpoint in `socket.json`
-before the server starts. The collector removes the socket directory after
+before the server starts. This creator and its clients use the declared
+service environment. The ordinary seat launch supplies the seat's own ship,
+home, configuration, pin and socket. The collector removes the socket directory after
 confirming server shutdown. If the endpoint is still too long, the hold gives
 the reason `private tmux path too long`.
 
@@ -200,15 +202,15 @@ staged link.
 
 | Stage | Input budget | Evidence |
 | --- | --- | --- |
-| Baseline start | Zero | Verified executable and version, a readable record joined to this launch, and an idle composer frame from the same pane and process |
-| Baseline turn | One baseline root input | Exact input, native usage, timed close and old session prefix digest |
-| Candidate resume | Zero if no provider input | Candidate executable and version, ready composer, same record and old prefix, named remote resume. The first native append is checked here or from the first candidate input. Use a same-digest witness for ordinary Bash restart and its matched stop join |
+| Baseline start | Zero | Verified executable and version, fresh owned launch without an opening input, and an empty signed-in idle composer with measured geometry |
+| Baseline turn | One baseline root input | First exact root input past the reservation’s submit boundary, with linked usage and timed close in the saved session prefix |
+| Candidate resume | Zero if no provider input | Candidate executable and version, ready composer, same record and old prefix, and separate remote connection evidence from both launches. The first native append is checked here or from the first candidate input. Use a same-digest witness for ordinary Bash restart and its matched stop join |
 | Candidate screen | Zero if no provider input | Empty, held, folded and expanded composer, dated native model and effort results, next native model ID, status callback and measured footer. Prior same-digest evidence can supply a provider-backed control or allowance form |
 | Wrapped input | Candidate slot one | Measured idle wrapped carrier with matching IDs, one leading tab, U+200B and the opening tag on its own line. Start the fixed, bounded foreground Bash probe |
 | Queue | Candidate slot two | Exact literal queue input while the tool is working, matching removal and materialization, and explicit turn disposition. The foreground turn records usage and native close after the local gate opens. Use same-digest evidence for any busy-watch, watch completion, restoration, re-arm or remote wake and person quiet interval the turn did not demonstrate |
 | Task | Candidate slot three, at most one child | Timed Bash call and result, background task and matching stop, and the single child call, child end and final notice |
 | Manual compact and rare forms | Candidate slot four | Manual boundary, summary, timestamp and logical parent. Use separately witnessed interactive reactive automatic compact, terminal overload and usage-refusal evidence when absent from the owned record |
-| Cleanup | Zero | Named remote exercise closed, temporary seat retired and operator link and version compared before and after with the updater disabled |
+| Cleanup | Zero | Temporary seat and private server retired, with teardown tied to the observed remote connection when proved. Operator link and version compared before and after with the updater disabled |
 
 The collector reads bounded native record bytes and joined pane frames.
 The versioned case checks compare exact input bytes, fields, identifiers and
@@ -217,19 +219,26 @@ records the case, form, source, native version, executable digest and
 capture digest. Private raw captures are read in the disposable seat and
 dropped during its cleanup.
 
-The collector waits for both startup proofs before reserving the baseline
-input. The ordinary seat join needs a dated row from this launch. An undated
-record alone leaves the join pending. The Door checks that the same idle
-launch still owns a readable record continuing the startup bytes before
-pasting and again before submitting. Candidate resume requires the exact
-baseline input and close in the saved prefix. A missing resumed record, a changed path, device/inode or
-session, and a changed byte prefix have separate hold reasons. Complete rows
-appended to the same record remain outside the saved byte range. Their shapes
-can still affect whether a qualification case has enough evidence.
+The collector compares the saved launch, pane and process across the ready
+capture. Readiness can be established before Claude writes a transcript.
+The baseline reservation names the payload and both binaries. Immediately
+before Enter, the Door checks the exact idle draft on the same launch and
+captures the submit time. If a record has joined, it also captures the
+identity, length and digest of its complete prefix. An empty inventory
+supplies an empty boundary. An unreadable or competing record holds the probe.
+The ordinary seat join, independent of the prompt text, identifies the
+transcript after Enter. The first ordinary input must match the reserved
+payload, session and version, be unique, and be dated at or after the submit
+boundary. Native usage and the timed close must belong to that turn. Only
+then is the prefix saved for resume. A missing resumed record, a changed
+path, device/inode or session, and a changed byte prefix have separate hold
+reasons. Complete rows appended to the same record remain outside the saved
+byte range.
 
 Before retiring the disposable seat, the collector saves `record-shapes.json`
 in the attempt's runtime directory. A held attempt retains the file. A complete
-qualification removes it. The file shows available readings in file order from
+qualification removes it. Format 2 distinguishes an accepted prefix from an
+unconfirmed baseline reading. The file shows available readings in file order from
 the saved prefix, the resume comparison and just before cleanup. It marks the
 saved byte range, equal and changed rows by position, trailing rows and omitted
 rows. The shape uses fixed field names, JSON types, allowlisted enums, offsets
@@ -244,7 +253,11 @@ Only cases permitting a prior native source can use those receipts.
 During qualification, composer controls, status and allowance variants,
 own and busy watch, remote wake and person quiet time, and same-version
 Bash restart require separate observations where the scheduled probe does
-not capture them. The probe does not provoke failures. A future locally
+not capture them. Remote Control is requested for both launches. When a
+connection is absent, the affected remote cases hold as `remote control did
+not connect`. Unreadable or contradictory evidence has its own hold reason.
+Local observations and cleanup continue. Remote wake still requires its
+separate authority and witness. The probe does not provoke failures. A future locally
 validated emitter or fixture must have a case-specific validator before
 it can supply evidence.
 
@@ -256,7 +269,9 @@ failed launch or an unfamiliar question stops the attempt and closes the
 disposable seat. A terminal hold files one report for each declared
 recipient through the ordinary post.
 
-Contract revision 2 preserves the current unknowns. The native
+Contract revision 3 requires these readiness, turn and remote proofs.
+Earlier claims remain spent. Earlier receipts do not supply revision 3
+evidence, and their saved files remain in place. The native
 auto-default offer, inline and consecutive tabs, queue-normalized text,
 queued or unwrapped hidden characters, and inline or queued wrapper-tag
 escapes keep their narrow receipt behavior. Generic `local_bash` restore

@@ -291,13 +291,14 @@ class Tmux:
     """
 
     def __init__(self, socket: str | None = None, *, _owned=None, ship: bool = False, legacy: bool = False,
-                 name: str | None = None, command_timeout: float | None = None):
+                 name: str | None = None, command_timeout: float | None = None, _environment=None):
         self.socket = socket
         self.name = name  # the ship's, for its own server's scope
         self._runner = subprocess.run  # every command of _run goes through it
         self.started_server = None  # where this object started the ship's own server, once it has
         self._buffers = itertools.count()
         self._owned = _owned
+        self._environment = _environment
         self.held = None
         self.found_gone = False  # its own private server was already ending when the close came
         self._closed = False
@@ -310,14 +311,16 @@ class Tmux:
         return bool(self.socket and Path(self.socket).is_absolute()) and not self.ship
 
     @classmethod
-    def private(cls, fallback: Path, *, use_environment: bool = True) -> "Tmux":
+    def private(cls, fallback: Path, *, use_environment: bool = True,
+                environment: dict[str, str] | None = None) -> "Tmux":
         """A creator-owned namespace under TMUX_TMPDIR or the supplied directory.
 
         With use_environment off, always use the supplied directory and size for the root endpoint.
+        An explicit client environment also sets what this server inherits at birth.
         """
         try:
             owned = OwnedSocket(Namespace(fallback, use_environment=use_environment), root_owner=True)
-            return cls(str(owned.path), _owned=owned)
+            return cls(str(owned.path), _owned=owned, _environment=None if environment is None else environment.copy())
         except NamespacePathTooLong as error:
             raise PrivateTmuxPathTooLong(str(error)) from error
         except (OSError, OwnershipError) as error:
@@ -453,7 +456,9 @@ class Tmux:
             address = ['-L', self.socket] if self.socket else []
         # -u: a client without a UTF-8 locale prints a format's tabs as "_"; -u keeps them whatever the locale.
         command = ['tmux', '-u', *address, *args]
-        env = dict(os.environ, **{OWNER: self._owned.nonce}) if start else None
+        env = self._environment
+        if start:
+            env = {**(os.environ if env is None else env), OWNER: self._owned.nonce}
         if self.ship and not self.legacy and args and args[0] == 'new-session':
             # The ship's own server starts, and tmux copies a client's desktop variables into each new session, from
             # a declared environment, never the caller's: every seat it runs inherits it.

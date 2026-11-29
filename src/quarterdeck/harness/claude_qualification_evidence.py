@@ -32,7 +32,7 @@ ACTION = {
     forms.Step.CANDIDATE_TASK: TASK,
     forms.Step.CANDIDATE_COMPACT: COMPACT,
 }
-LAUNCH_FIELDS = {'pane', 'pid', 'at', 'version', 'sha256', 'remote', 'resume'}
+LAUNCH_FIELDS = {'pane', 'pid', 'start', 'at', 'version', 'sha256', 'remote', 'resume'}
 FRAME_FIELDS = {'pane', 'pid', 'width', 'height', 'text'}
 GEOMETRY = (120, 50)
 WRAPPED_CASES = {'wrapped-paste', 'root-turn', 'bash-timed'}
@@ -58,6 +58,7 @@ def _launch(launch, artifact):
     return (launch.keys() == LAUNCH_FIELDS
             and (launch['version'], launch['sha256']) == (artifact.version, artifact.sha256)
             and re.fullmatch(r'%[0-9]+', launch['pane']) is not None and type(launch['pid']) is int and launch['pid'] > 0
+            and re.fullmatch(r'[0-9]+', launch['start']) is not None
             and (at := when(launch['at'])) is not None and at.tzinfo is not None
             and re.fullmatch(r'qd-release-check-[0-9a-f]{8}', launch['remote']) is not None
             and (launch['resume'] is None or isinstance(launch['resume'], str) and bool(launch['resume'])))
@@ -74,7 +75,7 @@ def _screen(launch, frame):
 
 def _ready(launch, frame):
     screen = _screen(launch, frame)
-    return (screen is not None and screen.box == '' and screen.working is False and not screen.starting
+    return (screen is not None and screen.box == '' and screen.working is False and not screen.queued and not screen.starting
             and screen.interruption is None and screen.unknown is None and 'Not logged in' not in screen.text)
 
 
@@ -100,6 +101,50 @@ def baseline_joined(data):
         return launch['resume'] is None and first is not None and start is not None and first >= start
     except (TypeError, ValueError, RecursionError):
         return False
+
+
+def baseline_prompt(row):
+    if row.get('isMeta', False) is False and row.get('isVirtual', False) is False:
+        return prompt_text(row)
+    return None
+
+
+def _baseline_turn(data, launch, rows):
+    boundary = data['submission']
+    raw = data['record'].encode()
+    submitted = when(boundary['at'])
+    if (boundary.keys() != {'length', 'sha256', 'reservation', 'at'}
+            or not forms.valid_digest(boundary['reservation']) or submitted is None or submitted < when(launch['at'])
+            or type(boundary['length']) is not int or not 0 <= boundary['length'] < len(raw)):
+        return False
+    prefix = raw[:boundary['length']]
+    if (prefix and not prefix.endswith(b'\n')) or hashlib.sha256(prefix).hexdigest() != boundary['sha256']:
+        return False
+    start = prefix.count(b'\n')
+    inputs = [(i, text.strip()) for i, row in enumerate(rows)
+              if (text := baseline_prompt(row)) is not None]
+    if len(inputs) != 1 or inputs[0][0] < start or inputs[0][1] != BASELINE:
+        return False
+    first = inputs[0][0]
+    root = rows[first]
+    session = data['session']
+    if (not _error_root(root, launch, session) or when(root['timestamp']) < submitted
+            or (root.get('parentUuid') is not None
+                and not any(row.get('uuid') == root['parentUuid'] for row in rows[:first]))):
+        return False
+    chain = [root]
+    for row in rows[first + 1:]:
+        if row.get('parentUuid') != chain[-1]['uuid']:
+            continue
+        uid = row.get('uuid')
+        if (not _fresh(row, launch, session) or when(row['timestamp']) < when(chain[-1]['timestamp'])
+                or not isinstance(uid, str) or not uid):
+            return False
+        chain.append(row)
+        if row.get('subtype') == 'turn_duration':
+            return (_ended(chain) and all(sum(item.get('uuid') == member['uuid'] for item in rows) == 1
+                                          for member in chain))
+    return False
 
 
 def _fresh(row, launch, session):
@@ -306,21 +351,47 @@ def _child(chain, data, launch, rows):
                and when(row['timestamp']) >= max(endings[0], when(result['timestamp'])) for row in rows)
 
 
-def _remote_resume(rows, data, launch):
-    # Exact versioned root bridge status, bracketed by native pointer/snapshot
-    # and bound to the transport ID also written by the resumed process.
-    remote = data['remote']
-    if (remote.keys() != {'sessionId', 'bridgeSessionId', 'pid'} or remote['sessionId'] != data['session']
+def bridge_connection(rows, session, launch, remote):
+    """One link from this process and a versioned native pointer, status and event for the same session."""
+    if (remote.keys() != {'sessionId', 'bridgeSessionId', 'pid'} or remote['sessionId'] != session
             or type(remote['pid']) is not int or remote['pid'] != launch['pid']
             or not isinstance(remote['bridgeSessionId'], str) or not remote['bridgeSessionId']):
-        return False
+        return None
+    events = []
+    previous = set()
     for pointer, status, snapshot in zip(rows, rows[1:], rows[2:]):
-        if (bridge_pointer(pointer) and pointer['bridgeSessionId'] == remote['bridgeSessionId']
+        if isinstance(uid := pointer.get('uuid'), str) and uid:
+            previous.add(uid)
+        if (bridge_pointer(pointer) and pointer['sessionId'] == session
+                and pointer['bridgeSessionId'] == remote['bridgeSessionId']
                 and isinstance(url := status.get('url'), str) and url.rstrip('/').endswith('/' + remote['bridgeSessionId'])
-                and _fresh(status, launch, data['session']) and bridge_status_shape(status, status.get('parentUuid'))
-                and snapshot.get('sessionId') == data['session'] and bridge_link_event(snapshot, snapshot=True)):
-            return launch['resume'] == data['session']
-    return False
+                and _fresh(status, launch, session) and bridge_status_shape(status, status.get('parentUuid'))
+                and (status['parentUuid'] is None or status['parentUuid'] in previous)
+                and snapshot.get('sessionId') == session and (event := bridge_link_event(snapshot, snapshot=True))):
+            events.append(event)
+    return events[0] if len(events) == 1 else None
+
+
+def _remote_resume(rows, data, launch, baseline):
+    previous = data['baseline_remote']
+    before = previous['launch']
+    if (previous.keys() != {'launch', 'remote'} or baseline is None or not _launch(before, baseline)
+            or before['resume'] is not None or when(before['at']) >= when(launch['at'])
+            or (before['pid'], before['start']) == (launch['pid'], launch['start'])
+            or launch['remote'] != before['remote'] or launch['resume'] != data['session']):
+        return False
+    first = bridge_connection(rows, data['session'], before, previous['remote'])
+    resumed = bridge_connection(rows, data['session'], launch, data['remote'])
+    return first is not None and resumed is not None and first != resumed
+
+
+def _remote_cleanup(rows, data, launch):
+    session = data['session']
+    event = bridge_connection(rows, session, launch, data['remote'])
+    return (launch['resume'] == session and event is not None
+            and data['closed'] == dict(pane=launch['pane'], pid=launch['pid'], start=launch['start'],
+                                       sessionId=session, bridgeSessionId=data['remote']['bridgeSessionId'], event=event,
+                                       seat_retired=True, server_removed=True))
 
 
 def _error_root(row, launch, session):
@@ -352,7 +423,7 @@ def _operator(reading):
             and isinstance(version, str) and forms.VERSION.fullmatch(version) is not None)
 
 
-def _matches(name, artifact, data):
+def _matches(name, artifact, data, baseline):
     if name == 'operator-program':
         return data.keys() == {'operator'} and _operator(data['operator'])
     launch = data['launch']
@@ -360,31 +431,30 @@ def _matches(name, artifact, data):
         return False
     if name in ('baseline-pin', 'candidate-pin'):
         return data.keys() == {'launch'} and (launch['resume'] is None) == (name == 'baseline-pin')
-    if name == 'remote-cleanup':
-        return (data.keys() == {'launch', 'closed'} and data['closed'] == {
-            'pane': launch['pane'], 'pid': launch['pid'], 'remote': launch['remote'], 'server_removed': True})
+    if name == 'baseline-ready':
+        return data.keys() == {'launch', 'frame'} and launch['resume'] is None and _ready(launch, data['frame'])
     expected = {'launch', 'session', 'record'}
-    if name in ('baseline-ready', 'candidate-ready', 'working-queue'):
+    if name in ('candidate-ready', 'working-queue'):
         expected.add('frame')
     elif name == 'mixed-resume':
         expected.add('prefix')
     elif name == 'child':
         expected.add('child')
     elif name == 'remote-resume':
-        expected.add('remote')
-    elif name in WRAPPED_CASES:
+        expected.update(('remote', 'baseline_remote'))
+    elif name == 'remote-cleanup':
+        expected.update(('remote', 'closed'))
+    elif name in WRAPPED_CASES or name == 'baseline-turn':
         expected.add('submission')
     if data.keys() != expected:
         return False
-    if name == 'baseline-ready':
-        return baseline_joined(data) and _ready(launch, data['frame'])
     rows = _joined(data, launch)
     if name == 'candidate-ready':
         return launch['resume'] == data['session'] and _ready(launch, data['frame'])
     if name == 'mixed-resume':
         return _mixed(data, launch, rows)
     if name == 'baseline-turn':
-        return _ended(_chain(rows, launch, data['session'], BASELINE))
+        return baseline_joined(data) and _baseline_turn(data, launch, rows)
     if name == 'wrapped-paste':
         return bool(wrapped_chain(rows, data, launch))
     if name == 'root-turn':
@@ -397,7 +467,9 @@ def _matches(name, artifact, data):
     if name == 'queue-settlement':
         return _settled_queue(rows, data, launch)
     if name == 'remote-resume':
-        return _remote_resume(rows, data, launch)
+        return _remote_resume(rows, data, launch, baseline)
+    if name == 'remote-cleanup':
+        return _remote_cleanup(rows, data, launch)
     if name == 'bash-timed':
         return _timed_shell(wrapped_chain(rows, data, launch))
     if name in ('background-stop', 'child'):
@@ -427,6 +499,6 @@ def matches(case, artifact, raw, *, baseline=None):
         data = json.loads(raw, object_pairs_hook=_unique)
         return (isinstance(data, dict) and forms.canonical(data) == raw
                 and (case.name != 'mixed-resume' or baseline is not None and data['prefix']['version'] == baseline.version)
-                and bool(_matches(case.name, artifact, data)))
+                and bool(_matches(case.name, artifact, data, baseline)))
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         return False

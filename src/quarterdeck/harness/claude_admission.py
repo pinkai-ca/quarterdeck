@@ -13,7 +13,7 @@ import re
 import stat
 
 PROGRAM = 'claude'
-CONTRACT = 2
+CONTRACT = 3
 DIGEST = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}')
 METADATA_LIMIT = 32 * 1024
@@ -47,14 +47,15 @@ class Case:
 # witness must name the same executable digest and native version as the reading.
 CASES = (
     Case(Step.BASELINE_START, 'baseline-pin', 'verified launch executable and native version', (NATIVE,)),
-    Case(Step.BASELINE_START, 'baseline-ready', 'signed-in ready composer and owned record', (NATIVE,)),
-    Case(Step.BASELINE_INPUT, 'baseline-turn', 'one exact root input, assistant usage, timed close and prefix hash',
+    Case(Step.BASELINE_START, 'baseline-ready', 'owned signed-in idle empty composer with measured geometry', (NATIVE,)),
+    Case(Step.BASELINE_INPUT, 'baseline-turn', 'one reserved root input after its submit boundary, linked native usage and timed close',
          (NATIVE,)),
     Case(Step.CANDIDATE_RESUME, 'candidate-pin', 'verified launch executable and native version', (NATIVE,)),
     Case(Step.CANDIDATE_RESUME, 'candidate-ready', 'signed-in ready composer and owned record', (NATIVE,)),
     Case(Step.CANDIDATE_INPUT, 'mixed-resume', 'same session and unchanged old prefix with candidate append',
          (NATIVE,)),
-    Case(Step.CANDIDATE_RESUME, 'remote-resume', 'named remote start and resume on the same conversation'),
+    Case(Step.CANDIDATE_RESUME, 'remote-resume', 'observed remote connections on both launches of the same conversation',
+         (NATIVE,)),
     Case(Step.CANDIDATE_RESUME, 'bash-restart', 'acknowledged foreground Bash followed by the same-version stop join'),
     Case(Step.CANDIDATE_SCREEN, 'composer', 'empty, held, folded and expanded boxes with measured geometry'),
     Case(Step.CANDIDATE_SCREEN, 'model', 'measured selection, dated local result and next native model identity'),
@@ -68,7 +69,7 @@ CASES = (
     Case(Step.CANDIDATE_QUEUE, 'queue-settlement', 'explicit joined removal and materialization with turn disposition'),
     Case(Step.CANDIDATE_QUEUE, 'busy-watch', 'bound absorbed_mid_turn removal, attachment and timed root close'),
     Case(Step.CANDIDATE_QUEUE, 'own-watch', 'bound watch completion, resume or compact restoration, and re-arm'),
-    Case(Step.CANDIDATE_QUEUE, 'remote-wake', 'observed remote wake and measured person quiet interval'),
+    Case(Step.CANDIDATE_QUEUE, 'remote-wake', 'observed remote wake and measured person quiet interval', (WITNESS,)),
     Case(Step.CANDIDATE_TASK, 'bash-timed', 'timed native Bash call and result for the same tool ID'),
     Case(Step.CANDIDATE_TASK, 'background-stop', 'bound background Bash task and matching successful TaskStop'),
     Case(Step.CANDIDATE_TASK, 'child', 'one child with linked Agent call, child end and matching final notice'),
@@ -78,7 +79,7 @@ CASES = (
     Case(Step.CANDIDATE_COMPACT, 'terminal-overload', 'root synthetic 529 no-tool error and no ordinary duration',
          (NATIVE, WITNESS, EMITTER)),
     Case(Step.CANDIDATE_COMPACT, 'usage-refusal', 'root synthetic 429 no-tool error and rejected plan-window evidence'),
-    Case(Step.CLOSE, 'remote-cleanup', 'named remote test closed and private seat stopped', (NATIVE,)),
+    Case(Step.CLOSE, 'remote-cleanup', 'proved remote connection and linked private seat and server teardown', (NATIVE,)),
     Case(Step.CLOSE, 'operator-program', 'same operator link and native version before and after', (NATIVE,)),
 )
 BY_NAME = {case.name: case for case in CASES}

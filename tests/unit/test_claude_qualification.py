@@ -82,7 +82,7 @@ OPERATOR = ['/synthetic/bin/claude', '/synthetic/claude-2.1.317', '2.1.317']
 DIRECT = {
     'baseline-pin', 'baseline-ready', 'baseline-turn', 'candidate-pin', 'candidate-ready', 'mixed-resume',
     'wrapped-paste', 'root-turn', 'working-queue', 'queue-settlement', 'bash-timed', 'manual-compact',
-    'remote-cleanup', 'operator-program',
+    'remote-resume', 'remote-cleanup', 'operator-program',
 }
 
 
@@ -92,6 +92,7 @@ def moment(second):
 
 def launch(world, baseline):
     return dict(pane='%1' if baseline else '%2', pid=100 if baseline else 101, at=moment(0 if baseline else 10),
+                start='1000' if baseline else '2000',
                 version='2.1.317' if baseline else world.candidate.version,
                 sha256=world.pin.sha256 if baseline else world.candidate.sha256,
                 remote='qd-release-check-aabbccdd', resume=None if baseline else SESSION)
@@ -160,9 +161,27 @@ def candidate_rows():
 
 
 def startup_rows():
-    # A title can be written before the first dated startup event.
-    return [dict(type='custom-title', sessionId=SESSION, customTitle='Synthetic seat'),
-            row('system', 0, 'startup', subtype='bridge_status')]
+    return bridge_rows(baseline=True)
+
+
+def bridge_rows(*, baseline):
+    rows = remote_control_startup(SESSION)
+    if not baseline:
+        rows = rows[-3:]
+    pointer, status, event = rows[-3:]
+    second = 0 if baseline else 10
+    if not baseline:
+        pointer['bridgeSessionId'] += '-resumed'
+        status['url'] += '-resumed'
+        status['content'] += '-resumed'
+        status['uuid'] += '-resumed'
+        event['records'][0]['event_id'] = event['records'][0]['event_id'][:-1] + '2'
+    status.update(version='2.1.317' if baseline else CANDIDATE_VERSION, timestamp=moment(second))
+    return rows
+
+
+def bridge_registration(seen, rows):
+    return dict(sessionId=SESSION, pid=seen['pid'], bridgeSessionId=rows[-3]['bridgeSessionId'])
 
 
 def fields(world, case):
@@ -171,13 +190,28 @@ def fields(world, case):
     name = case.name
     data = dict(launch=seen, session=SESSION, record=jsonl(old_rows() + ([] if baseline else candidate_rows())))
     if name == 'baseline-ready':
-        data['record'] = jsonl(startup_rows())
+        data = dict(launch=seen)
+    if name == 'baseline-turn':
+        raw = qualification.reservation_bytes(case.step, qualification.COSTS[case.step],
+                                             forms.Artifact(world.candidate.version, world.candidate.sha256),
+                                             forms.Artifact('2.1.317', world.pin.sha256))
+        data['submission'] = dict(length=0, sha256=sha256(b'').hexdigest(), reservation=sha256(raw).hexdigest(),
+                                  at=moment(0.5))
     if name == 'operator-program':
         return dict(operator=[OPERATOR, OPERATOR])
     if name.endswith('-pin'):
         return dict(launch=seen)
-    if name == 'remote-cleanup':
-        return dict(launch=seen, closed=dict(pane=seen['pane'], pid=seen['pid'], remote=seen['remote'], server_removed=True))
+    if name in ('remote-resume', 'remote-cleanup'):
+        bridge = bridge_rows(baseline=False)
+        data['remote'] = bridge_registration(seen, bridge)
+        data['record'] = jsonl([*startup_rows(), *old_rows(), *bridge])
+        if name == 'remote-resume':
+            first = launch(world, True)
+            data['baseline_remote'] = dict(launch=first, remote=bridge_registration(first, startup_rows()))
+        else:
+            data['closed'] = dict(pane=seen['pane'], pid=seen['pid'], start=seen['start'], sessionId=SESSION,
+                                  bridgeSessionId=data['remote']['bridgeSessionId'],
+                                  event=bridge[-1]['records'][0]['event_id'], seat_retired=True, server_removed=True)
     if name.endswith('-ready') or name == 'working-queue':
         data['frame'] = dict(pane=seen['pane'], pid=seen['pid'], width=120, height=50,
                              text=WORKING if name == 'working-queue' else READY)
@@ -276,12 +310,12 @@ def test_staged_digest_has_one_durable_attempt_and_one_baseline_four_candidate_o
     assert release.status(world.origin) == ([], [EVIDENCE_NOTICE])
     assert native.BASELINE.encode() not in (world.folder / 'admission.json').read_bytes()
 
-    # Interpret a receipt from the earlier format as evidence without rewriting it.
+    # Earlier terminal receipts keep the digest spent without supplying new-format evidence.
     legacy = forms.canonical(dict(state='admitted', stage='complete', details=[], admission=first.admission))
     result_path.write_bytes(legacy)
     result_path.chmod(0o400)
-    assert qualification.saved_result(world.origin.runtime, world.candidate.sha256) == first
-    assert release.status(world.origin) == ([], [EVIDENCE_NOTICE])
+    stale = qualification.saved_result(world.origin.runtime, world.candidate.sha256)
+    assert (stale.state, stale.stage, stale.admission) == ('held', 'storage', None)
     assert result_path.read_bytes() == legacy
 
     again = Transport(world)
@@ -422,13 +456,15 @@ def test_candidate_remote_resume_requires_the_measured_bridge_shape(world):
     case = forms.BY_NAME['remote-resume']
     artifact = forms.Artifact(world.candidate.version, world.candidate.sha256)
     data = fields(world, case)
-    pointer, status, snapshot = remote_control_startup(SESSION)[-3:]
-    status.update(version=world.candidate.version, timestamp=moment(11))
-    data['remote'] = dict(sessionId=SESSION, bridgeSessionId=pointer['bridgeSessionId'], pid=data['launch']['pid'])
-    data['record'] = jsonl([*old_rows(), pointer, status, snapshot])
-    assert native.matches(case, artifact, forms.canonical(data))
+    baseline = forms.Artifact('2.1.317', world.pin.sha256)
+    bridge = bridge_rows(baseline=False)
+    assert native.matches(case, artifact, forms.canonical(data), baseline=baseline)
+    assert not native.matches(case, artifact, forms.canonical(data | {'record': jsonl([*old_rows(), *bridge])}),
+                              baseline=baseline)
+    status = bridge[1]
     status['version'] = '2.1.331'
-    assert not native.matches(case, artifact, forms.canonical(data | {'record': jsonl([pointer, status, snapshot])}))
+    assert not native.matches(case, artifact, forms.canonical(data | {'record': jsonl([*startup_rows(), *bridge])}),
+                              baseline=baseline)
 
 
 def test_candidate_child_requires_the_measured_completion_notice(world):
@@ -491,6 +527,79 @@ def test_prior_receipt_must_match_declared_digest_case_and_artifact(world):
     path.write_bytes(path.read_bytes() + b' ')
     path.chmod(0o400)
     assert run(world, prior=proof).details[0].startswith('busy-watch: same-digest witness receipt')
+
+
+def test_earlier_contract_receipts_remain_on_disk_without_admitting_or_retrying(world):
+    first = run(world)
+    receipt = world.folder / 'admission.json'
+    claim = world.folder / 'started.json'
+    diagnostic = world.folder / qualification.RECORD_SHAPES
+    diagnostic.write_bytes(b'{"format":1}\n')
+
+    def earlier(path):
+        fields = json.loads(path.read_bytes())
+        raw = forms.canonical(fields | {'contract': forms.CONTRACT - 1})
+        path.chmod(0o600)
+        path.write_bytes(raw)
+        path.chmod(0o400)
+        return raw
+
+    old_receipt = earlier(receipt)
+    assert forms.read(world.origin.runtime, world.candidate.sha256, sha256(old_receipt).hexdigest()) is None
+    assert qualification.saved_result(world.origin.runtime, world.candidate.sha256).admission is None
+    old_claim = earlier(claim)
+    result = qualification.saved_result(world.origin.runtime, world.candidate.sha256)
+    assert result.details == ('earlier qualification receipt; no automatic retry',)
+    transport = Transport(world)
+    assert run(world, transport).state == 'already attempted'
+    assert transport.opened == 0 and first.admission is not None
+    assert receipt.read_bytes() == old_receipt and claim.read_bytes() == old_claim
+    assert diagnostic.read_bytes() == b'{"format":1}\n'
+
+    digest = witnesses(world, {'busy-watch'})['busy-watch']
+    folder = world.origin.runtime / 'program-releases' / forms.PROGRAM / 'witnesses'
+    raw = earlier(folder / f'{digest}.json')
+    old_digest = sha256(raw).hexdigest()
+    (folder / f'{digest}.json').rename(folder / f'{old_digest}.json')
+    artifact = forms.Artifact(world.candidate.version, world.candidate.sha256)
+    assert qualification.read_witness(world.origin.runtime, forms.BY_NAME['busy-watch'], artifact, old_digest) is None
+
+
+def test_baseline_turn_receipt_is_bound_to_the_durable_reservation(world):
+    def change(item):
+        if item.observation.name != 'baseline-turn':
+            return item
+        fields = json.loads(item.evidence)
+        fields['submission']['reservation'] = 'a' * 64
+        raw = forms.canonical(fields)
+        return replace(item, evidence=raw, observation=replace(item.observation, evidence=sha256(raw).hexdigest()))
+
+    transport = Transport(world, modify=change)
+    result = run(world, transport)
+    assert result.stage == forms.Step.BASELINE_INPUT
+    assert result.details[0].startswith('baseline-turn: native evidence is not bound')
+    assert transport.submissions == [forms.Step.BASELINE_INPUT] and transport.closed == 1
+    assert not (world.folder / '02.json').exists()
+
+
+@pytest.mark.parametrize('accepted', [True, False])
+def test_the_door_checks_the_bound_draft_at_enter(accepted):
+    door = Door.__new__(Door)
+    pane = SimpleNamespace(id='%1', pid=100, in_mode=False)
+    draft = replace(ClaudeHarness().screen(READY), box=native.BASELINE)
+    keys = []
+    door.tmux = SimpleNamespace(pane=lambda target: pane, keys=lambda *args: keys.append(args))
+    door.harness, door.before_submit, door.proof = ClaudeHarness(), draft, None
+    door.activity_screen = lambda: draft
+    door.adapter_obstruction = lambda _: None
+
+    def before_enter(screen, current):
+        assert screen is draft and current is pane and not keys
+        return accepted
+
+    reason = door.submit(pane.id, before_enter=before_enter)
+    assert (reason is None) == accepted
+    assert keys == ([(pane.id, 'Enter')] if accepted else [])
 
 
 def test_a_held_publisher_pointer_or_altered_binary_cannot_start(world):
@@ -571,7 +680,7 @@ def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(wo
         assert tmux is private
         assert copied.program_pins[forms.PROGRAM].sha256 == world.candidate.sha256
         assert ship.load(copied.folder).program_pins == copied.program_pins
-        return SimpleNamespace(name=spec.name, restart=lambda: lifecycle.append(('restart', spec.name)),
+        return SimpleNamespace(name=spec.name, restart=lambda *, strict: lifecycle.append(('restart', spec.name, strict)),
                                harness=SimpleNamespace(session_id=lambda path: SESSION),
                                first_message=lambda **options: (None, []))
 
@@ -587,7 +696,8 @@ def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(wo
             selected.append(pin)
             assert private_seat.baseline.name.startswith('release-check-') and pin.verified().read_bytes() == world.body
             assert private_seat.start().name == private_seat.resume().name
-    assert len(selected) == 1 and lifecycle[0] == ('up', False) and lifecycle[1][0] == 'restart'
+    assert len(selected) == 1
+    assert lifecycle == [('up', False), ('restart', private_seat.baseline.name, (forms.PROGRAM, world.candidate.sha256))]
 
 
 
@@ -631,6 +741,12 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
         monkeypatch.delenv('TMUX_TMPDIR', raising=False)
     else:
         monkeypatch.setenv('TMUX_TMPDIR', str(ambient))
+    monkeypatch.setenv('LANG', 'C')
+    monkeypatch.setenv('HTTPS_PROXY', 'https://fixture.invalid:8443')
+    monkeypatch.setenv('CLAUDE_CODE_CHILD_SESSION', 'fixture-child')
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', '/fixture/caller/config')
+    monkeypatch.setenv('ANTHROPIC_BASE_URL', 'https://override.invalid')
+    monkeypatch.setenv('QD_SEAT', 'caller')
     config = folder / 'empty-subscription-config'
     config.mkdir()
     origin = ship.Ship(folder, 'origin', 'operator', folder,
@@ -665,7 +781,19 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
         assert server.run('display-message', '-p', '#{socket_path}').strip() == str(endpoint)
         target = f'={self.host.baseline.spec.session}:'
         assert server.run('show-options', '-v', '-t', target, 'default-size').strip() == '120x50'
-        assert json.loads(socket_receipt.read_bytes()) == {'socket': str(endpoint)}
+        assert json.loads(socket_receipt.read_bytes()) == {'contract': forms.CONTRACT, 'socket': str(endpoint)}
+        environment = dict(line.split('=', 1) for line in server.run('show-environment', '-g').splitlines()
+                           if '=' in line)
+        assert environment['LANG'] == 'C'
+        assert environment['HTTPS_PROXY'] == 'https://fixture.invalid:8443'
+        assert not {'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'QD_SEAT'} & environment.keys()
+        assert server.session_environment(self.host.baseline.spec.session, 'QD_SHIP') == str(
+            self.host.baseline.ship.folder)
+        # A later client's desktop settings have the same filtered environment as the creator.
+        monkeypatch.setenv('DISPLAY', ':fixture-late')
+        another = server.new_session('fixture-copy')
+        assert server.session_environment('fixture-copy', 'DISPLAY') != ':fixture-late'
+        server.kill_session_id(another)
         assert not list(ambient.iterdir())
         raise qualification.Stop('sign-in required')
 
@@ -678,6 +806,7 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
         assert not list(runtime.glob('qd-pt-*'))
         assert not list(ambient.iterdir())
         assert os.environ.get('TMUX_TMPDIR') == (None if case == 'absent' else str(ambient))
+        assert os.environ['CLAUDE_CONFIG_DIR'] == '/fixture/caller/config'
         if case == 'too-long':
             assert not observed and not socket_receipt.exists()
             shapes = json.loads((world.folder / qualification.RECORD_SHAPES).read_bytes())
@@ -690,10 +819,11 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
             assert all('The reason was private tmux path too long.' in message.body for message in reports)
         else:
             assert len(observed) == 1 and not observed[0].parent.exists(), stopped
-            assert json.loads(socket_receipt.read_bytes()) == {'socket': str(observed[0])}
+            assert json.loads(socket_receipt.read_bytes()) == {'contract': forms.CONTRACT, 'socket': str(observed[0])}
             assert result.stage == forms.Step.BASELINE_START and result.details[0] == 'sign-in required'
             assert [json.loads(ticket.read_bytes()) for ticket in world.folder.glob('[0-9][0-9].json')] == [
-                {'stage': forms.Step.BASELINE_START, 'baseline_inputs': 0, 'candidate_inputs': 0, 'children': 0}]
+                {'contract': forms.CONTRACT, 'stage': forms.Step.BASELINE_START,
+                 'baseline_inputs': 0, 'candidate_inputs': 0, 'children': 0}]
     finally:
         if not list(runtime.glob('qd-pt-*')):
             world.staged.parent.chmod(0o700)
@@ -702,16 +832,45 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
 
 
 START_HOLDS = {
-    'no-record': 'baseline record unavailable',
-    'undated-record': 'baseline record unavailable',
-    'partial-record': 'baseline record unavailable',
-    'foreign-session': 'baseline record unavailable',
     'no-composer': 'baseline composer unproved',
+    'wrong-geometry': 'baseline composer unproved',
+    'login-screen': 'sign-in required',
+    'launch-changed-at-ready': 'qualification launch changed',
+    'implicit-opening': 'launch failed',
 }
 TURN_HOLDS = {
-    'join-lost-before-submit': 'exact submission unconfirmed',
-    'no-prefix': 'baseline prefix unavailable',
+    'join-lost-before-submit': 'baseline record changed',
+    'launch-changed-before-submit': 'qualification launch changed',
+    'changed-draft': 'exact submission unconfirmed',
+    'working-draft': 'exact submission unconfirmed',
+    'competing-record': 'baseline record ambiguous',
+    'undated-record': 'baseline record unavailable',
+    'unreadable-inventory': 'baseline record unavailable',
+    'partial-record': 'baseline record unavailable',
+    'foreign-session': 'baseline record unavailable',
+    'no-prefix': 'baseline record changed',
+    'no-new-record': 'baseline prefix unavailable',
+    'join-replaced': 'baseline record changed',
+    'join-rewritten': 'baseline record changed',
+    'tail-partial': 'baseline record unavailable',
     'unproved-baseline': 'baseline evidence unproved',
+    'unlinked-usage': 'baseline evidence unproved',
+    'unlinked-close': 'baseline evidence unproved',
+    'stale-baseline': 'baseline evidence unproved',
+    'duplicate-baseline': 'baseline evidence unproved',
+    'wrong-input': 'baseline evidence unproved',
+    'wrong-version': 'baseline evidence unproved',
+    'wrong-session': 'baseline record unavailable',
+}
+NO_BASELINE_SUBMIT = {
+    'join-lost-before-submit', 'launch-changed-before-submit', 'changed-draft', 'working-draft', 'competing-record',
+    'undated-record', 'unreadable-inventory', 'partial-record', 'foreign-session',
+}
+REMOTE_CASES = {
+    'remote-baseline-absent': qualification.REMOTE_DISCONNECTED,
+    'remote-candidate-absent': qualification.REMOTE_DISCONNECTED,
+    'remote-candidate-unreadable': qualification.REMOTE_UNREADABLE,
+    'remote-candidate-contradictory': qualification.REMOTE_CONTRADICTORY,
 }
 RESUME_HOLDS = {
     'unavailable-resume': 'resumed record unavailable',
@@ -722,8 +881,8 @@ RESUME_HOLDS = {
 
 
 @pytest.mark.parametrize('missing', [None, 'wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode',
-                                     'manual-compact', 'late-append', 'delayed-record',
-                                     *START_HOLDS, *TURN_HOLDS, *RESUME_HOLDS])
+                                     'manual-compact', 'late-append', 'no-record',
+                                     *START_HOLDS, *TURN_HOLDS, *RESUME_HOLDS, *REMOTE_CASES])
 def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_posts_one_hold(
         world, tmp_path, monkeypatch, missing):
     folder = world.origin.folder
@@ -749,7 +908,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     assert qualification.run_pending(replace(origin, release_qualification=None)) is None
 
     state = SimpleNamespace(due=299, active='inactive', submits=[], cleaned=0, already_released=False,
-                            elapsed=0, pending_append=None, fresh_appended=False, resumed=False)
+                            elapsed=0, pending_append=None, fresh_appended=False, resumed=False, replaced_pid=False)
     shape_path = world.folder / qualification.RECORD_SHAPES
     private = SimpleNamespace(_private=True, _owned=object(), _closed=False,
                               socket=str(folder / 'runtime' / 'fake-socket' / 's'))
@@ -767,12 +926,13 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         assert words[3:] == ('default-size', '120x50')
 
     private.run = geometry
-    def private_server(path, *, use_environment):
+    def private_server(path, *, use_environment, environment):
         assert path == origin.runtime and not use_environment
         return private
 
     monkeypatch.setattr(collector.Tmux, 'private', private_server)
     monkeypatch.setattr(collector, 'operator_program', lambda: OPERATOR)
+    monkeypatch.setattr(collector, 'process_alive', lambda *_: not private._closed and not state.replaced_pid)
     monkeypatch.setattr(collector, 'TAKE_SECONDS', 2)
     monkeypatch.setattr(unit_hold, '_show', lambda name, *_:
                         {'ActiveState': 'active', 'SubState': 'waiting', 'Unit': 'harness-sweep.service', 'WakeSystem': 'no'}
@@ -781,10 +941,6 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
     def advance(seconds):
         state.elapsed += seconds
-        if missing == 'delayed-record' and not state.submits and not state.startup_dated:
-            assert not (world.folder / '01.json').exists()
-            state.baseline.append(startup_rows()[1:])
-            state.startup_dated = True
         if state.pending_append is not None:
             assert state.submits == [native.BASELINE, native.WRAPPED]
             next_step = list(forms.Step).index(forms.Step.CANDIDATE_QUEUE)
@@ -794,6 +950,14 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             state.fresh_appended = True
 
     monkeypatch.setattr(collector, 'time', SimpleNamespace(monotonic=lambda: state.elapsed, sleep=advance))
+    iterdir = Path.iterdir
+
+    def records_directory(path):
+        if missing == 'unreadable-inventory' and path.name == 'projects' and path.is_relative_to(world.folder):
+            raise PermissionError('synthetic directory read failed')
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, 'iterdir', records_directory)
 
     class PrivateSeat(seat.Seat):
         def __init__(self, copied, spec, tmux, *, resumed=False):
@@ -806,12 +970,24 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         def publish_launch(self):
             seen = launch(world, not self.resumed)
             spec = self.adapter_spec()
-            native_launch = self.harness.launch(spec, self.pool, self.home, self.folder / 'brief', seen['resume'], None)
+            brief = self.ship.runtime / 'brief' / f'{self.name}.md'
+            native_launch = self.harness.launch(spec, self.pool, self.home, brief, seen['resume'], None)
             assert spec.cwd == self.ship.workspace
             assert Path(native_launch.env['CLAUDE_CONFIG_DIR']) == self.raw.parents[2]
             receipt = seat.Launched(seen['pane'], seen['pid'], seen['at'], self.pool.name, seen['resume'],
-                                    list(native_launch.argv), seen['version'], self.spec.harness)
+                                    list(native_launch.argv), seen['version'], self.spec.harness, start=seen['start'])
+            if missing == 'implicit-opening':
+                receipt.argv.append('Unreserved opening')
             receipt.write(self.trusted / trusted_files.LAUNCH)
+
+        def register_bridge(self, rows):
+            seen = launch(world, not self.resumed)
+            path = self.home / 'sessions' / f"{seen['pid']}.json"
+            path.parent.mkdir(exist_ok=True)
+            fields = bridge_registration(seen, rows)
+            if self.resumed and missing == 'remote-candidate-contradictory':
+                fields['pid'] += 1
+            path.write_text('{' if self.resumed and missing == 'remote-candidate-unreadable' else json.dumps(fields))
 
         def first_message(self, **options):
             return None, []
@@ -820,20 +996,25 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             assert not resume and not self.resumed
             self.publish_launch()
             self.raw.parent.mkdir(parents=True)
-            state.baseline, state.startup_dated = self, False
             rows = startup_rows()
-            if missing in ('undated-record', 'delayed-record'):
+            if missing == 'undated-record':
                 self.append(rows[:1])
                 assert self.join().record is None
             elif missing == 'partial-record':
                 self.raw.write_text(jsonl(rows).rstrip('\n'))
             elif missing == 'foreign-session':
-                self.append([rows[0], dict(rows[1], sessionId='foreign-native-session')])
-            elif missing != 'no-record':
+                self.append([rows[0], dict(rows[-2], sessionId='foreign-native-session')])
+            elif missing == 'remote-baseline-absent':
+                self.append([row('system', 0, 'startup', subtype='info')])
+            elif missing not in ('no-record', 'no-new-record'):
                 self.append(rows)
+                self.register_bridge(rows)
+                if missing == 'competing-record':
+                    self.raw.with_name('other.jsonl').write_text(jsonl(rows))
 
-        def restart(self):
+        def restart(self, *, strict):
             assert self.resumed and self.raw.is_file()
+            assert strict == (forms.PROGRAM, world.candidate.sha256)
             state.resumed = True
             self.publish_launch()
             if missing == 'resume-rewrite':
@@ -854,10 +1035,15 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                         attachment={'type': 'prompt_snapshot', 'content': 'private prompt snapshot',
                                     'runtime-key-with-native-id': 'private value'}),
                 ])
+            if missing != 'remote-candidate-absent':
+                rows = bridge_rows(baseline=False)
+                self.append(rows)
+                self.register_bridge(rows)
 
         def pane(self):
             bound = self.launched()
-            return SimpleNamespace(id=bound.pane, pid=bound.pid, width=120, height=50, dead=False)
+            width = 119 if missing == 'wrong-geometry' else 120
+            return SimpleNamespace(id=bound.pane, pid=bound.pid, width=width, height=50, dead=False, in_mode=False)
 
         def record(self):
             if self.resumed and missing == 'unavailable-resume':
@@ -885,7 +1071,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             yield instance
         finally:
             assert shape_path.exists()
-            assert instance.raw.exists() == (missing not in ('no-record', 'no-prefix', 'join-lost-before-submit'))
+            assert instance.raw.exists() == (missing not in ('no-new-record', 'no-prefix', 'join-lost-before-submit'))
             # As the real teardown does once the program is proved ended: its launch record goes, then its home.
             (instance.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
             shutil.rmtree(instance.home, ignore_errors=True)
@@ -902,7 +1088,14 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                        and not (self.seat.ship.workspace / '.qualification-release').exists())
             self.captured_pane = self.seat.pane()
             self.captured_text = WORKING if working or missing == 'no-composer' else READY
+            if missing == 'login-screen':
+                self.captured_text += 'Not logged in\n'
+            if missing == 'launch-changed-at-ready':
+                state.replaced_pid = True
             return self.seat.harness.screen(self.captured_text)
+
+        def matches(self, box, screen):
+            return box.matches(screen.box)
 
         def reading(self, screen):
             return SimpleNamespace(open=screen.box == '')
@@ -919,19 +1112,24 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                 replacement.replace(self.seat.raw)
             self.seat.append(rows)
 
-        def deliver(self, payload, *, confirm=True, verify):
+        def deliver(self, payload, *, confirm=True, verify, before_enter=None):
             step = next(step for step, expected in native.ACTION.items() if payload == expected)
             ticket = world.folder / f'{list(forms.Step).index(step):02d}.json'
             assert (world.folder / 'started.json').is_file() and json.loads(ticket.read_bytes())['stage'] == step
             assert verify() and payload not in state.submits
-            assert confirm == (payload != native.WRAPPED)
-            if payload == native.BASELINE and missing not in START_HOLDS:
-                assert self.seat.lookup_record() == self.seat.raw
-                assert self.seat.raw.read_text() == jsonl(startup_rows())
+            assert confirm == (payload not in (native.BASELINE, native.WRAPPED))
+            if payload == native.BASELINE:
+                assert before_enter is not None
                 if missing == 'join-lost-before-submit':
                     self.seat.raw.unlink()
-                    assert not verify()
-                    return Delivery('blind', 'synthetic join lost after paste')
+                if missing == 'launch-changed-before-submit':
+                    state.replaced_pid = True
+                assert verify()
+                screen = self.screen()
+                draft = replace(screen, box='Other draft' if missing == 'changed-draft' else payload,
+                                working=missing == 'working-draft')
+                if not before_enter(draft, self.captured_pane):
+                    return Delivery('blind', 'synthetic final check held')
             if payload == native.WRAPPED:
                 # Already present at submit, although dated within the candidate launch.
                 self.seat.append([dict(wrapped_root(), uuid='earlier-wrapped', timestamp=moment(10))])
@@ -941,8 +1139,38 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             if payload == native.BASELINE:
                 if missing == 'no-prefix':
                     self.seat.raw.unlink()
-                elif missing not in START_HOLDS:
-                    self.seat.append(old_rows()[:-1] if missing == 'unproved-baseline' else old_rows())
+                elif missing == 'tail-partial':
+                    with self.seat.raw.open('a') as stream:
+                        stream.write('{')
+                elif missing != 'no-new-record':
+                    rows = old_rows()
+                    if missing == 'no-record':
+                        self.seat.append(startup_rows())
+                        self.seat.register_bridge(startup_rows())
+                    elif missing == 'join-replaced':
+                        replacement = self.seat.raw.with_suffix('.replacement')
+                        replacement.write_bytes(self.seat.raw.read_bytes())
+                        replacement.replace(self.seat.raw)
+                    elif missing == 'join-rewritten':
+                        self.seat.raw.write_text(self.seat.raw.read_text().replace('Synthetic seat', 'Changed title'))
+                    elif missing == 'unproved-baseline':
+                        rows.pop()
+                    elif missing == 'unlinked-usage':
+                        rows[1]['parentUuid'] = 'different-input'
+                    elif missing == 'unlinked-close':
+                        rows[-1]['parentUuid'] = 'different-answer'
+                    elif missing == 'stale-baseline':
+                        rows[0]['timestamp'] = moment(0.25)
+                    elif missing == 'duplicate-baseline':
+                        rows.append(root(4, 'duplicate-input', native.BASELINE))
+                    elif missing == 'wrong-input':
+                        rows[0]['message']['content'] = 'Other input'
+                    elif missing == 'wrong-version':
+                        rows[0]['version'] = CANDIDATE_VERSION
+                    elif missing == 'wrong-session':
+                        rows[0]['sessionId'] = 'foreign-native-session'
+                    self.seat.append(rows)
+                return Delivery('typed', 'synthetic transport')
             elif payload == native.WRAPPED:
                 if missing != 'wrapped-paste':
                     state.pending_append = self.append_wrapped
@@ -967,7 +1195,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
     class SynchronousSchedule:
         def tick(self, configured):
-            state.result = qualification.run_pending(configured, clock=lambda: 1000)
+            state.result = qualification.run_pending(configured, clock=lambda: AT.timestamp() + 0.5)
 
     monkeypatch.setattr(qualification, 'Schedule', SynchronousSchedule)
     state.active = 'inactive'
@@ -978,14 +1206,14 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     if missing in START_HOLDS:
         assert state.submits == []
         tickets = [json.loads(path.read_bytes()) for path in sorted(world.folder.glob('[0-9][0-9].json'))]
-        assert tickets == [{'stage': forms.Step.BASELINE_START, 'baseline_inputs': 0,
+        assert tickets == [{'contract': forms.CONTRACT, 'stage': forms.Step.BASELINE_START, 'baseline_inputs': 0,
                             'candidate_inputs': 0, 'children': 0}]
     elif missing in TURN_HOLDS or missing in RESUME_HOLDS:
-        assert state.submits == ([] if missing == 'join-lost-before-submit' else expected[:1])
+        assert state.submits == ([] if missing in NO_BASELINE_SUBMIT else expected[:1])
     else:
         assert state.submits == (expected[:2] if wrapped_hold else expected)
     assert state.resumed == (missing not in START_HOLDS and missing not in TURN_HOLDS)
-    held = missing and missing != 'delayed-record'
+    held = missing and missing != 'no-record'
     assert (state.cleaned, state.result.state) == (1, 'held' if held else EVIDENCE_STATE)
     first_result = state.result
     Service.stage_program_releases(service)
@@ -1010,6 +1238,14 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             reason = 'wrapped-paste'
             assert state.result.details[0] == qualification.WRAPPED_UNCONFIRMED
             assert state.result.stage == forms.Step.CANDIDATE_INPUT
+        elif missing in REMOTE_CASES:
+            reason = REMOTE_CASES[missing]
+            remote = [name for name in ('remote-resume', 'remote-cleanup') if
+                      any(line.startswith(f'{name}: {reason}') for line in state.result.details)]
+            assert remote == (['remote-resume'] if missing == 'remote-baseline-absent'
+                              else ['remote-resume', 'remote-cleanup'])
+            assert state.result.stage == 'evidence'
+            assert not any(line.startswith('remote-wake:') for line in state.result.details)
         else:
             reason = 'manual-compact'
             assert state.result.details[0].startswith(f'{reason}:')
@@ -1025,6 +1261,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             assert value.encode() not in raw
         assert stat.S_IMODE(shape_path.stat().st_mode) == 0o400
         shapes = json.loads(raw)
+        assert shapes['format'] == 2
         resumed = shapes['resume_comparison']
         saved = shapes['saved_prefix']
         if missing in START_HOLDS:
@@ -1036,7 +1273,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             assert shapes['baseline_ready_proved'] and not shapes['baseline_turn_proved']
             assert shapes['baseline_input_time'] == 'unavailable'
         elif missing == 'unproved-baseline':
-            assert saved['row_count'] == len(startup_rows()) + 2
+            assert saved['status'] == 'unavailable'
+            assert saved['last_baseline_read']['row_count'] == len(startup_rows()) + 2
             assert shapes['baseline_ready_proved'] and not shapes['baseline_turn_proved']
         elif missing == 'unavailable-resume':
             assert resumed == {'status': 'unavailable'}
@@ -1049,14 +1287,15 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             comparison = resumed['comparison']
             assert comparison['same_file'] and comparison['same_session'] and not comparison['starts_with_saved_bytes']
             assert comparison['changed_rows'] == 1
-            assert [entry['coverage'] for entry in resumed['rows']] == ['unchanged'] * 3 + ['changed', 'unchanged']
+            assert [entry['coverage'] for entry in resumed['rows']] == (
+                ['unchanged'] * (len(startup_rows()) + 1) + ['changed', 'unchanged'] + ['beyond saved rows'] * 3)
         elif missing == 'late-append':
             comparison = resumed['comparison']
             assert comparison['starts_with_saved_bytes'] and comparison['changed_rows'] == 0
             count = len(startup_rows()) + len(old_rows())
             assert saved['row_count'] == count
             assert [entry['coverage'] for entry in saved['rows']] == ['saved'] * count
-            tail = resumed['rows'][count:]
+            tail = resumed['rows'][count:count + 3]
             assert [entry['coverage'] for entry in tail] == ['appended'] * 3
             assert [entry['offset_ms'] for entry in tail] == [3000, None, 5000]
             duration, flow, attachment = [entry['shape']['keys'] for entry in tail]
@@ -1072,7 +1311,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         assert reports == []
         evidence = (world.folder / 'admission.json').read_bytes()
         assert json.loads((world.folder / 'result.json').read_bytes()) == {
-            'state': EVIDENCE_STATE, 'stage': 'complete', 'details': [EVIDENCE_DETAIL],
+            'contract': forms.CONTRACT, 'state': EVIDENCE_STATE, 'stage': 'complete', 'details': [EVIDENCE_DETAIL],
             'admission': sha256(evidence).hexdigest(),
         }
         assert state.result == first_result

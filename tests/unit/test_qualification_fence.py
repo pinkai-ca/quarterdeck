@@ -260,7 +260,9 @@ def test_the_lease_ends_the_private_server_and_seat_and_carries_or_keeps_its_ren
             with release._directory(source.path / "qualifications", 0o700, create_in=source) as parent:
                 os.close(release._owned_file(parent.path / "attempt.lock", os.O_RDWR | os.O_CREAT, 0o600))
                 with release._directory(parent.path / digest, 0o700, create_in=parent) as attempt:
-                    qualification._publish(attempt, "started.json", b"{}")
+                    baseline = forms.Artifact("2.1.317", fenced.world.pin.sha256)
+                    claim = qualification._entry(fenced.origin, fenced.world.candidate, baseline)
+                    qualification._publish(attempt, "started.json", forms.canonical(claim))
         folder = private_folder(fenced)
         nested = nested_declaration(folder, fenced.staged)
         assert pool_fence.bind_nested(fenced.folder, folder, ["claude-x"], socket=own.socket)
