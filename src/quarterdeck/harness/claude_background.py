@@ -232,6 +232,12 @@ def dated_row(at, row):
     return None
 
 
+def resume_lineage(row, session):
+    return (type(row.get('v')) is int
+            and row == {'type': 'derived-from', 'v': 1, 'sessionId': session,
+                        'sessions': [{'type': 'claude_code_session', 'id': session, 'via': 'resume'}]})
+
+
 def stopped_resume_notice(entry, session):
     """The measured 2.1.331 resume notice for a task the previous process left running. Whether that task's output
     was delivered is not in the record. Return only its identities for a separate durable proof."""
@@ -261,7 +267,7 @@ class PendingNotice:
     at: datetime
     dequeued_at: datetime | None = None
     absorption: 'BashAbsorption | None' = None
-    watch: 'WatchNoticeAbsorption | None' = None
+    completion: 'TaskNoticeAbsorption | None' = None
     early: 'EarlyWatchBinding | None' = None
     read: int = 0  # rows this queue has read since the enqueue
     unmeasured: bool = False  # a row since the enqueue that no measured absorption admits before its opening row
@@ -285,11 +291,19 @@ class TaskNoticeQueue:
         self.unknown = False
         self.causes = set()  # why unknown: 'stopped' names the measured resume notice; anything else is 'other'
         self.stopped = []  # (carrier time, call id, native task id), preserved across launch views
+        self.earlier_calls = set()
         self.last_call = None  # the latest root assistant row that called tools: (its uuid, its calls still open)
 
     def _unknown(self, cause='other'):
         self.pending, self.unknown = None, True
         self.causes.add(cause)
+
+    def observe_lineage(self, row):
+        if resume_lineage(row, self.session):
+            self.earlier_calls = self.background.tasks.keys() | self.background.calls.keys()
+            if (self.pending is not None and self.pending.completion is not None
+                    and self.pending.completion.timeout is not None):
+                self._unknown()
 
     def track_turn(self, row, at):
         kind = row.get('type')
@@ -337,10 +351,10 @@ class TaskNoticeQueue:
                 return disposition == 'private', None
             self._unknown()
             pending = None
-        if pending is not None and pending.watch is not None:
-            disposition = pending.watch.advance(entry, at, pending, self.background, complete=complete)
+        if pending is not None and pending.completion is not None:
+            disposition = pending.completion.advance(entry, at, pending, self.background, complete=complete)
             if disposition == 'settled':
-                self.background.end(pending.watch.task, 'completed', pending.at)
+                self.background.end(pending.completion.task, 'completed', pending.at)
                 self.pending = None
                 return True, None
             if disposition == 'ordinary':
@@ -356,7 +370,7 @@ class TaskNoticeQueue:
         if pending is not None and pending.early is not None:
             disposition = pending.early.advance(entry, at, pending, self.background, complete=complete)
             if disposition == 'bound':
-                pending.watch, pending.early = pending.early.watch, None
+                pending.completion, pending.early = pending.early.watch, None
             if disposition is not None:
                 self._read_through(entry, at, complete)
                 return False, None
@@ -374,11 +388,15 @@ class TaskNoticeQueue:
             notice = linked_user_notice(entry, own_shell=pending is not None and pending.dequeued_at is not None
                                         and pending.notice.kind == 'bash')
             if (pending is not None and pending.dequeued_at is not None and notice == pending.notice
-                    and linked_root(entry, self.session) and at is not None and at > pending.dequeued_at
-                    and entry['message']['content'] == pending.text):
+                    and linked_root(entry, self.session) and dated_row(at, entry) is not None and at > pending.dequeued_at
+                    and entry['message']['content'] == pending.text and 'queueTranscriptOnly' not in entry):
+                if not complete:
+                    return True, None
                 self.pending = None
-                if complete:
-                    self.turn = RootTurn(entry['promptId'], at)
+                self.turn = RootTurn(entry['promptId'], at)
+                if notice.kind == 'bash' and (notice.call in self.earlier_calls
+                                             or not self.background.complete_dequeued_notice(pending)):
+                    self._unknown()
                 return True, (notice, pending.at)
             stopped = stopped_resume_notice(entry, self.session) if pending is None else None
             if stopped is not None:
@@ -392,7 +410,7 @@ class TaskNoticeQueue:
                     pending.absorption = BashAbsorption.start(entry, at, pending, self.background, self.turn)
                     if pending.absorption is not None:
                         return False, None
-                    if self._absorb_watch(entry, at, pending, 'ordinary'):
+                    if self._absorb_completion(entry, at, pending, 'ordinary'):
                         self._read_through(entry, at, complete)
                         return False, None
                     if pending.read == 1 and (early := EarlyWatchBinding.start(entry, at, pending,
@@ -408,14 +426,14 @@ class TaskNoticeQueue:
         operation = entry.get('operation')
         own = entry.get('sessionId') == self.session
         if operation == 'enqueue' and (notice := linked_notice(text)) is not None:
-            if own and at is not None and set(entry) == keys | {'content'} and pending is None:
+            if own and dated_row(at, entry) is not None and set(entry) == keys | {'content'} and pending is None:
                 self.pending = PendingNotice(notice, text, at)
             else:
                 self._unknown()
             return True, None
         if pending is None:
             return False, None
-        timed = own and at is not None and at > pending.at
+        timed = own and dated_row(at, entry) is not None and at > pending.at
         if timed and operation == 'dequeue' and set(entry) == keys and pending.dequeued_at is None:
             # 2.1.331 also delivers an own Bash notice this way (measured on person's seats): it settles only on
             # the linked recorded notice row with the same text, after the dequeue, as every dequeued notice does.
@@ -426,7 +444,7 @@ class TaskNoticeQueue:
                 and pending.text == text):
             self.pending = None
             return True, (pending.notice, pending.at)
-        if operation == 'remove' and complete and self._absorb_watch(entry, at, pending, 'private'):
+        if operation == 'remove' and complete and self._absorb_completion(entry, at, pending, 'private'):
             return True, None
         self._unknown()
         # A different queue operation stays with the ordinary queue reader.
@@ -439,17 +457,18 @@ class TaskNoticeQueue:
         kind = entry.get('type')
         if kind in ('assistant', 'user'):
             return entry.get('isSidechain') is not True
-        return kind == 'queue-operation' or WatchNoticeAbsorption.bookkeeping(entry, self.session)
+        return kind == 'queue-operation' or TaskNoticeAbsorption.bookkeeping(entry, self.session)
 
-    def _absorb_watch(self, entry, at, pending, expected):
-        """Open the measured absorption of the seat's own watch notice on the row that begins it."""
+    def _absorb_completion(self, entry, at, pending, expected):
+        """Open the measured absorption of an owned completion on the row that begins it."""
         if (pending.dequeued_at is not None or pending.absorption is not None or pending.early is not None
                 or pending.unmeasured):
             return False
-        watch = WatchNoticeAbsorption.start(pending, self.background, self.last_call)
-        if watch is None or watch.advance(entry, at, pending, self.background, complete=True) != expected:
+        completion = TaskNoticeAbsorption.start(pending, self.background, self.last_call, self.turn,
+                                                prior_call=pending.notice.call in self.earlier_calls)
+        if completion is None or completion.advance(entry, at, pending, self.background, complete=True) != expected:
             return False
-        pending.watch = watch
+        pending.completion = completion
         return True
 
     def _read_through(self, entry, at, complete):
@@ -564,6 +583,29 @@ def bash_acknowledgement(entry, block, task, call, call_row, command, descriptio
     return None
 
 
+def bash_timeout_acknowledgement(entry, block, task, call_row, description):
+    """A native root Bash result that moved its foreground call to the background at timeout."""
+    result = entry['toolUseResult']
+    keys = {'backgroundTaskId', 'timedOutAfterMs', 'stdout', 'stderr', 'interrupted', 'isImage', 'noOutputExpected'}
+    timeout, text = result.get('timedOutAfterMs'), block.get('content')
+    if (result.keys() not in (keys, keys | {'backgroundCwdHint'})
+            or type(timeout) is not int or not 0 < timeout <= 2**53 - 1
+            or any(not isinstance(result.get(key), str) for key in ('stdout', 'stderr'))
+            or 'backgroundCwdHint' in result and not isinstance(result['backgroundCwdHint'], str)
+            or any(result[key] is not False for key in ('interrupted', 'isImage', 'noOutputExpected'))
+            or block.get('is_error') is not False or not isinstance(text, str)
+            or not native_task_id(call_row) or entry.get('sourceToolAssistantUUID') != call_row
+            or entry.get('parentUuid') != call_row or not native_task_id(entry.get('promptId'))
+            or not isinstance(description, str) or not description):
+        return None
+    seconds = max(1, (timeout + 500) // 1000)
+    prefix = (f'Command did not complete within its {seconds}s timeout and was moved to the background (ID: {task}).'
+              ' Output is being written to: ')
+    outputs = re.findall(rf'(?:^|\n){re.escape(prefix)}(\S+)\.(?=\s|$)', text)
+    if len(outputs) == 1:
+        return BashAcknowledgement(description, outputs[0], entry['promptId'])
+
+
 @dataclass
 class Task:
     call: str
@@ -586,6 +628,7 @@ class Task:
     watch: WatchOrigin | None = None
     bash_ack: BashAcknowledgement | None = None
     absorption_ack: BashAcknowledgement | None = None
+    timeout_ack: BashAcknowledgement | None = None
 
 
 def ship_watch_commands(record: Path | None) -> frozenset[str]:
@@ -703,8 +746,14 @@ class BackgroundBash:
             advertised = isinstance(result, dict) and 'backgroundTaskId' in result
             if not advertised and not wanted:
                 return  # ordinary foreground completion remains the ordinary reader's evidence
+            timeout_ack = None
+            if (version == LINKED_VERSION and self.session is not None and own_call and supported
+                    and wanted is False and not watch and native_task_id(task)
+                    and isinstance(command, str) and command
+                    and called_at is not None and dated_row(at, entry) is not None and called_at < at):
+                timeout_ack = bash_timeout_acknowledgement(entry, block, task, call_row, description)
             if (not supported or not isinstance(task, str) or not task or block.get('is_error', False)
-                    or version == LINKED_VERSION and (wanted is not True or not native_task_id(task))
+                    or version == LINKED_VERSION and (not native_task_id(task) or wanted is not True and timeout_ack is None)
                     or at is None or called_at is None or at < called_at
                     or call in self.tasks or task in self.task_calls):
                 self.unknown_calls.add(call)
@@ -726,7 +775,7 @@ class BackgroundBash:
                                                           with_cwd_hint=True)
             self.tasks[call] = Task(call, task, at, at, other_evidence_at=at, version=version, called_at=called_at,
                                     acknowledged_at=at, inbox_watch_started=called_at if watch else None,
-                                    watch=origin, bash_ack=ack, absorption_ack=absorption_ack)
+                                    watch=origin, bash_ack=ack, absorption_ack=absorption_ack, timeout_ack=timeout_ack)
             self.task_calls[task] = call
             for early in self.early.pop(call, ()):
                 self.notice(self.tasks[call], *early)
@@ -761,6 +810,24 @@ class BackgroundBash:
         # Only the child projection can bind a delivered_to_agent carrier to its own Bash start.
         self.early.setdefault(notice.call, []).append((notice.task, 'completed', None, at,
                                                        LINKED_VERSION, CHILD_COMPLETION, compacted_at))
+
+    def owns_completion(self, task, pending, acknowledgement):
+        return (task is not None and acknowledgement is not None and task.version == LINKED_VERSION
+                and task.task == pending.notice.task and acknowledgement.output == pending.notice.output
+                and task.phase == 'pending' and not task.invalid and not task.undated_evidence
+                and task.call not in self.unknown_calls and task.called_at is not None
+                and task.latest <= pending.at
+                and pending.text == shell_notice_text(task, 'completed', acknowledgement))
+
+    def complete_dequeued_notice(self, pending):
+        task = self.tasks.get(pending.notice.call)
+        if task is None:
+            return False
+        acknowledgement = task.watch or task.bash_ack or task.absorption_ack or task.timeout_ack
+        if not self.owns_completion(task, pending, acknowledgement):
+            return False
+        self.end(task, 'completed', pending.at)
+        return True
 
     def invalidate(self, task, reason):
         task.phase, task.invalid = 'unknown', True
@@ -1255,7 +1322,7 @@ class BashRelaunchQueue:
             tools = row['tools']
             exit.saved_tools = isinstance(tools, list) and len(tools) == 1 and isinstance(tools[0], str) and bool(tools[0])
             return False  # this is still normal metadata
-        if phase == 'stopped-dequeued' and self.resume_lineage(row):
+        if phase == 'stopped-dequeued' and resume_lineage(row, self.session):
             exit.phase = 'resume-linked'
             return False  # this is still normal metadata
         if at is None or at <= exit.at or task.invalid or task.call in self.background.unknown_calls:
@@ -1291,11 +1358,6 @@ class BashRelaunchQueue:
             self.settle(exit, at)
             return True
         return None
-
-    def resume_lineage(self, row):
-        return (type(row.get('v')) is int
-                and row == {'type': 'derived-from', 'v': 1, 'sessionId': self.session,
-                            'sessions': [{'type': 'claude_code_session', 'id': self.session, 'via': 'resume'}]})
 
     def stopped_notice(self, exit, row):
         task = exit.task
@@ -1388,7 +1450,7 @@ class BashRelaunchQueue:
             valid = (kind == 'queue-operation' and row.get('operation') == 'enqueue'
                      and row.keys() == QUEUE_KEYS | {'content'} and row['content'] == shell_notice_text(task, 'stopped'))
         elif step == 'derived-from':
-            valid = self.resume_lineage(row)
+            valid = resume_lineage(row, self.session)
         elif step == 'incomplete':
             codes = row.get('codes')
             valid = (kind == 'data-flow-incomplete' and type(row.get('v')) is int and row['v'] == 1
@@ -1659,8 +1721,8 @@ WATCH_METADATA = ('api-request', 'api-request-blob', 'api-request-shape', 'data-
 
 
 @dataclass
-class WatchNoticeAbsorption:
-    """The completion of the seat's own registered inbox watch, absorbed into a turn already running.
+class TaskNoticeAbsorption:
+    """A registered inbox watch or a timed-out root Bash task completed during a running turn.
 
     Measured on 2.1.331 person seats: the enqueue, the turn's own rows, a remove with reason absorbed_mid_turn and
     the queued_command attachment, with no dequeue. The remove may be written before the turn's assistant rows
@@ -1668,33 +1730,35 @@ class WatchNoticeAbsorption:
     attachment settle it, and only on every measured equality: the remove's text is the notice's, the attachment's
     prompt, source and delivery are the enqueue's text and the remove's ids, its own time and its attachment's time
     are one and the enqueue's (in the late-bound form alone, up to 1 ms before it), and its parent is the turn's
-    tool result just before it. The notice is the one pending: its text is the exact completion of the watch this
-    record registered, by call, task and output file. Anything else is not this reading, and the queue stays
-    unknown. So are rows between them of any form not measured there or read as ordinary bookkeeping by the watch
-    reader."""
+    tool result just before it. The notice is the one pending: its text is the exact completion of the task
+    this record registered, by call, task and output file. Unmeasured intervening rows leave the queue unknown.
+    A timed-out Bash call must belong to the turn that absorbs its notice."""
 
     task: Task
     calls: dict  # assistant row uuid -> its calls still open: the last row before the enqueue, and the turn's since
     removal: tuple[str, str] | None = None
     result: str | None = None  # the turn's latest tool result since the enqueue, the attachment's parent
     late: bool = False  # the late-bound form measured two more bookkeeping rows in its metadata run
+    timeout: BashAcknowledgement | None = None
 
     @classmethod
-    def start(cls, pending, background, last_call):
+    def start(cls, pending, background, last_call, turn, *, prior_call):
         task = background.tasks.get(pending.notice.call) if pending.notice.kind == 'bash' else None
-        return cls(task, dict([last_call]) if last_call else {}) if cls.owns(task, pending, background) else None
+        timeout = task.timeout_ack if task is not None else None
+        if timeout is not None and (prior_call or turn is None or turn.prompt != timeout.prompt
+                                    or task.called_at < turn.started):
+            return None
+        if cls.owns(task, pending, background, timeout):
+            return cls(task, dict([last_call]) if last_call else {}, timeout=timeout)
 
     @staticmethod
-    def owns(task, pending, background):
-        return (task is not None and task.watch is not None and task.version == LINKED_VERSION
-                and task.task == pending.notice.task and task.watch.output == pending.notice.output
-                and task.phase == 'pending' and not task.invalid and not task.undated_evidence
-                and task.call not in background.unknown_calls and task.called_at is not None
-                and task.latest <= pending.at and pending.text == shell_notice_text(task, 'completed'))
+    def owns(task, pending, background, timeout=None):
+        source = timeout or (task.watch if task is not None else None)
+        return background.owns_completion(task, pending, source)
 
     def advance(self, row, at, pending, background, *, complete):
         """'ordinary' for the turn's own rows, 'private' for the remove, 'settled' for the attachment, else None."""
-        if not complete or not self.owns(self.task, pending, background):
+        if not complete or not self.owns(self.task, pending, background, self.timeout):
             return None
         kind = row.get('type')
         if kind == 'queue-operation':
@@ -1824,7 +1888,7 @@ class EarlyWatchBinding:
     called_at: datetime | None = None
     result: str | None = None
     acknowledged_at: datetime | None = None
-    watch: 'WatchNoticeAbsorption | None' = None
+    watch: 'TaskNoticeAbsorption | None' = None
 
     @staticmethod
     def request_of(row):
@@ -1851,7 +1915,7 @@ class EarlyWatchBinding:
         """Only on the request's thinking row, with nothing yet known of the notice's call."""
         call = pending.notice.call
         if (pending.notice.kind != 'bash' or pending.dequeued_at is not None or pending.absorption is not None
-                or pending.watch is not None or not native_task_id(call) or not native_task_id(pending.notice.task)
+                or pending.completion is not None or not native_task_id(call) or not native_task_id(pending.notice.task)
                 or call in background.tasks or call in background.calls or call in background.unknown_calls
                 or call in background.early or pending.notice.task in background.task_calls):
             return None
@@ -1896,7 +1960,7 @@ class EarlyWatchBinding:
         if self.step == 'result':
             result = root_tool_result(row)
             outcome = row.get('toolUseResult')
-            if (not WatchNoticeAbsorption.turn_result(row, at, session) or row.get('isSidechain') is not False
+            if (not TaskNoticeAbsorption.turn_result(row, at, session) or row.get('isSidechain') is not False
                     or row['sourceToolAssistantUUID'] != self.call or result.get('tool_use_id') != notice.call
                     or not isinstance(outcome, dict) or outcome.get('backgroundTaskId') != notice.task
                     or not native_task_id(row.get('promptId'))):
@@ -1905,13 +1969,13 @@ class EarlyWatchBinding:
             return 'ordinary'  # the background reader binds the task from this row, after this queue reads it
         # The binding: exactly this prefix registered the seat's own watch, for exactly the pending notice.
         task = background.tasks.get(notice.call)
-        if (row.get('uuid') in self.written() or not WatchNoticeAbsorption.owns(task, pending, background)
+        if (row.get('uuid') in self.written() or not TaskNoticeAbsorption.owns(task, pending, background)
                 or task.called_at != self.called_at or task.acknowledged_at != self.acknowledged_at or task.started != self.acknowledged_at
                 or task.inbox_watch_started != self.called_at or background.task_calls.get(notice.task) != notice.call
                 or self.blocks(row, at, session, 'tool_use') is None or row.get('parentUuid') != self.result
                 or self.request_of(row) != self.request):
             return None
-        watch = WatchNoticeAbsorption(task, {}, late=True)
+        watch = TaskNoticeAbsorption(task, {}, late=True)
         if watch.advance(row, at, pending, background, complete=True) != 'ordinary':
             return None
         self.watch = watch

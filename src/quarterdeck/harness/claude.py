@@ -594,6 +594,7 @@ class _ClaudeInputs(Inputs):
 
 @input_reader(lambda row: (row.get('type') not in ('assistant', 'system', *INPUT_IGNORED)
                            and not data_flow_metadata(row))
+              or row.get('type') == 'derived-from'
               or (row.get('type') == 'api-request' and row.get('version') == LINKED_VERSION
                   and row.get('querySource') == 'repl_main_thread')
               or row.get('type') == 'ai-title' and not ai_title(row)
@@ -614,10 +615,13 @@ def inputs(record: Path, snapshot) -> list[Input]:
     remote_line = None
     for line, row in input_rows(record, _Reader.kinds, _Reader.label, found, parse=lambda _: snapshot):
         if (not snapshot.ends_newline and line == snapshot.line_count
-                and (bash_relaunch.pending or bash_relaunch.after_link is not None or remote_input.pending)):
-            continue  # a partially appended row cannot finish either join
+                and (bash_relaunch.pending or bash_relaunch.after_link is not None or remote_input.pending
+                     or watch_completion.pending is not None)):
+            continue  # a partially appended row cannot finish a join
         kind = row.get('type')
         at = when(row.get('timestamp'))
+        if kind == 'derived-from' and (snapshot.ends_newline or line != snapshot.line_count):
+            task_queue.observe_lineage(row)
         remote_disposition = remote_input.take(row, at)
         if remote_disposition == 'event':
             remote_line = line
@@ -1073,7 +1077,7 @@ class _Reader(JsonLinesReader):
     def take(self, entry: dict) -> None:
         if (entry is self.unterminated
                 and (self.bash_relaunch.pending or self.bash_relaunch.after_link is not None
-                     or self.remote_input.pending)):
+                     or self.remote_input.pending or self.watch_completion.pending is not None)):
             self.tools_known = False
             return
         kind = entry.get("type")
@@ -1087,6 +1091,8 @@ class _Reader(JsonLinesReader):
         watch_disposition = self.watch_completion.take(entry, at, queue_empty=not self.queued,
                                                         task_queue_empty=self.task_queue.pending is None)
         if kind in DATA_FLOW_ROWS:
+            if kind == 'derived-from' and entry is not self.unterminated:
+                self.task_queue.observe_lineage(entry)
             if private_relaunch or remote_disposition == 'event':
                 return
             if not data_flow_metadata(entry) or self.metadata_session not in (None, entry['sessionId']):
@@ -1111,9 +1117,10 @@ class _Reader(JsonLinesReader):
             if evidence is not None:
                 notice, enqueued_at = evidence
                 if notice.kind == 'bash':
-                    self.background.delivered_to_child(notice, enqueued_at, self.children.compacted_at)
                     if kind == 'user':
                         self.start_notice_turn(at)  # a recorded callback can own later root tool calls
+                    else:
+                        self.background.delivered_to_child(notice, enqueued_at, self.children.compacted_at)
                 else:
                     self.children.notice(notice, enqueued_at)
                     self.start_notice_turn(at)

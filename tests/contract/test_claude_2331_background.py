@@ -457,11 +457,11 @@ def test_an_absorbed_bash_notice_can_belong_to_a_native_callback_turn(tmp_path):
     reader = claude._Reader(record)
     state = reader.state()
     assert reader.background.tasks[SHELL_CALL].terminal == 'completed'
-    assert state.queue_error is None and state.turn_open is False
+    assert state.queue_error == 'task notification queue unresolved' and state.turn_open is False
     assert state.pending_tools is None  # the earlier notice has separate unresolved ownership
     assert [turn.input for turn in reader.turns] == ['prior prompt', '']
     inputs = claude.inputs(record)
-    assert [item.text for item in inputs] == ['prior prompt'] and not inputs.skipped
+    assert [item.text for item in inputs] == ['prior prompt'] and inputs.skipped
 
 
 @pytest.mark.parametrize('fault', ['mismatched-mirror', 'different-sentence', 'trailing-slash', 'wrong-output'])
@@ -617,9 +617,10 @@ def test_an_older_bash_notice_keeps_its_original_queue_reading(tmp_path):
 
 
 @pytest.mark.parametrize('difference', [None, 'different-text', 'no-dequeue', 'untimed-notice', 'foreign-queue',
-                                         'human-origin'])
+                                         'human-origin', 'unmatched-call', 'wrong-output'])
 def test_an_own_bash_notice_delivered_by_dequeue_settles_only_when_bound(tmp_path, difference):
-    notices = bash_notice(7)
+    start, _, _ = absorbed_bash_transcript()
+    notices = bash_notice(7, output='/synthetic/shell.output')
     if difference == 'different-text':
         notices[-1]['message']['content'] = notices[-1]['message']['content'].replace('Synthetic', 'Other')
     if difference == 'no-dequeue':
@@ -630,11 +631,16 @@ def test_an_own_bash_notice_delivered_by_dequeue_settles_only_when_bound(tmp_pat
         notices[1]['sessionId'] = 'other-session'
     if difference == 'human-origin':
         notices[-1]['origin'] = dict(kind='human')
-    record = fixture(tmp_path, [*shell_rows(SHELL), duration(3), *notices, duration(9)])
+    if difference in ('unmatched-call', 'wrong-output'):
+        old, new = ((SHELL_CALL, 'another-call') if difference == 'unmatched-call'
+                    else ('/synthetic/shell.output', '/synthetic/other.output'))
+        notices[0]['content'] = notices[0]['content'].replace(old, new)
+        notices[-1]['message']['content'] = notices[0]['content']
+    record = fixture(tmp_path, [*start, duration(5), *notices, duration(9)])
     state = claude.state(record)
-    # The queue carrier alone: the shell's own end is execution evidence, read as before.
     if difference is None:
         assert state.queue_error is None and state.turn_open is False
+        assert state.pending_tools == state.active_tools == ()
         assert [item.text for item in claude.inputs(record)] == ['synthetic prompt']
         assert not claude.inputs(record).skipped
     else:
@@ -643,9 +649,110 @@ def test_an_own_bash_notice_delivered_by_dequeue_settles_only_when_bound(tmp_pat
             assert state.queue_error == 'task notification queue unresolved'
 
 
-def stopped_notice(second, note=None):
+def timeout_bash_transcript():
+    start, sequence, tail = absorbed_bash_transcript()
+    del start[1]['message']['content'][0]['input']['run_in_background']
+    result = start[2]
+    result['toolUseResult'].update(timedOutAfterMs=1000, stdout='Partial output.')
+    result['message']['content'][0]['content'] = (
+        'Partial output.\nCommand did not complete within its 1s timeout and was moved to the background '
+        f'(ID: {SHELL}). Output is being written to: /synthetic/shell.output.')
+    # The timed-out command's notice is absorbed by the next request, which calls another foreground Bash.
+    sequence[2]['message']['content'][0] = dict(type='thinking', thinking='')
+    return start, sequence, tail
+
+
+def test_a_timed_out_bash_notice_is_resolved_only_after_the_attachment_is_complete(tmp_path):
+    start, sequence, tail = timeout_bash_transcript()
+    record = fixture(tmp_path, start)
+    assert claude.state(record).pending_tools == ('Bash',)
+    for entry in sequence[:-1]:
+        write(record, [entry], 'a')
+        state = claude.state(record)
+        assert state.queue_error == 'task notification queue unresolved'
+        assert state.queued == state.consumed == ()
+        assert claude.inputs(record).skipped
+    with record.open('a') as stream:
+        stream.write(json.dumps(sequence[-1]))
+    assert claude.state(record).queue_error == 'task notification queue unresolved'
+    with record.open('a') as stream:
+        stream.write('\n')
+    state = claude.state(record)
+    assert state.queue_error is None and state.turn_open is True
+    assert state.pending_tools == state.active_tools == ()
+    write(record, tail, 'a')
+    state, turns = claude.read(record)
+    cold, cold_turns = claude.read(fixture(tmp_path / 'cold', start + sequence + tail))
+    assert replace(state, last_write=cold.last_write) == cold and turns == cold_turns
+    assert state.turn_open is False and state.queued == state.consumed == ()
+    assert not claude.inputs(record).skipped
+
+
+@pytest.mark.parametrize('fault', ['no-call', 'wrong-result-parent', 'wrong-mirror', 'wrong-output',
+                                   'missing-timeout', 'bad-timeout', 'late-version', 'resume-boundary',
+                                   'resume-before-attachment', 'no-attachment', 'wrong-delivery'])
+def test_a_timed_out_bash_notice_requires_owned_and_consumed_evidence(tmp_path, fault):
+    start, sequence, tail = timeout_bash_transcript()
+    if fault == 'no-call':
+        del start[1]
+    elif fault == 'wrong-result-parent':
+        start[2]['parentUuid'] = 'other-parent'
+    elif fault == 'wrong-mirror':
+        start[2]['toolUseResult']['backgroundTaskId'] = 'other-task'
+    elif fault == 'wrong-output':
+        result = start[2]['message']['content'][0]
+        result['content'] = result['content'].replace('/synthetic/shell.output', '/synthetic/other.output')
+    elif fault == 'missing-timeout':
+        del start[2]['toolUseResult']['timedOutAfterMs']
+    elif fault == 'bad-timeout':
+        start[2]['toolUseResult']['timedOutAfterMs'] = True
+    elif fault == 'late-version':
+        start[2]['version'] = '2.1.332'
+    elif fault == 'resume-boundary':
+        start.append(metadata('derived-from', sessions=[dict(type='claude_code_session', id=SESSION, via='resume')]))
+    elif fault == 'resume-before-attachment':
+        sequence.insert(-1, metadata('derived-from', sessions=[
+            dict(type='claude_code_session', id=SESSION, via='resume')]))
+    elif fault == 'no-attachment':
+        del sequence[-1]
+    elif fault == 'wrong-delivery':
+        sequence[-1]['attachment']['delivery_id'] = 'other-delivery'
+    record = fixture(tmp_path, start + sequence + tail)
+    assert claude.state(record).queue_error == 'task notification queue unresolved'
+    assert claude.inputs(record).skipped
+
+
+@pytest.mark.parametrize('other', ['unmatched-notice', 'unread-notice', 'stopped-notice', 'queued-input'])
+def test_a_timed_out_bash_completion_leaves_other_queue_work_pending(tmp_path, other):
+    start, sequence, tail = timeout_bash_transcript()
+    if other == 'unmatched-notice':
+        prefix = [prompt(-3), duration(-2), *agent_notice(-1, 'bash', task='other-task', call='other-call')]
+        suffix = []
+    elif other == 'unread-notice':
+        prefix = []
+        suffix = [queue(9, 'enqueue', content=notice_text('bash', task='other-task', call='other-call'))]
+    elif other == 'stopped-notice':
+        prefix = stopped_notice(-1, task='previous-task', call='previous-call')[-1:]
+        suffix = []
+    else:
+        prefix = []
+        suffix = [queue(9, 'enqueue', content='Human follow-up.')]
+    record = fixture(tmp_path, prefix + start + sequence + tail + suffix)
+    reader = claude._Reader(record)
+    state = reader.state()
+    assert reader.background.tasks[SHELL_CALL].terminal == 'completed'
+    assert state.consumed == ()
+    if other == 'queued-input':
+        assert state.queued == ('Human follow-up.',)
+    elif other == 'stopped-notice':
+        assert state.queue_error == claude_background.STOPPED_RESUME
+    else:
+        assert state.queue_error == 'task notification queue unresolved'
+
+
+def stopped_notice(second, note=None, *, task=SHELL, call=SHELL_CALL):
     from quarterdeck.harness.claude_background import STOPPED_NOTE
-    text = (f'<task-notification>\n<task-id>{SHELL}</task-id>\n<tool-use-id>{SHELL_CALL}</tool-use-id>\n'
+    text = (f'<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{call}</tool-use-id>\n'
             f'<status>stopped</status>\n<summary>Background command "Synthetic" was stopped</summary>\n'
             f'<note>{note or STOPPED_NOTE}</note>\n</task-notification>')
     return [queue(second, 'enqueue'), queue(second + .01, 'dequeue'),

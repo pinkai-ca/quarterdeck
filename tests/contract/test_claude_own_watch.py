@@ -414,6 +414,48 @@ def test_an_immediate_watch_completion_starts_its_real_callback_turn(tmp_path):
     assert input_receipt.confirmed(claude.ClaudeHarness(), path, completed_notice(), AT) is None
 
 
+def test_a_delivered_watch_can_rearm_with_a_known_empty_queue(tmp_path):
+    first = started_watch()[:-1]
+    delivery = immediate()
+    path = record(tmp_path, first)
+    with path.open('a') as stream:
+        for entry in delivery[:6]:
+            stream.write(json.dumps(entry) + '\n')
+            stream.flush()
+            assert claude.state(path).queue_error == 'task notification queue unresolved'
+        stream.write(json.dumps(delivery[6]))
+        stream.flush()
+        assert claude.state(path).queue_error == 'task notification queue unresolved'
+        stream.write('\n')
+        stream.flush()
+        assert claude.state(path).turn_open is True
+        for entry in delivery[7:]:
+            stream.write(json.dumps(entry) + '\n')
+
+    followup = started_watch()
+    for second, entry in enumerate(followup, 6):
+        entry['timestamp'] = stamp(second)
+    followup[0] = typed(6, 'prompt-rearm', 'Re-arm the inbox watch.')
+    followup[1]['uuid'] = 'rearm-call'
+    followup[1]['message']['content'][0]['id'] = 'toolu_Rearm'
+    followup[2].update(promptId='prompt-rearm', sourceToolAssistantUUID='rearm-call', parentUuid='rearm-call')
+    reply = followup[2]['message']['content'][0]
+    reply['tool_use_id'] = 'toolu_Rearm'
+    reply['content'] = reply['content'].replace(TASK, 'task-rearmed')
+    followup[2]['toolUseResult']['backgroundTaskId'] = 'task-rearmed'
+    followup[3]['uuid'] = 'rearm-end'
+    with path.open('a') as stream:
+        for entry in followup:
+            stream.write(json.dumps(entry) + '\n')
+    state = claude.state(path)
+    assert state.queue_error is None and state.turn_open is False
+    assert state.queued == state.consumed == ()
+    assert state.pending_tools == ('Bash',)
+    assert state.active_tools[0].inbox_watch_started.isoformat() == stamp(7)
+    assert [entry.text for entry in claude.inputs(path)] == ['Arm the inbox watch.', 'Re-arm the inbox watch.']
+    assert not claude.inputs(path).skipped
+
+
 @pytest.mark.parametrize('fault', ['unrelated-tool', 'later-user', 'foreign-session', 'dequeue-before-enqueue',
                                    'wrong-parent', 'unbound-notice', 'intervening-queue', 'no-timed-end'])
 def test_unmeasured_immediate_dispositions_keep_the_queue_unknown(tmp_path, fault):
