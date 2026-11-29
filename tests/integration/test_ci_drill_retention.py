@@ -16,7 +16,6 @@ import tarfile
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
 from quarterdeck import drill
 from tests import conftest
@@ -29,9 +28,64 @@ FAKE_UPLOAD = "Upload failed fake-harness drill runtime"
 CONDITION = "failure() && steps.pytest.outcome == 'failure'"
 
 
+def _scalar(text: str) -> str:
+    """A plain or quoted one-line value as the workflow writes it, without a trailing comment."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text.split(" #", 1)[0].rstrip()
+
+
 def steps() -> dict[str, dict]:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["ubuntu"]
-    return {step["name"]: step for step in job["steps"] if "name" in step}
+    """The ubuntu job's named steps, read with the standard library alone: each step's one-line keys, its nested env
+    and with mappings, and its literal ``run: |`` block, kept verbatim and dedented as YAML keeps it."""
+    lines = WORKFLOW.read_text().splitlines()
+    start = lines.index("  ubuntu:")
+    begin = next(i for i in range(start, len(lines)) if lines[i] == "    steps:") + 1
+    found, step, mapping, block, i = [], None, None, None, begin
+    while i < len(lines):
+        line = lines[i]
+        indent = len(line) - len(line.lstrip())
+        if block is not None:
+            if not line.strip() or indent > 8:
+                block.append(line)
+                i += 1
+                continue
+            while block and not block[-1].strip():
+                block.pop()
+            depth = min(len(text) - len(text.lstrip()) for text in block if text.strip())
+            step["run"] = "\n".join(text[depth:] for text in block) + "\n"
+            block = None
+        if line.strip() and indent < 6:
+            break
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if indent == 6 and stripped.startswith("- "):
+            step, mapping = {}, None
+            found.append(step)
+            stripped, indent = stripped[2:], 8
+        key, _, value = stripped.partition(":")
+        if indent == 8:
+            mapping = None
+            if value.strip() == "|":
+                block = []
+            elif value.strip():
+                step[key] = _scalar(value)
+            else:
+                mapping = step[key] = {}
+        elif indent == 10 and mapping is not None:
+            mapping[key] = _scalar(value)
+        else:
+            raise AssertionError(f"unexpected workflow line {i + 1}: {line!r}")
+        i += 1
+    if block is not None:
+        while block and not block[-1].strip():
+            block.pop()
+        depth = min(len(text) - len(text.lstrip()) for text in block if text.strip())
+        step["run"] = "\n".join(text[depth:] for text in block) + "\n"
+    return {step["name"]: step for step in found if "name" in step}
 
 
 def screening_lines(script: str) -> list[str]:
