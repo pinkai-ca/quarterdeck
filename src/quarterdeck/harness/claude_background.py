@@ -405,8 +405,9 @@ class TaskNoticeQueue:
         self.assistant_parent = None
         self.callback = None
 
-    def _unknown(self, cause='other'):
-        if cause == 'other' and self.pending is not None and self.pending.notice.kind == 'failed-bash':
+    def _unknown(self, cause):
+        if cause not in ('stopped', 'callback-crossed-launch') and (
+                self.pending is not None and self.pending.notice.kind == 'failed-bash'):
             cause = 'failed-bash-queue-carrier-unproved'
         self.pending = None
         self.hold(cause)
@@ -420,7 +421,7 @@ class TaskNoticeQueue:
             if self.pending is not None and (
                     self.pending.completion is not None and self.pending.completion.shell is not None
                     or self.pending.absorption is not None and self.pending.absorption.text_request is not None):
-                self._unknown()
+                self._unknown('notice-crossed-launch')
 
     def advance_callback(self, row, at, *, complete, metadata):
         """Follow the same native callback in the live and receipt walks."""
@@ -445,6 +446,23 @@ class TaskNoticeQueue:
     def hold(self, cause):
         self.unknown = True
         self.causes.add(cause)
+
+    def hold_details(self, *, stopped):
+        causes = self.causes - {'stopped'}
+        if stopped:
+            causes.add('stopped-carrier-unsettled')
+        if self.callback is not None:
+            causes.add('callback-end-pending')
+        if self.pending is not None:
+            if self.pending.dequeued_at is not None:
+                causes.add('dequeued-carrier-pending')
+            elif self.pending.absorption is not None or self.pending.completion is not None:
+                causes.add('absorption-pending')
+            elif self.pending.early is not None:
+                causes.add('early-watch-binding-pending')
+            else:
+                causes.add('enqueue-disposition-pending')
+        return sorted(causes)
 
     def monitor_launch_unproved(self):
         return (self.causes == {UNPROVED_MONITOR_LAUNCH}
@@ -526,7 +544,7 @@ class TaskNoticeQueue:
                 return True, None
             if disposition is not None:
                 return disposition == 'private', None
-            self._unknown()
+            self._unknown('absorbed-carrier-unproved')
             pending = None
         if pending is not None and pending.completion is not None:
             disposition = pending.completion.advance(entry, at, pending, self.background, complete=complete)
@@ -539,7 +557,7 @@ class TaskNoticeQueue:
                 return False, None
             if disposition is not None:
                 return True, None
-            self._unknown()
+            self._unknown('removed-carrier-unproved')
             pending = None
         if pending is not None:
             pending.read += 1  # the late-bound form may begin only on the first row after the enqueue
@@ -551,7 +569,7 @@ class TaskNoticeQueue:
             if disposition is not None:
                 self._read_through(entry, at, complete)
                 return False, None
-            self._unknown()
+            self._unknown('early-watch-binding-unproved')
             pending = None
         if entry.get('isSidechain'):
             return False, None
@@ -579,7 +597,7 @@ class TaskNoticeQueue:
                 watch = False
                 if notice.kind == 'bash':
                     if notice.call in self.earlier_calls or not self.background.complete_dequeued_notice(pending):
-                        self._unknown()
+                        self._unknown('dequeued-bash-owner-unproved')
                     else:
                         origin = self.background.tasks[notice.call].watch
                         watch = (origin is not None and origin.exact_acknowledgement
@@ -592,10 +610,10 @@ class TaskNoticeQueue:
                 self._unknown('stopped')
             elif recorded_monitor_callback(entry, self.session):
                 if pending is not None:
-                    self._unknown()
+                    self._unknown('monitor-carrier-unmatched')
                 self.hold(UNPROVED_MONITOR_LAUNCH)
             else:
-                self._unknown()
+                self._unknown('recorded-carrier-unmatched')
             return True, None
         if kind in ('user', 'assistant') or entry.get('subtype') == 'compact_boundary':
             # Only the measured assistant chain can carry a notice through a turn already in progress.
@@ -613,7 +631,7 @@ class TaskNoticeQueue:
                         pending.early = early
                         self._read_through(entry, at, complete)
                         return False, None
-                self._unknown()
+                self._unknown('intervening-turn')
         if kind != 'queue-operation' or self.version != LINKED_VERSION:
             return False, None
         text = entry.get('content')
@@ -626,7 +644,7 @@ class TaskNoticeQueue:
                     self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end,
                                                  assistant_parent=self.assistant_parent)
                 else:
-                    self._unknown()
+                    self._unknown('enqueue-unproved')
                 return True, None
         if pending is None:
             return False, None
@@ -644,7 +662,7 @@ class TaskNoticeQueue:
             return True, TakenTaskNotice(pending.notice, pending.at)
         if operation == 'remove' and complete and self._absorb_completion(entry, at, pending, 'private'):
             return True, None
-        self._unknown()
+        self._unknown('queue-disposition-unproved')
         # A different queue operation stays with the ordinary queue reader.
         return False, None
 
@@ -1365,6 +1383,12 @@ def cost_checkpoint(row):
                     for key in COST_STATE_KEYS - {'type', 'sessionId', 'modelUsage', 'hasUnknownModelCost'}))
 
 
+ORDINARY_RELAUNCH_STEPS = (
+    'kill-dequeue', 'tools-used', 'before-stop', 'stop-enqueue', 'stop-dequeue',
+    'textless-enqueue', 'textless-dequeue', 'before-notice', 'notice',
+)
+
+
 class BashRelaunchQueue:
     """Join an acknowledged root Bash task's exit to its transcript-only resume.
 
@@ -1392,14 +1416,30 @@ class BashRelaunchQueue:
         return bool(self.failures)
 
     def unresolved(self, boundary, settled_calls):
+        return next(self.unresolved_exits(boundary, settled_calls), None) is not None
+
+    def unresolved_exits(self, boundary, settled_calls):
         for exit, at in self.failures:
             task = exit.task
             if (boundary is None or at is None or max(at, exit.at) >= boundary
                     or task.invalid or task.undated_evidence or task.call in self.background.unknown_calls
                     or (task.call not in settled_calls and (task.phase not in ('ended', 'ended-by-relaunch')
                                                             or task.other_evidence_at >= boundary))):
-                return True
-        return False
+                yield exit
+
+    @staticmethod
+    def failure_step(exit):
+        if isinstance(exit, OrdinaryBashExit):
+            return ORDINARY_RELAUNCH_STEPS[exit.position]
+        if isinstance(exit, RemoteWatchExit):
+            return exit.steps[exit.position]
+        return exit.phase
+
+    def hold_details(self, boundary, settled_calls):
+        causes = {f'{self.failure_step(exit)} unproved' for exit in self.unresolved_exits(boundary, settled_calls)}
+        if self.pending:
+            causes.add(f'{self.failure_step(self.exit)} pending')
+        return sorted(causes)
 
     @property
     def pending(self):
@@ -1608,9 +1648,7 @@ class BashRelaunchQueue:
         task = exit.task
         if task.phase != 'pending' or task.invalid or task.call in self.background.unknown_calls:
             return None
-        steps = ('kill-dequeue', 'tools-used', 'before-stop', 'stop-enqueue', 'stop-dequeue',
-                 'textless-enqueue', 'textless-dequeue', 'before-notice', 'notice')
-        step = steps[exit.position]
+        step = ORDINARY_RELAUNCH_STEPS[exit.position]
         kind = row.get('type')
         own = row.get('sessionId') == self.session
         if step in ('before-stop', 'before-notice'):
@@ -2297,7 +2335,14 @@ class WatchCompletionQueue:
         self.foreground = None
         self.pending = None
         self.unknown = False
+        self.causes = set()
         self.absorbed = None
+
+    def hold_details(self):
+        causes = set(self.causes)
+        if self.pending is not None:
+            causes.add(f'{self.pending.phase} pending')
+        return sorted(causes)
 
     def absorbed_watch(self):
         if self.absorbed is None:
@@ -2316,6 +2361,7 @@ class WatchCompletionQueue:
                 if disposition == 'turn':
                     self.turn = self.foreground = None
                 return disposition
+            self.causes.add(f'{self.pending.phase} unproved')
             self.pending, self.unknown = None, True
         self.track_turn(row, at)
         if not row.get('isSidechain') and 'version' in row:

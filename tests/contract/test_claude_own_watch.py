@@ -419,10 +419,14 @@ def test_a_delivered_watch_can_rearm_with_a_known_empty_queue(tmp_path):
     delivery = immediate()
     path = record(tmp_path, first)
     with path.open('a') as stream:
-        for entry in delivery[:6]:
+        for index, entry in enumerate(delivery[:6]):
             stream.write(json.dumps(entry) + '\n')
             stream.flush()
-            assert claude.state(path).queue_error == 'task notification queue unresolved'
+            waiting = claude.state(path)
+            assert waiting.queue_error == 'task notification queue unresolved'
+            if index == 0:
+                assert waiting.queue_holds == ('watch completion: dequeue pending',)
+                assert claude.inputs(path).diagnostics()['queue_holds'] == list(waiting.queue_holds)
         stream.write(json.dumps(delivery[6]))
         stream.flush()
         assert claude.state(path).queue_error == 'task notification queue unresolved'

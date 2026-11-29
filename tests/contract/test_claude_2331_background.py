@@ -185,6 +185,8 @@ def test_measured_root_and_child_lifetimes(tmp_path):
                    interim[1]], 'a')
     waiting = claude.state(record)
     assert waiting.queue_error == 'task notification queue unresolved' and waiting.consumed == ()
+    assert waiting.queue_holds == ('task queue: dequeued-carrier-pending',)
+    assert claude.inputs(record).diagnostics()['queue_holds'] == list(waiting.queue_holds)
     assert waiting.pending_tools is None and idle.check(waiting, explicit=True).dimension == 'tools-unknown'
     write(record, interim[2:], 'a')
     replying = claude.state(record)

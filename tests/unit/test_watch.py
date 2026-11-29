@@ -190,3 +190,37 @@ def test_check_probe_handles_unknown_turns_without_crashing(tmp_path: Path, monk
     checks = check.probe(fake_ship, fake_seat)
     assert checks[-1].name == "record joined, the turn ended and read"
     assert checks[-1].passed is False and "? turns" in checks[-1].detail
+
+
+def test_watch_names_the_queue_hold_in_its_state_and_receipt(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from quarterdeck.harness import claude
+    from tests.contract.test_claude_2331_background import absorbed_bash_transcript, fixture
+
+    start, sequence, _ = absorbed_bash_transcript()
+    record = fixture(tmp_path, start + sequence[:1])
+    native = claude.state(record)
+    assert native.queue_error == 'task notification queue unresolved'
+    assert native.queue_holds == ('task queue: enqueue-disposition-pending',)
+    r = SimpleNamespace(
+        name='synthetic', activity='working', door='held', order_text='', today=claude.Tokens(),
+        harness_text='Claude', provider_name='Anthropic', pool='synthetic', model_text='unknown',
+        effort_text='unknown', compaction=None, wake=None, person_quiet=None)
+    seat = SimpleNamespace(name=r.name, record=lambda: record, harness=claude.ClaudeHarness(),
+                           ship=SimpleNamespace(runtime=tmp_path), launched=lambda: None)
+    monkeypatch.setattr(watch, 'reading', lambda seat: r)
+    monkeypatch.setattr(watch, 'Door', lambda seat: SimpleNamespace(screen=lambda: None))
+    monkeypatch.setattr(watch, 'tool_reading', lambda seat, state, screen: (None, None))
+    monkeypatch.setattr(watch, 'headline_readings', lambda ship, pools: [])
+    monkeypatch.setattr(watch.request_queue, 'pending', lambda *args: [])
+    monkeypatch.setattr(watch.acts, 'last', lambda seat: None)
+    monkeypatch.setattr(watch.providers, 'identities', lambda ship: {})
+
+    reading = watch.seat_reading(seat)
+    label = 'task queue: enqueue-disposition-pending'
+    assert reading['state'].queue_error == f'{native.queue_error} · {label}'
+    assert reading['receipt_skips']['queue_holds'] == [label]
+    lines = watch.render_full(reading)
+    assert any(f'queue unknown: {native.queue_error} · {label}' in line for line in lines)
+    assert any(f'receipt queue holds · {label}' in line for line in lines)
+    assert claude.state(record).queue_error == native.queue_error

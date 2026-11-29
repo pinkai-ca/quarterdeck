@@ -74,9 +74,12 @@ def test_the_measured_resume_settles_only_after_the_native_carrier(tmp_path):
     assert claude.state(path).active_tools[0].inbox_watch_started is None
     assert claude.state(path).pending_tools == ('Bash',)
     assert claude.inputs(path)[0].text == FIRST
-    for entry in suffix[:-1]:
+    for index, entry in enumerate(suffix[:-1]):
         append(path, entry)
         state = claude.state(path)
+        if index == 0:
+            assert state.queue_holds == ('Bash relaunch: kill-dequeue pending',)
+            assert claude.inputs(path).diagnostics()['queue_holds'] == list(state.queue_holds)
         assert state.queue_error == 'task notification queue unresolved'
         assert state.turns == 1 and state.queued == state.consumed == ()
         assert idle.check(state, explicit=True).dimension == 'tools-unknown'

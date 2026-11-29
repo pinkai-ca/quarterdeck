@@ -15,7 +15,7 @@ import shutil
 import sqlite3
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -537,6 +537,9 @@ def seat_reading(seat: Seat | UnresolvedSeat) -> dict:
             receipt_error = str(failure)
     screen = Door(seat).screen()
     tools, own_watch = tool_reading(seat, state, screen)
+    if queue_holds := getattr(state, 'queue_holds', ()):
+        detail = ' · '.join(queue_holds)
+        state = replace(state, queue_error=f'{state.queue_error} · {detail}')
     return {"seat": r, "record": record, "state": state, "record_error": error, "tools": tools, "own_watch": own_watch,
             "requests": request_queue.pending(seat.ship.runtime, seat.name),
             "receipt_skips": skips, "receipt_error": receipt_error,
@@ -587,6 +590,9 @@ def render_full(data: dict) -> list[str]:
         groups = '; '.join(f"{item['count']} {item['kind']}: {item['reason']}" for item in skips['counts'])
         examples = ','.join(str(item['line']) for item in skips['examples'])
         lines.append(f"  receipt skipped {skips['total']} rows · {groups} · example lines {examples} · {skips['omitted']} omitted")
+        if queue_holds := skips.get('queue_holds'):
+            detail = ' · '.join(queue_holds)
+            lines.append(f"  receipt queue holds · {detail}")
     if data.get("launch_notice"):
         lines.append(f"  launch notice: {data['launch_notice']}")
     for done in data.get("answered") or []:

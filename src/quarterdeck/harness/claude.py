@@ -586,10 +586,26 @@ class _TextlessDequeue:
         return entry
 
 
+def _queue_hold_details(task_queue, bash_relaunch, watch_completion, *, stopped, boundary=None, settled_calls=()):
+    parts = (
+        ('task queue', task_queue.hold_details(stopped=stopped)),
+        ('Bash relaunch', bash_relaunch.hold_details(boundary, settled_calls)),
+        ('watch completion', watch_completion.hold_details()),
+    )
+    return tuple(f'{name}: {", ".join(causes)}' for name, causes in parts if causes)
+
+
 class _ClaudeInputs(Inputs):
     def __init__(self):
         super().__init__()
         self.remote_events: dict[int, bool] = {}  # line -> whether the event reports undated person input
+        self.queue_holds: tuple[str, ...] = ()
+
+    def diagnostics(self):
+        result = super().diagnostics()
+        if self.queue_holds:
+            result['queue_holds'] = list(self.queue_holds)
+        return result
 
 
 @input_reader(lambda row: (row.get('type') not in ('assistant', 'system', *INPUT_IGNORED)
@@ -744,6 +760,8 @@ def inputs(record: Path, snapshot) -> list[Input]:
         reason = UNPROVED_MONITOR_LAUNCH if not other and task_queue.monitor_launch_unproved() else (
             'task notification queue unresolved')
         found.skip(0, 'queue-operation', reason)
+        found.queue_holds = _queue_hold_details(task_queue, bash_relaunch, watch_completion,
+                                              stopped=bool(task_queue.stopped))
     return found
 
 
@@ -987,6 +1005,7 @@ def _wall_clock() -> datetime:
 class _ClaudeState(State):
     extra_usage: tuple[ExtraUsage, ...] = ()
     absorbed_watch: AbsorbedWatch | None = None
+    queue_holds: tuple[str, ...] = ()  # presentation details for the fixed queue reason
     input_hold: str | None = None  # an input the record holds by name, of unknown time; no screen lifts it
 
 
@@ -1104,9 +1123,12 @@ class _Reader(JsonLinesReader):
             state = replace(state, failure=self.orphan_auth)
         absorbed = None if self.unterminated is not None else self.watch_completion.absorbed_watch()
         held = MIXED_REMOTE_INPUT if self.mixed_remote else None
-        if self.extra_usage or absorbed is not None or held is not None:
+        queue_holds = (_queue_hold_details(self.task_queue, self.bash_relaunch, self.watch_completion,
+                                          stopped=stopped, boundary=boundary, settled_calls=settled_calls)
+                       if stopped or other_queue else ())
+        if self.extra_usage or absorbed is not None or held is not None or queue_holds:
             return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
-                                input_hold=held)
+                                input_hold=held, queue_holds=queue_holds)
         return state
 
     def answering_notice(self) -> bool:
