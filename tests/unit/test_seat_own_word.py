@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +25,8 @@ from quarterdeck.harness.types import ActiveTool
 from quarterdeck.ship import ShipError
 from quarterdeck.tmux import TmuxError, TmuxUnanswered
 
+from ..contract.test_claude_own_watch import AT as WATCH_AT
+from ..contract.test_claude_own_watch import NEW, record as watch_record, row, standalone_watch_callback, started_watch
 from .test_request_human_claude_validation import SEAT, T0, desk, state, turn  # noqa: F401 (desk: the fixture)
 
 RULE = '─' * 100
@@ -96,6 +98,50 @@ def test_a_human_seats_own_word_applies_its_request_at_the_end_of_the_asking_tur
     assert desk.answer(path).endswith(WORD), 'the proof line names the witness'
     assert told(desk) == [], 'a request that applied needs no telling'
     assert shown.reads == 1
+
+
+@pytest.mark.parametrize('own_work', [False, True], ids=['already-idle', 'releases-own-work'])
+def test_own_fresh_release_waits_for_the_native_dequeued_watch_turn(desk, shown, tmp_path, own_work):
+    previous, callback = started_watch(), standalone_watch_callback()
+    _, _, carrier, context, reply, end = callback
+    if own_work:
+        call = 'synthetic-own-work'
+        caller = row('assistant', 4.3, NEW, uuid='own-work-call', parentUuid=context['uuid'], message=dict(
+            role='assistant', stop_reason='tool_use', content=[dict(
+                type='tool_use', id=call, name='Bash',
+                input=dict(command='synthetic background work', run_in_background=True))]))
+        result = row('user', 4.4, NEW, uuid='own-work-result', parentUuid=caller['uuid'],
+                     sourceToolAssistantUUID=caller['uuid'], promptId=carrier['promptId'],
+                     message=dict(role='user', content=[dict(
+                         type='tool_result', tool_use_id=call, content='Synthetic acknowledgement.', is_error=False)]),
+                     toolUseResult=dict(backgroundTaskId='synthetic-own-task'))
+        callback[-2:-2] = [caller, result]
+        reply['parentUuid'] = result['uuid']
+    for entry in previous + callback:
+        entry['timestamp'] = (T0 + (datetime.fromisoformat(entry['timestamp']) - WATCH_AT)).isoformat()
+
+    path = watch_record(tmp_path / 'native', previous + callback[:-1])
+    reader = ClaudeHarness()
+    desk.state = reader.state(path)
+    desk.hold = idle.check(desk.state, explicit=True)
+    request = ask(desk, seconds=4.8)
+    desk.tick(4.9)
+    assert desk.applied == [] and request_queue.pending(desk.runtime)[0]['dimension'] == 'turn-open'
+
+    with path.open('a') as stream:
+        stream.write(json.dumps(end) + '\n')
+    desk.state = reader.state(path)
+    desk.hold = idle.check(desk.state, explicit=True)
+    assert desk.state.input_id == carrier['promptId'] and desk.state.queued == () and desk.state.queue_error is None
+    completed = desk.state.completed_turns[-1]
+    assert completed.timed and completed.started == desk.state.last_input_at == desk.at(4.1)
+    assert completed.ended == desk.at(5.1)
+    desk.tick(5.2)
+    assert desk.applied == ['fresh']
+    if own_work:
+        assert desk.answer(request).endswith(WORD) and shown.reads == 1
+    else:
+        assert desk.answer(request) == f'{SEAT} fresh (synthetic proof)' and shown.reads == 0
 
 
 @pytest.mark.parametrize('hold', [UNKNOWN, PENDING], ids=['unknown', 'pending'])

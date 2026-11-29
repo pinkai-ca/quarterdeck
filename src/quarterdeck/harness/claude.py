@@ -999,9 +999,9 @@ class _WatchTurn:
 
     def advance(self, row, at, session):
         kind = row.get('type')
-        if kind == 'derived-from':
-            self.parent = None
         if kind not in ('assistant', 'user', 'attachment', 'system'):
+            if kind == 'derived-from' or kind not in ('queue-operation', *DATA_FLOW_ROWS, *INPUT_IGNORED):
+                self.parent = None
             return
         if (not self.linked(row, at, session)
                 or kind == 'user' and (root_tool_result(row) is None or row.get('promptId') != self.prompt
@@ -1121,6 +1121,11 @@ class _Reader(JsonLinesReader):
         duration = kind == 'system' and entry.get('subtype') == 'turn_duration'
         if watch_turn is not None and not duration:
             watch_turn.advance(entry, at, self.record.stem)
+            if kind in ('user', 'assistant'):
+                message = entry.get('message')
+                if (not isinstance(message, dict) or message.get('role') != kind
+                        or not self.content_known(message.get('content'), kind)):
+                    watch_turn.parent = None
         remote_disposition = self.remote_input.take(entry, at)
         if remote_disposition == 'unbound':
             self.tools_known = False

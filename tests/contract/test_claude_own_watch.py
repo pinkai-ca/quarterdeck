@@ -504,7 +504,8 @@ def test_a_dequeued_watch_callback_owns_its_timed_turn_without_queuing_input(tmp
 
 
 @pytest.mark.parametrize('fault', ['no-dequeue', 'wrong-output', 'earlier-launch', 'wrong-end-parent',
-                                   'foreign-end', 'queued-input', 'independent-stop'])
+                                   'foreign-end', 'unknown-row', 'unproved-reply', 'queued-input',
+                                   'independent-stop'])
 def test_a_watch_callback_keeps_unproved_turns_and_independent_queue_work_held(tmp_path, fault):
     prefix, delivery = started_watch(), standalone_watch_callback()
     if fault == 'no-dequeue':
@@ -519,6 +520,10 @@ def test_a_watch_callback_keeps_unproved_turns_and_independent_queue_work_held(t
         delivery[-1]['parentUuid'] = END
     elif fault == 'foreign-end':
         delivery[-1]['sessionId'] = 'other-session'
+    elif fault == 'unknown-row':
+        delivery.insert(-1, row('synthetic-unmeasured', 5.05, NEW))
+    elif fault == 'unproved-reply':
+        delivery[-2]['message']['role'] = 'user'
     elif fault == 'queued-input':
         delivery.insert(-1, queue('enqueue', 5.05, content='Concurrent input.'))
     else:
@@ -527,7 +532,7 @@ def test_a_watch_callback_keeps_unproved_turns_and_independent_queue_work_held(t
     if fault == 'queued-input':
         assert state.queued == ('Concurrent input.',) and state.queue_error is None
         assert state.completed_turns[-1].started == state.last_input_at
-    elif fault in ('wrong-end-parent', 'foreign-end'):
+    elif fault in ('wrong-end-parent', 'foreign-end', 'unknown-row', 'unproved-reply'):
         assert state.input_id == 'prompt-callback'
         assert len(state.completed_turns) == 1 and state.completed_turns[-1].ended < state.last_input_at
     elif fault == 'independent-stop':

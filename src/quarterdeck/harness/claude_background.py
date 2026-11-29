@@ -274,7 +274,7 @@ class PendingNotice:
 
 
 @dataclass(frozen=True)
-class DequeuedNotice:
+class TakenTaskNotice:
     notice: TaskNotice
     at: datetime
     watch: bool = False
@@ -409,7 +409,7 @@ class TaskNoticeQueue:
                         origin = self.background.tasks[notice.call].watch
                         watch = (origin is not None and origin.exact_acknowledgement
                                  and native_task_id(origin.prompt) and origin.prompt != entry['promptId'])
-                return True, DequeuedNotice(notice, pending.at, watch)
+                return True, TakenTaskNotice(notice, pending.at, watch)
             stopped = stopped_resume_notice(entry, self.session) if pending is None else None
             if stopped is not None:
                 self.stopped.append((dated_row(at, entry) if complete else None, *stopped))
@@ -455,7 +455,7 @@ class TaskNoticeQueue:
                 and entry.get('reason') == 'delivered_to_agent' and pending.notice.kind == 'bash'
                 and pending.text == text):
             self.pending = None
-            return True, DequeuedNotice(pending.notice, pending.at)
+            return True, TakenTaskNotice(pending.notice, pending.at)
         if operation == 'remove' and complete and self._absorb_completion(entry, at, pending, 'private'):
             return True, None
         self._unknown()
