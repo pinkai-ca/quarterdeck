@@ -1006,7 +1006,8 @@ def test_a_recorded_monitor_callback_keeps_the_launch_hold(tmp_path, task_only):
         assert claude.state(record).queue_error == 'monitor callback: launch unproved'
         assert claude.inputs(record).skipped[-1]['reason'] == 'monitor callback: launch unproved'
     state, receipts = assert_notice_readings_agree(tmp_path, record, start + rows)
-    assert state.queued == (payload,) and state.consumed == ()
+    # Its exact queue position is the callback's own, but no saved launch beside this record can prove it.
+    assert state.queued == state.consumed == ()
     assert [item.text for item in receipts if item.kind == 'accepted'] == ['synthetic prompt']
     assert claude._Reader(record).background.tasks[SHELL_CALL].terminal is None
 

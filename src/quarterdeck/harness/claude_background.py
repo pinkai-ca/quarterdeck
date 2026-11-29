@@ -240,6 +240,21 @@ def linked_user_notice(entry, *, own_shell=False):
     return notice if notice is not None and (notice.kind != 'bash' or own_shell) else None
 
 
+def queued_monitor_event(text):
+    """The measured standalone Monitor event: a task-only header, or the completed envelope naming its call."""
+    event = monitor_event(text)
+    if event is None or not native_task_id(event[1]):
+        return None
+    call, task, status = event
+    if call is None:
+        return TaskNotice('monitor', task, None, '')
+    if native_task_id(call) and status == 'completed':
+        envelope = NOTICE_ENVELOPE.fullmatch(text)
+        if envelope is not None and _header(envelope[1]).get('output-file'):
+            return TaskNotice('monitor', task, call, '')
+    return None
+
+
 def recorded_monitor_callback(row, session):
     """Name the launch hold on the measured recorded Monitor carrier forms."""
     if not BashAbsorption.root(row, session) or dated_row(when(row.get('timestamp')), row) is None:
@@ -262,6 +277,34 @@ STOPPED_NOTE = ('No completion record was found for it in the previous session. 
                 'assuming it completed.')
 STOPPED_RESUME = 'the stopped notice of a task the previous process left running'
 UNPROVED_MONITOR_LAUNCH = 'monitor callback: launch unproved'
+
+
+@dataclass
+class MonitorSpan:
+    """One Monitor callback's evidence, from its Monitor's call to its callback's end (or latest row while open).
+    Its owner and launch are proved again on every reading, never stored as settled."""
+    call: str
+    task: str
+    first: datetime
+    last: datetime
+    turn: int | None = None  # the reader's turn index for the callback turn, once it has ended
+
+
+def launch_window_held(spans, scope):
+    """Whether any span of evidence falls outside one launch window of the joined history."""
+    return any(not launch_window_owns(span, scope) for span in spans)
+
+
+def launch_window_owns(span, scope):
+    """The whole span, from its Monitor's call to its last row, lies within one window of the joined history."""
+    if scope is None:
+        return False
+    starts = [at for at, _ in scope[1]]
+    earlier = [index for index, at in enumerate(starts) if at <= span.first]
+    if not earlier or span.last < span.first:
+        return False
+    following = earlier[-1] + 1
+    return following == len(starts) or span.last < starts[following]
 
 
 def dated_row(at, row):
@@ -326,12 +369,14 @@ class TakenTaskNotice:
 
 @dataclass
 class FailedBashCallback:
-    """The native branch opened by one dequeued failed Bash notification."""
+    """The native branch opened by one dequeued failed Bash notification, or by one standalone Monitor event, whose
+    evidence begins at its Monitor's own call."""
 
     pending: PendingNotice
     prompt: str
     parent: str
     latest: datetime
+    owner: 'MonitorStart | None' = None
     answered: bool = False
     calls: dict[str, str] = field(default_factory=dict)
     rows: set[str] = field(default_factory=set)
@@ -404,20 +449,26 @@ class TaskNoticeQueue:
         self.previous_end = None
         self.assistant_parent = None
         self.callback = None
+        self.monitor_spans = []  # each ended Monitor callback's MonitorSpan, proved again on every reading
 
     def _unknown(self, cause):
         if cause not in ('stopped', 'callback-crossed-launch') and (
                 self.pending is not None and self.pending.notice.kind == 'failed-bash'):
             cause = 'failed-bash-queue-carrier-unproved'
+        if cause == 'other' and self.pending is not None and self.pending.notice.kind == 'monitor':
+            cause = 'monitor-callback-carrier-unproved'
         self.pending = None
         self.hold(cause)
 
     def observe_lineage(self, row):
         if resume_lineage(row, self.session):
             self.earlier_calls = self.background.tasks.keys() | self.background.calls.keys()
+            self.background.monitor_lineage |= self.background.linked_monitors.keys()
             self.previous_end = self.assistant_parent = None
             if self.pending is not None and self.pending.notice.kind == 'failed-bash':
                 self._unknown('callback-crossed-launch')
+            if self.pending is not None and self.pending.notice.kind == 'monitor':
+                self._unknown(UNPROVED_MONITOR_LAUNCH)
             if self.pending is not None and (
                     self.pending.completion is not None and self.pending.completion.shell is not None
                     or self.pending.absorption is not None and self.pending.absorption.text_request is not None):
@@ -428,14 +479,25 @@ class TaskNoticeQueue:
         callback = self.callback
         if callback is None or not complete:
             return False
+        monitor = callback.pending.notice.kind == 'monitor'
+        if monitor and row.get('type') == 'derived-from':
+            self.callback = None
+            self.hold(UNPROVED_MONITOR_LAUNCH)  # the callback's own evidence now spans a resume
+            return False
         step = callback.advance(row, at, self.session, metadata=metadata)
         if step == 'open':
             return False
         self.callback = None
         if step != 'ended':
-            self.hold('task-callback-end-unproved')
+            self.hold('monitor-callback-end-unproved' if monitor else 'task-callback-end-unproved')
             return False
         pending = callback.pending
+        if monitor:
+            # The event names no outcome and no output. Its turn and queue position are settled only by a reading that
+            # proves its owner and launch again.
+            start = callback.owner
+            self.monitor_spans.append(MonitorSpan(start.call, start.task, start.called_at, at))
+            return True
         task = self.background.failed_notice_task(pending)
         if task is None:
             self.hold('failed-bash-acknowledgement-unproved')
@@ -447,8 +509,8 @@ class TaskNoticeQueue:
         self.unknown = True
         self.causes.add(cause)
 
-    def hold_details(self, *, stopped):
-        causes = self.causes - {'stopped'}
+    def hold_details(self, *, stopped, also=()):
+        causes = self.causes - {'stopped'} | set(also)
         if stopped:
             causes.add('stopped-carrier-unsettled')
         if self.callback is not None:
@@ -464,9 +526,50 @@ class TaskNoticeQueue:
                 causes.add('enqueue-disposition-pending')
         return sorted(causes)
 
-    def monitor_launch_unproved(self):
-        return (self.causes == {UNPROVED_MONITOR_LAUNCH}
-                and self.pending is None and self.callback is None)
+    def monitor_evidence(self):
+        """Each Monitor callback's evidence span, ended or still open."""
+        spans = list(self.monitor_spans)
+        if self.callback is not None and self.callback.pending.notice.kind == 'monitor':
+            start = self.callback.owner
+            spans.append(MonitorSpan(start.call, start.task, start.called_at, self.callback.latest))
+        return spans
+
+    def monitor_owned(self, span):
+        """The span's Monitor still owns its task in the record as read so far: a later repeated acknowledgement or
+        competing claim takes the ownership away again."""
+        start = self.background.monitor_owner(span.task, None)
+        return start is not None and start.call == span.call and start.called_at == span.first
+
+    def monitor_owner_failed(self):
+        return any(not self.monitor_owned(span) for span in self.monitor_evidence())
+
+    def monitor_only(self):
+        """Nothing is unresolved here but a launch hold or an open Monitor callback."""
+        return (self.causes <= {UNPROVED_MONITOR_LAUNCH} and self.pending is None
+                and (self.callback is None or self.callback.pending.notice.kind == 'monitor'))
+
+    def monitor_launch_unproved(self, held):
+        """The named launch hold alone: a named Monitor launch cause, or Monitor evidence outside one launch."""
+        return self.monitor_only() and (UNPROVED_MONITOR_LAUNCH in self.causes or held)
+
+    def monitor_callback(self, row, at, pending):
+        """Open the one standalone Monitor callback turn: its exact queue position, preceding end and owner."""
+        prompt, uuid = row['promptId'], row.get('uuid')
+        if (self.callback is not None or pending.previous_end is None or pending.read != 2
+                or not BashAbsorption.root(row, self.session)
+                or row.get('parentUuid') != pending.previous_end[0] or pending.at < pending.previous_end[1]
+                or not native_task_id(prompt) or not native_task_id(uuid) or uuid == row['parentUuid']):
+            self.hold('monitor-callback-turn-unproved')
+            return False
+        start = self.background.monitor_owner(pending.notice.task, pending.notice.call)
+        if start is not None and start.call in self.background.monitor_lineage:
+            self.hold(UNPROVED_MONITOR_LAUNCH)  # its Monitor was called before a resume
+            return False
+        if (start is None or start.prompt == prompt or not start.acknowledged_at <= pending.previous_end[1]):
+            self.hold('monitor-callback-owner-unproved')
+            return False
+        self.callback = FailedBashCallback(pending, prompt, uuid, at, owner=start)
+        return True
 
     def notice_callback(self, row, at, pending):
         prompt, uuid = row['promptId'], row.get('uuid')
@@ -532,10 +635,12 @@ class TaskNoticeQueue:
             uuid = row.get('uuid')
             self.turn = RootTurn(prompt, at, uuid if native_task_id(uuid) else None)
 
-    def take(self, entry, at, *, complete=True):
-        """Return (private carrier, bound notice). A candidate alone cannot settle anything."""
+    def take(self, entry, at, *, complete=True, queue_empty=False):
+        """Return (private carrier, bound notice). A candidate alone cannot settle anything. A standalone Monitor
+        event is taken only at the head of an empty queue, with no other notice pending."""
         kind = entry.get('type')
         pending = self.pending
+        fresh = pending is None
         if pending is not None and pending.absorption is not None:
             disposition = pending.absorption.advance(entry, at, pending, self.background, complete=complete)
             if disposition == 'settled':
@@ -585,6 +690,10 @@ class TaskNoticeQueue:
             if pending is not None and pending.notice.kind == 'failed-bash':
                 text = recorded_task_notice_text(entry)
                 notice = pending.notice if text == pending.text else None
+            if pending is not None and pending.notice.kind == 'monitor':
+                content = entry.get('message', {}).get('content') if isinstance(entry.get('message'), dict) else None
+                notice = (pending.notice if content == pending.text
+                          and recorded_monitor_callback(entry, self.session) else None)
             if (pending is not None and pending.dequeued_at is not None and notice == pending.notice
                     and linked_root(entry, self.session) and dated_row(at, entry) is not None and at > pending.dequeued_at
                     and entry['message']['content'] == pending.text and 'queueTranscriptOnly' not in entry):
@@ -593,7 +702,10 @@ class TaskNoticeQueue:
                 self.pending = None
                 if notice.kind == 'failed-bash' and not self.notice_callback(entry, at, pending):
                     return True, None
-                self.turn = RootTurn(entry['promptId'], at)
+                if notice.kind == 'monitor' and not self.monitor_callback(entry, at, pending):
+                    return True, None
+                # A Monitor's callback turn lends no turn ownership: a tool in it stands on its own proof.
+                self.turn = RootTurn(entry['promptId'], at) if notice.kind != 'monitor' else None
                 watch = False
                 if notice.kind == 'bash':
                     if notice.call in self.earlier_calls or not self.background.complete_dequeued_notice(pending):
@@ -609,16 +721,17 @@ class TaskNoticeQueue:
             if stopped is not None:
                 self._unknown('stopped')
             elif recorded_monitor_callback(entry, self.session):
+                # Not the adjacent measured callback of a pending event: a delayed or absorbed form stays held.
                 if pending is not None:
                     self._unknown('monitor-carrier-unmatched')
-                self.hold(UNPROVED_MONITOR_LAUNCH)
+                self.hold('monitor-callback-unmeasured')
             else:
                 self._unknown('recorded-carrier-unmatched')
             return True, None
         if kind in ('user', 'assistant') or entry.get('subtype') == 'compact_boundary':
             # Only the measured assistant chain can carry a notice through a turn already in progress.
             if pending is not None:
-                if kind == 'assistant' and pending.dequeued_at is None and complete:
+                if kind == 'assistant' and pending.dequeued_at is None and complete and pending.notice.kind != 'monitor':
                     pending.absorption = BashAbsorption.start(entry, at, pending, self.background, self.turn,
                                                               prior_call=pending.notice.call in self.earlier_calls)
                     if pending.absorption is not None:
@@ -638,6 +751,11 @@ class TaskNoticeQueue:
         keys = {'type', 'operation', 'timestamp', 'sessionId'}
         operation = entry.get('operation')
         own = entry.get('sessionId') == self.session
+        if (operation == 'enqueue' and fresh and queue_empty and self.previous_end is not None
+                and own and dated_row(at, entry) is not None and set(entry) == keys | {'content'}
+                and (notice := queued_monitor_event(text)) is not None):
+            self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end)
+            return True, None
         if operation == 'enqueue' and (notice := queued_task_notice(text)) is not None:
             if notice.kind != 'failed-bash' or self.previous_end is not None:
                 if own and dated_row(at, entry) is not None and set(entry) == keys | {'content'} and pending is None:
@@ -650,7 +768,7 @@ class TaskNoticeQueue:
             return False, None
         timed = own and dated_row(at, entry) is not None and at > pending.at
         if (timed and operation == 'dequeue' and set(entry) == keys and pending.dequeued_at is None
-                and (pending.notice.kind != 'failed-bash' or pending.read == 1)):
+                and (pending.notice.kind not in ('failed-bash', 'monitor') or pending.read == 1)):
             # 2.1.331 also delivers an own Bash notice this way (measured on person's seats): it settles only on
             # the linked recorded notice row with the same text, after the dequeue, as every dequeued notice does.
             pending.dequeued_at = at
@@ -660,7 +778,8 @@ class TaskNoticeQueue:
                 and pending.text == text):
             self.pending = None
             return True, TakenTaskNotice(pending.notice, pending.at)
-        if operation == 'remove' and complete and self._absorb_completion(entry, at, pending, 'private'):
+        if (operation == 'remove' and complete and pending.notice.kind != 'monitor'
+                and self._absorb_completion(entry, at, pending, 'private')):
             return True, None
         self._unknown('queue-disposition-unproved')
         # A different queue operation stays with the ordinary queue reader.
@@ -877,6 +996,21 @@ def watch_registration_order(launch, called, registered, acknowledged, previous)
     return launch <= before < called  # a late registration can still be the first for this call
 
 
+@dataclass
+class MonitorStart:
+    """A 2.1.331 root Monitor call and its one acknowledgement, which names only the task."""
+    call: str
+    row: str
+    called_at: datetime
+    task: str | None = None
+    acknowledged_at: datetime | None = None
+    prompt: str | None = None
+    poisoned: bool = False
+
+
+MONITOR_ACK_KEYS = frozenset({'persistent', 'taskId', 'timeoutMs'})
+
+
 class BackgroundBash:
     def __init__(self, record: Path | None = None):
         self.watch_commands = ship_watch_commands(record)
@@ -891,6 +1025,9 @@ class BackgroundBash:
         self.monitor_calls = set()
         self.stopped_monitors = set()
         self.monitor_tasks = {}  # a Monitor's task id, from its own result, to its call
+        self.linked_monitors = {}  # 2.1.331 root Monitor calls, by call id: a MonitorStart, or None where unproved
+        self.linked_monitor_tasks = {}  # their acknowledged task ids to the call; None where two claim one task
+        self.monitor_lineage = set()  # linked Monitor calls recorded before a later resume lineage
         # Notifications met before their call's own rows, by root call id, in file order. When the inbox watch
         # returns at once, Claude Code writes the notification's enqueue first. Each binds when its call's result
         # creates the task; one still waiting at the record's end leaves the record's tools unknown.
@@ -910,13 +1047,20 @@ class BackgroundBash:
                 continue
             if message.get('role') == 'assistant' and block.get('type') == 'tool_use':
                 self.call(block.get('id'), block.get('name'), block.get('input'), at, row.get('version'),
-                          linked=linked, row_uuid=row.get('uuid'))
+                          linked=linked, row_uuid=row.get('uuid'), dated=dated_row(at, row) is not None)
             if message.get('role') == 'user' and block.get('type') == 'tool_result':
                 call = block.get('tool_use_id')
                 if isinstance(call, str):
                     self.result(call, row, block, at, linked=linked)
 
-    def call(self, call, name, arguments, at, version, *, linked=True, row_uuid=None):
+    def call(self, call, name, arguments, at, version, *, linked=True, row_uuid=None, dated=False):
+        if name == 'Monitor' and version == LINKED_VERSION and isinstance(call, str) and call:
+            if (linked and dated and native_task_id(call) and native_task_id(row_uuid)
+                    and call not in self.linked_monitors and call not in self.calls and call not in self.tasks):
+                self.linked_monitors[call] = MonitorStart(call, row_uuid, at)
+            else:
+                self.linked_monitors[call] = None  # a repeated, unlinked or undated call owns no event
+            return
         if name == 'Monitor' and isinstance(call, str) and call and version in MONITOR_VERSIONS:
             self.monitor_calls.add(call)
             return
@@ -940,6 +1084,9 @@ class BackgroundBash:
             self.unknown_calls.add(call)
 
     def result(self, call, entry, block, at, *, linked=True):
+        if call in self.linked_monitors:
+            self.monitor_result(self.linked_monitors[call], entry, block, at, linked)
+            return
         if call in self.monitor_calls:
             result = entry.get('toolUseResult')
             task = result.get('taskId') if isinstance(result, dict) else None
@@ -1025,6 +1172,36 @@ class BackgroundBash:
             self.invalidate(task, 'unmeasured-or-conflicting-task-stop')
             return
         self.end(task, 'task-stop', at)
+
+    def monitor_result(self, start, entry, block, at, linked):
+        """The measured acknowledgement: exactly persistent, taskId and timeoutMs, linked to the call's own row."""
+        result = entry.get('toolUseResult')
+        if start is None:
+            return
+        if (start.task is not None or not linked or entry.get('version') != LINKED_VERSION
+                or dated_row(at, entry) is None or not start.called_at < at
+                or entry.get('parentUuid') != start.row or entry.get('sourceToolAssistantUUID') != start.row
+                or not native_task_id(entry.get('promptId')) or block.get('is_error', False) is not False
+                or not isinstance(result, dict) or result.keys() != MONITOR_ACK_KEYS
+                or type(result['persistent']) is not bool or type(result['timeoutMs']) is not int
+                or not native_task_id(result['taskId'])):
+            start.poisoned = True
+            return
+        start.task, start.acknowledged_at, start.prompt = result['taskId'], at, entry['promptId']
+        if start.task in self.linked_monitor_tasks:
+            self.linked_monitor_tasks[start.task] = None  # two calls claim one task: neither owns its event
+        else:
+            self.linked_monitor_tasks[start.task] = start.call
+
+    def monitor_owner(self, task, call):
+        """The one acknowledged linked Monitor that owns this event's task; the terminal envelope names its call."""
+        owner = self.linked_monitor_tasks.get(task)
+        start = self.linked_monitors.get(owner) if owner is not None else None
+        if (start is None or start.poisoned or start.task != task or start.acknowledged_at is None
+                or call is not None and call != start.call
+                or task in self.task_calls or task in self.monitor_tasks):
+            return None
+        return start
 
     def delivered_to_child(self, notice, at, compacted_at):
         # Only the child projection can bind a delivered_to_agent carrier to its own Bash start.
