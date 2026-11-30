@@ -2404,7 +2404,9 @@ class ClaudeHarness(Harness):
         from . import claude_statusline
         defaults = merged(SETTINGS, {"statusLine": {
             "type": "command", "refreshInterval": 30,
-            "command": shlex.join([sys.executable, "-I", "-S", str(Path(claude_statusline.__file__).resolve())]),
+            # The launch's resolved pool, which the footer corroborates against the seat's committed launch record.
+            "command": shlex.join([sys.executable, "-I", "-S", str(Path(claude_statusline.__file__).resolve()),
+                                   f"{claude_statusline.LAUNCH_POOL}{pool.name}"]),
         }})
         settings = merged(merged(defaults, template), seat.settings)
         settings = copy.deepcopy(merged(settings, {"env": SETTINGS["env"]}))  # the updater stays off

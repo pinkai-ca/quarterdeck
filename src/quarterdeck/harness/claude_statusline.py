@@ -1,7 +1,8 @@
 """Claude's default footer, run as a standalone stdlib script with -I -S.
 
-Reads ship.toml, Claude's stdin facts, the ship's ordinary JSON readings and
-read-only launch-pool metadata and usage-commit marker from its Ledger.
+Reads ship.toml, Claude's stdin facts, the ship's ordinary JSON readings,
+read-only launch-pool metadata and usage-commit marker from its Ledger, and its own
+seat's committed launch record for the subscription it marks as its own.
 Only its disposable cache is written, under runtime/statusline. Provider knowledge
 stays with the ledger: no provider requests or model/window-name inference here.
 """
@@ -14,6 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -27,6 +29,8 @@ LEDGER_TTL = 30      # seconds a reading of the allowances is shown before anoth
 FRESH_WAIT = 2.0     # seconds a draw waits for another reader to finish before it draws what it has
 FRESH_TIMEOUT = 5    # seconds a draw gives its own ledger reading after a committed usage update
 FRESH_RETRY = 5      # seconds before draws try again to read a commit whose last reading failed
+LAUNCH_LIMIT = 1 << 20  # bytes of the seat's launch record a draw reads; a larger record proves no subscription
+LAUNCH_POOL = "--launch-pool="  # the default command's own pool, as the launch that wrote the command resolved it
 SEATS_TTL = 120      # seconds before asking again which subscription each seat is on
 MARGIN = 4           # columns Claude Code keeps for itself beside the line
 BAND = 260           # the widest the line is drawn: past this, spreading only pulls the figures apart
@@ -128,6 +132,71 @@ def _take(lock, wait: float) -> bool:
             if time.monotonic() >= deadline:
                 return False
             time.sleep(.02)
+
+
+def launch_pool(ship_dir: Path, seat: str) -> str | None:
+    """The subscription of this seat's committed launch, or None when that is not proved.
+
+    The record is runtime/trusted/<seat>/launch.json, written whole by the seat's launch. It is read only when the same
+    regular file, unchanged, is at its name before the read, while it is open and after it, and only up to
+    LAUNCH_LIMIT bytes, and it must name a Claude launch and its pool. A missing, unreadable, oversized, malformed or
+    replaced record gives None."""
+    if not seat or seat in (".", "..") or "/" in seat or "\0" in seat:
+        return None
+    path = ship_dir / "runtime" / "trusted" / seat / "launch.json"
+    identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    try:
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > LAUNCH_LIMIT:
+            return None
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            opened = os.fstat(descriptor)
+            chunks, size = [], 0
+            while size <= LAUNCH_LIMIT:
+                chunk = os.read(descriptor, LAUNCH_LIMIT + 1 - size)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+            during = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        after = os.lstat(path)
+    except OSError:
+        return None
+    data = b"".join(chunks)
+    if not identity(before) == identity(opened) == identity(during) == identity(after) or len(data) != before.st_size:
+        return None
+    try:
+        record = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or record.get("harness") != "claude":
+        return None
+    pool = record.get("pool")
+    return pool if isinstance(pool, str) and pool else None
+
+
+def named_pool() -> str | None:
+    """The pool the launch wrote into this command, or None for an older or a ship's own command without it."""
+    named = [arg[len(LAUNCH_POOL):] for arg in sys.argv[1:] if arg.startswith(LAUNCH_POOL)]
+    return named[-1] if named else None
+
+
+def own_pool(ship_dir: Path, seat: str, cache: dict, now: float) -> str | None:
+    """The subscription this seat marks as its own.
+
+    A command its launch wrote names that launch's pool; it is marked only when the seat's committed launch record,
+    read whole and unchanged, names the same pool. Anything else draws no mark, including the moment before a new
+    launch's record is written.
+    A command without the name, an older or a ship's own, keeps the cached seat-to-pool reading."""
+    named = named_pool()
+    if named is not None:
+        return named if named and launch_pool(ship_dir, seat) == named else None
+    if cache.get("status_unavailable") or now - cache.get("seats_at", 0) > OLD:
+        return None
+    return (cache.get("seats") or {}).get(seat)
 
 
 def used_pools(cache: dict, ship: dict) -> set[str]:
@@ -449,7 +518,7 @@ def main() -> None:
     if "--show" not in sys.argv and (now - cache.get("ledger_attempted_at", 0) > LEDGER_TTL
                                    or now - cache.get("seats_attempted_at", 0) > SEATS_TTL):
         renew_in_background(path)
-    own = None if cache.get("status_unavailable") or now - cache.get("seats_at", 0) > OLD else (cache.get("seats") or {}).get(name)
+    own = own_pool(ship_dir, name, cache, now)
     rows = allowances(cache, ship, own, behind)
     lines = draw(columns_of_terminal(), seat, name, session, rows)
     if not cache.get("ledger_at") or cache.get("ledger_unavailable"):
