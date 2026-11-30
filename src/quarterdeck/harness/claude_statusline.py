@@ -1,7 +1,7 @@
 """Claude's default footer, run as a standalone stdlib script with -I -S.
 
 Reads ship.toml, Claude's stdin facts, the ship's ordinary JSON readings and
-read-only launch-pool metadata from its Ledger.
+read-only launch-pool metadata and usage-commit marker from its Ledger.
 Only its disposable cache is written, under runtime/statusline. Provider knowledge
 stays with the ledger: no provider requests or model/window-name inference here.
 """
@@ -24,6 +24,9 @@ import unicodedata
 from datetime import datetime
 
 LEDGER_TTL = 30      # seconds a reading of the allowances is shown before another is asked for
+FRESH_WAIT = 2.0     # seconds a draw waits for another reader to finish before it draws what it has
+FRESH_TIMEOUT = 5    # seconds a draw gives its own ledger reading after a committed usage update
+FRESH_RETRY = 5      # seconds before draws try again to read a commit whose last reading failed
 SEATS_TTL = 120      # seconds before asking again which subscription each seat is on
 MARGIN = 4           # columns Claude Code keeps for itself beside the line
 BAND = 260           # the widest the line is drawn: past this, spreading only pulls the figures apart
@@ -57,7 +60,7 @@ def write_json(path: Path, value: dict) -> None:
         scratch.unlink(missing_ok=True)
 
 
-def qd_reading(ship_dir: Path, verb: str) -> dict | None:
+def qd_reading(ship_dir: Path, verb: str, timeout: float = 45) -> dict | None:
     # A plain install and an editable checkout both expose qd beside this Python.
     # Let that entry point select the ship's own copy by its normal handoff rules.
     beside = Path(sys.executable).parent / "qd"
@@ -66,7 +69,7 @@ def qd_reading(ship_dir: Path, verb: str) -> dict | None:
         return None
     try:
         done = subprocess.run([qd, "--ship", str(ship_dir), "--json", verb],
-                              capture_output=True, text=True, timeout=45)
+                              capture_output=True, text=True, timeout=timeout)
         value = json.loads(done.stdout) if done.returncode == 0 else None
         return value if isinstance(value, dict) else None
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -87,6 +90,46 @@ def launched_pools(ship_dir: Path) -> list[str] | None:
         return None
 
 
+def usage_marker(ship_dir: Path) -> str | None:
+    """The ledger's own receipt of its last committed usage write: one row, read only, or None when it is absent.
+
+    The service replaces it in the same transaction as every allowance reading it commits; a turn never touches it.
+    An older ledger without the table, or one that cannot be read at once, gives None."""
+    # SQLite's own URI form, built here: Path.as_uri imports urllib.request, about 11 ms on every draw.
+    source = str((ship_dir / 'runtime' / 'ledger.sqlite').absolute())
+    uri = 'file:' + source.replace('%', '%25').replace('?', '%3f').replace('#', '%23') + '?mode=ro'
+    try:
+        db = sqlite3.connect(uri, uri=True, timeout=.1)
+        try:
+            row = db.execute('SELECT attempt FROM usage_commit WHERE singleton=1').fetchone()
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error):
+        return None
+    return row[0] if row and isinstance(row[0], str) and row[0] else None
+
+
+def retry_due(cache: dict, marker: str) -> bool:
+    """Whether a draw may read this commit itself: not yet tried, or its last reading failed over FRESH_RETRY ago."""
+    if cache.get("usage_marker_tried") != marker:
+        return True
+    at = cache.get("usage_marker_tried_at")
+    return not isinstance(at, (int, float)) or time.time() - at > FRESH_RETRY
+
+
+def _take(lock, wait: float) -> bool:
+    """The reader's lock, at once or within ``wait`` seconds."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(.02)
+
+
 def used_pools(cache: dict, ship: dict) -> set[str]:
     """A seat declares the pool, or this ship has a launch on it."""
     found = {pool for pool in cache.get('launched_pools') or [] if isinstance(pool, str)}
@@ -99,22 +142,29 @@ def used_pools(cache: dict, ship: dict) -> set[str]:
     return found
 
 
-def refresh(ship_dir: Path, path: Path) -> None:
-    """One background reader at a time; process exit releases its lock."""
+def refresh(ship_dir: Path, path: Path, *, committed: bool = False) -> None:
+    """One reader at a time; process exit releases its lock. Every reader holds it from its read of the cache to its
+    write, and records the usage marker it read before asking the ledger, so a reading never claims a later commit.
+
+    ``committed``: a draw saw a usage commit its cache has not read. It waits briefly for a reader already running,
+    reads only the ledger, and reads it only when the cache still lacks that commit."""
     with open(os.open(path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600), "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not _take(lock, FRESH_WAIT if committed else 0):
             return
         cache = read_json(path)
+        marker = usage_marker(ship_dir)
+        if committed and (marker is None or cache.get("usage_marker") == marker or not retry_due(cache, marker)):
+            return  # another reader has read this commit already, or tried it a moment ago
         history = launched_pools(ship_dir)
         if history is not None:
             cache['launched_pools'] = history
         now = time.time()
-        ledger = qd_reading(ship_dir, "ledger")
+        ledger = qd_reading(ship_dir, "ledger", FRESH_TIMEOUT) if committed else qd_reading(ship_dir, "ledger")
         cache["ledger_attempted_at"] = now
         cache["ledger_unavailable"] = not bool(ledger and ledger.get("available") is True)
+        cache["usage_marker_tried"], cache["usage_marker_tried_at"] = marker, now
         if not cache["ledger_unavailable"]:
+            cache["usage_marker"] = marker  # acknowledged only by a usable reading, taken after it was read
             cache["windows"] = [
                 {"pool": w.get("pool"), "wall": bool(w.get("wall")), "current": bool(w.get("current")),
                  "complete": w.get("complete"), "failed": bool((w.get("reading") or {}).get("error")),
@@ -124,7 +174,7 @@ def refresh(ship_dir: Path, path: Path) -> None:
             cache["attempted_pools"] = sorted({a["pool"] for a in ledger.get("usage_attempts") or []
                                               if isinstance(a.get("pool"), str) and a.get("at")})
             cache["ledger_at"] = now
-        if now - cache.get("seats_attempted_at", 0) > SEATS_TTL:
+        if not committed and now - cache.get("seats_attempted_at", 0) > SEATS_TTL:
             status = qd_reading(ship_dir, "status")
             cache["seats_attempted_at"] = now
             cache["status_unavailable"] = status is None
@@ -184,7 +234,7 @@ def label(pool: str) -> str:
     return pool.split("-", 1)[-1].replace("-", " ").title()
 
 
-def allowances(cache: dict, ship: dict, own_pool: str | None) -> list[dict]:
+def allowances(cache: dict, ship: dict, own_pool: str | None, behind: bool = False) -> list[dict]:
     """A total and an unambiguous ledger-reported grouped constraint, without model-name guesses.
 
     A grouped-only reading remains a known constraint, not an invented whole allowance.
@@ -196,7 +246,7 @@ def allowances(cache: dict, ship: dict, own_pool: str | None) -> list[dict]:
     providers = list(dict.fromkeys((spec or {}).get("provider", "") for spec in declared.values()))
     names = sorted(declared, key=lambda name: (providers.index((declared[name] or {}).get("provider", "")), name))
     now = time.time()
-    unavailable = bool(cache.get("ledger_unavailable")) or now - cache.get("ledger_at", 0) > OLD
+    unavailable = behind or bool(cache.get("ledger_unavailable")) or now - cache.get("ledger_at", 0) > OLD
 
     def leading(windows):
         return max(windows, key=lambda w: (bool(w.get("wall")), w["used"]), default=None)
@@ -387,12 +437,20 @@ def main() -> None:
         refresh(ship_dir, path)
         return
     cache = read_json(path)
+    marker = usage_marker(ship_dir) if "--show" not in sys.argv else None
+    if marker is not None and marker != cache.get("usage_marker") and retry_due(cache, marker):
+        # The ship committed an allowance reading this cache has not read: read it before this draw.
+        refresh(ship_dir, path, committed=True)
+        cache = read_json(path)
+    # Still unread (another reader is still at work, or the reading failed): its figures are drawn as old, never as
+    # the ship's current reading.
+    behind = marker is not None and marker != cache.get("usage_marker")
     now = time.time()
     if "--show" not in sys.argv and (now - cache.get("ledger_attempted_at", 0) > LEDGER_TTL
                                    or now - cache.get("seats_attempted_at", 0) > SEATS_TTL):
         renew_in_background(path)
     own = None if cache.get("status_unavailable") or now - cache.get("seats_at", 0) > OLD else (cache.get("seats") or {}).get(name)
-    rows = allowances(cache, ship, own)
+    rows = allowances(cache, ship, own, behind)
     lines = draw(columns_of_terminal(), seat, name, session, rows)
     if not cache.get("ledger_at") or cache.get("ledger_unavailable"):
         lines.append(f"{DIM}ship ledger unavailable{RESET}")
