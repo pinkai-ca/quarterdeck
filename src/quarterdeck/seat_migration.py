@@ -43,7 +43,7 @@ import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import trusted_files
+from . import launch_records, trusted_files
 from .ship import ShipError
 
 MARK = '.moved'  # in the trusted folder: the seat's old files were considered once
@@ -255,6 +255,10 @@ def _adopt(ship, spec, window, directory: int, old: Path, trusted: Path, present
                 why = "its old launch record names another program than its pool's"
             elif (data['pane'], data['pid']) != window:
                 why = 'its old launch record names another window than the one started for it'
+            elif launch_records.FIELD in data:
+                # A reference names the beginning of a journal the move filters, so it would name nothing proved;
+                # no launch before the trusted folder wrote one.
+                why = 'its old launch record names its earlier records by a journal reference the move cannot carry'
             if why is None:
                 data = dict(data, harness=programs[data['pool']], start=process_start(window[1]))
                 if data['start'] is None:

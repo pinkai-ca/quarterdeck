@@ -37,7 +37,7 @@ from . import key_launch, keyfile
 from .harness.base import Harness, Join, Launch, _version_in_runtime
 from .harness.capabilities import validate_selection
 from .pricing import binding as price_binding, save_price
-from . import trusted_cache, trusted_files
+from . import launch_records, trusted_cache, trusted_files
 from .harness import resume_target
 from .ship import Pool, SeatSpec, Ship, ShipError
 from .tmux import Pane, Tmux, TmuxError, check_private_folder
@@ -107,10 +107,17 @@ class Launched:
     pool_selected: str | None = None  # the key pool explicitly selected for this live launch
     provider_route: dict[str, str] | None = None
     route_unproved: bool = False  # the side evidence does not establish a route or a legacy shape
+    # The fixed-size reference to the beginning of the seat's record-reader journal that names records_before
+    # (launch_records). Saved in its place where the launch proved it; records_before is then read from it.
+    records_prefix: dict | None = None
 
     def write(self, path: Path) -> None:
         data = asdict(self)
         price = data.pop("price")
+        if data['records_prefix'] is None:
+            data.pop('records_prefix')  # the inline list, as every launch before the reference saved it
+        else:
+            data.pop('records_before')  # the reference alone names them, at a fixed size
         if data['recovery'] is None:
             data.pop('recovery')  # unchanged launch shape for programs without this optional proof
         if data['notice'] is None:
@@ -250,7 +257,7 @@ _LAUNCH_FIELDS = {
     'pane': (str,), 'pid': (int,), 'at': (str,), 'pool': (str,), 'resume': (str, type(None)), 'argv': (list,),
     'version': (str, type(None)), 'harness': (str, type(None)), 'records_before': (list,),
     'recovery': (dict, type(None)), 'notice': (str, type(None)), 'answered': (list, type(None)),
-    'start': (str, type(None)), 'pool_selected': (str,),
+    'start': (str, type(None)), 'pool_selected': (str,), 'records_prefix': (dict,),
 }
 _LAUNCH_REQUIRED = ('pane', 'pid', 'at', 'pool', 'resume', 'argv', 'version')
 
@@ -280,6 +287,30 @@ def _saved_price(price_path: Path, info: os.stat_result, raw: bytes) -> dict | N
     return (_launch_companion(price_path, info, raw) or {}).get('price')
 
 
+# Compatibility first: every launch keeps writing the inline list until a revision that reads the reference
+# (launch_records) is the supported rollback target of every ship this code runs, the copy `qd sync --back` selects.
+# Turning this on is a change of its own, reviewed with that proof; until then no launch saves a reference, so every
+# copy a rollback or a recovery can select reads every launch this code writes. It lives here, outside every reader
+# set (harness/reader_stamp.py), so turning it on moves no reader stamp.
+WRITE_RECORDS_REFERENCE = False
+
+
+def _records_reference(trusted: Path, prior) -> dict | None:
+    """The fixed-size reference that names ``prior`` in a launch, proved under the record-reader journal's own lock
+    (record_owner.register's): the journal's whole present bytes name exactly ``prior``. None while the writer is off
+    (WRITE_RECORDS_REFERENCE), where they do not, the lock is busy or the journal cannot be read: the launch then keeps
+    its inline list."""
+    if not WRITE_RECORDS_REFERENCE:
+        return None
+    from . import ship_locks
+    registry = record_owner.registry(trusted)
+    try:
+        with ship_locks.held(ship_locks.for_seat_file(trusted, registry.name), f"{trusted.name}: record registry"):
+            return launch_records.reference(launch_records.journal(trusted), prior)
+    except (ship_locks.Busy, ShipError, OSError):
+        return None
+
+
 def parse_launch(text: str, name: str) -> dict:
     """The launch record's fields, checked whole; LaunchUnreadable says why not."""
     def refuse(why: str):
@@ -301,6 +332,9 @@ def parse_launch(text: str, name: str) -> dict:
             raise refuse(f"field {key!r} of the wrong type")
     if 'pool_selected' in data and data['pool_selected'] != data['pool']:
         raise refuse('explicit pool selection disagrees with the launch pool')
+    if launch_records.FIELD in data and (launch_records.INLINE in data
+                                         or not launch_records.valid_reference(data[launch_records.FIELD])):
+        raise refuse('its earlier records named ambiguously or malformed')
     if data['pid'] <= 0 or not all(isinstance(item, str) for item in [*data['argv'], *data.get('records_before', [])]):
         raise refuse('a field out of its range')
     try:
@@ -661,9 +695,10 @@ class Seat:
         # launch.json is read once, its price binding taken over those same bytes, and the result kept while it and
         # launch-price.json stand as they were read (trusted_cache). Each caller gets its own copy.
         price_path = path.with_name(path.stem + '-price.json')
+        journal = self.trusted / trusted_files.READERS  # a launch's reference reads its beginning (launch_records)
         key, started = str(path), trusted_cache.now()
         try:
-            before = (trusted_cache.stamp(path), trusted_cache.stamp(price_path))
+            before = (trusted_cache.stamp(path), trusted_cache.stamp(price_path), trusted_cache.stamp(journal))
         except OSError:
             before = None  # read afresh below, which says why
         if before is not None and before[0] is None:
@@ -690,13 +725,18 @@ class Seat:
             except ValueError as error:
                 raise LaunchUnreadable(f"{self.folder.name}: launch record refused ({error}); "
                                        "this seat is held, no other") from None
+        try:  # the inline list as it stands, or the journal reference read back (launch_records)
+            data[launch_records.INLINE] = launch_records.members(self.trusted, data)
+        except launch_records.Unproved as error:
+            raise LaunchUnreadable(f"{self.folder.name}: launch record refused (its earlier records: {error}); "
+                                   "this seat is held, no other") from None
         companion = _launch_companion(price_path, info, raw)
         result = Launched(**data, price=companion.get('price') if companion else None,
                           route_unproved=companion is None or 'route_evidence' in companion)
         if before is None:
             return provenance.load_launch_route(self.trusted, result)
         try:
-            after = (trusted_cache.stamp(path), trusted_cache.stamp(price_path))
+            after = (trusted_cache.stamp(path), trusted_cache.stamp(price_path), trusted_cache.stamp(journal))
         except OSError:
             return provenance.load_launch_route(self.trusted, result)
         if trusted_cache.stamp_of(info) == before[0] and _LAUNCHES.keep(key, before, after, started, result):
@@ -1241,6 +1281,7 @@ class Seat:
                      if self.harness.home_variable is None or inside_home(path, self.home))
         for record in prior:
             record_owner.register(self.trusted, record, None)  # retain even untyped history before clearing a fresh pin
+        records_prefix = _records_reference(self.trusted, prior)
         if self._check_opening is None:
             brief = standing.render(self.ship, self.spec)
         else:
@@ -1360,7 +1401,8 @@ class Seat:
         selected = relaunch_intent.explicit_pool(self, pool.name) if pool.paid_by_key else None
         launched = Launched(pane.id, pane.pid, at, pool.name, resume_id, argv, version, self.spec.harness,
                             sorted(map(str, prior)), launch.price, launch.recovery, notice=launch.notice,
-                            start=process_start(pane.pid), pool_selected=selected, provider_route=route)
+                            start=process_start(pane.pid), pool_selected=selected, provider_route=route,
+                            records_prefix=records_prefix)
         if launch.deferred_opening is not None:
             from . import launch_opening
             try:

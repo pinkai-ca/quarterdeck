@@ -22,7 +22,7 @@ CLAUDE = ('harness/claude.py', 'harness/claude_background.py', 'harness/claude_c
           'harness/claude_limits.py', 'harness/claude_watch.py', 'harness/claude_record.py',
           'harness/failures.py', 'seat_command.py')
 PI = ('harness/pi.py', 'harness/endpoint.py', 'harness/costs.py',
-      'harness/failures.py', 'pricing.py')
+      'harness/failures.py', 'pricing.py', 'launch_records.py')
 
 MODULES = {
     'codex': tuple(sorted({*COMMON, *CODEX})),

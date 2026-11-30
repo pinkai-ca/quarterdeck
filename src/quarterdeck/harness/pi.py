@@ -55,24 +55,26 @@ def records(home: Path) -> list[Path]:
 
 def launch_ended(record: Path) -> bool:
     """Whether this record's launch has ended, judged only from qd's trusted launch record of the seat's current
-    launch: that launch found this record in its home before it began (``records_before``), and does not resume it
-    (its ``--session`` names another or none). A launch that has ended writes nothing more, so a turn it left open was
-    cut, not paused. A record the current launch writes or resumes, or a home with no readable launch record, makes
-    no claim of an ending; nothing the seat's jail writes in its home counts here. A retired record has ended: it lies
-    in the service's own tree, which no jail writes and no launch resumes, whether it is named there or in the home."""
-    from .. import record_location, trusted_files
+    launch: that launch found this record in its home before it began (``records_before``, inline or by its journal
+    reference: launch_records), and does not resume it (its ``--session`` names another or none). A launch that has
+    ended writes nothing more, so a turn it left open was cut, not paused. A record the current launch writes or
+    resumes, or a home with no readable launch record, makes no claim of an ending; nothing the seat's jail writes in
+    its home counts here. A retired record has ended: it lies in the service's own tree, which no jail writes and no
+    launch resumes, whether it is named there or in the home."""
+    from .. import launch_records, record_location, trusted_files
     record = Path(record)
     if record.parent.name != "sessions" or record.suffix != ".jsonl":
         return False  # not a launch's own record: no claim of an ending is made
     if record_location.retired(record):
         return True
+    trusted = trusted_files.of_home(record.parent.parent)
     try:
-        data = json.loads((trusted_files.of_home(record.parent.parent) / trusted_files.LAUNCH).read_text())
+        data = json.loads((trusted / trusted_files.LAUNCH).read_text())
+        before = launch_records.members(trusted, data)  # its inline list or its journal reference, proved
     except (OSError, ValueError):
         return False
-    before = data.get("records_before") if isinstance(data, dict) else None
-    argv = data.get("argv") if isinstance(data, dict) else None
-    if not isinstance(before, list) or not isinstance(argv, list) or str(record) not in before:
+    argv = data.get("argv")
+    if not isinstance(argv, list) or str(record) not in before:
         return False
     resumed = [argv[at + 1] for at, word in enumerate(argv[:-1]) if word == "--session"]
     if data.get("resume") is not None and not resumed:
