@@ -7,13 +7,18 @@ A harness is the terminal coding program an agent runs in. Quarterdeck runs each
 | Claude Code (Anthropic), `claude` | an Anthropic subscription or API key | yes, on a subscription | yes |
 | Codex (OpenAI), `codex` | an OpenAI subscription or API key | yes, on a subscription | yes |
 | Grok Build (xAI), `grok` | an xAI subscription or API key | yes, on a subscription: [details](GROK.md) | not run |
-| Antigravity (Google), `antigravity` | Antigravity's own sign-in | yes, on Gemini 3.8 Flash | not run |
+| Antigravity (Google), `antigravity` | Antigravity's own sign-in | yes ([details](ANTIGRAVITY.md)) | not run |
 | OpenCode, `opencode`, and pi, `pi` | a local model, OpenRouter with an API key, or any other endpoint | yes, on a local vLLM server and on OpenRouter | yes, on local models |
 
 - **`claude`** and the like: the name to write in `qd check`, and as `harness` in the ship's file.
 - **Proven live by `qd check`**: `qd check` started the installed harness and took the harness through [a short task](#what-a-live-check-proves).
 - **In daily use**: agents work in the harness every day, in the crew that builds Quarterdeck.
-- Muse (Meta) is being added, and is not in the Quarterdeck code.
+
+Quarterdeck includes a Muse (Meta) adapter for contributor-off checks, with a live check still pending. [Muse contract](MUSE.md).
+
+Google’s FAQ on CLI headless mode says, “Wrapping `agy` inside third-party coding agents or applications, or automating account rotation, is not supported under consumer plans.” [Antigravity FAQ](https://antigravity.google/docs/faq.md)
+
+The live pi and OpenCode proofs here cover older lines, pi 0.79 and OpenCode 1.19. The upstream [pi 1.0](https://earendil.com/posts/pi-1-0/) and [OpenCode 2.0](https://opencode.ai/changelog) releases are outside those proofs.
 
 ## On your own machine
 

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="404" viewBox="0 0 880 404" role="img" aria-labelledby="t d">
+  <title id="t">When a pool is spent, the seat moves to the next one you named</title>
+  <desc id="d">A seat's pools are listed in order in the ship's file: first a subscription called claude, then an API key called anthropic-api. The seat works on the subscription. 1: the subscription reports that it is 100% used, or the provider refuses work at its limit. 2: at its next idle break, the seat moves to the next pool in the list, the key. 3: the subscription has room again. 4: the seat returns to it at its next idle break. This was proven live on 25 November 2026 with Claude Code 2.1.331 on a disposable seat, in one conversation; the key spent 0.16 US dollars. Within one provider the conversation carries on where the program can resume it. Across two providers a crew seat starts a new conversation and carries a handoff note. The drawing shows the order of events, not their timing.</desc>
+  <rect x="0.5" y="0.5" width="879" height="403" rx="14" fill="#090e1c" stroke="#eef0f6" stroke-opacity=".15"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', Helvetica, Arial, sans-serif" fill="#eef0f6">
+
+    <!-- eyebrow -->
+    <line x1="36" y1="40" x2="64" y2="40" stroke="#ff78b6" stroke-width="1.5"/>
+    <text x="76" y="44" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" letter-spacing="1.9" fill="#7c87a5">WHEN A POOL IS SPENT, THE SEAT MOVES ON</text>
+    <text x="844" y="44" font-size="12" fill="#7c87a5" text-anchor="end">The order of events, not their timing</text>
+
+    <!-- the one line the person writes -->
+    <rect x="36" y="62" width="300" height="34" rx="7" fill="#0e1528" stroke="#eef0f6" stroke-opacity=".26"/>
+    <text x="50" y="84" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13">pool = ["claude", "anthropic-api"]</text>
+    <text x="352" y="84" font-size="13.5" fill="#b3bbd0">One line in the ship's file: this seat's pools, in the order you choose.</text>
+
+    <!-- lanes: one per pool -->
+    <line x1="252" y1="166" x2="844" y2="166" stroke="#eef0f6" stroke-opacity=".26"/>
+    <line x1="252" y1="254" x2="844" y2="254" stroke="#eef0f6" stroke-opacity=".26"/>
+    <g fill="#0e1528" stroke="#eef0f6" stroke-opacity=".26">
+      <rect x="36" y="153" width="66" height="26" rx="6"/>
+      <rect x="36" y="241" width="118" height="26" rx="6"/>
+    </g>
+    <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5">
+      <text x="46" y="170.5">claude</text>
+      <text x="46" y="258.5">anthropic-api</text>
+    </g>
+    <g font-size="13" fill="#b3bbd0">
+      <text x="112" y="170.5">a subscription</text>
+      <text x="164" y="258.5">an API key</text>
+    </g>
+
+    <!-- the stretch where the subscription has no room -->
+    <rect x="428" y="160" width="184" height="12" rx="6" fill="#f0b860" fill-opacity=".26"/>
+    <text x="566" y="192" font-size="12.5" fill="#7c87a5" text-anchor="middle">no room until it resets</text>
+
+    <!-- the seat's own course -->
+    <path d="M252 166 H468 C494 166 494 254 520 254 H612 C638 254 638 166 664 166 H836" fill="none" stroke="#ff78b6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M828 158.5 l8.5 7.5 l-8.5 7.5" fill="none" stroke="#ff78b6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="252" cy="166" r="5" fill="#ff78b6"/>
+
+    <!-- events -->
+    <circle cx="428" cy="166" r="6" fill="#090e1c" stroke="#f0b860" stroke-width="2.5"/>
+    <circle cx="612" cy="166" r="6" fill="#090e1c" stroke="#4fd6a5" stroke-width="2.5"/>
+
+    <g font-size="14.5" font-weight="600">
+      <text x="440" y="122" text-anchor="end"><tspan fill="#7c87a5" font-weight="400">1</tspan>  The subscription reports 100% used</text>
+      <text x="474" y="214" text-anchor="end"><tspan fill="#7c87a5" font-weight="400">2</tspan>  At its next idle break, the seat moves</text>
+      <text x="600" y="122"><tspan fill="#7c87a5" font-weight="400">3</tspan>  The subscription has room</text>
+      <text x="668" y="214"><tspan fill="#7c87a5" font-weight="400">4</tspan>  The seat returns</text>
+    </g>
+    <g font-size="12.5" fill="#b3bbd0">
+      <text x="440" y="140" text-anchor="end">or the provider refuses work at its limit</text>
+      <text x="474" y="232" text-anchor="end">to the next pool in your list</text>
+      <text x="686" y="232">at its next idle break</text>
+    </g>
+
+    <!-- what has been proven -->
+    <line x1="36" y1="296" x2="844" y2="296" stroke="#eef0f6" stroke-opacity=".15"/>
+    <text x="36" y="322" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" letter-spacing="1.9" fill="#7c87a5">PROVEN LIVE, 25 NOVEMBER 2026</text>
+    <g font-size="13" fill="#b3bbd0">
+      <text x="36" y="346">Claude Code 2.1.331, on a disposable seat: subscription, then key, then back, in one conversation. The key spent $0.16.</text>
+      <text x="36" y="365">Within one provider, the conversation carries on where the program can resume it.</text>
+      <text x="36" y="384">Across two providers, a crew seat starts a new conversation and carries a handoff note.</text>
+    </g>
+  </g>
+</svg>

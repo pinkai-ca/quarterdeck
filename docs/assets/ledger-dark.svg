@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="408" viewBox="0 0 880 408" role="img" aria-labelledby="t d">
+  <title id="t">What one recorded order spent, by seat</title>
+  <desc id="d">The ledger of one recorded order that took 38 seconds, five turns and three seats, in tokens. Captain, on Claude Code with a subscription: 3 turns, 308,232 cached input, 22 fresh input, 1,418 written. Engineer, on Codex with a subscription: 1 turn, at least 56,576 cached input, at least 29,022 fresh input, at least 964 written. Hand, on pi with a local model: 1 turn, 0 cached input, 22,715 fresh input, 1,242 written. A plus sign means at least this much: part of that turn was not measured, and the ledger says so. The ledger also gives each turn's time and tool calls, and a cost in dollars where one is known, as on an API key.</desc>
+  <rect x="0.5" y="0.5" width="879" height="407" rx="14" fill="#090e1c" stroke="#eef0f6" stroke-opacity=".15"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', Helvetica, Arial, sans-serif" fill="#eef0f6">
+
+    <!-- eyebrow -->
+    <line x1="36" y1="40" x2="64" y2="40" stroke="#ff78b6" stroke-width="1.5"/>
+    <text x="76" y="44" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" letter-spacing="1.9" fill="#7c87a5">WHAT ONE ORDER SPENT</text>
+
+    <text x="36" y="82" font-size="17" font-weight="600">One recorded order: 38 seconds, five turns, three seats</text>
+    <text x="36" y="104" font-size="13" fill="#b3bbd0">In tokens, from that ship's own <tspan font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12.5" fill="#eef0f6">qd ledger --by seat</tspan></text>
+
+    <!-- column heads -->
+    <g font-size="12" fill="#7c87a5">
+      <text x="36" y="140">seat</text>
+      <text x="292" y="140" text-anchor="end">turns</text>
+      <text x="318" y="140">tokens, on one scale</text>
+      <text x="668" y="140" text-anchor="end">cached input</text>
+      <text x="764" y="140" text-anchor="end">fresh input</text>
+      <text x="844" y="140" text-anchor="end">written</text>
+    </g>
+    <line x1="36" y1="152" x2="844" y2="152" stroke="#eef0f6" stroke-opacity=".26"/>
+    <line x1="36" y1="208" x2="844" y2="208" stroke="#eef0f6" stroke-opacity=".15"/>
+    <line x1="36" y1="264" x2="844" y2="264" stroke="#eef0f6" stroke-opacity=".15"/>
+    <line x1="36" y1="320" x2="844" y2="320" stroke="#eef0f6" stroke-opacity=".26"/>
+
+    <!-- seats -->
+    <g font-size="15.5" font-weight="600">
+      <text x="36" y="177">captain</text>
+      <text x="36" y="233">engineer</text>
+      <text x="36" y="289">hand</text>
+    </g>
+    <g font-size="12.5" fill="#7c87a5">
+      <text x="36" y="195">Claude Code, on a subscription</text>
+      <text x="36" y="251">Codex, on a subscription</text>
+      <text x="36" y="307">pi, on a local model</text>
+    </g>
+
+    <!-- figures: one column each -->
+    <g font-size="14.5" text-anchor="end" style="font-variant-numeric: tabular-nums">
+      <text x="292" y="185">3</text>
+      <text x="292" y="241">1</text>
+      <text x="292" y="297">1</text>
+      <text x="668" y="185">308,232</text>
+      <text x="764" y="185">22</text>
+      <text x="844" y="185">1,418</text>
+      <text x="668" y="241">56,576+</text>
+      <text x="764" y="241">29,022+</text>
+      <text x="844" y="241">964+</text>
+      <text x="668" y="297">0</text>
+      <text x="764" y="297">22,715</text>
+      <text x="844" y="297">1,242</text>
+    </g>
+
+    <!-- bars: 250 units = 309,672 tokens, the captain's total. Cached input is the quiet step; fresh input and written, together, the strong one. -->
+    <!-- captain: cached 308,232 = 248.84; fresh + written 1,440 = 1.16 -->
+    <rect x="318" y="173" width="248.84" height="14" fill="#256abf"/>
+    <rect x="568.84" y="173" width="1.16" height="14" fill="#86b6ef"/>
+    <!-- engineer: cached 56,576 = 45.67; fresh + written 29,986 = 24.21; both are lower bounds -->
+    <rect x="318" y="229" width="45.67" height="14" fill="#256abf"/>
+    <path d="M365.67 229 h20.21 a4 4 0 0 1 4 4 v6 a4 4 0 0 1 -4 4 h-20.21 z" fill="#86b6ef"/>
+    <text x="396" y="241" font-size="13" fill="#7c87a5">+</text>
+    <!-- hand: cached 0; fresh + written 23,957 = 19.34 -->
+    <path d="M318 285 h15.34 a4 4 0 0 1 4 4 v6 a4 4 0 0 1 -4 4 h-15.34 z" fill="#86b6ef"/>
+
+    <!-- key -->
+    <rect x="36" y="336" width="11" height="11" rx="2" fill="#256abf"/>
+    <text x="54" y="346" font-size="12.5" fill="#b3bbd0">read from the cache</text>
+    <rect x="196" y="336" width="11" height="11" rx="2" fill="#86b6ef"/>
+    <text x="214" y="346" font-size="12.5" fill="#b3bbd0">fresh input and written, together</text>
+    <g font-size="12.5" fill="#7c87a5">
+      <text x="36" y="370"><tspan fill="#eef0f6">+</tspan>  at least this much: part of that turn was not measured, and the ledger says so.</text>
+      <text x="36" y="388">The ledger also gives each turn's time and tool calls, and a cost in dollars where one is known, as on an API key.</text>
+    </g>
+  </g>
+</svg>

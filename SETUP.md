@@ -6,7 +6,7 @@ A ship is one crew, with its orders and its record. You are commissioning one fo
 
 ## 1. Install
 
-Install with Python 3.12 or later, tmux 3.x and Git. The tested environment is listed in the [Quick start](README.md#quick-start).
+Install with Python 3.12 or later, tmux 3.x and Git. On Ubuntu, the install below uses the `python3-venv`, `python3-setuptools`, `tmux` and `git` packages. Install `bubblewrap` for seats on endpoint pools that use the default jail. See the [Quick start](README.md#quick-start).
 
 ```sh
 git clone https://github.com/pinkai-ca/quarterdeck.git
@@ -21,18 +21,18 @@ Run everything after this from inside the checkout, where `qd` is `.venv/bin/qd`
 
 ## 2. Look at the machine
 
-`for p in claude codex grok agy opencode pi; do command -v "$p"; done` shows which harnesses are installed (`agy` is Antigravity; `qd doctor` later names the version each one runs). `command -v bwrap` shows whether bubblewrap is installed: an agent on a local model or other endpoint runs in a bubblewrap sandbox unless the ship's file says otherwise, and cannot start without it. `git config --global user.name` and `git config --global user.email` must each print a value, which is your person's to set: setup commits what it writes. Tell your person what you found, and that the agents run without approval prompts: Claude Code with its permission prompts bypassed, Codex with full access.
+`for p in claude codex grok agy opencode pi; do command -v "$p"; done` shows which harnesses are installed (`agy` is Antigravity; `qd doctor` later names the version each one runs). `command -v bwrap` shows whether bubblewrap is installed: an agent on a local model or other endpoint runs in a bubblewrap sandbox unless the ship's file says otherwise, and cannot start without it. `git config --global user.name` and `git config --global user.email` must each print a value, which is your person's to set: setup commits what it writes. Tell your person what you found. Agents run without approval prompts. Claude Code bypasses its permission prompts and Codex runs with full access unless Quarterdeck jails the seat. See [Security](SECURITY.md).
 
 ## 3. Ask your person
 
 Ask in this order, a question or two at a time. Offer a suggestion with each, so that a person who only says "yes" still gets a good ship. Decide none of it silently.
 
-1. **What the crew calls them.** `Admiral` is traditional.
+1. **What the crew calls them.** Ask what name they want to use.
 2. **The ship's name.** Suggest two or three.
 3. **The office's name**: the tmux session they will work from. Suggest `Office`. Neither name may hold a `.` or a `:`, which tmux does not take.
-4. **The project**: the folder the crew works in.
+4. **The project.** Ask for the existing folder the crew will work in. Setup requires that folder to exist.
 5. **The desk and the crew.** The desk is the agent they talk to, and it sits in their office. The crew is a captain, who turns their word into orders and reviews the work, and an engineer, who builds it. For each of the three:
-   - a name: the default ship's are Maeve, Picard and Geordi;
+   - a display name, such as Desk, Captain or Engineer;
    - a harness, from those installed;
    - a model and an effort. `qd --json controls --harness <name>` gives the efforts that harness takes, where they are measured, and a model and an effort to suggest. No suggestion is checked against their account: say so when you offer one.
 6. **What each harness runs on**: a subscription they are signed in to, an API key, or a local model. For a key, ask for the name of the variable that holds it, never its value. For a local model, ask for its address: the model must be running there. Where a seat may fall back on a second of these, in which order.
@@ -51,14 +51,16 @@ For the ship below, this is the whole file:
 {
   "use_defaults": "yes",
   "name": "Endeavour",
+  "operator": "Operator",
   "workspace": "~/code/my-app",
   "desk": "claude",
   "provider": {"pi": "local"},
   "endpoint": {"pi": "http://127.0.0.1:8000/v1"},
   "key_env": {"pi": "none"},
   "seats": {
-    "captain": {"harness": "codex", "effort": "xhigh"},
-    "engineering": {"harness": "pi", "model": "qwen3.8-27b", "effort": "medium"}
+    "desk": {"name": "Desk"},
+    "captain": {"name": "Captain", "harness": "codex", "effort": "xhigh"},
+    "engineering": {"name": "Engineer", "harness": "pi", "model": "qwen3.8-27b", "effort": "medium"}
   }
 }
 ```
@@ -73,7 +75,7 @@ For the ship below, this is the whole file:
 Setup prints a line for each harness it knows, found or not, and then the ship:
 
 ```
-Operator name:  Admiral
+Operator name:  Operator
 Office name:    Office
 
 Ship name:      Endeavour
@@ -81,10 +83,10 @@ Project path:   ~/code/my-app
 Office folder: /home/you/quarterdeck/office
 The office holds your desk; the ship holds its crew. The captain takes orders from desk@office.
 
-Where    Seat       Name     Harness       Model             Effort
-Office   Desk       Maeve    Claude Code   claude-opus-5-5   max
-Ship     Captain    Picard   Codex         gpt-6-astra       xhigh
-Ship     Engineer   Geordi   pi            qwen3.8-27b       medium
+Where    Seat       Name       Harness       Model             Effort
+Office   Desk       Desk       Claude Code   claude-opus-5-5   max
+Ship     Captain    Captain    Codex         gpt-6-astra       xhigh
+Ship     Engineer   Engineer   pi            qwen3.8-27b       medium
 
 Runs on
   Codex         a subscription you are signed in to (~/.codex)
@@ -96,7 +98,7 @@ It ends `qd: missing answer accept; pass --accept ANSWER or --answers FILE`, and
 
 ## 5. Write it, check it, bring it up
 
-Three answers are your person's, and each is asked on its own:
+Ask your person separately whether to write the configuration, run live checks and start agents. Taking defaults still requires all three answers.
 
 - `accept`: write the ship.
 - `check`: run `qd check` on each harness, which spends a few of their turns.

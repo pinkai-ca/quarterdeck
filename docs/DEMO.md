@@ -1,8 +1,44 @@
-# The recording
+# The recordings
 
-The recording at the top of the README is one run of a three-seat ship, made on 10 November 2026 with asciinema and shown at real speed, with three idle pauses shortened. This page says what is real in it, what was arranged for the camera, and what was edited afterwards.
+## The README recording
 
-## What happens
+### What happens
+
+The recording's script types one command into a shell, one key at a time, then presses Enter. The shell sits in a disposable copy of a small log viewer.
+
+```sh
+qd "Move engineering to claude, then have it check in with remaining quota"
+```
+
+1. The desk, on Claude Code, passes the request to the captain as one order.
+2. The captain, on Codex, runs `qd set engineer pool=claude`. The engineer is declared with two subscription choices, Codex first and Claude second. The service ends its Codex program and starts it on Claude Code, in a new conversation with its brief and its open messages. The command's own lines say so: `engineer moved to claude from codex`, `engineer down`, `engineer up`.
+3. The captain orders the engineer to check in with its remaining quota.
+4. The engineer runs `qd --json watch engineer | /demo/quota-checkin` once and reports the one line it prints.
+5. The captain reports to the desk, and the desk replies in the shell, 27.2 seconds after Enter.
+
+### What is real
+
+The take uses Quarterdeck at commit `c4c7441c`. The crew has the shape of the default ship: a desk on Claude Code 2.1.331 with Sonnet 5.5 at medium effort, and a captain and an engineer on Codex 0.166.0 with GPT-6.2 Sol at low effort. One thing is added to the default ship's file: the engineer's second choice, the Claude subscription with Sonnet 5.5. The move is the framework's own: `qd set` asks the service, which relaunches the seat on its declared Claude choice.
+
+Every figure on screen was the real plan's at that moment. After the move, the engineer's status line marks Claude as its plan and shows the used share of its seven-day allowance, and beside it the Codex plan's. The check-in and the replies give the share left. The check-in helper, made for this recording, takes from `qd --json watch engineer` only a complete, current reading of the engineer's own Claude plan (its five-hour window, or the seven-day window where the provider reports no five-hour one, as it did here) and prints 100% minus the used share; for anything else it prints that there is no current reading.
+
+Before filming, the captain and the engineer each answered one question, "Stand by for orders", with the word "ready". Codex reports its allowance only in a turn's own record, so until every seat on Codex had taken a turn the ship had no reading of the Codex plan. The script then waited until the desk's status line showed a current figure for both plans, and checked both again just before the command was typed.
+
+The three role cards carry a few lines written for the recording, as any ship's owner may write them. The desk passes such a request to the captain. The captain moves a seat with `qd set`, posts no acknowledgment, orders the check-in and reports in one sentence. The engineer runs the check-in helper. Claude Code's tips and the captain's Codex tips are turned off. The disposable desk was held to one inbox watch by a guard on its `qd` command, made for this recording.
+
+Asciinema recorded the shell and the live `qd attach --follow --fit` view together in a 100-by-24 terminal. The viewer was 100 columns by 18 rows. The recorder waits briefly for a complete viewer frame before drawing it. The viewer's separate recording verified the frame contents.
+
+### What was edited
+
+The GIF is drawn by agg from the take's terminal recording, in the Dracula theme and Latin Modern Mono Light Cond, at twice the usual size: 1571 by 1188 pixels, font size 44. The README shows it 785 pixels wide. A 2-pixel grey edge shows it on dark pages. Idle pauses longer than 1.5 seconds are shortened, and window movements play at their recorded speed. Two still moments are lengthened so that they can be read: the result of the captain's `qd set`, to 3.5 seconds, and the captain's report, to 4.5. The loop begins on the finished command, held for one second; the typing is not shown. The final reply holds for 7 seconds. The editor blanks the time of day the programs print after turns, and keeps every allowance figure as drawn. The grey band Codex draws behind a message is recoloured to the theme's selection grey. The no-break space at Claude Code's prompt is drawn as a plain space. A pixel that did not change from the frame before is written as transparent, which makes the file smaller. The file keeps the renderer's own colours: every frame after the first decodes to its picture exactly, and in the first, which holds more colours than one GIF frame can, some letter edges differ by at most 2 levels in 255. The 177-frame GIF loops every 35.18 seconds.
+
+The sections below are about earlier recordings.
+
+## The 10 November README recording
+
+An earlier README showed one run of a three-seat ship, made on 10 November 2026 with asciinema and shown at real speed, with three idle pauses shortened.
+
+### What happens
 
 1. The operator types one order to the captain and waits for the answer with `qd inbox --wait`.
 2. The ship's service types the order into the captain's pane. The captain, on Claude Code, decides the interface and posts two orders: the code and its tests to the engineer, the documentation to the hand.
@@ -12,7 +48,7 @@ The recording at the top of the README is one run of a three-seat ship, made on 
 
 By the ship's own clock, 38 seconds pass between the order and the report.
 
-## What is real
+### What is real
 
 Everything on screen was produced by the programs themselves, in one run from start to end.
 
@@ -24,7 +60,7 @@ Everything on screen was produced by the programs themselves, in one run from st
 - **The flow** is the framework's own. `qd post` stores each message; the service types it into its addressee's pane and confirms it from that program's record; the service's log shows each message delivered once.
 - **The work** is real. The crew's commit changes three files in a toy project, 47 lines added and 2 removed, and its seven tests pass.
 
-## The ship
+### The ship
 
 One file declares the crew. Each seat has a tmux session of its own, so the recording can show any of them side by side.
 
@@ -75,7 +111,7 @@ Its standing orders, which the framework carries to every seat and does not read
 > - Workers change files and do not commit. When every report is in, the captain runs the tests once, reads the changes, commits them as one commit, and reports to the operator: what changed, the test result and the commit hash.
 > - Short orders, short reports, no ceremony.
 
-## What was arranged for the camera
+### What was arranged for the camera
 
 - **The typing.** A script types the operator's three commands with tmux `send-keys`, at about a person's speed. They are the commands a person would type.
 - **The view.** The same script reads the ship's post and the service's log and decides which seat is on screen. Each seat's pane is a read-only tmux client of that seat's real session. The caption bar and the pane titles are the viewer's own; the clock in the caption bar is the real time since the order was given.
@@ -83,7 +119,7 @@ Its standing orders, which the framework carries to every seat and does not read
 - **Paths.** The ship and the project sit under `/tmp`, so no path a program prints carries a user name.
 - **One cut hides a defect.** A jailed seat cannot see the other seats' folders, so at this commit the hand's own `qd post report` ends its proof line by saying the captain is down and the report will be carried at the next `qd up`. That is wrong: the service delivered the report about a second later. The view leaves the hand's pane as its report is stored, so the line is on screen for under a tenth of a second.
 
-## What was edited
+### What was edited
 
 1. The recording is cut where the recorder detaches.
 2. One redaction: Claude Code's banner names the subscription's plan after the model and effort. Those characters are replaced by the same number of spaces.
@@ -92,7 +128,7 @@ Its standing orders, which the framework carries to every seat and does not read
 
 Nothing is spliced, reordered or sped up.
 
-## What it spent
+### What it spent
 
 From the demo ship's own `qd ledger --by seat`:
 

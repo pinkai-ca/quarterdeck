@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="424" viewBox="0 0 880 424" role="img" aria-labelledby="t d">
+  <title id="t">The course of one change, from a sentence to a commit on main</title>
+  <desc id="d">Six steps on one line. 1, Ask: you say what you want, in plain words. 2, Order: the desk writes the order and the captain gives each agent an order of its own. 3, Build: a worker builds on its own branch, in its own worktree, with tests. 4, Review: the captain reviews once, at the last commit. 5, Sign: the First Officer runs every test, then signs that exact commit. 6, Land: the First Officer lands it on main, on the captain's order. On every leg Quarterdeck itself guarantees four things: every message is a file that never changes; pane delivery is confirmed from the program's own record; an order stays open until its agent reports on it; every turn is counted, and any gap in attribution is reported.</desc>
+  <rect x="0.5" y="0.5" width="879" height="423" rx="14" fill="#090e1c" stroke="#eef0f6" stroke-opacity=".15"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', Helvetica, Arial, sans-serif" fill="#eef0f6">
+
+    <!-- eyebrow -->
+    <line x1="36" y1="40" x2="64" y2="40" stroke="#ff78b6" stroke-width="1.5"/>
+    <text x="76" y="44" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" letter-spacing="1.9" fill="#7c87a5">THE COURSE OF ONE CHANGE</text>
+
+    <!-- step numbers -->
+    <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#7c87a5" text-anchor="middle">
+      <text x="104" y="76">1</text>
+      <text x="240" y="76">2</text>
+      <text x="376" y="76">3</text>
+      <text x="512" y="76">4</text>
+      <text x="648" y="76">5</text>
+      <text x="784" y="76">6</text>
+    </g>
+
+    <!-- the course: one pink line, the change as it travels -->
+    <line x1="104" y1="94" x2="784" y2="94" stroke="#ff78b6" stroke-width="2"/>
+    <g fill="none" stroke="#ff78b6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M169 89.5 l5 4.5 l-5 4.5"/>
+      <path d="M305 89.5 l5 4.5 l-5 4.5"/>
+      <path d="M441 89.5 l5 4.5 l-5 4.5"/>
+      <path d="M577 89.5 l5 4.5 l-5 4.5"/>
+      <path d="M713 89.5 l5 4.5 l-5 4.5"/>
+    </g>
+    <g fill="#090e1c" stroke="#ff78b6" stroke-width="2">
+      <circle cx="104" cy="94" r="6"/>
+      <circle cx="240" cy="94" r="6"/>
+      <circle cx="376" cy="94" r="6"/>
+      <circle cx="512" cy="94" r="6"/>
+      <circle cx="648" cy="94" r="6"/>
+    </g>
+    <circle cx="784" cy="94" r="12" fill="none" stroke="#ff78b6" stroke-opacity=".4" stroke-width="1.5"/>
+    <circle cx="784" cy="94" r="6.5" fill="#ff78b6"/>
+
+    <!-- what happens -->
+    <g font-size="22" font-weight="600" text-anchor="middle">
+      <text x="104" y="136">Ask</text>
+      <text x="240" y="136">Order</text>
+      <text x="376" y="136">Build</text>
+      <text x="512" y="136">Review</text>
+      <text x="648" y="136">Sign</text>
+      <text x="784" y="136">Land</text>
+    </g>
+
+    <!-- who does it: seats, drawn as pane labels -->
+    <g fill="#0e1528" stroke="#eef0f6" stroke-opacity=".26">
+      <rect x="82" y="150" width="44" height="24" rx="6"/>
+      <rect x="177" y="150" width="50" height="24" rx="6"/>
+      <rect x="233" y="150" width="70" height="24" rx="6"/>
+      <rect x="344" y="150" width="64" height="24" rx="6"/>
+      <rect x="477" y="150" width="70" height="24" rx="6"/>
+      <rect x="591" y="150" width="114" height="24" rx="6"/>
+      <rect x="727" y="150" width="114" height="24" rx="6"/>
+    </g>
+    <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" text-anchor="middle" fill="#eef0f6">
+      <text x="104" y="166.5">you</text>
+      <text x="202" y="166.5">desk</text>
+      <text x="268" y="166.5">captain</text>
+      <text x="376" y="166.5">worker</text>
+      <text x="512" y="166.5">captain</text>
+      <text x="648" y="166.5">First Officer</text>
+      <text x="784" y="166.5">First Officer</text>
+    </g>
+
+    <!-- how -->
+    <g font-size="13" text-anchor="middle" fill="#b3bbd0">
+      <text x="104" y="198">what you want,</text>
+      <text x="104" y="215">in plain words</text>
+      <text x="240" y="198">the desk writes it;</text>
+      <text x="240" y="215">the captain gives</text>
+      <text x="240" y="232">each agent an order</text>
+      <text x="376" y="198">on its own branch,</text>
+      <text x="376" y="215">in its own worktree,</text>
+      <text x="376" y="232">with tests</text>
+      <text x="512" y="198">once, at the</text>
+      <text x="512" y="215">last commit</text>
+      <text x="648" y="198">runs every test,</text>
+      <text x="648" y="215">then signs that</text>
+      <text x="648" y="232">exact commit</text>
+      <text x="784" y="198">onto main, on the</text>
+      <text x="784" y="215">captain's order</text>
+    </g>
+
+    <!-- what the framework guarantees -->
+    <line x1="36" y1="254" x2="844" y2="254" stroke="#eef0f6" stroke-opacity=".15"/>
+    <text x="36" y="280" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" letter-spacing="1.9" fill="#7c87a5">ON EVERY LEG, QUARTERDECK ITSELF GUARANTEES</text>
+    <g font-size="14" font-weight="600">
+      <text x="36" y="308">Every message is a file</text>
+      <text x="240" y="308">Pane delivery is confirmed</text>
+      <text x="456" y="308">An order stays open</text>
+      <text x="656" y="308">Every turn is counted</text>
+    </g>
+    <g font-size="12.5" fill="#b3bbd0">
+      <text x="36" y="326">that never changes</text>
+      <text x="240" y="326">from the program's own record</text>
+      <text x="456" y="326">until its agent reports on it</text>
+      <text x="656" y="326">with gaps reported</text>
+    </g>
+    <g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#7c87a5">
+      <text x="36" y="345">post-is-files</text>
+      <text x="240" y="345">one-door</text>
+      <text x="456" y="345">open-until-closed</text>
+      <text x="656" y="345">every-turn-accounted</text>
+    </g>
+
+    <!-- what the picture does not claim -->
+    <line x1="36" y1="364" x2="844" y2="364" stroke="#eef0f6" stroke-opacity=".15"/>
+    <g font-size="12.5" fill="#7c87a5">
+      <text x="36" y="386">This is the route on the ship that builds Quarterdeck. A ship's standing orders set its route, and yours can differ.</text>
+      <text x="36" y="404">Signing means filing a written report that names the exact tested commit.</text>
+    </g>
+  </g>
+</svg>
