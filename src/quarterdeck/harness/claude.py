@@ -23,7 +23,7 @@ import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -1004,6 +1004,7 @@ class _QueueSlot:
     session: str | None
     known: bool
     uncertain: bool = False
+    enqueue: object = field(default=None, compare=False)  # the ledger's QueueSlot of this very enqueue row, if any
 
 
 def queued_notice(entry: dict) -> str | None:
@@ -1184,6 +1185,7 @@ class _Reader(JsonLinesReader):
         if self.unproved_turns:
             state = replace(state, completed_turns=tuple(turn for turn in state.completed_turns
                                                          if turn.index not in self.unproved_turns))
+        state = self.retire_consumed(state)
         other_notice = (self.task_queue.causes - {'stopped'} or self.task_queue.pending is not None
                         or self.task_queue.callback is not None or monitor_held or owner_failed)
         other_queue = (other_notice or self.bash_relaunch.pending or bash_unknown
@@ -1210,6 +1212,20 @@ class _Reader(JsonLinesReader):
             return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
                                 input_hold=held, queue_holds=queue_holds)
         return state
+
+    def retire_consumed(self, state):
+        """The ordinary queue list without each enqueue whose carrier turn this reading completes, by the same proof:
+        its turn stands in the completed turns only where the reading proves the whole consumption and its launch.
+        The list is then read from the queue's own entries, in order, so the very entry bound to that enqueue row goes
+        and an equal text elsewhere keeps its place. The walk keeps every entry, so a later duplicate, carrier or
+        launch change brings it back on the next reading."""
+        completed = {turn.index for turn in state.completed_turns}
+        consumed = {slot for slot, index in self.carrier_turns if index in completed}
+        listed = [slot for slot in self.queue_slots if slot.phase in ('queued', 'pending')]
+        if (state.queued is None or not any(slot.enqueue in consumed for slot in listed)
+                or sorted(slot.text for slot in listed) != sorted(state.queued)):
+            return state  # nothing proved here, or entries that do not account for the list: left as read
+        return replace(state, queued=tuple(slot.text for slot in listed if slot.enqueue not in consumed))
 
     def answering_notice(self) -> bool:
         """No turn is open, the program's own notice came within the grace and no assistant row has followed it.
@@ -1392,7 +1408,8 @@ class _Reader(JsonLinesReader):
                      and isinstance(session, str) and bool(session) and bool(text.strip())
                      and at is not None and at.tzinfo is not None
                      and (not _notice_text(text) or background_notification(text) is not None))
-            self.queue_slots.append(_QueueSlot(text, 'queued', at, session, known))
+            enqueue = self.task_queue.ledger.current if entry is not self.unterminated else None
+            self.queue_slots.append(_QueueSlot(text, 'queued', at, session, known, enqueue=enqueue))
         elif entry.get("operation") in ("remove", "dequeue") and text in self.queued:
             self.queued.remove(text)
             self.consumed.append(text)

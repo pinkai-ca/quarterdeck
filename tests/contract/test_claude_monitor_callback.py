@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from quarterdeck import trusted_files
+from quarterdeck import idle, trusted_files
 from quarterdeck.harness import claude, claude_background, claude_record, claude_watch
 
 from .test_claude_2331_background import (AT, MONITOR_CALL, MONITOR_TASK, SESSION, VERSION, monitor_payload,
@@ -472,3 +472,107 @@ def test_a_later_claim_takes_a_completed_callback_back(tmp_path, claim):
     assert reasons(claude.inputs(record)) == [UNRESOLVED]
     assert 'monitor-callback-owner-unproved' in state.queue_holds[0]
     assert claude.inputs(record).diagnostics()['queue_holds'] == list(state.queue_holds)
+
+
+def fallen_through():
+    """The callback after a zero earlier duration: the Monitor's enqueue takes the ordinary queue path, and only its
+    held carrier's own consumption, end and launch can prove it consumed."""
+    start = monitor_start()
+    start[-1]['durationMs'] = 0
+    return start, callback(monitor_payload())
+
+
+def test_a_consumed_monitor_enqueue_leaves_the_ordinary_queue_at_its_own_end(tmp_path):
+    start, rows = fallen_through()
+    payload = rows[0]['content']
+    person = queue(8.5, 'enqueue', content='independent person input')
+    record = seat_record(tmp_path, start + rows[:4])
+    launch(record, -1)
+    waiting = claude.state(record)
+    assert waiting.queued == (payload,) and waiting.turn_open is True  # held until its own end
+    write(record, [person, rows[4]], 'a')
+    state, _, receipts = agree(tmp_path, record, start + rows[:4] + [person, rows[4]], (-1,))
+    # Only this enqueue is retired: the person's later input stays queued, and no receipt is added for the event.
+    assert state.queued == ('independent person input',) and state.queue_error is None
+    assert [item.text for item in receipts] == ['synthetic prompt', 'independent person input']
+    assert idle.check(state).dimension == 'queue-pending'
+    record = seat_record(tmp_path / 'alone', start + rows)
+    launch(record, -1)
+    state, _, receipts = agree(tmp_path / 'alone', record, start + rows, (-1,))
+    assert state.queued == () and state.queue_error is None and state.pending_tools == () and not receipts.skipped
+    assert [item.text for item in receipts] == ['synthetic prompt']
+    assert idle.check(state) is None  # the seat reads idle once its event is consumed
+
+
+def test_a_consumed_callback_without_its_acknowledgement_keeps_the_owner_hold(tmp_path):
+    """The adjacent callback with no Monitor acknowledgement: its enqueue is consumed, and its owner stays unproved."""
+    start = monitor_start()
+    start[-1]['parentUuid'] = start[1]['uuid']
+    del start[2]
+    rows = callback(monitor_payload())
+    record = seat_record(tmp_path, start + rows)
+    launch(record, -1)
+    state, turns, receipts = agree(tmp_path, record, start + rows, (-1,))
+    assert state.queued == () and monitor_turn(turns) in state.completed_turns
+    assert state.queue_error == UNRESOLVED and state.pending_tools is None and reasons(receipts) == [UNRESOLVED]
+    assert state.queue_holds == ('task queue: monitor-callback-owner-unproved',)
+    assert receipts.diagnostics()['queue_holds'] == list(state.queue_holds)
+    assert idle.check(state) is not None
+
+
+def test_the_retired_entry_is_the_enqueue_itself_and_the_rest_keep_their_order(tmp_path):
+    """An earlier pasted command that unwraps to the same text, and an independent input, both taken by textless
+    dequeues with no carrier, stay listed in their own order when the real notice's carrier turn ends."""
+    start, rows = fallen_through()
+    payload = rows[0]['content']
+    earlier = [queue(4, 'enqueue', content=f'<pasted_content id="synthetic-paste">\n{payload}\n</pasted_content>'),
+               queue(4.01, 'dequeue'), queue(5, 'enqueue', content='independent person input'),
+               queue(5.01, 'dequeue')]
+    record = seat_record(tmp_path, start + earlier + rows)
+    launch(record, -1)
+    state, turns, _ = agree(tmp_path, record, start + earlier + rows, (-1,))
+    assert monitor_turn(turns) in state.completed_turns
+    assert state.queued == (payload, 'independent person input')
+    assert idle.check(state).dimension == 'queue-pending'
+
+
+@pytest.mark.parametrize('fault', ['wrong-end-parent', 'separate-turn'])
+def test_another_turns_duration_retires_nothing(tmp_path, fault):
+    start, rows = fallen_through()
+    payload = rows[0]['content']
+    if fault == 'wrong-end-parent':
+        rows[-1]['parentUuid'] = 'synthetic-unrelated-reply'
+    else:
+        rows.pop()
+        typed = row('user', 10, uuid='synthetic-separate-typed', parentUuid='synthetic-callback-reply',
+                    message=dict(role='user', content='a separate synthetic prompt'), origin=dict(kind='human'),
+                    promptSource='typed', turnOrigin='human', promptId='synthetic-separate-prompt',
+                    turnPromptId='synthetic-separate-prompt')
+        rows += [typed, native_end(11, 'synthetic-separate-end', typed['uuid'])]
+    record = seat_record(tmp_path, start + rows)
+    launch(record, -1)
+    state, _, receipts = agree(tmp_path, record, start + rows, (-1,))
+    assert payload in state.queued and idle.check(state) is not None
+
+
+def test_a_revoked_proof_brings_the_entry_back_on_a_warm_read(tmp_path):
+    start, rows = fallen_through()
+    payload = rows[0]['content']
+    record = seat_record(tmp_path, start + rows)
+    launch(record, -1)
+    assert claude.state(record).queued == ()
+    launches = trusted_files.folder(record.parents[5], 'quill') / trusted_files.LAUNCHES
+    saved = launches.read_text()
+    launches.unlink()
+    assert claude.state(record).queued == (payload,)  # its launch is no longer proved
+    launches.write_text(saved)
+    assert claude.state(record).queued == ()
+    launch(record, -1, 7.5)  # a launch inside the consumption
+    assert claude.state(record).queued == (payload,)
+    launch(record, -1)
+    assert claude.state(record).queued == ()
+    duplicate = queue(20, 'enqueue', content=payload)
+    write(record, [duplicate], 'a')
+    state = claude.state(record)
+    cold = claude.state(launched_copy(tmp_path / 'cold', start + rows + [duplicate], (-1,)))
+    assert state.queued == cold.queued == (payload, payload)  # a later duplicate takes the proof back
