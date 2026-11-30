@@ -27,9 +27,8 @@ class MuseHarness(Harness):
     check_effort = "minimal"
     minimal_check_task = "Write OK to proof.txt."
     screen_activity_before_record = True
-    daily_live_hold_reason = (
-        "Muse was skipped: a check costs it about 3% of its week, so the Admiral decides about Muse"
-    )
+    daily_live_week_window = "weekly"  # the nightly report gives this bucket's measured before/after change
+    daily_live_by_pool = True  # no seat runs Muse: the nightly plan finds it by its declared pool
     dismissal_requires_activity = True
     requires_deferred_opening = True
     effort_selectors = ("reasoning_effort",)

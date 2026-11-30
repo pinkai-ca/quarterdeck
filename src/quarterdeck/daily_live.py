@@ -9,6 +9,7 @@ exclusions remain held for the person to decide.
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -59,6 +60,7 @@ class CheckRun:
     socket: str | None = None
     retained: str | None = None
     not_tested: str | None = None
+    week: str | None = None  # what the check used of the program's week, or that no measured reading says
 
 
 def wall_reason(ship: Ship, program: str, now: datetime) -> str | None:
@@ -185,6 +187,28 @@ def checkable(name: str) -> bool:
         return not adapter.synthetic and adapter.daily_live_hold_reason is None
     except ShipError:
         return False
+
+
+def pooled(ship: Ship, readings) -> list[dict]:
+    """``readings`` with one unknown-use row for each checkable program that opts in by its adapter
+    (``daily_live_by_pool``), has no reading, and has the pool its check would run on: a program no seat runs, whose
+    subscription is kept for checks. Every other program is planned from its readings alone."""
+    from .check import check_pool
+    rows = list(readings or ())
+    seen = {row.get("harness") for row in rows if isinstance(row, dict)}
+    for name in harnesses.NAMES:
+        if name in seen or not checkable(name):
+            continue
+        try:
+            adapter = harnesses.get(name)
+            if getattr(adapter, "daily_live_by_pool", False) is not True:
+                continue
+            pool, _ = check_pool(ship, adapter)
+        except ShipError:
+            continue
+        if pool is not None:
+            rows.append(dict(harness=name, working_now=None, last_turn_ended=None))
+    return rows
 
 
 def plan(readings, *, history_error: str | None, day: datetime) -> list[Choice]:
@@ -326,6 +350,79 @@ def _release(tmux: Tmux | None, parent: Path | None) -> str | None:
     return None
 
 
+def _moment(value) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _bucket(reading, name: str) -> tuple[float, datetime, datetime] | None:
+    """The used fraction, reset and reading time of the one complete measured bucket ``name`` of a retained check
+    reading; None for a reading that is missing, refused, malformed or ambiguous, or a fraction outside 0 to 1."""
+    if not isinstance(reading, dict) or reading.get("error") is not None or reading.get("called") is not True:
+        return None
+    windows = reading.get("windows")
+    if not isinstance(windows, list):
+        return None
+    named = [window for window in windows if isinstance(window, dict) and window.get("name") == name]
+    if len(named) != 1 or named[0].get("error") is not None:
+        return None
+    used, resets, read = named[0].get("used"), _moment(named[0].get("resets_at")), _moment(reading.get("read_at"))
+    if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 1:
+        return None
+    if resets is None or read is None:
+        return None
+    return float(used), resets, read
+
+
+UNREADABLE = "the readings could not be read"
+
+
+def week_used(program: str, runtime: Path) -> str | None:
+    """What the check used of ``program``'s week, from the check's own readings before and after its turn.
+
+    Only for a program whose adapter names its week's bucket. The two readings are the ones the check took in its
+    one seat's home on its one pool (check._check_usage); nothing is requested here. They are compared only when
+    both are complete, in order, name the same reset, so the same window, and the use did not fall; otherwise the
+    words say there is no measured figure, and no estimate stands in for one. Never raises for what it reads."""
+    try:
+        bucket = getattr(harnesses.get(program), "daily_live_week_window", None)
+    except ShipError:
+        return None
+    if bucket is None:
+        return None
+    lead = f"{program}: use of its week: no measured reading"
+    try:
+        place = runtime / "check"
+        folders = sorted(place.glob(f"check-{program}-*")) if place.is_dir() else []
+        if len(folders) != 1:
+            return f"{lead} ({'the check took none' if not folders else 'the check left more than one'})"
+        found = {}
+        for stage in ("before", "after"):
+            path = folders[0] / f"usage-{stage}.json"
+            found[stage] = (_bucket(json.loads(path.read_bytes()), bucket)
+                            if path.is_file() and not path.is_symlink() else None)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return f"{lead} ({UNREADABLE})"
+    missing = [stage for stage, value in found.items() if value is None]
+    if missing:
+        return f"{lead} ({' and '.join(missing)} the turn unavailable)"
+    (before, reset, first), (after, later, second) = found["before"], found["after"]
+    if second < first:
+        return f"{lead} (the readings are out of order)"
+    if reset != later:
+        return f"{lead} (the week reset between the two readings)"
+    if after < before:
+        return f"{lead} (the week's use fell between the two readings)"
+    spent = round((after - before) * 100)
+    return (f"{program}: use of its week: {spent} percentage points measured ({round(before * 100)}% before "
+            f"the turn, {round(after * 100)}% after; whole percents as the program reports them)")
+
+
 def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> CheckRun:
     """``qd check PROGRAM --minimal`` with every copied seat's workspace inside the throwaway.
 
@@ -339,6 +436,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
     output = ""
     socket = None
     retained = None
+    week = None
+    folder = None
     try:
         parent.mkdir(mode=0o700, parents=True, exist_ok=False)
         owned = parent
@@ -379,11 +478,16 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
         code = None
         output = _bounded(f"check did not finish: {error}")
     finally:
+        if folder is not None:
+            try:
+                week = week_used(program, folder / shipmod.RUNTIME)  # read before the throwaway is removed
+            except Exception:  # nothing read here may keep the throwaway from its cleanup below
+                week = f"{program}: use of its week: no measured reading ({UNREADABLE})"
         try:
             retained = _release(tmux, owned)
         except OSError as error:
             retained = f"throwaway retained at {parent}: {error}"
-    return CheckRun(program, code, output, place=str(parent), socket=socket, retained=retained)
+    return CheckRun(program, code, output, place=str(parent), socket=socket, retained=retained, week=week)
 
 
 def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRun],
@@ -414,6 +518,8 @@ def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRu
         else:
             state = f"check failed (exit {run.exit_code})"
         lines.append(f"{choice.program}: {choice.why}; {state}")
+        if run.week:
+            lines.append(f"  {run.week}")
         if run.retained:
             lines.append(f"  retained: {run.retained}")
         if run.output and (run.exit_code != 0 or run.retained):
@@ -444,6 +550,7 @@ def run(ship: Ship, *, now: datetime | None = None, readings=None, history_error
     if readings is None:
         from .seat import seats
         readings, history_error = program_use.collect(ship, seats(ship, Tmux.for_ship(ship), False))
+        readings = pooled(ship, readings)  # a program no seat runs is read from its pool, not from a seat
     choices = plan(readings, history_error=history_error, day=moment)
     check = runner or invoke
     results = {}

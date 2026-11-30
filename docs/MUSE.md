@@ -201,9 +201,9 @@ still fails the check. Private evidence holds decoded readings and
 diagnostics. Raw responses and account labels are discarded.
 The shared usage owner preserves one pool reader, an absolute 1800-second
 minimum interval and persisted refusal pacing. No destination gate performs
-a demand read. A whole installed check has not been run. It requires separate
-release after the observed material allowance cost is reviewed. Synthetic
-source/tests spend no allowance. Una owns the eventual live check.
+a demand read. The nightly live check runs this minimal check, and its report
+gives the change in the `weekly` bucket between the two readings, or says that
+there is no measured one. Synthetic source/tests spend no allowance.
 
 Still required: independent deferred-opening gates, current paste projection,
 migration of the old mask gates, auth-link review, the mechanical watch
@@ -239,9 +239,12 @@ startup choice as an exception, using Down or Enter; Escape is never sent on
 unknown activity. Unknown post-paste activity retains the journal's
 unread-screen and short-pane diagnostics without clearing or submitting.
 
-The adapter also owns the exclusion from unattended daily live checks. The
-daily scheduler reads that declaration rather than containing a second table
-of program names. The exclusion and its report text are unchanged.
+The adapter declares no exclusion from unattended daily live checks: the
+nightly check includes Muse, on `muse-wonder-1.0` at `minimal` effort, with one
+attempt at its one-line task. The adapter names the bucket that the nightly
+report measures (`daily_live_week_window = "weekly"`). No seat runs Muse, so
+it opts in to being planned by its declared pool (`daily_live_by_pool`); no
+other program does.
 
 Strict usage pacing is opt-in. Its persisted refusal deadline lives beside the
 existing attempt table, retains the absolute minimum interval, and bounds
