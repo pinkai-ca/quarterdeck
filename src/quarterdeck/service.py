@@ -218,6 +218,7 @@ class Service:
                     pass  # the main step reports storage failures through its usual path
         beat = threading.Thread(target=keep_heartbeat, name='service-heartbeat', daemon=True)
         beat.start()
+        self.seed_credential_watch()  # before the watch starts: a renewal during the long first pass is seen at once
         watch = threading.Thread(target=self.watch_credentials, args=(beat_stop,), name='service-credentials', daemon=True)
         watch.start()
         from . import jail_end, write_bound  # noqa: F401  (jail_end registers its hold with relaunch_intent)
@@ -2581,10 +2582,9 @@ class Service:
         was held at its stop is taken here too, retiring or not: each pass ends its held processes again, and the
         hold lifts once none of them runs (never by age; an unreadable hold still holds).
         """
-        from . import jail_end
         ready = []
         for seat in self.resolved_seats():
-            if seat.retiring() is None and jail_end.held(seat.trusted) is None:
+            if self.credential_ready(seat):
                 ready.append(seat)
                 continue
             try:
@@ -2606,6 +2606,35 @@ class Service:
         except Exception as error:
             names = []
             self.log("error", step="credential-watch", error=repr(error))
+        self.credential_watch = (ready, names)
+
+    @staticmethod
+    def credential_ready(seat: Seat) -> bool:
+        """Whether a seat's home is the pool's to reseed now: neither retiring nor held at its sandbox's stop."""
+        from . import jail_end
+        return seat.retiring() is None and jail_end.held(seat.trusted) is None
+
+    def seed_credential_watch(self) -> None:
+        """At the start, before the first pass: the seats the watch reseeds and the linked names it looks at.
+
+        The pass names them only at its credential step, a minute or more into the first pass; a renewal in that
+        time would leave the other seats on the retired token until then. This reading only names: it finishes
+        no retirement, settles no held home and reseeds nothing, and it raises no selection alarm. A name already
+        detached at the start is a renewal the watch handles on its first tick. A failure leaves the watch empty
+        until the pass names its seats, as before.
+        """
+        try:
+            ready = []
+            for seat in seats(self.ship, self.tmux, False):
+                if isinstance(seat, UnresolvedSeat):
+                    continue  # the pass holds its selection, as ever
+                seat.defer_opening = True  # as resolved_seats: service-owned seats advance their opening on passes
+                if self.credential_ready(seat):
+                    ready.append(seat)
+            names = credential.linked_names(self.ship, ready)
+        except Exception as error:
+            self.log("error", step="credential-watch", cause=watch_cause(error))
+            return
         self.credential_watch = (ready, names)
 
     def watch_credentials(self, stop: threading.Event) -> None:

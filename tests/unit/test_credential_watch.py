@@ -531,3 +531,157 @@ def test_a_round_skipped_on_the_lock_is_not_a_clean_round(crew, monkeypatch):
         thread.join(timeout=5)
     assert len(cleared()) == 1 and cleared()[0]["causes"] == ["PermissionError EACCES"]
     assert SENTINEL not in service.log_path.read_text()
+
+
+class Rounds:
+    """The watch's stop, stepped by the test: each wait is one round of the watch, released only when the test says."""
+
+    def __init__(self):
+        self.ready = threading.Semaphore(0)  # released as the watch begins a wait: the round before it is complete
+        self.go = threading.Semaphore(0)
+        self.stopped = False
+        self.count = 0
+
+    def wait(self, timeout):
+        assert timeout == credential.WATCH_SECONDS, "the watch keeps its usual delay between rounds"
+        self.ready.release()
+        self.go.acquire()
+        if not self.stopped:
+            self.count += 1
+        return self.stopped
+
+    def step(self):
+        """One round of the watch, from release to its next wait; the bound only guards a hung test."""
+        self.go.release()
+        assert self.ready.acquire(timeout=30), "the watch finished its round"
+
+    def stop(self):
+        self.stopped = True
+        self.go.release()
+
+
+def run_first_pass(service, monkeypatch, first_pass):
+    """The real Service.run: start, the watch's naming and its own thread, then a first pass that is still running.
+
+    The pass is ``first_pass(rounds)``: it ends the service by raising. Only the long duties of that pass, the
+    arrival wait and the heartbeat thread are stood in for; the watch is the service's own thread and method.
+    """
+    from quarterdeck import service as servicemod, service_wait
+
+    real_thread = threading.Thread
+    rounds = Rounds()
+    started = []
+
+    class Thread:
+        def __init__(self, *, target=None, args=(), name=None, daemon=None, **kwargs):
+            self.watch = name == "service-credentials"
+            if self.watch:
+                assert target == service.watch_credentials
+                self.thread = real_thread(target=target, args=(rounds,), name=name, daemon=True)
+
+        def start(self):
+            if self.watch:
+                started.append(self)
+                self.thread.start()
+
+        def join(self, **kwargs):
+            pass  # the test stops and joins the watch itself
+
+    class Finished(BaseException):
+        pass
+
+    def tick():
+        assert started, "the watch thread runs before the first pass"
+        assert rounds.ready.acquire(timeout=30), "the watch waits for its first round"
+        first_pass(rounds)
+        raise Finished
+
+    waiter = SimpleNamespace(refresh=lambda *args, **kwargs: None, wait=lambda delay: None, close=lambda: None)
+    monkeypatch.setattr(service_wait, "Arrivals", lambda runtime: waiter)
+    monkeypatch.setattr(service, "tick", tick)
+    monkeypatch.setattr(service, "drain_accounting", lambda: None)
+    monkeypatch.setattr(service, "credentials", lambda: pytest.fail("the first pass never reached its credential step"))
+    monkeypatch.setattr(servicemod.threading, "Thread", Thread)
+    try:
+        with pytest.raises(Finished):
+            service.run()
+    finally:
+        monkeypatch.setattr(servicemod.threading, "Thread", real_thread)
+        rounds.stop()
+        for thread in started:
+            thread.thread.join(timeout=5)
+    assert not any(thread.thread.is_alive() for thread in started)
+    return rounds
+
+
+def test_a_renewal_during_the_first_pass_is_reseeded_by_the_watch_on_its_next_round(crew, monkeypatch):
+    service, source = crew
+    assert service.credential_watch == ([], []), "a new service has no pass behind it"
+    renewer = service.ship.runtime / "seats" / "worker-1" / "home" / source.name
+    others = [service.ship.runtime / "seats" / name / "home" / source.name for name in ("captain", "desk")]
+
+    def first_pass(rounds):
+        seats, names = service.credential_watch
+        assert sorted(path.parent.parent.name for path in names) == ["captain", "desk", "worker-1"]
+        assert sorted(seat.name for seat in seats) == ["captain", "desk", "worker-1"]
+        rounds.step()  # a round with nothing detached does nothing
+        assert read_token(source) == "fake-old" and "credential" not in service.log_path.read_text()
+        renew_by_replacement(renewer, fake(RENEWED, 8 * 3600))  # after the start, before the first pass ends
+        assert not renewer.is_symlink()
+        rounds.step()  # the next round, one usual delay later
+        assert [read_token(name) for name in others] == [RENEWED, RENEWED]
+        assert read_token(source) == RENEWED, "the latest live token is the pool's"
+        assert renewer.is_symlink() and renewer.resolve() == source.resolve(), "the renewing seat is linked again"
+        before = service.log_path.read_text()
+        rounds.step()
+        assert service.log_path.read_text() == before, "handled once"
+
+    rounds = run_first_pass(service, monkeypatch, first_pass)
+    assert rounds.count == 3
+    log = service.log_path.read_text()
+    events = [json.loads(line) for line in log.splitlines()]
+    reseeds = [e for e in events if e["event"] == "credential"]
+    assert reseeds and all(e.get("by") == "watch" for e in reseeds), reseeds
+    assert [e["proof"].split(" reseeded from ")[1].split("'")[0] for e in reseeds if " reseeded from " in e["proof"]] == ["worker-1"]
+    assert not any(e["event"] == "error" for e in events), events
+    assert RENEWED not in log and "fake-old" not in log, "no token value is logged"
+    stale = service.ship.runtime / "credentials" / f"fake-{source.name}.stale"
+    assert read_token(stale) == "fake-old", "the retired pool file is kept in the runtime, as stale"
+
+
+def test_a_renewal_made_while_the_service_was_down_is_reseeded_on_the_watchs_first_round(crew, monkeypatch):
+    service, source = crew
+    renew_by_replacement(service.ship.runtime / "seats" / "desk" / "home" / source.name, fake(RENEWED, 8 * 3600))
+
+    def first_pass(rounds):
+        rounds.step()
+        assert read_token(source) == RENEWED
+        assert read_token(service.ship.runtime / "seats" / "captain" / "home" / source.name) == RENEWED
+
+    run_first_pass(service, monkeypatch, first_pass)
+    events = [json.loads(line) for line in service.log_path.read_text().splitlines()]
+    reseeds = [e for e in events if e["event"] == "credential"]
+    assert reseeds and all(e.get("by") == "watch" for e in reseeds), reseeds
+    assert sum(" reseeded from desk" in e["proof"] for e in reseeds) == 1
+
+
+def test_a_start_that_cannot_name_the_seats_leaves_the_watch_empty_for_the_pass(crew, monkeypatch):
+    service, source = crew
+
+    def failing(ship, seats):
+        raise OSError(13, f"denied reading {RENEWED}", f"/synthetic/{RENEWED}")
+
+    monkeypatch.setattr(credential, "linked_names", failing)
+    renew_by_replacement(service.ship.runtime / "seats" / "desk" / "home" / source.name, fake(RENEWED, 8 * 3600))
+
+    def first_pass(rounds):
+        assert service.credential_watch == ([], [])
+        rounds.step()
+        assert read_token(source) == "fake-old", "nothing named, nothing reseeded until the pass names the seats"
+
+    run_first_pass(service, monkeypatch, first_pass)
+    log = service.log_path.read_text()
+    events = [json.loads(line) for line in log.splitlines()]
+    failures = [e for e in events if e["event"] == "error" and e.get("step") == "credential-watch"]
+    assert [e["cause"] for e in failures] == ["PermissionError EACCES"], failures
+    assert RENEWED not in log and "synthetic" not in log
