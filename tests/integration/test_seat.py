@@ -152,6 +152,29 @@ def test_a_program_that_exits_at_once_is_a_refusal_not_an_up(ship: shipmod.Ship,
     assert [p.window for p in tmux.panes("Bridge")] == ["Picard"], "the dead pane went when the seat came back"
 
 
+@pytest.mark.parametrize(("up", "temporary", "retention"), [
+    pytest.param(True, False, "on", id="declared-up"),
+    pytest.param(False, False, "on", id="manually-started"),
+    pytest.param(True, True, "failed", id="temporary"),
+])
+def test_seat_pane_retention_on_clean_exit(ship: shipmod.Ship, tmux: Tmux, up, temporary, retention):
+    tmux.new_session("Anchor")  # keep the private server open if the seat's pane disappears
+    spec = replace(ship.seat("worker-1"), up=up, temporary=temporary)
+    ship = replace(ship, seats={**ship.seats, spec.name: spec})
+    worker = seatmod.Seat(ship, spec, tmux)
+    worker.up()
+    launched = worker.launched()
+    assert tmux.run("show-option", "-wv", "-t", launched.pane, "remain-on-exit").strip() == retention
+
+    tmux.keys(launched.pane, "C-c")  # the fake harness exits with status 0
+    if temporary:
+        wait_for(lambda: tmux.pane(launched.pane) is None)
+    else:
+        dead = wait_for(lambda: pane if (pane := worker.pane()) and pane.dead and pane.exit_status is not None
+                        else None)
+        assert dead.id == launched.pane and dead.pid == launched.pid and dead.exit_status == 0
+
+
 def test_identity_is_pane_and_process_not_name(ship: shipmod.Ship, tmux: Tmux):
     captain = seatmod.Seat(ship, ship.seat("captain"), tmux)
     captain.up()
