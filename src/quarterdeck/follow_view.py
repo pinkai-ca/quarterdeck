@@ -17,9 +17,10 @@ ARRIVAL_STRIP = 10
 RESET = '\033[0m'
 PINK = '\033[95m'
 BOLD = '\033[1m'
-# One colour per seat, for its bar and its name, in column order; the divider between columns has its own.
+# Eight colours cycle through the seats in column order. Each seat's bar and name share a colour.
 SEAT_COLOURS = ('\033[38;5;212m', '\033[38;5;81m', '\033[38;5;150m', '\033[38;5;215m', '\033[38;5;141m',
                 '\033[38;5;222m', '\033[38;5;210m', '\033[38;5;117m')
+# The divider between columns has its own colour.
 DIVIDER = '\033[38;5;67m'
 ESCAPES = re.compile(
     r'\x1b\[[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)'
@@ -170,7 +171,7 @@ def label(title, width, badge='', colour=PINK):
 
 
 def colours(columns):
-    """Each seat's own colour, by its place across the columns: stable for as long as the room is."""
+    """Cycle the palette top to bottom within each column and left to right across columns."""
     names = [name for column in columns for name in column]
     return {name: SEAT_COLOURS[index % len(SEAT_COLOURS)] for index, name in enumerate(names)}
 

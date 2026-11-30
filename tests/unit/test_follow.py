@@ -296,7 +296,7 @@ def test_a_closing_window_bar_glides_down_carrying_its_text():
             assert text - bar == first[1] - first[0] and shown == first[2][:len(shown)]
 
 
-def test_each_seat_has_its_own_colour_and_the_divider_its_own():
+def test_seat_labels_use_their_palette_colours_and_the_divider_uses_its_own():
     activity = {name: follow_view.Activity() for name in ('a', 'b', 'c')}
     rows = follow_view.compose((('a', 'b'), ('c',)), [{None: 4}, {None: 5}], [20, 20],
                                {name: name.upper() for name in activity}, {}, activity, 0)
@@ -306,6 +306,17 @@ def test_each_seat_has_its_own_colour_and_the_divider_its_own():
         bar = next(row for row in rows if f'{name.upper()}' in STYLE.sub('', row) and '──' in row)
         assert f'{follow_view.BOLD}{painted[name]}{name.upper()}' in bar
     assert all(f'{follow_view.DIVIDER}│{follow_view.RESET}' in row for row in rows)
+
+
+def test_seat_colours_repeat_after_eight_in_column_order():
+    left = ('e', 'a', 'h', 'b', 'i')
+    right = ('d', 'k', 'c', 'j', 'g', 'f')
+    painted = follow_view.colours((left, right))
+    ordered = tuple(painted[name] for name in left + right)
+    assert len(set(ordered[:8])) == 8
+    assert ordered[:8] == follow_view.SEAT_COLOURS
+    assert ordered[8:] == ordered[:3]
+    assert all(first != second for first, second in zip(ordered, ordered[1:]))
 
 
 def test_a_recorded_move_is_the_painted_move_frame_for_frame():
