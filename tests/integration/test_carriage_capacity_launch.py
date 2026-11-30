@@ -101,9 +101,9 @@ def test_fresh_launch_carries_only_the_newest_open_handoff_in_full(tmp_path, mon
     handoff = post.typed([newest], whole=True)
     assert opening.count(handoff) == 1 and opening.index(handoff) < opening.index('open threads:')
     assert all(message.body not in opening for message in (oldest, middle, closed))
-    older_rows = [row for row in entries(opening) if row['id'] != newest.id]
-    assert [row['id'] for row in older_rows] == [oldest.id, middle.id]
-    for message, row in zip((oldest, middle), older_rows):
+    rows = entries(opening)
+    assert [row['id'] for row in rows] == [oldest.id, middle.id, newest.id]
+    for message, row in zip((oldest, middle, newest), rows):
         assert row['active'] == [message.id]
         assert (row['sender'], row['subject'], row['due']) == (seat.name, message.subject, message.due)
         assert row['thread'] == f'qd thread {message.id}'
