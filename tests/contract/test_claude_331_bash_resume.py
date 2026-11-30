@@ -68,6 +68,28 @@ def append(path, entry, *, complete=True):
         stream.write(json.dumps(entry) + ('\n' if complete else ''))
 
 
+@pytest.mark.parametrize(('resume_id', 'boundary', 'evidence'), [
+    (SESSION, None, ', launch-boundary-unproved'),
+    (None, 5, ', launch-boundary-unproved'),
+    (SESSION, 5, ', evidence-at-or-after-boundary'),
+    (SESSION, 6, ''),
+])
+def test_bash_relaunch_diagnostics_distinguish_boundary_and_task_phase(tmp_path, monkeypatch,
+                                                                     resume_id, boundary, evidence):
+    killed = resume_rows()[0]
+    interrupted = row('system', 5, NEW, subtype='synthetic-interruption')
+    path = record(tmp_path, before_restart() + [killed, interrupted])
+    history = [(AT - timedelta(seconds=1), 'synthetic')]
+    if boundary is not None:
+        history.append((AT + timedelta(seconds=boundary), 'synthetic'))
+    monkeypatch.setattr(claude.claude_watch, 'joined_launches', lambda _: (dict(resume=resume_id), history))
+
+    state = claude.state(path)
+    assert state.queue_error == 'task notification queue unresolved'
+    assert state.queue_holds == (f'Bash relaunch: kill-dequeue unproved (task phase pending{evidence})',)
+    assert claude.inputs(path).diagnostics()['queue_holds'] == ['Bash relaunch: kill-dequeue unproved']
+
+
 def test_the_measured_resume_settles_only_after_the_native_carrier(tmp_path):
     suffix = resume_rows()
     path = record(tmp_path, before_restart())

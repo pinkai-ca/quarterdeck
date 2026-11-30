@@ -472,6 +472,8 @@ def render_table(data: dict) -> list[str]:
     rows += data.get('check_outcome_errors', [])
     if extra := [line for line in dict.fromkeys(alerts) if line not in rows]:
         rows.extend(['  operational alerts:', *(f'    {line}' for line in extra)])
+    for detail in getattr(facts, 'queue_diagnostics', ()):
+        rows.append(f"  {detail['seat']}: {' · '.join(detail['holds'])}")
     for name, peer in data.get('tended_ships', {}).items():
         rows.append(f'  {name}: {peer["service"]}')
         rows.extend(f'    {alert}' for alert in peer['alerts'])
@@ -648,6 +650,7 @@ class Facts:
     routes: list[str] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
     queue_unknown: list[str] = field(default_factory=list)
+    queue_diagnostics: list[dict] = field(default_factory=list)  # detailed status only
     compactions: list[str] = field(default_factory=list)
     held: list[str] = field(default_factory=list)
     turn_errors: list[str] = field(default_factory=list)
@@ -1046,8 +1049,9 @@ _HUMAN_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('lau
 _CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('auth', SLOW),
                ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('queue', SLOW), ('door', DOOR),
                ('detached', POST))
-_SEAT_LISTS = ('waiting', 'needs_human', 'unarmed', 'stalled_turns', 'pending', 'routes', 'unknown', 'queue_unknown', 'compactions',
-               'turn_errors', 'output_limits', 'sign_in_failures', 'ending', 'pane_obstructions', 'seat_holds')
+_SEAT_LISTS = ('waiting', 'needs_human', 'unarmed', 'stalled_turns', 'pending', 'routes', 'unknown', 'queue_unknown',
+               'queue_diagnostics', 'compactions', 'turn_errors', 'output_limits', 'sign_in_failures', 'ending',
+               'pane_obstructions', 'seat_holds')
 
 
 @dataclass
@@ -1157,11 +1161,14 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
             if seat.harness.reads_queue_error and (record := seat.record()) is not None:
                 try:
                     from . import record_follow
-                    queue_error = record_follow.state(seat, record).queue_error
+                    state = record_follow.state(seat, record)
                 except OSError:
-                    queue_error = None  # ordinary unreadable-record reporting remains independent
-                if queue_error:
-                    ops.append(('queue_unknown', f"{name}: queue unknown: {queue_error}", 'append'))
+                    pass  # ordinary unreadable-record reporting remains independent
+                else:
+                    if state.queue_error:
+                        ops.append(('queue_unknown', f"{name}: queue unknown: {state.queue_error}", 'append'))
+                    if holds := getattr(state, 'queue_holds', ()):
+                        ops.append(('queue_diagnostics', dict(seat=name, holds=holds), 'append'))
         elif step == 'door':
             from .auth_failure import waiting as authentication_waiting
             door, obstruction = Door(seat).human_obstruction()

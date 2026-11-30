@@ -737,10 +737,8 @@ class TaskNoticeQueue:
         slots += [carrier for carrier in self.provisional_owners.values() if self.ledger.proved(carrier)]
         return list({id(slot): slot for slot in slots}.values())
 
-    def hold_details(self, *, stopped, also=()):
+    def hold_details(self, *, also=()):
         causes = self.causes - {'stopped'} | set(also)
-        if stopped:
-            causes.add('stopped-carrier-unsettled')
         if self.callback is not None:
             causes.add('callback-end-pending')
         if self.pending is not None:
@@ -1882,7 +1880,7 @@ class BashRelaunchQueue:
                     or task.invalid or task.undated_evidence or task.call in self.background.unknown_calls
                     or (task.call not in settled_calls and (task.phase not in ('ended', 'ended-by-relaunch')
                                                             or task.other_evidence_at >= boundary))):
-                yield exit
+                yield exit, at
 
     @staticmethod
     def failure_step(exit):
@@ -1892,8 +1890,23 @@ class BashRelaunchQueue:
             return exit.steps[exit.position]
         return exit.phase
 
-    def hold_details(self, boundary, settled_calls):
-        causes = {f'{self.failure_step(exit)} unproved' for exit in self.unresolved_exits(boundary, settled_calls)}
+    def hold_details(self, boundary, settled_calls, *, launch_checked=False):
+        causes = set()
+        for exit, at in self.unresolved_exits(boundary, settled_calls):
+            label = f'{self.failure_step(exit)} unproved'
+            if launch_checked:
+                task = exit.task
+                evidence = [f'task phase {task.phase}']
+                if boundary is None:
+                    evidence.append('launch-boundary-unproved')
+                elif any(when is not None and when >= boundary for when in (at, exit.at, task.other_evidence_at)):
+                    evidence.append('evidence-at-or-after-boundary')
+                if at is None or task.undated_evidence:
+                    evidence.append('undated-evidence')
+                if task.invalid or task.call in self.background.unknown_calls:
+                    evidence.append('task-evidence-unproved')
+                label += f' ({", ".join(evidence)})'
+            causes.add(label)
         if self.pending:
             causes.add(f'{self.failure_step(self.exit)} pending')
         return sorted(causes)

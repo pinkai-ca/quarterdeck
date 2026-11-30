@@ -587,10 +587,11 @@ class _TextlessDequeue:
 
 
 def _queue_hold_details(task_queue, bash_relaunch, watch_completion, *, stopped, boundary=None, settled_calls=(),
-                        also=()):
+                        launch_checked=False, also=()):
     parts = (
-        ('task queue', task_queue.hold_details(stopped=stopped, also=also)),
-        ('Bash relaunch', bash_relaunch.hold_details(boundary, settled_calls)),
+        ('stopped notice', (f'carrier-unsettled ({stopped})',) if stopped else ()),
+        ('task queue', task_queue.hold_details(also=also)),
+        ('Bash relaunch', bash_relaunch.hold_details(boundary, settled_calls, launch_checked=launch_checked)),
         ('watch completion', watch_completion.hold_details()),
     )
     return _hold_lines(parts)
@@ -769,12 +770,12 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
         # Settled by the launch evidence beside the record, which this cached reading does not hold: see inputs().
         found.monitor = (UNPROVED_MONITOR_LAUNCH in task_queue.causes, task_queue.callback is not None,
                          tuple(task_queue.monitor_evidence()), tuple(task_queue.expiry_spans()),
-                         tuple(task_queue.hold_details(stopped=False)))
+                         tuple(task_queue.hold_details()))
     elif (task_queue.pending is not None or task_queue.callback is not None or task_queue.unknown or other
           or owner_failed):
         found.skip(0, 'queue-operation', 'task notification queue unresolved')
         found.queue_holds = _queue_hold_details(task_queue, bash_relaunch, watch_completion,
-                                              stopped=bool(task_queue.stopped),
+                                              stopped=len(task_queue.stopped),
                                               also=('monitor-callback-owner-unproved',) if owner_failed else ())
     return found
 
@@ -1161,7 +1162,8 @@ class _Reader(JsonLinesReader):
                 settled, settled_calls = claude_watch.scoped_stops(self.record, self.background, notices, history)
                 if claude_watch.joined_launches(self.record) != scope:
                     boundary, settled, settled_calls = None, set(), set()
-        stopped = len(settled) != len(notices)
+        unsettled_stops = len(notices) - len(settled)
+        stopped = unsettled_stops != 0
         bash_unknown = self.bash_relaunch.unresolved(boundary, settled_calls)
         state = replace(self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
                                               launched_at=launched_at, settled_watches=settled_calls),
@@ -1205,8 +1207,8 @@ class _Reader(JsonLinesReader):
         absorbed = None if self.unterminated is not None else self.watch_completion.absorbed_watch()
         held = MIXED_REMOTE_INPUT if self.mixed_remote else None
         queue_holds = (_queue_hold_details(self.task_queue, self.bash_relaunch, self.watch_completion,
-                                          stopped=stopped, boundary=boundary, settled_calls=settled_calls,
-                                          also=proof_causes)
+                                          stopped=unsettled_stops, boundary=boundary, settled_calls=settled_calls,
+                                          launch_checked=True, also=proof_causes)
                        if stopped or other_queue else ())
         if self.extra_usage or absorbed is not None or held is not None or queue_holds:
             return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,

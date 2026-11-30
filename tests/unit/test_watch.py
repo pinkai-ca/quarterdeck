@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from quarterdeck import watch
+import pytest
+
+from quarterdeck import output, watch
 from quarterdeck.watch import Facts
 
 
@@ -192,21 +194,47 @@ def test_check_probe_handles_unknown_turns_without_crashing(tmp_path: Path, monk
     assert checks[-1].passed is False and "? turns" in checks[-1].detail
 
 
-def test_watch_names_the_queue_hold_in_its_state_and_receipt(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('form', 'holds'), [
+    ('ordinary', ('task queue: enqueue-disposition-pending',)),
+    ('stopped', ('stopped notice: carrier-unsettled (2)',)),
+    ('mixed', ('stopped notice: carrier-unsettled (2)', 'task queue: recorded-carrier-unmatched')),
+    ('completion', ('watch completion: dequeue unproved',)),
+    ('relaunch', ('Bash relaunch: kill-dequeue unproved (task phase pending, launch-boundary-unproved)',)),
+])
+def test_detailed_readings_name_the_queue_hold(tmp_path, monkeypatch, form, holds):
+    from dataclasses import replace
     from types import SimpleNamespace
     from quarterdeck.harness import claude
-    from tests.contract.test_claude_2331_background import absorbed_bash_transcript, fixture
+    from tests.contract.test_claude_2331_background import (SHELL, absorbed_bash_transcript, duration, fixture,
+                                                          shell_rows, stopped_notice)
+    from tests.contract.test_claude_331_bash_resume import before_restart, resume_rows
+    from tests.contract.test_claude_own_watch import NEW, immediate, record, row, started_watch
 
-    start, sequence, _ = absorbed_bash_transcript()
-    record = fixture(tmp_path, start + sequence[:1])
-    native = claude.state(record)
-    assert native.queue_error == 'task notification queue unresolved'
-    assert native.queue_holds == ('task queue: enqueue-disposition-pending',)
+    if form == 'ordinary':
+        start, sequence, _ = absorbed_bash_transcript()
+        path = fixture(tmp_path, start + sequence[:1])
+    elif form in ('stopped', 'mixed'):
+        rows = [*shell_rows(SHELL), duration(3), *stopped_notice(5), *stopped_notice(6)]
+        if form == 'mixed':
+            rows += stopped_notice(7, note='Unmeasured synthetic note.')
+        path = fixture(tmp_path, rows)
+    else:
+        interrupted = row('system', 5, NEW, subtype='synthetic-interruption')
+        if form == 'completion':
+            rows = started_watch()[:-1] + immediate()[:1]
+        else:
+            rows = before_restart() + resume_rows()[:1]
+        path = record(tmp_path, rows + [interrupted])
+    native = claude.state(path)
+    assert native.queue_holds == holds
+    receipts = ['Bash relaunch: kill-dequeue unproved'] if form == 'relaunch' else list(holds)
+    label = ' · '.join(holds)
+    receipt_label = ' · '.join(receipts)
     r = SimpleNamespace(
         name='synthetic', activity='working', door='held', order_text='', today=claude.Tokens(),
         harness_text='Claude', provider_name='Anthropic', pool='synthetic', model_text='unknown',
         effort_text='unknown', compaction=None, wake=None, person_quiet=None)
-    seat = SimpleNamespace(name=r.name, record=lambda: record, harness=claude.ClaudeHarness(),
+    seat = SimpleNamespace(name=r.name, record=lambda: path, harness=claude.ClaudeHarness(),
                            ship=SimpleNamespace(runtime=tmp_path), launched=lambda: None)
     monkeypatch.setattr(watch, 'reading', lambda seat: r)
     monkeypatch.setattr(watch, 'Door', lambda seat: SimpleNamespace(screen=lambda: None))
@@ -217,10 +245,19 @@ def test_watch_names_the_queue_hold_in_its_state_and_receipt(tmp_path, monkeypat
     monkeypatch.setattr(watch.providers, 'identities', lambda ship: {})
 
     reading = watch.seat_reading(seat)
-    label = 'task queue: enqueue-disposition-pending'
-    assert reading['state'].queue_error == f'{native.queue_error} · {label}'
-    assert reading['receipt_skips']['queue_holds'] == [label]
+    result = output.value(reading)
+    assert result['state']['queue_error'] == f'{native.queue_error} · {label}'
+    assert result['state']['queue_holds'] == list(holds)
+    assert result['receipt_skips']['queue_holds'] == receipts
     lines = watch.render_full(reading)
     assert any(f'queue unknown: {native.queue_error} · {label}' in line for line in lines)
-    assert any(f'receipt queue holds · {label}' in line for line in lines)
-    assert claude.state(record).queue_error == native.queue_error
+    assert any(f'receipt queue holds · {receipt_label}' in line for line in lines)
+
+    step = watch._run_step('queue', seat, {}, None, None, None)
+    values = {name: [value] for name, value, _ in step.ops}
+    facts = Facts(service='ok', waiting=0, oldest=0, blind=0, **values)
+    status = dict(service='ok', seats=[], facts=facts, usage=[], open_orders=[])
+    assert output.value(status)['facts']['queue_diagnostics'] == [dict(seat=r.name, holds=list(holds))]
+    assert f'  {r.name}: {label}' in watch.render_table(status)
+    assert facts.line() == replace(facts, queue_diagnostics=[]).line()
+    assert claude.state(path).queue_error == native.queue_error
