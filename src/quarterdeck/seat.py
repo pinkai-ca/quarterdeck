@@ -1562,7 +1562,7 @@ class Seat:
         return carriagemod.HAND_IDLE if self.spec.role == 'hand' else ''
 
     def carriage(self, *, resume_id: str | None = None, brief_at=None) -> carriagemod.Carriage:
-        """Index incoming work and outgoing waits; fresh self-handoffs alone are full.
+        """Index incoming work and outgoing waits; a fresh start includes the newest eligible handoff in full.
 
         Closed obligations never return through unread or unconfirmed transport
         history. Answers below this recipient's reported order are settled too;
@@ -1633,14 +1633,17 @@ class Seat:
                 return self._in_hand(store, messages, refused)
             rows = post_threads.index_rows(store, selection.roots, (*pending_messages, *unconfirmed), refused, sent,
                                            seat=self.name)
-        handoffs = [entry.message for entry in selection.entries
-                    if not resume_id and not entry.context_only and entry.message.kind == 'order'
-                    and entry.message.sender == self.name and entry.message.to == self.name]
+        handoff = None
+        if not resume_id:
+            # Open roots are ordered by timestamp and id. Refused bodies stay out of the opening.
+            handoff = next((message for message in reversed(selection.roots)
+                            if message.kind == 'order' and message.sender == self.name and message.id not in refused),
+                           None)
         carried = list({message.id: message for message in (*selection.roots, *pending_messages)
                         if message.id not in refused}.values())
         header = post.briefed_header(self.name, self.spec.role, list(selection.roots))
         from .post_notices import summary
-        return carriagemod.Carriage(post.typed(handoffs, whole=True) if handoffs else None, carried, header, rows,
+        return carriagemod.Carriage(post.typed([handoff], whole=True) if handoff else None, carried, header, rows,
                                    summary(settled))
 
     def _in_hand(self, store: post.Store, messages: list[post.Message], refused) -> carriagemod.Carriage:

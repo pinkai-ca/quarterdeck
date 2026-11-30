@@ -33,8 +33,9 @@ def prepared(tmp_path, monkeypatch, *, policy=6000):
     return seat, opened
 
 
-def publish(seat, name, body, *, sender='lead', to='builder', kind='order', parent=None, due=None):
-    message = post.Message(name, kind, sender, to, datetime(2020, 1, 1, tzinfo=timezone.utc), body,
+def publish(seat, name, body, *, sender='lead', to='builder', kind='order', parent=None, due=None,
+            at=datetime(2020, 1, 1, tzinfo=timezone.utc)):
+    message = post.Message(name, kind, sender, to, at, body,
                            re=parent, subject='Synthetic subject ' + name, due=due)
     post.Store(seat.ship.runtime).write(message)
     return message
@@ -71,7 +72,7 @@ def test_launch_indexes_large_ordinary_threads_without_copying_their_bodies(tmp_
 
 
 def test_fresh_handoff_renders_first_and_self_questions_are_only_indexed(tmp_path, monkeypatch):
-    # law: context-is-cache -- full self-orders come first, while self questions remain metadata
+    # law: context-is-cache -- the full handoff comes first, while self questions remain metadata
     seat, opened = prepared(tmp_path, monkeypatch)
     incoming = publish(seat, 'older-order', 'Do not type this ordinary body.')
     question = publish(seat, 'self-question', 'Do not type this self-question.', sender='builder', kind='question')
@@ -81,6 +82,36 @@ def test_fresh_handoff_renders_first_and_self_questions_are_only_indexed(tmp_pat
     assert handoff.body in opening and opening.index(handoff.body) < opening.index('open threads:')
     assert incoming.body not in opening and question.body not in opening
     assert {row['id'] for row in entries(opening)} == {incoming.id, question.id, handoff.id}
+
+
+def test_fresh_launch_carries_only_the_newest_open_handoff_in_full(tmp_path, monkeypatch):
+    seat, opened = prepared(tmp_path, monkeypatch)
+    newest = publish(seat, 'order-c', 'Newest handoff.  \nKeep the full text.\n', sender=seat.name)
+    oldest = publish(seat, 'order-z', 'Oldest handoff body.', sender=seat.name,
+                     at=datetime(2019, 12, 31, tzinfo=timezone.utc))
+    middle = publish(seat, 'order-b', 'Previous handoff body.', sender=seat.name, due='tomorrow')
+    closed = publish(seat, 'order-closed', 'Closed handoff body.', sender=seat.name,
+                     at=datetime(2020, 1, 2, tzinfo=timezone.utc))
+    store = post.Store(seat.ship.runtime)
+    store.new('report', seat.name, 'lead', 'Completed the closed handoff.', re=closed.short)
+
+    seat._up(resume=False)
+
+    opening = first(opened)
+    handoff = post.typed([newest], whole=True)
+    assert opening.count(handoff) == 1 and opening.index(handoff) < opening.index('open threads:')
+    assert all(message.body not in opening for message in (oldest, middle, closed))
+    older_rows = [row for row in entries(opening) if row['id'] != newest.id]
+    assert [row['id'] for row in older_rows] == [oldest.id, middle.id]
+    for message, row in zip((oldest, middle), older_rows):
+        assert row['active'] == [message.id]
+        assert (row['sender'], row['subject'], row['due']) == (seat.name, message.subject, message.due)
+        assert row['thread'] == f'qd thread {message.id}'
+        assert post_threads.whole(store, message.id, seat.name).messages == (message,)
+    assert all(store.is_open(message) for message in (oldest, middle, newest))
+    report = store.new('report', seat.name, 'lead', 'Completed the oldest handoff.', re=oldest.short)
+    assert store.closing_report(oldest) == report
+    assert all(store.is_open(message) for message in (middle, newest))
 
 
 def test_actual_resume_has_index_without_retyping_self_handoff(tmp_path, monkeypatch):

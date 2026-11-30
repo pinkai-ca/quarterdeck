@@ -135,6 +135,16 @@ def test_a_fresh_hand_carries_no_index_and_a_resumed_hand_keeps_its_open_threads
     assert w.opened.id in rows[w.opened.id].active and rows[w.incoming.id].active == (w.incoming.id,)
 
 
+def test_fresh_hand_with_open_self_handoffs_carries_only_the_order_in_hand(tmp_path, monkeypatch):
+    monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=30))
+    w = world(tmp_path / 'ship', 'hand')
+    expected = post.typed([w.opened, w.question, w.answer])
+    for number in range(1, 4):
+        w.store.new('order', w.seat.name, w.seat.name, f'Synthetic self-handoff {number}.')
+
+    assert w.seat.first_message() == (expected, [w.opened, w.answer])
+
+
 def test_unrelated_received_history_does_not_grow_a_hand_context(tmp_path, monkeypatch):
     monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=120))
     w = world(tmp_path / 'ship', 'hand')
