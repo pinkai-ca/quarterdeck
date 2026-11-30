@@ -27,6 +27,9 @@ class Usage:
     retry_after: float | None = None  # seconds a refusal asked to wait; held in memory, never stored
     called: bool = True  # False when the reader made no provider call (a record reader, no credential or token)
     diagnostics: tuple[str, ...] = ()  # Safe schema observations with adapter-specific scalar allowlists.
+    # Windows the provider itself reported absent (an explicit null) in a complete snapshot that carried every other
+    # window it names: provider-reported absence, never an unknown. Empty wherever absence is not proved.
+    absent: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -27,13 +27,22 @@ def unknown(reason: str, now: datetime) -> Usage:
 
 
 def snapshot(data: dict, at: datetime) -> Usage:
+    """The windows of one snapshot. A complete snapshot carries exactly its reported windows: both slot keys present,
+    each either an explicit null (the provider reports no such window) or a recognized window with a valid percentage
+    and reset, the two durations distinct, and at least one window. Anything else keeps an unknown placeholder for
+    each window it does not prove, as before: a missing key, a malformed or unrecognized slot, no window at all."""
     windows = []
+    complete = 'primary' in data and 'secondary' in data
     for slot in ('primary', 'secondary'):
         value = data.get(slot)
+        if value is None and slot in data:
+            continue  # an explicit null: provider-reported absence, if the snapshot is complete
         if not isinstance(value, dict):
+            complete = False
             continue
         minutes = value.get('window_minutes')
         if type(minutes) is not int or minutes not in WINDOWS:
+            complete = False
             continue
         used, reset = value.get('used_percent'), value.get('resets_at')
         error = None
@@ -45,8 +54,12 @@ def snapshot(data: dict, at: datetime) -> Usage:
             reset = None
         if reset is None or reset <= at:
             error = error or 'reported reset unavailable or not after observation'
+        complete = complete and error is None
         windows.append(Window(WINDOWS[minutes], used / 100 if not error else None, reset,
                               bucket='codex', error=error))
+    names = [window.name for window in windows]
+    if complete and names and len(set(names)) == len(names):
+        return Usage(tuple(windows), at, absent=tuple(name for name in WINDOWS.values() if name not in names))
     for name in WINDOWS.values():
         if not any(w.name == name for w in windows):
             windows.append(Window(name, None, None, error='window absent or duration unrecognized in latest snapshot'))

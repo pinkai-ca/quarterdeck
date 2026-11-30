@@ -19,6 +19,7 @@ from .quota import ACCESS_LOGIN_NEEDED, ACCESS_TOKEN_MISSING, ACCESS_WAITING_FOR
 
 MAX_AGE = 3600  # the service's availability freshness bound
 MISSING = "window missing from latest usage read"
+ABSENT_SPENT = "provider reports no such window in its latest complete reading; the spent reading stands until its reset"
 READ_SKIPPED = "usage read skipped: "
 RESET_PASSED = "retained reset has passed"
 
@@ -139,6 +140,11 @@ class UsageCache:
             return
         from .usage_forecast import SCHEMA
         db.execute(SCHEMA)
+        # The windows the latest attempt proved absent by the provider's own report (Usage.absent), for the readers
+        # that would otherwise name a declared headline window unknown. Rewritten whole by every attempt.
+        db.execute("""CREATE TABLE IF NOT EXISTS usage_absent (
+                   pool TEXT NOT NULL, window TEXT NOT NULL, read_at TEXT NOT NULL, attempted_at TEXT NOT NULL,
+                   PRIMARY KEY (pool, window))""")
         db.execute("""CREATE TABLE IF NOT EXISTS usage_expired_access (
                    pool TEXT PRIMARY KEY, account TEXT NOT NULL, generation TEXT NOT NULL,
                    started TEXT NOT NULL, attempted TEXT NOT NULL, readings TEXT NOT NULL,
@@ -167,9 +173,14 @@ class UsageCache:
             grouped.setdefault(window.name, []).append(window)
         errors = ([usage.error] if usage.error else []) + list(usage.diagnostics)
         accepted = []
+        absent = self._proved_absent(usage, grouped, attempted_at)
+        deferred = []  # retained windows the reading reports absent: judged once every reported window is accepted
         for name in sorted(set(previous) | set(grouped)):
             old, candidates = previous.get(name), grouped.get(name, [])
             new = candidates[0] if candidates else None
+            if not candidates and name in absent:
+                deferred.append(name)
+                continue
             if not candidates:
                 error = MISSING + (f": {usage.error}" if usage.error else "")
             elif len(candidates) != 1:
@@ -211,11 +222,78 @@ class UsageCache:
             from .usage_forecast import remember
             remember(self.db, pool, new, usage.read_at, bucket)
             accepted.append(new)
+        # An absence counts only beside the acceptance of every window the same reading reports, each with its reset
+        # still ahead at this attempt: a reading rejected for any of them (older than a retained one, failed, a changed
+        # identity) proves nothing about the windows it leaves out, which then take the ordinary missing path.
+        proved = (bool(absent) and len(accepted) == len(grouped) and {w.name for w in accepted} == set(grouped)
+                  and not any(w.uncertainty for w in accepted) and all(w.resets_at > attempted_at for w in accepted))
+        gone = set()
+        for name in deferred:
+            verdict = self._absence(previous[name], usage, attempted_at) if proved else None
+            if verdict == 'retire':
+                self.db.execute("DELETE FROM pools WHERE pool=? AND window=?", (pool, name))
+                gone.add(name)
+            elif verdict == 'spent':
+                self.db.execute("UPDATE pools SET attempted_at=?,error=? WHERE pool=? AND window=?",
+                                (attempted_at.isoformat(), ABSENT_SPENT, pool, name))
+            else:
+                errors.append(f"{name}: {MISSING}")
+                self.db.execute("UPDATE pools SET attempted_at=?,error=? WHERE pool=? AND window=?",
+                                (attempted_at.isoformat(), MISSING, pool, name))
         retired = self.reconcile(pool, previous, grouped, accepted, usage, attempted_at)
+        self.db.execute("DELETE FROM usage_absent WHERE pool=?", (pool,))
+        for name in sorted((absent - set(previous)) | gone) if proved else ():
+            self.db.execute("INSERT INTO usage_absent VALUES (?,?,?,?)",
+                            (pool, name, usage.read_at.isoformat(), attempted_at.isoformat()))
         errors = [error for error in errors if not any(error.startswith(name + ": ") for name in retired)]
         if not grouped and not errors:
             errors.append("usage windows unavailable")
         return "; ".join(dict.fromkeys(errors)) or None
+
+    @staticmethod
+    def _proved_absent(usage: Usage, grouped: dict, attempted_at: datetime) -> set[str]:
+        """The windows a good, current reading proves absent by the provider's own report; none otherwise."""
+        names = getattr(usage, 'absent', ())
+        if (not names or usage.error or not grouped or not aware(usage.read_at) or not aware(attempted_at)
+                or usage.read_at > attempted_at or (attempted_at - usage.read_at).total_seconds() >= MAX_AGE
+                or any(len(found) != 1 or found[0].error for found in grouped.values())):
+            return set()
+        return set(names) - set(grouped)
+
+    @staticmethod
+    def _absence(old: Reading | None, usage: Usage, attempted_at: datetime) -> str | None:
+        """What a proved absence does to a retained row. A row with no complete measurement (an older reader's
+        placeholder, a failed read's) is retired. A complete measurement is retired only by a strictly newer
+        observation, and one spent and not yet reset keeps its wall until its own reset ('spent'). None leaves the
+        row to the ordinary missing-window path."""
+        if old is None or not old.complete:
+            return 'retire'
+        observed = parse(old.read_at)
+        if observed is None or usage.read_at <= observed:
+            return None
+        if (old.error and old.error != ABSENT_SPENT and parse(old.attempted_at) is not None
+                and usage.read_at <= parse(old.attempted_at)):
+            return None  # as for any recovery from a failed attempt: newer than that attempt
+        if old.blocks and old.used >= 1.0 and parse(old.resets_at) > attempted_at:
+            return 'spent'
+        return 'retire'
+
+    def absent(self, now: datetime) -> set[tuple[str, str]]:
+        """(pool, window) whose absence a receipt proves now: written by the pool's latest attempt, from a reading
+        less than an hour old (MAX_AGE, as for any current reading), for a window with no row of its own. A book an
+        older writer kept has no such table and proves nothing."""
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_absent'").fetchone() is None:
+            return set()
+        latest = {pool: parse(at) for pool, at in self.db.execute("SELECT pool,at FROM usage_reads")}
+        rows = {(pool, window) for pool, window in self.db.execute("SELECT pool,window FROM pools")}
+        found = set()
+        for pool, window, read_at, attempted in self.db.execute(
+                "SELECT pool,window,read_at,attempted_at FROM usage_absent"):
+            observed = parse(read_at)
+            if (latest.get(pool) is not None and parse(attempted) == latest[pool] and (pool, window) not in rows
+                    and observed is not None and observed <= now and (now - observed).total_seconds() < MAX_AGE):
+                found.add((pool, window))
+        return found
 
     def _retain_expiry(self, pool, rows, usage, at):
         if (not isinstance(usage, ExpiredAccess) or usage.identity is None or usage.windows

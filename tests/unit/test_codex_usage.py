@@ -21,9 +21,14 @@ def window(minutes=10080, used=42):
     return dict(window_minutes=minutes, used_percent=used, resets_at=int((AT + timedelta(days=7)).timestamp()))
 
 
-def event(at=AT, primary=None, secondary=None, **extra):
+UNSET = object()  # a slot left out of the snapshot: a missing key, which proves nothing
+
+
+def event(at=AT, primary=UNSET, secondary=UNSET, **extra):
+    """A snapshot; a slot passed as None is the provider's explicit null, one not passed is a missing key."""
+    slots = {name: value for name, value in (('primary', primary), ('secondary', secondary)) if value is not UNSET}
     return dict(timestamp=at.isoformat(), type='event_msg', payload=dict(type='token_count', rate_limits={
-        'limit_id': 'codex', 'primary': primary, 'secondary': secondary, **extra}))
+        'limit_id': 'codex', **slots, **extra}))
 
 
 def write(path, *events):
@@ -40,15 +45,18 @@ def rows(usage):
 
 
 def test_installed_record_shape_primary_is_seven_days_not_five_hours():
+    """The installed program's shape: primary 7d, secondary an explicit null. Exactly the reported window, and the
+    provider's own report that there is no 5h window, never an unknown one."""
     usage = read([(FIXTURE, AT)])
     assert usage.read_at == AT
     assert rows(usage)['7d'].used == .42
     assert rows(usage)['7d'].resets_at == AT + timedelta(days=7)
-    assert rows(usage)['5h'].used is None and rows(usage)['5h'].error
+    assert set(rows(usage)) == {'7d'} and usage.absent == ('5h',) and usage.error is None
 
 
 @pytest.mark.parametrize('primary,secondary,expected', [
-    (window(300, 0), None, {'5h': 0, '7d': None}),
+    (window(300, 0), None, {'5h': 0}),
+    (window(300, 0), UNSET, {'5h': 0, '7d': None}),
     (window(10080, 42), window(300, 10), {'5h': .1, '7d': .42}),
     (window(300, 10), window(10080, 42), {'5h': .1, '7d': .42}),
 ])
@@ -167,19 +175,24 @@ def test_service_uses_saved_pool_and_postlaunch_current_records_only(tmp_path, m
     svc.ledger.close()
 
 
-def test_status_headlines_preserve_both_windows_outside_the_text_line(tmp_path, monkeypatch):
+@pytest.mark.parametrize('shape', ['missing key', 'explicit null'])
+def test_status_headlines_preserve_both_windows_outside_the_text_line(tmp_path, monkeypatch, shape):
+    """A missing key keeps the 5h headline, unknown; the provider's explicit null leaves only the window it reports."""
     svc = make_service(tmp_path)
     svc.ship.pools.pop('two')
     monkeypatch.setattr(post, 'now', lambda: AT)
-    svc.ledger.record_usage('one', read([(FIXTURE, AT)]), attempted_at=AT)
+    source = FIXTURE if shape == 'explicit null' else write(tmp_path/'record', event(primary=window()))
+    svc.ledger.record_usage('one', read([(source, AT)]), attempted_at=AT)
     entries = watch.headline_readings(svc.ship)
-    assert [row['reading'].window for row in entries] == ['5h', '7d']
+    windows = ['7d'] if shape == 'explicit null' else ['5h', '7d']
+    assert [row['reading'].window if row['reading'] else row['window'] for row in entries] == windows
     full = '\n'.join(watch.render_headlines(entries))
-    assert 'one 5h usage unknown' in full and 'one 7d 42% used' in full
+    assert 'one 7d 42% used' in full and ('one 5h' not in full if shape == 'explicit null'
+                                          else 'one 5h usage unknown' in full)
     facts = watch.Facts('ok', 0, 0, 0, walls=['synthetic quota wall with reset 2032-01-01 05:00 UTC padding long padding'], usage=entries)
     line = facts.line()
     assert line == 'service ok · 0 waiting · qd status'
-    assert len(output.value(facts)['usage']) == 2
+    assert len(output.value(facts)['usage']) == len(windows)
     svc.ledger.close()
 
 
@@ -234,8 +247,10 @@ def test_service_newest_seat_snapshot_wins_and_old_unjoined_records_do_not(tmp_p
     svc.ledger.close()
 
 
-@pytest.mark.parametrize('kind', ['seven', 'five', 'both', 'partial', 'never'])
+@pytest.mark.parametrize('kind', ['seven', 'five', 'both', 'partial', 'never', 'seven, missing key', 'five, missing key'])
 def test_cli_status_and_line_json_are_cache_only_and_include_both_windows(tmp_path, monkeypatch, capsys, kind):
+    """Both headline windows, a reading or unknown, except a window the provider reports absent by an explicit null in
+    an otherwise complete snapshot ('seven', 'five'), which is not shown at all."""
     from quarterdeck import cli
     from quarterdeck.ship import load
     (tmp_path/'ship.toml').write_text('[ship]\ncode="checkout"\nname="synthetic"\n[pools.one]\nprovider="openai"\n')
@@ -247,25 +262,30 @@ def test_cli_status_and_line_json_are_cache_only_and_include_both_windows(tmp_pa
     def forbidden(*args):
         raise AssertionError('status must read only cached usage')
     monkeypatch.setattr(type(harness.get('codex')), 'usage_from_records', staticmethod(forbidden))
+    absent = {'seven': '5h', 'five': '7d'}.get(kind)
     if kind != 'never':
         from quarterdeck.harness.codex_usage import snapshot
-        primary = window(10080, 'bad' if kind == 'partial' else 42) if kind != 'five' else None
-        secondary = window(300, 0) if kind != 'seven' else None
+        primary = window(10080, 'bad' if kind == 'partial' else 42) if not kind.startswith('five') else None
+        secondary = window(300, 0) if not kind.startswith('seven') else None
+        data = {'primary': primary, 'secondary': secondary}
+        if kind.endswith('missing key'):
+            data = {slot: value for slot, value in data.items() if value is not None}
         with Ledger(ship.runtime/'ledger.sqlite') as book:
-            book.record_usage('one', snapshot({'primary': primary, 'secondary': secondary}, AT), attempted_at=AT)
+            book.record_usage('one', snapshot(data, AT), attempted_at=AT)
     for verb in (['status'], ['status', '--line']):
         assert cli.main(['--ship', str(tmp_path), '--json', *verb]) == 0
         data = json.loads(capsys.readouterr().out)
-        assert len(data['usage']) == 2
+        assert len(data['usage']) == (1 if absent else 2)
         assert cli.main(['--ship', str(tmp_path), *verb]) == 0
         text = capsys.readouterr().out
         if '--line' in verb:
             assert 'one 5h' not in text and 'one 7d' not in text and 'usage' not in text
         else:
-            assert 'one 5h' in text and 'one 7d' in text
-            if kind in ('five', 'both', 'partial'): assert 'one 5h 0%' in text
-            else: assert 'one 5h' in text and 'unknown' in text
-            if kind in ('seven', 'both'): assert 'one 7d 42%' in text
+            for name in ('5h', '7d'):
+                assert (f'one {name}' in text) is (name != absent)
+            if kind.startswith('five') or kind in ('both', 'partial'): assert 'one 5h 0%' in text
+            elif absent != '5h': assert 'one 5h' in text and 'unknown' in text
+            if kind.startswith('seven') or kind == 'both': assert 'one 7d 42%' in text
         if '--line' in verb: assert len(text.rstrip()) <= 160
 
 
@@ -283,12 +303,13 @@ def test_equal_retained_snapshot_cannot_clear_a_newer_failed_observation(tmp_pat
 
 
 def test_crowded_codex_cli_keeps_both_windows_in_full_text_and_json(tmp_path, monkeypatch, capsys):
+    """A snapshot missing its 5h key keeps the 5h headline, unknown, beside the 7d one."""
     from quarterdeck import cli
     from quarterdeck.ship import load
     (tmp_path/'ship.toml').write_text('[ship]\ncode="checkout"\nname="synthetic"\n[pools.one]\nprovider="openai"\n')
     ship = load(tmp_path)
     with Ledger(ship.runtime/'ledger.sqlite') as book:
-        book.record_usage('one', read([(FIXTURE, AT)]), attempted_at=AT)
+        book.record_usage('one', read([(write(tmp_path/'record', event(primary=window())), AT)]), attempted_at=AT)
     monkeypatch.setattr(post, 'now', lambda: AT)
     monkeypatch.delenv('QD_SHIP', raising=False)
     monkeypatch.delenv('QD_SEAT', raising=False)

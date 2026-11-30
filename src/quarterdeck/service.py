@@ -426,7 +426,8 @@ class Service:
     # those rows may touch: usage refresh writes its cache, pacing and receipt tables. No record accounting reads
     # them. A duty's rows are counted apart only when every table it wrote, triggers included, is one of these.
     NON_ACCOUNTING_DUTIES = frozenset(('refresh_usage',))
-    NON_ACCOUNTING_TABLES = frozenset(('pools', 'usage_samples', 'usage_reads', 'usage_commit', 'usage_expired_access'))
+    NON_ACCOUNTING_TABLES = frozenset(('pools', 'usage_samples', 'usage_reads', 'usage_commit', 'usage_expired_access',
+                                       'usage_absent'))
 
     @contextmanager
     def non_accounting(self, name):

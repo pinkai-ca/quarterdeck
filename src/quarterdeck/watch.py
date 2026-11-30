@@ -748,6 +748,9 @@ def headline_readings(ship: Ship, *, pools: set[str] | None = None) -> list[dict
                         pool_rows[row.pool].append(row)
                         if selected[row.pool].is_headline(row.group, row.window):
                             found[(row.pool, row.group, row.window)] = window_reading(row, now)
+                absent = book.usage.absent(now)  # the provider reports no such window in the pool's latest reading
+                for key in [key for key in missing if key[1] is None and (key[0], key[2]) in absent]:
+                    del missing[key]
                 for pool, at, error in book.db.execute("SELECT pool,at,error FROM usage_reads"):
                     for key, item in missing.items():
                         if key[0] == pool:
