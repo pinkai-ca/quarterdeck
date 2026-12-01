@@ -756,6 +756,13 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
     from . import write_bound
     # Working seats must be able to queue while the claim is held. The transition checks again under its claim.
     resting_failover.require_clear(seat)
+    if tended_access.actor() is None and getattr(getattr(seat, 'session', None), 'human', False):
+        # Chosen before anything below changes a file: a seat's process asking about a person's seat goes to the
+        # service's person rules, whatever the target's activity reads; only an ordinary terminal keeps the rest.
+        from . import caller_seat
+        caller = caller_seat.read(ship, [seat_of(ship, name) for name in getattr(ship, 'seats', ())])
+        if caller.kind != 'terminal':
+            return person_seat_by_service(ship, seat, resume, word, caller)
     write_bound.lift(ship.runtime, seat.name, f"qd {'restart' if resume else 'fresh'} by {caller_of(ship)}")
     if not resume:
         relaunch_intent.clear(ship.runtime, seat.name, f'qd fresh by {caller_of(ship)}', keep_resting=True)
@@ -803,6 +810,35 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
     # The existing working guard is rechecked after writer coordination, so
     # waiting for that lock never turns a direct act into an unexamined restart.
     return ask_service() + suffix
+
+
+def person_seat_by_service(ship, seat, resume, word, caller) -> str:
+    """A person's seat, asked about from a seat's process: the service decides by its person rules, or nothing ends.
+
+    Nothing here lifts a write bound, retires a request, clears an intent or starts anything in this process."""
+    from . import request_queue
+    verb = 'restart' if resume else 'fresh start'
+    nothing = f"{seat.name}: this {verb} of a person's seat"
+    if caller.kind != 'seat':
+        raise ShipError(f'{nothing} was not asked: {caller.why}; nothing was ended')
+    down = ShipError(f'{nothing} was not asked: the service is not running, so it cannot decide it now; '
+                     'nothing was ended')
+    if not service.alive(ship.runtime):
+        raise down
+    try:
+        answer = service.request(ship.runtime, 'relaunch', seat=seat.name, resume=resume, **word,
+                                 caller=caller.name, origin=request_queue.launch_binding(seat))
+    except ShipError as error:
+        if not service.alive(ship.runtime):
+            raise down from error
+        raise
+    if answer.startswith(('pending: the service has not answered', 'qd stopped waiting for request')):
+        found = re.search(r'request ([0-9A-Za-z._-]+)', answer)
+        request = f' (request {found.group(1)})' if found else ''
+        return (f"{nothing}: qd stopped waiting for the service's decision{request}, so its result is unknown; "
+                "the service may still apply it or refuse it under its rules for a person's seat; check whether "
+                'it took effect before asking again')
+    return answer
 
 
 def restart_needs_handoff(ship, seat, error) -> str:

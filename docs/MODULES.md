@@ -141,6 +141,7 @@ The modules that the framework table does not list, the module of each part amon
 | `alarms.py` | the alarms' saved readings, their reports to the systems seats, or to the desk where no systems seat is up or an alarm stays untaken, each rebuilt by the service from checked fields, and the reply that takes an alarm |
 | `attribution_cache.py` | the attribution the service writes beside the turn rows, which any turn write invalidates |
 | `auth_failure.py` | recorded sign-in failures: the next delivery first, then bounded resumes once the pool's sign-in is renewed |
+| `caller_seat.py` | whether the process running qd is a seat's, an ordinary terminal's or uncertain: by its QD_SEAT and by its ancestry, read from /proc and matched against each seat's launch (the pid and start time of that launch's pane process); it authenticates no one |
 | `carriage.py` | what a launch carries, and the byte checks on the final command |
 | `carriage_plan.py` | the thread index pages, bounded by `carry_bytes`, and a fresh seat's whole handoff to itself |
 | `check_outcome.py` | a check's bounded outcome, kept beside the proven marks |

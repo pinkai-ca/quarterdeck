@@ -431,15 +431,17 @@ def test_an_actors_restart_of_a_crew_seat_keeps_the_lifecycle_path(fleet_pair, m
 
 
 def test_a_local_relaunch_takes_no_actor_check(fleet_pair, monkeypatch):
-    """With no admitted actor, a seat of the ship itself (or its operator) relaunches as before."""
+    """With no admitted actor, a seat of the ship itself asks the service with no actor check. A person's seat
+    asked about from a seat's process goes to the service's person rules, and nothing is lifted first."""
     monkeypatch.setenv('QD_SEAT', 'spock')
     monkeypatch.setenv('QD_SHIP', str(fleet_pair.mission))
     monkeypatch.setattr(tended_access, 'authority', lambda *a, **k: pytest.fail('no actor to judge'))
     calls = lifecycle_calls(monkeypatch)
     monkeypatch.setattr(cli.seatmod.Seat, 'is_working', lambda self: True)
+    monkeypatch.setattr(cli.service, 'alive', lambda runtime: True)
     assert cli.relaunch(ship.load(fleet_pair.mission), 'desk', resume=True) == 'filed'
-    assert [name for name, _, _ in calls] == ['require_clear', 'lift', 'request']
-    assert calls[2][2]['caller'] == 'spock'
+    assert [name for name, _, _ in calls] == ['require_clear', 'request']
+    assert calls[1][2]['caller'] == 'spock'
 
 
 # -- the tender's status -------------------------------------------------------------------------------------------
