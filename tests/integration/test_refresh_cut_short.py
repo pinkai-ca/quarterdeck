@@ -363,10 +363,10 @@ def act_after_a_cut(drydock, tmux, monkeypatch, point, act, name='worker-1', sec
     from quarterdeck.ship import ShipError
     ship, seat = pinned(drydock, tmux, name, second_pool)
     old = seat.harness.session_id(seat.record())
-    (owner, name, how), *_ = POINTS[point]
-    _, cut, fired = how(owner, name)
+    (owner, attribute, how), *_ = POINTS[point]  # never 'name': that is the seat's
+    _, cut, fired = how(owner, attribute)
     with monkeypatch.context() as hard:
-        hard.setattr(owner, name, cut)
+        hard.setattr(owner, attribute, cut)
         hard.setattr(relaunch_intent, '_remove', lambda *_: None)
         with shutdown.Stop(ship.runtime).installed(), pytest.raises(ServiceEnded):
             with relaunch_intent.section(None, seat, 'refresh', resume=False):
