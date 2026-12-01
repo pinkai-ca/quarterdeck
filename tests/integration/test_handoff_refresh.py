@@ -128,7 +128,7 @@ def test_the_setting_absent_refuses(ship, tmux, monkeypatch):
 @pytest.mark.parametrize('kept', ['turn open', 'turn after the report', 'turn untimed', 'no record turns',
                                   'screen working', 'delivery unconfirmed', 'write bound', 'relaunch pending',
                                   'request it filed', 'late', 'ahead', 'wrong subject', 'request closed',
-                                  'input after the handoff', 'newer self-order', 'typed', 'uncertain', 'queued',
+                                  'input after the handoff', 'newer self-order', 'typed', 'uncertain',
                                   'handoff before request', 'two reports', 'handoff closed'])
 def test_each_kept_check_refuses_and_ends_nothing(ship, tmux, monkeypatch, kept):
     case = Case(ship, tmux, monkeypatch)
@@ -137,7 +137,7 @@ def test_each_kept_check_refuses_and_ends_nothing(ship, tmux, monkeypatch, kept)
              'write bound': 'write bound', 'relaunch pending': 'relaunch of it is pending',
              'request it filed': 'request it filed', 'late': 'within 8s', 'ahead': 'within 8s',
              'newer self-order': 'newest open order', 'typed': 'delivery', 'uncertain': 'delivery',
-             'queued': 'delivery', 'wrong subject': 'subject',
+             'wrong subject': 'subject',
              'request closed': 'reports', 'handoff before request': 'not its open handoff', 'two reports': 'reports',
              'handoff closed': 'not its open handoff'}[kept]
     last = case.state.completed_turns[-1]
@@ -159,7 +159,7 @@ def test_each_kept_check_refuses_and_ends_nothing(ship, tmux, monkeypatch, kept)
         monkeypatch.setattr(door.Door, 'screen', lambda self: replace(real(self), working=True))
     elif kept == 'newer self-order':
         case.store.new('order', 'worker-1', 'worker-1', 'a newer order to itself')
-    elif kept in ('typed', 'uncertain', 'queued'):
+    elif kept in ('typed', 'uncertain'):
         message = case.store.new('order', 'operator', 'worker-1', 'synthetic order')
         case.service.attempts.close(case.service.attempts.open(message, 'worker-1', None, None, None), kept)
     elif kept == 'delivery unconfirmed':
@@ -536,8 +536,10 @@ def test_a_newer_refused_self_order_does_not_count_as_newest(ship, tmux, monkeyp
     assert 'refused' not in case.act()
 
 
-def test_a_withheld_delivery_holds(ship, tmux, monkeypatch):
+@pytest.mark.parametrize('result', ['withheld', 'queued'])
+def test_a_withheld_or_queued_delivery_does_not_hold_and_is_carried(ship, tmux, monkeypatch, result):
     case = Case(ship, tmux, monkeypatch)
     message = case.store.new('report', 'captain', 'worker-1', 'synthetic report')
-    case.service.attempts.close(case.service.attempts.open(message, 'worker-1', None, None, None), 'withheld')
-    refused(case, case.act(), 'delivery')
+    case.service.attempts.close(case.service.attempts.open(message, 'worker-1', None, None, None), result)
+    assert case.act().splitlines()[0] == handoff_refresh.started_line('worker-1', case.order.id)
+    assert post.Attempts(ship.runtime).latest('worker-1').get(message.id) == 'launch'

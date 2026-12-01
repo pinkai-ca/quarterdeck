@@ -27,10 +27,11 @@ OFFICE = ('Public release', 'Message sent in his name', 'Change on one of his ac
 HANDOFF = re.compile(r'Handoff: (ord-[A-Za-z0-9-]+)')
 HANDED = re.compile(r'Handed on: (ord-[A-Za-z0-9-]+) to ([a-z0-9][a-z0-9-]*)')
 # Delivery results that leave a message where the new conversation has it once: delivered and watch are in the old
-# conversation before its handoff, and launch was carried by an earlier start. Every other result (none yet, pending,
-# typed, blind, queued, uncertain, unacted, abandoned, not-in-closed-record, resend, withheld: the door could not
-# type it) is in flight or not proved to reach the new conversation once, so it holds.
-SETTLED = ('delivered', 'watch', 'launch')
+# conversation before its handoff, launch was carried by an earlier start, and withheld (the door could not type it)
+# and queued but unread are carried by the new start's own carriage, once, with a launch receipt, for every kind:
+# order, question, report and answer (tests/integration/test_refresh_waiting_messages.py). Every other result (none
+# yet, pending, typed, blind, uncertain, unacted, abandoned, not-in-closed-record, resend) is in flight or unproved.
+SETTLED = ('delivered', 'watch', 'launch', 'withheld', 'queued')
 PHASES = ('starting', 'failed', 'refused', 'done')
 UNSETTLED_AFTER = timedelta(minutes=10)  # longer than any stop and start: the act is over
 
@@ -226,7 +227,8 @@ def check(service, seat, order_id, store, *, own=None):
     if ((handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', seat.name, seat.name, order.id)
             or not (order.at <= handoff.at <= report.at) or not store.is_open(handoff)):
         return None, f'{handoff_id} is not its open handoff posted in answer to {order_id}'
-    newest = seat.newest_handoff()  # the carriage's own choice, by its own list, order and refused rule
+    attempts = getattr(service, 'attempts', None) or Attempts(service.runtime)  # the service's warm readers
+    newest = seat.newest_handoff(store, attempts)  # the carriage's own choice, by its own list, order and refused rule
     if newest is None or newest.id != handoff_id:
         return None, f'{handoff_id} is not its newest open order to itself, so a recovery would carry another'
     if any(use.get('handoff') == handoff_id for use in uses):
@@ -260,7 +262,6 @@ def check(service, seat, order_id, store, *, own=None):
     screen = Door(seat).screen()
     if screen is None or screen.working is not False:
         return None, 'its screen cannot be read, or shows a turn'
-    attempts = Attempts(service.runtime)  # this launch's: an earlier launch's were carried when this one began
     since = datetime.fromisoformat(launched.at)
     current = [one for one in attempts.all() if one.seat == seat.name and datetime.fromisoformat(one.at) >= since]
     if any(result not in SETTLED for result in attempts.latest(seat.name, attempts=current).values()):

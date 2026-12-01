@@ -2,9 +2,17 @@
 
 No state, turn, account or stamp uses it: only handoff_refresh asks it, beside the reader, before a fresh start.
 It reads back from the record's end, under LIMIT bytes, to the row that ended the turn the reader proved, and
-answers why the handoff must not count, or None. Every row after that end row refuses: no kind of row after a
-turn is measured as harmless in this repository, so none is listed, and a real program that writes one there makes
-this check refuse until such a form is measured. A program with no form here refuses.
+answers why the handoff must not count, or None. Every row after that end row refuses, except Claude's block of
+session rows below, as whole blocks only. A program with no form here refuses.
+
+Claude's session block, one measured sample (the captain's own Claude Code record, one conversation, read for kind
+names, field names, value types and times only, 1 December 2026): of 455 turn_duration rows, 50 were followed first
+by a block of seven untimed rows, always in this order and always before any file-history-snapshot; in 405 nothing
+came between the turn's end and the next input's first row. Every row of each kind (723 or 724 of each) had exactly
+these fields, all strings. A file-history-snapshot is dated 0.00 to 0.12 s after the next input's row and was never
+found to belong to the ended turn, so it is a sign of new input and refuses. Not measured: other seats, other
+versions, Remote Control and Codex, which stay strict here and may refuse. The block's values are never read, logged
+or used, but for its one sessionId, compared within the block and with the end row's where that row has one.
 """
 
 from __future__ import annotations
@@ -32,6 +40,34 @@ def _codex_end(row) -> bool:
 # The row that ends a proved turn, by the forms the readers in this package measured (claude.py turn_duration;
 # codex.py task_complete).
 ENDS = {'claude': _claude_end, 'codex': _codex_end}
+CLAUDE_BLOCK = (('last-prompt', {'lastPrompt', 'leafUuid', 'sessionId', 'type'}),
+                ('custom-title', {'customTitle', 'sessionId', 'type'}),
+                ('agent-name', {'agentName', 'sessionId', 'type'}),
+                ('mode', {'mode', 'sessionId', 'type'}),
+                ('permission-mode', {'permissionMode', 'sessionId', 'type'}),
+                ('session-owner', {'accountUuid', 'organizationUuid', 'sessionId', 'type'}),
+                ('atis-latch', {'atis', 'sessionId', 'type'}))
+BLOCKS = {'claude': CLAUDE_BLOCK}
+
+
+def _blocks(program, end, after) -> str | None:
+    """Why the rows after a turn's end are not whole measured blocks, or None. Only kinds, field names, types and the
+    one sessionId are looked at; no other value is read."""
+    block = BLOCKS.get(program)
+    if not after:
+        return None
+    if block is None or len(after) % len(block):
+        return f'its record holds {len(after)} row(s) after the end of its turn'
+    for start in range(0, len(after), len(block)):
+        rows = after[start:start + len(block)]
+        session = rows[0].get('sessionId')
+        for row, (kind, fields) in zip(rows, block):
+            if (row.get('type') != kind or set(row) != fields or not all(isinstance(row[key], str) for key in fields)
+                    or row['sessionId'] != session):
+                return f'its record holds {len(after)} row(s) after the end of its turn'
+        if 'sessionId' in end and end['sessionId'] != session:
+            return 'its record holds session rows of another session after the end of its turn'
+    return None
 
 
 def _when(row):
@@ -59,7 +95,7 @@ def later_work(program: str, record: Path, ended: datetime) -> str | None:
     lines = window.split(b'\n')[:-1]
     if start > 0:
         lines = lines[1:]  # the window's first line may begin before it
-    after = 0
+    after = []
     for line in reversed(lines):
         try:
             row = json.loads(line)
@@ -68,7 +104,7 @@ def later_work(program: str, record: Path, ended: datetime) -> str | None:
         if not isinstance(row, dict):
             return 'its record holds a line after its turn that is not a row'
         if is_end(row) and _when(row) == ended:
-            return None if after == 0 else f'its record holds {after} row(s) after the end of its turn'
-        after += 1
+            return _blocks(program, row, after[::-1])
+        after.append(row)
     return ('the end of its turn was not found within the last 8 MiB of its record' if start > 0 else
             'the end of its turn was not found in its record')

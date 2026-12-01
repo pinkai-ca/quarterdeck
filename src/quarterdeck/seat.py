@@ -1964,9 +1964,11 @@ class Seat:
         return next((message for message in reversed(roots)
                      if message.kind == 'order' and message.sender == self.name and message.id not in refused), None)
 
-    def newest_handoff(self):
-        """Read-only: the handoff the next fresh start would carry, by the carriage's own selection."""
-        store, attempts = post.Store(self.ship.runtime), post.Attempts(self.ship.runtime)
+    def newest_handoff(self, store=None, attempts=None):
+        """Read-only: the handoff the next fresh start would carry, by the carriage's own selection. A caller that
+        keeps warm Store and Attempts readers (the service) passes them: the same reading, without a cold one."""
+        store = post.Store(self.ship.runtime) if store is None else store
+        attempts = post.Attempts(self.ship.runtime) if attempts is None else attempts
         chosen = self._carry_selection(store, attempts)
         return self._newest_self_order(chosen.selection.roots, chosen.refused)
 

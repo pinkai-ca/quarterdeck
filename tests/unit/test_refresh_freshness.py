@@ -167,3 +167,68 @@ CODEX_AFTER = {
 @pytest.mark.parametrize('case', list(CODEX_AFTER))
 def test_codex_anything_after_the_turn_refuses(tmp_path, case):
     assert not counts('codex', codex_record(tmp_path, codex_turn(2, 2, 5) + CODEX_AFTER[case])), case
+
+
+SESSION = 'synthetic-session'
+
+
+def block(session=SESSION, **changes):
+    rows = [{'type': kind, **{field: f'synthetic {field}' for field in fields if field != 'type'}}
+            for kind, fields in after_turn.CLAUDE_BLOCK]
+    for row in rows:
+        row['sessionId'] = session
+    for index, change in changes.items():
+        change(rows[int(index.lstrip('r'))])
+    return rows
+
+
+def snapshot(second):
+    return row('file-history-snapshot', second, messageId='synthetic', snapshot={})
+
+
+@pytest.mark.parametrize('blocks', [0, 1, 2])
+def test_claude_whole_session_blocks_after_the_turn_count(tmp_path, blocks):
+    rows = THE_TURN + [entry for _ in range(blocks) for entry in block()]
+    assert counts('claude', write(tmp_path, rows))
+
+
+def test_claude_a_block_of_the_end_rows_own_session_counts_and_another_refuses(tmp_path):
+    end = {**ended(5), 'sessionId': SESSION}
+    assert counts('claude', write(tmp_path, THE_TURN[:-1] + [end] + block()))
+    assert not counts('claude', write(tmp_path, THE_TURN[:-1] + [end] + block('another-session'), 'b.jsonl'))
+
+
+def drop(field):
+    return lambda entry: entry.pop(field)
+
+
+BROKEN = {
+    'a partial block': block()[:4],
+    'another order': [block()[1], block()[0], *block()[2:]],
+    'an extra field': block(r0=lambda entry: entry.update(extra='synthetic')),
+    'a missing field': block(r2=drop('agentName')),
+    'a wrong type': block(r3=lambda entry: entry.update(mode=1)),
+    'two sessions in one block': block(r5=lambda entry: entry.update(sessionId='another-session')),
+    'a timed row': block(r6=lambda entry: entry.update(timestamp=(AT + timedelta(seconds=6)).isoformat())),
+    'another kind in place': block(r4=lambda entry: entry.update(type='synthetic-kind')),
+    'a block then another row': [*block(), reply(6)],
+    'a snapshot before a block': [snapshot(6), *block()],
+    'a snapshot after a block': [*block(), snapshot(6)],
+    'a snapshot alone': [snapshot(6)],
+}
+
+
+@pytest.mark.parametrize('case', list(BROKEN))
+def test_claude_anything_but_whole_measured_blocks_refuses(tmp_path, case):
+    assert not counts('claude', write(tmp_path, THE_TURN + BROKEN[case])), case
+
+
+@pytest.mark.parametrize('case', ['a Monitor callback carried by the queue', 'a Monitor callback carried by an attachment',
+                                  'an assistant row alone', 'an assistant row and a turn end'])
+def test_the_missed_cases_still_refuse_after_a_whole_block(tmp_path, case):
+    assert not counts('claude', write(tmp_path, THE_TURN + block() + CLAUDE_AFTER[case])), case
+
+
+def test_codex_has_no_block_and_stays_strict(tmp_path):
+    rows = codex_turn(2, 2, 5) + [{**entry, 'timestamp': None} for entry in block()]
+    assert not counts('codex', codex_record(tmp_path, rows))
