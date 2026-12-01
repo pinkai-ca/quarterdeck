@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, date, datetime, time as utc_time, timedelta
 from enum import StrEnum
 import fcntl
 import hashlib
@@ -11,7 +12,6 @@ from email.message import Message
 from http.client import HTTPException, parse_headers
 from io import BytesIO
 import json
-import math
 import os
 from pathlib import Path
 import platform
@@ -32,8 +32,8 @@ RELEASES = f'{ORIGIN}/claude-code-releases'
 KEY_URL = f'{ORIGIN}/keys/claude-code.asc'
 FINGERPRINT = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE'
 
-HOUR = 3600
-MAX_BACKOFF = 24 * HOUR
+DAY = timedelta(days=1)
+RETRY = timedelta(minutes=1)  # revisit local state only; a saved day cannot be claimed again
 ATTEMPT_SECONDS = 300
 METADATA_BYTES = 64 * 1024
 PROGRAM_BYTES = 1024 ** 3
@@ -121,9 +121,7 @@ class Candidate:
 
 @dataclass
 class State:
-    due_wall: float = 0
-    due_monotonic: float = 0
-    boot: str = ''
+    used_date: str | None = None
     failures: int = 0
     result: str = ''
     error: str | None = None
@@ -133,26 +131,12 @@ class State:
     pending: dict | None = None
 
     def __post_init__(self):
-        if (any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
-                for value in (self.due_wall, self.due_monotonic))
-                or not isinstance(self.boot, str) or type(self.failures) is not int or not 0 <= self.failures <= 6
-                or self.result not in ('', 'attempting', 'held', 'at-or-below-active', 'at-active',
+        if (type(self.failures) is not int or not 0 <= self.failures <= 6
+                or self.result not in ('', 'deferred', 'attempting', 'held', 'at-or-below-active', 'at-active',
                                        'publisher-rollback', 'unchanged', 'duplicate', 'staged')
                 or self.error not in (None, *Reason) or self.version is not None and not _version(self.version)
                 or any(value is not None and not _header(value) for value in (self.etag, self.modified))):
             raise ValueError('invalid release state')
-
-    def wait(self, now: tuple[float, float, str]) -> float:
-        wall, monotonic, boot = now
-        if boot and self.boot == boot:
-            return max(0, self.due_monotonic - monotonic)
-        return max(0, self.due_wall - wall)
-
-    def reserve(self, now: tuple[float, float, str]) -> State:
-        wall, monotonic, boot = now
-        delay = min(HOUR * 2 ** self.failures, MAX_BACKOFF)
-        return replace(self, due_wall=wall + delay, due_monotonic=monotonic + delay, boot=boot,
-                       failures=min(self.failures + 1, 6), result='attempting')
 
     def candidate(self) -> Candidate | None:
         if self.pending is None:
@@ -164,12 +148,24 @@ class State:
         return candidate
 
 
-def _clock() -> tuple[float, float, str]:
+def _clock() -> datetime:
+    return datetime.now(UTC)
+
+
+def _used_day(value: str | None) -> date | None:
     try:
-        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    except OSError:
-        boot = ''
-    return time.time(), time.monotonic(), boot
+        day = date.fromisoformat(value)
+        return day if day != date.max and day.isoformat() == value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _window(day: date) -> datetime:
+    return datetime.combine(day, utc_time(16), UTC)
+
+
+def _next_window(now: datetime, used: date | None) -> datetime:
+    return _window(max(now.date(), (used or now.date()) + DAY))
 
 
 @dataclass(frozen=True)
@@ -224,11 +220,15 @@ def _read_state(folder: Path) -> State:
     with os.fdopen(fd, 'rb') as stream:
         raw = stream.read(METADATA_BYTES + 1)
     if len(raw) > METADATA_BYTES:
-        raise Held(Reason.STORAGE)
+        return State()
     try:
-        return State(**json.loads(raw, object_pairs_hook=_unique))
+        data = json.loads(raw, object_pairs_hook=_unique)
+        if isinstance(data, dict) and 'used_date' not in data:
+            for field in ('due_wall', 'due_monotonic', 'boot'):
+                data.pop(field, None)  # keep the old receipt and validators, never its hourly deadline
+        return State(**data)
     except (TypeError, ValueError, RecursionError):
-        raise Held(Reason.STORAGE) from None
+        return State()
 
 
 def _write_state(folder: Directory, state: State) -> None:
@@ -596,70 +596,99 @@ def _discover(folder: Path, programs: Directory, pin, state: State) -> State:
                        pending=candidate.receipt() if candidate is not None else None)
 
 
-def poll(runtime: Path, pin, *, clock=_clock) -> float:
-    """Run one due attempt under the source lock. Return seconds until another tick may schedule it."""
+def _claim_day(folder: Directory, state: State, now: datetime) -> State | None:
+    """Consume today's batch under the poll lock before any source can run."""
+    today, used = now.date(), _used_day(state.used_date)
+    if used is None:
+        _write_state(folder, replace(state, used_date=today.isoformat(), result='deferred', error=None))
+    elif used < today and now >= _window(today):
+        claim = replace(state, used_date=today.isoformat(), result='attempting', error=None,
+                        failures=min(state.failures + 1, 6))
+        _write_state(folder, claim)
+        return claim
+    return None
+
+
+def poll(runtime: Path, pin, *, clock=None) -> datetime:
+    """Run one due attempt under the source lock. Return the next UTC wake time."""
+    clock = clock or _clock
     with _directory(runtime) as root, _state_folder(root, create=True) as folder:
         lock = _owned_file(folder.path / 'poll.lock', os.O_RDWR | os.O_CREAT, 0o600)
         try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return HOUR
+                return clock() + RETRY
             return _poll(root, folder, pin, clock)
         finally:
             os.close(lock)
 
 
-def _poll(root: Directory, folder: Directory, pin, clock) -> float:
-    state, now = _read_state(folder.path), clock()
-    if delay := state.wait(now):
-        if state.result == 'attempting':
-            try:
-                with _directory(root.path / 'programs', 0o700) as programs:
-                    _clean_stage(programs.path / STAGE)
-            except FileNotFoundError:
-                pass
-            _write_state(folder, replace(state, result='held', error=Reason.INTERRUPTED))
-        return delay
-    reserved = state.reserve(now)
-    _write_state(folder, reserved)  # the reservation survives death before the first request
+def _poll(root: Directory, folder: Directory, pin, clock) -> datetime:
+    state = _read_state(folder.path)
+    if state.result == 'attempting':
+        try:
+            with _directory(root.path / 'programs', 0o700) as programs:
+                _clean_stage(programs.path / STAGE)
+        except FileNotFoundError:
+            pass
+        state = replace(state, result='held', error=Reason.INTERRUPTED)
+        _write_state(folder, state)
+    now = clock()
+    reserved = _claim_day(folder, state, now)
+    if reserved is None:
+        return _next_window(now, _used_day(state.used_date))
     try:
         with _directory(root.path / 'programs', 0o700, create_in=root) as programs:
+            current = clock()
+            if current.date() != now.date() or current < _window(now.date()):
+                raise Held(Reason.INTERRUPTED)
             success = _discover(folder.path, programs, pin, state)
     except Held as error:
         _write_state(folder, replace(reserved, result='held', error=error.reason))
     except (OSError, ValueError, KeyError, TypeError):
         _write_state(folder, replace(reserved, result='held', error=Reason.STORAGE))
     else:
-        # A success clears backoff, even if the last attempt took longer than an hour to retry.
-        _write_state(folder, replace(success, due_wall=now[0] + HOUR, due_monotonic=now[1] + HOUR, boot=now[2]))
-        return HOUR
-    return reserved.wait(clock())
+        _write_state(folder, replace(success, used_date=reserved.used_date))
+    return _window(now.date() + DAY)
 
 
 def status(ship) -> tuple[list[str], list[str]]:
     """Return discovery holds and informational notices from one read of the last observation."""
     if SOURCE not in getattr(ship, 'release_sources', ()):
         return [], []
+    if getattr(ship, 'tended_by', None) is not None:
+        return [f'{SOURCE} release discovery held (this ship is tended)'], []
     try:
         with _directory(ship.runtime) as root, _state_folder(root) as folder:
             state = _read_state(folder.path)
     except FileNotFoundError:
-        return [], []
+        state = State()
     except (Held, OSError):
         return [f'{SOURCE} release discovery held ({Reason.STORAGE})'], []
-    finished_failures = state.failures - (state.result == 'attempting')
-    if state.error and (finished_failures >= 2 or state.error in (
-            Reason.ACTIVE, Reason.PLATFORM, Reason.ORIGIN, Reason.SIGNER, Reason.MANIFEST, Reason.DIGEST, Reason.EXISTING)):
-        return [f'{SOURCE} release discovery held ({state.error})'], []
-    if state.version is not None:
+    now = _clock()
+    used = _used_day(state.used_date)
+    result = (state.result.replace('-', ' ') or 'result unknown') if used else 'date not recorded'
+    if state.result == 'deferred' and used:
+        result = 'date used without a look'
+    result = f'{SOURCE} release discovery: {result}'
+    if used and state.result in ('publisher-rollback', 'at-or-below-active') and state.version is not None:
         try:
             active = _active_version(ship.program_pins.get(SOURCE))
         except Held:
-            return [], []
-        if _version_parts(state.version) < _version_parts(active):
-            return [], [f'{SOURCE} publisher rollback: latest {state.version}, active {active}']
-    return [], []
+            pass
+        else:
+            if _version_parts(state.version) < _version_parts(active):
+                result = f'{SOURCE} publisher rollback: latest {state.version}, active {active}'
+    wake = _next_window(now, used)
+    line = f'{result} · used {used or "unknown"} · next {wake:%Y-%m-%d %H:%M} UTC'
+    if state.error:
+        line += f' · {state.error}'
+    if used is not None and now.date() < used:
+        return [f'{line} · clock is before the saved date'], []
+    if used is not None and now.date() - used > 2 * DAY:
+        return [f'{line} · no look recorded on two dates'], []
+    return ([line], []) if state.error else ([], [line])
 
 
 class Schedule:
@@ -667,12 +696,12 @@ class Schedule:
 
     def __init__(self):
         self.worker = None
-        self.next_due = 0.0
+        self.next_due = None
 
     def tick(self, ship) -> None:
-        if SOURCE not in ship.release_sources or self.worker is not None and self.worker.is_alive():
+        if SOURCE not in ship.release_sources or getattr(ship, 'tended_by', None) is not None:
             return
-        if time.monotonic() < self.next_due:
+        if self.worker is not None and self.worker.is_alive() or self.next_due is not None and _clock() < self.next_due:
             return
         self.worker = threading.Thread(target=self._work, args=(ship.runtime, ship.program_pins.get(SOURCE)),
                                        name='program-release-discovery', daemon=True)
@@ -680,7 +709,6 @@ class Schedule:
 
     def _work(self, runtime: Path, pin) -> None:
         try:
-            delay = poll(runtime, pin)
+            self.next_due = poll(runtime, pin)
         except (Held, OSError):
-            delay = HOUR
-        self.next_due = time.monotonic() + delay
+            self.next_due = _clock() + RETRY

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta, timezone
 from hashlib import sha256
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import stat
 import subprocess
@@ -123,30 +126,31 @@ def world(tmp_path, monkeypatch, signer):
     runtime = tmp_path / 'runtime'
     runtime.mkdir()
     program_pin = ProgramPin('claude', runtime / 'programs' / 'claude-9.8.6', '1' * 64)
-    clock = SimpleNamespace(wall=10_000, monotonic=8_000, boot='boot-a')
+    clock = SimpleNamespace(now=datetime(2026, 12, 1, 16, tzinfo=UTC))
 
-    def read_clock():
-        return clock.wall, clock.monotonic, clock.boot
-
-    def advance(seconds):
-        clock.wall += seconds
-        clock.monotonic += seconds
+    def advance(days=1):
+        clock.now += timedelta(days=days)
 
     net = Network(sign)
     net.set(releases.KEY_URL, key)
     monkeypatch.setattr(releases, 'FINGERPRINT', fingerprint)
     monkeypatch.setattr(releases, '_curl', net.curl)
     monkeypatch.setattr(releases, '_platform', lambda: PLATFORM)
+    monkeypatch.setattr(releases, '_clock', lambda: clock.now)
     folder = runtime / 'program-releases' / 'claude'
     ship = SimpleNamespace(runtime=runtime, release_sources=('claude',), program_pins={'claude': program_pin})
+    poll = lambda: releases.poll(runtime, program_pin)
+    assert poll() == clock.now + releases.DAY
+    assert not net.calls
+    advance()
     return SimpleNamespace(runtime=runtime, pin=program_pin, programs=runtime / 'programs', keys=keys,
                            folder=folder, ship=ship, clock=clock, advance=advance, net=net,
-                           poll=lambda: releases.poll(runtime, program_pin, clock=read_clock),
+                           poll=poll, tomorrow=lambda: clock.now.replace(hour=16, minute=0, second=0) + releases.DAY,
                            state=lambda: releases._read_state(folder))
 
 
 def test_stages_verified_content_and_records_each_request(world):
-    assert world.poll() == releases.HOUR
+    assert world.poll() == world.tomorrow()
     state = world.state()
     candidate = state.candidate()
     assert state.result == 'staged' and state.failures == 0, state
@@ -226,23 +230,200 @@ sys.stdout.buffer.write(b'body')
 def test_restarted_poll_respects_interval_and_304_uses_validators(world):
     world.poll()
     world.net.calls.clear()
-    world.clock.wall += 2 * releases.HOUR  # same-boot restart must still respect elapsed time
-    assert world.poll() == releases.HOUR
+    world.clock.now += timedelta(hours=2)
+    assert world.poll() == world.tomorrow()
     assert not world.net.calls
-    world.advance(releases.HOUR)
+    world.clock.now = world.tomorrow()
     world.net.set(LATEST, status=304)
-    assert world.poll() == releases.HOUR
+    assert world.poll() == world.tomorrow()
     assert world.net.calls == [(LATEST, {'If-None-Match': '"latest"',
                                          'If-Modified-Since': 'Tue, 24 Nov 2026 12:00:00 GMT'}, 256)]
     assert world.state().result == 'unchanged'
     assert world.state().pending['sha256'] == sha256(ARTIFACT).hexdigest()
 
 
+def test_utc_cutoff_midnight_and_daylight_change(world):
+    state_path = world.folder / 'state.json'
+    state = json.loads(state_path.read_text())
+    state_path.write_text(json.dumps(state | {'used_date': '2026-10-30'}))
+    times = [(31, 15, 59, 59, 0), (31, 16, 0, 0, 1), (1, 0, 0, 0, 1),
+             (1, 15, 59, 59, 1), (1, 16, 0, 0, 2)]
+    for day, hour, minute, second, attempts in times:
+        utc = datetime(2026, 10 if day == 31 else 11, day, hour, minute, second, tzinfo=UTC)
+        local = utc.astimezone(timezone(timedelta(hours=-6 if day == 31 or hour == 0 else -7)))
+        if hour == 16:
+            assert local.hour == (10 if day == 31 else 9)
+        world.clock.now = local.astimezone(UTC)
+        world.net.set(LATEST, b'9.8.6')
+        world.poll()
+        assert len(world.net.calls) == attempts
+
+
+def test_late_start_skips_old_dates_and_clock_rollback_keeps_the_latest_used_date(world):
+    world.net.set(LATEST, b'9.8.6')
+    world.clock.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
+    assert world.poll() == datetime(2026, 12, 8, 16, tzinfo=UTC)
+    assert world.state().used_date == '2026-12-07'
+    world.clock.now = datetime(2026, 12, 5, 18, tzinfo=UTC)
+    assert world.poll() == datetime(2026, 12, 8, 16, tzinfo=UTC)
+    assert world.state().used_date == '2026-12-07'
+    (alert,), notices = releases.status(world.ship)
+    assert not notices and 'clock is before the saved date' in alert
+    world.clock.now = datetime(2026, 12, 7, 21, tzinfo=UTC)
+    world.poll()
+    assert len(world.net.calls) == 1
+    world.clock.now = datetime(2026, 12, 8, 16, tzinfo=UTC)
+    world.poll()
+    assert len(world.net.calls) == 2
+
+
+@pytest.mark.parametrize('old', [None, b'{"used_date":', b'{"used_date":"unknown"}', 'hourly'])
+def test_missing_corrupt_or_legacy_date_consumes_today_without_a_lookup(world, old):
+    state_path = world.folder / 'state.json'
+    if old is None:
+        state_path.unlink()
+    elif old == 'hourly':
+        candidate = releases.Candidate(VERSION, PLATFORM, '2' * 64, len(ARTIFACT), '3' * 64)
+        state_path.write_text(json.dumps({'boot': 'old', 'due_wall': 123, 'due_monotonic': 456,
+                                          'result': 'unchanged', 'version': VERSION, 'etag': '"old"',
+                                          'pending': candidate.receipt()}))
+    else:
+        state_path.write_bytes(old)
+    world.clock.now -= timedelta(hours=2)
+    expected = datetime(2026, 12, 3, 16, tzinfo=UTC)
+    assert world.poll() == expected
+    assert world.state().used_date == '2026-12-02'
+    assert world.state().result == 'deferred'
+    if old == 'hourly':
+        assert world.state().version == VERSION and world.state().etag == '"old"'
+        assert world.state().candidate() == candidate
+    world.clock.now += timedelta(hours=4)
+    assert world.poll() == expected
+    assert not world.net.calls
+    world.clock.now = expected
+    world.net.set(LATEST, b'9.8.6')
+    world.poll()
+    assert world.state().used_date == '2026-12-03'
+    assert len(world.net.calls) == 1
+
+
+@pytest.mark.parametrize('after_claim', [False, True])
+def test_process_death_on_either_side_of_the_durable_claim(world, monkeypatch, after_claim):
+    original = releases._write_state
+
+    def interrupt(folder, state):
+        assert state.result == 'attempting'
+        if after_claim:
+            original(folder, state)
+        os._exit(77)
+
+    def stop_if_discovering(*args):
+        os._exit(79)
+
+    with monkeypatch.context() as child:
+        child.setattr(releases, '_write_state', interrupt)
+        child.setattr(releases, '_discover', stop_if_discovering)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                world.poll()
+            finally:
+                os._exit(78)
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 77
+    assert world.state().used_date == ('2026-12-02' if after_claim else '2026-12-01')
+    world.net.set(LATEST, b'9.8.6')
+    world.poll()
+    if after_claim:
+        assert world.state().error == releases.Reason.INTERRUPTED
+        assert not world.net.calls
+    else:
+        assert world.state().result == 'at-active'
+        assert len(world.net.calls) == 1
+
+
+def test_poll_lock_and_saved_day_hold_other_processes(world, monkeypatch):
+    entered, report_entry = os.pipe()
+    finish, allow_finish = os.pipe()
+
+    def discover(folder, programs, pin, state):
+        os.write(report_entry, b'x')
+        assert os.read(finish, 1) == b''
+        return replace(state, result='unchanged')
+
+    with monkeypatch.context() as child:
+        child.setattr(releases, '_discover', discover)
+        pid = os.fork()
+        if pid == 0:
+            os.close(allow_finish)
+            try:
+                world.poll()
+            except BaseException:
+                os._exit(78)
+            os._exit(0)
+        os.close(finish)
+        os.close(report_entry)
+    try:
+        assert select.select([entered], [], [], 10)[0] == [entered]
+        assert os.read(entered, 1) == b'x'
+        assert world.state().result == 'attempting'
+        assert world.poll() == world.clock.now + releases.RETRY
+        assert not world.net.calls
+    finally:
+        os.close(entered)
+        os.close(allow_finish)
+        exitcode = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    assert exitcode == 0
+    assert world.poll() == world.tomorrow()
+    assert world.state().result == 'unchanged'
+    assert not world.net.calls
+
+
+def test_claim_failure_or_date_change_before_discovery_does_not_reach_source(world, monkeypatch):
+    def no_space(*args):
+        raise OSError('synthetic write failure')
+
+    with monkeypatch.context() as failure:
+        failure.setattr(releases, '_write_state', no_space)
+        with pytest.raises(OSError, match='synthetic write failure'):
+            world.poll()
+    assert world.state().used_date == '2026-12-01'
+    assert not world.net.calls
+    now = world.clock.now
+    snapshots = iter([now, now + releases.DAY])
+    releases.poll(world.runtime, world.pin, clock=lambda: next(snapshots))
+    assert (world.state().used_date, world.state().error) == ('2026-12-02', releases.Reason.INTERRUPTED)
+    assert not world.net.calls
+    world.poll()
+    assert not world.net.calls
+
+
+def test_missed_dates_show_one_alert_and_clear_after_the_next_look(world):
+    world.net.set(LATEST, b'9.8.6')
+    world.poll()
+    world.clock.now = datetime(2026, 12, 4, 23, 59, 59, tzinfo=UTC)
+    assert not releases.status(world.ship)[0]
+    world.clock.now += timedelta(seconds=1)
+    (alert,), notices = releases.status(world.ship)
+    assert not notices and alert == (
+        'claude release discovery: at active · used 2026-12-02 · '
+        'next 2026-12-05 16:00 UTC · no look recorded on two dates'
+    )
+    assert releases.status(world.ship) == ([alert], [])
+    assert len(world.net.calls) == 1
+    world.ship.release_sources = ()
+    assert releases.status(world.ship) == ([], [])
+    world.ship.release_sources = ('claude',)
+    world.clock.now += timedelta(hours=20)
+    world.poll()
+    assert not releases.status(world.ship)[0]
+    assert len(world.net.calls) == 2
+
+
 def test_duplicate_manifest_reuses_inode_and_changed_digest_has_its_own_path(world):
     world.poll()
     first = world.runtime.parent / world.state().pending['path']
     inode = first.stat().st_ino
-    world.advance(releases.HOUR)
+    world.advance()
     world.net.calls.clear()
     world.poll()
     assert world.state().result == 'duplicate'
@@ -252,7 +433,7 @@ def test_duplicate_manifest_reuses_inode_and_changed_digest_has_its_own_path(wor
     changed = b'different publisher-signed bytes at the same version\n'
     world.net.manifest(artifact=changed)
     world.net.set(BINARY, changed)
-    world.advance(releases.HOUR)
+    world.advance()
     world.poll()
     second = world.runtime.parent / world.state().pending['path']
     assert world.state().result == 'staged'
@@ -289,24 +470,30 @@ sha256 = "{world.pin.sha256}"
         assert cli.main(['--json', *status, '--line']) == 0
         facts = json.loads(capsys.readouterr().out)
         assert facts['release_failures'] == []
-        assert facts['release_notices'] == ([expected] if expected else [])
+        notice, = facts['release_notices']
+        assert f'used {world.clock.now.date()}' in notice
+        assert f'next {world.tomorrow():%Y-%m-%d %H:%M} UTC' in notice
+        if expected:
+            assert expected in notice
+        else:
+            assert 'at active' in notice or 'at or below active' in notice
         assert (state_path.read_bytes(), state_path.stat().st_ino, state_path.stat().st_mtime_ns) == before
 
     world.net.set(LATEST, latest.encode() + b'\n', ETag='"current"')
-    assert world.poll() == releases.HOUR
+    assert world.poll() == world.tomorrow()
     state = world.state()
     assert (state.result, state.error, state.failures, state.pending) == (result, None, 0, None)
     check_status(note)
-    assert world.poll() == releases.HOUR
+    assert world.poll() == world.tomorrow()
     check_status(note)
 
     # Previous releases stored this outcome under one result name for both cases.
     old_state = json.loads(state_path.read_bytes()) | {'result': 'at-or-below-active'}
     state_path.write_text(json.dumps(old_state))
     check_status(note)
-    world.advance(releases.HOUR)
+    world.advance()
     world.net.set(LATEST, status=304)
-    assert world.poll() == releases.HOUR
+    assert world.poll() == world.tomorrow()
     assert world.net.calls == [(LATEST, {}, 256), (LATEST, {'If-None-Match': '"current"'}, 256)]
     state = world.state()
     assert (state.result, state.error, state.failures, state.pending) == (result, None, 0, None)
@@ -314,7 +501,13 @@ sha256 = "{world.pin.sha256}"
     assert not list(world.programs.iterdir())
 
     if note:
-        world.advance(releases.HOUR)
+        world.advance()
+        world.net.set(LATEST, status=503)
+        world.poll()
+        assert world.state().version == latest
+        (hold,), notices = releases.status(world.ship)
+        assert not notices and 'held' in hold and 'publisher rollback' not in hold
+        world.advance()
         world.net.set(LATEST, b'9.8.6\n')
         world.poll()
         check_status(None)
@@ -423,11 +616,11 @@ def test_interrupted_transfer_leaves_no_public_file_and_recovers(world, monkeypa
     assert world.state().pending is None
 
     monkeypatch.setattr(releases.Fetch, '_get', original)
-    assert world.poll() == releases.HOUR
+    assert world.poll() == world.tomorrow()
     assert not scratch.exists()
     assert world.state().result == 'held' and world.state().error == releases.Reason.INTERRUPTED
     assert not world.net.calls
-    world.advance(releases.HOUR)
+    world.advance()
     world.poll()
     assert world.state().result == 'staged'
 
@@ -453,7 +646,7 @@ def test_interruption_after_rename_reuses_verified_candidate(world, monkeypatch)
     assert executable.read_bytes() == ARTIFACT
 
     monkeypatch.setattr(releases, '_publish', publish)
-    world.advance(releases.HOUR)
+    world.advance()
     world.poll()
     assert world.state().result == 'duplicate'
     assert executable.stat().st_ino == inode
@@ -467,36 +660,31 @@ def test_missing_candidate_recovers_on_304(world):
     file.unlink()
     file.parent.rmdir()
 
-    world.advance(releases.HOUR)
+    world.advance()
     world.net.set(LATEST, status=304)
     world.poll()
     assert world.state().result == 'staged'
     assert file.read_bytes() == ARTIFACT
 
 
-def test_repeated_failure_is_visible_and_backs_off_across_restarts(world):
+def test_failure_is_recorded_and_waits_for_the_next_day_across_restarts(world):
     original = world.net.replies[LATEST]
     world.net.set(LATEST, status=503)
-    assert world.poll() == releases.HOUR
-    assert releases.status(world.ship) == ([], [])
-    world.advance(releases.HOUR)
-    assert world.poll() == 2 * releases.HOUR
+    assert world.poll() == world.tomorrow()
     alerts, notices = releases.status(world.ship)
     alert, = alerts
     assert not notices
     assert releases.Reason.HTTP in alert
     assert alert in Facts('ok', 0, 0, 0, release_failures=[alert]).line()
-    assert len(world.net.calls) == 2
-
-    world.clock.boot = 'boot-b'
-    world.clock.monotonic = 3
-    world.advance(releases.HOUR)
-    assert world.poll() == releases.HOUR
-    assert len(world.net.calls) == 2
-    world.advance(releases.HOUR)
+    world.clock.now += timedelta(hours=1)
+    assert world.poll() == world.tomorrow()
+    assert len(world.net.calls) == 1
+    world.clock.now = world.tomorrow()
     world.net.replies[LATEST] = original
-    assert world.poll() == releases.HOUR
-    assert releases.status(world.ship) == ([], [])
+    assert world.poll() == world.tomorrow()
+    alerts, notices = releases.status(world.ship)
+    assert not alerts
+    assert 'staged' in notices[0]
 
 
 def test_redirects_stay_on_allowed_https_origin(world):
@@ -539,13 +727,19 @@ def test_service_staging_is_opt_in_and_a_pending_fetch_does_not_wait_on_tick(tmp
     def poll(runtime, pin):
         started.set()
         release.wait()
-        return releases.HOUR
+        return releases._clock() + releases.DAY
 
     monkeypatch.setattr(releases, 'poll', poll)
     service = SimpleNamespace(ship=SimpleNamespace(runtime=tmp_path, release_sources=(), program_pins={}))
     Service.stage_program_releases(service)
     assert service.release_schedule.worker is None
     service.ship.release_sources = ('claude',)
+    service.ship.tended_by = 'synthetic-tender'
+    Service.stage_program_releases(service)
+    assert service.release_schedule.worker is None
+    assert not started.is_set()
+    assert releases.status(service.ship) == (['claude release discovery held (this ship is tended)'], [])
+    service.ship.tended_by = None
     try:
         Service.stage_program_releases(service)
         assert started.wait(10)
