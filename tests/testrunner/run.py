@@ -193,44 +193,56 @@ class Runner:
             self.timed_out = True
             raise Stop(self.limit)
 
-    def stop_group(self, process):
+    # A step's leader is held by a handle and never collected until its session's sweep has ended: while it is
+    # uncollected its number, and so its session's, is no other process's. Every member is signalled through its own
+    # handle, read again in that session once held. If the leader is no longer this run's uncollected child, nothing is
+    # signalled: what is left is reported and the run is kept.
+
+    @staticmethod
+    def ended(process, handle) -> bool:
+        """Whether the step's leader has exited, without collecting it. Raises Refused once it is no longer held."""
+        try:
+            return os.waitid(os.P_PIDFD, handle, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        except ChildProcessError:
+            raise Refused('a step\'s leader was collected elsewhere: its session is unproved; held, nothing signalled') from None
+
+    def signal_session(self, process, handle, number) -> int:
+        """Signal every member of the step's own session by its handle; how many there were."""
+        self.ended(process, handle)  # still held, uncollected: the session's number is still this step's
+        held = procs.held_members(process.pid)
+        try:
+            for each in held.values():
+                procs.send(each, number)
+        finally:
+            for each in held.values():
+                os.close(each)
+        return len(held)
+
+    def stop_group(self, process, handle):
         """Wait for the whole step session, even when its shell has already exited."""
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
-            groups = procs.session_groups(process.pid)
-            if not groups:
-                process.poll()
+            if not self.signal_session(process, handle, number):
                 return
-            for pgid in groups:
-                try:
-                    os.killpg(pgid, number)
-                except ProcessLookupError:
-                    pass
             deadline = time.monotonic() + GRACE
-            while procs.session_groups(process.pid) and time.monotonic() < deadline:
-                process.poll()  # reap the shell without confusing its exit with the session ending
+            while procs.session_members(process.pid) and time.monotonic() < deadline:
                 time.sleep(.05)
-        if procs.session_groups(process.pid):
+        if procs.session_members(process.pid):
             raise Refused('stopped step still has live session members; retained for recovery')
-        process.poll()
 
-    def sweep(self, pgid: int) -> int:
-        """Members left in a finished step's own group: ours by construction (its session, this boot, the run
-        lock held); terminated, then killed. Returns how many there were."""
-        groups = procs.session_groups(pgid)
-        left = [pid for group in groups for pid in procs.group_members(group)]
+    def sweep(self, process, handle) -> int:
+        """Members left in a finished step's own session: ours by its held, uncollected leader (its session, this boot,
+        the run lock held); terminated, then killed. Returns how many there were."""
+        left = len(procs.session_members(process.pid))
         if left:
             for number in (signal.SIGTERM, signal.SIGKILL):
-                for group in procs.session_groups(pgid):
-                    try:
-                        os.killpg(group, number)
-                    except ProcessLookupError:
-                        pass
-                deadline = time.monotonic() + 5
-                while procs.session_groups(pgid) and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                if not procs.session_groups(pgid):
+                if not self.signal_session(process, handle, number):
                     break
-        return len(left)
+                deadline = time.monotonic() + 5
+                while procs.session_members(process.pid) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                if not procs.session_members(process.pid):
+                    break
+        return left
 
     def execute(self, argv, *, env, cwd, title, jailed=False):
         """One step in its own session, its output appended to the console, the run lock inherited."""
@@ -243,21 +255,29 @@ class Runner:
                                    pass_fds=(self.lock,),
                                    preexec_fn=partial(resources.apply_memory, self.args.memory_mib)
                                    if title == 'pytest' else None)
+        handle = os.pidfd_open(process.pid)  # this run's own child, not yet collected: the very process
         try:
             self.state.setdefault('groups', []).append([process.pid, procs.start_time(process.pid)])
             write_json(self.scratch_fd, 'state.json', self.state)
             clean.record(self.root, self.run, self.state)
-            while process.poll() is None:
+            while not self.ended(process, handle):  # never Popen's poll: it would collect the leader
                 self.check()
                 time.sleep(0.2)
         except (Stop, Refused):
-            self.stop_group(process)
+            self.stop_group(process, handle)
             raise
         finally:
-            self.last_exit = process.returncode
-            self.survivors += self.sweep(process.pid)
-            self.console.write(f'## {title}: exit {process.returncode}\n')
-            self.console.flush()
+            try:
+                self.survivors += self.sweep(process, handle)
+            finally:
+                try:
+                    if self.ended(process, handle):
+                        process.wait()  # collected only now, after its session's sweep
+                finally:
+                    os.close(handle)
+                    self.last_exit = process.returncode
+                    self.console.write(f'## {title}: exit {process.returncode}\n')
+                    self.console.flush()
         return process.returncode
 
     # -- the run --------------------------------------------------------------------------------------------

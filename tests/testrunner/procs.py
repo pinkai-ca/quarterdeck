@@ -138,3 +138,118 @@ def end_tree(pid: int, start: str, *, rounds: int = 20, pause: float = 0.05) -> 
                         pass
         time.sleep(pause)
     return alive(known)
+
+
+# -- by handle: a pidfd held on the exact process, never a number alone ------------------------------------------------
+
+def hold(pid: int, start: str) -> int | None:
+    """A handle (pidfd) on this exact process: opened, then its start read again, so a number given to another process
+    since is never held. None when it is gone, has exited, or is now another process. The caller closes it."""
+    try:
+        handle = os.pidfd_open(pid)
+    except OSError:
+        return None
+    fields = stat_fields(pid)
+    if not fields or len(fields) <= 19 or fields[19] != start or fields[0] in EXITED:
+        os.close(handle)
+        return None
+    return handle
+
+
+def exited(handle: int) -> bool:
+    """Whether the held process has exited: its handle reads ready then, whether or not it was collected."""
+    import select
+    return bool(select.select([handle], [], [], 0)[0])
+
+
+def send(handle: int, number: int) -> None:
+    import signal
+    try:
+        signal.pidfd_send_signal(handle, number)
+    except ProcessLookupError:
+        pass
+
+
+def held_tree(pid: int, handle: int) -> dict[int, int]:
+    """The held process and every descendant, each by its own handle, root first. A child is held only when, read after
+    its handle is open, its parent is still the held parent, and that parent has not exited since (so its number was not
+    given to another). Never a tree by parent numbers alone."""
+    held, stack = {pid: handle}, [pid]
+    while stack:
+        parent = stack.pop()
+        rows = {}
+        for found in _ours():
+            fields = stat_fields(found)
+            if fields and len(fields) > 19 and fields[0] not in EXITED and fields[1] == str(parent) and found not in held:
+                rows[found] = fields[19]
+        for child, start in rows.items():
+            child_handle = hold(child, start)
+            if child_handle is None:
+                continue
+            fields = stat_fields(child)
+            if not fields or len(fields) <= 1 or fields[1] != str(parent) or exited(held[parent]):
+                os.close(child_handle)
+                continue
+            held[child] = child_handle
+            stack.append(child)
+    return held
+
+
+def end_held(pid: int, handle: int, *, grace: float, pause: float = 0.05) -> tuple[list[int], bool]:
+    """End a held process and its descendants. The tree is held by handle while the process still runs; then SIGTERM to
+    it and its grace; then, if it still runs, it is stopped and its tree held again; then every held process still
+    running is killed. Returns the held pids that still run, and whether any had to be killed; every handle is closed."""
+    import signal
+    import time
+    held = held_tree(pid, handle)
+    try:
+        send(handle, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while not exited(handle) and time.monotonic() < deadline:
+            time.sleep(pause)
+        if not exited(handle):
+            send(handle, signal.SIGSTOP)  # it starts and collects nothing while its tree is held again
+            for found, each in held_tree(pid, handle).items():
+                if found in held:
+                    if each != handle:
+                        os.close(each)
+                else:
+                    held[found] = each
+        killed = False
+        for each in held.values():
+            if not exited(each):
+                send(each, signal.SIGKILL)
+                killed = True
+        deadline = time.monotonic() + 5
+        while any(not exited(each) for each in held.values()) and time.monotonic() < deadline:
+            time.sleep(pause)
+        return sorted(found for found, each in held.items() if not exited(each)), killed
+    finally:
+        for each in held.values():
+            os.close(each)
+
+
+def session_members(sid: int) -> dict[int, str]:
+    """This user's live processes in the session ``sid``, by pid and start."""
+    members = {}
+    for pid in _ours():
+        fields = stat_fields(pid)
+        if fields and len(fields) > 19 and fields[0] not in EXITED and fields[3] == str(sid):
+            members[pid] = fields[19]
+    return members
+
+
+def held_members(sid: int) -> dict[int, int]:
+    """Members of the session ``sid`` held by handle, each read again after its handle is open: still in that session.
+    Only for a session whose leader the caller holds uncollected, so the number is still that session's."""
+    held = {}
+    for pid, start in session_members(sid).items():
+        handle = hold(pid, start)
+        if handle is None:
+            continue
+        fields = stat_fields(pid)
+        if not fields or len(fields) <= 3 or fields[3] != str(sid):
+            os.close(handle)
+            continue
+        held[pid] = handle
+    return held

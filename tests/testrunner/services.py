@@ -9,9 +9,11 @@ So the run gives every test the folder ``results/<run>/services``, and servicect
 starts: its ship, its runtime, its pid and start, its scope, and the interpreter and package that started it. At the
 run's end, and at any retirement, every service recorded there, and every process of this user's whose command line
 runs a ship in the run's own scratch (``--ship <folder> service``, for one a test started with that variable cleared),
-is stopped before anything is deleted: first by the ship's own code while the ship exists (servicectl.stop, through
-the interpreter and package that started it), then by pid and start, with its whole tree. A service that still runs
-then holds the cleanup: nothing is removed and the outcome is never ``complete``.
+is stopped before anything is deleted, and only when its own command line, read again once it is held by a handle,
+runs a ship in the run's scratch (the very ship a record names). Nothing named by a record runs: no interpreter, package
+or stop of the ship's own. It gets SIGTERM and its grace, then it and its descendants, each held by its own handle, are
+killed; never a tree by parent numbers. A service that is not proved is never signalled and holds the cleanup, as one
+that still runs does: nothing is removed and the outcome is never ``complete``.
 
 The tmux servers the run's tests left are ended there too, after the services: every server of this user whose own
 environment puts TMPDIR in the run's scratch, through its own socket only (see ``end_server``).
@@ -26,9 +28,7 @@ import subprocess
 from . import procs
 
 RECORD_ENV = 'TESTRUN_SERVICE_RECORDS'
-STOP_SECONDS = 60  # the ship's own stop: its ordinary grace, then its kill, as servicectl.stop waits
-OWN_STOP = ('import sys\nfrom pathlib import Path\nfrom quarterdeck import servicectl\n'
-            'print(servicectl.stop(Path(sys.argv[1])))\n')
+STOP_SECONDS = 5  # a leftover service's grace after SIGTERM before it and its tree are killed: within the run's finalization
 
 
 def records(folder: Path) -> list[dict]:
@@ -89,19 +89,16 @@ def running_in(scratch: Path) -> list[dict]:
     return found
 
 
-def _own_stop(service: dict) -> str | None:
-    """The ship's own stop, by the interpreter and package that started the service, while the ship still exists."""
-    runtime, python, package = service.get('runtime'), service.get('python'), service.get('package')
-    if not (runtime and python and package) or not Path(service.get('ship', '')).exists():
-        return None
-    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': os.environ.get('HOME', '/'),
-           'PYTHONPATH': package, 'QD_SHIP': service.get('ship', '')}
+def proved(service: dict, scratch: Path) -> bool:
+    """Whether the process a service names runs, by its own command line now, a ship in the run's scratch: the very
+    ship its record names. Read from the process, never from the record alone."""
     try:
-        done = subprocess.run([python, '-c', OWN_STOP, runtime], env=env, capture_output=True, text=True,
-                              timeout=STOP_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return f'its own stop did not finish: {type(error).__name__}'
-    return (done.stdout.strip() or done.stderr.strip()[-200:] or f'exit {done.returncode}')[:200]
+        raw = Path(f"/proc/{service['pid']}/cmdline").read_bytes()
+    except (OSError, KeyError, TypeError):
+        return False
+    ship = _ship_of([part.decode(errors='replace') for part in raw.split(b'\0')[:-1]])
+    return (ship is not None and inside(ship, scratch) and isinstance(service.get('ship'), str)
+            and os.path.realpath(ship) == os.path.realpath(service['ship']))
 
 
 # -- the tmux servers a run's tests start ---------------------------------------------------------------------------
@@ -258,10 +255,20 @@ def stop(folder: Path | None, scratch: Path) -> dict:
             held = True
             entries.append({**entry, 'outcome': 'held', 'reason': "its ship lies outside the run's scratch; left running"})
             continue
-        entry['own_stop'] = _own_stop(service)
-        left = procs.alive({pid: start})
-        if left:
-            left = procs.end_tree(pid, start)
+        handle = procs.hold(pid, start) if proved(service, scratch) else None
+        if handle is not None and not proved(service, scratch):  # read again once held: the very process
+            os.close(handle)
+            handle = None
+        if handle is None:
+            if not procs.alive({pid: start}):
+                entries.append({**entry, 'outcome': 'ended'})
+                continue
+            held = True
+            entries.append({**entry, 'outcome': 'held', 'reason': "its process is not proved to be this run's service; "
+                                                                  "left running"})
+            continue
+        left, killed = procs.end_held(pid, handle, grace=STOP_SECONDS)
+        if killed:
             entry['killed'] = True
         if left:
             held = True
