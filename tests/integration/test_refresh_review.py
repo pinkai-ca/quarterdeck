@@ -79,7 +79,7 @@ def test_the_opening_mark_keeps_the_warning_through_a_later_start(ship, tmux, mo
     case = Case(ship, tmux, monkeypatch)
     data = cut_short(case, monkeypatch, 'just after the new window opens')
     assert data['window'] == 'opening'
-    case.now().up()  # a person's later start: a new launch on file, up, beside the window no record names
+    case.now().up(resume=False)  # a person's later start: a new launch on file, up, beside the window no record names
     assert case.now().is_up
     assert [line['outcome'] for line in next_service(case)] == ['kept']
     assert shown_lines(case, 'worker-1') == [RI.CUT_SHORT_MAYBE_NEW.format(seat='worker-1')]
@@ -89,7 +89,7 @@ def test_without_the_mark_a_later_start_proves_the_act_over(ship, tmux, monkeypa
     case = Case(ship, tmux, monkeypatch)
     data = cut_short(case, monkeypatch, 'after the stop, before the record pin goes')
     assert 'window' not in data, 'cut before its window: no mark'
-    case.now().up()
+    case.now().up(resume=False)  # a later fresh start: this stand-in has no conversation to resume
     assert [line['outcome'] for line in next_service(case)] == ['cleared']
     assert every_line(case) == []
 
