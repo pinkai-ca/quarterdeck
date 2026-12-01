@@ -507,20 +507,33 @@ def pending(runtime, name=None):
     return rows
 
 
+def _refresh_row(row):
+    """A refresh request's row: its true state, no cancel command and no next step. Taken is proved by its claim."""
+    head = f'{row["seat"] or "unknown seat"}: request {row["id"]} refresh since {row["since"] or "unknown"}'
+    if row['claimed'] is True:
+        return f'{head}; taken by the service; no result yet'
+    if row['claimed'] is False:
+        return f'{head}; not taken yet; a refresh not taken within 8 s is refused, never applied later'
+    return f'{head}; whether the service has taken it is not known'
+
+
 def describe(row, *, cancel=True):
     """A queued request's row, optionally with a separate exact-id command."""
+    if row.get('kind') == 'refresh':
+        return _refresh_row(row)
     claim = ('; owned control awaiting confirmation' if row.get('continuation') else
              '; outcome unknown, already claimed' if row['claimed'] is True else
              '; claim state unknown' if row['claimed'] is None else '')
     target = row['seat'] or 'unknown seat'
-    # A refresh request offers no cancel: none is shown for it.
-    hint = cancel_hint(row) if cancel and row.get('kind') != 'refresh' else None
+    hint = cancel_hint(row) if cancel else None
     cancel = f'\n  cancel: {hint}' if hint else ''
     return (f'{target}: request {row["id"]} {row["kind"]} since {row["since"] or "unknown"}; '
             f'waiting: {row["reason"]}{claim}{cancel}')
 
 
 def headline(row):
+    if row.get('kind') == 'refresh':
+        return _refresh_row(row)
     return f'{row["seat"] or "unknown seat"} {row["kind"]} request waits: {row["reason"]}'
 
 

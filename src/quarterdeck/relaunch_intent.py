@@ -67,9 +67,10 @@ CUT_SHORT_RUNS = ('{seat}: its fresh start was cut short before its program was 
                   'its state before anything else is done to it')
 CUT_SHORT_ENDED = ('{seat}: its fresh start was cut short after its program was ended; check its state before it is '
                    'started again: a plain qd up or qd restart may bring back its old conversation')
-CUT_SHORT_MAYBE_NEW = ('{seat}: its fresh start was cut short after its program was ended; a new program may have '
-                       'started without being recorded; check its state before it is started again: a plain qd up may '
-                       'start a second program beside it')
+CUT_SHORT_MAYBE_NEW = ('{seat}: its fresh start was cut short after its program was ended; a new program may be '
+                       'running in a window that no record names; check its state before anything is started: qd up, '
+                       'qd up --fresh, qd restart or qd fresh may start a second program beside it, and qd down leaves '
+                       'it running')
 CUT_SHORT_NEW_DOWN = ('{seat}: its fresh start was cut short after its program was ended; its new program is not '
                       'running; check its state before it is started again')
 AUTOMATIC_OUTCOME_UNKNOWN = 'automatic transition outcome unknown'

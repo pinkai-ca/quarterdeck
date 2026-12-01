@@ -26,7 +26,9 @@ POST_LIMIT = 30.0  # one deadline from the act's start, its checks' time include
 LOSSES = ('input still waiting in its window (keyboard, phone or a published page), a draft in its box, its own '
           'unfinished background work and its inbox watch, and the thread of the old conversation')
 STATES = ('none open', 'finished')
-OFFICE = ('Public release', 'Message sent in his name', 'Change on one of his accounts', 'File handed to a door')
+OFFICE = ('Public release', "Message sent in the operator's name", "Change on one of the operator's accounts",
+          'File handed to a door')
+NOT_READY = 'Not ready: protected work open'  # the one-line report that posts no handoff: it closes the request
 HANDOFF = re.compile(r'Handoff: (ord-[A-Za-z0-9-]+)')
 HANDED = re.compile(r'Handed on: (ord-[A-Za-z0-9-]+) to ([a-z0-9][a-z0-9-]*)')
 # Delivery results that leave a message where the new conversation has it once: delivered and watch are in the old
@@ -153,12 +155,18 @@ def status(ship, seat_of) -> list[str]:
                 lines.append(f"{name} fresh start on request {data['order']} ({given}) failed: "
                              f"{data.get('state', 'its state is unknown')}")
             elif post.now() - datetime.fromisoformat(data['at']) > timedelta(minutes=2):
-                lines.append(f"{name} fresh start on handoff {data['handoff']} ({given}) unsettled since {since}: the "
-                             f"service stopped during it; read qd watch {name}")
+                lines.append(f"{name} fresh start on handoff {data['handoff']} ({given}) unsettled since {since}: no "
+                             f"result is recorded; the service may have stopped during it; read qd watch {name} before "
+                             "any other step")
             else:
                 lines.append(f"{name} starting fresh on handoff {data['handoff']} ({given}); may lose {LOSSES}")
         except Exception:
-            lines.append(f"a fresh start record {data.get('order')} cannot be shown; read it before any refresh")
+            order = data.get('order')
+            named = (isinstance(order, str) and re.fullmatch(r'[A-Za-z0-9._-]+', order)
+                     and (folder(ship.runtime) / f'{order}.json').is_file())
+            lines.append(f"a fresh start record {order} could not be shown (a fault in qd); "
+                         + (f"read runtime/post/refresh/{order}.json before any refresh" if named
+                            else "read it before any refresh"))
     return lines
 
 
@@ -167,17 +175,27 @@ def request_text(person: bool) -> str:
     lines = ([f'{kind}: none open | finished' for kind in OFFICE] if person else
              ['Protected work: none open | finished',
               "Handed on: none (or one line 'Handed on: ORDER to SEAT' for each order another seat acknowledged)"])
-    return ('You will be started fresh, on a new conversation, after you answer this. Do both steps below in this '
-            'same turn, as its last work, and start nothing else. 1. Post your handoff as an open order to yourself, replying to this '
-            'order: what you have in hand and the next steps. Put nothing private in it: no private message, page '
-            'comment, draft, account detail or secret. 2. Then report on this order to ship with exactly these lines, '
-            'choosing one value in each:\nHandoff: <the id of the order you just posted>\n' + '\n'.join(lines) +
-            '\n3. End your turn. A later turn makes this handoff stale.')
+    protected = ("If any of the four kinds of work below is open and you cannot finish it in this turn, post no "
+                 f"handoff: report on this order with --to ship in the one line '{NOT_READY}', and end your turn."
+                 if person else
+                 "If protected work of yours is open and you can neither finish it nor hand it on in this turn, post "
+                 f"no handoff: report on this order with --to ship in the one line '{NOT_READY}', and end your turn.")
+    end = ('3. End your turn as always, with your inbox watch armed: it does not print this handoff. A later turn '
+           'makes this handoff stale.' if person else '3. End your turn. A later turn makes this handoff stale.')
+    return ('You are to be started fresh, on a new conversation, once you have answered this and every check has '
+            'passed. Do the three steps below in this same turn, as its last work, and start nothing else. First close '
+            'any older handoff of yours with a report to ship, never to yourself: a message to yourself starts a new '
+            f'turn. {protected} 1. Post your handoff as an open order to yourself, replying to this order: what you '
+            'have in hand and the next steps. Put nothing private in it: no private message, page comment, draft, '
+            'account detail or secret. 2. Then report on this order with --to ship with exactly these lines, choosing '
+            'one value in each:\nHandoff: <the id of the order you just posted>\n' + '\n'.join(lines) + '\n' + end)
 
 
 def _statement(report, person: bool, ship, store, seat):
     """The handoff id and why the statement does not count, or None. The ship's own records decide."""
     lines = report.body.strip().split('\n')
+    if report.body.strip() == NOT_READY:
+        return None, 'its report says that protected work is open, so it posted no handoff; a new request is needed'
     first = HANDOFF.fullmatch(lines[0].strip()) if lines else None
     if first is None:
         return None, 'its report does not begin with the Handoff line'
@@ -338,8 +356,8 @@ def act(service, data) -> str:
     began and failed, 'unknown:' that its result could not be saved; a start begins with started_line()."""
     name, order_id, why = data['seat'], data['order'], data.get('why')
     if not isinstance(why, str) or why not in REASONS:
-        return (f'refused: {name}: not started fresh on request {order_id}: it names no reason given, compactions or '
-                'plan-spent; nothing was ended')
+        return (f'refused: {name}: not started fresh on request {order_id}: no reason was given with it (compactions '
+                'or plan-spent); nothing was ended')
     created = (getattr(service, 'request_metadata', None) or {}).get('created_at')
     try:
         age = (post.now() - datetime.fromisoformat(created)).total_seconds()
@@ -426,20 +444,33 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
                    at=post.now().isoformat(), launch=launch, why=reason)
         _save(service.runtime, use)  # one use, saved before the notice and the stop
     except Exception as error:
-        return f'refused: {name}: not started fresh on request {order_id}: its use could not be saved ({error}); nothing was ended'
+        return (f'refused: {name}: not started fresh on request {order_id}: the record of this fresh start could not '
+                f'be saved ({error}); nothing was ended')
+    # From here a use of this request is saved: no later act can use the request or its handoff again.
+    used_up = f'request {order_id} cannot be used again'
+    earlier_steps = 'Earlier steps of this act may already have taken effect.'
 
-    def not_started(why):
+    def settled(why):
+        """Record the refusal; the words that say so when it could not be recorded, or ''."""
         try:
             _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
-        finally:
-            _tell(store, desk, f'{name} was NOT started fresh on request {order_id} ({given}): {why}. Nothing was ended.')
-        return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+            return ''
+        except Exception as error:
+            return f'Its refusal could not be recorded ({error}), so its record still reads as starting.'
+
+    def not_started(why, *, earlier=False):
+        extra = ' '.join(filter(None, [earlier_steps if earlier else '', settled(why)]))
+        _tell(store, desk, f'{name} was NOT started fresh on request {order_id} ({given}): {why}. Nothing was ended. '
+                           f'Request {order_id} cannot be used again.' + (f' {extra}' if extra else ''))
+        return (f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended; {used_up}'
+                + (f'. {extra}' if extra else ''))
     try:
         store.new('report', post.SHIP, desk, f'{name} starts fresh now on request {order_id}, on its handoff '
-                  f'{handoff.id} ({given}). It may lose {LOSSES}.')
+                  f'{handoff.id} ({given}). It may lose {LOSSES}. The old conversation stays in its record.')
     except Exception as error:
-        _save(service.runtime, {**use, 'phase': 'refused', 'state': 'the notice could not be posted'})
-        return f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended'
+        unsaved = settled('the notice could not be posted')
+        return (f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended; '
+                f'{used_up}' + (f'. {unsaved}' if unsaved else ''))
     try:
         _, why = check(service, seat, order_id, store, own=order_id)  # again, as late as it can be
     except Exception as error:
@@ -453,7 +484,9 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
         with relaunch_intent.section(service, seat, 'refresh', resume=False):
             proof = seat._fresh()
     except TransitionBusy as error:  # its post was busy for the whole wait before anything was ended
-        return not_started(f'its post was busy, so nothing was ended ({error})')
+        from .seat import BUSY_WORDS
+        detail = '' if str(error) == BUSY_WORDS.format(seat=name) else f' ({error})'  # never the busy words twice
+        return not_started(f'its post was busy for the whole wait{detail}', earlier=True)
     except Exception as error:
         try:  # the old launch still running proves that nothing was ended
             old = seat.launched()
@@ -462,7 +495,7 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
         except Exception:
             intact = False
         if intact:
-            return not_started(f'its start was refused before the stop ({error})')
+            return not_started(f'its start was refused before the stop ({error})', earlier=True)
         state = _state(seat, store, handoff)
         with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
             _tell(store, desk, f'{name}: its fresh start on request {order_id} ({given}) failed: {error}. {state}')
@@ -474,7 +507,7 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
         return f'failed: {name}: its fresh start on request {order_id} failed after it began: {error}. {state}'
     finally:
         seat.bound_handoff = None
-    first = (proof or '').splitlines()[0] if (proof or '').strip() else 'its new conversation runs'
+    first = (proof or '').splitlines()[0] if (proof or '').strip() else 'the start gave no proof line'
     try:
         _save(service.runtime, {**use, 'phase': 'done'})
     except Exception:
@@ -486,14 +519,21 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
 
 def _state(seat, store, handoff) -> str:
     """The seat's state after a failed start, in words that never raise and name no unproved next step."""
+    from . import trusted_files
+    unknown = 'Its state cannot be read. Do not start it until its state has been checked.'
     try:
         launched, up = seat.launched(), seat.is_up
         if up and launched is not None:
             return f'A program runs in {launched.pane}. Read qd watch {seat.name} before any other step.'
+        if launched is None and not (seat.trusted / trusted_files.RECORD).exists():
+            # The new window opens only after the record pin goes (Seat._up): with neither a launch nor a pin, a
+            # program may run in a window no record names, so it is not proved down.
+            return unknown
         kept = ' Its handoff is still open.' if store.is_open(handoff) else ''
-        return f'It is down. Do not start it until its state has been checked.{kept}'
+        return ('It is down. Do not start it until its state has been checked: a plain qd up or qd restart may bring '
+                f'back its old conversation.{kept}')
     except Exception:
-        return 'Its state cannot be read. Do not start it until its state has been checked.'
+        return unknown
 
 
 def _tell(store, desk, text):

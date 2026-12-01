@@ -1,0 +1,313 @@
+"""Every user line of qd refresh as the desk approved it, whole, on each route that shows it, in each form and state,
+and nowhere else. The real act on the fake program, on a private tmux server; no service process is started."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+
+from quarterdeck import cli, handoff_refresh, post, request_queue, seat as seatmod, trusted_files
+from quarterdeck import service as svcmod
+from quarterdeck.harness.base import State, Turn
+from quarterdeck.ship import ShipError
+
+from .test_handoff_refresh import Case, case_seat, ship  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+GIVEN = 'reason given: two or more compactions'
+USED_UP = 'Earlier steps of this act may already have taken effect.'
+
+CREW_TEXT = (
+    "You are to be started fresh, on a new conversation, once you have answered this and every check has passed. Do "
+    "the three steps below in this same turn, as its last work, and start nothing else. First close any older handoff "
+    "of yours with a report to ship, never to yourself: a message to yourself starts a new turn. If protected work of "
+    "yours is open and you can neither finish it nor hand it on in this turn, post no handoff: report on this order "
+    "with --to ship in the one line 'Not ready: protected work open', and end your turn. 1. Post your handoff as an "
+    "open order to yourself, replying to this order: what you have in hand and the next steps. Put nothing private in "
+    "it: no private message, page comment, draft, account detail or secret. 2. Then report on this order with --to "
+    "ship with exactly these lines, choosing one value in each:\n"
+    "Handoff: <the id of the order you just posted>\n"
+    "Protected work: none open | finished\n"
+    "Handed on: none (or one line 'Handed on: ORDER to SEAT' for each order another seat acknowledged)\n"
+    "3. End your turn. A later turn makes this handoff stale.")
+PERSON_TEXT = (
+    "You are to be started fresh, on a new conversation, once you have answered this and every check has passed. Do "
+    "the three steps below in this same turn, as its last work, and start nothing else. First close any older handoff "
+    "of yours with a report to ship, never to yourself: a message to yourself starts a new turn. If any of the four "
+    "kinds of work below is open and you cannot finish it in this turn, post no handoff: report on this order with "
+    "--to ship in the one line 'Not ready: protected work open', and end your turn. 1. Post your handoff as an open "
+    "order to yourself, replying to this order: what you have in hand and the next steps. Put nothing private in it: "
+    "no private message, page comment, draft, account detail or secret. 2. Then report on this order with --to ship "
+    "with exactly these lines, choosing one value in each:\n"
+    "Handoff: <the id of the order you just posted>\n"
+    "Public release: none open | finished\n"
+    "Message sent in the operator's name: none open | finished\n"
+    "Change on one of the operator's accounts: none open | finished\n"
+    "File handed to a door: none open | finished\n"
+    "3. End your turn as always, with your inbox watch armed: it does not print this handoff. A later turn makes this "
+    "handoff stale.")
+
+
+def desk_notices(case):
+    return [m.body for m in post.Store(case.ship.runtime).all() if m.to == 'desk' and m.sender == post.SHIP]
+
+
+@pytest.mark.parametrize('person', [False, True])
+def test_the_request_text_is_exact_and_within_260_words(person):
+    text = handoff_refresh.request_text(person)
+    assert text == (PERSON_TEXT if person else CREW_TEXT)
+    assert len(text.split()) <= 260
+
+
+def test_the_request_text_is_refused_without_the_setting(ship, tmux, capsys):
+    with pytest.raises(ShipError) as refused:
+        cli.cmd_refresh(cli.argparse.Namespace(ship=str(ship.folder), seat='captain', order=None, why=None,
+                                               request_text=True))
+    assert str(refused.value) == ('captain: its declaration does not set refresh = true, so it takes no refresh '
+                                  'request; nothing was filed or ended')
+
+
+def test_the_cli_names_what_it_needs(ship, tmux, monkeypatch):
+    with pytest.raises(ShipError) as refused:
+        cli.cmd_refresh(cli.argparse.Namespace(ship=str(ship.folder), seat='worker-1', order=None, why=None,
+                                               request_text=False))
+    assert str(refused.value) == ("worker-1: qd refresh needs the request's id and the reason: qd refresh worker-1 "
+                                  "ORDER --why compactions|plan-spent; nothing was filed or ended")
+
+
+def test_a_request_without_a_reason_is_refused_in_its_words(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    said = handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': case.order.id})
+    assert said == (f'refused: worker-1: not started fresh on request {case.order.id}: no reason was given with it '
+                    '(compactions or plan-spent); nothing was ended')
+
+
+def renew(case):
+    """A new request, handoff and report, in the stand-in record's last turn: what a new request needs."""
+    order = case.store.new('order', 'operator', 'worker-1', handoff_refresh.request_text(False),
+                           subject=handoff_refresh.SUBJECT)
+    handoff = case.store.new('order', 'worker-1', 'worker-1', 'synthetic handoff: next steps', re=order.id)
+    report = case.store.new('report', 'worker-1', post.SHIP,
+                            f'Handoff: {handoff.id}\nProtected work: none open\nHanded on: none', re=order.id)
+    turn = Turn(index=2, started=order.at, ended=report.at + timedelta(milliseconds=50), input='synthetic', reply='',
+                model=None, tokens=None, timed=True)
+    case.state = State(**{**case.state.__dict__, 'completed_turns': (turn,), 'last_input_at': order.at})
+    case.order, case.handoff = order, handoff
+    case.service.request_metadata = {'created_at': post.now().isoformat()}
+
+
+def test_a_not_ready_report_closes_the_request_and_is_always_refused(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    order = case.store.new('order', 'operator', 'worker-1', handoff_refresh.request_text(False),
+                           subject=handoff_refresh.SUBJECT)
+    case.store.new('report', 'worker-1', post.SHIP, handoff_refresh.NOT_READY, re=order.id)
+    for _ in range(2):  # and again: always refused
+        case.service.request_metadata = {'created_at': post.now().isoformat()}
+        said = handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': order.id, 'why': 'compactions'})
+        assert said == (f'refused: worker-1: not started fresh on request {order.id}: its report says that protected '
+                        'work is open, so it posted no handoff; a new request is needed; nothing was ended')
+    assert not case.store.is_open(order), 'its report closed it'
+    assert [use for use in case.uses() if use['order'] == order.id] == [] and case.now().launched().pid == case.pid
+
+
+SAVED = ['the second check', 'the notice', 'a busy post', 'a busy post, other words', 'refused before the stop',
+         'a compaction made ready']
+
+
+def refuse_after_save(case, monkeypatch, how):
+    from quarterdeck.seat import BUSY_WORDS, TransitionBusy
+    if how == 'the second check':
+        real = handoff_refresh.check
+        monkeypatch.setattr(handoff_refresh, 'check', lambda *a, own=None, **k: (None, 'synthetic hold') if own
+                            else real(*a, **k))
+    elif how == 'the notice':
+        real_new = case.store.new
+
+        def failing(kind, sender, to, body, **fields):
+            if sender == post.SHIP and to == 'desk' and 'starts fresh now' in body:
+                raise OSError('synthetic: the post cannot be written')
+            return real_new(kind, sender, to, body, **fields)
+        monkeypatch.setattr(case.store, 'new', failing)
+    elif how == 'a busy post':
+        monkeypatch.setattr(handoff_refresh, '_disarm_unless_held', lambda seat: (_ for _ in ()).throw(
+            TransitionBusy(BUSY_WORDS.format(seat=seat.name))))
+    elif how == 'a busy post, other words':
+        monkeypatch.setattr(handoff_refresh, '_disarm_unless_held', lambda seat: (_ for _ in ()).throw(
+            TransitionBusy('synthetic busy detail')))
+    elif how == 'refused before the stop':
+        monkeypatch.setattr(seatmod.Seat, '_observe_selection', lambda *a, **k: (_ for _ in ()).throw(
+            ShipError('synthetic refusal')))
+    else:
+        monkeypatch.setattr(handoff_refresh, '_disarm_unless_held', lambda seat: 'a compaction fresh start of it is '
+                            'ready')
+
+
+EXPECTED = {
+    'the second check': ('synthetic hold', False),
+    'a busy post': ('its post was busy for the whole wait', True),
+    'a busy post, other words': ('its post was busy for the whole wait (synthetic busy detail)', True),
+    'refused before the stop': ('its start was refused before the stop (synthetic refusal)', True),
+    'a compaction made ready': ('it is held: a compaction fresh start of it is ready', False),
+}
+
+
+@pytest.mark.parametrize('how', SAVED)
+def test_each_refusal_after_the_use_is_saved_says_the_request_cannot_be_used_again(ship, tmux, monkeypatch, how):
+    case = Case(ship, tmux, monkeypatch)
+    first = case.order.id
+    refuse_after_save(case, monkeypatch, how)
+    said = case.act()
+    if how == 'the notice':
+        assert said == (f'refused: worker-1: the notice before its fresh start could not be posted (synthetic: the post '
+                        f'cannot be written); nothing was ended; request {first} cannot be used again')
+    else:
+        why, earlier = EXPECTED[how]
+        tail = f'. {USED_UP}' if earlier else ''
+        assert said == (f'refused: worker-1: not started fresh on request {first}: {why}; nothing was ended; request '
+                        f'{first} cannot be used again{tail}')
+        assert desk_notices(case)[-1] == (f'worker-1 was NOT started fresh on request {first} ({GIVEN}): {why}. Nothing '
+                                          f'was ended. Request {first} cannot be used again.'
+                                          + (f' {USED_UP}' if earlier else ''))
+        assert said.count('nothing was ended') == 1
+    assert case.uses()[0]['phase'] == 'refused' and case.now().launched().pid == case.pid
+    # The same request again: its first check refuses it as used, before anything arranged above is reached.
+    case.service.request_metadata = {'created_at': post.now().isoformat()}
+    again = handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': first, 'why': 'compactions'})
+    assert again.startswith('refused: ') and f'request {first} was already used' in again and 'cannot be used' not in again
+
+
+def test_a_refusal_that_cannot_be_recorded_says_so(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    refuse_after_save(case, monkeypatch, 'the second check')
+    real = handoff_refresh._save
+    monkeypatch.setattr(handoff_refresh, '_save', lambda runtime, data: (_ for _ in ()).throw(OSError('synthetic'))
+                        if data['phase'] == 'refused' else real(runtime, data))
+    said = case.act()
+    assert said == (f'refused: worker-1: not started fresh on request {case.order.id}: synthetic hold; nothing was '
+                    f'ended; request {case.order.id} cannot be used again. Its refusal could not be recorded '
+                    '(synthetic), so its record still reads as starting.')
+
+
+def test_a_new_request_after_a_saved_refusal_can_start_it(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    real = handoff_refresh.check  # the act's own check, before the refusal is arranged
+    refuse_after_save(case, monkeypatch, 'the second check')
+    assert case.act().startswith('refused: ')
+    monkeypatch.setattr(handoff_refresh, 'check', real)
+    renew(case)
+    assert case.act().splitlines()[0] == handoff_refresh.started_line('worker-1', case.order.id)
+
+
+def test_a_refusal_before_the_use_is_saved_never_says_it_cannot_be_used_again(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    case.state = State(**{**case.state.__dict__, 'turn_open': True})
+    said = case.act()
+    assert said.startswith('refused: ') and 'cannot be used again' not in said and USED_UP not in said
+    assert case.uses() == []
+
+
+def test_a_use_that_cannot_be_saved_names_its_record(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    monkeypatch.setattr(handoff_refresh, '_save', lambda runtime, data: (_ for _ in ()).throw(OSError('synthetic')))
+    assert case.act() == (f'refused: worker-1: not started fresh on request {case.order.id}: the record of this fresh '
+                          'start could not be saved (synthetic); nothing was ended')
+
+
+def test_the_notices_of_a_start_say_what_may_be_lost_and_where_the_old_conversation_stays(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    monkeypatch.setattr(seatmod.Seat, '_fresh', lambda self: '')  # a start that gives no proof line
+    case.act()
+    before, after = desk_notices(case)[-2:]
+    assert before == (f'worker-1 starts fresh now on request {case.order.id}, on its handoff {case.handoff.id} '
+                      f'({GIVEN}). It may lose {handoff_refresh.LOSSES}. The old conversation stays in its record.')
+    assert after == f'worker-1 started fresh on request {case.order.id} ({GIVEN}). the start gave no proof line'
+
+
+def failed_after_the_stop(case, monkeypatch, *, pinned):
+    if pinned:  # a seat whose conversation is pinned: no new window can have opened before the pin goes
+        (case.now().trusted / trusted_files.RECORD).write_text('synthetic-record.jsonl\n')
+    monkeypatch.setattr(seatmod.Seat, '_up', lambda self, *a, **k: (_ for _ in ()).throw(ShipError('synthetic')))
+    return case.act()
+
+
+DOWN = ('It is down. Do not start it until its state has been checked: a plain qd up or qd restart may bring back its '
+        'old conversation.')
+UNKNOWN = 'Its state cannot be read. Do not start it until its state has been checked.'
+
+
+@pytest.mark.parametrize('pinned', [True, False])
+def test_the_down_state_is_said_only_where_the_records_prove_it(ship, tmux, monkeypatch, pinned):
+    case = Case(ship, tmux, monkeypatch)
+    said = failed_after_the_stop(case, monkeypatch, pinned=pinned)
+    state = f'{DOWN} Its handoff is still open.' if pinned else UNKNOWN
+    assert said == (f'failed: worker-1: its fresh start on request {case.order.id} failed after it began: synthetic. '
+                    f'{state}')
+    assert desk_notices(case)[-1] == (f'worker-1: its fresh start on request {case.order.id} ({GIVEN}) failed: '
+                                      f'synthetic. {state}')
+    lines = handoff_refresh.status(ship, case_seat(ship, tmux))
+    assert f'worker-1 fresh start on request {case.order.id} ({GIVEN}) failed: {state}' in lines
+
+
+def test_an_unknown_result_says_its_state(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    real = handoff_refresh._save
+    monkeypatch.setattr(handoff_refresh, '_save', lambda runtime, data: (_ for _ in ()).throw(OSError('synthetic save'))
+                        if data['phase'] == 'failed' else real(runtime, data))
+    said = failed_after_the_stop(case, monkeypatch, pinned=True)
+    assert said == (f'unknown: worker-1: its fresh start on request {case.order.id} failed after it began (synthetic), '
+                    f'and that could not be saved, so its result is unknown. {DOWN} Its handoff is still open.')
+
+
+def test_an_unsettled_start_says_no_result_is_recorded(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    at = (post.now() - timedelta(minutes=5))
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-a',
+                                             handoff='ord-b', phase='starting', at=at.isoformat(), launch=None))
+    since = at.astimezone().strftime('%H:%M')
+    assert (f'worker-1 fresh start on handoff ord-b ({GIVEN}) unsettled since {since}: no result is recorded; the '
+            'service may have stopped during it; read qd watch worker-1 before any other step'
+            in handoff_refresh.status(ship, case_seat(ship, tmux)))
+
+
+def test_a_record_that_cannot_be_shown_names_its_file_only_where_it_is(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-a',
+                                             handoff='ord-b', phase='starting', at=post.now().isoformat(),
+                                             launch=None))
+    monkeypatch.setattr(handoff_refresh, 'REASONS', {})  # a fault in qd while it is shown
+    lines = handoff_refresh.status(ship, case_seat(ship, tmux))
+    assert ('a fresh start record ord-a could not be shown (a fault in qd); read runtime/post/refresh/ord-a.json before '
+            'any refresh') in lines
+    assert (handoff_refresh.folder(ship.runtime) / 'ord-a.json').is_file()
+
+
+def rows(ship, claimed):
+    path = request_queue.enqueue(ship.runtime, 'refresh', {'seat': 'worker-1', 'order': 'ord-x', 'why': 'compactions'},
+                                 name='120000-refresh-1')
+    [row] = [row for row in request_queue.pending(ship.runtime) if row['kind'] == 'refresh']
+    return {**row, 'claimed': claimed}, path
+
+
+@pytest.mark.parametrize('claimed, words', [
+    (False, 'not taken yet; a refresh not taken within 8 s is refused, never applied later'),
+    (True, 'taken by the service; no result yet'),
+    (None, 'whether the service has taken it is not known')])
+def test_a_refresh_request_row_says_its_true_state_and_no_command(ship, claimed, words):
+    row, _ = rows(ship, claimed)
+    expected = f'worker-1: request 120000-refresh-1 refresh since {row["since"] or "unknown"}; {words}'
+    assert request_queue.describe(row) == expected and request_queue.headline(row) == expected
+    assert 'qd ' not in expected
+
+
+def test_a_real_claim_reads_as_taken(ship):
+    _, path = rows(ship, None)
+    path.rename(path.with_suffix('.claimed'))
+    [row] = [row for row in request_queue.pending(ship.runtime) if row['kind'] == 'refresh']
+    assert row['claimed'] is True and request_queue.describe(row).endswith('taken by the service; no result yet')
+
+
+def test_other_kinds_rows_are_unchanged(ship):
+    request_queue.enqueue(ship.runtime, 'stop', {'seat': 'worker-1'}, name='120000-stop-1')
+    [row] = [row for row in request_queue.pending(ship.runtime) if row['kind'] == 'stop']
+    assert request_queue.describe(row).endswith('; cancel: qd restart worker-1 --cancel 120000-stop-1')

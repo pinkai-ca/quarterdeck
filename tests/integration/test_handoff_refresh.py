@@ -232,7 +232,8 @@ def test_a_start_that_fails_after_the_stop_says_its_state_and_is_never_retried(s
         cli.ShipError('synthetic launch refusal')))
     said = case.act()
     assert said.startswith('failed: worker-1: its fresh start on request ') and 'failed after it began' in said
-    assert said.endswith('It is down. Do not start it until its state has been checked. Its handoff is still open.')
+    # This stand-in never pinned a record, so nothing proves that no new window opened: its state is not known.
+    assert said.endswith('Its state cannot be read. Do not start it until its state has been checked.')
     [use] = case.uses()
     assert use['phase'] == 'failed' and case.store.is_open(case.handoff) and 'qd up' not in said
     assert any('worker-1 fresh start on request' in line for line in handoff_refresh.status(ship, case_seat(ship, tmux)))
@@ -271,15 +272,15 @@ def test_the_cli_time_out_words_promise_nothing(ship, tmux, monkeypatch, capsys)
     assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == 3
     out = capsys.readouterr().out
     assert out.strip() == ('qd stopped waiting for the service to decide about worker-1 (request 120000-refresh-9), so '
-                           'the result is unknown. The service may have started it fresh or refused it. Check its '
-                           'state before any other step.')
+                           'the result is unknown. The service may have started it fresh, may have refused it, or may '
+                           'still be at it. Read qd status before any other step.')
 
 
 @pytest.mark.parametrize('name', ['worker-1', 'desk'])
 def test_the_request_words_are_fixed_and_short(ship, tmux, capsys, name):
     assert cli.main(['refresh', name, '--request-text']) == 0
     text = capsys.readouterr().out
-    assert text.startswith(f'subject: {handoff_refresh.SUBJECT}\n') and len(text.split()) < 150
+    assert text.startswith(f'subject: {handoff_refresh.SUBJECT}\n') and len(text.split()) <= 260 + 4
     assert 'nothing private' in text
 
 

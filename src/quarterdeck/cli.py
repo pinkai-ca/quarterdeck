@@ -718,9 +718,12 @@ def cmd_refresh(args: argparse.Namespace) -> str:
     ship = load_ship(args)
     seat = seat_of(ship, args.seat)
     if args.request_text:
+        if not seat.spec.refresh:
+            raise ShipError(f'{seat.name}: its declaration does not set refresh = true, so it takes no refresh request; '
+                            'nothing was filed or ended')
         return f'subject: {handoff_refresh.SUBJECT}\n' + handoff_refresh.request_text(seat.session.human)
     if not args.order or args.why is None:
-        raise ShipError(f'{seat.name}: qd refresh names the request and the reason given: qd refresh {seat.name} ORDER '
+        raise ShipError(f"{seat.name}: qd refresh needs the request's id and the reason: qd refresh {seat.name} ORDER "
                         '--why compactions|plan-spent; nothing was filed or ended')
     if not service.alive(ship.runtime):
         raise ShipError(f'{seat.name} was not started fresh. The service must decide, and it is not running. '
@@ -738,7 +741,8 @@ def cmd_refresh(args: argparse.Namespace) -> str:
         args.exit_code = 3
         return (f'qd stopped waiting for the service to decide about {seat.name}'
                 + (f' (request {found.group(1)})' if found else '') + ', so the result is unknown. The service may '
-                'have started it fresh or refused it. Check its state before any other step.')
+                'have started it fresh, may have refused it, or may still be at it. Read qd status before any other '
+                'step.')
     # Only a proved start is 0: refused (nothing ended, or an older service that knows no refresh) 2, failed after it
     # began 4, and anything else, an unknown result included, 3.
     first = answer.splitlines()[0] if answer else ''
