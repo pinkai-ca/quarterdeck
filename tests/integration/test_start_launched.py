@@ -125,3 +125,34 @@ def test_the_cost_of_the_check(seat, monkeypatch, capsys, record_property):
     record_property('launched_cost_us', dict(read=round(plain * 1e6), gated=round(gated * 1e6),
                                              checks_per_status_pass=len(calls), status_pass_ms=round(elapsed * 1e3)))
     assert gated - plain < 0.002, 'a few small reads, no scan'
+
+
+def test_the_cost_report_when_named(seat, monkeypatch, request):
+    """Runs only when named exactly, and then fails on purpose with ruling 4's measurements in its message, since a
+    test run keeps only a failing test's output. Skipped in every other run."""
+    from quarterdeck import watch
+    if not any(request.node.name in str(arg) for arg in request.config.args):
+        pytest.skip('a cost report: runs only when named exactly')
+    reader = again(seat)
+    reader.launched()
+    rounds = 5000
+    started = time.perf_counter()
+    for _ in range(rounds):
+        reader._read_launched()
+    plain = (time.perf_counter() - started) / rounds
+    started = time.perf_counter()
+    for _ in range(rounds):
+        reader.launched()
+    gated = (time.perf_counter() - started) / rounds
+    calls = []
+    real = seatmod.Seat._start_decided
+    monkeypatch.setattr(seatmod.Seat, '_start_decided', lambda self, result: (calls.append(1), real(self, result))[1])
+    passes = 5
+    started = time.perf_counter()
+    for _ in range(passes):
+        watch.status_reading(seat.ship, seat.tmux)
+    elapsed = (time.perf_counter() - started) / passes
+    pytest.fail(f'COST REPORT (on purpose): launched() {plain * 1e6:.1f} us read alone, {gated * 1e6:.1f} us with the '
+                f'check, {(gated - plain) * 1e6:.1f} us more per call; one status pass on this ship '
+                f'({len(seat.ship.seats)} seats): {len(calls) // passes} checks, '
+                f'{len(calls) // passes * (gated - plain) * 1e3:.3f} ms of {elapsed * 1e3:.1f} ms')
