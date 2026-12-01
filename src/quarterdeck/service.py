@@ -344,7 +344,8 @@ class Service:
         self._accounting_tick = True
         try:
             with self._track_usage_pass():
-                self._tick_steps()
+                with post.service_pass():  # one seat's busy post costs a pass at most PASS_WAIT, then waits a pass
+                    self._tick_steps()
         finally:
             self._accounting_tick = False
             self.loop_stamp('pass_end')
@@ -867,9 +868,10 @@ class Service:
         except lifecycle.Busy:
             category = 'lifecycle-busy'
             reason, wait = 'another lifecycle transition is in progress; retry delayed', RELAUNCH_RETRY
-        except TransitionBusy:  # nothing was ended: the seat is as it was, and the next pass may move it
+        except TransitionBusy:  # nothing was ended: the seat is as it was; no cooldown, so the next pass tries again
             category = 'post-busy'
-            reason, wait = 'its post is busy, so nothing was ended; retry delayed', RELAUNCH_RETRY
+            reason, wait = ('its post is busy for the moment, so nothing was ended; the next pass tries again if the '
+                            'move is still due'), 0.0
         except (OSError, ShipError, TmuxError, sqlite3.DatabaseError) as error:
             category = 'outcome-unknown'
             reason, wait = f'could not finish ({type(error).__name__}); retry delayed', RELAUNCH_RETRY

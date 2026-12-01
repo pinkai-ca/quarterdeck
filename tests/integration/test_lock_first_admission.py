@@ -60,7 +60,9 @@ def start_with_open_work(seat):
 
 
 
-NOTHING_ENDED = 'its post is busy, so nothing was ended; its program and window are as they were'
+NOTHING_ENDED = 'its post is busy for the moment, so nothing was ended; its program and window are as they were'
+MOVE_HELD = ('move to fake-b held: its post is busy for the moment, so nothing was ended; the next pass tries again '
+             'if the move is still due')
 
 
 class Holder:
@@ -145,8 +147,7 @@ def test_a_busy_post_ends_nothing(drydock, tmux, monkeypatch, route):
     assert {k: v for k, v in after.items() if k != 'files'} == {k: v for k, v in before.items() if k != 'files'}, (
         f'{route}: the old pane, program, launch and intent must be as they were: {raised}')
     if route == 'service failover':
-        assert holds == {'worker-1/pool move': 'move to fake-b held: its post is busy, so nothing was ended; '
-                                               'retry delayed'}, holds
+        assert holds == {'worker-1/pool move': MOVE_HELD}, holds
     else:
         assert raised is not None and NOTHING_ENDED in raised, raised
     try:
@@ -295,3 +296,237 @@ def test_nothing_can_take_the_post_between_the_stop_and_the_new_launch(drydock, 
     assert tried == ['busy'], f'{route}: a holder took the post between the stop and the new launch: {raised}'
     assert raised is None and after.is_up and after.launched().pid != old.pid, (raised, holds)
     after.down()
+
+
+# Each further route, a post busy from its start: nothing is ended.
+
+FURTHER = {
+    'pin restart': lambda seat: seat.restart(strict=(seat.spec.harness, '0' * 64)),  # admitted before its check
+    'off-wall restart': lambda seat: (setattr(seat, '_off_wall_destination', lambda: ('fake-b', 'walled')),
+                                      seat.restart())[1],
+    'pool move (failover_to)': lambda seat: seat.failover_to('fake-b'),
+    'fresh-handoff start (_fresh)': lambda seat: _locked(seat, seat._fresh),
+    'pool fresh (_fresh_on_pool)': lambda seat: _locked(seat, lambda: seat._fresh_on_pool('fake-b')),
+}
+
+
+def _locked(seat, call):
+    with seat._lifecycle():
+        return call()
+
+
+@pytest.mark.parametrize('route', sorted(FURTHER))
+def test_each_further_route_ends_nothing_on_a_busy_post(drydock, tmux, monkeypatch, route):
+    monkeypatch.setattr(ship_locks, 'WAIT', 2.0)
+    ship = ship_for(drydock, 'failover')
+    seat = fresh(ship, 'worker-1', tmux)
+    start_with_open_work(seat)
+    before = snapshot(seat, tmux)
+    holder = Holder(ship.runtime, 'worker-1')
+    try:
+        with pytest.raises(ShipError) as refused:
+            FURTHER[route](fresh(ship, 'worker-1', tmux))
+        after = snapshot(fresh(ship, 'worker-1', tmux), tmux)
+    finally:
+        holder.release()
+    assert NOTHING_ENDED in str(refused.value), str(refused.value)
+    assert after == before, route
+    fresh(ship, 'worker-1', tmux).down()
+
+
+# A failure with the admission held: the route fails as it does today, and the admission is released with it.
+
+def _free(runtime, name):
+    probe = subprocess.run([sys.executable, '-c', TRY_HOLD.replace("sys.stdin.read()", "pass"), str(runtime), name],
+                           capture_output=True, text=True, timeout=BOUND)
+    return probe.stdout.strip() == 'held'
+
+
+@pytest.mark.parametrize('point', ['record link', 'carriage', 'window', 'after the launch is recorded'])
+def test_a_failure_while_admission_is_held_releases_it(drydock, tmux, monkeypatch, point):
+    ship = ship_for(drydock, 'crew')
+    seat = fresh(ship, 'worker-1', tmux)
+    start_with_open_work(seat)
+    failing = {'record link': ('quarterdeck.pending_lifecycle', 'link_launch_record'),
+               'carriage': ('quarterdeck.seat', 'Seat.carriage'),
+               'window': ('quarterdeck.seat', 'Seat._open_window'),
+               'after the launch is recorded': ('quarterdeck.brief_change', 'mark')}[point]
+    import importlib
+    module = importlib.import_module(failing[0])
+    owner, _, attribute = failing[1].rpartition('.')
+    target = getattr(module, owner) if owner else module
+
+    def fail(*args, **kwargs):
+        raise ShipError(f'made-up failure at {point}')
+    monkeypatch.setattr(target, attribute, fail)
+    try:
+        fresh(ship, 'worker-1', tmux).restart()
+    except (ShipError, OSError):
+        pass
+    monkeypatch.undo()
+    assert _free(ship.runtime, 'worker-1'), f'the admission was released after a failure at {point}'
+    after = fresh(ship, 'worker-1', tmux)
+    if after.is_up:
+        after.down()
+
+
+def test_an_admission_holder_that_dies_frees_the_post(drydock, tmux, monkeypatch):
+    monkeypatch.setattr(ship_locks, 'WAIT', 10.0)
+    ship = ship_for(drydock, 'crew')
+    seat = fresh(ship, 'worker-1', tmux)
+    start_with_open_work(seat)
+    holder = Holder(ship.runtime, 'worker-1')
+    threading.Timer(1.0, holder.process.kill).start()  # the holder ends without releasing anything itself
+    proof = fresh(ship, 'worker-1', tmux).restart()
+    holder.process.wait(timeout=BOUND)
+    assert 'resumed' in proof and fresh(ship, 'worker-1', tmux).is_up, proof
+    fresh(ship, 'worker-1', tmux).down()
+
+
+# What a person sees from the real CLI, with no service running: its exit, its words, the seat as it was.
+
+@pytest.mark.parametrize('command', ['restart', 'fresh'])
+def test_the_cli_says_nothing_was_ended(drydock, tmux, command):
+    import os
+    ship = ship_for(drydock, 'crew')
+    seat = fresh(ship, 'worker-1', tmux)
+    start_with_open_work(seat)
+    before = snapshot(seat, tmux)
+    holder = Holder(ship.runtime, 'worker-1')
+    env = {key: value for key, value in os.environ.items() if not key.startswith(('QD_', 'TMUX'))}
+    env.update(QD_SHIP=str(ship.folder), QD_TMUX_SOCKET=tmux.socket)
+    qd = Path(sys.executable).parent / 'qd'
+    try:
+        done = subprocess.run([str(qd), command, 'worker-1'], env=env, capture_output=True, text=True, timeout=BOUND)
+        after = snapshot(fresh(ship, 'worker-1', tmux), tmux)
+    finally:
+        holder.release()
+    print(f'\nCLI qd {command}: exit={done.returncode} stdout={done.stdout!r} stderr={done.stderr!r}')
+    assert done.returncode == 2 and done.stdout == '', (done.returncode, done.stdout, done.stderr)
+    assert done.stderr == f'qd: worker-1: {NOTHING_ENDED}\n', done.stderr
+    assert after == before
+    fresh(ship, 'worker-1', tmux).down()
+
+
+def test_how_long_a_restart_holds_the_post(drydock, tmux, monkeypatch, capsys):
+    """Measured, not bounded: the admission's hold from its taking to the new launch's record, for one restart."""
+    ship = ship_for(drydock, 'crew')
+    seat = fresh(ship, 'worker-1', tmux)
+    start_with_open_work(seat)
+    marks = {}
+    real_admit, real_recorded = seatmod.Seat._admit_transition, seatmod.Seat._launch_recorded
+
+    def admit(self):
+        marks.setdefault('taken', time.monotonic())
+        return real_admit(self)
+
+    def recorded(self):
+        marks.setdefault('released', time.monotonic())
+        return real_recorded(self)
+    monkeypatch.setattr(seatmod.Seat, '_admit_transition', admit)
+    monkeypatch.setattr(seatmod.Seat, '_launch_recorded', recorded)
+    began = time.monotonic()
+    fresh(ship, 'worker-1', tmux).restart()
+    ended = time.monotonic()
+    with capsys.disabled():
+        print(f"\nHOLD restart: admission held {marks['released'] - marks['taken']:.2f} s of a {ended - began:.2f} s restart")
+    assert marks['released'] >= marks['taken']
+    fresh(ship, 'worker-1', tmux).down()
+
+
+
+# The service pass skips a seat whose post is held, after a short wait, and the move it held really happens next.
+
+def _service(ship, tmux, monkeypatch, spent=True):
+    monkeypatch.setattr(quota, 'refresh', lambda *a: None)
+    monkeypatch.setattr(quota, 'refresh_declared', lambda *a: None)
+    svc = Service(ship, tmux)
+    if spent:
+        now = post.now()
+        for name, used in (('fake', 1.0), ('fake-b', 0.0)):
+            svc.ledger.record_usage(name, Usage((Window('5h', used, now + timedelta(hours=1)),), now))
+        svc.account()
+    return svc
+
+
+def test_a_service_pass_skips_a_held_seat_quickly_and_moves_it_on_the_next_pass(drydock, tmux, monkeypatch):
+    ship = ship_for(drydock, 'failover')
+    seat = fresh(ship, 'worker-1', tmux)
+    start_with_open_work(seat)
+    old = seat.launched()
+    post.Store(ship.runtime).new('order', 'captain', 'worker-1', 'A made-up order to deliver')
+    svc = _service(ship, tmux, monkeypatch)
+    holder = Holder(ship.runtime, 'worker-1')
+    try:
+        began = time.monotonic()
+        svc._tick()
+        took = time.monotonic() - began
+        holds = {f'{k[0]}/{k[1]}': v for k, v in svc.__dict__.get('seat_holds', {}).items()}
+        after = fresh(ship, 'worker-1', tmux)
+        assert after.launched() == old and after.is_up, 'nothing was ended'
+    finally:
+        holder.release()
+    print(f'\nPASS held seat: {took:.2f} s; holds {holds}')
+    assert took < 2 * post.PASS_WAIT + 5, f'a pass waited {took:.1f} s on one held seat'
+    assert holds.get('worker-1/pool move') == MOVE_HELD, holds
+    try:
+        svc._tick()  # the next pass: the move is still due and its post is free
+        moved = fresh(ship, 'worker-1', tmux)
+        assert moved.is_up and moved.launched().pid != old.pid and moved.pool.name == 'fake-b', moved.launched()
+    finally:
+        svc.ledger.close()
+        fresh(ship, 'worker-1', tmux).down()
+
+
+def test_a_post_waits_through_a_long_hold_and_is_saved_once(drydock, tmux):
+    """A sender in its own process (qd post by a seat, a terminal or a timer) waits past 30 s while the addressee's
+    post is held, and its message is saved exactly once."""
+    ship = ship_for(drydock, 'crew')
+    holder = Holder(ship.runtime, 'worker-1')
+    threading.Timer(35.0, holder.release).start()
+    began = time.monotonic()
+    done = subprocess.run([sys.executable, '-c', (
+        'import sys; from pathlib import Path; from quarterdeck import post\n'
+        'm = post.Store(Path(sys.argv[1])).new("order", "captain", "worker-1", "A made-up order after a long hold")\n'
+        'print(m.id, flush=True)'), str(ship.runtime)], capture_output=True, text=True, timeout=BOUND)
+    took = time.monotonic() - began
+    assert done.returncode == 0 and took >= 35.0, (done.returncode, took, done.stderr[-300:])
+    stored = [m for m in post.Store(ship.runtime).all() if m.body == 'A made-up order after a long hold']
+    assert [m.id for m in stored] == [done.stdout.strip()]
+
+
+def test_ownership_does_not_outlive_its_scope(drydock, tmux):
+    import contextvars
+    ship = ship_for(drydock, 'crew')
+    runtime = ship.runtime
+    later = []
+    with post.own_admission(runtime, 'worker-1') as owner:
+        context = contextvars.copy_context()  # a callback or helper thread that captured the scope's context
+    assert not owner.owns(runtime, 'worker-1') and post.admission_owner(runtime, 'worker-1') is None
+    thread = threading.Thread(target=lambda: later.append(context.run(post.admission_owner, runtime, 'worker-1')))
+    thread.start()
+    thread.join()
+    assert later == [None], 'a context captured inside the scope owns nothing after it'
+
+
+def test_no_other_transition_can_act_between_the_early_release_and_the_end_of_the_start(drydock, tmux, monkeypatch):
+    """The admission is released once the new launch is recorded, but the lifecycle claim is held to the end of the
+    start: another restart (another process) cannot end the new program meanwhile. Main's claim does the same."""
+    ship = ship_for(drydock, 'crew')
+    seat = fresh(ship, 'worker-1', tmux)
+    start_with_open_work(seat)
+    real = seatmod.Seat._launch_recorded
+    seen = []
+
+    def recorded(self):
+        real(self)
+        probe = subprocess.run([sys.executable, '-c', (
+            'import sys; from pathlib import Path; from quarterdeck import lifecycle\n'
+            'try:\n'
+            '    with lifecycle.claim(Path(sys.argv[1]), "worker-1", wait=0): print("claimed")\n'
+            'except lifecycle.Busy: print("busy")'), str(ship.runtime)], capture_output=True, text=True, timeout=BOUND)
+        seen.append(probe.stdout.strip())
+    monkeypatch.setattr(seatmod.Seat, '_launch_recorded', recorded)
+    fresh(ship, 'worker-1', tmux).restart()
+    assert seen == ['busy'], seen
+    fresh(ship, 'worker-1', tmux).down()

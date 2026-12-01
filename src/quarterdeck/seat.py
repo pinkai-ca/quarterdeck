@@ -82,7 +82,7 @@ class TransitionBusy(ShipError):
     """A relaunch found the seat's post admission held for its whole bounded wait: nothing of the seat was ended."""
 
 
-BUSY_WORDS = '{seat}: its post is busy, so nothing was ended; its program and window are as they were'
+BUSY_WORDS = '{seat}: its post is busy for the moment, so nothing was ended; its program and window are as they were'
 
 
 class _Releasable:

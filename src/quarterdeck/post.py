@@ -184,6 +184,51 @@ class AdmissionOwner:
 
 _ADMISSION_OWNERS: ContextVar[tuple] = ContextVar('admission_owners', default=())
 
+# A post's save waits past the longest relaunch hold (the old program's end, RELAUNCH_END_SECONDS 60 s, then the
+# carriage and the window under the ordinary 30 s), so that a post never fails because its addressee is restarting.
+POST_WAIT = 90.0
+PASS_WAIT = 1.0  # a service pass waits at most this long in all for one seat's admission, then skips that seat
+_PASS: ContextVar[dict | None] = ContextVar('service_pass_admission', default=None)
+
+
+@contextmanager
+def service_pass():
+    """One service pass: an admission taken with the ordinary wait waits at most PASS_WAIT in all per seat, and a
+    seat whose admission stayed busy is skipped for the rest of the pass; the next pass tries it again."""
+    token = _PASS.set({})
+    try:
+        yield
+    finally:
+        _PASS.reset(token)
+
+
+def _bounded(seat: str, wait: float | None) -> tuple[float, dict | None]:
+    """The wait to use: an explicit one as given; the ordinary one, within a service pass, what is left of PASS_WAIT."""
+    from . import ship_locks
+    spent = _PASS.get()
+    if wait is not None or spent is None:
+        return (ship_locks.WAIT if wait is None else wait), None
+    return max(0.0, PASS_WAIT - spent.get(seat, 0.0)), spent
+
+
+@contextmanager
+def _held(runtime: Path, seat: str, wait: float | None):
+    from . import ship_locks
+    seconds, spent = _bounded(seat, wait)
+    began = time.monotonic()
+    stack = ExitStack()
+    try:
+        descriptor = stack.enter_context(ship_locks.held(_admission_lock(runtime, seat), f'{seat}: post admission',
+                                                         wait=seconds))
+    except ship_locks.Busy:
+        if spent is not None:
+            spent[seat] = PASS_WAIT  # busy for this pass: skipped until the next
+        raise
+    if spent is not None:
+        spent[seat] = spent.get(seat, 0.0) + (time.monotonic() - began)
+    with stack:
+        yield descriptor
+
 
 def admission_owner(runtime: Path, seat: str) -> AdmissionOwner | None:
     return next((owner for owner in _ADMISSION_OWNERS.get() if owner.owns(runtime, seat)), None)
@@ -192,9 +237,7 @@ def admission_owner(runtime: Path, seat: str) -> AdmissionOwner | None:
 @contextmanager
 def own_admission(runtime: Path, seat: str, *, wait: float | None = None):
     """Take this seat's post admission for a whole transition, as its owner (AdmissionOwner)."""
-    from . import ship_locks
-    with ship_locks.held(_admission_lock(runtime, seat), f'{seat}: post admission',
-                         wait=ship_locks.WAIT if wait is None else wait) as descriptor:
+    with _held(runtime, seat, wait) as descriptor:
         owner = AdmissionOwner(runtime, seat, descriptor)
         token = _ADMISSION_OWNERS.set(_ADMISSION_OWNERS.get() + (owner,))
         try:
@@ -210,13 +253,11 @@ def admission(runtime: Path, seat: str, *, wait: float | None = None):
 
     The lock lives under runtime/locks, which every jail hides, and the wait for it is bounded. Inside a transition
     that owns this seat's admission (own_admission), in its own process and thread, the owner admits the act; any
-    other caller waits for the lock as always."""
-    from . import ship_locks
+    other caller waits for the lock as always: within a service pass, the ordinary wait is the pass's short one."""
     if admission_owner(runtime, seat) is not None:
         yield
         return
-    with ship_locks.held(_admission_lock(runtime, seat), f'{seat}: post admission',
-                         wait=ship_locks.WAIT if wait is None else wait):
+    with _held(runtime, seat, wait):
         yield
 
 
@@ -306,7 +347,7 @@ class Store:
         raise IdSpaceExhausted(ID_SPACE_REASON)
 
     def write(self, message: Message) -> Path:
-        return self._admitted(message, lambda: self._write(message))
+        return self._admitted(message, lambda: self._write(message), wait=POST_WAIT)
 
     def publish_text(self, message: Message, text: str) -> Path:
         """File a drop's exact text. Admission is taken here; the bytes are not rewritten."""
@@ -314,8 +355,9 @@ class Store:
             raise ShipError("drop bytes are not this message")
         return self._admitted(message, lambda: self._write_text(message, text))
 
-    def _admitted(self, message: Message, publish) -> Path:
-        """Take admission for the message's parties, then publish it through the given writer."""
+    def _admitted(self, message: Message, publish, *, wait: float | None = None) -> Path:
+        """Take admission for the message's parties, then publish it through the given writer. A post's own save
+        waits POST_WAIT; a drop's filing (publish_text) waits as ordinary, and in a service pass is retried later."""
         runtime = self.dir.parent.parent
         from .fleet_post import local_view
         viewed = local_view(runtime, message)
@@ -325,7 +367,7 @@ class Store:
             names.add(viewed.sender)
         with ExitStack() as held:
             for name in sorted(names):
-                held.enter_context(admission(runtime, name))
+                held.enter_context(admission(runtime, name, wait=wait))
             from . import compaction
             compaction.protect_closure(runtime, viewed)
             compaction.admitting(runtime, viewed)
