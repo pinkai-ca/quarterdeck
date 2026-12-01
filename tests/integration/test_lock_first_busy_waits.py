@@ -585,7 +585,14 @@ def test_qd_up_of_a_down_seat_with_a_kept_launch_ends_on_the_whole_direct_line(d
         assert done.returncode == 0, done.stderr
         assert fresh(ship, 'worker-1', tmux).is_up
     finally:
-        fresh(ship, 'worker-1', tmux).down()
+        # The second qd up, a process of its own, also starts this ship's service, detached: no stub reaches it, so
+        # that service is stopped here by its own ship's lock, whatever the test's outcome, and proved gone.
+        from quarterdeck import servicectl
+        try:
+            fresh(ship, 'worker-1', tmux).down()
+        finally:
+            servicectl.stop(ship.runtime)
+    assert not servicectl.alive(ship.runtime), 'no service of this ship is left'
 
 
 def test_the_direct_line_names_retired_requests_after_it(drydock, tmux):
