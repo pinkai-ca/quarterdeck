@@ -487,6 +487,8 @@ def render_table(data: dict) -> list[str]:
     for m in data["open_orders"]:
         rows.append(f"  {m.short} {m.sender} → {m.to} · {m.at.strftime('%m-%d %H:%M')}" + (f" · {m.subject}" if m.subject else ""))
     rows += ['  ' + request_queue.describe(row) for row in data.get('requests', ())]
+    from .request_answers import render as remaining_answers
+    rows += remaining_answers(data.get('remaining_answers'))
     rows += [f"{row['pool']}: {extra_usage.describe(row)}" for row in data.get('extra_usage', ())]
     return rows + render_headlines(data["usage"])
 

@@ -75,6 +75,9 @@ def _main(argv: list[str] | None) -> int:
         result = args.run(args)
         status = getattr(args, "exit_code", 0)
         written = emit(args, result, completed_act=True)
+        if written:
+            from .servicectl import answers_printed
+            answers_printed()  # only an answer printed in full is removed
         if written and (after_emit := getattr(args, 'after_emit', None)):
             after_emit()
     except sqlite3.DatabaseError as error:
@@ -1198,7 +1201,14 @@ def cmd_status(args: argparse.Namespace) -> Reading:
         wall = time.time_ns()
         reading = watch.status_reading(ship, Tmux.for_ship(ship))
         return Reading({**status_snapshot.labelled(reading, 'cold', wall), **fleet}, watch.render_table)
-    return Reading({**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet}, watch.render_table)
+    return Reading({**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet, **_remaining_answers(ship)},
+                   watch.render_table)
+
+
+def _remaining_answers(ship) -> dict:
+    """The status table only, read in this client: never --json, the status line, a service pass or a decision."""
+    from . import request_answers
+    return {'remaining_answers': request_answers.remaining(ship.runtime)}
 
 
 def cmd_watch(args: argparse.Namespace) -> Reading | str:

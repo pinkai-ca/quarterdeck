@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import durable, lock_holders, stop_barrier
 from .ship import Ship, ShipError
+from . import request_answers  # loaded with this process's own code, before any sync replaces it
 from .procstat import EXITED
 
 STALE_SECONDS = 10.0  # a tick longer than this reads as busy
@@ -734,21 +735,62 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int]) -> str
     raise ShipError(f"service {pid} still holds {lock_path(runtime)} after SIGKILL")
 
 
+_printed: list = []  # answers this process read, removed only once printed in full (answers_printed)
+
+
+def answers_printed() -> None:
+    """The answers this process printed: remove each only while its name still holds the very file read."""
+    while _printed:
+        answer, identity = _printed.pop(0)
+        try:
+            request_answers.remove_if_same(answer, identity)
+        except OSError:
+            pass  # kept: qd status lists an answer file that remains
+
+
+def _answered(answer: Path, path: Path, name: str, *, final: bool):
+    from . import request_queue
+    read = request_answers.read(answer)
+    if read is None or (read.problem and not final):
+        return None  # none yet, or not yet readable: keep waiting until the last look
+    if read.problem:
+        return request_answers.unreadable(name, read.problem)
+    _printed.append((answer, read.identity))
+    request_queue.acknowledged(path)  # as before: the request's own state, never its answer
+    return read.text
+
+
+def unanswered(name: str, kind: str, late, row: str | None) -> str:
+    """What the caller knows when qd stops waiting: never what the service will decide."""
+    from . import request_queue
+    listed = kind in request_queue.SEAT_KINDS
+    return (f"not answered yet: qd stopped waiting for request {name} after {ANSWER_SECONDS:.0f}s, and its "
+            "result is unknown" + (f"; the service last ticked {int(late)}s ago" if late else "")
+            + "; it may already be running, and may still be applied, held, refused or replaced by a later "
+            "request; after a service failure it may never get a recorded answer; check whether it took effect "
+            "before asking for the same act again"
+            + ("; qd status lists it only while it is queued, and an answer file that remains by request id and "
+               "age, never its result" if listed else
+               "; qd status does not list this kind of request, only an answer file that remains, by request id "
+               "and age, never its result")
+            + (f"; now: {row}" if listed and row else ""))
+
+
 def request(runtime: Path, kind: str, **data) -> str:
     """File a request and wait for the service's answer; refuse when no service owns the ship."""
     if not alive(runtime):
         raise ShipError("service down; qd up restarts it")
     from . import request_queue
-    name = f"{datetime.now().strftime('%H%M%S')}-{kind}-{os.getpid()}"
+    name = base = f"{datetime.now().strftime('%H%M%S')}-{kind}-{os.getpid()}"
+    # An answer this process read is kept until printed: a later request in the same second never takes its name.
+    while any(os.path.lexists(runtime / 'requests' / f'{name}{suffix}') for suffix in ('.json', '.done', '.claimed')):
+        name = f'{base}-{int(name.rpartition("-")[2]) + 1 if name != base else 2}'
     path = request_queue.enqueue(runtime, kind, data, name=name)
     folder, name = path.parent, path.stem
     answer = folder / f"{name}.done"
     deadline = time.monotonic() + ANSWER_SECONDS
     while time.monotonic() < deadline:
-        if answer.exists():
-            proof = answer.read_text().strip()
-            answer.unlink()
-            request_queue.acknowledged(path)
+        if (proof := _answered(answer, path, name, final=False)) is not None:
             return proof
         if kind == 'select':
             try:
@@ -758,21 +800,20 @@ def request(runtime: Path, kind: str, **data) -> str:
                         and request_queue.claimed(path) is False):
                     # Whatever the service recorded first, an idle proof or another hold: the asker reads it now.
                     row = request_queue.view(path)
-                    return (f"accepted: {data['seat']} waits: {row['reason']} (request {name}); it moves at the first "
-                            f"idle break that clears this; qd status and qd watch {data['seat']} show each later reason; "
-                            f"cancel: qd restart {data['seat']} --cancel {name}")
+                    return (f"accepted, not applied yet: {data['seat']} waits: {row['reason']} (request {name}); "
+                            "its result is unknown: it may still move, stay held, be refused or be replaced by a "
+                            f"later request; while it waits, qd status and qd watch {data['seat']} show its "
+                            f"reason; cancel: qd restart {data['seat']} --cancel {name}")
             except (OSError, ValueError, TypeError, KeyError, ShipError):
                 pass  # the service's final answer or ordinary pending reading will say what is known
         time.sleep(0.1)
     late = stale(runtime)
-    if answer.exists():
-        proof = answer.read_text().strip()
-        answer.unlink()
-        request_queue.acknowledged(path)
+    if (proof := _answered(answer, path, name, final=True)) is not None:
         return proof
-    try:
-        detail = request_queue.describe(request_queue.view(path))
-    except (OSError, ValueError, TypeError, ShipError):
-        detail = 'request decision unknown; inspect qd status'
-    return (f"pending: the service has not answered within {ANSWER_SECONDS:.0f}s (request {name})"
-            + (f"; it last ticked {int(late)}s ago" if late else "") + f'; it applies when it can; {detail}')
+    row = None
+    if kind in request_queue.SEAT_KINDS:
+        try:
+            row = request_queue.describe(request_queue.view(path))
+        except (OSError, ValueError, TypeError, KeyError, ShipError):
+            row = None  # gone or unreadable: the general words stand alone
+    return unanswered(name, kind, late, row)

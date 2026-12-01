@@ -334,7 +334,8 @@ def test_timeout_uses_service_wait_reason(runtime, monkeypatch):
     monkeypatch.setattr(servicectl, 'stale', lambda target: None)
     monkeypatch.setattr(servicectl, 'ANSWER_SECONDS', 0)
     proof = servicectl.request(runtime, 'relaunch', seat=SEAT, resume=True)
-    assert 'pending:' in proof and 'tool state unknown' in proof
+    assert proof.startswith('not answered yet:') and 'tool state unknown' in proof
+    assert 'applies when it can' not in proof
     assert 'since ' in proof and '--cancel' in proof
 
 

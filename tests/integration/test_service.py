@@ -220,8 +220,8 @@ def test_a_busy_service_reads_busy_not_dead_and_qd_down_still_stops_it(ship: shi
             assert qd(capsys, "status").splitlines()[0].startswith("service busy 30s")
             assert qd(capsys, "up").splitlines()[-1] == f"service alive · pid {pid} · busy, last tick 30s ago"
             filed = qd(capsys, "set", "captain", "effort=low").splitlines()[1]
-            assert filed.startswith("  pending: the service has not answered within 1s")
-            assert "; it last ticked 30s ago;" in filed
+            assert filed.startswith("  not answered yet: qd stopped waiting for request ")
+            assert " after 1s, and its result is unknown; the service last ticked 30s ago;" in filed
     finally:
         os.kill(pid, signal.SIGCONT)
     wait_for(lambda: qd(capsys, "status", "--line").startswith("service ok"))
@@ -279,7 +279,7 @@ def test_a_restart_waits_for_the_turn_to_end(ship: shipmod.Ship, tmux: Tmux, cap
     qd(capsys, "post", "order", "--to", "captain", "slow work\n$ echo first-turn-marker")
     wait_for(lambda: (record := captain.record()) and captain.harness.state(record).turn_open, seconds=15)
     proof = qd(capsys, "restart", "captain")
-    assert proof.startswith("pending: the service has not answered") or "resumed" in proof
+    assert proof.startswith("not answered yet: qd stopped waiting") or "resumed" in proof
     wait_for(lambda: (launched := captain.launched()) and launched.at != first.at, seconds=30)
     turns = captain.harness.turns(captain.record())
     assert turns and all(t.ended for t in turns), "the running turn ended before the relaunch"
