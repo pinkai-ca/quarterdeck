@@ -260,8 +260,8 @@ def test_an_unknown_result_says_its_state(ship, tmux, monkeypatch):
 
 
 def test_a_start_cut_short_with_no_intent_shows_the_one_not_known_line(ship, tmux, monkeypatch):
+    """A seat that is down, with a use cut short and no intent: a later launch up would prove the use over."""
     from quarterdeck import relaunch_intent
-    case = Case(ship, tmux, monkeypatch)
     at = (post.now() - timedelta(minutes=5))
     handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-a',
                                              handoff='ord-b', phase='starting', at=at.isoformat(), launch=None))
@@ -274,7 +274,9 @@ def test_a_record_that_cannot_be_shown_names_its_file_only_where_it_is(ship, tmu
     handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-a',
                                              handoff='ord-b', phase='starting', at=post.now().isoformat(),
                                              launch=None))
-    monkeypatch.setattr(handoff_refresh, 'REASONS', {})  # a fault in qd while it is shown
+    def fault(runtime, name):
+        raise RuntimeError('synthetic: a fault in qd while the line is shown')
+    monkeypatch.setattr(handoff_refresh, '_intent_state', fault)
     lines = handoff_refresh.status(ship, case_seat(ship, tmux))
     assert ('a fresh start record ord-a could not be shown (a fault in qd); read runtime/post/refresh/ord-a.json before '
             'any refresh') in lines
@@ -301,7 +303,7 @@ def test_a_refresh_request_row_says_its_true_state_and_no_command(ship, claimed,
 
 def test_a_real_claim_reads_as_taken(ship):
     _, path = rows(ship, None)
-    path.rename(path.with_suffix('.claimed'))
+    path.with_suffix('.claimed').write_text(path.read_text())  # as request_queue.claim leaves it: both files
     [row] = [row for row in request_queue.pending(ship.runtime) if row['kind'] == 'refresh']
     assert row['claimed'] is True and request_queue.describe(row).endswith('taken by the service; no result yet')
 
