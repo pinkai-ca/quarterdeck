@@ -221,7 +221,7 @@ def test_a_busy_service_reads_busy_not_dead_and_qd_down_still_stops_it(ship: shi
             assert qd(capsys, "up").splitlines()[-1] == f"service alive · pid {pid} · busy, last tick 30s ago"
             filed = qd(capsys, "set", "captain", "effort=low").splitlines()[1]
             assert filed.startswith("  qd stopped waiting for request ")
-            assert " after 1s, so its result is unknown. " in filed and " The service last ticked 30s ago. " in filed
+            assert " after 1s, so its result is unknown. " in filed and " The service last checked in 30s ago. " in filed
     finally:
         os.kill(pid, signal.SIGCONT)
     wait_for(lambda: qd(capsys, "status", "--line").startswith("service ok"))

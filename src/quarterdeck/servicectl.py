@@ -769,14 +769,14 @@ def unanswered(name: str, kind: str, late, row: str | None) -> str:
     words = [f"qd stopped waiting for request {name} after {ANSWER_SECONDS:.0f}s, so its result is unknown.",
              "It may already be running, or may still be applied, held, refused or replaced.",
              "Check whether it took effect before asking again.",
+             "qd status may help, but it does not show every result.",
              "After a service failure, it may never get a recorded answer."]
     if late:
-        words.append(f"The service last ticked {int(late)}s ago.")
+        words.append(f"The service last checked in {int(late)}s ago.")
     words.append("If its answer file remains, qd status may show the request id and age for up to an hour, "
                  "without its answer.")
     if kind in request_queue.SEAT_KINDS and row:
-        # Last, and with no full stop, so that its cancel command copies whole.
-        words += ["While it is queued, qd status shows it.", f"Now: {row}"]
+        words += ["While it is queued, qd status shows it.", f"Now: {row.rstrip('.')}."]
     return ' '.join(words)
 
 
@@ -801,13 +801,17 @@ def request(runtime: Path, kind: str, **data) -> str:
                 meta = request_queue.metadata(path)
                 waiting = meta.get('waiting')
                 if (isinstance(waiting, dict) and isinstance(waiting.get('reason'), str)
+                        and waiting['reason'].strip() and waiting['reason'].isprintable()
                         and request_queue.claimed(path) is False):
                     # Whatever the service recorded first, an idle proof or another hold: the asker reads it now.
                     row = request_queue.view(path)
-                    return (f"accepted, not applied yet: {data['seat']} waits: {row['reason']} (request {name}); "
-                            "its result is unknown: it may still move, stay held, be refused or be replaced by a "
-                            f"later request; while it waits, qd status and qd watch {data['seat']} show its "
-                            f"recorded reason; cancel: qd restart {data['seat']} --cancel {name}")
+                    if row['reason'] != waiting['reason']:
+                        raise ValueError('the reason changed while it was read')
+                    # No cancel command: every short copy of one could relaunch or cancel the wrong thing.
+                    return (f"recorded: {data['seat']} waits: {row['reason']} (request {name}); its result is "
+                            "unknown: it may still move, stay held, be refused or be replaced by a later request; "
+                            f"while it waits, qd status and qd watch {data['seat']} show its recorded reason; "
+                            "check whether it took effect before asking again")
             except (OSError, ValueError, TypeError, KeyError, ShipError):
                 pass  # the service's final answer or ordinary pending reading will say what is known
         time.sleep(0.1)
@@ -817,7 +821,7 @@ def request(runtime: Path, kind: str, **data) -> str:
     row = None
     if kind in request_queue.SEAT_KINDS:
         try:
-            row = request_queue.describe(request_queue.view(path))
+            row = request_queue.describe(request_queue.view(path), cancel=False)
         except (OSError, ValueError, TypeError, KeyError, ShipError):
             row = None  # gone or unreadable: the general words stand alone
     return unanswered(name, kind, late, row)

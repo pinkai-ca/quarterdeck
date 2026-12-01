@@ -336,7 +336,7 @@ def test_timeout_uses_service_wait_reason(runtime, monkeypatch):
     proof = servicectl.request(runtime, 'relaunch', seat=SEAT, resume=True)
     assert proof.startswith('qd stopped waiting for request ') and 'tool state unknown' in proof
     assert 'applies when it can' not in proof
-    assert 'since ' in proof and '--cancel' in proof
+    assert 'since ' in proof and '--cancel' not in proof and 'qd restart' not in proof  # no command to copy short
 
 
 def test_status_overflow_keeps_request_and_reason(runtime):

@@ -55,7 +55,7 @@ def test_only_the_status_table_shows_recent_answers_and_its_cost_is_measured(shi
         print(f'\n[qd status] no answers {empty * 1000:.0f}/{empty_again * 1000:.0f} ms; 6000 old answers '
               f'{cold * 1000:.0f} ms first, {cached * 1000:.0f} ms again; with 3 recent {recent * 1000:.0f} ms')
     rows = [line for line in table.splitlines() if 'answer file' in line]
-    assert rows == [f'  an answer file remains: request recent-{index:05d} · 2m old · recorded answer'
+    assert rows == [f'  an answer file remains: request recent-{index:05d} · 2m old · it holds a recorded answer, not shown here'
                     for index in range(3)]
     assert SECRET not in table
     for argv in (('--json', 'status'), ('status', '--line'), ('--json', 'status', '--line'), ('watch',),

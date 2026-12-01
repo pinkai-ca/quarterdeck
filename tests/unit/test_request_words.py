@@ -65,9 +65,10 @@ def plain(words):
 
 GENERAL = ('qd stopped waiting for request {name} after 8s, so its result is unknown. It may already be running, '
            'or may still be applied, held, refused or replaced. Check whether it took effect before asking again. '
+           'qd status may help, but it does not show every result. '
            'After a service failure, it may never get a recorded answer.{tick} If its answer file remains, qd status '
            'may show the request id and age for up to an hour, without its answer.')
-QUEUED = ' While it is queued, qd status shows it. Now: {row}'
+QUEUED = ' While it is queued, qd status shows it. Now: {row}.'
 
 
 def hold_now(client, reason='synthetic hold'):
@@ -103,13 +104,13 @@ def test_every_time_out_message_in_full_for_every_kind_and_state(client, kind, s
     names = [path.stem for path in (client.runtime / 'requests').glob('*.json')]
     name = names[0] if names else re.search(r'request (\S+) after', words).group(1)
     if kind == 'select' and state == 'held':
-        assert words.startswith(f'accepted, not applied yet: synthetic waits: synthetic hold (request {name}); ')
+        assert words.startswith(f'recorded: synthetic waits: synthetic hold (request {name}); ')
         return  # its early answer, in full in test_select_accepted_words_do_not_promise_the_move
-    expected = GENERAL.format(name=name, tick=' The service last ticked 47s ago.' if act == 'busy' else '')
+    expected = GENERAL.format(name=name, tick=' The service last checked in 47s ago.' if act == 'busy' else '')
     if kind in request_queue.SEAT_KINDS and names:
-        row = request_queue.describe(request_queue.view(only(client.runtime)))
+        row = request_queue.describe(request_queue.view(only(client.runtime)), cancel=False)
         expected += QUEUED.format(row=row)
-        assert (f'cancel: qd restart synthetic --cancel {name}' in row) == (state != 'claimed')
+        assert 'qd restart' not in row and 'cancel' not in row
         assert ('outcome unknown, already claimed' in row) == (state == 'claimed')
         assert ('waiting: synthetic hold' in row) == (state == 'held')
     assert words == expected
@@ -180,10 +181,10 @@ def test_select_accepted_words_do_not_promise_the_move(client):
     client.at(2, hold)
     words = servicectl.request(client.runtime, 'select', seat='synthetic', pool='primary', origin='launch')
     name = only(client.runtime).stem
-    assert words == (f'accepted, not applied yet: synthetic waits: synthetic hold (request {name}); its result '
-                     'is unknown: it may still move, stay held, be refused or be replaced by a later request; '
-                     'while it waits, qd status and qd watch synthetic show its recorded reason; '
-                     f'cancel: qd restart synthetic --cancel {name}')
+    assert words == (f'recorded: synthetic waits: synthetic hold (request {name}); its result is unknown: it may '
+                     'still move, stay held, be refused or be replaced by a later request; while it waits, qd status '
+                     'and qd watch synthetic show its recorded reason; check whether it took effect before asking '
+                     'again')
     assert 'cancelled request(s)' in request_queue.cancel(client.runtime, 'synthetic', name)
 
 
@@ -292,7 +293,7 @@ def test_an_unreadable_answer_says_the_result_is_unknown_and_is_kept_unchanged(c
     name = only(client.runtime).stem
     answer = only(client.runtime).with_suffix('.done')
     assert words == (f'result unknown: an answer for request {name} exists but could not be read ({problem}); '
-                     'it is kept unchanged')
+                     'it is kept unchanged; check whether the request took effect before asking again')
     assert str(client.runtime) not in words and 'synthetic\n' not in words
     before = os.lstat(answer)
     servicectl.answers_printed(words + '\n')
@@ -329,7 +330,8 @@ def test_an_answer_that_changes_while_read_is_not_a_result(client, monkeypatch):
         return info
     monkeypatch.setattr(request_answers.os, 'fstat', moving)
     words = servicectl.request(client.runtime, 'stop', seat='synthetic')
-    assert words.endswith('could not be read (changed while it was read); it is kept unchanged')
+    assert words.endswith('could not be read (changed while it was read); it is kept unchanged; check whether the '
+                          'request took effect before asking again')
 
 
 def test_an_answer_replaced_after_it_was_read_is_never_removed(client):
@@ -456,9 +458,9 @@ def test_the_hour_window_at_each_edge_by_the_files_own_time(tmp_path):
     for stem, age in ages.items():
         aged(tmp_path, stem, age)
     assert shown(tmp_path) == [
-        '  an answer file remains: request c-just-after-the-wait · 13s old · recorded answer',
-        '  an answer file remains: request d-just-before-the-hour · 59m old · recorded answer',
-        '  an answer file remains: request e-at-the-hour · 1h old · recorded answer']
+        '  an answer file remains: request c-just-after-the-wait · 13s old · it holds a recorded answer, not shown here',
+        '  an answer file remains: request d-just-before-the-hour · 59m old · it holds a recorded answer, not shown here',
+        '  an answer file remains: request e-at-the-hour · 1h old · it holds a recorded answer, not shown here']
     assert [request_answers.recent(age) for age in (WAIT_NS, WAIT_NS + 1, HOUR_NS, HOUR_NS + 1, 0, -1)] == [
         False, True, True, False, False, False]
 
@@ -504,11 +506,11 @@ def test_the_newest_recent_files_are_found_among_6000_old_entries_in_any_order(t
           f'{again * 1000:.1f} ms again')
     assert lines == ['  an answer file remains: request late-settled · 20s old · uncertain after a service restart',
                      '  answer file problem: request late-link · 25s old · a link; not read',
-                     *(f'  an answer file remains: request late-{index} · {30 + index}s old · recorded answer'
+                     *(f'  an answer file remains: request late-{index} · {30 + index}s old · it holds a recorded answer, not shown here'
                        for index in range(6)),
-                     '  an answer file remains: request early-0 · 1m old · recorded answer',
-                     '  an answer file remains: request early-1 · 1m old · recorded answer',
-                     '  more recent answer files may remain']
+                     '  an answer file remains: request early-0 · 1m old · it holds a recorded answer, not shown here',
+                     '  an answer file remains: request early-1 · 1m old · it holds a recorded answer, not shown here',
+                     '  more answer files from the last hour may remain']
     assert not any(SECRET in line or 'old-' in line for line in lines)
     assert late.read_text() == request_queue.RESTART_SETTLEMENT + '\n'
 
@@ -532,7 +534,7 @@ def test_unsafe_unreadable_and_unprintable_recent_entries(tmp_path, monkeypatch)
     assert lines == ['  answer file problem: request locked-stop-1 · 1m old · permission denied; not read',
                      '  answer file problem: request pipe-stop-1 · 6m old · not a regular file; not read',
                      '  answer file problem: request dir-stop-1 · 7m old · not a regular file; not read',
-                     '  an answer file remains: request with an unprintable name · 8m old · recorded answer']
+                     '  an answer file remains: request with an unprintable name · 8m old · it holds a recorded answer, not shown here']
     assert 'pipe-stop-1.done' not in opened and 'dir-stop-1.done' not in opened
 
 
@@ -549,7 +551,7 @@ def test_an_entry_that_vanishes_or_changes_after_the_scan_is_not_shown_wrongly(t
             request_queue.answer(changed.with_suffix('.json'), request_queue.RESTART_SETTLEMENT)
         return real(path, listed)
     monkeypatch.setattr(request_answers, '_outcome', between)
-    assert shown(tmp_path) == ['  an answer file remains: request kept-stop-1 · 1m old · recorded answer']
+    assert shown(tmp_path) == ['  an answer file remains: request kept-stop-1 · 1m old · it holds a recorded answer, not shown here']
 
 
 def test_a_stat_that_fails_is_never_shown_as_recent(tmp_path, monkeypatch):
@@ -628,3 +630,20 @@ def test_two_requests_in_one_second_never_share_a_name_while_an_answer_waits_to_
         names[1].removesuffix('.done') + '-2.done' == names[0]
     servicectl.answers_printed(f'  {first}\n  {second}\n')
     assert not list((client.runtime / 'requests').glob('*.done'))
+
+
+@pytest.mark.parametrize('reason', ['', '   ', 'synthetic\x1b[31m hold', 'synthetic\nhold'])
+def test_a_select_reason_that_cannot_be_read_safely_gives_the_general_message(client, reason):
+    client.at(2, lambda: hold_now(client, reason))
+    words = servicectl.request(client.runtime, 'select', seat='synthetic', pool='primary', origin='launch')
+    assert words.startswith('qd stopped waiting for request ') and 'recorded:' not in words
+    assert '\x1b' not in words
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_no_message_of_this_change_prints_a_command_that_could_act(client, kind):
+    for step, act in ((5, lambda: hold_now(client)), (6, lambda: claim_now(client))):
+        client.at(step, act)
+    words = servicectl.request(client.runtime, kind, **data_for(kind))
+    assert 'qd restart' not in words and '--cancel' not in words and 'qd fresh' not in words
+    assert 'heck whether it took effect before asking again' in words  # the select answer's own case

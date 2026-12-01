@@ -22,6 +22,7 @@ HOUR = 3600  # an answer file older than this is not shown
 MARGIN = 5.0  # seconds after the longest normal client wait in which a client may still print its answer
 SAFE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
 UNCERTAIN = 'uncertain after a service restart'
+RECORDED = 'it holds a recorded answer, not shown here'
 
 
 @dataclass(frozen=True)
@@ -99,7 +100,7 @@ def remove_if_same(path: Path, identity: tuple) -> bool:
 
 def unreadable(name: str, problem: str) -> str:
     return (f'result unknown: an answer for request {name} exists but could not be read ({problem}); '
-            'it is kept unchanged')
+            'it is kept unchanged; check whether the request took effect before asking again')
 
 
 def _safe_id(stem: str) -> str:
@@ -107,7 +108,7 @@ def _safe_id(stem: str) -> str:
 
 
 def _outcome(path: Path, listed) -> tuple[str | None, str | None]:
-    """A fixed outcome only where its exact text proves it; otherwise 'recorded answer'. Never the text.
+    """A fixed outcome only where its exact text proves it; otherwise RECORDED. Never the text.
 
     (None, None) when the name no longer holds the file that was listed: replaced, changed or gone."""
     from .request_queue import RESTART_SETTLEMENT
@@ -123,13 +124,13 @@ def _outcome(path: Path, listed) -> tuple[str | None, str | None]:
         if _identity(info) != _identity(listed):
             return None, None
         if info.st_size != len(expected):
-            return 'recorded answer', None
+            return RECORDED, None
         raw = os.read(fd, info.st_size + 1)
     except OSError as error:
         return None, problem_of(error)
     finally:
         os.close(fd)
-    return (UNCERTAIN if raw == expected else 'recorded answer'), None
+    return (UNCERTAIN if raw == expected else RECORDED), None
 
 
 def recent(age_ns: int) -> bool:
@@ -200,7 +201,7 @@ def render(listing: dict | None) -> list[str]:
         else:
             lines.append(f"  an answer file remains: request {row['id']} · {_age(row['age'])} old · {row['outcome']}")
     if listing['more']:
-        lines.append('  more recent answer files may remain')
+        lines.append('  more answer files from the last hour may remain')
     if not listing['complete']:
         lines.append('  recent answer files may be incomplete: the request folder was too large to read in full')
     return lines

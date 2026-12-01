@@ -489,12 +489,14 @@ def pending(runtime, name=None):
     return rows
 
 
-def describe(row):
+def describe(row, *, cancel=True):
+    """A queued request's row. cancel=False for a qd stopped-waiting message, which prints no command to copy."""
     claim = ('; owned control awaiting confirmation' if row.get('continuation') else
              '; outcome unknown, already claimed' if row['claimed'] is True else
              '; claim state unknown' if row['claimed'] is None else '')
     target = row['seat'] or 'unknown seat'
-    cancel = f'; cancel: qd restart {target} --cancel {row["id"]}' if row['seat'] and row['claimed'] is not True else ''
+    cancel = (f'; cancel: qd restart {target} --cancel {row["id"]}'
+              if cancel and row['seat'] and row['claimed'] is not True else '')
     return (f'{target}: request {row["id"]} {row["kind"]} since {row["since"] or "unknown"}; '
             f'waiting: {row["reason"]}{claim}{cancel}')
 

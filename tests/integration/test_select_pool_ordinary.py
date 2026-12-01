@@ -97,7 +97,7 @@ def test_a_live_choice_waits_and_keeps_the_record_both_ways(ship, tmux, capsys, 
         record = wait_for(seat.record)
         assert seat.harness.state(record).turn_open
         reply = qd(capsys, 'set', SEAT, 'pool=paid')
-        assert 'accepted, not applied yet:' in reply and 'move to pool paid' in reply
+        assert 'recorded: ' in reply and 'move to pool paid' in reply
         assert 'move to pool paid: a turn is open' in qd(capsys, 'status')
         assert 'move to pool paid: a turn is open' in qd(capsys, 'watch', SEAT)
         assert current().launched() == original
@@ -169,7 +169,7 @@ def test_a_later_pending_choice_replaces_the_first_on_the_same_launch(ship, tmux
         turn(seat, tmux, 'synthetic turn during both requests')
         wait_for(gate.reached)
         record = wait_for(seat.record)
-        assert 'accepted, not applied yet:' in qd(capsys, 'set', SEAT, 'pool=paid')
+        assert 'recorded: ' in qd(capsys, 'set', SEAT, 'pool=paid')
         [first] = request_queue.pending(ship.runtime, SEAT)
         later = request_queue.enqueue(
             ship.runtime, 'select', dict(seat=SEAT, pool='reserve', origin=request_queue.launch_binding(seat)),
@@ -320,7 +320,7 @@ def test_a_persons_queued_turn_and_draft_keep_their_launch(ship, tmux, capsys):
         record = wait_for(seat.record)
         turn(seat, tmux, 'queued human turn')
         wait_for(lambda: seat.harness.state(record).queued == ('queued human turn',))
-        assert 'accepted, not applied yet:' in qd(capsys, 'set', 'desk', 'pool=paid')
+        assert 'recorded: ' in qd(capsys, 'set', 'desk', 'pool=paid')
         first.release()
         wait_for(queued.reached)
         tmux.paste(seat.pane().id, 'a human draft')
