@@ -98,7 +98,7 @@ def test_the_launch_record_keeps_its_present_form(seat):
     assert set(data) <= set(seatmod._LAUNCH_FIELDS), 'no new field: old code reads it as today'
 
 
-def test_the_cost_of_the_check(seat, monkeypatch, capsys):
+def test_the_cost_of_the_check(seat, monkeypatch, capsys, record_property):
     """Ruling 4: its cost per call and per status pass, measured and printed; not a bound."""
     from quarterdeck import watch
     reader = again(seat)
@@ -122,4 +122,6 @@ def test_the_cost_of_the_check(seat, monkeypatch, capsys):
         print(f'\n[cost] launched(): {plain * 1e6:.0f} us read, {gated * 1e6:.0f} us with the check '
               f'({(gated - plain) * 1e6:.0f} us more); one status pass: {len(calls)} checks, '
               f'{len(calls) * (gated - plain) * 1e3:.2f} ms of {elapsed * 1e3:.0f} ms')
+    record_property('launched_cost_us', dict(read=round(plain * 1e6), gated=round(gated * 1e6),
+                                             checks_per_status_pass=len(calls), status_pass_ms=round(elapsed * 1e3)))
     assert gated - plain < 0.002, 'a few small reads, no scan'
