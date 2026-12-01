@@ -307,7 +307,7 @@ def test_a_socket_replaced_while_probed_refuses(ship, monkeypatch):
             finally:
                 path.unlink()
                 again = real(socket.AF_UNIX)
-                again.bind(str(path))  # a new inode at the same name
+                again.bind(str(path))  # a replacement socket at the same name
                 again.close()
 
         def close(self):
@@ -316,6 +316,65 @@ def test_a_socket_replaced_while_probed_refuses(ship, monkeypatch):
     monkeypatch.setattr(first_install.socket, 'socket', Swapping)
     with pytest.raises(ShipError, match='runtime/tmux/server is a socket that changed while read'):
         first_install.require(ship)
+
+
+class Restated:
+    """A reading of the same file with chosen fields changed: what a same-inode replacement looks like."""
+
+    def __init__(self, real, **changed):
+        self.real, self.changed = real, changed
+
+    def __getattr__(self, name):
+        return self.changed.get(name, getattr(self.real, name))
+
+
+def test_a_socket_replaced_with_the_same_device_and_inode_refuses_by_its_ctime(ship, monkeypatch):
+    # ext4 gives a replacement the freed inode's number: forced here, so that no filesystem can hide it
+    dead_socket(ship)
+    real = first_install._lstat
+    readings = []
+
+    def restamped(vessel, path):
+        info = real(vessel, path)
+        if path.name == 'server':
+            readings.append(info)
+            if len(readings) == 2:  # the reading after the refused connect
+                assert (info.st_dev, info.st_ino) == (readings[0].st_dev, readings[0].st_ino)
+                return Restated(info, st_ctime_ns=info.st_ctime_ns + 1)
+        return info
+
+    monkeypatch.setattr(first_install, '_lstat', restamped)
+    assert 'runtime/tmux/server is a socket that changed while read' in refusal(ship)
+    assert len(readings) == 2
+
+
+@pytest.mark.parametrize('swap', ['fifo', 'other owner'])
+def test_a_lock_replaced_with_the_same_inode_before_its_open_refuses(ship, monkeypatch, swap):
+    # Between the lstat and the open nothing holds the inode: what is opened then is proved on its descriptor.
+    path = leftover_lock(ship, 'captain')
+    real_lstat, real_fstat = first_install._lstat, os.fstat
+    if swap == 'fifo':  # opens read-only and non-blocking, flocks, and stays empty
+        path.unlink()
+        os.mkfifo(path, 0o600)
+    first = []
+
+    def as_the_leftover(vessel, where):
+        info = real_lstat(vessel, where)
+        if where == path and not first:
+            first.append(info)  # the first lstat still saw the regular empty file, at the number the open finds
+            return Restated(info, st_mode=0o100600)
+        return info
+
+    class OnlyHere:  # first_install's own view of os
+        def __getattr__(self, name):
+            if name == 'fstat' and swap == 'other owner':
+                return lambda fd: Restated(real_fstat(fd), st_uid=os.getuid() + 1)
+            return getattr(os, name)
+
+    monkeypatch.setattr(first_install, '_lstat', as_the_leftover)
+    monkeypatch.setattr(first_install, 'os', OnlyHere())
+    assert "runtime/locks/lifecycle/captain.lock is a seat's lifecycle lock that changed while read" in refusal(ship)
+    assert first
 
 
 def test_a_lock_that_gains_bytes_while_locked_refuses(ship, monkeypatch):

@@ -7,12 +7,14 @@ instead. ``require`` accepts every runtime ``require_virgin`` accepts, a ``.move
 included, and in addition only these two leftovers of work that launched no crew seat:
 
 - ``runtime/tmux`` holding exactly one entry, ``server``: a socket by lstat, of this user, to which a connection is
-  refused (ECONNREFUSED), and the same inode when read again afterwards. Setup's live check leaves it, since tmux
-  keeps the socket file when its server exits. The proof starts no tmux and types nothing; the socket stays.
-- in ``runtime/locks/lifecycle``: regular files by lstat, of this user, with zero bytes, named for a seat declared
-  in the ship file or for one of the check's two seats (check-<program>-<run>, check-wake-<program>-<run>). An
-  exclusive non-blocking flock on that inode succeeds, and inode and size are the same afterwards. A ``qd down`` of
-  a crew that never started leaves them. The flock is let go at once: nothing is held.
+  refused (ECONNREFUSED), and the same device, inode and ctime when read again afterwards. Setup's live check leaves
+  it, since tmux keeps the socket file when its server exits. The proof starts no tmux and types nothing; the socket
+  stays. ``_prove_dead_socket`` says what the ctime adds and where it stops.
+- in ``runtime/locks/lifecycle``: regular files of this user with zero bytes, by lstat and again on the opened
+  descriptor, named for a seat declared in the ship file or for one of the check's two seats
+  (check-<program>-<run>, check-wake-<program>-<run>). An exclusive non-blocking flock on that inode succeeds, and
+  the name still holds that inode, of this user and empty, afterwards. A ``qd down`` of a crew that never started
+  leaves them. The flock is let go at once: nothing is held.
 
 Any other entry or answer, and any error, refuses, by kind and path, with what to do. Nothing is deleted.
 
@@ -118,6 +120,23 @@ def _dead_socket(ship, path: Path) -> None:
 
 
 def _prove_dead_socket(ship, path: Path) -> None:
+    """The first lstat finds a socket of this user; a connection to the name is refused; the second lstat finds
+    the same device, inode and ctime.
+
+    Nothing holds the socket's inode between the two readings, so a filesystem may give a replacement the inode
+    number of the socket it replaced: ext4 does, at once; tmpfs counts its numbers up. Device and inode alone cannot
+    show that, so the two readings compare ``st_ctime_ns`` too: a replacement is a new inode, stamped when it was
+    made, and the original keeps the stamp of its own last change. Detection is limited by what the stamps can
+    show: two visible timestamps may be equal (a coarse clock tick, or timestamps stored coarser than the time
+    between), the clock may be set back, and a change that begins and ends entirely between the two observations
+    is seen only as far as it leaves the second reading different from the first. An answered connection refuses
+    whatever the stamps say.
+
+    On a socket nobody replaced, ctime changes with its metadata: chmod or chown, a hard link made or removed, a
+    rename (ext4 and tmpfs stamp it, even one moved away and back), an extended attribute or ACL set or removed, and
+    utimensat (touch). Any of these in the window refuses as changed. That is safe: a refusal deletes and makes
+    nothing, and the next qd up reads again. Connecting, refused or not, changes none of the socket's metadata.
+    """
     info = _lstat(ship, path)
     if info is None:  # gone since listed: tmux removes a dead socket when it starts a server
         raise _refuse(ship, 'a socket that changed while read', path, BUSY)
@@ -143,7 +162,7 @@ def _prove_dead_socket(ship, path: Path) -> None:
     if not refused:
         raise _refuse(ship, 'a socket whose server could not be proved absent', path)
     after = _lstat(ship, path)
-    if after is None or (after.st_dev, after.st_ino) != (info.st_dev, info.st_ino):
+    if after is None or (after.st_dev, after.st_ino, after.st_ctime_ns) != (info.st_dev, info.st_ino, info.st_ctime_ns):
         raise _refuse(ship, 'a socket that changed while read', path)
 
 
@@ -168,6 +187,15 @@ def _unheld_empty_lock(ship, path: Path) -> None:
 
 
 def _prove_unheld_empty_lock(ship, path: Path) -> None:
+    """An empty regular lock file of this user, unheld, and the same inode at the name when the flock is taken.
+
+    The lstat refuses early what is plainly not the leftover; the proof is on the descriptor. Between the lstat and
+    the open nothing holds the inode, so the original may be replaced by another file given its number (ext4 reuses
+    one at once), and the open, read-only and non-blocking, succeeds on an empty FIFO too. So type, owner and size
+    are proved again by fstat on the opened descriptor, beside its device and inode. From the open to the last
+    lstat the descriptor holds that inode, so no other file can have its number in that time: the last lstat
+    proves the name still holds it, of this user (only root changes an owner) and empty.
+    """
     kind = "a seat's lifecycle lock"
     info = _lstat(ship, path)
     if info is None:
@@ -184,7 +212,8 @@ def _prove_unheld_empty_lock(ship, path: Path) -> None:
         raise _refuse(ship, f'{kind} that could not be opened', path) from None
     try:
         opened = os.fstat(fd)
-        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+        if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISREG(opened.st_mode)
+                or opened.st_uid != os.getuid() or opened.st_size):
             raise _refuse(ship, f'{kind} that changed while read', path)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -193,7 +222,8 @@ def _prove_unheld_empty_lock(ship, path: Path) -> None:
                 raise _refuse(ship, f'{kind} held by a running process', path, BUSY) from None
             raise _refuse(ship, f'{kind} whose holder could not be read', path) from None
         after = _lstat(ship, path)
-        if after is None or (after.st_dev, after.st_ino, after.st_size) != (info.st_dev, info.st_ino, 0):
+        if after is None or ((after.st_dev, after.st_ino, after.st_uid, after.st_size)
+                             != (opened.st_dev, opened.st_ino, os.getuid(), 0)):
             raise _refuse(ship, f'{kind} that changed while read', path)
     finally:
         os.close(fd)  # the flock ends with it: nothing is held past the proof
