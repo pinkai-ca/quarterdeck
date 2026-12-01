@@ -222,6 +222,12 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None) -> Sea
         return SeatReading(seat.name, act, Reading(False, str(seat.error), 'needs a human'),
                            order, tokens_today(seat), 'unknown', None, 'unknown',
                            wake='human wake unknown: seat selection unresolved' if seat.ship.session_of(seat.spec).human else None)
+    try:
+        seat.launched()
+    except LaunchUnreadable as refused:  # held: its start not decided, or its record refused. Nothing else is read.
+        words = str(refused).removeprefix(f"{seat.name}: ")
+        return SeatReading(seat.name, Activity('unknown', words), Reading(False, words, 'needs a human'),
+                           order, tokens_today(seat), 'unknown', None, 'unknown')
     if hold := getattr(seat, 'pool_move_hold', None):
         act = Activity(act.state, ' · '.join(filter(None, (act.detail, hold.partition(': ')[2]))))
     door = Door(seat).reading() if act.state not in ("off",) else Reading(False, act.detail or "off", "qd up")
