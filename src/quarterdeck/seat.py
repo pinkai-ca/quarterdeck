@@ -2099,9 +2099,23 @@ class Seat:
                 credential.hold_home(self.ship, self, reseed_skipped=True)
         (self.trusted / RETIRING).unlink(missing_ok=True)
         if launched is not None:
+            self._mark_launch_retired()  # before the record goes: its start's 'go' is settled by proof
             (self.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
             provenance.launch_route_path(self.trusted, launched).unlink(missing_ok=True)
         return True
+
+    def _mark_launch_retired(self) -> None:
+        """The launch on file was retired by proof: its own attempt, whose 'go' names it by digest, says so before the
+        record is removed. A launch with no attempt (an old one) needs no mark. A cut between the mark and the removal
+        leaves the record with the mark: the next retirement removes it, and it is read as retired meanwhile."""
+        from . import start_attempt
+        newest = start_attempt.latest(self.trusted)
+        if newest is None:
+            return
+        made, own = newest.decision(), start_attempt.launch_digest(self.trusted)
+        if made is None or made['word'] != start_attempt.GO or made['launch'] != own or newest.retired() is not None:
+            return
+        newest.mark_retired(own)
 
     def relaunch_refused(self) -> str | None:
         """Plain words for the status line while the seat is down because its relaunch met a program still ending."""

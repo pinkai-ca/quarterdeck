@@ -113,9 +113,10 @@ def test_a_launch_longer_than_tmux_allows_keeps_full_self_handoff_and_indexes_ot
     captain = seatmod.Seat(ship, ship.seat('captain'), tmux)
     assert captain.up(resume=False).endswith('2 threads indexed')
     script = (ship.runtime / 'trusted' / 'captain' / 'launch.sh').read_text()
-    assert script.startswith('#!/bin/sh\n') and '\nexec env -u TMUX -u TMUX_PANE ' in script and ' PATH=' in script
-    assert len(script.encode()) > 16384 and handoff.short in script and body[-200:] in script
-    assert ordinary.id in script and ordinary.body not in script
+    # The script tmux runs starts only the gate (start_gate), with its attempt's folder and nothing of the seat: the
+    # full words, handoff and index included, are its attempt's 0600 command, which the gate execs on 'go'.
+    assert script.startswith('#!/bin/sh\n') and 'start_gate.py' in script and '\nexec ' in script
+    assert handoff.short not in script and body[-200:] not in script and ordinary.id not in script
     record = wait_for(captain.record)
     wait_for(lambda: captain.harness.state(record).turns)
     first = captain.harness.turns(record)[0]
@@ -140,13 +141,13 @@ def test_a_program_that_exits_at_once_is_a_refusal_not_an_up(ship: shipmod.Ship,
     with monkeypatch.context() as patch:
         patch.setattr(captain.harness, "launch",
                       lambda *args, **kwargs: Launch(("sh", "-c", "echo no such model; exit 7")))
-        # Model the process having already been reaped when up asks for its start time.
-        patch.setattr(seatmod, "process_start", lambda pid: None)
+        # Through the gate, the program starts only after 'go', which needs the gate's own start time: the program
+        # then exits at once, and up says so with what it printed.
         with pytest.raises(ShipError, match="sh exited 7 at once; its pane stays for a look.*It printed: no such model"):
             captain.up()
     pane = captain.pane()
     assert pane is not None and pane.dead and pane.exit_status == 7, "the pane stays, and the seat knows whose it is"
-    assert captain.launched().start is None and captain.record() is None
+    assert captain.launched().start is not None and captain.record() is None
     proof = captain.up()
     assert "captain up in %" in proof and "· fresh ·" in proof
     assert [p.window for p in tmux.panes("Bridge")] == ["Picard"], "the dead pane went when the seat came back"
