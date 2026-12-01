@@ -70,6 +70,86 @@ def test_mixed_crew_and_unused_program_worker_have_matching_defaults(tmp_path):
     assert all(seat.fresh_after_compactions == 2 for seat in included.ship.seats.values())
 
 
+@pytest.mark.parametrize("program,model,effort", [
+    ("claude", None, "high"),
+    ("codex", None, "high"),
+    ("pi", "qwen3.8-27b", "high"),
+    ("pi", "unclassified-model", None),
+    ("grok", "grok-4.7", "high"),
+    ("grok", "unclassified-model", None),
+    ("grok", None, None),
+    ("antigravity", None, None),
+    ("opencode", "unclassified-model", None),
+])
+def test_new_seat_suggests_effort_for_the_selected_program_and_model(tmp_path, program, model, effort):
+    programs = ",".join(dict.fromkeys(("claude", "codex", program)))
+    endpoint = (dict(payment={program: "endpoint"}, provider={program: "local"},
+                     endpoint={program: "http://127.0.0.1:8181/v1"}, key_env={program: "none"})
+                if program in ("pi", "opencode") else {})
+    fields = {"model": model} if model is not None else {}
+    result = proposal(tmp_path, programs, desk="claude", captain="codex", engineer=program,
+                      seats={"engineering": fields}, **endpoint)
+    seat = result.ship.seat("engineering")
+    assert seat.effort == effort
+    assert seat.effort_mode == ("named" if effort is not None else "program-default")
+    assert result.ship.seat("desk").effort == "high"
+
+
+def test_new_setup_does_not_offer_a_muse_effort():
+    defaults = harness.get("muse").default_metadata()
+    assert setup_proposal.new_effort("muse", None, defaults.effort) == defaults.effort
+
+
+def test_new_pi_suggests_effort_after_the_endpoint_supplies_the_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(ProposalOperations, "offered_models", lambda *_: ["qwen3.8-27b"])
+    result = proposal(tmp_path, "claude,codex,pi", desk="claude", captain="codex", engineer="pi",
+                      provider={"pi": "local"}, endpoint={"pi": "http://127.0.0.1:8181/v1"},
+                      key_env={"pi": "none"})
+    seat = result.ship.seat("engineering")
+    assert (seat.model, seat.effort_mode, seat.effort) == ("qwen3.8-27b", "named", "high")
+
+
+@pytest.mark.parametrize("effort", [{}, {"effort": "medium"}])
+def test_editing_the_model_reconsiders_only_a_suggested_effort(tmp_path, effort):
+    (tmp_path / "ships").mkdir()
+    operations = ProposalOperations()
+    operations.project_folder = lambda: tmp_path
+    text, orders, defaults = setup.template()
+    available = operations.discover(defaults)
+    answers = dict(name="aurora", workspace=str(tmp_path), use_defaults="yes", programs="claude,codex,grok",
+                   desk="claude", captain="codex", engineer="grok",
+                   seats={"engineering": {"model": "grok-4.7", **effort}})
+    conversation = setup.Conversation(answers, interactive=False,
+                                      read=lambda _: "seats.engineering.model=unclassified-model",
+                                      write=lambda _: None)
+    first = setup_proposal.build(conversation, operations, text, orders, defaults, available)
+    assert first.ship.seat("engineering").effort == effort.get("effort", "high")
+    conversation.interactive = True
+    assert conversation.review(lambda: []) is None
+    conversation.interactive = False
+    changed = setup_proposal.build(conversation, operations, text, orders, defaults, available)
+    assert changed.ship.seat("engineering").effort == effort.get("effort")
+
+
+def test_explicit_efforts_win_and_the_inline_primary_agrees(tmp_path):
+    result = proposal(tmp_path, "claude,codex", desk="claude", captain="codex", engineer="codex",
+                      seats={"desk": {"effort_mode": "program-default"},
+                             "captain": {"effort": "medium", "pools": [{"harness": "codex"}]}})
+    desk = result.ship.seat("desk")
+    captain = result.ship.seat("captain")
+    assert (desk.effort_mode, desk.effort) == ("program-default", None)
+    assert captain.effort == captain.for_pool("codex").effort == "medium"
+    assert result.ship.seat("engineering").effort == "high"
+
+
+def test_an_extra_worker_and_inline_fallback_get_the_new_suggestions(tmp_path):
+    result = proposal(tmp_path, "claude,codex,grok", desk="claude", captain="claude", engineer="claude",
+                      seats={"captain": {"pools": ["claude", {"harness": "grok", "model": "grok-4.7"}]}})
+    assert result.ship.seat("worker-codex").effort == "high"
+    assert result.ship.seat("captain").for_pool("grok").effort == "high"
+    assert result.ship.seat("worker-grok").effort_mode == "program-default"
+
+
 def test_default_template_keeps_geordi_and_handoff_line(tmp_path):
     text, orders, _ = setup.template()
     current = ship._from_text(text, tmp_path)

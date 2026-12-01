@@ -2,6 +2,8 @@
 
 Quarterdeck costs nothing itself. The agents spend your plans, keys or local compute, and Quarterdeck records every turn they take.
 
+You choose model and effort for each seat during setup. You can change them later with the [seat commands](../README.md#or-use-the-commands).
+
 ## The ledger
 
 Every turn is read from the program's own record and kept: which seat, which pool (a plan, a key or a local model), which order, the tokens (read from the cache, fresh, written to the cache, and written), how long it took, and its tool calls, where the record supplies them.

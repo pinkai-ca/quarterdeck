@@ -238,6 +238,17 @@ def test_existing_keep_does_not_rewrite_declaration(answers):
     assert "up" in operations.calls
 
 
+@pytest.mark.parametrize("mode", ["keep", "update"])
+def test_setup_rerun_keeps_a_saved_crew_effort(answers, mode):
+    original = {**answers, "seats": {role: {"effort": "medium"} for role in ("desk", "captain", "engineering")}}
+    execute(original)
+    folder = Path(answers["folder"])
+    before = (folder / "ship.toml").read_bytes(), ship._git(folder, "rev-parse", "HEAD")
+    execute({**answers, "existing": mode})
+    assert before == ((folder / "ship.toml").read_bytes(), ship._git(folder, "rev-parse", "HEAD"))
+    assert all(seat.effort == "medium" for seat in ship.load(folder).seats.values())
+
+
 def test_existing_update_reuses_set_boundary_and_reports_relaunch(answers):
     execute(answers)
     original_orders = (Path(answers["folder"]) / "orders.md").read_bytes()

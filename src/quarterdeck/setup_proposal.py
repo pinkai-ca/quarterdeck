@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import harness, keyfile, providers, standing
+from .harness.capabilities import SuggestedValue
 from .ship import Ship, ShipError, loopback_endpoint
 from .setup_answers import MISSING, ROLES, put
 
@@ -28,6 +29,16 @@ class Proposal:
 
 def suggested(control) -> tuple[str, str | None]:
     return (control.mode, control.value) if control is not None else ("program-default", None)
+
+
+def new_effort(program: str, model: str | None, default: SuggestedValue | None) -> SuggestedValue | None:
+    """Offer high only for the programs and named models setup knows can take it."""
+    from .harness.pi_thinking import MODEL as PI_REASONING_MODEL
+
+    if (program in ("claude", "codex")
+            or (program, model) in (("pi", PI_REASONING_MODEL), ("grok", "grok-4.7"))):
+        return SuggestedValue("high", "named")
+    return default
 
 
 def display_control(seat, field: str) -> str:
@@ -211,7 +222,12 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
         compatible_legacy(c, role, program)
         metadata = operations.default_metadata(program)
         for field in ("model", "effort"):
-            suggestion = suggested(getattr(metadata, field))
+            default = getattr(metadata, field)
+            if mode == "new" and field == "effort":
+                if program == "pi" and "model" not in fields and "model_mode" not in fields:
+                    continue  # the served model is chosen after its endpoint
+                default = new_effort(program, fields.get("model"), default)
+            suggestion = suggested(default)
             if saved and saved.harness == program:
                 old_mode, old_value = getattr(saved, field + "_mode", None), getattr(saved, field)
                 if old_mode == "program-default":
@@ -265,11 +281,12 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
             if existing and key in existing.seats and existing.seats[key].role != "worker":
                 raise ShipError(f"seat {key} already has another role; use that ship's own arrangement")
             metadata = operations.default_metadata(program)
-            model, effort = suggested(metadata.model), suggested(metadata.effort)
-            seats[key] = {"harness": program, "model_mode": model[0], "effort_mode": effort[0]}
+            model = suggested(metadata.model)
             if metadata.model is None and not metadata.model_default:
                 model = ("named", c.ask(f"model.{program}", f"Model for {program}", served.get(program)))
-                seats[key]["model_mode"] = model[0]
+            default = new_effort(program, model[1], metadata.effort) if mode == "new" else metadata.effort
+            effort = suggested(default)
+            seats[key] = {"harness": program, "model_mode": model[0], "effort_mode": effort[0]}
             if model[1] is not None:
                 seats[key]["model"] = model[1]
             if effort[1] is not None:
@@ -284,6 +301,9 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
             key = f"seats.{role}.model"
             fields["model"] = c.ask(key, f"Model for {ROLE_LABELS.get(role, role)}", served.get(program))
             fields["model_mode"] = "named"
+            if mode == "new" and program == "pi":
+                default = new_effort(program, fields["model"], operations.default_metadata(program).effort)
+                fields.update(c.control(role, "effort", suggested(default)))
         elif not operations.default_metadata(program).model_default and fields.get("model_mode") == "program-default":
             raise ShipError(f"answer seats.{role}.model_mode: {program} needs an explicit served model")
         default_pools = [primary] + [name for name, pool in pool_specs.items() if name != primary
@@ -324,7 +344,12 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
                     if field == "model" and not metadata.model_default and c.supplied(path + ".model") is MISSING:
                         choice[field] = c.ask(path + ".model", f"Model for pool choice {index + 1}")
                     else:
-                        choice.update(c.control(role, f"pools.{index}.{field}", suggested(getattr(metadata, field))))
+                        default = getattr(metadata, field)
+                        if mode == "new" and field == "effort":
+                            default = new_effort(chosen_harness, choice.get("model"), default)
+                            if index == 0 and chosen_harness == program and choice.get("model") == fields.get("model"):
+                                default = SuggestedValue(fields.get("effort"), fields.get("effort_mode", "named"))
+                        choice.update(c.control(role, f"pools.{index}.{field}", suggested(default)))
         if isinstance(choices[0], dict):
             for field in ("harness", "model", "effort"):
                 if choices[0].get(field) != fields.get(field) or field != "harness" and choices[0].get(field + "_mode", "named") != fields.get(field + "_mode", "named"):

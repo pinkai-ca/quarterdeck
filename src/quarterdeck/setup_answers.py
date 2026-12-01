@@ -341,8 +341,12 @@ class Conversation:
                 dependent.update(f"seats.{role}.{key}" for key in SEAT_FIELDS if key != "name" and key != "harness")
             if field.startswith(("payment.", "endpoint.")):
                 dependent.update(name for name in self.suggestions if name.startswith("seats.") and not name.endswith((".name", ".harness")))
+            if field.startswith("seats.") and field.endswith((".model", ".model_mode")):
+                seat_or_choice = field.rsplit(".", 1)[0]
+                dependent.update(f"{seat_or_choice}.{key}" for key in ("effort", "effort_mode"))
             if field.startswith("model."):
-                dependent.update(name for name in self.suggestions if name.endswith((".model", ".model_mode")))
+                dependent.update(name for name in self.suggestions
+                                 if name.endswith((".model", ".model_mode", ".effort", ".effort_mode")))
             for name in dependent & self.suggestions:
                 discard(self.answers, name)
             self.suggestions.difference_update(dependent)

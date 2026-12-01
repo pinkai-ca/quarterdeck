@@ -444,6 +444,12 @@ def first_step(args: argparse.Namespace, *, operations: Operations | None = None
     else:
         declaration, _, _ = template("office")
         office = ships._from_text(declaration, folder)
+        desk = office.seat("desk")
+        effort = setup_proposal.new_effort(desk.harness, desk.model, None)
+        if effort is not None:
+            declaration = ships.edit(declaration, "seats.desk", "effort_mode", effort.mode)
+            declaration = ships.edit(declaration, "seats.desk", "effort", effort.value)
+            office = ships._from_text(declaration, folder)
         ships._validate(office)
     conversation.say(f"Office proposal (not written): {folder}")
     summary = setup_proposal.summary(office, setup_proposal.display_control)

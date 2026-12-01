@@ -57,9 +57,9 @@ Office folder: /home/you/quarterdeck/office
 The office holds your desk; the ship holds its crew. The captain takes orders from desk@office.
 
 Where    Seat       Name     Harness       Model             Effort
-Office   Desk       Maeve    Claude Code   claude-opus-5-5   max
-Ship     Captain    Picard   Codex         gpt-6.2-sol       xhigh
-Ship     Engineer   Geordi   pi            qwen3.8-27b       medium
+Office   Desk       Maeve    Claude Code   claude-opus-5-5   high
+Ship     Captain    Picard   Codex         gpt-6.2-sol       high
+Ship     Engineer   Geordi   pi            qwen3.8-27b       high
 
 Runs on
   Codex         a subscription you are signed in to (~/.codex)
@@ -138,10 +138,10 @@ qd status         # every agent on one screen, then the open orders
 qd watch captain  # one agent in full
 ```
 
-Change a seat, such as the engineer, which the ship file calls `engineering`:
+Change a seat, such as the engineer, which the ship file calls `engineering`. This is also where you change its model and effort:
 
 ```sh
-qd set engineering effort=high        # written to the ship file and committed
+qd set engineering effort=medium      # written to the ship file and committed
 qd set engineering pool=claude        # move it to another plan it has declared
 qd stop engineering                   # interrupt its turn, nothing more
 qd restart engineering                # relaunch it in the same conversation

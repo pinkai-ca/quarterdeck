@@ -18,6 +18,8 @@ Flags, one JSON answers file and ordered edits build the same proposal. File val
 
 Non-TTY or answers-file invocation never opens a dialogue. Missing fields refuse with exact flag/file remedies. `use_defaults=yes` accepts known suggestions only; accept/check/start still need answers. Unknown homes, credentials, URLs, operators or models are never invented.
 
+Setup suggests high effort for a new seat when the program and model support it, including a new office desk. It leaves the effort to the program when support is unknown or there is no such control.
+
 ### Checks, updates and launch
 
 Acceptance precedes writes and readiness probes. Paid check and crew start are separate consents labeled as spending subscription turns; declining leaves the saved declaration and next command. Version/home/account uncertainty remains visible. Setup never signs in, buys or installs native programs. Account questions belong to the person. Informational sign-in hints are never executed.

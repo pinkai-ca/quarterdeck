@@ -14,6 +14,7 @@ import shlex
 import signal
 import sqlite3
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1039,9 +1040,14 @@ def cmd_controls(args: argparse.Namespace) -> Reading:
     if getattr(args, 'harness', None):
         if args.seat:
             raise ShipError('controls: choose a seat or --harness, not both')
+        from .setup_proposal import new_effort
+
         reader = harnesses.get(args.harness)
+        defaults = reader.default_metadata()
+        model = defaults.model.value if defaults.model is not None else None
+        defaults = replace(defaults, effort=new_effort(reader.name, model, defaults.effort))
         return Reading({'harness': reader.name, 'controls': reader.controls(),
-                        'effort': reader.effort_capability(), 'defaults': reader.default_metadata()},
+                        'effort': reader.effort_capability(), 'defaults': defaults},
                        render_harness_controls)
     ship = load_ship(args)
     seat = seat_of(ship, this_seat(ship, args.seat))

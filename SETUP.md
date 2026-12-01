@@ -34,7 +34,7 @@ Ask in this order, a question or two at a time. Offer a suggestion with each, so
 5. **The desk and the crew.** The desk is the agent they talk to, and it sits in their office. The crew is a captain, who turns their word into orders and reviews the work, and an engineer, who builds it. For each of the three:
    - a display name, such as Desk, Captain or Engineer;
    - a harness, from those installed;
-   - a model and an effort. `qd --json controls --harness <name>` gives the efforts that harness takes, where they are measured, and a model and an effort to suggest. No suggestion is checked against their account: say so when you offer one.
+   - a model and an effort. Suggest `high` when the program and model offer it. Otherwise, offer the program's default. `qd --json controls --harness <name>` shows the efforts Quarterdeck knows about. Tell your person that setup has not checked the choices against their account.
 6. **What each harness runs on**: a subscription they are signed in to, an API key, or a local model. For a key, ask for the name of the variable that holds it, never its value. For a local model, ask for its address: the model must be running there. Where a seat may fall back on a second of these, in which order.
 
 ## 4. Show them the ship
@@ -59,8 +59,8 @@ For the ship below, this is the whole file:
   "key_env": {"pi": "none"},
   "seats": {
     "desk": {"name": "Desk"},
-    "captain": {"name": "Captain", "harness": "codex", "effort": "xhigh"},
-    "engineering": {"name": "Engineer", "harness": "pi", "model": "qwen3.8-27b", "effort": "medium"}
+    "captain": {"name": "Captain", "harness": "codex"},
+    "engineering": {"name": "Engineer", "harness": "pi", "model": "qwen3.8-27b"}
   }
 }
 ```
@@ -84,9 +84,9 @@ Office folder: /home/you/quarterdeck/office
 The office holds your desk; the ship holds its crew. The captain takes orders from desk@office.
 
 Where    Seat       Name       Harness       Model             Effort
-Office   Desk       Desk       Claude Code   claude-opus-5-5   max
-Ship     Captain    Captain    Codex         gpt-6-astra       xhigh
-Ship     Engineer   Engineer   pi            qwen3.8-27b       medium
+Office   Desk       Desk       Claude Code   claude-opus-5-5   high
+Ship     Captain    Captain    Codex         gpt-6-astra       high
+Ship     Engineer   Engineer   pi            qwen3.8-27b       high
 
 Runs on
   Codex         a subscription you are signed in to (~/.codex)

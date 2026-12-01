@@ -35,9 +35,29 @@ def test_the_desks_program_use_defaults_accept_and_start_make_the_office_alone_w
     office = ship.load(tmp_path / "office")
     desk = office.seat("desk")
     assert office.kind == "office" and desk.harness == "codex" and desk.pools == ("codex",), "the answer, not claude"
+    assert (desk.effort_mode, desk.effort) == ("named", "high")
     assert set(office.pools) == {"codex"} and office.pool("codex").provider == "openai"
     assert not (tmp_path / "ships" / "crew").exists() and list((tmp_path / "ships").iterdir()) == []
     assert operations.calls == ["discover", "office up", "access"], "no readiness, check or crew start"
+
+
+def test_default_office_setup_and_direct_init_keep_separate_suggestions(answers, tmp_path, monkeypatch):
+    from quarterdeck import cli
+
+    operations = ScriptedOperations()
+    project = tmp_path / "direct"
+    project.mkdir()
+    monkeypatch.setattr(operations, "up_desk", lambda _: "synthetic desk up")
+    monkeypatch.setattr(setup, "Operations", lambda: operations)
+    monkeypatch.setattr(operations, "project_folder", lambda: project)
+    assert cli.main(["init"]) == 0
+    desk = ship.load(project / "office").seat("desk")
+    assert desk.harness == "claude" and (desk.effort_mode, desk.effort) == ("program-default", None)
+
+    monkeypatch.setattr(operations, "project_folder", lambda: tmp_path)
+    first_step(dict(accept="yes", start="no"), operations)
+    desk = ship.load(tmp_path / "office").seat("desk")
+    assert desk.harness == "claude" and (desk.effort_mode, desk.effort) == ("named", "high")
 
 
 def test_the_operator_and_the_office_title_are_applied(office_only, tmp_path):
