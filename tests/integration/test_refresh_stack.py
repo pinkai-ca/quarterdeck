@@ -116,8 +116,8 @@ def test_a_post_busy_for_one_second_waits_it_out(ship, tmux, monkeypatch):
 def test_compaction_is_disarmed_only_by_a_start_after_every_check(ship, tmux, monkeypatch, outcome):
     case = Case(ship, tmux, monkeypatch)
     disarmed = []
-    real = seatmod.Seat._disarm_compaction
-    monkeypatch.setattr(seatmod.Seat, '_disarm_compaction', lambda self: (disarmed.append(self.name), real(self)))
+    real = handoff_refresh._disarm_unless_held  # the act's own disarm, held for a compaction that holds
+    monkeypatch.setattr(handoff_refresh, '_disarm_unless_held', lambda seat: (disarmed.append(seat.name), real(seat))[1])
     if outcome == 'refused':
         case.state = case.state.__class__(**{**case.state.__dict__, 'turn_open': True})
     said = case.act()

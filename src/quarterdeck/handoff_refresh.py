@@ -310,7 +310,8 @@ def check(service, seat, order_id, store, *, own=None):
         return None, 'a delivery to it is in progress'
     held = (recovery.held(seat) or (write_bound.path(service.runtime, seat.name).exists() and 'its write bound')
             or (relaunch_intent.pending(seat) and 'a relaunch of it is pending')
-            or (compaction.lifecycle_pending(service.runtime, seat.name) and 'a compaction start of it is pending')
+            or (compaction.lifecycle_pending(service.runtime, seat.name) and 'a request to relaunch, stop or move it is pending')
+            or compaction_hold(service.runtime, seat.name)
             or (fresh_handoff.active(service.runtime, seat.name) and 'a conversation handoff of it is staged')
             or (refusal.launch_key(seat) in [event.get('launch') for event in refusal.load(service.runtime, seat.name)]
                 and 'its provider refused this conversation'))
@@ -365,6 +366,49 @@ def act(service, data) -> str:
                     'nothing was ended')
 
 
+def compaction_hold(runtime, name) -> str | None:
+    """Why this seat's compaction journal holds a refresh, or None, read by compaction's own reader. It holds what
+    could start or recover the seat, or publish its messages: a readiness ('ready'), the seat's automatic attestation,
+    a claimed or unresolved fresh transition, saved intents not yet published or an unresolved error, and a journal
+    that cannot be read. An open compaction request, a reserved handoff, a manual attestation, a disabled or finished
+    journal start nothing, so they do not hold: the refresh's disarm releases them, as any lifecycle act's does."""
+    from . import compaction
+    try:
+        data = compaction.load(runtime, name)
+    except ShipError:
+        return 'its compaction record cannot be read'
+    except OSError:
+        return 'its compaction record cannot be read'
+    if data is None:
+        return None
+    if data.get('transition') is not None:
+        return 'a compaction fresh start of it is claimed or unresolved'
+    if data.get('ready') is not None or data.get('attestation') is not None:
+        return 'a compaction fresh start of it is ready'
+    if data.get('intents') or data.get('error') is not None:
+        return 'its compaction record holds unfinished work'
+    return None
+
+
+def _disarm_unless_held(seat) -> str | None:
+    """Disarm a prepared compaction under the seat's post, but only if, read again under that post, its journal still
+    holds nothing (compaction_hold): a journal made ready or claimed since the checks is left exactly as it is, and
+    the act is refused. A post busy for the whole wait changed nothing: the busy transition, in its words."""
+    from . import compaction, ship_locks
+    from .seat import BUSY_WORDS, TransitionBusy
+    runtime = seat.ship.runtime
+    try:
+        with post.admission(runtime, seat.name):
+            if held := compaction_hold(runtime, seat.name):
+                return held
+            if compaction.path(runtime, seat.name).exists():
+                compaction.disarm_locked(seat, 'ordinary lifecycle action; prepare a current handoff',
+                                         adopt_successor=True)
+    except ship_locks.Busy:
+        raise TransitionBusy(BUSY_WORDS.format(seat=seat.name)) from None
+    return None
+
+
 def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
     """The act under its claim: every check, the one use, the notice, every check again, then the start."""
     given = REASONS[reason]
@@ -404,7 +448,8 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
         return not_started(why)
     seat.bound_handoff = handoff.id
     try:
-        seat._disarm_compaction()  # every check has passed: a prepared compaction no longer starts it again
+        if held := _disarm_unless_held(seat):  # every check has passed: a prepared compaction no longer starts it
+            return not_started(f'it is held: {held}')
         with relaunch_intent.section(service, seat, 'refresh', resume=False):
             proof = seat._fresh()
     except TransitionBusy as error:  # its post was busy for the whole wait before anything was ended

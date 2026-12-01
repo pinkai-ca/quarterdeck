@@ -357,6 +357,8 @@ def test_what_each_explicit_act_does_after_a_cut(drydock, tmux, monkeypatch, poi
             conversation = 'new'
     except ShipError:
         conversation = 'refused'
+    if stray and stray <= panes() and panes() - stray:
+        conversation = 'second program'  # a new window beside the stray one, whether the act then said refused
     intent = 'kept' if relaunch_intent.path(ship.runtime, 'worker-1').exists() else 'cleared'
     print(f'\n[table] {point} | qd {act}: {conversation}, intent {intent}')
     assert (conversation, intent) == TABLE[(point, act)], (stray, panes())
