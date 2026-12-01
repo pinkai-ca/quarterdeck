@@ -37,6 +37,7 @@ RETIRED = 'retired'
 GO, CANCEL = 'go', 'cancel'
 VERSION = 1
 LIMIT = 64 * 1024  # an attempt's own files are small; a larger one is not its own
+LAUNCH_LIMIT = 64 * 1024 * 1024  # a launch record holds its argv, a brief and an opening included: read whole
 
 
 class Damaged(Exception):
@@ -75,7 +76,7 @@ def _create(path: Path, data: bytes, mode: int = 0o600) -> None:
     _sync_folder(path.parent)
 
 
-def _read(path: Path) -> bytes | None:
+def _read(path: Path, limit: int = LIMIT) -> bytes | None:
     """A file's bytes, read without following a link; None if it does not exist; Damaged otherwise."""
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -84,10 +85,13 @@ def _read(path: Path) -> bytes | None:
     except OSError as error:
         raise Damaged(f'{path.name} cannot be read ({type(error).__name__})') from None
     try:
-        data = os.read(descriptor, LIMIT + 1)
+        data, chunk = b'', b'.'
+        while chunk and len(data) <= limit:
+            chunk = os.read(descriptor, 1 << 20)
+            data += chunk
     finally:
         os.close(descriptor)
-    if len(data) > LIMIT:
+    if len(data) > limit:
         raise Damaged(f'{path.name} is larger than its form')
     return data
 
@@ -111,7 +115,7 @@ def digest(data: bytes) -> str:
 
 def launch_digest(trusted: Path) -> str | None:
     """The digest of the launch record on file, or None when there is none."""
-    raw = _read(Path(trusted) / trusted_files.LAUNCH)
+    raw = _read(Path(trusted) / trusted_files.LAUNCH, LAUNCH_LIMIT)
     return None if raw is None else digest(raw)
 
 

@@ -88,9 +88,26 @@ def received(seat: seatmod.Seat, opening: str) -> str:
     return opening if found is None else opening + "\n" + Path(found.group(1)).read_text(encoding="utf-8")
 
 
+_LAUNCH_WORDS: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def launch_words_seen(monkeypatch):
+    """Each seat's launch words as its start computed them: launch.sh now starts only the gate, and the words live in
+    the attempt's own command, which the gate takes on 'go'."""
+    real = seatmod.Seat._launch_words
+
+    def seen(self, *args, **kwargs):
+        found = real(self, *args, **kwargs)
+        _LAUNCH_WORDS[str(self.trusted)] = list(found)
+        return found
+    monkeypatch.setattr(seatmod.Seat, '_launch_words', seen)
+    _LAUNCH_WORDS.clear()
+    yield
+
+
 def words(seat: seatmod.Seat) -> list[str]:
-    script = (seat.trusted / "launch.sh").read_text(encoding="utf-8")
-    return shlex.split(script.split("\n", 2)[2])
+    return _LAUNCH_WORDS[str(seat.trusted)]
 
 
 def jail_words(seat: seatmod.Seat) -> list[str]:

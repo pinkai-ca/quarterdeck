@@ -20,7 +20,7 @@ import time
 
 LIMIT_SECONDS = 120.0
 POLL_SECONDS = 0.05
-READ_LIMIT = 64 * 1024 * 16  # the command file holds the opening; the others are small
+READ_LIMIT = 64 * 1024 * 1024  # the command and the launch record hold the argv, a brief and an opening
 
 
 def _read(path, limit=READ_LIMIT):
