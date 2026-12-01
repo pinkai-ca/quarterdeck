@@ -76,7 +76,7 @@ def wall_reason(ship: Ship, program: str, now: datetime) -> str | None:
     from .check import check_pool
     pool, refused = check_pool(ship, harnesses.get(program))
     if pool is None:
-        return f"{refused or 'no compatible declared pool'}; try again the next night"
+        return f'{refused}; try again the next night'
     try:
         book = Ledger.reading(ship.runtime / 'ledger.sqlite')
         if book is None:
@@ -190,10 +190,7 @@ def checkable(name: str) -> bool:
 
 
 def pooled(ship: Ship, readings) -> list[dict]:
-    """``readings`` with one unknown-use row for each checkable program that opts in by its adapter
-    (``daily_live_by_pool``), has no reading, and has the pool its check would run on: a program no seat runs, whose
-    subscription is kept for checks. Every other program is planned from its readings alone."""
-    from .check import check_pool
+    """Plan a pool-only program when its native provider is declared, even if preflight must skip the check."""
     rows = list(readings or ())
     seen = {row.get("harness") for row in rows if isinstance(row, dict)}
     for name in harnesses.NAMES:
@@ -203,10 +200,9 @@ def pooled(ship: Ship, readings) -> list[dict]:
             adapter = harnesses.get(name)
             if getattr(adapter, "daily_live_by_pool", False) is not True:
                 continue
-            pool, _ = check_pool(ship, adapter)
         except ShipError:
             continue
-        if pool is not None:
+        if any(pool.provider == adapter.native_provider for pool in ship.pools.values()):
             rows.append(dict(harness=name, working_now=None, last_turn_ended=None))
     return rows
 
@@ -429,6 +425,12 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
     The workspace sits beside the copied ship, outside its folder and away from the originating project.
     Remove both with the throwaway and its server afterward.
     """
+    from .check import check_pool
+
+    adapter = harnesses.get(program)
+    pool, refused = check_pool(origin, adapter)
+    if pool is None:
+        return CheckRun(program, None, '', not_tested=f'{refused}; try again the next night')
     parent = root / f"qd-daily-live-{secrets.token_hex(8)}"
     owned = None
     tmux = None
@@ -436,6 +438,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
     output = ""
     socket = None
     retained = None
+    not_tested = None
     week = None
     folder = None
     try:
@@ -445,9 +448,14 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
         shutil.copytree(origin.folder, folder, symlinks=True,
                         ignore=shutil.ignore_patterns("runtime", ".git", "__pycache__"))
         copied = shipmod.load(folder)
+        declaration = copied.file.read_text()
+        original_layout = shipmod._from_text(declaration, origin.folder)
+        if check_pool(original_layout, adapter)[0] != pool:
+            not_tested = 'the declared check pool changed; try again the next night'
+            raise ShipError(not_tested)
         workspace = parent / 'workspace'
         workspace.mkdir(mode=0o700)  # a fresh writable folder, never the originating workspace
-        declaration = shipmod.edit(copied.file.read_text(), 'ship', 'workspace', str(workspace))
+        declaration = shipmod.edit(declaration, 'ship', 'workspace', str(workspace))
         for name in copied.seats:
             declaration = shipmod.edit(declaration, f'seats.{name}', 'cwd', str(workspace))
         durable.replace_file(folder / 'ship.toml', declaration)
@@ -463,6 +471,10 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
             qd = qd or installed_qd(origin)
         else:
             qd = str(install.stage_disposable_copy(origin, copied))
+            running, staged = install.LOADED_COPY, install.installed(copied.runtime)
+            if not running or not staged or any(running[key] != staged.get(key) for key in ('commit', 'package_digest')):
+                not_tested = 'the installed framework could not be matched to this nightly run; try again the next night'
+                raise ShipError(not_tested)
         tmux = open_private(parent)
         socket = tmux.socket
         pool_fence.bind_socket(parent, folder, socket)  # the scratch names its server before the check starts
@@ -490,7 +502,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
             retained = _release(tmux, owned)
         except OSError as error:
             retained = f"throwaway retained at {parent}: {error}"
-    return CheckRun(program, code, output, place=str(parent), socket=socket, retained=retained, week=week)
+    return CheckRun(program, code, output, place=str(parent), socket=socket, retained=retained, week=week,
+                    not_tested=not_tested)
 
 
 def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRun],
@@ -513,6 +526,8 @@ def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRu
         run = results[choice.program]
         if run.not_tested:
             lines.append(f'{choice.program}: not tested: {run.not_tested}')
+            if run.retained:
+                lines.append(f'  retained: {run.retained}')
             continue
         if run.exit_code == 0 and not run.retained:
             state = "check passed"

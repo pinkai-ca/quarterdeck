@@ -1,12 +1,11 @@
 """A pool paid by a key is declared and chosen like any other. What holds a seat back is its key being missing or
 refused: that one seat, at that door, in a line that names the key file. Synthetic keys only."""
 
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import check, compaction, daily_live, doctor, harness, keyfile, quota
+from quarterdeck import compaction, doctor, harness, keyfile, quota
 from quarterdeck.ship import KeyRefused, Pool
 from .test_compaction_protocol import ready, world  # noqa: F401
 from .test_cross_program_failover import running, usage  # noqa: F401
@@ -122,24 +121,7 @@ def test_a_fresh_start_after_compactions_without_its_key_leaves_the_seat_running
         f'worker: its pool {name}: no key file at {key_file.path}; nothing was started')
 
 
-# -- qd check, the nightly live check and qd doctor's own seat -------------------------------------------------------
-
-def test_qd_check_takes_a_key_pool_whose_key_is_there_and_says_why_when_it_is_not(key_file, tmp_path):
-    fake = harness.get('fake')
-    paid = Pool('paid', 'synthetic', api_key='keys:paid', ship_folder=tmp_path)
-    free = Pool('free', 'synthetic')
-    assert check.check_pool(SimpleNamespace(pools={'paid': paid, 'free': free}), fake) == (free, None), 'no key yet'
-    only = SimpleNamespace(pools={'paid': paid})
-    refused = f'check-fake: its pool paid: no key file at {key_file.path}; nothing was started'
-    assert check.check_pool(only, fake) == (None, refused)
-    checks, version = check._check(only, 'fake', None, fake)  # returns before any seat, session or home is made
-    assert version is None and [(c.name, c.passed, c.detail) for c in checks] == [('pool', False, refused)]
-    now = datetime(2026, 11, 16, tzinfo=timezone.utc)
-    assert daily_live.wall_reason(only, 'fake', now) == f'{refused}; try again the next night'
-    key_file.write(paid=KEY)
-    assert check.check_pool(only, fake) == (paid, None)
-    assert check.check_pool(SimpleNamespace(pools={}), fake) == (None, None)
-
+# -- qd doctor's own seat -------------------------------------------------------------------------------
 
 def test_qd_doctor_names_the_key_when_only_pools_without_one_could_carry_its_seat(key_file, tmp_path):
     paid = Pool('paid', 'synthetic', api_key='keys:paid', ship_folder=tmp_path)

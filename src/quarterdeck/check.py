@@ -38,7 +38,7 @@ from .drill import Check, wait_for
 from .harness.base import _version_in_runtime, program_where, record_fingerprint
 from .harness.capabilities import screen_forms
 from .seat import Seat, collect_check_cleanup_notices, program_path, temporary_seat
-from .ship import SeatSpec, Ship, ShipError
+from .ship import Pool, SeatSpec, Ship, ShipError
 from . import ship as shipmod
 from .tmux import Tmux, TmuxError
 
@@ -169,15 +169,19 @@ def check(ship: Ship, name: str, tmux: Tmux, *, model: str | None = None,
     return checks
 
 
-def check_pool(ship: Ship, harness) -> tuple[object | None, str | None]:
-    """The pool qd check launches its seat on: the first declared pool the program runs on whose key, if a key pays
-    for it, can be read. With none, why not, where only such a key stands in the way, else None as well. The nightly
-    live check reads the same pool (daily_live.wall_reason)."""
-    compatible = [p for p in ship.pools.values() if keyfile.accepts(harness, p) is None]
-    pool = next((p for p in compatible if keyfile.usable(p)), None)
-    if pool is None and compatible:
-        return None, f"check-{harness.name}: its pool {compatible[0].name}: {keyfile.problem(compatible[0])}; nothing was started"
-    return pool, None
+def check_pool(ship: Ship, harness) -> tuple[Pool | None, str | None]:
+    """The first compatible subscription or keyless loopback pool, using declaration metadata alone."""
+    for pool in ship.pools.values():
+        if getattr(pool, 'paid_by_key', None) is not False:
+            continue
+        kind = getattr(pool, 'kind', None)
+        endpoint = getattr(pool, 'endpoint', None)
+        if kind != 'subscription' and not (kind == 'endpoint' and isinstance(endpoint, str)
+                                           and shipmod.loopback_endpoint(endpoint)):
+            continue
+        if keyfile.accepts(harness, pool) is None:
+            return pool, None
+    return None, f'no compatible subscription or local pool is declared for {harness.name}'
 
 
 def program_found(harness, where: str | None) -> bool:
@@ -200,7 +204,7 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
         model = check_model
     pool, refused = check_pool(ship, harness)
     if pool is None:
-        return [ProbeCheck('pool', False, refused or f'no compatible declared pool for {name}', 'pool')], None
+        return [ProbeCheck('pool', False, f'{refused}; no check was started', 'pool')], None
     harness = shipmod.program_adapter(ship, harness)
     pin = getattr(harness, 'program_pin', None)
     try:
