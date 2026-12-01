@@ -148,3 +148,27 @@ def test_a_filed_control_request_is_named_as_a_request_that_could_change_it(ship
     said = case.act()
     assert said.startswith('refused: ') and ('it is held: a request that could change it is pending, or a request '
                                              'cannot be read') in said
+
+
+def test_qd_down_then_qd_up_after_a_cut_at_the_window_keeps_the_one_warning(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    cut_short(case, monkeypatch, 'just after the new window opens')
+    case.now().down()  # nothing on file to take down: the window no record names is left as it is
+    case.now().up(resume=False)  # then a later start beside it
+    assert [line['outcome'] for line in next_service(case)] == ['kept']
+    assert every_line(case) == [RI.CUT_SHORT_MAYBE_NEW.format(seat='worker-1')]
+
+
+def test_a_persons_start_killed_under_the_refresh_intent_leaves_it_and_is_never_finished(ship, tmux, monkeypatch):
+    from .test_refresh_cut_short import ServiceEnded, snapshot
+    case = Case(ship, tmux, monkeypatch)
+    cut_short(case, monkeypatch, 'after the stop, before the record pin goes')
+    before = intent_bytes(ship)
+    with shutdown.Stop(ship.runtime).installed():
+        with pytest.raises(ServiceEnded):
+            with relaunch_intent.section(None, case.now(), 'relaunch', resume=False):
+                raise ServiceEnded('the service killed during a person\'s start under the intent')
+    assert intent_bytes(ship) == before
+    seen = snapshot(case)
+    assert [line['outcome'] for line in next_service(case)] == ['kept'], 'nothing finished, nothing started'
+    assert snapshot(case) == seen

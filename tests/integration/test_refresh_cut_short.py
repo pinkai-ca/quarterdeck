@@ -325,7 +325,7 @@ def pinned(drydock, tmux):
 
 ACTS = {'up': dict(seat='worker-1', fresh=False, pool=None), 'up --fresh': dict(seat='worker-1', fresh=True, pool=None),
         'restart': dict(seat='worker-1', cancel=None),
-        'fresh': dict(seat='worker-1', cancel=None), 'down': dict(seat='worker-1')}
+        'fresh': dict(seat='worker-1', cancel=None), 'down': dict(seat='worker-1'), 'stop': dict(seat='worker-1')}
 # What each explicit act does after a refresh cut short at each point, on a conversation the fake program wrote:
 # (conversation, intent). 'OLD' is the old conversation resumed; 'refused' starts nothing.
 TABLE = {
@@ -339,6 +339,8 @@ TABLE = {
     ('just after the new window opens', 'restart'): ('second program', 'kept'),
     ('just after the new window opens', 'fresh'): ('second program', 'kept'),
     ('just after the new window opens', 'down'): ('down', 'kept'),
+    ('after the stop, before the record pin goes', 'stop'): ('refused', 'kept'),  # no service to ask: refused
+    ('just after the new window opens', 'stop'): ('refused', 'kept'),
 }
 
 
