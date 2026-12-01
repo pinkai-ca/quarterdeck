@@ -179,7 +179,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.output_limits, 'at output limit'),
         _named((facts.startup_delivery,) if facts.startup_delivery else (), 'startup holds', singular='startup hold'),
         _named(facts.ledger_recovery, 'ledger recovery alerts', singular='ledger recovery alert'),
-        _named(facts.release_failures, 'release discovery holds', singular='release discovery hold'),
+        _named(facts.release_failures, 'release looks held', singular='release look held'),
         _named((accounting,) if accounting else (), 'accounting alerts', singular='accounting alert'),
         _named((facts.retirement,) if facts.retirement else (), 'retirement alerts', singular='retirement alert'),
         _named(barriers, 'service stop barriers', singular='service stop barrier'),
@@ -206,6 +206,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named((facts.cutover,) if facts.cutover else (), 'server changes needed', singular='server change needed'),
         _named(facts.operational_notices, 'tool notices', singular='tool notice'),
         _named(facts.release_notices, 'release notices', singular='release notice'),
+        _named(facts.release_waits, 'release test waits', singular='release test wait'),
         _named(getattr(facts, 'tended_relations', ()), 'tended ships unproved', singular='tended ship unproved'),
     )
     return Headline(_plain(lead), tuple(group for group in immediate if group.count or group.summary == '0 waiting'),

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 import hashlib
 from email.message import Message
@@ -39,6 +39,8 @@ PLATFORMS = ('linux-x64', 'linux-arm64')
 RELEASE_DIRECTORY = re.compile(r'claude-(' + VERSION.pattern + r')-linux-(?:x64|arm64)-[0-9a-f]{64}')
 FILE_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 STAGE = '.claude-stage'
+BAD_WAIT = (None, None)
+VERIFIED_RESULTS = ('staged', 'duplicate', 'unchanged')
 
 
 class Reason(StrEnum):
@@ -143,6 +145,12 @@ class State:
         return candidate
 
 
+@dataclass(frozen=True)
+class Waiting:
+    version: str
+    found_at: str | None
+
+
 def _clock() -> datetime:
     return datetime.now(UTC)
 
@@ -177,13 +185,15 @@ def _state_folder(root: Directory, *, create: bool = False):
             yield folder
 
 
-def _read_state(folder: Path) -> State:
+def _read_state(folder: Path, *, saved_at=None) -> State:
     try:
         fd = _owned_file(folder / 'state.json', FILE_READ, 0o600)
     except FileNotFoundError:
         return State()
     with os.fdopen(fd, 'rb') as stream:
         raw = stream.read(METADATA_BYTES + 1)
+        if saved_at is not None:
+            saved_at.append(datetime.fromtimestamp(os.fstat(fd).st_mtime, UTC))
     if len(raw) > METADATA_BYTES:
         return State()
     try:
@@ -196,8 +206,9 @@ def _read_state(folder: Path) -> State:
         return State()
 
 
-def _write_state(folder: Directory, state: State) -> None:
-    temporary = folder.path / '.state.tmp'
+def _write_state(folder: Directory, state: State | Waiting) -> None:
+    name = 'waiting' if isinstance(state, Waiting) else 'state'
+    temporary = folder.path / f'.{name}.tmp'
     temporary.unlink(missing_ok=True)
     fd = _owned_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w', encoding='ascii') as stream:
@@ -205,8 +216,96 @@ def _write_state(folder: Directory, state: State) -> None:
         stream.write('\n')
         stream.flush()
         os.fsync(stream.fileno())
-    temporary.replace(folder.path / 'state.json')
+    temporary.replace(folder.path / f'{name}.json')
     os.fsync(folder.fd)
+
+
+def _read_waiting(folder: Path):
+    try:
+        fd = _owned_file(folder / 'waiting.json', FILE_READ, 0o600)
+        with os.fdopen(fd, 'rb') as stream:
+            if os.fstat(fd).st_nlink != 1:
+                return BAD_WAIT
+            raw = stream.read(1025)
+        row = json.loads(raw, object_pairs_hook=_unique) if len(raw) <= 1024 else {}
+        version, at = row['version'], row['found_at']
+        at = datetime.fromisoformat(at) if at is not None else None
+        if set(row) == {'version', 'found_at'} and _version(version) and (at is None or at.utcoffset() == timedelta()):
+            return version, at
+    except FileNotFoundError:
+        return None
+    except (OSError, Held, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return BAD_WAIT
+
+
+def _pending_version(state):
+    try:
+        candidate = state.candidate()
+        return candidate.version if candidate else None
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def _record_waiting(folder, previous, saved, pin, clock):
+    version = _pending_version(saved)
+    if not version or saved.result not in VERIFIED_RESULTS or saved.version != version:
+        return
+    old = _read_waiting(folder.path)
+    if old == BAD_WAIT:
+        return  # missing history here must not turn into a shorter known wait
+    active = _version_parts(_active_version(pin))
+    if _version_parts(version) <= active:
+        return
+    prior = _pending_version(previous)
+    if prior and _version_parts(prior) > active:
+        version = max(version, prior, key=_version_parts)
+    if old is not None and _version_parts(old[0]) > active:
+        if _version_parts(version) <= _version_parts(old[0]):
+            return
+        _, at = old
+    else:
+        at = clock()
+        at = at if at >= _window(_used_day(saved.used_date)) else None
+    _write_state(folder, Waiting(version, at.isoformat() if at else None))
+
+
+def waiting(ship):
+    """A saved verified candidate, independent of discovery scheduling and its alerts."""
+    if getattr(ship, 'tended_by', None) is not None:
+        return None
+    state, file_time = State(), []
+    try:
+        with _directory(ship.runtime) as root, _state_folder(root) as folder:
+            record = _read_waiting(folder.path)
+            with suppress(OSError, Held, ValueError, OverflowError):
+                state = _read_state(folder.path, saved_at=file_time)
+    except (OSError, Held):
+        return None
+    pending = _pending_version(state)
+    version = max(filter(None, (pending, record[0] if record else None)), key=_version_parts, default=None)
+    uncertain = f'{SOURCE} release test wait unknown (date unknown)' if record == BAD_WAIT else None
+    if version is None:
+        return uncertain
+    try:
+        pin = _active_version(ship.program_pins.get(SOURCE))
+    except Held:
+        pin = None
+    if pin and _version_parts(version) <= _version_parts(pin):
+        return uncertain
+    at = None
+    if record and record != BAD_WAIT and (not pin or _version_parts(record[0]) > _version_parts(pin)):
+        _, at = record
+    elif record != BAD_WAIT and pending == state.version and state.result in VERIFIED_RESULTS and file_time:
+        used = _used_day(state.used_date)
+        if used == file_time[0].date() and file_time[0] >= _window(used):
+            at = file_time[0]  # proof by the saved completion, not by the date of reservation
+    day = at.astimezone().strftime('%m-%d') if at else None
+    if pin:
+        timing = f'found by {day}' if day else 'date unknown'
+        return f'{SOURCE} {version} is waiting for its test ({timing}); pin is {pin}'
+    found = f'found by {day}' if day else 'was found (date unknown)'
+    return f'{SOURCE} {version} {found}; pin unknown'
 
 
 def _audit(folder: Path, **receipt) -> None:
@@ -599,7 +698,11 @@ def _poll(root: Directory, folder: Directory, pin, clock) -> datetime:
     except (OSError, ValueError, KeyError, TypeError):
         _write_state(folder, replace(reserved, result='held', error=Reason.STORAGE))
     else:
-        _write_state(folder, replace(success, used_date=reserved.used_date))
+        saved = replace(success, used_date=reserved.used_date)
+        _write_state(folder, saved)
+        # The optional status history cannot change the saved look or its next time.
+        with suppress(Exception):
+            _record_waiting(folder, state, saved, pin, clock)
     return _window(now.date() + DAY)
 
 

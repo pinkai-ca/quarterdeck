@@ -759,6 +759,7 @@ class Facts:
     release_failures: list[str] = field(default_factory=list)
     credential_recoveries: list[str] = field(default_factory=list)
     release_notices: list[str] = field(default_factory=list)
+    release_waits: list[str] = field(default_factory=list)
     tended_relations: list[str] = field(default_factory=list)  # a ship naming this tender, unproved (tended_access)
     pane_exits: dict[str, tuple[datetime | None, int | None]] = field(default_factory=dict)
 
@@ -1491,6 +1492,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     now = post.now()
     from . import brief_change, compaction_alert, jail_end, ledger_recovery, model_mismatch, pr_screen, stop_barrier, write_bound
     from . import program_holds, program_rollout, raise_notice
+    from .harness import claude_release
     outcomes, outcome_errors = check_reading if check_reading is not None else check_outcome.collect(ship.runtime)
     seat_programs = {}
     for seat in selected:
@@ -1515,6 +1517,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
             failures, notices = source.status(ship)
             release_failures.extend(failures)
             release_notices.extend(notices)
+    release_wait = claude_release.waiting(ship)
     from . import usage_forecast
     lists = _replay(reading)
     fields = _post_fields(ship, store, attempts, post_held, records, latest, lists['waiting'], reading)
@@ -1550,6 +1553,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         usage_errors=quota.pacing_alerts(ship, now),
         release_failures=release_failures,
         release_notices=release_notices,
+        release_waits=[release_wait] if release_wait else [],
         **({} if alerts_only else dict(walls=walls if walls is not None else ledger_walls(ship),
                                        usage=headline_readings(ship))),
         disks=disks([ship.runtime, ship.workspace, Path(tempfile.gettempdir())]),

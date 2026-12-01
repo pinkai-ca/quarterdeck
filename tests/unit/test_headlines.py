@@ -122,6 +122,14 @@ def test_alert_overflow_counts_held_seats_and_keeps_allowance_facts(tmp_path, mo
     assert len(many.usage) == 10 * len(rows) and many.walls == ['long wall reason' * 20]
 
 
+@pytest.mark.parametrize(('count', 'summary'), [(1, '1 release look held'), (2, '2 release looks held')])
+def test_compact_release_look_group_uses_the_desk_words(count, summary):
+    holds = [f'synthetic release hold {i}' for i in range(count)]
+    facts = watch.Facts('ok', 0, 0, 0, release_failures=holds)
+    assert summary in headlines.render(headlines.sections(facts), compact=True)
+    assert headlines.details(facts) == holds
+
+
 def test_a_short_resting_hold_keeps_the_desk_when_only_the_desk_may_release_it():
     pool = 'synthetic-' * 30
     facts = watch.Facts('down', 0, 0, 0, relaunches=[
