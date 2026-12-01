@@ -12,6 +12,9 @@ Your subscription works in the vendor's own program, you can attach to any agent
 **What happens if two agents edit the same file?**
 Quarterdeck carries the messages; it does not manage branches. The default crew has one builder. How a bigger crew splits its work is up to its orders: the crew that builds Quarterdeck gives each change its own git worktree. [The crew that builds Quarterdeck](CREW.md).
 
+**Who reads the code?**
+Mainly the crew's agents read the code. The captain reviews every change, and the First Officer runs the whole suite and signs off on the exact commit before it lands. I rarely read it myself. When I have a question or a concern about the code, I ask my desk, and it reports the answer back to me. [The crew that builds Quarterdeck](CREW.md).
+
 **Is moving between plans allowed by the vendors?**
 Quarterdeck moves a seat only along a list you wrote. On a subscription it runs the vendor's own program under your sign-in. Each vendor's own words are on [Accounts, keys and failover](ACCOUNTS.md). Read them, and decide.
 
