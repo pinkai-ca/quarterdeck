@@ -16,7 +16,7 @@ from quarterdeck.door import CONFIRM_SECONDS
 from quarterdeck.harness.base import Usage, Window
 from quarterdeck.tmux import Tmux
 
-from .waiting import await_drop, posted_short, wait_for
+from .waiting import await_drop, decided, posted_short, wait_for
 from .progress import service_progress
 from quarterdeck.harness.synthetic_control import Rendezvous, events
 
@@ -149,7 +149,7 @@ def test_a_worker_starts_fresh_after_its_order_closes(ship: shipmod.Ship, tmux: 
     wait_for(lambda: not post.Store(ship.runtime).open_for("worker-1"), seconds=20)
     report = post.Store(ship.runtime).all()[-1]
     assert report.kind == "report" and report.sender == "worker-1" and report.to == "operator"
-    wait_for(lambda: (launched := worker.launched()) and launched.at != first_launch.at, seconds=20)  # law: context-is-cache
+    wait_for(lambda: (launched := decided(worker)) and launched.at != first_launch.at, seconds=20)  # law: context-is-cache
     assert worker.launched().resume is None, "fresh: a new conversation"
     assert "fake-2" in worker.launched().argv, "the service read the ship file afresh, not what it loaded at start"  # law: ship-file
     book_path = ship.runtime / "ledger.sqlite"
@@ -280,7 +280,7 @@ def test_a_restart_waits_for_the_turn_to_end(ship: shipmod.Ship, tmux: Tmux, cap
     wait_for(lambda: (record := captain.record()) and captain.harness.state(record).turn_open, seconds=15)
     proof = qd(capsys, "restart", "captain")
     assert proof.startswith("qd stopped waiting for request ") or "resumed" in proof
-    wait_for(lambda: (launched := captain.launched()) and launched.at != first.at, seconds=30)
+    wait_for(lambda: (launched := decided(captain)) and launched.at != first.at, seconds=30)
     turns = captain.harness.turns(captain.record())
     assert turns and all(t.ended for t in turns), "the running turn ended before the relaunch"
     assert captain.launched().resume is not None, "a restart resumes"
@@ -366,7 +366,7 @@ def test_a_seat_moves_on_at_a_wall_and_stays(ship: shipmod.Ship, tmux: Tmux, cap
     book = ledger.Ledger(ship.runtime / "ledger.sqlite")
     book.record_usage("fake", Usage((Window("5h", 1.0, datetime.now(timezone.utc) + timedelta(hours=1)),), datetime.now(timezone.utc)))
     book.close()
-    wait_for(lambda: (launched := captain.launched()) and launched.at != first.at, seconds=20)
+    wait_for(lambda: (launched := decided(captain)) and launched.at != first.at, seconds=20)
     assert captain.pool.name == "fake-2" and captain.launched().pool == "fake-2"
     notice = wait_for(lambda: [m for m in post.Store(ship.runtime).all() if m.sender == "ship" and "moved to pool" in m.body], seconds=10)[0]
     assert notice.body == "moved to pool fake-2 from fake at its wall"

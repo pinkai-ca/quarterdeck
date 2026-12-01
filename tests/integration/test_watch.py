@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -50,6 +51,7 @@ def test_activity_and_door_from_record_and_screen(ship: shipmod.Ship, tmux: Tmux
     r = watch.reading(captain)
     assert r.today.known > 0 and r.today.unmeasured == 0 and r.model == "fake-1" and r.pool == "fake" and r.harness == "fake" and r.version == "fake"
     captain.down()
+    shutil.rmtree(captain.trusted / 'attempts')  # the hand-made record below models a launch from before the gate
     tmux.new_session("Bridge") if not tmux.has_session("Bridge") else None
     pane = tmux.new_window("Bridge", "Chair", ship.folder, ["sh", "-c", "exit 7"])
     (ship.runtime / "trusted" / "captain" / "launch.json").write_text(

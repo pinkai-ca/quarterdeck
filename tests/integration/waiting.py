@@ -199,3 +199,16 @@ def attached_client(command, attached, *, event: str | None = None, patience=5.0
                                  f'output:\n{captured}') from error
         finally:
             client.stdin.close()
+
+
+def decided(seat):
+    """A seat's launch for a test that polls while another process starts it: a start not decided yet (refused by
+    launched() between its launch record and its 'go') reads as no launch yet. ``seat`` may be a function that builds
+    the seat, whose building reads its launch too. Every other refusal is raised."""
+    from quarterdeck.seat import LaunchUnreadable, SelectionError
+    try:
+        return (seat() if callable(seat) else seat).launched()
+    except (LaunchUnreadable, SelectionError) as refused:
+        if 'its start is not decided' in str(refused):
+            return None
+        raise

@@ -11,7 +11,7 @@ from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.harness.synthetic_control import Rendezvous, events
 from quarterdeck.seat import EXPLICIT, Seat
 from .progress import service_progress
-from .waiting import wait_for
+from .waiting import decided, wait_for
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -103,7 +103,7 @@ def test_a_live_choice_waits_and_keeps_the_record_both_ways(ship, tmux, capsys, 
         assert current().launched() == original
         gate.release()
 
-    paid = wait_for(lambda: (launch := current().launched()) and launch.pool == 'paid' and launch)
+    paid = wait_for(lambda: (launch := decided(current)) and launch.pool == 'paid' and launch)
     service_progress(ship, seconds=20)
     assert current().launched() == paid and paid.pool_selected == 'paid'
     assert paid.resume == seat.harness.session_id(record) and current().record() == record
@@ -213,10 +213,10 @@ def test_automatic_fallback_remains_eligible_to_return(ship, tmux, capsys):
     wait_for(lambda: at_rest(seat))
     record = seat.record()
     allowance(ship, 1.0)
-    paid = wait_for(lambda: (launch := current().launched()) and launch.pool == 'paid' and launch)
+    paid = wait_for(lambda: (launch := decided(current)) and launch.pool == 'paid' and launch)
     assert paid.pool_selected is None and current().record() == record
     allowance(ship, 0.0)
-    restored = wait_for(lambda: (launch := current().launched()) and launch.pool == 'fake' and launch)
+    restored = wait_for(lambda: (launch := decided(current)) and launch.pool == 'fake' and launch)
     assert restored.resume == paid.resume and current().record() == record
 
 
@@ -331,6 +331,6 @@ def test_a_persons_queued_turn_and_draft_keep_their_launch(ship, tmux, capsys):
         assert current().launched() == original
         assert seat.harness.screen(tmux.capture(seat.pane().id)).box == 'a human draft'
         tmux.keys(seat.pane().id, 'C-u')
-    paid = wait_for(lambda: (launch := current().launched()) and launch.pool == 'paid' and launch)
+    paid = wait_for(lambda: (launch := decided(current)) and launch.pool == 'paid' and launch)
     assert paid.resume == seat.harness.session_id(record) and current().record() == record
     assert any(entry.text == 'queued human turn' for entry in current().harness.inputs(record))
