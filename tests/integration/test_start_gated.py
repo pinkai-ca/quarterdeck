@@ -52,8 +52,8 @@ def test_a_start_killed_before_its_decision_never_starts_and_the_next_start_canc
     gate_panes = live_panes(tmux)
     assert gate_panes, 'the gate runs in its window'
     again = seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux)
-    again.up(resume=False)  # settles the first: cancel wins
-    assert first.decision()['word'] == sa.CANCEL
+    again.up(resume=False)  # settles the first: cancel wins; once its own 'go' is on file, the first is pruned
+    assert not first.path.exists(), 'pruned: only a cancelled, retired or earlier-boot attempt goes'
     wait_for(lambda: not (live_panes(tmux) & gate_panes), 10)  # the first gate read 'cancel' and exited
     assert len(live_panes(tmux)) == 1, 'exactly one program: the second start\'s'
 
