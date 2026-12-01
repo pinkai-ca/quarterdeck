@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence, TYPE_CHECKING
 
-from . import durable, pane_obstruction, post, post_dir
+from . import durable, pane_obstruction, post, post_dir, ship_locks
 from . import input_receipt
 from .harness import closed_record
 from .harness.capabilities import persistent_screen_queue
@@ -812,7 +812,9 @@ def _reconcile_inventory(service, records):
         try:
             with lifecycle.claim(service.runtime, name):
                 paths.update(_reconcile_claimed(service, seat, attempts, latest=latest))
-        except lifecycle.Busy:
+        except (lifecycle.Busy, ship_locks.Busy):
+            # A busy post is met at the start of one operation, before its writes: this seat's attempts are kept as
+            # they are, as for a busy lifecycle, and the other seats are reconciled in this pass.
             paths.update(a.path for a in by_seat.get(name, ()))
     return paths
 

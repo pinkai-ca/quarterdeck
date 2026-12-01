@@ -61,6 +61,7 @@ def start_with_open_work(seat):
 
 
 NOTHING_ENDED = 'its post is busy for the moment, so nothing was ended; its program and window are as they were'
+DIRECT = NOTHING_ENDED + '. Earlier steps of this command may already have taken effect.'  # a person's command
 MOVE_HELD = ('move to fake-b held: its post is busy for the moment, so nothing was ended; the next pass tries again '
              'if the move is still due')
 
@@ -403,7 +404,7 @@ def test_the_cli_says_nothing_was_ended(drydock, tmux, command):
         holder.release()
     print(f'\nCLI qd {command}: exit={done.returncode} stdout={done.stdout!r} stderr={done.stderr!r}')
     assert done.returncode == 2 and done.stdout == '', (done.returncode, done.stdout, done.stderr)
-    assert done.stderr == f'qd: worker-1: {NOTHING_ENDED}\n', done.stderr
+    assert done.stderr == f'qd: worker-1: {DIRECT}\n', done.stderr
     assert after == before
     fresh(ship, 'worker-1', tmux).down()
 

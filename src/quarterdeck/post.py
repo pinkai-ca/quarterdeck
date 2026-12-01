@@ -196,8 +196,10 @@ _PASS: ContextVar[dict | None] = ContextVar('service_pass_admission', default=No
 
 @contextmanager
 def service_pass():
-    """One service pass: an admission taken with the ordinary wait waits at most PASS_WAIT in all per seat, and a
-    seat whose admission stayed busy is skipped for the rest of the pass; the next pass tries it again."""
+    """One service pass: an admission taken with the ordinary wait waits at most PASS_WAIT in all per seat. Once one
+    seat's share is spent, each later admission of it in the pass makes one try without waiting: it is taken if the
+    post has freed, else Busy at once. A caller that must keep an order (the drops of one sender) holds back its later
+    acts itself; the next pass gives every seat its share again."""
     token = _PASS.set({})
     try:
         yield
@@ -237,7 +239,7 @@ def _held(runtime: Path, seat: str, wait: float | None):
                                                          wait=seconds))
     except ship_locks.Busy:
         if spent is not None:
-            spent[seat] = PASS_WAIT  # busy for this pass: skipped until the next
+            spent[seat] = PASS_WAIT  # its share is spent: later tries in this pass do not wait
         raise
     if spent is not None:
         spent[seat] = spent.get(seat, 0.0) + (time.monotonic() - began)
@@ -279,6 +281,17 @@ def admission(runtime: Path, seat: str, *, wait: float | None = None):
 def as_read(imports: dict, identifier: str) -> dict:
     """The import record a load read for a message, as projected's argument; nothing where it read none."""
     return {'imported': imports[identifier]} if identifier in imports else {}
+
+
+def parties(runtime: Path, message: Message) -> set[str]:
+    """The seats whose post admission a save of ``message`` takes (Store._admitted): its addressee, and a closing
+    report's sender, since a closing report is by the order's addressee, regardless of report recipient."""
+    from .fleet_post import local_view
+    viewed = local_view(runtime, message)
+    names = {viewed.to}
+    if message.kind == 'report' and message.re:
+        names.add(viewed.sender)
+    return names
 
 
 class Store:
@@ -376,10 +389,7 @@ class Store:
         runtime = self.dir.parent.parent
         from .fleet_post import local_view
         viewed = local_view(runtime, message)
-        names = {viewed.to}
-        if message.kind == 'report' and message.re:
-            # A closing report is by the order's addressee, regardless of report recipient.
-            names.add(viewed.sender)
+        names = parties(runtime, message)
         deadline = None if wait is None else time.monotonic() + wait  # one deadline for every party
         with ExitStack() as held:
             for name in sorted(names):
@@ -1331,18 +1341,23 @@ def _drop_steps(store: Store, ship=None, *, seats: frozenset[str] | None = None,
         if screening(runtime, name):
             continue  # a hand screening a pull request: nothing it posts is filed while it screens (pr_screen)
         windows.append((name, files))
+    # A drop that met a busy post holds back this walk's later drops from the same folder that share a party with it,
+    # so a sender's messages to a seat are never filed out of the walk's order; the next walk tries them in order.
+    blocked: dict[str, set[str]] = {}
     # Group and ordinary passes share exactly these windows; no second folder listing. The round's ids avoid
     # the shorts queued in them and the shorts this round prepares.
     if ship is not None and seats is None:
         from . import group_post
         taken = set().union(*(queued_shorts(files) for _, files in windows))
         for name, files in windows:
-            for held in group_post.staged_folder_steps(ship, store, name, files, taken=taken):
+            for held in group_post.staged_folder_steps(ship, store, name, files, taken=taken,
+                                                       blocked=blocked.setdefault(name, set())):
                 if held is not None:
                     hold(*held)
                 yield
     for name, files in windows:
         folder = f"drop/{name}"
+        waiting = blocked.setdefault(name, set())  # parties whose post was busy in this walk: their later drops wait
         for file, kind in files:
             yield  # finish a whole filing operation before the next slice may yield
             if file.endswith(".group.json"):
@@ -1407,9 +1422,16 @@ def _drop_steps(store: Store, ship=None, *, seats: frozenset[str] | None = None,
                 hold(folder, "id already stored")  # law: post-is-files
                 continue
             try:
+                involved = parties(runtime, message)
+            except (OSError, ShipError, ValueError, TypeError):
+                involved = None
+            if involved is not None and involved & waiting:
+                continue  # an earlier drop to one of its parties waits: this one waits behind it
+            try:
                 store.publish_text(message, text)
             except ship_locks.Busy:
-                continue  # a party's post is busy: nothing was filed, and the drop stays for a later pass
+                waiting |= involved or set()  # nothing was filed: the drop, and the later ones it holds back, wait
+                continue
             except (OSError, ShipError, ValueError, TypeError):
                 hold(folder, "not a message")
                 continue

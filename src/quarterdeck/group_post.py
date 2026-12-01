@@ -226,7 +226,8 @@ def staged_steps(ship: Ship, store: post.Store):
         yield from staged_folder_steps(ship, store, name, files, taken=taken)
 
 
-def staged_folder_steps(ship: Ship, store: post.Store, name: str, files, *, taken: set[str] | None = None):
+def staged_folder_steps(ship: Ship, store: post.Store, name: str, files, *, taken: set[str] | None = None,
+                        blocked: set[str] | None = None):
     """Process only the caller's bounded no-follow snapshot, before its ordinary drops.
 
     ``taken`` is the round's set of shorts: the windows it has listed and the ids it has prepared. Without
@@ -237,7 +238,8 @@ def staged_folder_steps(ship: Ship, store: post.Store, name: str, files, *, take
     for file in sorted(file for file, _ in files if file.endswith('.group.json')):
         with post.admission(ship.runtime, '@groups'):
             try:
-                reason = _file_intent(ship, store, name, post.drop_dir(ship.runtime, name) / file, taken)
+                reason = _file_intent(ship, store, name, post.drop_dir(ship.runtime, name) / file, taken,
+                                      blocked=blocked)
             except post_dir.ReadLimit:
                 reason = post.DROP_SIZE_REASON
             except post.IdSpaceExhausted:
@@ -266,7 +268,8 @@ INTENT_REASONS = (INTENT_UNREADABLE, INTENT_MALFORMED, INTENT_OTHER_ROOT, NO_GRO
                   LINK_HELD, PUBLICATION_REFUSED, PUBLICATION_IO, JOURNAL_MALFORMED)
 
 
-def _file_intent(ship: Ship, store: post.Store, seat: str, path: Path, taken: set[str]) -> str | None:
+def _file_intent(ship: Ship, store: post.Store, seat: str, path: Path, taken: set[str], *,
+                 blocked: set[str] | None = None) -> str | None:
     """File one intent. Return a hold reason, or None when it is published and removed."""
     if not post._regular(path):
         if post_dir.gone(path):
@@ -290,6 +293,9 @@ def _file_intent(ship: Ship, store: post.Store, seat: str, path: Path, taken: se
     if data['group'] not in ship.groups:
         return NO_GROUP
     group = ship.groups[data['group']]
+    involved = {group.lead, *group.members}
+    if blocked is not None and involved & blocked:
+        return None  # an earlier intent to one of its seats waits in this walk: this one waits behind it
     drop_root = path.with_name(f"{data['root']}.json")
     stored = store.dir / f"{data['root']}.json"
     with post.reading_pass(store=store):
@@ -342,6 +348,8 @@ def _file_intent(ship: Ship, store: post.Store, seat: str, path: Path, taken: se
     except post.IdSpaceExhausted:
         raise  # its own fixed reason, given by the caller
     except ship_locks.Busy:
+        if blocked is not None:
+            blocked |= involved  # the folder's later drops to these seats wait behind it
         return None  # a party's post is busy: the drops stay, and the saved journal resumes, on a later pass
     except ShipError as error:
         return LINK_HELD if str(error).startswith(post_dir.LINK_HELD) else PUBLICATION_REFUSED

@@ -770,9 +770,12 @@ class Service:
             self.told[error.seat] = reason
             self.log('held', seat=error.seat, error=reason)
         spec = self.ship.seat(error.seat)
-        alarms.notify(self, error.seat, self.ship.session_of(spec).human, reason,
-                      f'{reason}; seat held, restore its declared selection', channel='selection',
-                      up=self.systems_recipients(spec))
+        try:
+            alarms.notify(self, error.seat, self.ship.session_of(spec).human, reason,
+                          f'{reason}; seat held, restore its declared selection', channel='selection',
+                          up=self.systems_recipients(spec))
+        except ship_locks.Busy:
+            pass  # its post is busy: the alarm's journal is unchanged, and the next reading of the seat raises it
 
     @contextmanager
     def seat_guard(self, step: str, seat) -> Iterator[None]:
@@ -886,7 +889,9 @@ class Service:
             down = not seat.is_up
         except (OSError, ShipError, TmuxError):
             down = False  # unreadable is not proof that the seat is down
-        if down and category != 'post-busy':  # a busy post ended nothing: a seat down now was down before it
+        if category == 'post-busy':
+            down = False  # a busy post ended nothing: a seat down now was down before it, and nothing keeps it so
+        if down:
             reason, wait = 'seat is down after the failed transition; needs a human', float('inf')
             inputs = (Service._relaunch_inputs(seat), destination, returning)
         retries[key] = RelaunchRetry(inputs, time.monotonic() + wait, down)
@@ -916,7 +921,8 @@ class Service:
     def server_recovery(self) -> None:
         """The ship's own tmux server proved gone: bring back exactly the formerly-up seats, at most twice an hour."""
         from . import server_recovery
-        done = server_recovery.pass_once(self)
+        with post.ordinary_waits():  # main's full wait: its attempt is counted before any start (its own review)
+            done = server_recovery.pass_once(self)
         if done and not done.startswith('unknown'):
             self.log('server-recovery', outcome=done)
 
@@ -1747,27 +1753,28 @@ class Service:
             from . import compaction
             return compaction.arm(self.seat(data['seat']), data['revision'], data['report'], data['binding'])
         if kind == "resend":
-            message = self.store.get(data["message"])
-            seat = self.seat(message.to)
-            from . import compaction, fresh_handoff
-            if fresh_handoff.blocks_delivery(self.runtime, message):
-                return f'{seat.name}: handoff waits for the next conversation'
-            reserved, transitioning = compaction.withheld(self.runtime, seat.name)
-            if transitioning or message.id in reserved:
-                return f"{message.short}: held for the compaction successor"
-            from . import refusal
-            if message.id in refusal.excluded(self.runtime, seat.name):
-                return (f"{message.short}: {seat.name}'s provider refused its conversation at this message; "
-                        f"it is not typed again (law: one-door); send a reworded message instead")
-            if seat.session.human:  # the Office is reached by its watch alone: the message is offered to it again
-                self.attempts.close(self.attempts.open(message, seat.name, None, None, None), "resend", "re-offered to the watch")
-                return f"{message.short} re-offered to {seat.name}'s watch; " + ("it prints it now" if post.watch_armed(self.runtime, seat.name) else "no watch is armed yet")
-            if not seat.is_up:
-                return f"{message.short}: {seat.name} is down; it is delivered at qd up"
-            from .delivery_boundary import message_held
-            if message_held(self.runtime, seat.name, message.id):
-                return f"{message.short}: delivery boundary settled; outcome uncertain; never resent"
-            return self.deliver(seat, [message], resend=True)
+            with post.ordinary_waits():  # main's wait: a resend never waits for a later pass, where it may be stale
+                message = self.store.get(data["message"])
+                seat = self.seat(message.to)
+                from . import compaction, fresh_handoff
+                if fresh_handoff.blocks_delivery(self.runtime, message):
+                    return f'{seat.name}: handoff waits for the next conversation'
+                reserved, transitioning = compaction.withheld(self.runtime, seat.name)
+                if transitioning or message.id in reserved:
+                    return f"{message.short}: held for the compaction successor"
+                from . import refusal
+                if message.id in refusal.excluded(self.runtime, seat.name):
+                    return (f"{message.short}: {seat.name}'s provider refused its conversation at this message; "
+                            f"it is not typed again (law: one-door); send a reworded message instead")
+                if seat.session.human:  # the Office is reached by its watch alone: the message is offered to it again
+                    self.attempts.close(self.attempts.open(message, seat.name, None, None, None), "resend", "re-offered to the watch")
+                    return f"{message.short} re-offered to {seat.name}'s watch; " + ("it prints it now" if post.watch_armed(self.runtime, seat.name) else "no watch is armed yet")
+                if not seat.is_up:
+                    return f"{message.short}: {seat.name} is down; it is delivered at qd up"
+                from .delivery_boundary import message_held
+                if message_held(self.runtime, seat.name, message.id):
+                    return f"{message.short}: delivery boundary settled; outcome uncertain; never resent"
+                return self.deliver(seat, [message], resend=True)
         if kind == "submit":
             return pending_delivery.submit(self, self.seat(data["seat"]))
         if kind in ("press", "type", "set-aside"):  # Systems' acts on what the door cannot settle (law: one-door)

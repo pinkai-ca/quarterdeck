@@ -87,7 +87,9 @@ def _main(argv: list[str] | None) -> int:
         return 2
     except (ShipError, TmuxError) as error:
         note = f" (default ship: {args.default_ship})" if args.default_ship else ""
-        completed_error(f"qd: {error}{note}")
+        from .seat import BusyHeld, TransitionBusy, direct_busy
+        text = direct_busy(error) if isinstance(error, TransitionBusy) and not isinstance(error, BusyHeld) else error
+        completed_error(f"qd: {text}{note}")
         if args.run is cmd_check:
             for detail in getattr(error, '__notes__', ()):
                 completed_error(detail)
@@ -800,8 +802,12 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
                 proof = seat.fresh()
         except ShipError as error:
             from .harness import resume_target
+            from .seat import TransitionBusy
             if isinstance(error, resume_target.Unproved) and not seat.session.human:
                 proof = restart_needs_handoff(ship, seat, error)
+            elif retired and isinstance(error, TransitionBusy):
+                error.retired = list(retired)  # named after its whole line, which the command's printer gives
+                raise
             elif retired:
                 raise ShipError(str(error) + suffix) from error
             else:

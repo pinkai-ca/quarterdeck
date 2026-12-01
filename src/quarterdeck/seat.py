@@ -88,6 +88,14 @@ BUSY_WORDS = '{seat}: its post is busy for the moment, so nothing was ended; its
 BUSY_HELD = 'its post is busy for the moment, so nothing was ended; the next pass tries again if the {due} is still due'
 
 
+def direct_busy(error: TransitionBusy) -> str:
+    """The whole line for a person's command that ended on a busy post (and only that): the route's sentence, then
+    that the command's earlier steps may stand. Never an automatic hold's, a waiting request's or a log line's."""
+    text = f'{error}. Earlier steps of this command may already have taken effect.'
+    retired = getattr(error, 'retired', None)
+    return text + (f' Retired pending relaunch request(s): {", ".join(retired)}.' if retired else '')
+
+
 class BusyHeld(TransitionBusy):
     """An automatic act a busy post held, whose words are the whole hold (``{act} held: BUSY_HELD``)."""
 

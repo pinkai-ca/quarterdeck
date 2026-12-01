@@ -18,7 +18,7 @@ from quarterdeck import cli, idle, post, quota, refusal, request_queue, ship_loc
 from quarterdeck import ship as shipmod
 from quarterdeck.seat import BusyHeld, TransitionBusy
 from quarterdeck.service import REQUEST_BUSY, Service
-from .test_lock_first_admission import BOUND, NOTHING_ENDED, Holder, fresh, ship_for, start_with_open_work
+from .test_lock_first_admission import BOUND, DIRECT, NOTHING_ENDED, Holder, fresh, ship_for, start_with_open_work
 from .waiting import wait_for
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -58,6 +58,13 @@ def _pass(svc, step):
     with post.service_pass():
         step()
     return time.monotonic() - began
+
+
+def _nowhere(ship):
+    """The sentence a person's command adds appears in no file of the ship: no hold, request, status or log."""
+    found = [str(p) for p in ship.runtime.rglob('*') if p.is_file() and not p.is_symlink()
+             and b'Earlier steps of this command' in p.read_bytes()]
+    assert found == [], found
 
 
 def _holds(svc):
@@ -202,6 +209,7 @@ def test_a_queued_relaunch_on_a_busy_post_waits_and_applies_on_the_next_pass(dry
             assert path.exists() and not path.with_suffix('.done').exists(), 'the request is not used up'
             [row] = request_queue.pending(ship.runtime, 'worker-1')
             assert (row['dimension'], row['reason'], row['claimed']) == ('post-busy', REQUEST_BUSY, False)
+            _nowhere(ship)
             after = fresh(ship, 'worker-1', tmux)
             assert after.launched() == old and after.is_up, 'nothing was ended'
         finally:
@@ -233,6 +241,7 @@ def test_an_after_order_fresh_start_on_a_busy_post_is_held_then_tried_on_the_nex
             after = fresh(ship, 'worker-1', tmux)
             assert after.launched() == old and after.is_up, 'nothing was ended'
             assert _holds(svc).get('worker-1/after-order fresh start') == f'after-order fresh start held: {FRESH_HELD}'
+            _nowhere(ship)
         finally:
             holder.release()
         _pass(svc, svc.fresh_after_order)  # the next pass: still due, its post free
@@ -260,6 +269,7 @@ def test_a_refusal_fresh_start_on_a_busy_post_keeps_its_claim_and_is_tried_on_th
                 refusal.relaunch(svc, fresh(ship, 'worker-1', tmux), events, event)
             assert event['stage'] == 'claimed', 'not held, not used up'
             assert _holds(svc).get(f'worker-1/{refusal.FRESH_STEP}') == f'{refusal.FRESH_STEP} held: {FRESH_HELD}'
+            _nowhere(ship)
             assert fresh(ship, 'worker-1', tmux).launched() == old
         finally:
             holder.release()
@@ -405,7 +415,7 @@ def test_the_hands_route_ends_nothing_on_a_busy_post_and_starts_fresh_once_it_is
         assert after.launched() == old and after.is_up
     finally:
         holder.release()
-    assert busy.returncode == 2 and busy.stderr == f'qd: hand-1: {NOTHING_ENDED}\n', (busy.returncode, busy.stderr)
+    assert busy.returncode == 2 and busy.stderr == f'qd: hand-1: {DIRECT}\n', (busy.returncode, busy.stderr)
     done = subprocess.run(qd, env=env, capture_output=True, text=True, timeout=BOUND)
     try:
         assert done.returncode == 0, done.stderr
@@ -461,6 +471,7 @@ def test_a_staged_fresh_start_on_a_busy_post_goes_back_to_waiting_and_starts_on_
             assert holders, 'the start was reached'
             assert fresh_handoff.load(ship.runtime, 'worker-1') == waiting, 'back exactly as it was'
             assert _holds(svc).get('worker-1/fresh_handoffs') == f'fresh start held: {FRESH_HELD}'
+            _nowhere(ship)
             assert not [m for m in post.Store(ship.runtime).all() if 'could not start' in m.body], 'no notice'
             after = fresh(ship, 'worker-1', tmux)
             assert after.launched() == old and after.is_up, 'nothing was ended'
@@ -541,3 +552,46 @@ def test_a_busy_compaction_disarm_is_the_busy_transition_in_its_words(drydock, t
     with pytest.raises(TransitionBusy) as raised:
         seat._disarm_compaction()
     assert str(raised.value) == f'worker-1: {NOTHING_ENDED}'
+
+
+
+def test_qd_up_of_a_down_seat_with_a_kept_launch_ends_on_the_whole_direct_line(drydock, tmux):
+    """`qd up` of a seat on two pools whose program died, its launch kept: the start retires that launch, so it takes
+    the post first; busy, it ends on the person's whole line, and the kept launch is as it was."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    from pathlib import Path
+    ship = ship_for(drydock, 'failover')
+    seat = fresh(ship, 'worker-1', tmux)
+    start_with_open_work(seat)
+    old = seat.launched()
+    os.kill(old.pid, signal.SIGKILL)
+    wait_for(lambda: not fresh(ship, 'worker-1', tmux).is_up, BOUND)
+    env = {key: value for key, value in os.environ.items() if not key.startswith(('QD_', 'TMUX'))}
+    env.update(QD_SHIP=str(ship.folder), QD_TMUX_SOCKET=tmux.socket)
+    qd = [str(Path(sys.executable).parent / 'qd'), 'up', 'worker-1']
+    holder = Holder(ship.runtime, 'worker-1')
+    try:
+        busy = subprocess.run(qd, env=env, capture_output=True, text=True, timeout=BOUND)
+        assert fresh(ship, 'worker-1', tmux).launched() == old, 'the kept launch is as it was'
+    finally:
+        holder.release()
+    try:
+        assert busy.returncode == 2 and busy.stderr == f'qd: worker-1: {DIRECT}\n', (busy.returncode, busy.stderr)
+        _nowhere(ship)
+        done = subprocess.run(qd, env=env, capture_output=True, text=True, timeout=BOUND)
+        assert done.returncode == 0, done.stderr
+        assert fresh(ship, 'worker-1', tmux).is_up
+    finally:
+        fresh(ship, 'worker-1', tmux).down()
+
+
+def test_the_direct_line_names_retired_requests_after_it(drydock, tmux):
+    from quarterdeck.seat import direct_busy
+    error = TransitionBusy(f'worker-1: {NOTHING_ENDED}')
+    assert direct_busy(error) == f'worker-1: {DIRECT}'
+    error.retired = ['request-a', 'request-b']
+    assert direct_busy(error) == f'worker-1: {DIRECT} Retired pending relaunch request(s): request-a, request-b.'
+    assert BusyHeld('move to fake', 'move').args[0].endswith('if the move is still due'), 'an automatic hold'
