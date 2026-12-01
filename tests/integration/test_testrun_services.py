@@ -3,8 +3,8 @@
 Synthetic projects only. Their test starts a stand-in service as servicectl starts one: a process of its own session
 whose command line runs `--ship <folder> service`, recorded in the run's services folder (TESTRUN_SERVICE_RECORDS)
 with the interpreter and a stand-in package whose servicectl.stop is the ship's own stop. The run's cleanup must stop
-it, by that stop while the ship exists and then by pid and start, and confirm it gone; one that still ran would hold
-the cleanup with nothing removed. Each stand-in writes its pid and start outside the run, to a folder of this test's
+it, by SIGTERM through a handle and then by killing it and its tree by handle, and confirm it gone, and must never run
+that named stop; one that still ran would hold the cleanup with nothing removed. Each stand-in writes its pid and start outside the run, to a folder of this test's
 own, so the test can prove it has ended.
 """
 import json
@@ -121,14 +121,13 @@ def test_the_run_stops_a_service_its_test_left_however_the_test_ended(tmp_path, 
         [entry] = cleanup['services']['entries']
         data = json.loads(evidence.read_text())
         assert (entry['pid'], entry['start']) == (data['pid'], data['start'])
+        assert 'own_stop' not in entry, 'no stop a record names is ever run'
         if behaviour == 'spin':
             assert entry['outcome'] == 'stopped' and entry['killed'] and entry['found_by'] == 'its command line'
-            assert entry['own_stop'] is None, 'no record: no own stop to run'
         elif behaviour == 'slow':
             assert entry['outcome'] in ('stopped', 'ended')
         else:
-            assert entry['outcome'] == 'stopped' and entry['own_stop'] == 'service stopped by its own stop'
-            assert not entry.get('killed'), 'its own stop was enough'
+            assert entry['outcome'] == 'stopped' and not entry.get('killed'), 'SIGTERM by its handle was enough'
         assert scratch(project) == []
     finally:
         end_it(evidence)

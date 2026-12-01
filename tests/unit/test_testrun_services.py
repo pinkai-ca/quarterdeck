@@ -1,5 +1,5 @@
 """A ship service that still runs after its run's stops holds the cleanup: nothing is removed, and the outcome is never
-complete. The process is this test's own sleeper; the tree kill is made to fail."""
+complete. The process is this test's own sleeper; the kill by handle is made to fail."""
 import json
 import subprocess
 import sys
@@ -23,7 +23,11 @@ def test_a_service_that_outlives_both_stops_holds_the_cleanup(tmp_path, monkeypa
     ship.mkdir(parents=True)
     process, start = sleeper(ship)
     try:
-        monkeypatch.setattr(procs, 'end_tree', lambda pid, start, **_: {pid: start})  # the kill fails
+        def fails(pid, handle, **_):  # the kill fails: the service still runs
+            import os
+            os.close(handle)
+            return [pid], True
+        monkeypatch.setattr(procs, 'end_held', fails)
         stopped = services.stop(tmp_path / 'records', scratch)
         assert stopped['outcome'] == 'held'
         [entry] = stopped['entries']

@@ -51,8 +51,9 @@ time.sleep(120)
     child = int(process.stdout.readline())
     monkeypatch.setattr(run, 'GRACE', .15)
     runner = run.Runner(SimpleNamespace(), [])
+    handle = os.pidfd_open(process.pid)  # as the runner holds its step's leader
     try:
-        runner.stop_group(process)
+        runner.stop_group(process, handle)
         assert process.poll() is not None
         assert procs.session_groups(process.pid) == []
         fields = procs.stat_fields(child)
@@ -65,6 +66,7 @@ time.sleep(120)
                 pass
         process.wait(timeout=5)
         process.stdout.close()
+        os.close(handle)
 
 
 @pytest.mark.parametrize('storage', STORAGE)

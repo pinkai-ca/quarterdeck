@@ -125,9 +125,11 @@ def test_a_foreign_server_in_a_sibling_folder_is_never_touched_by_stop_or_retire
         before = {path: listing(path) for path in (sibling, Path(foreign.socket).parent)}
         script = 'import time; time.sleep(120)'
         process = subprocess.Popen([sys.executable, '-c', script], start_new_session=True)
+        handle = os.pidfd_open(process.pid)  # as the runner holds its step's leader
         try:
-            run.Runner(SimpleNamespace(), []).stop_group(process)  # a stopped run's own process group
+            run.Runner(SimpleNamespace(), []).stop_group(process, handle)  # a stopped run's own process group
         finally:
+            os.close(handle)
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=5)
