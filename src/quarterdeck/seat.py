@@ -2082,6 +2082,7 @@ class Seat:
                 return lifted  # a person's down on a seat its files move held: its own window alone
             cancelled = self._cancel_undecided_start()
             proof = self._down()
+            from . import start_attempt
             return (f'{self.name}: {start_attempt.CANCELLED}\n{proof}' if cancelled
                     else proof)
 
