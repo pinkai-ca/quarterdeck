@@ -320,7 +320,8 @@ def pinned(drydock, tmux):
     return ship, seat
 
 
-ACTS = {'up': dict(seat='worker-1', fresh=False, pool=None), 'restart': dict(seat='worker-1', cancel=None),
+ACTS = {'up': dict(seat='worker-1', fresh=False, pool=None), 'up --fresh': dict(seat='worker-1', fresh=True, pool=None),
+        'restart': dict(seat='worker-1', cancel=None),
         'fresh': dict(seat='worker-1', cancel=None), 'down': dict(seat='worker-1')}
 # What each explicit act does after a refresh cut short at each point, on a conversation the fake program wrote:
 # (conversation, intent). 'OLD' is the old conversation resumed; 'refused' starts nothing.
@@ -330,6 +331,8 @@ TABLE = {
     ('after the stop, before the record pin goes', 'fresh'): ('new', 'cleared'),
     ('after the stop, before the record pin goes', 'down'): ('down', 'cleared'),
     ('just after the new window opens', 'up'): ('second program', 'kept'),
+    ('just after the new window opens', 'up --fresh'): ('second program', 'kept'),
+    ('after the stop, before the record pin goes', 'up --fresh'): ('new', 'kept'),
     ('just after the new window opens', 'restart'): ('second program', 'kept'),
     ('just after the new window opens', 'fresh'): ('second program', 'cleared'),
     ('just after the new window opens', 'down'): ('down', 'cleared'),
@@ -361,7 +364,7 @@ def test_what_each_explicit_act_does_after_a_cut(drydock, tmux, monkeypatch, poi
     monkeypatch.setenv('QD_SHIP', str(ship.folder))
     monkeypatch.setattr(cli, 'seat_of', lambda found, name, **_: seatmod.Seat(found, found.seat(name), tmux))
     try:
-        getattr(cli, f'cmd_{act}')(argparse.Namespace(ship=str(ship.folder), **ACTS[act]))
+        getattr(cli, f'cmd_{act.split()[0]}')(argparse.Namespace(ship=str(ship.folder), **ACTS[act]))
         now = seatmod.Seat(ship, ship.seat('worker-1'), tmux)
         launched = now.launched()
         if launched is None:
@@ -378,8 +381,23 @@ def test_what_each_explicit_act_does_after_a_cut(drydock, tmux, monkeypatch, poi
         conversation = 'second program'  # a new window beside the stray one, whether the act then said refused
     assert not servicectl.alive(ship.runtime), 'no service process was started for this ship'
     intent = 'kept' if relaunch_intent.path(ship.runtime, 'worker-1').exists() else 'cleared'
-    print(f'\n[table] {point} | qd {act}: {conversation}, intent {intent}')
+    # The service qd up would start is not started here (no_service_process). Its part is shown in process instead:
+    # one pass of a service's intent step, with the act's result on file. It starts nothing, whatever it decides.
+    seen = panes()
+    launch = seatmod.Seat(ship, ship.seat('worker-1'), tmux).launched()
+    with shutdown.Stop(ship.runtime).installed():
+        inline = Service(ship, tmux)
+        try:
+            relaunch_intent.finish(inline)
+        finally:
+            inline.ledger.close()
+    assert panes() == seen and seatmod.Seat(ship, ship.seat('worker-1'), tmux).launched() == launch
+    later = 'kept' if relaunch_intent.path(ship.runtime, 'worker-1').exists() else 'cleared'
+    print(f'\n[table] {point} | qd {act}: {conversation}, intent {intent}, after a service pass {later}')
     assert (conversation, intent) == TABLE[(point, act)], (stray, panes())
+    # These tests drive the section directly, so no refresh use is on file: nothing can prove the act over, and the
+    # pass leaves the intent as the act left it. Clearing by proof is shown with a use, in the Case tests above.
+    assert later == intent
     if point == 'just after the new window opens':
         assert stray and stray <= panes(), 'the window the cut start left is still there, whatever the act'
 
