@@ -26,7 +26,7 @@ from .harness.capabilities import selection_label
 from .harness import operational_models, reading_scope
 from .harness.base import record_fingerprint
 from . import resting_failover
-from .seat import SEAT_HOLDS, Seat, SelectionChanging, UnresolvedSeat, launch_pool_refusal, leftover_seats, seats
+from .seat import SEAT_HOLDS, LaunchUnreadable, Seat, SelectionChanging, UnresolvedSeat, launch_pool_refusal, leftover_seats, seats
 from .ship import Ship, ShipError
 from .servicectl import STALE_SECONDS
 from .tmux import Pane, Tmux, TmuxError
@@ -61,6 +61,8 @@ def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activi
         pane = seat.pane()
     except (OSError, TmuxError):
         return Activity("unknown", "could not read the owned pane")
+    except LaunchUnreadable as refused:  # held, in its own words: a start not decided, a record refused
+        return Activity("unknown", str(refused).removeprefix(f"{seat.name}: "))
     if pane is None:
         if seat.is_working() is None:
             return Activity("unknown", "owned pane identity or activity unreadable")
