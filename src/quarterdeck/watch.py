@@ -901,12 +901,18 @@ def limit_state(ship: Ship, selected: list[Seat | UnresolvedSeat], *, show_moves
                         continue
                 except ShipError:
                     continue  # a seat whose own record is refused: its own line names it
-                if not any(quota.cached_open(ship, book, pool, seat) for pool in quota.candidate_pools(seat)):
+                chosen, waits = quota.destination(book, seat,
+                                                  lambda pool: quota.cached_open(ship, book, pool, seat))
+                if chosen is None:
                     label = seat.name
+                    parts = []
                     if seat.harness.model_scoped_quota:
                         scoped = reasons if reasons is not None else quota.current_walls(seat, book)
-                        if scoped:
-                            label += " (" + "; ".join(dict.fromkeys(held_scope(r, seat.pool.name) for r in scoped)) + ")"
+                        parts += dict.fromkeys(held_scope(r, seat.pool.name) for r in scoped)
+                    if waits is not None:
+                        parts.append(waits)  # law: nothing-waits-silently -- why its named key is not taken
+                    if parts:
+                        label += " (" + "; ".join(parts) + ")"
                     held.append(label)
                 if show_moves and len(seat.spec.pools) > 1:
                     decision, observed = move_hold.wall_reading(seat)

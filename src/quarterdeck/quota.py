@@ -21,15 +21,77 @@ ACCESS_LOGIN_NEEDED = "access expired, login needed"
 ACCESS_TOKEN_MISSING = "no access token in the credential file"
 
 
+def by_key(pool) -> bool:
+    """A pool paid by use: a key pool, or an endpoint with a key named beside its URL."""
+    return bool(getattr(pool, 'paid_by_key', False))
+
+
+def _declared(seat, name: str):
+    """The ship's pool of that name, or None; a declared ship names every pool its seats list."""
+    return getattr(seat.ship, 'pools', {}).get(name)
+
+
 def candidate_pools(seat) -> tuple[str, ...]:
     """Later declared choices, then earlier choices, excluding the current pool and any whose key is missing or
-    refused: a launch there would be refused, so a seat with no other choice is held at its limit and the line says so."""
+    refused: a launch there would be refused, so a seat with no other choice is held at its limit and the line says so.
+
+    Every pool paid by a key comes after every other, each kind in that same order: a key is the seat's fallback
+    only when every subscription it names is spent for it (``destination`` and ``key_wait`` decide that)."""
     pools = seat.spec.pools
     source = seat.pool.name
     if source not in pools:
         return ()  # automatic moves require a declared source in the ordering
     current = pools.index(source)
-    return tuple(name for name in pools[current + 1:] + pools[:current] if keyfile.usable(seat.ship.pool(name)))
+    ordered = [name for name in pools[current + 1:] + pools[:current] if keyfile.usable(seat.ship.pool(name))]
+    keys = [name for name in ordered if by_key(seat.ship.pool(name))]
+    return tuple(name for name in ordered if name not in keys) + tuple(keys)
+
+
+def proved_spent(book, name: str, seat, now: datetime | None = None) -> bool:
+    """Whether a subscription is proved spent for this seat's model, by the readings that decide a limit today, under
+    its model scope: a current, complete reading of a window used in full and not yet reset, or the provider's refusal
+    at a limit. A subscription that is open, unread, resting, or known only by a stale or reset reading is not."""
+    from .usage_cache import parse
+    now = now or datetime.now().astimezone()
+    scope = model_scope(seat, name)
+    for reading in book.usage.rows(name):
+        resets = parse(reading.resets_at)
+        if (window_applies(scope, reading.pool, reading.group) is True and reading.blocks and reading.complete
+                and reading.used >= 1.0 and resets is not None and resets > now and reading.current(now)):
+            return True
+    return bool(book.quota.walls(now, scope=scope, pool=name, ship=seat.ship))
+
+
+def key_wait(book, seat, *, source_walled: bool = True, now: datetime | None = None) -> str | None:
+    """None when a key the seat names may be taken: every subscription it names is proved spent for it. Otherwise
+    why its key waits, for the status line. ``source_walled``: the seat's own pool is the wall that moves it, decided
+    as today (current_walled), and is not read again."""
+    for name in seat.spec.pools:
+        if getattr(_declared(seat, name), 'kind', None) != 'subscription':
+            continue
+        if source_walled and name == seat.pool.name:
+            continue
+        if not proved_spent(book, name, seat, now):
+            return f'its key waits until {name} is proved spent'
+    return None
+
+
+def destination(book, seat, is_open, *, source_walled: bool = True,
+                now: datetime | None = None) -> tuple[str | None, str | None]:
+    """The pool an automatic move at a limit takes, and why a key it names waits; the one decision every automatic
+    route reads (the move at a limit, the resting move's admission, the status's preview). ``is_open(name)`` is the
+    route's own room reading. Every subscription and other pool comes first, in candidate order; a key only when
+    ``key_wait`` finds every named subscription proved spent, and then only one that is itself open."""
+    ordered = candidate_pools(seat)
+    keys = [name for name in ordered if by_key(_declared(seat, name))]
+    for name in ordered:
+        if name not in keys and is_open(name):
+            return name, None
+    if not keys:
+        return None, None
+    if (why := key_wait(book, seat, source_walled=source_walled, now=now)) is not None:
+        return None, why
+    return next((name for name in keys if is_open(name)), None), None
 
 
 @dataclass(frozen=True)

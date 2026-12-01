@@ -3046,7 +3046,7 @@ class Service:
                 move_hold.publish_wall(seat, binding, came_from, category, detail=hold.reason)
                 return
         ordered = quota.candidate_pools(seat)
-        target = next((p for p in ordered if self.known_open(seat, p)), None)
+        target, _ = quota.destination(self.ledger, seat, lambda name: self.known_open(seat, name))
         if target is None:
             move_hold.publish_wall(seat, binding, came_from)
             runtime = getattr(self, 'runtime', None)
@@ -3071,6 +3071,14 @@ class Service:
         from .harness import resume_target
 
         source = seat.pool.name
+        if not returning and quota.by_key(seat.ship.pools.get(pool)):
+            # Read again at the move, from the readings the decision left: a subscription that has room, or is no
+            # longer proved spent, since the decision keeps the seat off its key, which waits for the next pass.
+            chosen, why = quota.destination(self.ledger, seat,
+                                            lambda name: quota.cached_open(seat.ship, self.ledger, name, seat))
+            if chosen != pool:
+                self.log('failover', seat=seat.name, pool=pool, skipped=why or 'its key is no longer the destination')
+                return
         with relaunch_intent.section(self, seat, 'failover',
                                      resume=lambda: unproved is None and self.resumes_on(seat, pool),
                                      automatic=True):
@@ -3163,8 +3171,10 @@ class Service:
                     or move_hold.generation(seat) != binding):
                 return False
             current = quota.candidate_pools(seat)
+            chosen, _ = quota.destination(self.ledger, seat,
+                                          lambda name: quota.cached_open(self.ship, self.ledger, name, seat))
             return not (current != ordered
-                        or any(quota.cached_open(self.ship, self.ledger, name, seat) for name in current)
+                        or chosen is not None
                         or first_candidate() != choice
                         or move_hold.generation(seat) != binding)
 

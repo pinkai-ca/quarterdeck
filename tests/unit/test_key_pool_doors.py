@@ -24,11 +24,12 @@ def keyed(r, name, reference='keys:paid'):
 
 # -- the service's moves and a launch's choice ----------------------------------------------------------------------
 
-def test_a_key_pool_is_a_destination_like_any_other(running, key_file):
+def test_a_key_pool_is_a_destination_once_every_subscription_is_spent(running, key_file):
     r = running
     key_file.write(paid=KEY)
     keyed(r, 'second')
-    assert quota.candidate_pools(r.seat) == ('second', 'third')
+    assert quota.candidate_pools(r.seat) == ('third', 'second'), 'every subscription before the key'
+    usage(r.svc, 'third', 1.0)
     r.svc.failover()
     assert r.seat.pool.name == 'second' and len(r.launches) == 1
 

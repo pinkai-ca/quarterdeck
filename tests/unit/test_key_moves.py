@@ -152,6 +152,7 @@ def key_return(running, key_file):
     r = running
     key_file.write(paid=KEY)
     keyed(r, 'second', price=RETURN_RATES)
+    usage(r.svc, 'third', 1.0)  # every subscription it names spent: only then its key
     r.svc.failover()
     assert r.seat.pool.name == 'second' and len(r.launches) == 1
     r.svc.failover()
@@ -263,8 +264,8 @@ def test_a_return_rechecks_a_destination_that_changes_during_the_usage_read(key_
 def test_a_wall_takes_over_from_a_waiting_return(key_return, destination):
     r = key_return
     [order] = return_orders(r)
-    if destination == 'first':
-        usage(r.svc, 'third', 1.0)
+    if destination == 'third':
+        usage(r.svc, 'third', 0.0)
     # No handoff turn can run on this key once the ledger proves its budget is spent.
     r.seat.ship.pools['second'] = replace(r.seat.pool, budget='0.000001 USD/day')
     r.svc.account()
@@ -316,6 +317,7 @@ def test_a_seat_on_a_key_is_not_moved_back_while_it_works(running, key_file, mon
     r = running
     key_file.write(paid=KEY)
     keyed(r, 'second')
+    usage(r.svc, 'third', 1.0)
     r.svc.failover()
     usage(r.svc, 'first', 0.1)
     monkeypatch.setattr(r.svc, '_wall_idle_hold', lambda seat: SimpleNamespace(reason='working', dimension='turn'))

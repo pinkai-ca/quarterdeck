@@ -13,7 +13,7 @@ What the vendors say, in their own words:
 
 ## Failover
 
-A seat's failover follows only the list you write, trying eligible pools in the order you write it. The examples on this page move between vendors and kinds: a plan and a key. A second account with the same vendor is your own decision; read that vendor's terms first.
+A seat's failover follows only the list you write, trying eligible subscriptions in the order you write it, and a key only once every subscription in the list is spent. The examples on this page move between vendors and kinds: a plan and a key. A second account with the same vendor is your own decision; read that vendor's terms first.
 
 This page quotes the vendors. It is not legal advice.
 

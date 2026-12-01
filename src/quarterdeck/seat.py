@@ -591,10 +591,14 @@ class Seat:
         from . import ledger, quota
         book = ledger.Ledger.reading(self.ship.runtime / 'ledger.sqlite')
         unknown = []
+        keys = []
         try:
             for name in pools:
                 if not keyfile.usable(self.ship.pool(name)):
                     continue  # never a launch's choice, saved or not: its launch would be refused
+                if current_walled and quota.by_key(self.ship.pool(name)) and name != current:
+                    keys.append(name)  # a move off a wall: every subscription before a key, as at every limit
+                    continue
                 if current_walled and name == current:
                     continue  # the running seat proved this wall before choosing the relaunch destination
                 if name == saved:
@@ -605,6 +609,12 @@ class Seat:
                     return name, f'the first declared choice with room, before its saved {saved}'
                 if book is None or not book.walled(name, self.ship, scope=quota.model_scope(self, name)):
                     unknown.append(name)  # not shown walled, and its room not known either
+            if keys and not unknown and saved in pools:
+                waits = 'no ledger proves its subscriptions spent' if book is None else quota.key_wait(book, self)
+                if waits is not None:
+                    return current, f'{waits}; its saved choice stays'
+                if (key := next((name for name in keys if quota.cached_open(self.ship, book, name, self)), None)):
+                    return key, 'its key: every subscription it names is proved spent'
         finally:
             if book is not None:
                 book.close()
