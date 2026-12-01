@@ -1,0 +1,265 @@
+"""One fresh start of a seat on the handoff it posted in answer to an exact request (the refresh rule).
+
+`qd refresh SEAT ORDER` reaches here only through the service. ORDER is the request someone posted to the seat,
+with SUBJECT; the seat answered by posting its handoff as an order to itself replying to ORDER, then a report on
+ORDER to ship whose lines are exactly LINES for its kind. A seat whose declaration does not set refresh = true is
+refused. The act runs once for a request and its handoff, keeps every hold of the ship, and lifts only the
+waiting-input checks the rule lifts: the queue, waiting or Remote Control input, the box, and the seat's own
+background tools and watch. It never retries, and it asks the seat for nothing.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import json
+import re
+
+from . import post, post_dir
+from .ship import ShipError
+
+SUBJECT = 'Prepare your handoff for a fresh start'
+WAIT_SECONDS = 8.0  # a request the service takes up later than this is refused, never applied
+TICK = timedelta(seconds=2)  # post.POST_TIMESTAMP_TICK_NS: a post's time against a turn's
+LOSSES = ('input still waiting in its window (keyboard, phone or a published page), a draft in its box, its own '
+          'unfinished background work and its inbox watch, and the thread of the old conversation')
+STATES = ('none open', 'finished')
+OFFICE = ('Public release', 'Message sent in his name', 'Change on one of his accounts', 'File handed to a door')
+HANDOFF = re.compile(r'Handoff: (ord-[A-Za-z0-9-]+)')
+HANDED = re.compile(r'Handed on: (ord-[A-Za-z0-9-]+) to ([a-z0-9][a-z0-9-]*)')
+
+
+def folder(runtime):
+    return runtime / 'post' / 'refresh'
+
+
+def records(runtime) -> list[dict]:
+    """Every use, one file per request; an unreadable one counts as used and is shown."""
+    found = []
+    try:
+        names = sorted(path.name for path in folder(runtime).iterdir() if path.suffix == '.json')
+    except FileNotFoundError:
+        return []
+    for name in names:
+        try:
+            found.append(json.loads(post_dir.read_bytes(folder(runtime) / name, limit=4096)))
+        except (OSError, ValueError, ShipError):
+            found.append(dict(order=name[:-5], seat='unknown', phase='unknown'))
+    return found
+
+
+def _save(runtime, data):
+    post_dir.ensure_directory(folder(runtime))
+    post_dir.replace_bytes(folder(runtime) / f"{data['order']}.json", (json.dumps(data) + '\n').encode())
+
+
+def status(runtime) -> list[str]:
+    """The status line's words: a start under way, or one that failed, never any handoff content."""
+    lines = []
+    for data in records(runtime):
+        if data.get('phase') == 'starting':
+            try:
+                old = (post.now() - datetime.fromisoformat(data['at'])).total_seconds() > 120
+            except (KeyError, TypeError, ValueError):
+                old = True
+            lines.append(f"{data['seat']} fresh start on handoff {data.get('handoff')} unsettled since {data.get('at')}: "
+                         f"the service stopped during it; read qd watch {data['seat']}" if old else
+                         f"{data['seat']} starting fresh on handoff {data.get('handoff')}; may lose {LOSSES}")
+        elif data.get('phase') in ('failed', 'unknown'):
+            lines.append(f"{data['seat']} fresh start on request {data['order']} failed: {data.get('state', 'state unknown')}")
+    return lines
+
+
+def request_text(person: bool) -> str:
+    """The fixed words of the request, posted with subject SUBJECT by whoever takes the step."""
+    lines = ([f'{kind}: none open | finished' for kind in OFFICE] if person else
+             ['Protected work: none open | finished',
+              "Handed on: none (or one line 'Handed on: ORDER to SEAT' for each order another seat acknowledged)"])
+    return ('You will be started fresh, on a new conversation, after you answer this. Make it the last work of this '
+            'turn and start nothing else. 1. Post your handoff as an open order to yourself, replying to this '
+            'order: what you have in hand and the next steps. Put nothing private in it: no private message, page '
+            'comment, draft, account detail or secret. 2. Then report on this order to ship with exactly these lines, '
+            'choosing one value in each:\nHandoff: <the id of the order you just posted>\n' + '\n'.join(lines) +
+            '\n3. End your turn. A later turn makes this handoff stale.')
+
+
+def _statement(report, person: bool, ship, store, seat):
+    """The handoff id and why the statement does not count, or None. The ship's own records decide."""
+    lines = report.body.strip().split('\n')
+    first = HANDOFF.fullmatch(lines[0].strip()) if lines else None
+    if first is None:
+        return None, 'its report does not begin with the Handoff line'
+    rest = [line.strip() for line in lines[1:]]
+    if person:
+        expected = [f'{kind}: ' for kind in OFFICE]
+        if len(rest) != len(OFFICE) or any(not line.startswith(head) or line[len(head):] not in STATES
+                                           for line, head in zip(rest, expected)):
+            return first[1], 'its statement is not the four office lines, each none open or finished'
+        return first[1], None
+    if not rest or not rest[0].startswith('Protected work: ') or rest[0][16:] not in STATES:
+        return first[1], 'its statement has no Protected work line of none open or finished'
+    handed = rest[1:]
+    if handed == ['Handed on: none']:
+        return first[1], None
+    if not handed:
+        return first[1], 'its statement has no Handed on line'
+    for line in handed:
+        found = HANDED.fullmatch(line)
+        if found is None:
+            return first[1], 'a Handed on line is not in the fixed form'
+        try:
+            order = store.get(found[1])
+        except ShipError:
+            return first[1], f'handed-on order {found[1]} does not exist'
+        other = found[2]
+        if (order.kind, order.sender, order.to) != ('order', seat.name, other) or not store.is_open(order):
+            return first[1], f'handed-on order {found[1]} is not an open order from it to {other}'
+        if not any(reply.kind == 'ack' and reply.sender == other for reply in store.replies(order)):
+            return first[1], f'{other} has not acknowledged {found[1]}'
+        spec = ship.seats.get(other)
+        if spec is None or not spec.up or any(data.get('seat') == other and data.get('phase') == 'starting'
+                                              for data in records(ship.runtime)):
+            return first[1], f'{other} is not up and settled to take {found[1]}'
+    return first[1], None
+
+
+def check(service, seat, order_id, store, *, final=False):
+    """(handoff, why) for this request: why is None only when every check passes."""
+    from . import compaction, fresh_handoff, pending, recovery, refusal, relaunch_intent, resting_failover, write_bound
+    from .post import Attempts
+    from .door import Door
+    if not seat.spec.refresh:
+        return None, 'its declaration does not set refresh = true'
+    try:
+        order = store.get(order_id)
+    except ShipError:
+        return None, f'request {order_id} does not exist'
+    if (order.kind, order.to, order.subject) != ('order', seat.name, SUBJECT) or order.sender == seat.name:
+        return None, f'{order_id} is not a request to {seat.name} with the subject "{SUBJECT}"'
+    if any(data.get('order') == order_id or data.get('seat') == seat.name and data.get('phase') in ('starting', 'unknown')
+           for data in records(service.runtime)):
+        return None, f'request {order_id} was already used, or a fresh start of {seat.name} is unsettled'
+    reports = [reply for reply in store.replies(order) if reply.kind == 'report']
+    if len(reports) != 1 or (reports[0].sender, reports[0].to) != (seat.name, post.SHIP):
+        return None, f'{order_id} has {len(reports)} reports; exactly one, from {seat.name} to ship, counts'
+    report = reports[0]  # it closed the request: its addressee reported on it
+    handoff_id, why = _statement(report, seat.session.human, seat.ship, store, seat)
+    if why is not None:
+        return None, why
+    try:
+        handoff = store.get(handoff_id)
+    except ShipError:
+        return None, f'handoff {handoff_id} does not exist'
+    if ((handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', seat.name, seat.name, order.id)
+            or not (order.at <= handoff.at <= report.at) or not store.is_open(handoff)):
+        return None, f'{handoff_id} is not its open handoff posted in answer to {order_id}'
+    if any(data.get('handoff') == handoff_id for data in records(service.runtime)):
+        return None, f'handoff {handoff_id} was already used'
+    if handoff_id in refusal.excluded(service.runtime, seat.name):
+        return None, f'its provider refused its conversation at {handoff_id}'
+    launched = seat.launched()
+    if launched is None or not seat.is_up or datetime.fromisoformat(launched.at) > order.at:
+        return None, 'the request is not addressed to the launch that runs now'
+    record = seat.record()
+    if record is None:
+        return None, 'its record is not joined to this launch'
+    try:
+        state = seat.harness.state(record)
+    except OSError:
+        state = None
+    if state is None or state.turn_open is not False or not state.completed_turns:
+        return None, 'its turn is open or cannot be read'
+    last = state.completed_turns[-1]
+    if (last.started is None or last.ended is None or not last.timed
+            or not (last.started - TICK <= report.at <= last.ended + TICK)):
+        return None, 'its handoff is stale: a turn began after its report, or the report is not in its last turn'
+    screen = Door(seat).screen()
+    if screen is None or screen.working is not False:
+        return None, 'its screen cannot be read, or shows a turn'
+    if any(result in (None, 'pending', 'blind') for result in Attempts(service.runtime).latest(seat.name).values()):
+        return None, 'a delivery to it is in progress or not confirmed'
+    if pending.active(seat):
+        return None, 'a delivery to it is in progress'
+    held = (recovery.held(seat) or (write_bound.path(service.runtime, seat.name).exists() and 'its write bound')
+            or (relaunch_intent.pending(seat) and 'a relaunch of it is pending')
+            or (compaction.lifecycle_pending(service.runtime, seat.name) and 'a compaction start of it is pending')
+            or (fresh_handoff.active(service.runtime, seat.name) and 'a conversation handoff of it is staged')
+            or (refusal.launch_key(seat) in [event.get('launch') for event in refusal.load(service.runtime, seat.name)]
+                and 'its provider refused this conversation'))
+    if held:
+        return None, f'it is held: {held}'
+    resting_failover.require_clear(seat)
+    from . import request_queue
+    for path in sorted((service.runtime / 'requests').glob('*.json')):
+        try:
+            if request_queue.load(path).get('caller') == seat.name:
+                return None, 'a request it filed is still open'
+        except (OSError, ValueError, ShipError):
+            return None, 'the open requests cannot all be read'
+    if final and seat.record() != record:
+        return None, 'its record changed during the checks'
+    return handoff, None
+
+
+def act(service, data) -> str:
+    """The service's one fresh start for this request, or 'refused: …' with nothing changed."""
+    from . import relaunch_intent
+    name, order_id = data['seat'], data['order']
+    created = (getattr(service, 'request_metadata', None) or {}).get('created_at')
+    try:
+        late = created is None or (post.now() - datetime.fromisoformat(created)).total_seconds() > WAIT_SECONDS
+    except (TypeError, ValueError):
+        late = True
+    if late:
+        return f'refused: {name}: the service took up this refresh too late; it is never applied later; nothing was ended'
+    seat = service.seat(name)
+    store = service.store
+    with seat._lifecycle():
+        handoff, why = check(service, seat, order_id, store, final=True)
+        if why is not None:
+            return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+        use = dict(version=1, seat=name, order=order_id, handoff=handoff.id, phase='starting', at=post.now().isoformat())
+        _save(service.runtime, use)  # one use, saved before the notice and the stop
+        desk = next((spec.name for spec in seat.ship.seats.values() if spec.role == 'desk'), None)
+        try:
+            if desk is not None:
+                store.new('report', post.SHIP, desk, f'{name} starts fresh now on request {order_id}, on its handoff '
+                          f'{handoff.id}. It may lose {LOSSES}.')
+        except (OSError, ShipError) as error:
+            _save(service.runtime, {**use, 'phase': 'refused', 'state': 'the notice could not be posted'})
+            return f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended'
+        seat.bound_handoff = handoff.id
+        try:
+            with relaunch_intent.section(service, seat, 'refresh', resume=False):
+                proof = seat._fresh()
+        except (OSError, ShipError) as error:
+            state = _state(seat)
+            _save(service.runtime, {**use, 'phase': 'failed', 'state': state})
+            _tell(store, desk, f'{name}: its fresh start on request {order_id} failed: {error}. {state}')
+            return f'refused: {name}: its fresh start failed after it was begun: {error}. {state}'
+        finally:
+            seat.bound_handoff = None
+        for message in (store.get(order_id), handoff):  # neither is left open for a later start to carry
+            if store.is_open(message):
+                store.new('report', name, post.SHIP, f'{name}: carried into its new conversation.', re=message.id)
+        _save(service.runtime, {**use, 'phase': 'done'})
+        _tell(store, desk, f'{name} started fresh on request {order_id}: {proof.splitlines()[0]}')
+        return proof
+
+
+def _state(seat) -> str:
+    try:
+        launched, up = seat.launched(), seat.is_up
+    except (OSError, ShipError):
+        return 'Its state cannot be read.'
+    if up and launched is not None:
+        return f'A program runs in {launched.pane}; read qd watch {seat.name} before any other step.'
+    return (f'It is down and its handoff stays open. qd up {seat.name} --fresh starts a new conversation that '
+            f'carries its newest open order to itself; plain qd up may resume the old conversation.')
+
+
+def _tell(store, desk, text):
+    if desk is not None:
+        try:
+            store.new('report', post.SHIP, desk, text)
+        except (OSError, ShipError):
+            pass  # the status line still shows the result

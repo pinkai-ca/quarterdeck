@@ -1938,8 +1938,10 @@ class Seat:
         if not resume_id:
             # Open roots are ordered by timestamp and id. Refused bodies stay out of the opening.
             handoff = next((message for message in reversed(selection.roots)
-                            if message.kind == 'order' and message.sender == self.name and message.id not in refused),
-                           None)
+                            if message.kind == 'order' and message.sender == self.name and message.id not in refused
+                            and getattr(self, 'bound_handoff', None) in (None, message.id)), None)
+            if getattr(self, 'bound_handoff', None) is not None and handoff is None:
+                raise ShipError(f'{self.name}: its bound handoff {self.bound_handoff} is not open to carry; not started')
         carried = list({message.id: message for message in (*selection.roots, *pending_messages)
                         if message.id not in refused}.values())
         header = post.briefed_header(self.name, self.spec.role, list(selection.roots))

@@ -160,6 +160,7 @@ The modules that the framework table does not list, the module of each part amon
 | `fresh_handoff.py` | durable crew order, report and idle-break proof for a new conversation; an immediate start on a chosen pool only when the current pool is walled, and the same handoff staged on that pool when the current pool is open |
 | `group_journal.py` | a group journal read for its terminal marker: one bounded regular file, reached without following a link, the same identity before and after |
 | `group_post.py` | declared groups: a fixed fanout to the members, and one terminal notice |
+| `handoff_refresh.py` | `qd refresh SEAT ORDER`, through the service: one fresh start of a seat on the handoff it posted in answer to the request ORDER, run once for a request and its handoff, each use recorded and shown in status |
 | `human_wake.py` | the one fixed waking line for a human seat, through the door, once per watch |
 | `idle.py` | the one live idle proof that relaunch, failover and selection share |
 | `inbox_watch.py` | a seat's own inbox watch, its retained generation, native binding, and attempt and print evidence |

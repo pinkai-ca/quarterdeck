@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import keyfile, trusted_files
+from . import handoff_refresh, keyfile, trusted_files
 from . import post_retirement, accounting_health, acts, check_outcome, credential, idle, ledger, move_hold, server_recovery, pending as pending_delivery, post, post_dir, program_use, providers, quota, record_owner, recovery, request_queue, servicectl as service
 from .door import Door, Reading
 from .harness.capabilities import selection_label
@@ -699,6 +699,7 @@ class Facts:
     manual_fresh: list[str] = field(default_factory=list)  # no systems recipient: retain names on overflow
     move_holds: list[str] = field(default_factory=list)
     ending: list[str] = field(default_factory=list)  # a seat down because its program is still ending: names kept
+    refreshes: list[str] = field(default_factory=list)  # the refresh rule's start under way, or one that failed
     leftover_seats: list[str] = field(default_factory=list)  # a temporary seat that outlived its run, until it is gone
     raises: list[str] = field(default_factory=list)  # a crew qd raise started, until the desk reports on its order
     sign_in_failures: list[str] = field(default_factory=list)  # retain seat and fixed failure on overflow
@@ -1437,6 +1438,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         held=held,
         move_holds=move_reasons,
         leftover_seats=leftover_seats(ship),
+        refreshes=handoff_refresh.status(ship.runtime),
         credential_recoveries=credential.recovery_words(ship.runtime),
         raises=raise_notice.unseen(ship.runtime, store),
         request_waits=[request_queue.headline(row) for row in

@@ -1749,6 +1749,9 @@ class Service:
                 with seat._lifecycle():
                     return Door(seat).interrupt()
             return Door(seat).interrupt()
+        if kind == 'refresh':  # the refresh rule's one act, on the handoff the seat posted for this request
+            from . import handoff_refresh
+            return handoff_refresh.act(self, data)
         if kind == 'fresh-ready':
             from . import compaction
             return compaction.arm(self.seat(data['seat']), data['revision'], data['report'], data['binding'])

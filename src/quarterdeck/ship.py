@@ -216,6 +216,7 @@ class SeatSpec:
     human_session: bool = False  # resolved from Session by Seat, never a ship-file setting
     temporary: bool = False  # qd check's own seat, made by temporary_seat; never a ship-file setting
     fresh_after_compactions: int | None = None
+    refresh: bool = False  # qd refresh may start it fresh on the handoff it posted for an exact request; off by default
     model_mode: str | None = None
     effort_mode: str | None = None
     # The cwd as the declaration writes it, joined to the ship folder but never resolved: ``cwd`` is resolved at
@@ -801,6 +802,7 @@ def _seat(name: str, table: dict, folder: Path, *, path_at=None) -> SeatSpec:
         up=bool(table.get("up", True)),
         fresh=table.get("fresh"),
         fresh_after_compactions=table.get("fresh_after_compactions"),
+        refresh=table.get("refresh", False),
         model_mode=table.get("model_mode"),
         effort_mode=table.get("effort_mode"),
         remote_control=bool(table.get("remote_control", False)),
@@ -810,7 +812,7 @@ def _seat(name: str, table: dict, folder: Path, *, path_at=None) -> SeatSpec:
     )
 
 
-SEAT_KEYS = frozenset({"session", "role", "harness", "pool", "model", "effort", "persona", "cwd", "up", "fresh", "remote_control", "sandbox", "fresh_after_compactions", "model_mode", "effort_mode"})
+SEAT_KEYS = frozenset({"session", "role", "harness", "pool", "model", "effort", "persona", "cwd", "up", "fresh", "remote_control", "sandbox", "fresh_after_compactions", "refresh", "model_mode", "effort_mode"})
 """The keys of ``[seats.<name>]`` the framework reads; any other key belongs to the program, under ``.settings``."""
 
 
@@ -960,6 +962,8 @@ def _validate(ship: Ship, *, read_homes: bool = True) -> None:
                 raise ShipError(f"seat {seat.name}: {harness.name} has no Remote Control")
         if seat.fresh not in (None, "after-order"):
             raise ShipError(f"seat {seat.name}: fresh = {seat.fresh!r}; the one value is \"after-order\"")
+        if type(seat.refresh) is not bool:
+            raise ShipError(f"seat {seat.name}: refresh must be true or false")
         if seat.fresh_after_compactions is not None and (type(seat.fresh_after_compactions) is not int or seat.fresh_after_compactions < 0):
             raise ShipError(f"seat {seat.name}: fresh_after_compactions must be a nonnegative integer; 0 disables it")
 

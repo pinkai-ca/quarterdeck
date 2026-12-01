@@ -19,7 +19,7 @@ from . import durable, post, post_dir
 from .ship import ShipError
 
 
-SEAT_KINDS = frozenset({'relaunch', 'control', 'select', 'stop', 'submit', 'press', 'type', 'set-aside'})
+SEAT_KINDS = frozenset({'relaunch', 'control', 'select', 'stop', 'submit', 'press', 'type', 'set-aside', 'refresh'})
 SUPERSEDING_KINDS = frozenset({'relaunch', 'select'})
 QUICK_KINDS = frozenset({'submit', 'resend'})
 NOTICE_RECEIPTS = 'request-notices.json'  # canonical trusted file; service alone writes it
