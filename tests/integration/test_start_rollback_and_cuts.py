@@ -1,0 +1,224 @@
+"""The gate against a rollback, a roll forward, a cut at every step of a start, and a window that closes before its
+'go': real starts of the fake program on the drydock and the test's private tmux server. Main's code is the commit
+this branch was made from (git merge-base HEAD main), taken from this repository by git archive into the test's own
+folder and loaded beside the new code as ``quarterdeck_base``. A test ends or checks only what it started itself."""
+from __future__ import annotations
+
+import importlib
+import io
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from quarterdeck import seat as seatmod, ship as shipmod, start_attempt as sa
+from quarterdeck.seat import LaunchUnreadable
+from quarterdeck.ship import ShipError
+
+from .waiting import wait_for
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class Killed(BaseException):
+    pass
+
+
+@pytest.fixture
+def seat(drydock, tmux):
+    ship = shipmod.load(drydock)
+    return seatmod.Seat(ship, ship.seat('worker-1'), tmux)
+
+
+def fresh(seat):
+    return seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), seat.tmux)
+
+
+def live_panes(tmux):
+    if not tmux.sessions():
+        return set()
+    rows = tmux.run('list-panes', '-a', '-F', '#{pane_id} #{pane_dead}').splitlines()
+    return {row.split()[0] for row in rows if row.split()[1] == '0'}
+
+
+@pytest.fixture
+def base(tmp_path):
+    """Main's code at this branch's base, loaded as quarterdeck_base; removed from this process afterwards."""
+    commit = subprocess.run(['git', '-C', str(ROOT), 'merge-base', 'HEAD', 'main'], capture_output=True, text=True,
+                            check=True).stdout.strip()
+    archive = subprocess.run(['git', '-C', str(ROOT), 'archive', commit, 'src/quarterdeck'], capture_output=True,
+                             check=True).stdout
+    folder = tmp_path / 'base'
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(folder, filter='data')
+    (folder / 'src' / 'quarterdeck').rename(folder / 'quarterdeck_base')
+    sys.path.insert(0, str(folder))
+    try:
+        yield (importlib.import_module('quarterdeck_base.seat'), importlib.import_module('quarterdeck_base.ship'),
+               commit)
+    finally:
+        sys.path.remove(str(folder))
+        for name in [name for name in sys.modules if name == 'quarterdeck_base' or name.startswith('quarterdeck_base.')]:
+            del sys.modules[name]
+
+
+def old(base, drydock, tmux):
+    seat_module, ship_module, _ = base
+    ship = ship_module.load(drydock)
+    return seat_module.Seat(ship, ship.seat('worker-1'), tmux)
+
+
+def killed_start(seat, monkeypatch):
+    real = sa.Attempt.decide
+
+    def killed(self, word, facts=None):
+        raise Killed('qd killed before its decision')
+    monkeypatch.setattr(sa.Attempt, 'decide', killed)
+    with pytest.raises(Killed):
+        seat.up(resume=False)
+    monkeypatch.setattr(sa.Attempt, 'decide', real)
+    return sa.latest(seat.trusted)
+
+
+# Rollback: main's code reads what the gate wrote.
+
+def test_rollback_reads_a_gated_seat_that_is_up_as_up(seat, base, drydock, tmux):
+    seat.up(resume=False)
+    launched = seat.launched()
+    reader = old(base, drydock, tmux)
+    assert reader.launched().pid == launched.pid and reader.is_up, f'main at {base[2][:12]} reads it as up'
+
+
+def test_rollback_reads_a_gated_seat_that_is_down_as_down(seat, base, drydock, tmux):
+    seat.up(resume=False)
+    wait_for(lambda: seat.is_working() is False)
+    seat.down()
+    reader = old(base, drydock, tmux)
+    assert reader.launched() is None and not reader.is_up
+
+
+def test_rollback_reads_an_undecided_start_as_its_gate_up_and_can_end_it(seat, base, drydock, tmux, monkeypatch):
+    """Old code, before 'go', reads the gate's record as a live seat, as it reads any start today. The gate never
+    starts the program without 'go', which old code never gives; old code's down ends the gate by its exact pid."""
+    first = killed_start(seat, monkeypatch)
+    reader = old(base, drydock, tmux)
+    assert reader.is_up, 'the gate reads as up to old code'
+    gate = live_panes(tmux)
+    reader.down()
+    wait_for(lambda: not (live_panes(tmux) & gate), 10)
+    assert first.decision() is None, 'old code makes no decision'
+    # Roll forward: the start is still undecided, so the seat is held until a start or a down settles it.
+    with pytest.raises(LaunchUnreadable, match='its start is not decided'):
+        fresh(seat).launched()
+    assert fresh(seat).down().startswith('worker-1: its undecided start was cancelled; it never started')
+    assert fresh(seat).launched() is None
+
+
+# Roll forward: the gate reads what main's code did meanwhile.
+
+def test_roll_forward_after_old_code_took_a_gated_seat_down_holds_it(seat, base, drydock, tmux):
+    """COST: old code's retirement removes the record without the retired mark, so the newest 'go' has its record
+    missing without its retirement, and the seat is held after the roll forward; neither qd up nor qd down clears
+    it. The test pins the cost; it does not approve it."""
+    seat.up(resume=False)
+    wait_for(lambda: seat.is_working() is False)
+    old(base, drydock, tmux).down()
+    with pytest.raises(LaunchUnreadable, match='missing without its retirement'):
+        fresh(seat).launched()
+    with pytest.raises(ShipError, match='missing without its retirement'):
+        fresh(seat).up(resume=False)
+    assert not live_panes(tmux), 'nothing was started'
+
+
+def test_roll_forward_after_old_code_started_the_seat_again_holds_it(seat, base, drydock, tmux):
+    """COST: old code starts with no attempt, so the newest 'go' names a launch that is no longer on file, and the
+    seat is held after the roll forward, its program running on untouched."""
+    seat.up(resume=False)
+    wait_for(lambda: seat.is_working() is False)
+    reader = old(base, drydock, tmux)
+    reader.down()
+    reader.up(resume=False)
+    running = reader.launched()
+    with pytest.raises(LaunchUnreadable, match='missing without its retirement|not the one on file'):
+        fresh(seat).launched()
+    assert tmux.pane(running.pane) is not None and not tmux.pane(running.pane).dead, 'its program runs on'
+
+
+def test_roll_forward_reads_a_seat_old_code_never_touched_as_ever(seat, base, drydock, tmux):
+    seat.up(resume=False)
+    old(base, drydock, tmux).launched()  # read only
+    assert fresh(seat).launched() is not None and fresh(seat).is_up
+
+
+# A cut at every step of a start: never two programs, and the next start gives exactly one.
+
+STEPS = ['begin', 'open', 'opened', 'launch', 'go', 'prune']
+
+
+@pytest.mark.parametrize('step', STEPS)
+def test_a_cut_at_every_step_never_starts_two_programs(seat, tmux, monkeypatch, step):
+    real_decide = sa.Attempt.decide
+    cut = {}
+
+    def after(real):
+        def run(*args, **kwargs):
+            result = real(*args, **kwargs)
+            raise Killed(f'cut after {step}')
+        return run
+
+    def no_cancel(self, word, facts=None):
+        if word == sa.CANCEL:
+            raise Killed('a kill runs no cleanup')  # a real kill: the start's own cancel never runs
+        return (after(real_decide) if step == 'go' else real_decide)(self, word, facts)
+    with monkeypatch.context() as patch:
+        patch.setattr(sa.Attempt, 'decide', no_cancel)
+        if step == 'begin':
+            patch.setattr(sa, 'begin', after(sa.begin))
+        elif step == 'open':
+            patch.setattr(seatmod.Seat, '_open_window', after(seatmod.Seat._open_window))
+        elif step == 'opened':
+            patch.setattr(sa.Attempt, 'mark_opened', after(sa.Attempt.mark_opened))
+        elif step == 'launch':
+            patch.setattr(seatmod.Seat, '_gated_launch', after(seatmod.Seat._gated_launch))
+        elif step == 'prune':
+            patch.setattr(sa, 'prune', after(sa.prune))
+        with pytest.raises(Killed):
+            seat.up(resume=False)
+    gone_before = len(live_panes(tmux))
+    assert gone_before <= 1, 'at most the one gate or program'
+    again = fresh(seat)
+    if step in ('go', 'prune'):
+        wait_for(lambda: again.is_working() is False)
+        assert again.launched() is not None, 'it went: the recorded launch, up'
+        with pytest.raises(ShipError):
+            again.up(resume=False)  # already up: no second program
+    else:
+        again.up(resume=False)
+        wait_for(lambda: len(live_panes(tmux)) == 1, 10)
+    assert len(live_panes(tmux)) == 1, 'exactly one program'
+    assert fresh(seat).launched() is not None
+
+
+def test_a_window_closed_before_its_go_starts_nothing_and_the_next_start_gives_one(seat, tmux, monkeypatch):
+    """The gate's window closes while qd, which opened it, lives on to its 'go': the 'go' finds no gate to read it,
+    nothing starts, and the seat never reads as a running program."""
+    real_go = seatmod.Seat._go
+
+    def close_first(self, attempt, pane, launched):
+        tmux.run('kill-pane', '-t', pane.id)
+        wait_for(lambda: tmux.pane(pane.id) is None or tmux.pane(pane.id).dead, 10)
+        return real_go(self, attempt, pane, launched)
+    monkeypatch.setattr(seatmod.Seat, '_go', close_first)
+    try:
+        seat.up(resume=False)
+    except ShipError:
+        pass  # refusing is right; so is a start that reads as ended
+    monkeypatch.setattr(seatmod.Seat, '_go', real_go)
+    assert not live_panes(tmux), 'no program'
+    again = fresh(seat)
+    assert not again.is_up
+    again.up(resume=False)
+    wait_for(lambda: len(live_panes(tmux)) == 1, 10)
+    assert len(live_panes(tmux)) == 1
