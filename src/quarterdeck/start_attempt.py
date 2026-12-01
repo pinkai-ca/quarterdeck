@@ -1,0 +1,301 @@
+"""One certain start (F1): an attempt with one decision, 'go' or 'cancel', the first made never replaced.
+
+A start makes a private attempt, ``runtime/trusted/<seat>/attempts/<id>/`` (no jail sees the trusted folder), with an
+id no one can guess. Its window runs only a small gate (start_gate), which waits. The launch record is written whole,
+as today; then exactly ONE decision is made: ``decision`` is created by link(), which fails if the name exists, so the
+first word made, 'go' or 'cancel', can never be replaced. 'go' names that launch record by its digest, with the gate's
+exact pane, pid and start, the boot and the time. The gate becomes the program by exec, with the same pid, only on that
+exact 'go'. A start cut short before 'go' is settled by the next one, which links 'cancel': if 'cancel' wins, that
+attempt's program can never start.
+
+Every file is created exclusively, without following a link, written whole, then synced with its folder; a write or a
+sync that fails stops the start before 'go'. After a power cut, a missing or unreadable file is a hold, not proof.
+
+``latest`` names the newest attempt (replaced, and synced, before its window opens): launched() reads it and that one
+attempt alone, never a scan. Every start settles every earlier attempt before it makes its own, so at most the
+newest can be undecided. A launch retired by proof first gets ``retired``, naming its digest, in its attempt.
+
+Standard library only, apart from the trusted folder's name, so that the gate can import it.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+
+from . import trusted_files
+
+ATTEMPTS = 'attempts'
+LATEST = 'latest'
+ATTEMPT = 'attempt.json'
+COMMAND = 'command'
+DECISION = 'decision'
+RETIRED = 'retired'
+GO, CANCEL = 'go', 'cancel'
+VERSION = 1
+LIMIT = 64 * 1024  # an attempt's own files are small; a larger one is not its own
+
+
+class Damaged(Exception):
+    """An attempt's file exists but is not whole, not its own form, or is reached through a link: a hold."""
+
+
+def boot_id() -> str | None:
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip() or None
+    except OSError:
+        return None
+
+
+def folder(trusted: Path) -> Path:
+    return Path(trusted) / ATTEMPTS
+
+
+def _sync_folder(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _create(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """A new file, whole and synced with its folder; FileExistsError if the name is taken, never replacing it."""
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(descriptor, view):]
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    _sync_folder(path.parent)
+
+
+def _read(path: Path) -> bytes | None:
+    """A file's bytes, read without following a link; None if it does not exist; Damaged otherwise."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise Damaged(f'{path.name} cannot be read ({type(error).__name__})') from None
+    try:
+        data = os.read(descriptor, LIMIT + 1)
+    finally:
+        os.close(descriptor)
+    if len(data) > LIMIT:
+        raise Damaged(f'{path.name} is larger than its form')
+    return data
+
+
+def _json(path: Path, required: tuple[str, ...]) -> dict | None:
+    raw = _read(path)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise Damaged(f'{path.name} is not whole') from None
+    if not isinstance(data, dict) or data.get('version') != VERSION or any(key not in data for key in required):
+        raise Damaged(f'{path.name} is not its form')
+    return data
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def launch_digest(trusted: Path) -> str | None:
+    """The digest of the launch record on file, or None when there is none."""
+    raw = _read(Path(trusted) / trusted_files.LAUNCH)
+    return None if raw is None else digest(raw)
+
+
+class Attempt:
+    """One attempt's folder. Its id is its folder's name."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.id = self.path.name
+
+    def attempt(self) -> dict | None:
+        return _json(self.path / ATTEMPT, ('id', 'seat', 'boot', 'at'))
+
+    def decision(self) -> dict | None:
+        data = _json(self.path / DECISION, ('word', 'attempt'))
+        if data is not None and (data['word'] not in (GO, CANCEL) or data['attempt'] != self.id):
+            raise Damaged('decision is not this attempt\'s')
+        if data is not None and data['word'] == GO and any(
+                key not in data for key in ('launch', 'pane', 'pid', 'start', 'boot')):
+            raise Damaged('decision is not its form')
+        return data
+
+    def retired(self) -> dict | None:
+        return _json(self.path / RETIRED, ('attempt', 'launch'))
+
+    def decide(self, word: str, facts: dict | None = None) -> dict:
+        """Make the one decision, or meet the one already made; the decision on file, read back.
+
+        The word is written whole to a name of its own in this attempt's existing folder, then linked to
+        ``decision``: link() fails if that name exists, so a decision is never replaced. An attempt whose folder is
+        gone gets no decision at all (FileNotFoundError): a late wake-up cannot let an old program go."""
+        if word not in (GO, CANCEL):
+            raise ValueError(word)
+        data = dict(version=VERSION, word=word, attempt=self.id, **(facts or {}))
+        own = self.path / f'.{word}-{secrets.token_hex(8)}'
+        _create(own, (json.dumps(data, sort_keys=True) + '\n').encode())
+        try:
+            os.link(own, self.path / DECISION, follow_symlinks=False)
+        except FileExistsError:
+            pass  # the other word won
+        finally:
+            own.unlink(missing_ok=True)
+        _sync_folder(self.path)
+        made = self.decision()
+        if made is None:
+            raise Damaged('decision vanished after it was made')
+        return made
+
+    def mark_retired(self, launch: str) -> None:
+        """Before a retirement removes the launch record: this attempt's launch was retired by proof."""
+        _create(self.path / RETIRED, (json.dumps(dict(version=VERSION, attempt=self.id, launch=launch),
+                                                 sort_keys=True) + '\n').encode())
+
+    def take_command(self) -> bytes | None:
+        """The command, read and removed: once 'go' is used or 'cancel' has won it is not needed again."""
+        raw = _read(self.path / COMMAND)
+        (self.path / COMMAND).unlink(missing_ok=True)
+        return raw
+
+    def drop_command(self) -> None:
+        (self.path / COMMAND).unlink(missing_ok=True)
+
+
+def begin(trusted: Path, seat: str, *, server: dict | None, copy: str | None, command: bytes) -> Attempt:
+    """A new attempt, whole and synced, then named in ``latest``. Nothing is opened yet."""
+    base = folder(trusted)
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    attempt = Attempt(base / secrets.token_hex(16))
+    attempt.path.mkdir(mode=0o700)  # never an existing one
+    _sync_folder(base)
+    _create(attempt.path / ATTEMPT, (json.dumps(dict(
+        version=VERSION, id=attempt.id, seat=seat, boot=boot_id(), at=_now(), server=server, copy=copy),
+        sort_keys=True) + '\n').encode())
+    _create(attempt.path / COMMAND, command)
+    own = base / f'.{LATEST}-{secrets.token_hex(8)}'
+    _create(own, (attempt.id + '\n').encode())
+    os.replace(own, base / LATEST)
+    _sync_folder(base)
+    return attempt
+
+
+def latest(trusted: Path) -> Attempt | None:
+    """The newest attempt, as ``latest`` names it; None when the seat has never had one (an old launch)."""
+    raw = _read(folder(trusted) / LATEST)
+    if raw is None:
+        return None
+    name = raw.decode(errors='replace').strip()
+    if len(name) != 32 or any(c not in '0123456789abcdef' for c in name):
+        raise Damaged('latest names no attempt')
+    path = folder(trusted) / name
+    if not path.is_dir() or path.is_symlink():
+        raise Damaged('latest names no attempt')
+    return Attempt(path)
+
+
+def every(trusted: Path) -> list[Attempt]:
+    """Every attempt's folder of the seat (a start's own settling only, never launched())."""
+    base = folder(trusted)
+    try:
+        names = sorted(entry.name for entry in os.scandir(base) if not entry.name.startswith('.'))
+    except FileNotFoundError:
+        return []
+    found = []
+    for name in names:
+        if name == LATEST:
+            continue
+        path = base / name
+        if path.is_symlink() or not path.is_dir():
+            raise Damaged(f'{name} is not an attempt folder')
+        found.append(Attempt(path))
+    return found
+
+
+def settle(trusted: Path) -> list[str]:
+    """Settle every attempt of the seat before a new start: why the seat holds, or [] when none does.
+
+    An undecided attempt gets 'cancel'; when 'cancel' wins, its program can never start. A 'go' is settled by its
+    launch: retired by proof (its ``retired`` mark), or the very launch on file (its digest). An attempt of an earlier
+    boot, both boot ids readable, is settled whatever it decided: no program outlives a restart. Nothing else settles
+    one: a closed pane, a missing pid, another server, a name, a newer launch or time. An attempt folder whose
+    attempt.json is missing was never named in ``latest`` (which is written only after it is synced), so no window of
+    it opened: it gets 'cancel' too."""
+    holds = []
+    boot = boot_id()
+    try:
+        on_file = launch_digest(trusted)
+        attempts = every(trusted)
+    except Damaged as error:
+        return [f'its start records cannot be read ({error})']
+    for attempt in attempts:
+        short = attempt.id[:8]
+        try:
+            meta = attempt.attempt()
+            if meta is not None and boot and meta.get('boot') and meta['boot'] != boot:
+                attempt.drop_command()
+                continue  # an earlier boot: nothing of it runs
+            made = attempt.decision()
+            if made is None:
+                made = attempt.decide(CANCEL)
+            if made['word'] == CANCEL:
+                attempt.drop_command()
+                continue
+            if attempt.retired() is not None:
+                continue
+            if on_file == made['launch']:
+                continue  # its launch is the one on file: the recorded launch, read as ever
+            holds.append(f'an earlier start of it ({short}) went with a launch record that is '
+                         + ('missing without its retirement' if on_file is None else 'no longer the one on file'))
+        except Damaged as error:
+            holds.append(f'an earlier start of it ({short}): {error}')
+        except OSError as error:
+            holds.append(f'an earlier start of it ({short}) could not be settled ({type(error).__name__})')
+    return holds
+
+
+def prune(trusted: Path, newest: Attempt) -> list[str]:
+    """Once ``newest`` has its own 'go': remove older attempts that are settled for good (cancel won, retired, or
+    an earlier boot). Never an undecided or unreadable one, and never one whose launch is the one on file."""
+    import shutil
+    removed = []
+    boot = boot_id()
+    try:
+        made = newest.decision()
+        if made is None or made['word'] != GO:
+            return removed
+        on_file = launch_digest(trusted)
+        attempts = every(trusted)
+    except (Damaged, OSError):
+        return removed
+    for attempt in attempts:
+        if attempt.id == newest.id:
+            continue
+        try:
+            meta, decision = attempt.attempt(), attempt.decision()
+            earlier_boot = bool(meta and boot and meta.get('boot') and meta['boot'] != boot)
+            done = (decision is not None and (decision['word'] == CANCEL
+                                              or (attempt.retired() is not None and decision['launch'] != on_file)))
+            if done or (earlier_boot and decision is not None):
+                shutil.rmtree(attempt.path)
+                removed.append(attempt.id)
+        except (Damaged, OSError):
+            continue  # never removed: it stays, and holds where it must
+    return removed
+
+
+def _now() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
