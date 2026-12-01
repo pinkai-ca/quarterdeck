@@ -63,7 +63,8 @@ def test_no_folder_bound_back_is_the_home_or_contains_it():
         assert sandbox.covers(home, home) and sandbox.covers(above, home) and not sandbox.covers(home/'bin', home)
 
 
-def test_the_command_hides_the_home_binds_the_workspace_writable_and_the_ship_read_only_in_depth_order(tmp_path: Path):
+def test_the_command_hides_the_home_binds_the_workspace_writable_and_the_ship_read_only_in_depth_order(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(sandbox, "checkout_shown", lambda: None)  # an installed copy: a checkout's cover is its own test
     home = tmp_path / "home"
     ship_folder = home / "dev" / "project" / "ships" / "x"
     runtime = ship_folder / "runtime"
@@ -81,7 +82,7 @@ def test_the_command_hides_the_home_binds_the_workspace_writable_and_the_ship_re
     assert args[12:12 + len(session)] == session, "the desktop session's /run and the shared scratch are hidden first"
     after = 12 + len(session)
     assert args[after:after + 4] == ["--size", str(sandbox.HOME_BYTES), "--tmpfs", str(home)], "the operator's home is an empty, bounded tmpfs before anything under it is bound back"
-    assert args[-10:] == ["--setenv", "HOME", str(runtime / "seats" / "w" / "home"), "--unshare-pid", "--unshare-net", "--die-with-parent", "--", "pi", "--model", "m"]
+    assert args[-11:] == ["--setenv", "HOME", str(runtime / "seats" / "w" / "home"), "--unshare-pid", "--unshare-net", "--unshare-ipc", "--die-with-parent", "--", "pi", "--model", "m"]
     text = " ".join(args)
     workspace, ship, seats, seat, post = (text.index(f"--bind {home / 'dev' / 'project'} "), text.index(f"--ro-bind {ship_folder} "),
                                          text.index(f"--tmpfs {runtime} "), text.index(f"--bind {runtime / 'seats' / 'w'} "),
