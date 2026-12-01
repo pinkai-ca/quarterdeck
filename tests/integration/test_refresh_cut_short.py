@@ -415,7 +415,8 @@ def test_a_deliberate_failure_after_the_service_start_point_leaves_nothing(drydo
     its ship, and its private tmux server's socket, which the tmux fixture closes after this failure."""
     import argparse
     import json as json_
-    from quarterdeck import ship as shipmod, servicectl
+    from pathlib import Path
+    from quarterdeck import cli, ship as shipmod, servicectl
     if not any(request.node.name in str(arg) for arg in request.config.args):
         pytest.skip('a deliberate failure: runs only when named exactly')
     ship = shipmod.load(drydock)
@@ -428,5 +429,6 @@ def test_a_deliberate_failure_after_the_service_start_point_leaves_nothing(drydo
     records = dict(start_recorded=started, service_alive=servicectl.alive(ship.runtime), socket=tmux.socket,
                    ship=str(ship.folder), up=seatmod.Seat(ship, ship.seat('worker-1'), tmux).is_up, proof=proof)
     print('[deliberate] ' + json_.dumps(records, default=str))
-    assert started == [str(ship.folder)] and records['service_alive'] is False and records['up'] is True
+    assert ([Path(folder).resolve() for folder in started] == [Path(ship.folder).resolve()]
+            and records['service_alive'] is False and records['up'] is True)
     pytest.fail('deliberate failure, after the point where the old test started its service')
