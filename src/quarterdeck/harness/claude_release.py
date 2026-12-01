@@ -658,7 +658,7 @@ def status(ship) -> tuple[list[str], list[str]]:
     if SOURCE not in getattr(ship, 'release_sources', ()):
         return [], []
     if getattr(ship, 'tended_by', None) is not None:
-        return [f'{SOURCE} release discovery held (this ship is tended)'], []
+        return [f'{SOURCE} release look held (this ship is tended)'], []
     reasons = []
     try:
         with _directory(ship.runtime) as root, _state_folder(root) as folder:
@@ -667,23 +667,24 @@ def status(ship) -> tuple[list[str], list[str]]:
                 os.close(_owned_file(folder.path / 'poll.lock', FILE_READ, 0o600))
             except (Held, OSError) as error:
                 if not isinstance(error, FileNotFoundError) or state != State():
-                    reasons.append('release poll lock could not be read')
+                    reasons.append('its lock file could not be read')
     except FileNotFoundError:
         return [], []
     except (Held, OSError):
-        return [f'{SOURCE} release discovery held (release state could not be read)'], []
+        return [f'{SOURCE} release look held (its saved state could not be read)'], []
     now = _clock()
     used = _used_day(state.used_date)
     if used is not None and now.date() < used:
-        reasons.append('clock is before the saved date')
+        reasons.append('the clock is before the saved date')
     elif used is not None and now.date() - used > 2 * DAY:
-        reasons.append('no look recorded on two dates')
+        reasons.append('no look recorded for two days')
     if state.error:
         reasons.append(state.error)
     if reasons:
-        line = f'{SOURCE} release discovery held ({", ".join(reasons)})'
+        line = f'{SOURCE} release look held ({", ".join(reasons)})'
         if used is not None:
-            line += f' · next look from {_next_window(now, used):%Y-%m-%d %H:%M} UTC'
+            from ..credential import _shown
+            line += f' · next look from {_shown(_next_window(now, used))}'
         return [line], []
     if state.result in ('publisher-rollback', 'at-or-below-active') and state.version is not None:
         try:
