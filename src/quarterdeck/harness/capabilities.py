@@ -61,6 +61,21 @@ class DefaultMetadata:
     effort: SuggestedValue | None = None
 
 
+def new_effort(program: str, model: str | None, default: SuggestedValue | None) -> SuggestedValue | None:
+    """Offer high only for the programs and named models setup knows can take it."""
+    from .pi_thinking import MODEL as PI_REASONING_MODEL
+
+    if (program in ("claude", "codex")
+            or (program, model) in (("pi", PI_REASONING_MODEL), ("grok", "grok-4.7"))):
+        return SuggestedValue("high", "named")
+    return default
+
+
+def setup_effort_waits_for_model(program: str) -> bool:
+    """Whether new setup asks about effort after resolving a missing served model."""
+    return program == "pi"
+
+
 @dataclass(frozen=True)
 class EffortCapability:
     kind: str = "unknown"

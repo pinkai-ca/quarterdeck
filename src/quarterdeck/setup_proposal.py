@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import harness, keyfile, providers, standing
-from .harness.capabilities import SuggestedValue
+from .harness.capabilities import SuggestedValue, new_effort, setup_effort_waits_for_model
 from .ship import Ship, ShipError, loopback_endpoint
 from .setup_answers import MISSING, ROLES, put
 
@@ -29,16 +29,6 @@ class Proposal:
 
 def suggested(control) -> tuple[str, str | None]:
     return (control.mode, control.value) if control is not None else ("program-default", None)
-
-
-def new_effort(program: str, model: str | None, default: SuggestedValue | None) -> SuggestedValue | None:
-    """Offer high only for the programs and named models setup knows can take it."""
-    from .harness.pi_thinking import MODEL as PI_REASONING_MODEL
-
-    if (program in ("claude", "codex")
-            or (program, model) in (("pi", PI_REASONING_MODEL), ("grok", "grok-4.7"))):
-        return SuggestedValue("high", "named")
-    return default
 
 
 def display_control(seat, field: str) -> str:
@@ -224,7 +214,7 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
         for field in ("model", "effort"):
             default = getattr(metadata, field)
             if mode == "new" and field == "effort":
-                if program == "pi" and "model" not in fields and "model_mode" not in fields:
+                if setup_effort_waits_for_model(program) and "model" not in fields and "model_mode" not in fields:
                     continue  # the served model is chosen after its endpoint
                 default = new_effort(program, fields.get("model"), default)
             suggestion = suggested(default)
@@ -301,7 +291,7 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
             key = f"seats.{role}.model"
             fields["model"] = c.ask(key, f"Model for {ROLE_LABELS.get(role, role)}", served.get(program))
             fields["model_mode"] = "named"
-            if mode == "new" and program == "pi":
+            if mode == "new" and setup_effort_waits_for_model(program):
                 default = new_effort(program, fields["model"], operations.default_metadata(program).effort)
                 fields.update(c.control(role, "effort", suggested(default)))
         elif not operations.default_metadata(program).model_default and fields.get("model_mode") == "program-default":
