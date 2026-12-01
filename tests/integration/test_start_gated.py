@@ -110,3 +110,34 @@ def test_the_services_finish_of_a_start_killed_before_its_decision_starts_one_pr
     assert ('relaunch', 'finished') in logs
     wait_for(lambda: len(live_panes(tmux)) == 1, 10)  # the cut start's gate read 'cancel' and exited
     assert len(live_panes(tmux)) == 1, 'exactly one program: the finish\'s'
+
+
+def killed_start(seat, monkeypatch):
+    """A start of ``seat`` killed between its launch record and its decision: its gate waits."""
+    real = sa.Attempt.decide
+
+    def killed(self, word, facts=None):
+        raise Killed('qd killed before its decision')
+    monkeypatch.setattr(sa.Attempt, 'decide', killed)
+    with pytest.raises(Killed):
+        seat.up(resume=False)
+    monkeypatch.setattr(sa.Attempt, 'decide', real)
+    assert sa.latest(seat.trusted).decision() is None
+    return sa.latest(seat.trusted)
+
+
+def test_qd_down_cancels_an_undecided_start_and_says_so(seat, tmux, monkeypatch):
+    first = killed_start(seat, monkeypatch)
+    gate_panes = live_panes(tmux)
+    proof = seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).down()
+    assert proof.startswith('worker-1: its undecided start was cancelled; it never started')
+    assert first.decision()['word'] == sa.CANCEL
+    wait_for(lambda: not (live_panes(tmux) & gate_panes), 10)
+    assert seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).launched() is None
+
+
+def test_status_says_a_start_is_not_decided_and_reads_on(seat, tmux, monkeypatch):
+    from quarterdeck import watch
+    killed_start(seat, monkeypatch)
+    text = '\n'.join(watch.render_table(watch.status_reading(seat.ship, tmux)))
+    assert 'its start is not decided' in text, text

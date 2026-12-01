@@ -2082,7 +2082,28 @@ class Seat:
             from . import seat_migration
             if (lifted := seat_migration.close_unconfirmed(self.ship, self.name, self.tmux)) is not None:
                 return lifted  # a person's down on a seat its files move held: its own window alone
-            return self._down()
+            cancelled = self._cancel_undecided_start()
+            proof = self._down()
+            return (f'{self.name}: its undecided start was cancelled; it never started\n{proof}' if cancelled
+                    else proof)
+
+    def _cancel_undecided_start(self) -> bool:
+        """qd down's first step: a start not yet decided gets 'cancel'. When cancel wins, that program can never start:
+        its launch record and its gate's window go (by that gate's exact pane, pid and start, never another's), and
+        the down goes on. When 'go' won meanwhile, the launch is the recorded one, taken down as ever."""
+        from . import start_attempt
+        try:
+            newest = start_attempt.latest(self.trusted)
+            if newest is None or newest.decision() is not None:
+                return False
+            made = newest.decide(start_attempt.CANCEL)
+        except start_attempt.Damaged as error:
+            raise ShipError(f'{self.name}: its start record cannot be read ({error}); nothing was ended') from None
+        if made['word'] != start_attempt.CANCEL:
+            return False
+        newest.drop_command()
+        self._drop_cancelled_launch()
+        return True
 
     def _relaunch_down(self) -> str:
         """Down as the first half of a relaunch in this lifecycle: the longer observation applies. Every earlier start
