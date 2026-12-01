@@ -184,6 +184,15 @@ def check_pool(ship: Ship, harness) -> tuple[Pool | None, str | None]:
     return None, f'no compatible subscription or local pool is declared for {harness.name}'
 
 
+def _declared_check_pool(ship: Ship, harness) -> tuple[Pool | None, str | None]:
+    """The original pool choice when an explicit check has no subscription or local pool."""
+    compatible = [p for p in ship.pools.values() if keyfile.accepts(harness, p) is None]
+    pool = next((p for p in compatible if keyfile.usable(p)), None)
+    if pool is None and compatible:
+        return None, f"check-{harness.name}: its pool {compatible[0].name}: {keyfile.problem(compatible[0])}; nothing was started"
+    return pool, None
+
+
 def program_found(harness, where: str | None) -> bool:
     """'Not found' is only for a program that is not there: one its adapter selected, or that the PATH has, was found.
 
@@ -202,9 +211,11 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
         if model is not None and model != check_model:
             return [ProbeCheck('check model', False, f'{name} checks require {check_model}; no launch', 'model')], None
         model = check_model
-    pool, refused = check_pool(ship, harness)
+    pool, _ = check_pool(ship, harness)
     if pool is None:
-        return [ProbeCheck('pool', False, f'{refused}; no check was started', 'pool')], None
+        pool, refused = _declared_check_pool(ship, harness)
+        if pool is None:
+            return [ProbeCheck('pool', False, refused or f'no compatible declared pool for {name}', 'pool')], None
     harness = shipmod.program_adapter(ship, harness)
     pin = getattr(harness, 'program_pin', None)
     try:
