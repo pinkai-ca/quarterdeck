@@ -817,27 +817,27 @@ def person_seat_by_service(ship, seat, resume, word, caller) -> str:
 
     Nothing here lifts a write bound, retires a request, clears an intent or starts anything in this process."""
     from . import request_queue
-    verb = 'restart' if resume else 'fresh start'
-    nothing = f"{seat.name}: this {verb} of a person's seat"
+    done = 'restarted' if resume else 'started fresh'
     if caller.kind != 'seat':
-        raise ShipError(f'{nothing} was not asked: {caller.why}; nothing was ended')
-    down = ShipError(f'{nothing} was not asked: the service is not running, so it cannot decide it now; '
-                     'nothing was ended')
+        raise ShipError(f'{seat.name} was not {done}. qd could not tell which seat this command came from '
+                        f'({caller.why}). Nothing was ended.')
+    down = ShipError(f'{seat.name} was not {done}. This command came from a seat, so the service must decide, and '
+                     'it is not running. Nothing was ended.')
     if not service.alive(ship.runtime):
         raise down
     try:
         answer = service.request(ship.runtime, 'relaunch', seat=seat.name, resume=resume, **word,
                                  caller=caller.name, origin=request_queue.launch_binding(seat))
     except ShipError as error:
-        if not service.alive(ship.runtime):
-            raise down from error
+        if str(error).startswith('service down'):
+            raise down from error  # servicectl refuses before it files anything: no service has the request
         raise
     if answer.startswith(('pending: the service has not answered', 'qd stopped waiting for request')):
+        # Filed: a service that stopped since may already have taken it, so nothing here says it did not act.
         found = re.search(r'request ([0-9A-Za-z._-]+)', answer)
-        request = f' (request {found.group(1)})' if found else ''
-        return (f"{nothing}: qd stopped waiting for the service's decision{request}, so its result is unknown; "
-                "the service may still apply it or refuse it under its rules for a person's seat; check whether "
-                'it took effect before asking again')
+        return (f'qd stopped waiting for the service to decide about {seat.name}'
+                + (f' (request {found.group(1)})' if found else '') + ', so the result is unknown. The service may '
+                'still apply or refuse it. Check whether it took effect before asking again.')
     return answer
 
 

@@ -112,20 +112,36 @@ def test_with_the_service_down_nothing_is_ended_and_qd_up_is_not_suggested(ship,
     stand_in = StandIn(monkeypatch, alive=False)
     before = snapshot(ship, 'desk')
     code, out, err = run(capsys, verb, 'desk')
-    noun = 'restart' if verb == 'restart' else 'fresh start'
-    assert code == 2 and err == (f"qd: desk: this {noun} of a person's seat was not asked: the service is not "
-                                 'running, so it cannot decide it now; nothing was ended')
+    done = 'restarted' if verb == 'restart' else 'started fresh'
+    assert code == 2 and err == (f'qd: desk was not {done}. This command came from a seat, so the service must '
+                                 'decide, and it is not running. Nothing was ended.')
     assert 'qd up' not in err and stand_in.calls == [] and snapshot(ship, 'desk') == before
 
 
-def test_a_service_that_stops_while_asked_says_so_and_ends_nothing(ship, tmux, capsys, monkeypatch):
+def test_a_service_that_stops_before_the_request_is_filed_ends_nothing(ship, tmux, capsys, monkeypatch):
     up(ship, tmux, 'desk')
     monkeypatch.setenv('QD_SEAT', 'worker-1')
     StandIn(monkeypatch, raises=cli.ShipError('service down; qd up restarts it'), dies=True)
     before = snapshot(ship, 'desk')
     code, out, err = run(capsys, 'fresh', 'desk')
-    assert code == 2 and 'cannot decide it now; nothing was ended' in err and 'qd up' not in err
+    assert code == 2 and err.endswith('it is not running. Nothing was ended.') and 'qd up' not in err
     assert snapshot(ship, 'desk') == before
+
+
+@pytest.mark.parametrize('named', [True, False])
+def test_a_service_that_stops_after_the_request_may_have_reached_it_says_the_result_is_unknown(
+        ship, tmux, capsys, monkeypatch, named):
+    up(ship, tmux, 'desk')
+    monkeypatch.setenv('QD_SEAT', 'worker-1')
+    waited = ('pending: the service has not answered within 8s' + (' (request 120000-relaunch-7)' if named else '')
+              + '; it applies when it can')
+    StandIn(monkeypatch, answer=waited, dies=True)  # filed, then the service stopped: it may have taken it
+    code, out, err = run(capsys, 'fresh', 'desk')
+    assert code == 0 and out == ('qd stopped waiting for the service to decide about desk'
+                                 + (' (request 120000-relaunch-7)' if named else '') + ', so the result is unknown. '
+                                 'The service may still apply or refuse it. Check whether it took effect before '
+                                 'asking again.')
+    assert 'Nothing was ended' not in out and 'not restarted' not in out
 
 
 def test_a_slow_service_gives_words_that_stay_true_after_the_time_out(ship, tmux, capsys, monkeypatch):
@@ -134,9 +150,9 @@ def test_a_slow_service_gives_words_that_stay_true_after_the_time_out(ship, tmux
     StandIn(monkeypatch, answer='pending: the service has not answered within 8s (request 120000-relaunch-7); it '
                                 'applies when it can; desk: request 120000-relaunch-7 fresh since t; waiting: x')
     code, out, err = run(capsys, 'fresh', 'desk')
-    assert out == ("desk: this fresh start of a person's seat: qd stopped waiting for the service's decision "
-                   "(request 120000-relaunch-7), so its result is unknown; the service may still apply it or refuse "
-                   "it under its rules for a person's seat; check whether it took effect before asking again")
+    assert out == ('qd stopped waiting for the service to decide about desk (request 120000-relaunch-7), so the '
+                   'result is unknown. The service may still apply or refuse it. Check whether it took effect before '
+                   'asking again.')
     assert 'applies when it can' not in out and 'qd fresh' not in out
 
 
@@ -154,7 +170,8 @@ def test_an_uncertain_caller_holds_and_ends_nothing(ship, tmux, capsys, monkeypa
     stand_in = StandIn(monkeypatch)
     before = snapshot(ship, 'desk')
     code, out, err = run(capsys, 'fresh', 'desk')
-    assert code == 2 and "this fresh start of a person's seat was not asked: " in err and 'nothing was ended' in err
+    assert code == 2 and err.startswith('qd: desk was not started fresh. qd could not tell which seat this command '
+                                        'came from (') and err.endswith('). Nothing was ended.')
     assert stand_in.calls == [] and snapshot(ship, 'desk') == before
 
 
