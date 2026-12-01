@@ -1,5 +1,6 @@
 """Nightly checks rewrite copied workspace declarations without starting programs."""
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,6 +8,8 @@ import pytest
 
 from quarterdeck import daily_live, disposable_lease, install
 from quarterdeck.ship import ShipError, load
+
+real_run = subprocess.run  # the stand-ins below take only the check's own call
 
 
 @pytest.mark.parametrize('workspace_kind', ['project', 'ship', 'relative'])
@@ -83,6 +86,8 @@ cwd = "../project"
                                run=lambda *args: '80x24\n')
 
     def run(argv, **kwargs):
+        if argv[:1] == ['git']:
+            return real_run(argv, **kwargs)  # the copy's runtime is fenced before the check, as any ship's is
         assert argv[-3:] == ['check', 'fake', '--minimal']
         check_copy(argv[argv.index('--ship') + 1])
         assert kwargs['env']['QD_SHIP'] == str(seen[-1])
@@ -152,7 +157,10 @@ config_dir = {json.dumps(str(sign_in))}
     checked = []
 
     def run(argv, **kwargs):
+        if argv[:1] == ['git']:
+            return real_run(argv, **kwargs)  # the copy's runtime is fenced before the check, as any ship's is
         copied = load(Path(argv[argv.index('--ship') + 1]))
+        assert (copied.runtime / '.git').is_dir(), 'its runtime fenced before the check'
         parent = copied.folder.parent
         assert copied.pools['claude'].config_dir == (
             parent / pool_fence.SCRATCH / pool_fence.POOLS / 'origin' / 'claude'), 'named by its folder in the scratch'

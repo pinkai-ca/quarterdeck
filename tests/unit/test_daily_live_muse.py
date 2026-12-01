@@ -377,3 +377,33 @@ def test_an_invalid_receipt_never_keeps_the_throwaway(tmp_path, monkeypatch, bro
     assert result.exit_code == 0 and result.retained is None
     assert result.week == 'muse: use of its week: no measured reading (the readings could not be read)'
     assert not Path(result.place).exists()
+
+
+def test_the_copy_is_fenced_before_its_runtime_is_written_or_its_version_read(tmp_path, monkeypatch):
+    """The nightly copy leaves its origin's runtime behind; it fences its own before anything of it is touched.
+
+    Without the fence, a private version home is never made, and Muse's version is never read."""
+    if daily_live.memory_root() is None:
+        pytest.skip('no writable /dev/shm for a throwaway ship')
+    fenced = []
+    stage = daily_live.shipmod.stage_program_pin
+
+    def stage_after_fence(origin, copied, program):
+        fenced.append(('first write', (copied.runtime / '.git').is_dir()))
+        return stage(origin, copied, program)
+
+    monkeypatch.setattr(daily_live.shipmod, 'stage_program_pin', stage_after_fence)
+    stub = tmp_path / 'qd-stub'
+    stub.write_text('#!' + sys.executable + '\n' + f'''import json, sys
+from pathlib import Path
+runtime = Path(sys.argv[sys.argv.index('--ship') + 1]) / 'runtime'
+with open({str(tmp_path / 'seen.json')!r}, 'w') as out:
+    json.dump(dict(argv=sys.argv[1:], fenced=(runtime / '.git').is_dir()), out)
+print('minimal check stood in')
+''')
+    stub.chmod(0o700)
+    result = daily_live.invoke(origin(tmp_path), 'muse', daily_live.memory_root(), str(stub))
+    seen = json.loads((tmp_path / 'seen.json').read_text())
+    assert fenced == [('first write', True)]
+    assert seen['fenced'] is True and seen['argv'][-3:] == ['check', 'muse', '--minimal']
+    assert result.exit_code == 0 and result.retained is None and not Path(result.place).exists()

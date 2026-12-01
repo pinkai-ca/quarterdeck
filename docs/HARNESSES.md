@@ -92,6 +92,8 @@ reader reads the complete model field and leaves effort unset.
 
 Each harness proven live launched, took a long paste that the harness's own record confirmed, wrote a named file, posted a report with `qd post`, and had the turn read by Quarterdeck.
 
+Before it launches anything, a check reads the program's version. Its first row says `not found on the PATH` only when the program is not there: one that is there but gave no version is named as found, and its version as one that could not be read. A pinned program says `version could not be read from the pin`.
+
 Muse checks wait for this launch's contributor disclosure when its measured startup screen is still drawing. The check saves the frame used for its verdict, when available, in the owner-only `runtime/check/<check-seat>/startup/` directory. `styled.ansi` contains the original capture and `plain.txt` contains the same frame with styling removed.
 
 - Every check ran on the ship that builds Quarterdeck: one ship, one person, that person's own hardware.

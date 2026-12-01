@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import secrets
 import shlex
+import shutil
 import signal
 import threading
 import time
@@ -36,7 +37,7 @@ from .door import Delivery, Door
 from .drill import Check, wait_for
 from .harness.base import _version_in_runtime, program_where, record_fingerprint
 from .harness.capabilities import screen_forms
-from .seat import Seat, collect_check_cleanup_notices, temporary_seat
+from .seat import Seat, collect_check_cleanup_notices, program_path, temporary_seat
 from .ship import SeatSpec, Ship, ShipError
 from . import ship as shipmod
 from .tmux import Tmux, TmuxError
@@ -179,6 +180,13 @@ def check_pool(ship: Ship, harness) -> tuple[object | None, str | None]:
     return pool, None
 
 
+def program_found(harness, where: str | None) -> bool:
+    """'Not found' is only for a program that is not there: one its adapter selected, or that the PATH has, was found.
+
+    The same PATH doctor reads (doctor.program_observation)."""
+    return where is not None or shutil.which(harness.program, path=program_path()) is not None
+
+
 def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
            *, minimal: bool = False) -> tuple[list[Check], str | None]:
     model_reason = getattr(harness, 'check_model_reason', None)
@@ -205,7 +213,8 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
     else:
         where = program_where(harness)
         selected = harness.selected_program() if where is not None else None
-        missing = "not found on the PATH"
+        missing = ("found, but its version could not be read" if program_found(harness, where)
+                   else "not found on the PATH")
     checks = [ProbeCheck("installed", version is not None,
                     f"{name} {version or missing} · provider {providers.display(pool.provider)} · pool {pool.name}"
                     + (f" · runs {where}" if where else ""), 'installed')]

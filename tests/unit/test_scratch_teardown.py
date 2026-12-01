@@ -274,7 +274,11 @@ def test_the_daily_check_carries_its_copy_before_removing_it(tmp_path, monkeypat
     origin = shipmod.load(origin_folder)
     places = []
 
+    real_run = daily_live.subprocess.run
+
     def check(argv, **kwargs):
+        if argv[:1] == ["git"]:
+            return real_run(argv, **kwargs)  # the copy's runtime is fenced before the check, as any ship's is
         copied = shipmod.load(Path(argv[argv.index("--ship") + 1]))
         places.append(copied.folder.parent)
         name = "check-claude-ab12"

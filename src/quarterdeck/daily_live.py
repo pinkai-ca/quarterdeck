@@ -455,6 +455,9 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
         pool_fence.mark(parent)
         pool_fence.stage_copy(parent, folder, origin.folder, socket=None)  # before anything of it starts
         copied = shipmod.load(folder)
+        # The copy left its runtime behind: make it as any ship's is made, fence first, before anything of it is
+        # read or written. A private version home is made only inside a fenced runtime (_version_in_runtime).
+        shipmod.fence(copied)
         shipmod.stage_program_pin(origin, copied, program)
         if origin.code == "checkout":
             qd = qd or installed_qd(origin)

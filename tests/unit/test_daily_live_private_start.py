@@ -89,7 +89,8 @@ selected = program_adapter(copied, get({program!r})).selected_program()
 assert selected == copied.runtime / 'programs' / 'synthetic-{program}'
 assert not selected.samefile({str(pin)!r})
 assert list(selected.parent.iterdir()) == [selected]
-assert list(copied.runtime.iterdir()) == [selected.parent]
+assert sorted(copied.runtime.iterdir()) == [copied.runtime / '.git', selected.parent]  # its fence and its pin
+assert (copied.runtime / '.git').is_dir()
 print(subprocess.check_output([selected, '--version'], text=True).strip())
 ''')
     command.chmod(0o700)
@@ -166,7 +167,9 @@ def test_startup_failure_is_reported_and_creator_cleanup_runs(tmp_path, monkeypa
     server = SimpleNamespace(new_session=fail, close=lambda: events.append('close') or True,
                              socket=str(tmp_path / 'private' / 's'))
     monkeypatch.setattr(daily_live, 'open_private', lambda parent: server)
-    monkeypatch.setattr(daily_live.subprocess, 'run', lambda *a, **kw: pytest.fail('delegated before ready'))
+    real_run = daily_live.subprocess.run
+    monkeypatch.setattr(daily_live.subprocess, 'run', lambda argv, *a, **kw: (
+        real_run(argv, *a, **kw) if argv[:1] == ['git'] else pytest.fail('delegated before ready')))  # the fence runs git
     result = daily_live.invoke(origin, 'fake', tmp_path / 'scratch', '/synthetic/check')
     assert result.exit_code is None
     assert 'synthetic startup failure' in result.output
