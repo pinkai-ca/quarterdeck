@@ -76,7 +76,8 @@ def test_a_post_busy_from_the_notice_to_the_start_ends_nothing_and_spends_the_us
     finally:
         for descriptor in held:
             os.close(descriptor)
-    assert said.startswith('refused: ') and 'its post was busy, so nothing was ended' in said
+    assert said.startswith('refused: ') and 'its post was busy for the whole wait' in said
+    assert said.endswith('Earlier steps of this act may already have taken effect.') and said.count('nothing was ended') == 1
     assert case.now().launched().pid == case.pid and case.uses()[0]['phase'] == 'refused'
     assert any(m.to == 'desk' and 'was NOT started fresh' in m.body for m in post.Store(ship.runtime).all())
     no_retry(said)
@@ -150,7 +151,8 @@ def test_two_waits_share_one_limit_and_a_spent_limit_refuses_before_the_stop(shi
     started = time.monotonic()
     said = case.act()
     took = time.monotonic() - started
-    assert said.startswith('refused: ') and 'its post was busy, so nothing was ended' in said
+    assert said.startswith('refused: ') and 'its post was busy for the whole wait' in said
+    assert said.endswith('Earlier steps of this act may already have taken effect.') and said.count('nothing was ended') == 1
     assert case.now().launched().pid == case.pid and case.uses()[0]['phase'] == 'refused'
     print(f'\n[limit] two waits under one 1.5 s limit: refused after {took:.2f} s')
     assert took < 4, f'one shared limit, not one per wait ({took:.1f} s)'
