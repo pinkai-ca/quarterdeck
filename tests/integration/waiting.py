@@ -209,6 +209,6 @@ def decided(seat):
     try:
         return (seat() if callable(seat) else seat).launched()
     except (LaunchUnreadable, SelectionError) as refused:
-        if 'its start is not decided' in str(refused):
+        if 'a start of it is not yet decided' in str(refused):
             return None
         raise

@@ -855,29 +855,26 @@ class Seat:
             if made is None:
                 if newest.id in _IN_HAND:
                     return  # this process's own start, between its launch record and its 'go'
-                raise LaunchUnreadable(f"{name}: its start is not decided; this seat is held, no other")
+                raise LaunchUnreadable(f"{name}: {start_attempt.NOT_DECIDED}")
             if made['word'] == start_attempt.CANCEL:
                 opened = newest.opened() if result is not None else None
                 if opened is not None and (result.pane, result.pid, result.start) == (
                         opened['pane'], opened['pid'], opened['start']):
-                    raise LaunchUnreadable(f"{name}: its start was cancelled before it went; this seat is held, no "
-                                           "other")
+                    raise LaunchUnreadable(f"{name}: {start_attempt.CANCELLED} (its launch record is still on file)")
                 return
             own = None if result is None else (result.pane, result.pid, result.start, result.at)
             retired = newest.retired()
             if retired is not None:
                 if own is None or list(own) == retired['identity']:
                     return  # retired by proof: its record is gone, or goes with this retirement
-                raise LaunchUnreadable(f"{name}: a launch record is on file that its start did not go with; this "
-                                       "seat is held, no other")
+                raise LaunchUnreadable(f"{name}: {start_attempt.MISMATCHED} (a launch record is on file after its "
+                                       "retirement)")
             if own == start_attempt.identity_of(made):
                 return  # the launch its start went with (updated in place by qd, or as written)
-            raise LaunchUnreadable(f"{name}: its start went with a launch record that is "
-                                   + ('missing without its retirement' if own is None else 'not the one on file')
-                                   + "; this seat is held, no other")
+            raise LaunchUnreadable(f"{name}: {start_attempt.MISMATCHED} (its launch record is "
+                                   + ('missing without its retirement)' if own is None else 'not the one on file)'))
         except start_attempt.Damaged as error:
-            raise LaunchUnreadable(f"{name}: its start record cannot be read ({error}); this seat is held, "
-                                   "no other") from None
+            raise LaunchUnreadable(f"{name}: {start_attempt.UNREADABLE} ({error})") from None
 
     def _read_launched(self) -> Launched | None:
         path = self.trusted / trusted_files.LAUNCH
@@ -1440,7 +1437,7 @@ class Seat:
                 raise ShipError(self.relaunch_refused())
         from . import start_attempt
         if holds := start_attempt.settle(self.trusted):  # every earlier start settled before anything changes
-            raise ShipError(f"{self.name}: {holds[0]}; nothing was started")
+            raise ShipError(f"{self.name}: {holds[0]}")
         self._drop_cancelled_launch()
         previous = self.launched()
         left = self._lifecycle_pane(previous)
@@ -2013,7 +2010,7 @@ class Seat:
         if made['word'] != start_attempt.GO:
             if start_attempt.launch_digest(self.trusted) == own:
                 (self.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
-            raise ShipError(f'{self.name}: its start was cancelled before it went; nothing was started')
+            raise ShipError(f'{self.name}: {start_attempt.CANCELLED}')
 
     def _open_window(self, argv: list[str], env: dict[str, str], path: str, *, attempt=None) -> Pane:
         self.server_started = None  # where this launch started the ship's own tmux server, if it did
@@ -2085,7 +2082,7 @@ class Seat:
                 return lifted  # a person's down on a seat its files move held: its own window alone
             cancelled = self._cancel_undecided_start()
             proof = self._down()
-            return (f'{self.name}: its undecided start was cancelled; it never started\n{proof}' if cancelled
+            return (f'{self.name}: {start_attempt.CANCELLED}\n{proof}' if cancelled
                     else proof)
 
     def _cancel_undecided_start(self) -> bool:
@@ -2099,7 +2096,7 @@ class Seat:
                 return False
             made = newest.decide(start_attempt.CANCEL)
         except start_attempt.Damaged as error:
-            raise ShipError(f'{self.name}: its start record cannot be read ({error}); nothing was ended') from None
+            raise ShipError(f'{self.name}: {start_attempt.UNREADABLE} ({error}); nothing was ended') from None
         if made['word'] != start_attempt.CANCEL:
             return False
         newest.drop_command()

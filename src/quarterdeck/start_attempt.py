@@ -113,6 +113,14 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# The words a held seat shows, after its name; none names a next step. Evidence follows in brackets.
+NOT_DECIDED = 'a start of it is not yet decided; nothing is typed into it'
+NOT_CANCELLED = ('an earlier start of it was cut short before its decision, and it could not be cancelled; nothing '
+                 'was started')
+UNREADABLE = 'the record of an earlier start of it cannot be read; nothing was started'
+CANCELLED = 'its undecided start was cancelled; it never started'
+MISMATCHED = 'an earlier start was allowed to go, but its launch record does not match; nothing more is started'
+
 IDENTITY = ('pane', 'pid', 'start', 'at')  # a launch's identity: qd may update its record in place (an answered
 # question, an opening's notice), which changes its digest but never these
 
@@ -272,8 +280,8 @@ def settle(trusted: Path) -> list[str]:
     try:
         on_file = launch_identity(trusted)
         attempts = every(trusted)
-    except Damaged as error:
-        return [f'its start records cannot be read ({error})']
+    except (Damaged, OSError) as error:
+        return [f'{UNREADABLE} ({error})']
     for attempt in attempts:
         short = attempt.id[:8]
         try:
@@ -283,7 +291,11 @@ def settle(trusted: Path) -> list[str]:
                 continue  # an earlier boot: nothing of it runs
             made = attempt.decision()
             if made is None:
-                made = attempt.decide(CANCEL)
+                try:
+                    made = attempt.decide(CANCEL)
+                except OSError as error:
+                    holds.append(f'{NOT_CANCELLED} ({short}: {type(error).__name__})')
+                    continue
             if made['word'] == CANCEL:
                 attempt.drop_command()
                 continue
@@ -291,12 +303,12 @@ def settle(trusted: Path) -> list[str]:
                 continue
             if on_file == identity_of(made):
                 continue  # its launch is the one on file: the recorded launch, read as ever
-            holds.append(f'an earlier start of it ({short}) went with a launch record that is '
-                         + ('missing without its retirement' if on_file is None else 'no longer the one on file'))
+            holds.append(f'{MISMATCHED} ({short}: its launch record is '
+                         + ('missing without its retirement)' if on_file is None else 'no longer the one on file)'))
         except Damaged as error:
-            holds.append(f'an earlier start of it ({short}): {error}')
+            holds.append(f'{UNREADABLE} ({short}: {error})')
         except OSError as error:
-            holds.append(f'an earlier start of it ({short}) could not be settled ({type(error).__name__})')
+            holds.append(f'{UNREADABLE} ({short}: {type(error).__name__})')
     return holds
 
 

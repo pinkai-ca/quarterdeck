@@ -140,4 +140,6 @@ def test_status_says_a_start_is_not_decided_and_reads_on(seat, tmux, monkeypatch
     from quarterdeck import watch
     killed_start(seat, monkeypatch)
     text = '\n'.join(watch.render_table(watch.status_reading(seat.ship, tmux)))
-    assert 'its start is not decided' in text, text
+    assert 'a start of it is not yet decided; nothing is typed into it' in text, text
+    line = watch.line(seat.ship, tmux)
+    assert 'worker-1' in line, f'the ship\'s status line names the held seat: {line}'  # law: nothing-waits-silently
