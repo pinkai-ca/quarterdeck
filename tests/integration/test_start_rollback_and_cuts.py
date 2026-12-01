@@ -48,12 +48,13 @@ def base(tmp_path):
     """Main's code at this branch's base, loaded as quarterdeck_base; removed from this process afterwards."""
     commit = subprocess.run(['git', '-C', str(ROOT), 'merge-base', 'HEAD', 'main'], capture_output=True, text=True,
                             check=True).stdout.strip()
-    archive = subprocess.run(['git', '-C', str(ROOT), 'archive', commit, 'src/quarterdeck'], capture_output=True,
-                             check=True).stdout
+    archive = subprocess.run(['git', '-C', str(ROOT), 'archive', commit, 'src/quarterdeck', 'standing-orders'],
+                             capture_output=True, check=True).stdout  # its resources, found as in a checkout
     folder = tmp_path / 'base'
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(folder, filter='data')
-    (folder / 'src' / 'quarterdeck').rename(folder / 'quarterdeck_base')
+    (folder / 'src' / 'quarterdeck').rename(folder / 'src' / 'quarterdeck_base')
+    folder = folder / 'src'
     sys.path.insert(0, str(folder))
     try:
         yield (importlib.import_module('quarterdeck_base.seat'), importlib.import_module('quarterdeck_base.ship'),
