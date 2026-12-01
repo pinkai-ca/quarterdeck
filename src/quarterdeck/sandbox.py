@@ -55,8 +55,12 @@ HOPS = 20  # a chain of links longer than this is nobody's install
 # What the jail hides besides the operator's home: its own empty /tmp and its fresh /dev, whose /dev/shm is empty.
 # A folder the launch needs below one of them is bound back read-only, as one below the home is; the mount
 # root itself and /dev/shm itself never are.
-HIDDEN = (Path('/tmp'), Path('/dev'))
-NEVER = (Path('/tmp'), Path('/dev'), Path('/dev/shm'))
+# /var (its logs, crash reports and /var/tmp with it), /media and /srv are empty, read-only folders inside: what a
+# program needs below one of them is bound back exactly, as below /tmp. /var's links into /run are kept as they are.
+COVERED = (Path('/var'), Path('/media'), Path('/srv'))
+COVERED_LINKS = ('run', 'lock')  # /var/run and /var/lock lead into /run, which has its own rule
+HIDDEN = (Path('/tmp'), Path('/dev'), *COVERED)
+NEVER = (Path('/tmp'), Path('/dev'), Path('/dev/shm'), *COVERED)
 FRAMEWORK_TOOLS = ("qd", "node")  # what a seat's program needs beside itself: qd to post, node where the program is JavaScript
 
 
@@ -766,8 +770,29 @@ def _resolved(programs: tuple[str, ...], path: str, home: Path) -> set[Path]:
     found.update(Path(entry) for entry in path.split(os.pathsep) if entry and Path(entry).is_dir())
     found.add(Path(sys.prefix))
     found.add(Path(__file__).resolve().parent.parent)
-    found.add(standing.PROJECT_DIR)
+    checkout = checkout_shown()
+    if checkout is None:
+        found.add(standing.PROJECT_DIR)  # an installed copy's own share folder
+        return found
+    # From a checkout: its program code, the interpreter's folder the code runs from, and its standing orders. Never
+    # the checkout itself, a folder that holds it, or any other folder in it (its work, its .git, the rest).
+    root, kept = checkout
+    found = {folder for folder in found if not root.is_relative_to(folder.resolve())
+             and (not folder.resolve().is_relative_to(root) or any(folder.resolve().is_relative_to(k) for k in kept))}
+    found.add(root / 'standing-orders')
     return found
+
+
+def checkout_shown() -> tuple[Path, tuple[Path, ...]] | None:
+    """When qd runs from a checkout: its folder, covered empty inside, and the folders in it that are shown: its program
+    code, its standing orders and the interpreter's folder the code runs from. None for an installed copy."""
+    checkout = standing.checkout_dir()
+    if checkout is None:
+        return None
+    root = checkout.resolve()
+    prefix = Path(sys.prefix).resolve()
+    kept = (root / 'src', root / 'standing-orders', *((prefix,) if prefix != root and prefix.is_relative_to(root) else ()))
+    return root, kept
 
 
 def hidden_folders(programs: tuple[str, ...], path: str, home: Path) -> list[Path]:
@@ -802,7 +827,17 @@ def session_hidden() -> list[str]:
     if MNT.is_dir() and not MNT.is_symlink():
         # Before every other mount, so a workspace or a program's folder under /mnt is still bound back after it.
         args += ["--size", str(MNT_BYTES), "--tmpfs", str(MNT)]
+    for folder in covered_folders():  # the same: before every mount that binds something below one of them back
+        args += ["--size", str(HIDDEN_BYTES), "--tmpfs", str(folder)]
+        for name in COVERED_LINKS if folder == COVERED[0] else ():
+            if (folder / name).is_symlink():
+                args += ["--symlink", os.readlink(folder / name), str(folder / name)]
     return args
+
+
+def covered_folders() -> list[Path]:
+    """The covered folders this machine has: a missing one stops no start, and one that is a link is not a folder."""
+    return [folder for folder in COVERED if folder.is_dir() and not folder.is_symlink()]
 
 
 def listening_sockets() -> list[Path]:
@@ -832,9 +867,10 @@ def sockets_masked(jail: Jail) -> list[str]:
     built; the launch follows within the same moment, so one that vanishes in between is rare, and stops the launch
     rather than opening anything.
     """
-    hidden = [Path('/run'), Path('/tmp'), Path('/dev'), Path('/proc'), Path('/mnt'), Path('/home'),
+    hidden = [Path('/run'), Path('/tmp'), Path('/dev'), Path('/proc'), Path('/mnt'), Path('/home'), *covered_folders(),
               Path(os.path.expanduser('~')), jail.home, jail.runtime, jail.runtime / 'tmux', jail.runtime / LOCKS,
-              *getattr(jail, 'foreign_runtimes', ()), *fleet_roots(jail.ship_folder)]  # the fleet: an empty fence
+              *getattr(jail, 'foreign_runtimes', ()), *fleet_roots(jail.ship_folder),  # the fleet: an empty fence
+              *[folder for flag, folder in jail_mounts(jail) if flag == '--checkout']]
     shown = [jail.workspace, jail.ship_folder, jail.seat_folder, *jail.read_only, *jail.writable,
              *(jail.runtime / name for name in RUNTIME_SHOWN)]
 
@@ -919,6 +955,8 @@ def jail_mounts(jail: Jail) -> list[tuple[str, Path]]:
     mounts += [("--bind-try", folder) for folder in jail.writable]
     mounts += [("--declaration", file) for file in getattr(jail, 'declarations', ())]
     mounts += [("--tmpfs", runtime) for runtime in getattr(jail, 'foreign_runtimes', ())]
+    if (checkout := checkout_shown()) is not None:
+        mounts.append(("--checkout", checkout[0]))  # empty and read-only; what is shown of it is bound back above
     return mounts
 
 
@@ -1004,6 +1042,9 @@ def command(jail: Jail, argv: list[str], environment: dict[str, str] | None = No
             # The runtime is fenced like the fleet: empty, bounded, and read-only once what is shown is in place.
             args += ['--size', str(HIDDEN_BYTES), '--tmpfs', str(folder)]
             fenced.append(folder)
+        elif flag == '--checkout':
+            args += ['--size', str(HIDDEN_BYTES), '--tmpfs', str(folder)]
+            fenced.append(folder)
         elif flag == "--private-tmpfs":
             args += ["--perms", "0700", "--size", str(HIDDEN_BYTES), "--tmpfs", str(folder)]
         elif flag == "--tmpfs":  # the operator's home, bounded like every tmpfs inside
@@ -1011,6 +1052,8 @@ def command(jail: Jail, argv: list[str], environment: dict[str, str] | None = No
         else:
             args += [flag, str(folder), str(folder)]
     for folder in fenced:  # after every mount inside it, which needed its mount point made there
+        args += ['--remount-ro', str(folder)]
+    for folder in covered_folders():  # read-only too, once what is bound back below it is in place
         args += ['--remount-ro', str(folder)]
     args += sockets_masked(jail)
     # Nothing of the launching environment passes: the operator's desktop shell carries secrets. The launcher puts
@@ -1032,7 +1075,9 @@ def command(jail: Jail, argv: list[str], environment: dict[str, str] | None = No
     # uses the jail's own /tmp for scratch, including spooled tool output.
     args += ["--setenv", "TMPDIR", "/tmp", "--setenv", "TMP", "/tmp", "--setenv", "TEMP", "/tmp"]
     # A network of its own, loopback only: no abstract socket, no outside listener and no other host is reachable.
-    args += ["--setenv", "HOME", str(jail.seat_home), "--unshare-pid", "--unshare-net", "--die-with-parent"]
+    # An IPC space of its own: no System V shared memory, semaphores or message queues of the machine's programs.
+    args += ["--setenv", "HOME", str(jail.seat_home), "--unshare-pid", "--unshare-net", "--unshare-ipc",
+             "--die-with-parent"]
     launcher = [sys.executable, "-I", "-m", "quarterdeck.jail_environment", "--"]
     if relay is None:
         return [*launcher, *args, "--", *argv]
