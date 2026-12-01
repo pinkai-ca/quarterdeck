@@ -14,6 +14,7 @@ from quarterdeck.tmux import Tmux
 
 from .test_upgrade_resources import RESOURCE_ROOTS, archive, environment, install as install_package
 from .waiting import wait_for
+from tests.checkout_free import checkout_free  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -34,7 +35,7 @@ def forbidden(*args, **kwargs):
     pytest.fail('inventory tried to select or hand off to a ship')
 
 
-def test_installed_copy_and_seat_use_the_same_machine_inventory(drydock, tmp_path, monkeypatch, capsys):
+def test_installed_copy_and_seat_use_the_same_machine_inventory(drydock, tmp_path, checkout_free, monkeypatch, capsys):
     other = drydock.with_name('other')
     other.mkdir()
     (other / 'ship.toml').write_text('[ship]\nname = "other"\n')
@@ -50,7 +51,7 @@ def test_installed_copy_and_seat_use_the_same_machine_inventory(drydock, tmp_pat
     monkeypatch.setattr(inventory_processes, 'listeners', lambda *args: {})
     monkeypatch.setattr(standing, 'checkout_dir', lambda: None)
     monkeypatch.setattr(sys, 'prefix', str(drydock / 'runtime/venv'))
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(checkout_free)
     monkeypatch.setattr(install, 'handoff', forbidden)
     monkeypatch.setattr(ship, 'find', forbidden)
     monkeypatch.setattr(Tmux, 'for_ship', forbidden)
@@ -71,7 +72,7 @@ def test_installed_copy_and_seat_use_the_same_machine_inventory(drydock, tmp_pat
     assert 'other · down · ' + str(other) + ' · selected' in read(capsys, '--ship', str(other), 'ls')
 
 
-def test_plain_shell_outside_a_checkout_uses_its_installed_copy_project(drydock, tmp_path):
+def test_plain_shell_outside_a_checkout_uses_its_installed_copy_project(drydock, tmp_path, checkout_free):
     source = tmp_path / 'source'
     archive('HEAD', source, RESOURCE_ROOTS)
     python = environment(drydock / 'runtime/venv')
@@ -90,7 +91,7 @@ def test_plain_shell_outside_a_checkout_uses_its_installed_copy_project(drydock,
         'process.listeners = lambda *args: {}; '
         'raise SystemExit(cli.main(["ls", "--json"]))'
     )
-    child = subprocess.run([python, '-I', '-c', check], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    child = subprocess.run([python, '-I', '-c', check], cwd=checkout_free, capture_output=True, text=True, timeout=30)
     assert child.returncode == 0, child.stderr
     data = json.loads(child.stdout)
     assert data['project'] == str(project) and data['selected'] == str(selected)

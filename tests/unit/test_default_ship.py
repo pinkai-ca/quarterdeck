@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from quarterdeck import cli, doctor, fleet_post, install, post, ship as shipmod, standing
+from tests.checkout_free import checkout_free  # noqa: F401
 from quarterdeck.ship import ShipError
 
 
@@ -562,7 +563,8 @@ def test_other_verbs_in_the_installed_copy_keep_requiring_a_named_ship(project, 
     (True, True, "this shell is a seat: it acts on its own QD_SHIP and never on the default ship\n"),
     (False, True, "this shell is a seat: it acts on its own QD_SHIP and never on the default ship\n"),
 ])
-def test_installed_default_uses_its_project_for_both_forms(project, tmp_path, ship_override, seat, notice):
+def test_installed_default_uses_its_project_for_both_forms(project, tmp_path, checkout_free, ship_override, seat,
+                                                          notice):
     folder = ship(project, "endeavour")
     other = ship(project, "defiant")
     qd = synthetic_copy(folder, capable=True)
@@ -577,7 +579,8 @@ def test_installed_default_uses_its_project_for_both_forms(project, tmp_path, sh
         env["QD_SEAT"] = "worker-1"
 
     def invoke(*argv):
-        result = subprocess.run([str(qd), "default", *argv], cwd=tmp_path, capture_output=True, text=True, env=env)
+        result = subprocess.run([str(qd), "default", *argv], cwd=checkout_free, capture_output=True, text=True,
+                                env=env)
         assert result.stderr == ""
         return result.returncode, result.stdout
 
@@ -585,7 +588,7 @@ def test_installed_default_uses_its_project_for_both_forms(project, tmp_path, sh
 
     def snapshot():
         return {path: path.read_bytes() if path.is_file() and not path.is_symlink() else None
-                for path in tmp_path.rglob("*") if path != mark_file}
+                for root in {tmp_path, checkout_free} for path in root.rglob("*") if path != mark_file}
 
     before = snapshot()
     code, out = invoke()
@@ -600,7 +603,7 @@ def test_installed_default_uses_its_project_for_both_forms(project, tmp_path, sh
     assert snapshot() == before  # law: one-folder
 
 
-def test_standalone_copy_without_a_checkout_explains_how_to_use_default(project, tmp_path):
+def test_standalone_copy_without_a_checkout_explains_how_to_use_default(project, checkout_free):
     standalone = ship(project, "standalone")
     standalone = standalone.rename(project / standalone.name)
     alternate = ship(project, "endeavour")
@@ -609,7 +612,8 @@ def test_standalone_copy_without_a_checkout_explains_how_to_use_default(project,
     mark(project, "endeavour\n")
     env = {**os.environ, "QD_SHIP": str(alternate)}
     for argv in ([], ["defiant"]):
-        result = subprocess.run([str(qd), "default", *argv], cwd=tmp_path, capture_output=True, text=True, env=env)
+        result = subprocess.run([str(qd), "default", *argv], cwd=checkout_free, capture_output=True, text=True,
+                                env=env)
         assert (result.returncode, result.stdout, result.stderr) == (
             2, "", "qd: cannot find the default ship's project; run this command from a Quarterdeck checkout "
                    "or use the installed qd of a ship under the project's ships/ folder\n",

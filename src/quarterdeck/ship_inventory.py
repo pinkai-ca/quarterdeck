@@ -66,7 +66,7 @@ def anchors(named: str | None, from_ship: str | None) -> tuple[Path | None, Path
 
 
 def project_anchor(*, allow_standalone: bool = False) -> Path | None:
-    """Find the source checkout, a checkout at cwd, or the project of the installed copy."""
+    """Find the source checkout, the nearest checkout at or above cwd, or the project of the installed copy."""
     project = standing.checkout_dir()
     if project is None:
         here = Path.cwd()

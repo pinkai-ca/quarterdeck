@@ -11,7 +11,7 @@ def test_release_of_a_completed_kept_run(tmp_path):
         marker = synth.wait_for(lambda: synth.started_marker(project))
         results = synth.results(project)[-1]
         run = results.name
-        kept = synth.tool('keep', run, '--reason', 'ordinary end-to-end release', cwd=project)
+        kept = synth.tool('keep', run, '--reason', 'ordinary end-to-end release', cwd=project, env=synth.controller_environment())
         assert kept.returncode == 0, kept.stdout + kept.stderr
         marker.with_name('release').touch()
         stdout, stderr = process.communicate(timeout=180)
@@ -19,7 +19,7 @@ def test_release_of_a_completed_kept_run(tmp_path):
         before = {name: (results / name).read_bytes() for name in ('result.json', 'report.md')}
         scratch = synth.working_paths(project)[0]
         assert scratch.is_dir()
-        done = synth.tool('release', run, cwd=project)
+        done = synth.tool('release', run, cwd=project, env=synth.controller_environment())
         assert done.returncode == 0, done.stdout + done.stderr
         assert not scratch.exists()
         assert not (project / '.testruns' / 'keeps' / (run + '.json')).exists()

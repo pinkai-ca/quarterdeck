@@ -7,7 +7,8 @@ import shutil
 import pytest
 
 from tests.conftest import ROOT
-from tests.integration.testrun_synthetic import commit, make, result, skip_without_ci_memory, tool
+from tests.integration.testrun_synthetic import (commit, controller_environment, make, result,
+                                                 skip_without_ci_memory, tool)
 from tests.testrunner import socket_paths, socket_roots
 
 
@@ -45,7 +46,8 @@ def test_long_checkout_runs_its_native_socket_and_cleans_up(tmp_path, ci_layout)
     try:
         assert len(os.fsencode(project)) > 31
         mode = ['--ci-layout'] if ci_layout else []
-        done = tool('run', '--target', str(target), '--fast', '-n', '0', *mode, cwd=project)
+        done = tool('run', '--target', str(target), '--fast', '-n', '0', *mode, cwd=project,
+                    env=controller_environment())
         failures = '\n'.join(path.read_text() for path in (project / '.testruns/results').glob('*/failures/*.txt'))
         assert done.returncode == 0, done.stdout + done.stderr + failures
         proof = json.loads(marker.read_text())
