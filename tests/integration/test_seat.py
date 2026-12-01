@@ -179,6 +179,9 @@ def test_seat_pane_retention_on_clean_exit(ship: shipmod.Ship, tmux: Tmux, up, t
 def test_identity_is_pane_and_process_not_name(ship: shipmod.Ship, tmux: Tmux):
     captain = seatmod.Seat(ship, ship.seat("captain"), tmux)
     captain.up()
+    # Pane identity of a record changed by hand, as for a launch from before the gate (no attempt): a gated launch's
+    # changed record is refused before this, as tests/integration/test_start_launched.py shows.
+    shutil.rmtree(captain.trusted / 'attempts')
     launched = captain.launched()
     assert captain.pane() is not None and captain.is_up
     path = ship.runtime / "trusted" / "captain" / "launch.json"

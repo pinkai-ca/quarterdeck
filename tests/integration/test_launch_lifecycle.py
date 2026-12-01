@@ -180,6 +180,8 @@ def test_intervening_launch_snapshot_is_not_unlinked(drydock, tmux, monkeypatch,
     seat = seatmod.Seat(ship, ship.seat('worker-1'), tmux)
     seat.up(False)
     launch = seat.launched()
+    import shutil
+    shutil.rmtree(seat.trusted / 'attempts')  # a launch from before the gate: its identity checks, as they were
     path = seat.trusted / 'launch.json'
     replacement = replace(launch, at='2030-01-01T00:00:00+00:00')
     if phase == 'before-close':

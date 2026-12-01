@@ -245,6 +245,7 @@ SEAT_HOLDS = "seat-holds.json"  # runtime/seat-holds.json: the service's steps h
 
 _DIGESTS: dict = {}
 _DECIDED: dict = {}  # a seat's attempts folder -> its last answer, kept by the stamps of the files it read
+_IN_HAND: set = set()  # the attempts this process is starting now: its own readers may read them before 'go'
 
 
 def _launch_digest(trusted: Path) -> str | None:
@@ -831,7 +832,7 @@ class Seat:
         from . import start_attempt
         try:
             newest = start_attempt.latest(self.trusted)
-            if newest is None or getattr(self, '_starting_attempt', None) == newest.id:
+            if newest is None or newest.id in _IN_HAND:
                 _DECIDED.pop(str(base), None)  # nothing to keep, or this start's own, never kept
                 return
             stamps = [trusted_cache.stamp(base / start_attempt.LATEST)]
@@ -852,8 +853,8 @@ class Seat:
                 return
             made = newest.decision()
             if made is None:
-                if getattr(self, '_starting_attempt', None) == newest.id:
-                    return  # this start's own, between its launch record and its 'go'
+                if newest.id in _IN_HAND:
+                    return  # this process's own start, between its launch record and its 'go'
                 raise LaunchUnreadable(f"{name}: its start is not decided; this seat is held, no other")
             if made['word'] == start_attempt.CANCEL:
                 opened = newest.opened() if result is not None else None
@@ -1600,7 +1601,7 @@ class Seat:
         # is written whole; then one decision. The gate becomes the program only on this attempt's exact 'go'.
         attempt = start_attempt.begin(self.trusted, self.name, server=None, copy=str(Path(__file__).resolve().parent),
                                       command=json.dumps(self._launch_words(argv, launch.env, path)).encode())
-        self._starting_attempt = attempt.id
+        _IN_HAND.add(attempt.id)
         try:
             pane = self._open_window(argv, launch.env, path, attempt=attempt)
             attempt.mark_opened(pane.id, pane.pid, process_start(pane.pid))
@@ -1614,7 +1615,7 @@ class Seat:
                 pass  # left undecided: the next start settles it, and nothing reads its launch as live
             raise
         finally:
-            self._starting_attempt = None
+            _IN_HAND.discard(attempt.id)
         start_attempt.prune(self.trusted, attempt)
         from . import relaunch_intent
         (self.trusted / REFUSED_RELAUNCH).unlink(missing_ok=True)  # up again: a refused relaunch is over
