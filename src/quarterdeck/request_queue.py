@@ -282,7 +282,10 @@ def metadata(path):
 
 
 def _metadata(raw):
-    data = json.loads(raw)
+    return _metadata_fields(json.loads(raw))
+
+
+def _metadata_fields(data):
     if not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 1:
         raise ShipError('request metadata unsupported; retained')
     return data
@@ -655,8 +658,12 @@ def _answered(path):
     except FileNotFoundError:
         return False
     except OSError:
-        raise ShipError(f'Request {path.stem} answer state could not be read.') from None
+        raise ShipError(f'Whether request {path.stem} has an answer could not be read; nothing was cancelled.') from None
     return True
+
+
+def _unsafe_cancel_read(identifier):
+    return ShipError(f'Request {identifier} could not be read safely; nothing was cancelled.')
 
 
 def _cancellation(path):
@@ -666,29 +673,40 @@ def _cancellation(path):
         data = _payload(snapshot[-1].decode())
     except FileNotFoundError:
         if _answered(path):
-            raise ShipError(f'Request {identifier} already has an answer.') from None
-        raise ShipError(f'No pending request {identifier}.') from None
+            raise ShipError(f'Request {identifier} already has an answer; nothing was cancelled.') from None
+        raise ShipError(f'No request {identifier} is waiting; nothing was cancelled. '
+                        'It may already have been taken or answered.') from None
     except (OSError, ValueError, TypeError, RecursionError, ShipError):
-        raise ShipError(f'Request {identifier} could not be read safely.') from None
+        raise _unsafe_cancel_read(identifier) from None
     if data['kind'] not in SEAT_KINDS:
-        raise ShipError(f'Request {identifier} cannot be cancelled.')
+        raise ShipError(f'Request {identifier} is of a kind that cannot be cancelled; nothing was cancelled.')
     if not isinstance(data.get('seat'), str) or not data['seat']:
-        raise ShipError(f'Request {identifier} has no seat.')
+        raise ShipError(f'Request {identifier} names no seat; nothing was cancelled.')
     try:
         state = _snapshot(state_path(path))
     except FileNotFoundError:
         state = None
     except (OSError, ShipError):
-        raise ShipError(f'Request {identifier} metadata unknown; retained.') from None
+        raise _unsafe_cancel_read(identifier) from None
     try:
-        meta = _metadata(state[-1].decode()) if state else dict(
+        raw_meta = json.loads(state[-1].decode()) if state else dict(
             version=1, created_at=datetime.fromtimestamp(snapshot[2][3] / 1e9, timezone.utc).isoformat())
-    except (ValueError, TypeError, RecursionError, ShipError):
-        raise ShipError(f'Request {identifier} metadata unknown; retained.') from None
+    except (ValueError, TypeError, RecursionError):
+        raise _unsafe_cancel_read(identifier) from None
+    try:
+        meta = _metadata_fields(raw_meta)
+    except ShipError:
+        raise ShipError(f'Request {identifier} is of a form this qd does not know; it was left as it is.') from None
     if _answered(path) or 'terminal' in meta:
-        raise ShipError(f'Request {identifier} already has an answer or a recorded outcome.')
-    if claimed(path) is not False or 'control_confirmation' in meta:
-        raise _claimed_cancellation(path, meta)
+        raise ShipError(f'Request {identifier} already has an answer or a recorded result; nothing was cancelled.')
+    if 'control_confirmation' in meta:
+        raise ShipError(f'request {identifier} not cancelled: its command may already have been typed into the seat; '
+                        'the service confirms it; it was left as it is')
+    taken = claimed(path)
+    if taken is None:
+        raise ShipError(f'it is not known whether the service has taken request {identifier}; it was left as it is')
+    if taken:
+        raise ShipError(f'the service has already taken request {identifier}; its result is unknown; it was left as it is')
     return snapshot, state, data, meta
 
 
@@ -709,26 +727,28 @@ def _cancel_one(runtime, identifier, seat_allowed):
     from . import ship_locks
     from .servicectl import ANSWER_SECONDS
     if not _valid_cancel_id(identifier):
-        raise ShipError('Pass the complete request id.')
+        raise ShipError('Give the complete request id; nothing was cancelled.')
     path = runtime / 'requests' / f'{identifier}.json'
     snapshot, state, data, _ = _cancellation(path)
     name = data['seat']
     if not seat_allowed(name):
-        raise ShipError(f'Request {identifier} has no declared seat.')
+        raise ShipError(f'Request {identifier} names a seat this ship does not declare; nothing was cancelled.')
     lock = ship_locks.path(runtime, 'request.lock')
     with ExitStack() as owner:
         try:
             owner.enter_context(ship_locks.held(lock, 'request cancellation', wait=ANSWER_SECONDS, create=False))
         except (OSError, ShipError):
-            raise ShipError(f'Request {identifier} could not be locked for cancellation.') from None
+            raise ShipError(f'Request {identifier} could not be locked, so nothing was cancelled.') from None
         current, current_state, current_data, meta = _cancellation(path)
         if (current, current_state, current_data) != (snapshot, state, data):
-            raise ShipError(f'Request {identifier} changed while waiting for cancellation.')
+            raise ShipError(f'Request {identifier} changed while qd was waiting to cancel it; '
+                            'this command cancelled nothing. Check what became of it before asking again.')
         proof = _retirement_proof(path, data, 'cancelled')
         try:
             terminal(path, data, proof, notice_state='withdrawn', snapshot=(snapshot[-1].decode(), meta))
         except (OSError, ValueError, TypeError, ShipError):
-            raise ShipError(f'Cancellation for request {identifier} did not finish and its result is unknown.') from None
+            raise ShipError(f'Cancelling request {identifier} did not finish, and its result is unknown. '
+                            'Check whether it took effect before asking again.') from None
     return f'cancelled request {identifier} for {name}; it was not applied'
 
 

@@ -312,7 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--release', action='store_true',
                    help="the seat's own word, for its own request alone: apply at the end of this turn without "
                         "waiting for what the seat has running, which is lost")
-    p = verb('cancel', cmd_cancel, 'cancel one unclaimed request by its complete id')
+    p = verb('cancel', cmd_cancel, 'cancel one request that the service has not yet taken, by its complete id')
     p.add_argument('request', metavar='REQUEST', help='the complete request id')
     p = verb('fresh-ready', cmd_fresh_ready, 'attest a natural break with an open handoff, or cancel prepared readiness')
     p.add_argument('seat', nargs='?', help='default: this seat; outside-seat cancellation is supported')
