@@ -1328,6 +1328,9 @@ class Seat:
                                 "up waits for it, so nothing it writes meets the new launch")
             if not self._finish_retirement(self.launched()):
                 raise ShipError(self.relaunch_refused())
+        from . import start_attempt
+        if holds := start_attempt.settle(self.trusted):  # every earlier start settled before anything changes
+            raise ShipError(f"{self.name}: {holds[0]}; nothing was started")
         previous = self.launched()
         left = self._lifecycle_pane(previous)
         if left is not None and not left.dead:
@@ -1483,23 +1486,23 @@ class Seat:
                 raise ShipError(f'{self.name}: bounded carriage could not be published ({error}); nothing was started') from None
         at = datetime.now(timezone.utc).isoformat()  # before the program can write a record (law: one-record)
         route = provenance.provider_route(pool)
-        pane = self._open_window(argv, launch.env, path)
-        from . import relaunch_intent
-        selected = relaunch_intent.explicit_pool(self, pool.name) if pool.paid_by_key else None
-        launched = Launched(pane.id, pane.pid, at, pool.name, resume_id, argv, version, self.spec.harness,
-                            sorted(map(str, prior)), launch.price, launch.recovery, notice=launch.notice,
-                            start=process_start(pane.pid), pool_selected=selected, provider_route=route,
-                            records_prefix=records_prefix)
-        if launch.deferred_opening is not None:
-            from . import launch_opening
+        # One certain start (start_attempt, start_gate): the window runs only the gate, which waits; the launch record
+        # is written whole; then one decision. The gate becomes the program only on this attempt's exact 'go'.
+        attempt = start_attempt.begin(self.trusted, self.name, server=None, copy=str(Path(__file__).resolve().parent),
+                                      command=json.dumps(self._launch_words(argv, launch.env, path)).encode())
+        try:
+            pane = self._open_window(argv, launch.env, path, attempt=attempt)
+            launched = self._gated_launch(pane, at, pool, resume_id, argv, version, prior, launch, route,
+                                          records_prefix, carried)
+            self._go(attempt, pane, launched)
+        except BaseException:
             try:
-                launch_opening.prepare(self, launched, launch.deferred_opening, carried=carried)
-            finally:
-                # Even failed journal publication leaves the live pane owned,
-                # with a missing-journal hold rather than an unrecorded program.
-                launched.write(self.trusted / trusted_files.LAUNCH)
-        else:
-            launched.write(self.trusted / trusted_files.LAUNCH)
+                attempt.decide(start_attempt.CANCEL)  # before 'go': this attempt's program can never start
+            except Exception:
+                pass  # left undecided: the next start settles it, and nothing reads its launch as live
+            raise
+        start_attempt.prune(self.trusted, attempt)
+        from . import relaunch_intent
         (self.trusted / REFUSED_RELAUNCH).unlink(missing_ok=True)  # up again: a refused relaunch is over
         from . import brief_change
         try:
@@ -1836,7 +1839,42 @@ class Seat:
         socket = getattr(self.tmux, "socket", None)
         return socket if socket and Path(socket).is_absolute() else None
 
-    def _open_window(self, argv: list[str], env: dict[str, str], path: str) -> Pane:
+    def _gated_launch(self, pane, at, pool, resume_id, argv, version, prior, launch, route, records_prefix,
+                      carried) -> Launched:
+        """The launch record of the gate's pane, written whole before its decision."""
+        from . import relaunch_intent
+        selected = relaunch_intent.explicit_pool(self, pool.name) if pool.paid_by_key else None
+        launched = Launched(pane.id, pane.pid, at, pool.name, resume_id, argv, version, self.spec.harness,
+                            sorted(map(str, prior)), launch.price, launch.recovery, notice=launch.notice,
+                            start=process_start(pane.pid), pool_selected=selected, provider_route=route,
+                            records_prefix=records_prefix)
+        if launch.deferred_opening is not None:
+            from . import launch_opening
+            try:
+                launch_opening.prepare(self, launched, launch.deferred_opening, carried=carried)
+            finally:
+                # Even failed journal publication leaves the live pane owned,
+                # with a missing-journal hold rather than an unrecorded program.
+                launched.write(self.trusted / trusted_files.LAUNCH)
+        else:
+            launched.write(self.trusted / trusted_files.LAUNCH)
+        return launched
+
+    def _go(self, attempt, pane, launched: Launched) -> None:
+        """This attempt's one decision, 'go', naming the launch on file by its digest with the gate's exact pane, pid
+        and start. If 'cancel' won (the gate gave up first), the program never starts: its launch record goes."""
+        from . import start_attempt
+        own = start_attempt.launch_digest(self.trusted)
+        if launched.start is None or own is None:
+            raise ShipError(f'{self.name}: its start cannot be checked; nothing was started')
+        made = attempt.decide(start_attempt.GO, dict(launch=own, pane=pane.id, pid=pane.pid, start=launched.start,
+                                                      boot=start_attempt.boot_id()))
+        if made['word'] != start_attempt.GO:
+            if start_attempt.launch_digest(self.trusted) == own:
+                (self.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
+            raise ShipError(f'{self.name}: its start was cancelled before it went; nothing was started')
+
+    def _open_window(self, argv: list[str], env: dict[str, str], path: str, *, attempt=None) -> Pane:
         self.server_started = None  # where this launch started the ship's own tmux server, if it did
         from . import disposable_lease
         disposable_lease.admit(self.ship, f"{self.name}'s launch")  # a throwaway's timer runs before its panes do
@@ -1871,7 +1909,12 @@ class Seat:
         # tmux runs it as the operator: kept where no jail reaches, and written through a temporary renamed over the
         # name, so a link at the name is replaced, never followed.
         script = trusted_files.make(self.ship.runtime, self.name) / trusted_files.LAUNCH_SCRIPT
-        durable.replace_file(script, launch_script(self.name, self._launch_words(argv, env, path)))
+        if attempt is None:
+            words = self._launch_words(argv, env, path)
+        else:  # the gate alone, which execs the words its attempt holds only on that attempt's exact 'go'
+            from . import start_gate
+            words = [sys.executable, '-I', str(Path(start_gate.__file__).resolve()), str(attempt.path)]
+        durable.replace_file(script, launch_script(self.name, words))
         return self.tmux.new_window(session.title, self.spec.display, cwd, ["sh", str(script)], env,
                                     retain_clean_exit=not self.spec.temporary)
 
