@@ -311,14 +311,19 @@ def no_service_process(monkeypatch, ship):
     return started
 
 
-def pinned(drydock, tmux):
+def pinned(drydock, tmux, name='worker-1', second_pool=False):
+    """A seat with refresh = true and a conversation the fake program wrote; with ``second_pool``, worker-1 also
+    declares fake-b, a second pool on the same program (as test_lock_first_admission's failover route)."""
     from quarterdeck import ship as shipmod
     from .waiting import start_with_conversation
     ship = shipmod.load(drydock)
-    text = (ship.folder / 'ship.toml').read_text().replace('[seats.worker-1]\n', '[seats.worker-1]\nrefresh = true\n', 1)
+    text = (ship.folder / 'ship.toml').read_text().replace(f'[seats.{name}]\n', f'[seats.{name}]\nrefresh = true\n', 1)
+    if second_pool:
+        text = shipmod.edit(text, 'pools.fake-b', 'provider', 'synthetic')
+        text = shipmod.edit(text, f'seats.{name}', 'pool', ['fake', 'fake-b'])
     (ship.folder / 'ship.toml').write_text(text)
     ship = shipmod.load(drydock)
-    seat = seatmod.Seat(ship, ship.seat('worker-1'), tmux)
+    seat = seatmod.Seat(ship, ship.seat(name), tmux)
     start_with_conversation(seat)
     return ship, seat
 
@@ -346,9 +351,17 @@ TABLE = {
 
 @pytest.mark.parametrize('point, act', list(TABLE))
 def test_what_each_explicit_act_does_after_a_cut(drydock, tmux, monkeypatch, point, act):
-    from quarterdeck import cli, ship as shipmod
+    conversation, intent = act_after_a_cut(drydock, tmux, monkeypatch, point, act)
+    assert (conversation, intent) == TABLE[(point, act)]
+
+
+def act_after_a_cut(drydock, tmux, monkeypatch, point, act, name='worker-1', second_pool=False, words=None):
+    """A refresh cut short at ``point`` on ``name``'s conversation, then one explicit act through the CLI, then one
+    in-process service pass: what the act did to the conversation and the intent. It also checks, for every act, that
+    no service process starts, that the pass starts or ends nothing, and that a window the cut left stays."""
+    from quarterdeck import cli
     from quarterdeck.ship import ShipError
-    ship, seat = pinned(drydock, tmux)
+    ship, seat = pinned(drydock, tmux, name, second_pool)
     old = seat.harness.session_id(seat.record())
     (owner, name, how), *_ = POINTS[point]
     _, cut, fired = how(owner, name)
@@ -367,10 +380,11 @@ def test_what_each_explicit_act_does_after_a_cut(drydock, tmux, monkeypatch, poi
     monkeypatch.setenv('QD_TMUX_SOCKET', tmux.socket)
     monkeypatch.delenv('QD_SEAT', raising=False)
     monkeypatch.setenv('QD_SHIP', str(ship.folder))
-    monkeypatch.setattr(cli, 'seat_of', lambda found, name, **_: seatmod.Seat(found, found.seat(name), tmux))
+    monkeypatch.setattr(cli, 'seat_of', lambda found, named, **_: seatmod.Seat(found, found.seat(named), tmux))
     try:
-        getattr(cli, f'cmd_{act.split()[0]}')(argparse.Namespace(ship=str(ship.folder), **ACTS[act]))
-        now = seatmod.Seat(ship, ship.seat('worker-1'), tmux)
+        getattr(cli, f'cmd_{act.split()[0]}')(argparse.Namespace(ship=str(ship.folder), **{**(words or ACTS)[act],
+                                                                                          'seat': name}))
+        now = seatmod.Seat(ship, ship.seat(name), tmux)
         launched = now.launched()
         if launched is None:
             conversation = 'down'
@@ -385,26 +399,26 @@ def test_what_each_explicit_act_does_after_a_cut(drydock, tmux, monkeypatch, poi
     if stray and stray <= panes() and panes() - stray:
         conversation = 'second program'  # a new window beside the stray one, whether the act then said refused
     assert not servicectl.alive(ship.runtime), 'no service process was started for this ship'
-    intent = 'kept' if relaunch_intent.path(ship.runtime, 'worker-1').exists() else 'cleared'
+    intent = 'kept' if relaunch_intent.path(ship.runtime, name).exists() else 'cleared'
     # The service qd up would start is not started here (no_service_process). Its part is shown in process instead:
     # one pass of a service's intent step, with the act's result on file. It starts nothing, whatever it decides.
     seen = panes()
-    launch = seatmod.Seat(ship, ship.seat('worker-1'), tmux).launched()
+    launch = seatmod.Seat(ship, ship.seat(name), tmux).launched()
     with shutdown.Stop(ship.runtime).installed():
         inline = Service(ship, tmux)
         try:
             relaunch_intent.finish(inline)
         finally:
             inline.ledger.close()
-    assert panes() == seen and seatmod.Seat(ship, ship.seat('worker-1'), tmux).launched() == launch
-    later = 'kept' if relaunch_intent.path(ship.runtime, 'worker-1').exists() else 'cleared'
-    print(f'\n[table] {point} | qd {act}: {conversation}, intent {intent}, after a service pass {later}')
-    assert (conversation, intent) == TABLE[(point, act)], (stray, panes())
+    assert panes() == seen and seatmod.Seat(ship, ship.seat(name), tmux).launched() == launch
+    later = 'kept' if relaunch_intent.path(ship.runtime, name).exists() else 'cleared'
+    print(f'\n[table] {name} | {point} | qd {act}: {conversation}, intent {intent}, after a service pass {later}')
     # These tests drive the section directly, so no refresh use is on file: nothing can prove the act over, and the
     # pass leaves the intent as the act left it. Clearing by proof is shown with a use, in the Case tests above.
     assert later == intent
     if point == 'just after the new window opens':
         assert stray and stray <= panes(), 'the window the cut start left is still there, whatever the act'
+    return conversation, intent
 
 
 def test_a_later_launch_that_is_not_up_keeps_it_with_its_own_line(ship, tmux, monkeypatch):
@@ -455,3 +469,28 @@ def test_a_deliberate_failure_after_the_service_start_point_leaves_nothing(drydo
     assert ([Path(folder).resolve() for folder in started] == [Path(ship.folder).resolve()]
             and records['service_alive'] is False and records['up'] is True)
     pytest.fail('deliberate failure, after the point where the old test started its service')
+
+
+TWO_POINTS = ['after the stop, before the record pin goes', 'just after the new window opens']
+POOL_ACT = {'up --pool fake-b': dict(fresh=False, pool='fake-b')}
+# What a pool move (qd up --pool, to a second pool on the same program) does after a cut: (conversation, intent).
+POOL_TABLE = {point: None for point in TWO_POINTS}
+
+
+@pytest.mark.parametrize('point', TWO_POINTS)
+def test_a_pool_move_after_a_cut(drydock, tmux, monkeypatch, point):
+    found = act_after_a_cut(drydock, tmux, monkeypatch, point, 'up --pool fake-b', second_pool=True, words=POOL_ACT)
+    if POOL_TABLE[point] is not None:
+        assert found == POOL_TABLE[point]
+
+
+PERSON_ACTS = ('up', 'up --fresh', 'restart', 'fresh', 'down', 'stop')
+# What each explicit act does on a PERSON's seat (the desk, in the human's session) after a cut.
+PERSON_TABLE = {(point, act): None for point in TWO_POINTS for act in PERSON_ACTS}
+
+
+@pytest.mark.parametrize('point, act', list(PERSON_TABLE))
+def test_each_explicit_act_on_a_persons_seat_after_a_cut(drydock, tmux, monkeypatch, point, act):
+    found = act_after_a_cut(drydock, tmux, monkeypatch, point, act, name='desk')
+    if PERSON_TABLE[(point, act)] is not None:
+        assert found == PERSON_TABLE[(point, act)]
