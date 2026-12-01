@@ -734,9 +734,12 @@ def cmd_refresh(args: argparse.Namespace) -> str:
         return (f'qd stopped waiting for the service to decide about {seat.name}'
                 + (f' (request {found.group(1)})' if found else '') + ', so the result is unknown. The service may '
                 'have started it fresh or refused it. Check its state before any other step.')
-    # Only a start is 0: refused (nothing begun, or an older service that knows no refresh) 2, failed after it began 4.
-    args.exit_code = (2 if answer.startswith(('refused: ', 'unknown request')) else
-                      4 if answer.startswith('failed: ') else 0)
+    # Only a proved start is 0: refused (nothing ended, or an older service that knows no refresh) 2, failed after it
+    # began 4, and anything else, an unknown result included, 3.
+    first = answer.splitlines()[0] if answer else ''
+    args.exit_code = (0 if first == handoff_refresh.started_line(seat.name, args.order) else
+                      2 if answer.startswith(('refused: ', 'unknown request')) else
+                      4 if answer.startswith('failed: ') else 3)
     return answer
 
 

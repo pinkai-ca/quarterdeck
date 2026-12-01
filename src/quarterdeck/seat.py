@@ -1887,35 +1887,10 @@ class Seat:
                     message.id for message in store.all() if self.name in (message.sender, message.to)))
             except Exception as error:  # a claim never stops a launch: the index is built without it
                 post_reads.refused(self.ship.runtime, self.name, f'taking its claim failed ({error!r})')
-            try:
-                refused = refusal.excluded(self.ship.runtime, self.name)
-            except refusal.JournalError as error:
-                raise ShipError(f"{self.name}: {error}; inspect it before a launch carries anything") from None
-            history = [attempt for attempt in attempts.all() if attempt.seat == self.name]
-            latest = {attempt.message: attempt for attempt in history}
-            unread = attempts.undelivered(store, self.name, results={key: value.result for key, value in latest.items()}, for_launch=True)
-            queued = self._queued_unread(store, attempts)
-            def outstanding(message):
-                # law: open-until-closed -- a missing receipt cannot reopen completed work.
-                return message.kind not in ('order', 'question') or store.is_open(message)
-
-            extra = [message for message in (*unread, *queued) if outstanding(message)]
-            # A message a launch carried as an index line alone leaves the index once the seat has printed it whole
-            # after that launch: a reading before it belongs to a conversation this one does not hold.
-            indexed: dict = {}
-            for attempt in history:
-                if attempt.result == 'launch':
-                    indexed[attempt.message] = max(indexed.get(attempt.message, attempt.when), attempt.when)
-            consumed = (self._consumed_messages(store, attempts, resume_id, refused)
-                        | store.read_ids(self.name, after=indexed))
-            settled = store.settled_notices(self.name, brief_at=brief_at)
-            consumed |= settled.keys()
-            from .pr_screen import spent_instructions  # a screen's instruction never comes back at a launch
-            consumed |= spent_instructions(self.ship.runtime, self.name, store)
-            consumed |= thread_context.closed_order_answers(store, self.name)
-            consumed |= frozenset(message.id for message in store.for_seat(self.name)
-                                  if message.obligation and not store.is_open(message))
-            selection = thread_context.select(store, self.name, extra, consumed=consumed, excluded=refused)
+            chosen = self._carry_selection(store, attempts, resume_id, brief_at)
+            refused, history, latest, queued, outstanding = (chosen.refused, chosen.history, chosen.latest,
+                                                             chosen.queued, chosen.outstanding)
+            extra, consumed, settled, selection = chosen.extra, chosen.consumed, chosen.settled, chosen.selection
             messages = store.all()
             sent = tuple(message for message in messages
                          if message.sender == self.name and message.to != self.name and store.is_open(message))
@@ -1937,10 +1912,8 @@ class Seat:
         handoff = None
         if not resume_id:
             # Open roots are ordered by timestamp and id. Refused bodies stay out of the opening.
-            handoff = next((message for message in reversed(selection.roots)
-                            if message.kind == 'order' and message.sender == self.name and message.id not in refused
-                            and getattr(self, 'bound_handoff', None) in (None, message.id)), None)
-            if getattr(self, 'bound_handoff', None) is not None and handoff is None:
+            handoff = self._newest_self_order(selection.roots, refused)
+            if getattr(self, 'bound_handoff', None) not in (None, handoff and handoff.id):
                 raise ShipError(f'{self.name}: its bound handoff {self.bound_handoff} is not open to carry; not started')
         carried = list({message.id: message for message in (*selection.roots, *pending_messages)
                         if message.id not in refused}.values())
@@ -1948,6 +1921,54 @@ class Seat:
         from .post_notices import summary
         return carriagemod.Carriage(post.typed([handoff], whole=True) if handoff else None, carried, header, rows,
                                    summary(settled))
+
+    def _carry_selection(self, store, attempts, resume_id=None, brief_at=None):
+        """The open messages a launch carries, as the carriage reads them: the same list, order and refused rule
+        for the carriage itself and for anyone who must know its handoff before a start (handoff_refresh)."""
+        from . import refusal, thread_context
+        from types import SimpleNamespace
+        try:
+            refused = refusal.excluded(self.ship.runtime, self.name)
+        except refusal.JournalError as error:
+            raise ShipError(f"{self.name}: {error}; inspect it before a launch carries anything") from None
+        history = [attempt for attempt in attempts.all() if attempt.seat == self.name]
+        latest = {attempt.message: attempt for attempt in history}
+        unread = attempts.undelivered(store, self.name, results={key: value.result for key, value in latest.items()}, for_launch=True)
+        queued = self._queued_unread(store, attempts)
+        def outstanding(message):
+            # law: open-until-closed -- a missing receipt cannot reopen completed work.
+            return message.kind not in ('order', 'question') or store.is_open(message)
+
+        extra = [message for message in (*unread, *queued) if outstanding(message)]
+        # A message a launch carried as an index line alone leaves the index once the seat has printed it whole
+        # after that launch: a reading before it belongs to a conversation this one does not hold.
+        indexed: dict = {}
+        for attempt in history:
+            if attempt.result == 'launch':
+                indexed[attempt.message] = max(indexed.get(attempt.message, attempt.when), attempt.when)
+        consumed = (self._consumed_messages(store, attempts, resume_id, refused)
+                    | store.read_ids(self.name, after=indexed))
+        settled = store.settled_notices(self.name, brief_at=brief_at)
+        consumed |= settled.keys()
+        from .pr_screen import spent_instructions  # a screen's instruction never comes back at a launch
+        consumed |= spent_instructions(self.ship.runtime, self.name, store)
+        consumed |= thread_context.closed_order_answers(store, self.name)
+        consumed |= frozenset(message.id for message in store.for_seat(self.name)
+                              if message.obligation and not store.is_open(message))
+        selection = thread_context.select(store, self.name, extra, consumed=consumed, excluded=refused)
+        return SimpleNamespace(refused=refused, history=history, latest=latest, queued=queued, outstanding=outstanding,
+                               extra=extra, consumed=consumed, settled=settled, selection=selection)
+
+    def _newest_self_order(self, roots, refused):
+        """The handoff a fresh start carries: the newest open order the seat sent itself, not refused."""
+        return next((message for message in reversed(roots)
+                     if message.kind == 'order' and message.sender == self.name and message.id not in refused), None)
+
+    def newest_handoff(self):
+        """Read-only: the handoff the next fresh start would carry, by the carriage's own selection."""
+        store, attempts = post.Store(self.ship.runtime), post.Attempts(self.ship.runtime)
+        chosen = self._carry_selection(store, attempts)
+        return self._newest_self_order(chosen.selection.roots, chosen.refused)
 
     def _in_hand(self, store: post.Store, messages: list[post.Message], refused) -> carriagemod.Carriage:
         """The order in hand: the oldest open order or question to this hand, and every message below it that the

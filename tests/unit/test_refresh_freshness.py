@@ -1,18 +1,19 @@
-"""The refresh act's freshness rule on made-up records read by the real Claude and Codex readers.
+"""A refresh's handoff counts only if nothing came after its turn: made-up records, the real Claude and Codex
+readers, and the after-turn check, together as check() uses them.
 
-The handoff is posted at +3 s and the report at +4 s, inside a turn whose input came at +2 s and which ended at
-+5 s. Anything after it, or input inside it after the handoff, makes the handoff stale.
+T is a prompt at +2 s, its work, and its end at +5 s; the handoff is posted at +3 s and the report at +4 s.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 import json
 import os
 
 import pytest
 
 from quarterdeck import handoff_refresh
-from quarterdeck.harness import claude, codex
+from quarterdeck.harness import after_turn, claude, codex
+from tests.unit.test_claude_background_ordinary import AT, ended, prompt, row
+from tests.unit.test_claude_monitor_notice import carried, event, flat, monitor_started, replied
 
-AT = datetime(2032, 4, 5, 6, 7, tzinfo=timezone.utc)
 HANDOFF, REPORT = AT + timedelta(seconds=3), AT + timedelta(seconds=4)
 
 
@@ -21,66 +22,69 @@ def reader_clock(monkeypatch):
     monkeypatch.setattr(claude._Reader, 'clock', staticmethod(lambda: AT + timedelta(hours=1)), raising=False)
 
 
-def c(kind, second, **fields):
-    return dict(type=kind, version='2.1.317', timestamp=(AT + timedelta(seconds=second)).isoformat(), **fields)
+def reply(second, **fields):
+    return row('assistant', second, message=dict(role='assistant', model='synthetic-model', stop_reason='end_turn',
+                                                 content=[dict(type='text', text='synthetic reply')]), **fields)
 
 
-def prompt(second, text='synthetic input'):
-    return c('user', second, message=dict(role='user', content=text))
+THE_TURN = [prompt(2), *monitor_started(2.5), reply(3.5), ended(5)]
 
 
-def reply(second, text='synthetic reply', **fields):
-    return c('assistant', second, message=dict(role='assistant', model='synthetic-model', stop_reason='end_turn',
-                                               content=[dict(type='text', text=text)]), **fields)
-
-
-def done(second):
-    return c('system', second, subtype='turn_duration')
-
-
-def notice(second):
-    text = ('<task-notification>\n<task-id>task-willow</task-id>\n<tool-use-id>call-spruce</tool-use-id>\n'
-            '<status>completed</status>\n<summary>synthetic summary</summary>\n</task-notification>')
-    return {**c('user', second, origin=dict(kind='task-notification'), message=dict(role='user', content=text))}
-
-
-THE_TURN = [prompt(2), reply(3.5), done(5)]
-
-
-def claude_state(tmp_path, rows):
-    path = tmp_path / 'record.jsonl'
-    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+def write(tmp_path, rows, name='record.jsonl', raw=None):
+    path = tmp_path / name
+    path.write_bytes(raw if raw is not None else ''.join(json.dumps(entry) + '\n' for entry in rows).encode())
     os.utime(path, (AT.timestamp(), AT.timestamp()))
-    return claude.state(path)
+    return path
+
+
+def counts(program, path, *, handoff=HANDOFF, report=REPORT):
+    """Whether the handoff counts, as check() decides it from one reading and the after-turn check."""
+    state, turns = (claude if program == 'claude' else codex).read(path)
+    if state.turn_open is not False or not state.completed_turns:
+        return False
+    if handoff_refresh.stale(state, turns, handoff, report):
+        return False
+    return after_turn.later_work(program, path, state.completed_turns[-1].ended) is None
 
 
 def test_claude_the_closing_turn_counts(tmp_path):
-    state = claude_state(tmp_path, THE_TURN)
-    assert state.turn_open is False and state.last_input_at == AT + timedelta(seconds=2)
-    assert handoff_refresh.stale(state, HANDOFF, REPORT) is False
+    path = write(tmp_path, THE_TURN)
+    assert claude.state(path).last_input_at == AT + timedelta(seconds=2)
+    assert counts('claude', path)
 
 
-@pytest.mark.parametrize('case, rows', [
-    ('a later prompt turn', [prompt(6), reply(7), done(8)]),
-    ('a later turn interrupted', [prompt(6), c('user', 7, message=dict(role='user', content=[dict(
-        type='text', text='[Request interrupted by user]')]))]),
-    ('a later turn ending in an error', [prompt(6), reply(7, text='API Error: synthetic', isApiErrorMessage=True,
-                                                       error='rate_limit'), done(8)]),
-    ('a later turn begun by a notice', [notice(6), reply(7), done(8)]),
-    ('input added after the handoff', None),
-])
-def test_claude_anything_after_the_handoff_makes_it_stale(tmp_path, case, rows):
-    if rows is None:  # a prompt inside the turn, after the handoff and before the report
-        rows = [prompt(2), reply(2.5), prompt(3.5), reply(3.8), done(5)]
-        state = claude_state(tmp_path, rows)
-    else:
-        state = claude_state(tmp_path, THE_TURN + rows)
-    assert handoff_refresh.stale(state, HANDOFF, REPORT) is True, (case, state.last_input_at, state.completed_turns)
+CLAUDE_AFTER = {
+    # the reader's own turns already show these
+    'a later prompt turn': [prompt(6), reply(7), ended(8)],
+    'a later turn interrupted': [prompt(6), row('user', 7, message=dict(role='user', content=[dict(
+        type='text', text='[Request interrupted by user]')]))],
+    'a later turn ending in an error': [prompt(6), reply(7, isApiErrorMessage=True, error='rate_limit'), ended(8)],
+    'a turn ended unfinished by a later prompt': [prompt(6), reply(6.5), prompt(7), reply(7.5), ended(8)],
+    'a Monitor callback carried in a user row': [*flat(carried(event('running'), 'user', 6)), *replied(7)],
+    'a notice with no reply': flat(carried(event('running'), 'user', 6)),
+    # no reading shows these: the after-turn check does
+    'a Monitor callback carried by the queue': [*flat(carried(event('running'), 'queue', 6)), *replied(7)],
+    'a Monitor callback carried by an attachment': [*flat(carried(event('running'), 'attachment', 6)), *replied(7)],
+    'an assistant row alone': [reply(6)],
+    'an assistant row and a turn end': [reply(6), ended(7)],
+    'a queued notice with no reply': flat(carried(event('running'), 'queue', 6)),
+    'an attachment notice with no reply': flat(carried(event('running'), 'attachment', 6)),
+    # order and time edge cases
+    'a row dated before the turn ended, written after it': [reply(4.5)],
+    'a row with the same time as the turn end': [reply(5)],
+    'a user row with no time': [{k: v for k, v in prompt(6).items() if k != 'timestamp'}],
+    'a row of an unknown kind': [row('synthetic-kind', 6)],
+}
 
 
-def test_claude_a_record_with_no_input_is_stale(tmp_path):
-    state = claude_state(tmp_path, [notice(2), reply(3.5), done(5)])
-    assert state.last_input_at is None and handoff_refresh.stale(state, HANDOFF, REPORT) is True
+@pytest.mark.parametrize('case', list(CLAUDE_AFTER))
+def test_claude_anything_after_the_turn_refuses(tmp_path, case):
+    assert not counts('claude', write(tmp_path, THE_TURN + CLAUDE_AFTER[case])), case
+
+
+def test_claude_input_added_inside_the_turn_after_the_handoff_refuses(tmp_path):
+    rows = [prompt(2), reply(2.5), prompt(3.5), reply(3.8), ended(5)]
+    assert not counts('claude', write(tmp_path, rows))
 
 
 @pytest.mark.parametrize('edge, handoff, report', [
@@ -89,33 +93,77 @@ def test_claude_a_record_with_no_input_is_stale(tmp_path):
     ('report before the handoff', REPORT, HANDOFF),
 ])
 def test_claude_no_allowance_at_either_edge(tmp_path, edge, handoff, report):
-    assert handoff_refresh.stale(claude_state(tmp_path, THE_TURN), handoff, report) is True
+    assert not counts('claude', write(tmp_path, THE_TURN), handoff=handoff, report=report)
+
+
+def test_a_record_with_no_input_refuses(tmp_path):
+    rows = [reply(3.5), ended(5)]  # work and an end, with no input that began a turn
+    assert claude.state(write(tmp_path, rows)).last_input_at is None
+    assert not counts('claude', write(tmp_path, rows, 'b.jsonl'))
+
+
+@pytest.mark.parametrize('form', ['partial last line', 'text that only looks like a row', 'a list', 'a huge last row'])
+def test_malformed_or_oversized_tails_refuse(tmp_path, form, monkeypatch):
+    body = ''.join(json.dumps(entry) + '\n' for entry in THE_TURN).encode()
+    tail = {'partial last line': b'{"type": "user", "timestamp": "2032-04-05T06:07:06+00:00"',
+            'text that only looks like a row': b'type: user timestamp 2032-04-05T06:07:06\n',
+            'a list': b'[{"type": "user"}]\n',
+            'a huge last row': json.dumps(reply(6) | {'padding': 'x' * 2048}).encode() + b'\n'}[form]
+    if form == 'a huge last row':
+        monkeypatch.setattr(after_turn, 'LIMIT', 1024)  # the row is larger than the whole window
+    path = write(tmp_path, [], raw=body + tail)
+    assert after_turn.later_work('claude', path, AT + timedelta(seconds=5)) is not None, form
+
+
+def test_the_end_row_beyond_the_byte_limit_refuses(tmp_path, monkeypatch):
+    monkeypatch.setattr(after_turn, 'LIMIT', 64)
+    path = write(tmp_path, THE_TURN)
+    assert 'not found within the last' in after_turn.later_work('claude', path, AT + timedelta(seconds=5))
+
+
+def test_a_program_with_no_check_refuses(tmp_path):
+    assert after_turn.later_work('fake', write(tmp_path, THE_TURN), AT) == 'no after-turn check is known for fake'
 
 
 def x(kind, second, payload):
-    return {'type': kind, 'timestamp': (AT + timedelta(seconds=second)).isoformat(), 'payload': payload}
+    entry = {'type': kind, 'payload': payload}
+    if second is not None:
+        entry['timestamp'] = (AT + timedelta(seconds=second)).isoformat()
+    return entry
+
+
+def message(second, role):
+    return x('response_item', second, {'type': 'message', 'role': role, 'content': [
+        {'type': 'output_text' if role == 'assistant' else 'input_text', 'text': 'synthetic'}]})
 
 
 def codex_turn(start, input_at, end, *, ending='task_complete'):
-    return [x('event_msg', start, {'type': 'task_started'}),
-            x('response_item', input_at, {'type': 'message', 'role': 'user',
-                                          'content': [{'type': 'input_text', 'text': 'synthetic input'}]}),
+    return [x('event_msg', start, {'type': 'task_started'}), message(input_at, 'user'),
             x('event_msg', end, {'type': ending})]
 
 
-def codex_state(tmp_path, rows):
-    path = tmp_path / 'rollout.jsonl'
-    path.write_text(''.join(json.dumps(row) + '\n' for row in [x('session_meta', 0, {}), *rows]))
-    return codex.state(path)
+def codex_record(tmp_path, rows, name='rollout.jsonl'):
+    return write(tmp_path, [x('session_meta', 0, {}), *rows], name)
 
 
 def test_codex_the_closing_turn_counts(tmp_path):
-    state = codex_state(tmp_path, codex_turn(2, 2, 5))
-    assert state.turn_open is False
-    assert handoff_refresh.stale(state, HANDOFF, REPORT) is False, (state.last_input_at, state.completed_turns)
+    assert counts('codex', codex_record(tmp_path, codex_turn(2, 2, 5)))
 
 
-@pytest.mark.parametrize('ending', ['task_complete', 'turn_aborted'])
-def test_codex_a_later_turn_makes_it_stale(tmp_path, ending):
-    state = codex_state(tmp_path, codex_turn(2, 2, 5) + codex_turn(6, 6, 8, ending=ending))
-    assert handoff_refresh.stale(state, HANDOFF, REPORT) is True
+CODEX_AFTER = {
+    'a later turn': codex_turn(6, 6, 8),
+    'a later turn aborted': codex_turn(6, 6, 8, ending='turn_aborted'),
+    'a later turn with an error': [x('event_msg', 6, {'type': 'task_started'}), message(6, 'user'),
+                                   x('event_msg', 7, {'type': 'error', 'message': 'synthetic'}),
+                                   x('event_msg', 8, {'type': 'task_complete'})],
+    'a later turn with no user message': [x('event_msg', 6, {'type': 'task_started'}), message(7, 'assistant'),
+                                          x('event_msg', 8, {'type': 'task_complete'})],
+    'an assistant message row alone': [message(6, 'assistant')],
+    'a user message row alone': [message(6, 'user')],
+    'a row with no time': [message(None, 'assistant')],
+}
+
+
+@pytest.mark.parametrize('case', list(CODEX_AFTER))
+def test_codex_anything_after_the_turn_refuses(tmp_path, case):
+    assert not counts('codex', codex_record(tmp_path, codex_turn(2, 2, 5) + CODEX_AFTER[case])), case

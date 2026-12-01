@@ -253,6 +253,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `key_prices.py` | what a turn on a key costs where the program states none: the pool's price or Anthropic's list |
 | `key_routes.py` | how each program takes an API key at launch: a table of names, never a value |
 | `fake.py` | the fake harness adapter, the reference implementation of the interface; the fake program writes back the launch's startup token once the program has drawn a first screen, which ends a live launch's survival wait early, while a real program's launch keeps the whole wait |
+| `after_turn.py` | a read-only check for the handoff refresh: whether a seat's record holds anything after the row that ended the turn its reader proved ended, read back from the record's end within a byte limit |
 | `antigravity_models.py` | exact Antigravity scope facts; a model's name alone establishes no quota membership |
 | `check_evidence.py` | bounded tool evidence from a check's own pinned record, never a receipt |
 | `claude_background.py` | Claude Code's Bash background tasks, private task notices and measured restart sequences |

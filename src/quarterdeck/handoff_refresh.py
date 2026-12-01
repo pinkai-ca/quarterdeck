@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import os
 import re
 
 from . import post, post_dir
@@ -25,11 +26,12 @@ STATES = ('none open', 'finished')
 OFFICE = ('Public release', 'Message sent in his name', 'Change on one of his accounts', 'File handed to a door')
 HANDOFF = re.compile(r'Handoff: (ord-[A-Za-z0-9-]+)')
 HANDED = re.compile(r'Handed on: (ord-[A-Za-z0-9-]+) to ([a-z0-9][a-z0-9-]*)')
-# Delivery results that leave a message where the new conversation carries it once, or settled for good: delivered
-# and watch are in the old conversation before its handoff, launch was carried by an earlier start, and withheld is
-# never typed. Every other result (none yet, pending, typed, blind, queued, uncertain, unacted, abandoned,
-# not-in-closed-record, resend) is in flight or unproved, and a queued report or answer is not carried as open.
-SETTLED = ('delivered', 'watch', 'launch', 'withheld')
+# Delivery results that leave a message where the new conversation has it once: delivered and watch are in the old
+# conversation before its handoff, and launch was carried by an earlier start. Every other result (none yet, pending,
+# typed, blind, queued, uncertain, unacted, abandoned, not-in-closed-record, resend, withheld: the door could not
+# type it) is in flight or not proved to reach the new conversation once, so it holds.
+SETTLED = ('delivered', 'watch', 'launch')
+PHASES = ('starting', 'failed', 'refused', 'done')
 UNSETTLED_AFTER = timedelta(minutes=10)  # longer than any stop and start: the act is over
 
 
@@ -46,10 +48,23 @@ def records(runtime) -> list[dict]:
         return []
     for name in names:
         try:
-            found.append(json.loads(post_dir.read_bytes(folder(runtime) / name, limit=4096)))
+            data = json.loads(post_dir.read_bytes(folder(runtime) / name, limit=4096))
+            if not _shaped(data):
+                raise ValueError('not a use record')
+            found.append(data)
         except (OSError, ValueError, ShipError):
-            found.append(dict(order=name[:-5], seat='unknown', phase='unknown'))
+            found.append(dict(order=name[:-5], seat=None, phase='unknown'))
     return found
+
+
+def _shaped(data) -> bool:
+    try:
+        datetime.fromisoformat(data['at'])
+        return (isinstance(data, dict) and data.get('version') == 1 and data.get('phase') in PHASES
+                and all(isinstance(data.get(key), str) and data[key] for key in ('seat', 'order', 'handoff'))
+                and isinstance(data.get('launch'), (dict, type(None))) and isinstance(data.get('state', ''), str))
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _open_use(use, seat) -> bool:
@@ -77,24 +92,32 @@ def _save(runtime, data):
 
 
 def status(ship, seat_of) -> list[str]:
-    """The status line's words: a start under way, or one that failed or is unsettled, never any handoff content."""
+    """The status line's words: a start under way, failed or unsettled, never any handoff content. Never raises."""
     lines = []
     for data in records(ship.runtime):
-        if data.get('seat') not in ship.seats:
-            lines.append(f"a fresh start record {data.get('order')} cannot be read; every refresh is refused")
-            continue
-        if not _open_use(data, seat_of(data['seat'])):
-            continue
-        if data.get('phase') == 'starting':
+        try:
+            if data['phase'] == 'unknown':
+                lines.append(f"a fresh start record {data['order']} cannot be read; every refresh is refused")
+                continue
+            if data['phase'] in ('done', 'refused'):
+                continue
+            name = data['seat']
             try:
-                old = (post.now() - datetime.fromisoformat(data['at'])).total_seconds() > 120
-            except (KeyError, TypeError, ValueError):
-                old = True
-            lines.append(f"{data['seat']} fresh start on handoff {data.get('handoff')} unsettled since {data.get('at')}: "
-                         f"the service stopped during it; read qd watch {data['seat']}" if old else
-                         f"{data['seat']} starting fresh on handoff {data.get('handoff')}; may lose {LOSSES}")
-        elif data.get('phase') in ('failed', 'unknown'):
-            lines.append(f"{data['seat']} fresh start on request {data['order']} failed: {data.get('state', 'its state is unknown')}")
+                held = name not in ship.seats or _open_use(data, seat_of(name))
+            except Exception:
+                held = True
+            if not held:
+                continue
+            since = datetime.fromisoformat(data['at']).astimezone().strftime('%H:%M')
+            if data['phase'] == 'failed':
+                lines.append(f"{name} fresh start on request {data['order']} failed: {data.get('state', 'its state is unknown')}")
+            elif post.now() - datetime.fromisoformat(data['at']) > timedelta(minutes=2):
+                lines.append(f"{name} fresh start on handoff {data['handoff']} unsettled since {since}: the service "
+                             f"stopped during it; read qd watch {name}")
+            else:
+                lines.append(f"{name} starting fresh on handoff {data['handoff']}; may lose {LOSSES}")
+        except Exception:
+            lines.append(f"a fresh start record {data.get('order')} cannot be shown; read it before any refresh")
     return lines
 
 
@@ -151,12 +174,20 @@ def _statement(report, person: bool, ship, store, seat):
     return first[1], None
 
 
-def stale(state, handoff_at, report_at) -> bool:
-    """Whether the handoff and report are not both in the last turn the record proves, after its input, with no
-    input after them: started <= input <= handoff <= report <= ended, with no allowance. A turn the reader leaves
-    unproved, begun by a notice and not by input, is not seen here (a known gap, reported)."""
+def _identity(record):
+    info = os.stat(record)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def stale(state, turns, handoff_at, report_at) -> bool:
+    """Whether the handoff and report are not both in the record's last turn, after its input, with no input after
+    them: started <= input <= handoff <= report <= ended, with no allowance. ``turns`` are every turn the same reading
+    closed, proved or not: the last of them must be that very turn, so any later turn of any kind makes it stale."""
     last, given = state.completed_turns[-1] if state.completed_turns else None, state.last_input_at
-    return (last is None or last.started is None or last.ended is None or not last.timed or given is None
+    if not turns or last is None or (turns[-1].index, turns[-1].started, turns[-1].ended) != (
+            last.index, last.started, last.ended):
+        return True
+    return (last.started is None or last.ended is None or not last.timed or given is None
             or not (last.started <= given <= handoff_at <= report_at <= last.ended))
 
 
@@ -169,7 +200,7 @@ def check(service, seat, order_id, store, *, own=None):
     if not seat.spec.refresh:
         return None, 'its declaration does not set refresh = true'
     uses = [use for use in records(service.runtime) if use.get('order') != own]
-    if any(use.get('seat') not in seat.ship.seats for use in uses):
+    if any(use['phase'] == 'unknown' for use in uses):
         return None, 'a fresh start record cannot be read'
     try:
         order = store.get(order_id)
@@ -195,9 +226,8 @@ def check(service, seat, order_id, store, *, own=None):
     if ((handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', seat.name, seat.name, order.id)
             or not (order.at <= handoff.at <= report.at) or not store.is_open(handoff)):
         return None, f'{handoff_id} is not its open handoff posted in answer to {order_id}'
-    newest = max((message for message in store.all() if (message.kind, message.sender, message.to)
-                  == ('order', seat.name, seat.name) and store.is_open(message)), key=lambda m: (m.at, m.id))
-    if newest.id != handoff_id:
+    newest = seat.newest_handoff()  # the carriage's own choice, by its own list, order and refused rule
+    if newest is None or newest.id != handoff_id:
         return None, f'{handoff_id} is not its newest open order to itself, so a recovery would carry another'
     if any(use.get('handoff') == handoff_id for use in uses):
         return None, f'handoff {handoff_id} was already used'
@@ -210,14 +240,23 @@ def check(service, seat, order_id, store, *, own=None):
     if record is None:
         return None, 'its record is not joined to this launch'
     try:
-        state = seat.harness.state(record)
-    except OSError:
-        state = None
+        before = _identity(record)
+        state, turns = seat.harness.read(record)  # one reading: the state and every turn it closed
+    except (OSError, ValueError, ShipError):
+        before, state, turns = None, None, []
     if state is None or state.turn_open is not False or not state.completed_turns:
-        return None, 'its turn is open or cannot be read'
-    if stale(state, handoff.at, report.at):
+        return None, 'its turn is open or its record cannot be read'
+    if stale(state, turns, handoff.at, report.at):
         return None, ('its handoff is stale: its handoff and report are not both in its last turn, after that '
                       "turn's input, with no turn or input after them")
+    from .harness import after_turn
+    if (later := after_turn.later_work(seat.harness.name, record, state.completed_turns[-1].ended)) is not None:
+        return None, f'its handoff is stale or unproved: {later}'
+    try:
+        if _identity(record) != before:
+            return None, 'its record changed while it was read'
+    except OSError:
+        return None, 'its record changed while it was read'
     screen = Door(seat).screen()
     if screen is None or screen.working is not False:
         return None, 'its screen cannot be read, or shows a turn'
@@ -247,9 +286,16 @@ def check(service, seat, order_id, store, *, own=None):
     return handoff, None
 
 
+def started_line(name, order_id) -> str:
+    """The one first line of a start's answer; the CLI exits 0 for this exact line alone."""
+    return f'{name} started fresh on request {order_id}.'
+
+
 def act(service, data) -> str:
-    """The service's one fresh start for this request. Its answer begins 'refused:' only while nothing has begun."""
+    """The service's one fresh start for this request. 'refused:' means nothing was ended, 'failed:' that the start
+    began and failed, 'unknown:' that its result could not be saved; a start begins with started_line()."""
     from . import compaction, relaunch_intent
+    from .seat import process_alive
     name, order_id = data['seat'], data['order']
     created = (getattr(service, 'request_metadata', None) or {}).get('created_at')
     try:
@@ -265,37 +311,65 @@ def act(service, data) -> str:
         return f'refused: {name}: the ship has {len(desks)} desk seats, and its notices need exactly one; nothing was ended'
     desk = desks[0]
     with seat._lifecycle():
-        handoff, why = check(service, seat, order_id, store)
+        try:
+            handoff, why = check(service, seat, order_id, store)
+        except Exception as error:
+            handoff, why = None, f'a check could not be made ({error})'
         if why is not None:
             return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+        launch = compaction.key_for(seat.launched())
         use = dict(version=1, seat=name, order=order_id, handoff=handoff.id, phase='starting',
-                   at=post.now().isoformat(), launch=compaction.key_for(seat.launched()))
+                   at=post.now().isoformat(), launch=launch)
         _save(service.runtime, use)  # one use, saved before the notice and the stop
+
+        def not_started(why):
+            try:
+                _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
+            finally:
+                _tell(store, desk, f'{name} was NOT started fresh on request {order_id}: {why}. Nothing was ended.')
+            return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
         try:
             store.new('report', post.SHIP, desk, f'{name} starts fresh now on request {order_id}, on its handoff '
                       f'{handoff.id}. It may lose {LOSSES}.')
         except Exception as error:
             _save(service.runtime, {**use, 'phase': 'refused', 'state': 'the notice could not be posted'})
             return f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended'
-        _, why = check(service, seat, order_id, store, own=order_id)  # again, as late as it can be
+        try:
+            _, why = check(service, seat, order_id, store, own=order_id)  # again, as late as it can be
+        except Exception as error:
+            why = f'a check could not be made ({error})'
         if why is not None:
-            _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
-            _tell(store, desk, f'{name} was NOT started fresh on request {order_id}: {why}. Nothing was ended.')
-            return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+            return not_started(why)
         seat.bound_handoff = handoff.id
         try:
             with relaunch_intent.section(service, seat, 'refresh', resume=False):
                 proof = seat._fresh()
         except Exception as error:
+            try:  # the old launch still running proves that nothing was ended
+                old = seat.launched()
+                intact = (old is not None and compaction.key_for(old) == launch and seat.is_up
+                          and process_alive(old.pid, old.start))
+            except Exception:
+                intact = False
+            if intact:
+                return not_started(f'its start was refused before the stop ({error})')
             state = _state(seat, store, handoff)
-            _save(service.runtime, {**use, 'phase': 'failed', 'state': state})
             _tell(store, desk, f'{name}: its fresh start on request {order_id} failed: {error}. {state}')
+            try:
+                _save(service.runtime, {**use, 'phase': 'failed', 'state': state})
+            except Exception:
+                return (f'unknown: {name}: its fresh start on request {order_id} failed after it began ({error}), and '
+                        f'that could not be saved, so its result is unknown. {state}')
             return f'failed: {name}: its fresh start on request {order_id} failed after it began: {error}. {state}'
         finally:
             seat.bound_handoff = None
-        _save(service.runtime, {**use, 'phase': 'done'})
-        _tell(store, desk, f'{name} started fresh on request {order_id}: {proof.splitlines()[0]}')
-        return proof
+        first = (proof or '').splitlines()[0] if (proof or '').strip() else 'its new conversation runs'
+        try:
+            _save(service.runtime, {**use, 'phase': 'done'})
+        except Exception:
+            pass  # a later launch, now up, settles the use by the records
+        _tell(store, desk, f'{started_line(name, order_id)} {first}')
+        return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip()
 
 
 def _state(seat, store, handoff) -> str:
