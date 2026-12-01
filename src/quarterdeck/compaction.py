@@ -579,7 +579,7 @@ def obstruction(seat, data, record, reading):
     """Why the automatic fresh start may not go now, or None. The tool state is read here and nowhere else in the
     protocol, once, from the shared idle proof. Where that proof cannot settle it, ``data['manual']`` says ready for
     manual fresh; where it settles it, rest or work, the manual reading clears."""
-    from . import idle, pending, recovery
+    from . import idle, pending, recovery, relaunch_intent
     from .door import Door
     if seat.session.human:
         return 'human-owned session; manual fresh only'
@@ -604,6 +604,10 @@ def obstruction(seat, data, record, reading):
         return 'recovery or delivery uncertainty; automatic fresh held'
     if lifecycle_pending(seat.ship.runtime, seat.name):
         return 'explicit lifecycle request pending or uncertain; automatic fresh held'
+    if refresh_pending(seat):
+        return 'a refresh request of it, or its fresh start, is pending or unsettled; automatic fresh held'
+    if relaunch_intent.pending(seat):  # an earlier start cut short (a refresh's among them) is left to its own finish
+        return 'an earlier start of it is not finished; automatic fresh held'
     attempts, store = post.Attempts(seat.ship.runtime), post.Store(seat.ship.runtime)
     latest = attempts.latest(seat.name)
     if any(value in (None, 'pending', 'blind', 'queued') for value in latest.values()):
@@ -628,14 +632,35 @@ def obstruction(seat, data, record, reading):
     if (screen is None or screen.box != '' or screen.working is not False or screen.queued
             or screen.unknown or screen.interruption or screen.starting):
         return 'composer/queue not proved empty and idle'
-    if not open_handoff(seat.ship.runtime, data):
-        return 'handoff not open; automatic fresh held'
     return None
 
 
-def lifecycle_pending(runtime, name):
+def carried_handoff(seat, data):
+    """Why this start may not carry its reserved handoff, or None: the last check before the claim and the stop. The
+    reserved handoff, by its saved digest, open, and the newest open order to itself by the carriage's own choice, so
+    the start never carries another self-order (a refresh request's handoff among them). Its post is held from here to
+    the new launch, so what is checked here is what the carriage reads."""
+    if not open_handoff(seat.ship.runtime, data):
+        return 'handoff not open; automatic fresh held'
+    newest = seat.newest_handoff()
+    if newest is None or newest.id != data['reserved']:
+        return 'its reserved handoff is not its newest open order to itself; automatic fresh held'
+    return None
+
+
+def refresh_pending(seat):
+    """A refresh request for this seat goes first: filed, claimed or unreadable, or a use of it that the records do not
+    prove over (handoff_refresh's own rule; an unreadable use holds every seat, as it holds the refresh rule)."""
+    from . import handoff_refresh
+    return (lifecycle_pending(seat.ship.runtime, seat.name, kinds=frozenset({'refresh'}))
+            or any(use.get('phase') == 'unknown' or (use.get('seat') == seat.name and handoff_refresh._open_use(use, seat))
+                   for use in handoff_refresh.records(seat.ship.runtime)))
+
+
+def lifecycle_pending(runtime, name, kinds=None):
     """Read only request routing metadata under the same lock as control publication."""
     from .servicectl import LIFECYCLE_REQUESTS
+    kinds = LIFECYCLE_REQUESTS if kinds is None else kinds
     folder = runtime / 'requests'
     for request in [*folder.glob('*.json'), *folder.glob('*.claimed')]:
         try:
@@ -645,13 +670,22 @@ def lifecycle_pending(runtime, name):
         except (OSError, ValueError):
             return True  # absence of a conflicting action is not proved
         if isinstance(data, dict) and data.get('seat') == name:
-            if not isinstance(data.get('kind'), str) or data['kind'] in LIFECYCLE_REQUESTS:
+            if not isinstance(data.get('kind'), str) or data['kind'] in kinds:
                 return True
     return False
 
 
+def armed(runtime, name):
+    try:
+        return bool((load(runtime, name) or {}).get('ready'))
+    except ShipError:
+        return False
+
+
 @resting_failover.reading_pass()
 def tick(seat):
+    from . import ship_locks
+    from .seat import BusyHeld, TransitionBusy
     runtime = seat.ship.runtime
     if not seat.spec.fresh_after_compactions:
         if path(runtime, seat.name).exists():
@@ -661,7 +695,7 @@ def tick(seat):
 
     if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
         return
-    retry_available = True
+    retry_available, lifecycle_taken = True, False
 
     def proved_observation(data, observation):
         nonlocal retry_available
@@ -699,10 +733,15 @@ def tick(seat):
         if (reading.count < seat.spec.fresh_after_compactions or seat.session.human
                 or not data.get('ready')):
             return
-        with seat._lifecycle(automatic=True):
+        lifecycle_taken = True
+        with seat._lifecycle(automatic=True), seat._transition():
             if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
                 return
-            with post.admission(runtime, seat.name):
+            try:  # the post, as owner, before the gate: held through the stop until the new launch is recorded
+                seat._admit_transition()  # within a service pass, its short wait
+            except TransitionBusy:  # nothing claimed or ended; the next pass checks everything again
+                raise BusyHeld('fresh start', 'fresh start') from None
+            with post.admission(runtime, seat.name):  # the owner's: admitted at once
                 data = load(runtime, seat.name)
                 record, reading, launched = proved_observation(data, current(seat))
                 reason = obstruction(seat, data, record, reading)
@@ -715,19 +754,31 @@ def tick(seat):
                     data['reason'] = 'record changed during fresh check; waiting for stable proof'
                     save(runtime, seat.name, data)
                     return
+                if reason := carried_handoff(seat, data):
+                    data['reason'] = reason
+                    save(runtime, seat.name, data)
+                    return
                 data['transition'] = dict(source=launch_key(seat), generation=data['generation'], handoff=data['reserved'],
                                           witness=data.get('witness'))
                 data['reason'] = 'fresh transition claimed; waiting for proved successor'
                 save(runtime, seat.name, data)
-            # Admission is released; later arrivals belong to the successor and are withheld.
+            # The post stays held: an arrival waits (qd post's drop is saved at once) and belongs to the successor.
             from . import relaunch_intent
-            with relaunch_intent.section(None, seat, 'compaction', resume=False):  # a stop waits out the down and up
-                seat._accept_pool()  # a launch _up would refuse (a key missing or refused) leaves it running
-                seat._relaunch_down(admit=False)  # its own protocol keeps admission open: arrivals are carried
-                if refused := seat.relaunch_refused():
-                    raise ShipError(refused)
-                seat._up(resume=False)
+            seat.bound_handoff = data['reserved']  # the start carries this handoff or none
+            try:
+                with relaunch_intent.section(None, seat, 'compaction', resume=False):  # a stop waits out the down and up
+                    seat._accept_pool()  # a launch _up would refuse (a key missing or refused) leaves it running
+                    seat._relaunch_down()
+                    if refused := seat.relaunch_refused():
+                        raise ShipError(refused)
+                    seat._up(resume=False)
+            finally:
+                seat.bound_handoff = None
+    except BusyHeld:
+        raise  # its words are the whole hold; nothing of the journal changes
     except (OSError, ShipError) as error:
+        if isinstance(error, ship_locks.Busy) and not lifecycle_taken and armed(runtime, seat.name):
+            raise BusyHeld('fresh start', 'fresh start') from None  # before the claim: nothing saved or ended
         with post.admission(runtime, seat.name):
             try:
                 data = load(runtime, seat.name) or new()

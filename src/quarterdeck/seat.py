@@ -2268,19 +2268,16 @@ class Seat:
             self._admission_held = None
             held.release()
 
-    def _relaunch_down(self, *, admit: bool = True) -> str:
+    def _relaunch_down(self) -> str:
         """Down as the first half of a relaunch in this lifecycle: the longer observation applies. Every earlier start
         of the seat is settled first (start_attempt): a hold refuses here, before its post admission is taken and
         before the stop, and its program runs on. Its post admission is taken next (_admit_transition), if its route
-        did not already take it. ``admit=False``: compaction's fresh start, whose own protocol keeps admission open
-        through its down so that arrivals are saved and carried; it keeps today's order (a busy post at its carriage
-        still refuses after the stop)."""
+        did not already take it."""
         from . import start_attempt
         if holds := start_attempt.settle(self.trusted):
             raise ShipError(f"{self.name}{holds[0]}; nothing was ended")
         with self._transition():
-            if admit:
-                self._admit_transition()
+            self._admit_transition()
             return self._relaunch_down_admitted()
 
     def _relaunch_down_admitted(self) -> str:

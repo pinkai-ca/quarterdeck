@@ -2493,12 +2493,17 @@ class Service:
         for seat in self.resolved_seats():
             if seat.name not in selected:
                 continue
+            held = None  # a busy post's hold, in its own words, whole: nothing was ended; any other outcome clears it
             try:
-                with post.ordinary_waits():  # its fresh start is out of the lock-first change: main's waits, whole
+                try:  # the pass's short wait for its post; once owned, its fresh start waits for no post
                     compaction.tick(seat)
+                except BusyHeld as busy:
+                    held = str(busy)
                 compaction_alert.step(self, seat)
             except (OSError, ShipError) as error:
                 self.log('error', step='compactions', seat=seat.name, error=repr(error))
+            finally:
+                Service.seat_hold(self, 'compactions', seat, held)
 
     def output_limits(self) -> None:
         """A seat whose last turn stopped at its output limit with its order open: its alarm, once, to the systems seats."""

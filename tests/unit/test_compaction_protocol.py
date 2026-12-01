@@ -413,17 +413,24 @@ def test_fixed_intent_recovers_publication_without_duplicates(world, monkeypatch
     assert len([m for m in w.svc.store.all() if m.sender == post.SHIP]) == 1
 
 
-def test_post_after_transition_claim_is_admitted_during_slow_start_and_carried(world, monkeypatch):
+def test_post_after_transition_claim_waits_for_the_new_launch_and_reaches_the_successor_once(world, monkeypatch):
+    """Restated by design A (it was test_post_after_transition_claim_is_admitted_during_slow_start_and_carried).
+    Old meaning: the start released the post after its claim, so a direct write in another thread during the stop was
+    saved at once and carried in the successor's opening. New meaning: the start holds the post from before its gate
+    until its new launch is recorded, so the same write waits, is saved once after the opening was built, is
+    withheld while the transition stands, and is deliverable once to the successor after adoption: never in the
+    opening, never typed to the old conversation. A premature close of the reserved handoff waits too and is still
+    refused. (qd post never waits: tests/unit/test_compaction_start_owns_post.py saves a drop at every step.)"""
     w = world
     _, hand, _ = ready(w)
     w.source[0].result()
     w.source[0].finish()
     entered, release = Event(), Event()
     original = w.seat._down
-    errors = []
+    errors, refused, saved = [], [], []
     def down():
         entered.set()
-        assert release.wait(5), 'test admission/start barrier timed out'
+        assert release.wait(60), 'test admission/start barrier timed out'
         return original()
     monkeypatch.setattr(w.seat, '_down', down)
     def run():
@@ -431,24 +438,38 @@ def test_post_after_transition_claim_is_admitted_during_slow_start_and_carried(w
             compaction.tick(w.seat)
         except BaseException as error:
             errors.append(error)
-    thread = Thread(target=run)
+    def write():
+        try:
+            w.svc.store.new('report', w.seat.name, w.seat.name, 'Synthetic premature close', re=hand.id)
+        except ShipError as error:
+            refused.append(str(error))
+        saved.append(w.svc.store.new('order', 'operator', w.seat.name, 'Synthetic post after claim'))
+        saved.append(w.svc.store.new('report', 'operator', w.seat.name, 'Synthetic unread non-open post after claim'))
+    thread, writer = Thread(target=run), Thread(target=write)
     thread.start()
     try:
-        assert entered.wait(5)
-        with pytest.raises(ShipError, match='stays open'):
-            w.svc.store.new('report', w.seat.name, w.seat.name, 'Synthetic premature close', re=hand.id)
-        # Would block if admission were held through retirement/startup.
-        message = w.svc.store.new('order', 'operator', w.seat.name, 'Synthetic post after claim')
-        report = w.svc.store.new('report', 'operator', w.seat.name, 'Synthetic unread non-open post after claim')
-        assert w.svc.attempts.undelivered(w.svc.store, w.seat.name) == []
+        assert entered.wait(60)
+        writer.start()
+        with pytest.raises(ShipError):  # the post is the start's own: nobody else takes it before the new launch
+            with post.admission(w.svc.runtime, w.seat.name, wait=0):
+                pass
+        assert not saved
     finally:
         release.set()
-        thread.join(5)
-    assert not thread.is_alive() and not errors
-    assert w.calls == ['down', 'fresh'] and hand in w.carried[-1] and message in w.carried[-1]
-    assert not w.svc.store.is_open(report) and report in w.carried[-1]
-    compaction.tick(w.seat)
-    assert w.calls == ['down', 'fresh']
+        thread.join(60)
+        writer.join(60)
+    assert not thread.is_alive() and not writer.is_alive() and not errors
+    assert refused and 'stays open' in refused[0]
+    message, report = saved
+    assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+    assert message not in w.carried[-1] and report not in w.carried[-1]
+    assert not any(attempt.message in (message.id, report.id) for attempt in w.svc.attempts.all())
+    assert message not in w.svc.attempts.undelivered(w.svc.store, w.seat.name), 'withheld while the transition stands'
+    compaction.tick(w.seat)  # adopts the successor
+    assert w.calls == ['down', 'fresh'] and compaction.load(w.svc.runtime, w.seat.name)['transition'] is None
+    assert [m.id for m in w.svc.attempts.undelivered(w.svc.store, w.seat.name)].count(message.id) == 1
+    assert len([m for m in w.svc.store.all() if m.body.strip() in ('Synthetic post after claim',
+                                                                    'Synthetic unread non-open post after claim')]) == 2
 
 
 def test_post_winning_before_final_claim_prevents_fresh(world, monkeypatch):
