@@ -163,7 +163,7 @@ def test_wait_metadata_names_kind_since_reason_and_cancel_without_arguments(runt
     text = request_queue.describe(row)
     assert row['kind'] == 'control' and row['since'] == request_queue.created(path, request_queue.metadata(path))
     assert row['reason'] == 'tool state unknown' and not row['claimed']
-    assert path.stem in text and 'qd restart seat-orchid --cancel' in text
+    assert text.splitlines()[1] == f'  cancel: qd cancel {path.stem}'
     assert 'synthetic private setting' not in text and 'value' not in row
 
 
@@ -336,11 +336,13 @@ def test_timeout_uses_service_wait_reason(runtime, monkeypatch):
     proof = servicectl.request(runtime, 'relaunch', seat=SEAT, resume=True)
     assert proof.startswith('qd stopped waiting for request ') and 'tool state unknown' in proof
     assert 'applies when it can' not in proof
-    assert 'since ' in proof and '--cancel' not in proof and 'qd restart' not in proof  # no command to copy short
+    assert 'since ' in proof and 'qd restart' not in proof
+    assert proof.splitlines()[1] == f'cancel: qd cancel {next((runtime / "requests").glob("*.json")).stem}'
 
 
 def test_status_overflow_keeps_request_and_reason(runtime):
-    path = enqueue(runtime)
+    with request_queue.coordination(runtime):
+        path = enqueue(runtime)
     row = request_queue.view(path)
     row.update(reason='tool state unknown')
     facts = watch.Facts(service='ok', waiting=0, oldest=0, blind=0,
@@ -348,8 +350,8 @@ def test_status_overflow_keeps_request_and_reason(runtime):
                         request_waits=[request_queue.headline(row)])
     text = facts.line()
     assert f'{SEAT} restart request waits: tool state unknown' in text
-    assert path.stem not in text and '--cancel' not in text
-    assert path.stem in request_queue.describe(row) and '--cancel' in request_queue.describe(row)
+    assert path.stem not in text and 'qd cancel' not in text
+    assert request_queue.describe(row).splitlines()[1] == f'  cancel: qd cancel {path.stem}'
 
 
 @pytest.mark.parametrize('verb', ['restart', 'fresh'])

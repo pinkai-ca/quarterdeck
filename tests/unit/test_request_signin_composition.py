@@ -8,7 +8,7 @@ from quarterdeck.door import Reading
 
 def request():
     return dict(id='request-synthetic-waitg', seat='pilot', kind='restart',
-                since='2030-01-01T00:00:00+00:00', reason='tools unknown', claimed=False)
+                since='2030-01-01T00:00:00+00:00', reason='tools unknown', claimed=False, cancellable=True)
 
 
 @pytest.mark.parametrize('width', [160, 2000])
@@ -44,4 +44,4 @@ def test_request_details_keep_id_wait_and_cancel_beside_signin_in_status_and_wat
         assert row['id'] in text
         assert 'waiting: tools unknown' in text
         assert 'since ' + row['since'] in text
-        assert f'cancel: qd restart pilot --cancel {row["id"]}' in text
+        assert f'cancel: qd cancel {row["id"]}' in text

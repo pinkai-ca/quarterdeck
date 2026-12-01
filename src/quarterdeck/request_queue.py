@@ -4,17 +4,18 @@ Readers never acquire the writer lock or create files. Writers serialize claim,
 dispatch and settlement with cancellation and direct-request supersession.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import time
 
-from . import durable, post
+from . import durable, post, post_dir
 from .ship import ShipError
 
 
@@ -23,6 +24,7 @@ SUPERSEDING_KINDS = frozenset({'relaunch', 'select'})
 QUICK_KINDS = frozenset({'submit', 'resend'})
 NOTICE_RECEIPTS = 'request-notices.json'  # canonical trusted file; service alone writes it
 RESTART_SETTLEMENT = 'settled without applying: the service that claimed it restarted'
+CANCEL_ID = re.compile(r'[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*')
 
 
 def arrival_paths(runtime, *, kinds=None):
@@ -157,7 +159,11 @@ def coordination(runtime, *, wait=True):
 
 
 def load(path):
-    data = json.loads(path.read_text())
+    return _payload(path.read_text())
+
+
+def _payload(raw):
+    data = json.loads(raw)
     if not isinstance(data, dict) or not isinstance(data.get('kind'), str):
         raise ShipError('request payload unsupported; retained')
     return data
@@ -270,9 +276,13 @@ def state_path(path):
 
 def metadata(path):
     try:
-        data = json.loads(state_path(path).read_text())
+        return _metadata(state_path(path).read_text())
     except FileNotFoundError:
         return dict(version=1, created_at=created(path, {}))
+
+
+def _metadata(raw):
+    data = json.loads(raw)
     if not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 1:
         raise ShipError('request metadata unsupported; retained')
     return data
@@ -457,9 +467,13 @@ def view(path, data=None):
     kind = data['kind']
     if kind == 'relaunch':
         kind = 'restart' if data.get('resume') is True else 'fresh' if data.get('resume') is False else 'relaunch'
-    return dict(id=path.stem, seat=data.get('seat'), kind=kind, since=created(path, meta),
+    row = dict(id=path.stem, seat=data.get('seat'), kind=kind, since=created(path, meta),
                 reason=reason, dimension=waiting.get('dimension', 'unknown') if isinstance(waiting, dict) else 'unknown',
                 claimed=claimed(path), continuation=control_continuation(path, data, meta) is not None)
+    if (row['claimed'] is False and not row['continuation'] and _valid_cancel_id(path.stem)
+            and _can_cancel(path, data)):
+        row['cancellable'] = True
+    return row
 
 
 def pending(runtime, name=None):
@@ -478,6 +492,7 @@ def pending(runtime, name=None):
             if (before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
                     after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                 row.update(reason='request changed while reading; hold unknown', dimension='unknown')
+                row.pop('cancellable', None)
             rows.append(row)
         except FileNotFoundError:
             continue  # a settled request disappeared; never write to repair a reading
@@ -490,13 +505,13 @@ def pending(runtime, name=None):
 
 
 def describe(row, *, cancel=True):
-    """A queued request's row. cancel=False for a qd stopped-waiting message, which prints no command to copy."""
+    """A queued request's row, optionally with a separate exact-id command."""
     claim = ('; owned control awaiting confirmation' if row.get('continuation') else
              '; outcome unknown, already claimed' if row['claimed'] is True else
              '; claim state unknown' if row['claimed'] is None else '')
     target = row['seat'] or 'unknown seat'
-    cancel = (f'; cancel: qd restart {target} --cancel {row["id"]}'
-              if cancel and row['seat'] and row['claimed'] is not True else '')
+    hint = cancel_hint(row) if cancel else None
+    cancel = f'\n  cancel: {hint}' if hint else ''
     return (f'{target}: request {row["id"]} {row["kind"]} since {row["since"] or "unknown"}; '
             f'waiting: {row["reason"]}{claim}{cancel}')
 
@@ -531,10 +546,14 @@ def settle(path, proof, *, clear_claim=False):
     retire(path, clear_claim=clear_claim)
 
 
-def terminal(path, data, proof, *, notice_state='retired'):
+def terminal(path, data, proof, *, notice_state='retired', snapshot=None):
     """Durable retirement intent, protected from both new and older service replay."""
-    meta = metadata(path)
-    claim(path, path.read_text(), meta)
+    if snapshot is None:
+        meta = metadata(path)
+        raw = path.read_text()
+    else:
+        raw, meta = snapshot
+    claim(path, raw, meta)
     meta['terminal'] = proof
     if data.get('kind') == 'relaunch' and meta.get('told'):
         meta.setdefault('notice_terminal_state', notice_state)
@@ -565,13 +584,12 @@ def _retire(runtime, name, reason, identifier=None):
         if identifier is None and data['kind'] != 'relaunch':
             continue
         meta = metadata(path)
-        proof = meta.get('terminal') or f'{name}: {data["kind"]} request {path.stem} {reason}; never applied by this request'
+        proof = meta.get('terminal') or _retirement_proof(path, data, reason)
         if claimed(path) is not False and not isinstance(meta.get('terminal'), str):
             if 'control_confirmation' in meta:
-                raise ShipError(f'request {path.stem} not {reason}: its command may already be typed; '
-                                'the service confirms it; retained')
+                raise _claimed_cancellation(path, meta, reason)
             if reason != 'cancelled' or not stale_claim(path, meta):
-                raise ShipError(f'request {path.stem} already claimed; outcome unknown; retained')
+                raise _claimed_cancellation(path, meta, reason)
             proof += '; the earlier claim owner ended without a terminal result'
         paths.append((path, data, proof))
     if identifier is None and uncertain:
@@ -583,7 +601,140 @@ def _retire(runtime, name, reason, identifier=None):
     return [path.stem for path, _, _ in paths]
 
 
-def cancel(runtime, name, identifier=None):
+def _retirement_proof(path, data, reason):
+    return f'{data["seat"]}: {data["kind"]} request {path.stem} {reason}; never applied by this request'
+
+
+def _claimed_cancellation(path, meta, reason='cancelled'):
+    if 'control_confirmation' in meta:
+        return ShipError(f'request {path.stem} not {reason}: its command may already be typed; '
+                         'the service confirms it; retained')
+    return ShipError(f'request {path.stem} already claimed; outcome unknown; retained')
+
+
+def _valid_cancel_id(identifier):
+    return isinstance(identifier, str) and len(identifier) <= 100 and CANCEL_ID.fullmatch(identifier) is not None
+
+
+def cancel_hint(row):
+    identifier = row['id']
+    if row.get('cancellable') and row.get('claimed') is False and _valid_cancel_id(identifier):
+        return f'qd cancel {identifier}'
+    return None
+
+
+def _snapshot(path):
+    """Read a complete file without links and remember the exact name and bytes read."""
+    parent = path.parent
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    runtime_fd = os.open(parent.parent, flags)
+    try:
+        fd = os.open(parent.name, flags, dir_fd=runtime_fd)
+        try:
+            before = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            if before.st_nlink != 1:
+                raise ShipError('request file linked')
+            raw = post_dir._read_nofollow(fd, path.name, path, limit=1024 * 1024)
+            after = path.lstat()
+            if _file_stamp(before) != _file_stamp(after) or after.st_nlink != 1:
+                raise ShipError('request file changed')
+            return _file_stamp(os.fstat(runtime_fd))[:2], _file_stamp(os.fstat(fd))[:2], _file_stamp(after), raw
+        finally:
+            os.close(fd)
+    finally:
+        os.close(runtime_fd)
+
+
+def _file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _answered(path):
+    try:
+        path.with_suffix('.done').lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise ShipError(f'Request {path.stem} answer state could not be read.') from None
+    return True
+
+
+def _cancellation(path):
+    identifier = path.stem
+    try:
+        snapshot = _snapshot(path)
+        data = _payload(snapshot[-1].decode())
+    except FileNotFoundError:
+        if _answered(path):
+            raise ShipError(f'Request {identifier} already has an answer.') from None
+        raise ShipError(f'No pending request {identifier}.') from None
+    except (OSError, ValueError, TypeError, RecursionError, ShipError):
+        raise ShipError(f'Request {identifier} could not be read safely.') from None
+    if data['kind'] not in SEAT_KINDS:
+        raise ShipError(f'Request {identifier} cannot be cancelled.')
+    if not isinstance(data.get('seat'), str) or not data['seat']:
+        raise ShipError(f'Request {identifier} has no seat.')
+    try:
+        state = _snapshot(state_path(path))
+    except FileNotFoundError:
+        state = None
+    except (OSError, ShipError):
+        raise ShipError(f'Request {identifier} metadata unknown; retained.') from None
+    try:
+        meta = _metadata(state[-1].decode()) if state else dict(
+            version=1, created_at=datetime.fromtimestamp(snapshot[2][3] / 1e9, timezone.utc).isoformat())
+    except (ValueError, TypeError, RecursionError, ShipError):
+        raise ShipError(f'Request {identifier} metadata unknown; retained.') from None
+    if _answered(path) or 'terminal' in meta:
+        raise ShipError(f'Request {identifier} already has an answer or a recorded outcome.')
+    if claimed(path) is not False or 'control_confirmation' in meta:
+        raise _claimed_cancellation(path, meta)
+    return snapshot, state, data, meta
+
+
+def _can_cancel(path, data):
+    from . import ship_locks, tended_access
+    if tended_access.actor() is not None:
+        return False
+    try:
+        lock = ship_locks.path(path.parent.parent, 'request.lock')
+        ship_locks.prepare(lock, create=False)
+        return (stat.S_ISREG(lock.lstat().st_mode) and os.access(lock, os.R_OK | os.W_OK)
+                and _cancellation(path)[2] == data)
+    except (OSError, ShipError):
+        return False
+
+
+def _cancel_one(runtime, identifier, seat_allowed):
+    from . import ship_locks
+    from .servicectl import ANSWER_SECONDS
+    if not _valid_cancel_id(identifier):
+        raise ShipError('Pass the complete request id.')
+    path = runtime / 'requests' / f'{identifier}.json'
+    snapshot, state, data, _ = _cancellation(path)
+    name = data['seat']
+    if not seat_allowed(name):
+        raise ShipError(f'Request {identifier} has no declared seat.')
+    lock = ship_locks.path(runtime, 'request.lock')
+    with ExitStack() as owner:
+        try:
+            owner.enter_context(ship_locks.held(lock, 'request cancellation', wait=ANSWER_SECONDS, create=False))
+        except (OSError, ShipError):
+            raise ShipError(f'Request {identifier} could not be locked for cancellation.') from None
+        current, current_state, current_data, meta = _cancellation(path)
+        if (current, current_state, current_data) != (snapshot, state, data):
+            raise ShipError(f'Request {identifier} changed while waiting for cancellation.')
+        proof = _retirement_proof(path, data, 'cancelled')
+        try:
+            terminal(path, data, proof, notice_state='withdrawn', snapshot=(snapshot[-1].decode(), meta))
+        except (OSError, ValueError, TypeError, ShipError):
+            raise ShipError(f'Cancellation for request {identifier} did not finish and its result is unknown.') from None
+    return f'cancelled request {identifier} for {name}; it was not applied'
+
+
+def cancel(runtime, name=None, identifier=None, *, seat_allowed=None):
+    if seat_allowed is not None:
+        return _cancel_one(runtime, identifier, seat_allowed)
     with coordination(runtime):
         ids = _retire(runtime, name, 'cancelled', identifier)
     return f'{name}: cancelled request(s) {", ".join(ids)}; settled without applying' if ids else f'{name}: no pending relaunch; nothing cancelled'

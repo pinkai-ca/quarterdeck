@@ -387,6 +387,9 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
     from .harness import claude_extra_usage as extra_usage
     store, post_held = _post_listing(ship, post.Store(ship.runtime) if store is None else store)
     requests = request_queue.pending(ship.runtime)
+    for row in requests:
+        if row['seat'] not in ship.seats:
+            row.pop('cancellable', None)
     selected = seats(ship, tmux, False)
     programs, program_error = program_use.collect(ship, selected)
     outcomes = check_outcome.collect(ship.runtime)

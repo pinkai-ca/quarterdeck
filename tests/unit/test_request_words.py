@@ -113,6 +113,8 @@ def test_every_time_out_message_in_full_for_every_kind_and_state(client, kind, s
         assert 'qd restart' not in row and 'cancel' not in row
         assert ('outcome unknown, already claimed' in row) == (state == 'claimed')
         assert ('waiting: synthetic hold' in row) == (state == 'held')
+        if state == 'held':
+            expected += f'\ncancel: qd cancel {name}'
     assert words == expected
     plain(words)
     assert folder_bytes(client.runtime) == seen['before'], 'waiting and speaking change nothing in the queue'
@@ -184,7 +186,7 @@ def test_select_accepted_words_do_not_promise_the_move(client):
     assert words == (f'recorded: synthetic waits: synthetic hold (request {name}); its result is unknown: it may '
                      'still move, stay held, be refused or be replaced by a later request; while it waits, qd status '
                      'and qd watch synthetic show its recorded reason; check whether it took effect before asking '
-                     'again')
+                     f'again\ncancel: qd cancel {name}')
     assert 'cancelled request(s)' in request_queue.cancel(client.runtime, 'synthetic', name)
 
 

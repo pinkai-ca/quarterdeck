@@ -268,7 +268,7 @@ def test_status_shows_kind_since_and_reason_at_once_without_reading_the_human_re
     assert (row['kind'], row['since'], row['seat']) == ('restart', T0.isoformat(), SEAT)
     assert row['reason'] == 'service has not supplied its decision yet'
     text = request_queue.describe(row)
-    assert f'cancel: qd restart {SEAT} --cancel {path.stem}' in text
+    assert 'cancel: qd restart' not in text
     assert 'captain' not in text and 'origin' not in text and 'pid' not in text, 'no arguments or identities'
     assert desk.reads == 0, 'the status path never reads the seat'
 

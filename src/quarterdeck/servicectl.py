@@ -763,7 +763,7 @@ def _answered(answer: Path, path: Path, name: str, *, final: bool):
     return read.text
 
 
-def unanswered(name: str, kind: str, late, row: str | None) -> str:
+def unanswered(name: str, kind: str, late, row: str | None, hint: str | None = None) -> str:
     """What the caller knows when qd stops waiting: never what the service will decide."""
     from . import request_queue
     words = [f"qd stopped waiting for request {name} after {ANSWER_SECONDS:.0f}s, so its result is unknown.",
@@ -777,7 +777,7 @@ def unanswered(name: str, kind: str, late, row: str | None) -> str:
                  "without its answer.")
     if kind in request_queue.SEAT_KINDS and row:
         words += ["While it is queued, qd status shows it.", f"Now: {row.rstrip('.')}."]
-    return ' '.join(words)
+    return ' '.join(words) + (f'\ncancel: {hint}' if hint else '')
 
 
 def request(runtime: Path, kind: str, **data) -> str:
@@ -807,21 +807,23 @@ def request(runtime: Path, kind: str, **data) -> str:
                     row = request_queue.view(path)
                     if row['reason'] != waiting['reason']:
                         raise ValueError('the reason changed while it was read')
-                    # No cancel command: every short copy of one could relaunch or cancel the wrong thing.
+                    hint = request_queue.cancel_hint(row)
                     return (f"recorded: {data['seat']} waits: {row['reason']} (request {name}); its result is "
                             "unknown: it may still move, stay held, be refused or be replaced by a later request; "
                             f"while it waits, qd status and qd watch {data['seat']} show its recorded reason; "
-                            "check whether it took effect before asking again")
+                            "check whether it took effect before asking again" + (f'\ncancel: {hint}' if hint else ''))
             except (OSError, ValueError, TypeError, KeyError, ShipError):
                 pass  # the service's final answer or ordinary pending reading will say what is known
         time.sleep(0.1)
     late = stale(runtime)
     if (proof := _answered(answer, path, name, final=True)) is not None:
         return proof
-    row = None
+    row = hint = None
     if kind in request_queue.SEAT_KINDS:
         try:
-            row = request_queue.describe(request_queue.view(path), cancel=False)
+            reading = request_queue.view(path)
+            row = request_queue.describe(reading, cancel=False)
+            hint = request_queue.cancel_hint(reading)
         except (OSError, ValueError, TypeError, KeyError, ShipError):
             row = None  # gone or unreadable: the general words stand alone
-    return unanswered(name, kind, late, row)
+    return unanswered(name, kind, late, row, hint)

@@ -312,6 +312,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--release', action='store_true',
                    help="the seat's own word, for its own request alone: apply at the end of this turn without "
                         "waiting for what the seat has running, which is lost")
+    p = verb('cancel', cmd_cancel, 'cancel one unclaimed request by its complete id')
+    p.add_argument('request', metavar='REQUEST', help='the complete request id')
     p = verb('fresh-ready', cmd_fresh_ready, 'attest a natural break with an open handoff, or cancel prepared readiness')
     p.add_argument('seat', nargs='?', help='default: this seat; outside-seat cancellation is supported')
     p.add_argument('--request', help='compaction request for automatic readiness. Omit for manual fresh')
@@ -702,6 +704,14 @@ def cmd_restart(args: argparse.Namespace) -> str:
 def cmd_fresh(args: argparse.Namespace) -> str:
     return relaunch(load_ship(args), args.seat, resume=False, cancel=getattr(args, 'cancel', None),
                     release=getattr(args, 'release', False))
+
+
+def cmd_cancel(args: argparse.Namespace) -> str:
+    from . import request_queue, tended_access
+    if tended_access.actor() is not None:
+        raise ShipError('A tended ship’s actor cannot cancel requests.')
+    ship = load_ship(args)
+    return request_queue.cancel(ship.runtime, identifier=args.request, seat_allowed=lambda name: name in ship.seats)
 
 
 @lifecycle.explicit()

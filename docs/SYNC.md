@@ -48,7 +48,7 @@ A ship's first copy is the exception. `qd setup` makes it, or the first `qd up` 
    - a seat whose conversation would not continue waits: a hand, a screened pull request still in its home, a walled pool whose next choice runs another program, or a conversation not proved resumable;
    - a seat whose launch or quiet cannot be read waits, with the reason named.
 
-   Any of these restarts can be cancelled with `qd restart SEAT --cancel ID`.
+   While a restart is still unclaimed, its status may offer `qd cancel ID`. Use its complete request ID.
 4. It runs the tended ship's own doctor, on its own installed copy, and names its verdict. Each line also counts the tended ship's open orders and names the oldest. They are shown for information, and nothing waits for them.
 
 A failure on one ship never stops the next, and a ship whose own evidence cannot be read is named in its own line. Each line ends `done` or `still to do`. The exit status is 0 only when every ship is on the commit, its pins are carried, current or kept, every seat is on its pin or down, and its doctor passed. It is 2 when a ship failed, and 1 otherwise.
