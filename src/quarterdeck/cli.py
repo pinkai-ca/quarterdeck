@@ -717,23 +717,26 @@ def cmd_refresh(args: argparse.Namespace) -> str:
         return f'subject: {handoff_refresh.SUBJECT}\n' + handoff_refresh.request_text(seat.session.human)
     if not args.order:
         raise ShipError(f'{seat.name}: qd refresh names the request: qd refresh {seat.name} ORDER; nothing was ended')
-    nothing = f"{seat.name}: not started fresh on request {args.order}"
     if not service.alive(ship.runtime):
-        raise ShipError(f'{nothing}: the service is not running, so it cannot decide it now; nothing was ended')
+        raise ShipError(f'{seat.name} was not started fresh. The service must decide, and it is not running. '
+                        'Nothing was ended.')
     try:
         answer = service.request(ship.runtime, 'refresh', seat=seat.name, order=args.order,
                                  caller=os.environ.get('QD_SEAT') or None)
     except ShipError as error:
-        if not service.alive(ship.runtime):
-            raise ShipError(f'{nothing}: the service stopped, so it cannot decide it now; nothing was ended') from error
+        if str(error).startswith('service down'):
+            raise ShipError(f'{seat.name} was not started fresh. The service must decide, and it is not running. '
+                            'Nothing was ended.') from error  # servicectl refuses before it files anything
         raise
     if answer.startswith(('pending: the service has not answered', 'qd stopped waiting for request')):
         found = re.search(r'request ([0-9A-Za-z._-]+)', answer)
-        return (f"{seat.name}: qd stopped waiting for the service's decision on request {args.order}"
-                + (f' (queued as {found.group(1)})' if found else '') + ', so its result is unknown: the service '
-                'may have started it fresh, or may refuse it; it is never applied later than '
-                f'{handoff_refresh.WAIT_SECONDS:.0f}s after asking. Read qd watch {seat.name} and qd status before '
-                'any other step')
+        args.exit_code = 3
+        return (f'qd stopped waiting for the service to decide about {seat.name}'
+                + (f' (request {found.group(1)})' if found else '') + ', so the result is unknown. The service may '
+                'have started it fresh or refused it. Check its state before any other step.')
+    # Only a start is 0: refused (nothing begun, or an older service that knows no refresh) 2, failed after it began 4.
+    args.exit_code = (2 if answer.startswith(('refused: ', 'unknown request')) else
+                      4 if answer.startswith('failed: ') else 0)
     return answer
 
 
