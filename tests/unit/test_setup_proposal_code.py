@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, doctor, setup, setup_proposal, setup_save, ship, standing
+from quarterdeck import cli, doctor, output, setup, setup_proposal, setup_save, ship, standing
 from quarterdeck.drill import Check
 from quarterdeck.harness.capabilities import SuggestedValue
 
@@ -24,6 +24,8 @@ SAVE = {"accept": "yes", "check": "no", "start": "no"}
 CODE_LINE = re.compile(r"^Proposal code: (v1:[0-9a-f]{64})$", re.MULTILINE)
 OFFICE_FILES = ("ship.toml", "orders.md", "README.md", "roles/desk.md", ".gitignore")
 CREW_FILES = ("ship.toml", "orders.md", ".gitignore")
+PLANNED_FILES = tuple((folder, name) for folder, names in (("office", OFFICE_FILES), ("crew", CREW_FILES))
+                      for name in names) + (("mark", ""),)
 
 
 def tree(root):
@@ -354,7 +356,12 @@ def test_existing_targets_are_refused(machine, target, kind):
             path.chmod(0)
     result, out, unchanged = machine.save(code)
     assert result == 2 and unchanged, out
-    assert str(path) in out.err and "nothing was saved" in out.err
+    assert str(path) in out.err
+    if (target, kind) == ("office", "link"):
+        # The ordinary office check refuses before it would read the answers file.
+        assert "the office must be a real folder" in out.err
+    else:
+        assert "nothing was saved" in out.err
     if kind == "unreadable":
         path.chmod(0o600)
         assert path.read_text() == "pre-existing synthetic content"
@@ -644,3 +651,357 @@ def test_short_preview_output_fails_without_saving(machine, monkeypatch, phase):
         assert cli.main(["setup", "--answers", str(answers)]) == 2
     assert "could not finish writing stdout" in err.getvalue()
     assert machine.snapshot() == before
+
+
+FILE_ACTIONS = {
+    "open folder for": "open",
+    "create temporary file for": "open",
+    "write temporary file for": "write",
+    "close temporary file for": "close",
+    "publish": "link",
+    "remove temporary link for": "unlink",
+}
+
+
+@pytest.mark.parametrize("planned", PLANNED_FILES)
+@pytest.mark.parametrize("action", FILE_ACTIONS)
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_file_faults_report_progress_and_exact_temporary(machine, monkeypatch, planned, action, when):
+    code, _ = machine.preview()
+    repo, name = planned
+    path = getattr(machine, repo)
+    if name:
+        path = path / name
+    active = []
+    injected = []
+    run = setup_save.Save.run
+    original_close = os.close
+    operation = FILE_ACTIONS[action]
+    original = getattr(os, operation)
+    stage = f"{action} {str(path)!r}"
+
+    def observe(self, *args):
+        active.append(self)
+        return run(self, *args)
+
+    def fault(*args, **kwargs):
+        hit = active and not injected and active[0].step == stage
+        if hit and action == "open folder for":
+            hit = args[0] == path.parent.name
+        if not hit:
+            return original(*args, **kwargs)
+        injected.append(True)
+        if when == "after":
+            result = original(*args, **kwargs)
+            if operation == "open":
+                original_close(result)
+        elif operation == "close":
+            # The process normally exits on this path. Release our injected open fd in the test.
+            original_close(args[0])
+        raise RuntimeError("synthetic private failure text")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(setup_save.Save, "run", observe)
+        patch.setattr(os, operation, fault)
+        rc, out, _ = machine.save(code)
+    assert injected and rc == 2 and stage in out.err
+    assert "RuntimeError" in out.err and "synthetic private failure text" not in out.err
+    assert "Traceback" not in out.err and "cannot continue" in out.err and "Readiness" not in out.out
+    assert f"Default mark: {'present' if machine.mark.exists() else 'absent'}." in out.err
+    assert str(machine.office) in out.err and not machine.events
+    candidates = [item for item, final in active[0].temporary.items() if final == path]
+    if action == "open folder for":
+        assert candidates == [] and not path.exists()
+        return
+    assert len(candidates) == 1
+    temporary = candidates[0]
+    remains = (action, when) in (("create temporary file for", "after"), ("remove temporary link for", "before"))
+    assert temporary.exists() is remains
+    assert f"{str(temporary)!r} ({'remains' if remains else 'proved gone'}" in out.err
+    if action == "remove temporary link for" and when == "before":
+        assert temporary.samefile(path)
+        assert f"extra hard link to {str(path)!r}" in out.err
+    if action == "publish" and when == "after":
+        assert path.is_file() and f"planned path {str(path)!r} is present" in out.err
+
+
+@pytest.mark.parametrize("folder_name", ["office", "roles", "Endeavour"])
+@pytest.mark.parametrize("when", ["before mkdir", "after mkdir", "before open", "after open"])
+def test_folder_faults_report_remains(machine, monkeypatch, folder_name, when):
+    code, _ = machine.preview()
+    folder = {"office": machine.office, "roles": machine.office / "roles",
+              "Endeavour": machine.crew}[folder_name]
+    original_open, original_mkdir = os.open, os.mkdir
+    hit = []
+
+    def open_folder(path, *args, **kwargs):
+        if path != folder.name or not folder.is_dir() or not when.endswith("open") or hit:
+            return original_open(path, *args, **kwargs)
+        hit.append(True)
+        if when == "after open":
+            os.close(original_open(path, *args, **kwargs))
+        raise KeyboardInterrupt
+
+    def mkdir(path, *args, **kwargs):
+        if path != folder.name or not when.endswith("mkdir") or hit:
+            return original_mkdir(path, *args, **kwargs)
+        hit.append(True)
+        if when == "after mkdir":
+            original_mkdir(path, *args, **kwargs)
+        raise PermissionError("synthetic private detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", open_folder)
+        patch.setattr(os, "mkdir", mkdir)
+        rc, out, _ = machine.save(code)
+    assert hit and rc == 2 and not machine.mark.exists(), out
+    assert folder.exists() == (when != "before mkdir")
+    assert str(folder) in out.err and "Traceback" not in out.err and "synthetic private detail" not in out.err
+    if when.endswith("mkdir"):
+        state = "present" if when == "after mkdir" else "absent"
+        assert f"Unconfirmed folder create: {str(folder)!r} ({state})." in out.err
+
+
+GIT_STEPS = ("init", "add", "status", "commit", "head")
+
+
+@pytest.mark.parametrize("repo,step", tuple(itertools.product(("office", "crew"), GIT_STEPS))
+                         + (("office", "verify-head"),))
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_each_git_fault_reports_only_known_results(machine, monkeypatch, repo, step, when):
+    code, _ = machine.preview()
+    path = getattr(machine, repo)
+    git = ship._git
+    hit = []
+
+    def injected(folder, *args):
+        command = {"-c": "commit", "rev-parse": "verify-head" if "--verify" in args else "head"}.get(args[0], args[0])
+        if folder != path or command != step or hit:
+            return git(folder, *args)
+        hit.append(True)
+        if when == "after":
+            git(folder, *args)
+        raise RuntimeError("synthetic private Git traceback text")
+
+    monkeypatch.setattr(ship, "_git", injected)
+    rc, out, _ = machine.save(code)
+    assert hit and rc == 2 and not machine.mark.exists(), out
+    assert f"Git {'rev-parse' if step.endswith('head') else step} in {str(path)!r}" in out.err
+    assert "RuntimeError" in out.err and "traceback" not in out.err.lower()
+    assert "Temporary paths:" in out.err and "proved gone" in out.err
+    assert machine.crew.exists() == (repo == "crew")
+
+
+@pytest.mark.parametrize("stage", ["resolve Git identity", "check output before saving"])
+@pytest.mark.parametrize("error", [ValueError, KeyboardInterrupt])
+def test_prewrite_coded_exceptions_report_no_save(machine, monkeypatch, stage, error):
+    code, _ = machine.preview()
+
+    def fail(*args):
+        raise error("synthetic hidden error")
+
+    if stage == "resolve Git identity":
+        monkeypatch.setattr(setup, "git_identity", fail)
+    else:
+        monkeypatch.setattr(setup_save, "check_output", fail)
+    rc, out, unchanged = machine.save(code)
+    assert (rc, unchanged) == (2, True) and stage in out.err
+    assert "Nothing was saved." in out.err and "Temporary paths: none" in out.err
+    assert error.__name__ in out.err and "synthetic hidden error" not in out.err
+
+
+@pytest.mark.parametrize("role", ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_each_git_identity_failure_is_private_and_prewrite(machine, monkeypatch, role, when):
+    code, _ = machine.preview()
+    git = ship._git
+    hit = []
+
+    def injected(folder, *args):
+        if folder != machine.project or args[-2:] != ("var", role):
+            return git(folder, *args)
+        hit.append(True)
+        if when == "after":
+            git(folder, *args)
+        raise ship.ShipError("synthetic private Git identity")
+
+    monkeypatch.setattr(ship, "_git", injected)
+    rc, out, unchanged = machine.save(code)
+    assert hit and (rc, unchanged) == (2, True)
+    assert "resolve Git identity" in out.err and "Nothing was saved." in out.err
+    assert "Temporary paths: none." in out.err and "synthetic private" not in out.err
+
+
+@pytest.mark.parametrize("problem", ["exception", "interrupt", "closed pipe", "both streams"])
+def test_completed_result_fault_does_not_change_saved_state(machine, monkeypatch, problem):
+    code, _ = machine.preview()
+    original = output.emit
+
+    class FailedDiagnostic(io.StringIO):
+        def write(self, text):
+            raise ValueError("synthetic hidden stderr")
+
+    def emit(result, **kwargs):
+        if result is None:
+            return original(result, **kwargs)
+        assert machine.mark.read_bytes() == b"Endeavour\n"
+        if problem == "closed pipe":
+            return False  # The shared output layer's completed-act result on EPIPE.
+        if problem == "both streams":
+            monkeypatch.setattr(sys, "stderr", FailedDiagnostic())
+        if problem == "interrupt":
+            raise KeyboardInterrupt
+        raise RuntimeError("synthetic hidden stdout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output, "emit", emit)
+        stderr = sys.stderr
+        try:
+            rc, out, _ = machine.save(code)
+        finally:
+            sys.stderr = stderr
+    assert rc == (0 if problem == "closed pipe" else 2)
+    assert machine.mark.read_bytes() == b"Endeavour\n" and not machine.events
+    assert machine.office.joinpath(".git").is_dir() and machine.crew.joinpath(".git").is_dir()
+    assert not tuple(machine.project.rglob(".qd-setup-*.tmp"))
+    if problem != "both streams":
+        assert "The save checks completed before the output failed." in out.err
+        assert "Default mark: present." in out.err and "proved gone" in out.err
+    assert "Traceback" not in out.err and "synthetic hidden" not in out.err
+
+
+def test_unknown_temporary_path_is_reported_without_following_replaced_directory(machine, monkeypatch):
+    code, _ = machine.preview()
+    write = setup_save.Save.write
+    later = machine.office.with_name("displaced-office")
+    outside = machine.home / "outside"
+    outside.mkdir()
+
+    def replaced(self, path, content):
+        write(self, path, content)
+        if path == machine.office / "ship.toml":
+            machine.office.rename(later)
+            machine.office.symlink_to(outside)
+            raise OSError("synthetic mutation")
+
+    monkeypatch.setattr(setup_save.Save, "write", replaced)
+    rc, out, _ = machine.save(code)
+    assert rc == 2 and machine.office.is_symlink() and not list(outside.iterdir())
+    assert re.search(r"\.qd-setup-[0-9a-f]+\.tmp' \(unknown\)", out.err)
+    assert later.joinpath("ship.toml").is_file()
+
+
+def golden_plan(project):
+    office, crew = project / "office", project / "ships/Crew"
+    return setup_save.Plan(
+        setup_save.Repository(office, tuple((name, f"office/{name}\n".encode()) for name in OFFICE_FILES),
+                              "qd init: declare office"),
+        setup_save.Repository(crew, tuple((name, f"crew/{name}\n".encode()) for name in CREW_FILES),
+                              "qd setup: declare crew"),
+        project / "ships/.default", b"Crew\n", (),
+    )
+
+
+GOLDEN_SUMMARY = {
+    "operator_name": "Operator", "office_name": "Office", "ship_name": "Crew",
+    "project_path": "/work/sample", "office_path": "/synthetic/project/office",
+    "seats": [{"seat": "Desk", "name": "Desk", "harness": "Synthetic", "model": "synthetic",
+               "effort": "high", "fresh_after_compactions": 2, "location": "Office"}],
+    "runs_on": {"Synthetic": "an API key (synthetic-key-label, in the key file)"},
+    "fallback_order": {"desk": ["first", "second"]},
+    "note": "The program's default is not checked against the account.",
+}
+
+
+def test_the_v1_canonical_plan_is_order_independent_and_path_sensitive():
+    plan = golden_plan(Path("/synthetic/project"))
+    notes = ["synthetic validation note"]
+    code = plan.code(GOLDEN_SUMMARY, notes)
+    assert code == "v1:b50a0b66b96a17c7f0539dea2e77ea90749ab124aefc6a1493fd8f8c9667facd"
+    reordered = replace(plan, office=replace(plan.office, files=tuple(reversed(plan.office.files))))
+    assert reordered.code(dict(reversed(list(GOLDEN_SUMMARY.items()))), notes) == code
+    assert golden_plan(Path("/synthetic/elsewhere")).code(GOLDEN_SUMMARY, notes) != code
+    assert replace(plan, mark=plan.mark.with_name(".elsewhere")).code(GOLDEN_SUMMARY, notes) != code
+    assert replace(plan, mark_bytes=b"Another\n").code(GOLDEN_SUMMARY, notes) != code
+    assert replace(plan, crew=replace(plan.crew, message="Another message")).code(GOLDEN_SUMMARY, notes) != code
+    assert plan.code(GOLDEN_SUMMARY, ["changed validation note"]) != code
+    for field in GOLDEN_SUMMARY:
+        assert plan.code({key: value for key, value in GOLDEN_SUMMARY.items() if key != field}, notes) != code
+    for field in GOLDEN_SUMMARY["seats"][0]:
+        row = {key: value for key, value in GOLDEN_SUMMARY["seats"][0].items() if key != field}
+        assert plan.code({**GOLDEN_SUMMARY, "seats": [row]}, notes) != code
+    for repo in ("office", "crew"):
+        content = getattr(plan, repo)
+        for name, _ in content.files:
+            changed = replace(content, files=tuple((leaf, b"changed" if leaf == name else data)
+                                                   for leaf, data in content.files))
+            assert replace(plan, **{repo: changed}).code(GOLDEN_SUMMARY, notes) != code
+
+
+def test_equivalent_destination_spelling_keeps_the_same_v1_code(machine):
+    code, _ = machine.preview()
+    assert machine.preview({**machine.answers, "folder": "./ships/Endeavour"})[0] == code
+
+
+@pytest.mark.parametrize("office_type", ["linked", "bad declaration"])
+@pytest.mark.parametrize("file_type", ["invalid", "unreadable"])
+def test_old_answer_failure_keeps_the_ordinary_office_error_first(machine, monkeypatch, capsys, office_type, file_type):
+    if office_type == "linked":
+        machine.office.symlink_to(machine.home / "absent")
+    else:
+        machine.office.mkdir()
+        machine.office.joinpath("ship.toml").write_text("[invalid\n")
+    bad_answers = machine.home / "invalid.json"
+    bad_answers.write_text("{invalid")
+    if file_type == "unreadable":
+        bad_answers.chmod(0)
+    read = Path.read_text
+
+    def old_office_first(path, *args, **kwargs):
+        if path == bad_answers:
+            pytest.fail("the ordinary wizard must refuse the office before reading these answers")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", old_office_first)
+    before = machine.snapshot()
+    assert cli.main(["setup", "--answers", str(bad_answers)]) == 2
+    err = capsys.readouterr().err
+    expected = "the office must be a real folder" if office_type == "linked" else "not valid TOML"
+    assert expected in err and machine.snapshot() == before
+    if file_type == "unreadable":
+        bad_answers.chmod(0o600)
+
+
+@pytest.mark.parametrize("state", ["linked project", "linked workspace", "linked source", "unreadable companion",
+                                  "wrong owner", "read only"])
+def test_unsafe_preview_keeps_the_ordinary_proposal_without_a_code(machine, monkeypatch, state):
+    if state == "linked project":
+        alias = machine.home / "project-alias"
+        alias.symlink_to(machine.project)
+        machine.project = alias
+    elif state == "linked workspace":
+        alias = machine.home / "workspace-alias"
+        alias.symlink_to(machine.work)
+        machine.answers["workspace"] = str(alias)
+    elif state in ("linked source", "unreadable companion"):
+        path = machine.templates / "ships/office/README.md"
+        if state == "linked source":
+            other = machine.home / "template"
+            path.rename(other)
+            path.symlink_to(other)
+        else:
+            path.chmod(0)
+    elif state == "wrong owner":
+        owned = setup_save.owned_folder
+
+        def another_owner(descriptor, folder):
+            if folder == machine.project:
+                raise setup_save.UnsupportedPlan("stand-in wrong owner")
+            return owned(descriptor, folder)
+
+        monkeypatch.setattr(setup_save, "owned_folder", another_owner)
+    else:
+        machine.crew.parent.chmod(0o555)
+    rc, out, unchanged = machine.call(machine.answers)
+    assert rc == 2 and unchanged and not machine.events
+    assert "Runs on\n" in out.out and "missing answer accept" in out.err and "Proposal code:" not in out.out

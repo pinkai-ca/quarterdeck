@@ -357,9 +357,8 @@ def git_identity(project: Path) -> dict[str, str]:
 
 def office_templates() -> dict[str, str]:
     source = standing.project_dir() / "ships" / "office"
-    names = ("ship.toml", "orders.md", "README.md", "roles/desk.md")
     try:
-        return {name: (source / name).read_text() for name in names}
+        return {name: (source / name).read_text() for name in setup_save.OFFICE_TEMPLATES}
     except (OSError, UnicodeError) as error:
         raise ShipError(f"office template unavailable ({type(error).__name__}); install this version's packaged resources") from None
 
@@ -458,21 +457,21 @@ def first_step(args: argparse.Namespace, *, operations: Operations | None = None
                conversation: Conversation | None = None):
     """Create the office before the crew, sharing answers and a single acceptance."""
     operations = operations or Operations()
-    project = operations.project_folder().resolve()
-    refuse_expired_project(project)
-    if conversation is not None or getattr(args, "answers", None) or getattr(args, "proposal_code", None) is not None:
+    refuse_expired_project(operations.project_folder())
+    if getattr(args, "proposal_code", None) is not None:
+        # The flag alone makes a coded request known before opening an answers file.
         conversation = conversation or conversation_for(args)
-        if "proposal_code" in conversation.answers:
-            require_coded_setup(args, conversation.answers, project)
-            return run(args, operations=operations, conversation=conversation, initialize_office=True)
-    folder = office_folder(project)
+        return run(args, operations=operations, conversation=conversation, initialize_office=True)
+    folder = office_folder(operations.project_folder())
     if (folder / "ship.toml").exists():
         if ships.load(folder).kind != "office":
             raise ShipError(f"{folder} is not an office; resolve it before qd setup")
         return run(args, operations=operations, conversation=conversation)
     conversation = conversation or conversation_for(args)
     answers = conversation.answers
-    if _names_existing_ship(answers) and embedded_office(project) is not None:
+    if "proposal_code" in answers:
+        return run(args, operations=operations, conversation=conversation, initialize_office=True)
+    if _names_existing_ship(answers) and embedded_office(operations.project_folder().resolve()) is not None:
         # The office still lives in a ship and has no folder of its own (SHIPS.md: it stays there until the person
         # moves it). Keeping or updating an existing ship runs the crew wizard on it, as before offices existed: no
         # office is made and nothing is moved. Any other run still goes toward an office, and is refused, naming it.
@@ -580,13 +579,19 @@ def prepare_save(project, proposal, answers):
     if proposal.mode != "new" or proposal.office is None:
         raise setup_save.UnsupportedPlan("proposal codes require both a new office and a new crew")
     crew = ordinary_new_plan(answers, project)
-    if crew != proposal.ship.folder or proposal.office.folder != project / "office":
+    workspace = Path(os.path.abspath(Path(answers["workspace"].strip()).expanduser()))
+    if (crew != proposal.ship.folder or proposal.office.folder != project / "office"
+            or workspace != proposal.ship.workspace):
         raise setup_save.UnsupportedPlan("setup resolved a proposal destination through an alias")
     if proposal.ship.tended_by is not None:
         raise setup_save.UnsupportedPlan("proposal codes do not support a tendered crew")
-    refuse_embedded_office(project)
-    files = office_templates()
-    files["ship.toml"] = proposal.office_text
+    try:
+        old_office = embedded_office(project)
+    except (OSError, ShipError):
+        raise setup_save.UnsupportedPlan("proposal codes require readable existing declarations before creating an office") from None
+    if old_office is not None:
+        raise setup_save.UnsupportedPlan("proposal codes do not support a project with an embedded office")
+    files = {"ship.toml": proposal.office_text, **setup_save.coded_templates(standing.project_dir())}
     files[".gitignore"] = office_ignore(proposal.office)
     return setup_save.freeze(project, crew, files, ships.crew_files(proposal.text, proposal.orders))
 
@@ -843,10 +848,18 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
         conversation: Conversation | None = None, initialize_office: bool = False) -> list[str]:
     operations = operations or Operations()
     conversation = conversation or conversation_for(args)
-    text, orders, defaults = template()
-    project = operations.project_folder().resolve()
-    office_path = office_folder(project)
     expected = conversation.answers.get("proposal_code")
+    if expected is not None:
+        project = Path(os.path.abspath(operations.project_folder()))
+        require_coded_setup(args, conversation.answers, project)
+        try:
+            setup_save.coded_templates(standing.project_dir(), read_companions=False)
+        except setup_save.UnsupportedPlan as error:
+            raise ShipError(f"{error}; nothing was saved") from None
+    text, orders, defaults = template()
+    if expected is None:
+        project = operations.project_folder()
+    office_path = office_folder(project)
     office = ships.load(office_path) if expected is None and (office_path / "ship.toml").exists() else None
     if office is not None and office.kind != "office":
         raise ShipError(f"{office_path} is not an office; resolve it before qd setup")
@@ -856,7 +869,6 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
     show_programs(conversation, available)
     preview = (initialize_office and getattr(args, "answers", None)
                and not any(field in conversation.answers for field in ("accept", "check", "start")))
-    plan = None
     while True:
         proposal = setup_proposal.build(conversation, operations, text, orders, defaults, available,
                                         include_desk=office is None, project_office=office)
@@ -871,23 +883,38 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
             conversation.say(note)
         if expected is not None or preview:
             try:
-                plan = prepare_save(project, proposal, conversation.answers)
+                plan = prepare_save(Path(os.path.abspath(project)), proposal, conversation.answers)
             except setup_save.UnsupportedPlan as error:
                 if expected is not None:
                     raise ShipError(f"{error}; nothing was saved") from None
-            if plan is not None:
+            else:
                 # Use the same rendering and missing-accept diagnostic as the ordinary review.
                 for line in setup_proposal.render_summary(data):
                     conversation.say(line)
                 code = plan.code(data, notes)
+                save = setup_save.Save(plan)
                 if expected != code:
                     conversation.say(f"Proposal code: {code}")
                     conversation.say("Show the full proposal and get approval separately. The code only detects changes.")
-                    setup_save.check_output()
+                    try:
+                        setup_save.check_output()
+                    except setup_save.SaveRefused as error:
+                        raise ShipError(f"{error}; nothing was saved") from None
                     if expected is None:
                         conversation.missing("accept")
                     raise ShipError("setup proposal changed; nothing was saved. Show the full new proposal and ask again")
-                break
+
+                def send_result(lines):
+                    from . import cli, output
+                    result = (output.Reading({**data, "result": lines}, lambda reading: reading["result"])
+                              if args.json else lines)
+                    return cli.emit(args, result, completed_act=True)
+
+                failure = save.run(lambda: git_identity(project), send_result)
+                if failure is not None:
+                    args.exit_code = 2
+                    setup_save.write_failure(failure)
+                return None
         accepted = conversation.review(lambda: setup_proposal.render_summary(data))
         if accepted is not None:
             break
@@ -897,10 +924,6 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
             from .output import Reading
             return Reading({**data, "result": office_lines + lines}, lambda reading: reading["result"])
         return lines
-    if plan is not None:
-        identity = git_identity(project)
-        setup_save.check_output()
-        return finish(setup_save.Save(plan).run(identity))
     if not accepted:
         return finish(["Setup stopped before acceptance; no ship changes were written."])
     root = disposable_root(operations.project_folder(), conversation.answers.get("disposable") == "yes",
