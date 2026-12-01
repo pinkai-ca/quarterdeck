@@ -406,3 +406,27 @@ def test_a_kill_after_done_leaves_nothing_for_the_next_service(ship, tmux, monke
     assert case.uses()[0]['phase'] == 'done' and not relaunch_intent.path(ship.runtime, 'worker-1').exists()
     before = snapshot(case)
     assert next_service(case) == [] and snapshot(case) == before and shown_lines(case, 'worker-1') == []
+
+
+def test_a_deliberate_failure_after_the_service_start_point_leaves_nothing(drydock, tmux, monkeypatch, request):
+    """Runs only when named exactly on the command line, for one checked run; skipped in every other run. It does what
+    the explicit-act table does with qd up, with the stub, and then fails on purpose, after the point where qd up used
+    to start a real service. It prints its own records first: the start the stub recorded, whether a service runs for
+    its ship, and its private tmux server's socket, which the tmux fixture closes after this failure."""
+    import argparse
+    import json as json_
+    from quarterdeck import ship as shipmod, servicectl
+    if not any(request.node.name in str(arg) for arg in request.config.args):
+        pytest.skip('a deliberate failure: runs only when named exactly')
+    ship = shipmod.load(drydock)
+    started = no_service_process(monkeypatch, ship)
+    monkeypatch.setenv('QD_TMUX_SOCKET', tmux.socket)
+    monkeypatch.delenv('QD_SEAT', raising=False)
+    monkeypatch.setenv('QD_SHIP', str(ship.folder))
+    monkeypatch.setattr(cli, 'seat_of', lambda found, name, **_: seatmod.Seat(found, found.seat(name), tmux))
+    proof = cli.cmd_up(argparse.Namespace(ship=str(ship.folder), seat='worker-1', fresh=False, pool=None))
+    records = dict(start_recorded=started, service_alive=servicectl.alive(ship.runtime), socket=tmux.socket,
+                   ship=str(ship.folder), up=seatmod.Seat(ship, ship.seat('worker-1'), tmux).is_up, proof=proof)
+    print('[deliberate] ' + json_.dumps(records, default=str))
+    assert started == [str(ship.folder)] and records['service_alive'] is False and records['up'] is True
+    pytest.fail('deliberate failure, after the point where the old test started its service')
