@@ -582,6 +582,12 @@ class Seat:
         not show it walled; with no choice that has room, the saved choice stays, or the first declared one. A
         choice whose key is missing or refused is never taken while another is not shown walled, a saved one included
         (keyfile); left alone, its launch is refused and says why.
+
+        A key listed after a subscription is a fallback (``quota.fallback_keys``), and at a wall (``current_walled``)
+        every key is: it is taken only once every subscription the seat lists is proved spent for it (``quota.key_wait``).
+        While it waits, an ordinary launch keeps a saved subscription not proved spent; a saved subscription proved spent,
+        a saved key no one chose for this launch, or a saved choice no longer declared gives way to the first subscription
+        not proved spent, its room not proved. A list without such a key launches exactly as before.
         """
         pools = self.spec.pools
         current = self.pool.name
@@ -589,18 +595,31 @@ class Seat:
         if (explicit := self._explicit_launch_pool()) is not None:
             return explicit, 'chosen for this launch by qd set'
         from . import ledger, quota
+        # A key listed after a subscription is a fallback: it is taken only once every subscription the seat lists is
+        # proved spent for it, read afresh (quota.key_wait). A saved fallback key no person chose for this launch is no
+        # choice of this launch. A key listed before every subscription is the seat's own first choice, as before.
+        gated = set(quota.fallback_keys(self))
+        saved_counts = saved not in gated
         book = ledger.Ledger.reading(self.ship.runtime / 'ledger.sqlite')
-        unknown = []
-        keys = []
+        unknown, fallbacks, waits = [], [], None
         try:
+            if current_walled:
+                # A move off a wall is a move at a limit: the one decision of every such move (quota.destination),
+                # later choices then earlier ones, every subscription before a key, the seat's own read afresh.
+                if book is None:
+                    return current, 'no ledger shows another choice with room; it stays'
+                chosen, waits = quota.destination(book, self, lambda name: quota.cached_open(self.ship, book, name, self))
+                if chosen is None:
+                    return current, 'no other choice is known to have room; it stays' + (f'; {waits}' if waits else '')
+                if quota.by_key(self.ship.pool(chosen)):
+                    return chosen, 'its key: every subscription it lists is proved spent'
+                return chosen, f'the next choice with room after its walled {current}'
             for name in pools:
                 if not keyfile.usable(self.ship.pool(name)):
                     continue  # never a launch's choice, saved or not: its launch would be refused
-                if current_walled and quota.by_key(self.ship.pool(name)) and name != current:
-                    keys.append(name)  # a move off a wall: every subscription before a key, as at every limit
+                if name in gated:
+                    fallbacks.append(name)
                     continue
-                if current_walled and name == current:
-                    continue  # the running seat proved this wall before choosing the relaunch destination
                 if name == saved:
                     if book is None or not book.walled(name, self.ship, scope=quota.model_scope(self, name)):
                         return name, 'its saved choice'
@@ -609,28 +628,71 @@ class Seat:
                     return name, f'the first declared choice with room, before its saved {saved}'
                 if book is None or not book.walled(name, self.ship, scope=quota.model_scope(self, name)):
                     unknown.append(name)  # not shown walled, and its room not known either
-            if keys and not unknown and saved in pools:
-                waits = 'no ledger proves its subscriptions spent' if book is None else quota.key_wait(book, self)
+            if fallbacks:
+                waits = ('no ledger proves its subscriptions spent' if book is None
+                         else quota.key_wait(book, self, running=False))
+                if waits is None and (key := next((name for name in fallbacks
+                                                   if quota.cached_open(self.ship, book, name, self)), None)):
+                    return key, 'its key: every subscription it lists is proved spent'
                 if waits is not None:
-                    return current, f'{waits}; its saved choice stays'
-                if (key := next((name for name in keys if quota.cached_open(self.ship, book, name, self)), None)):
-                    return key, 'its key: every subscription it names is proved spent'
+                    # An ordinary launch whose fallback key must wait. A saved subscription not proved spent stays, as
+                    # before. One proved spent, a saved key no one chose for this launch, or a saved choice no longer
+                    # declared gives way to the first subscription not proved spent, in list order: its room is not
+                    # proved either, and no key is used to find out.
+                    subscriptions = quota.subscriptions(self)
+                    if not saved_counts:
+                        given = f'its saved key {saved} is a fallback no one chose for this launch'
+                    elif saved not in pools:
+                        given = f'its saved {saved} is no longer declared'
+                    elif saved in subscriptions and book is not None and quota.proved_spent(book, saved, self):
+                        given = f'its saved {saved} is proved spent'
+                    else:
+                        given = None
+                    pick = next((name for name in subscriptions if name != saved
+                                 and (book is None or not quota.proved_spent(book, name, self))), None)
+                    if given is not None and pick is not None:
+                        return pick, (f'{given}; {pick} is the first subscription not proved spent, its room not '
+                                      f'proved; {waits}')
         finally:
             if book is not None:
                 book.close()
+        waiting = f'; {waits}' if waits else ''
         if saved not in pools:
             # The ship file is the Admiral's order: a saved choice it no longer declares gives way even where no
             # declared choice's room is known, to the first one not shown walled, else to the first declared.
             if unknown:
                 return unknown[0], (f'its saved {saved} is no longer declared; the first declared choice not shown '
-                                    f'walled, its room unknown')
-            return pools[0], f'its saved {saved} is no longer declared and every declared choice is walled'
-        if unknown and not keyfile.usable(self.ship.pool(saved)):
-            return unknown[0], (f'the key of its saved {saved} is missing or refused; the first declared choice not '
-                                'shown walled, its room unknown')
+                                    f'walled, its room unknown{waiting}')
+            if (first := next((name for name in pools if name not in gated), None)) is not None:
+                return first, f'its saved {saved} is no longer declared and every declared choice is walled{waiting}'
+            raise ShipError(f'{self.name}: not launched: its saved {saved} is no longer declared{waiting}')
+        if unknown and (not keyfile.usable(self.ship.pool(saved)) or not saved_counts):
+            if saved_counts:
+                return unknown[0], (f'the key of its saved {saved} is missing or refused; the first declared choice not '
+                                    f'shown walled, its room unknown{waiting}')
+            return unknown[0], (f'its saved key {saved} is a fallback no one chose for this launch; the first declared '
+                                f'choice not shown walled, its room not proved{waiting}')
         if unknown:
-            return current, f"saved choice retained; room unknown on {', '.join(unknown)}"
-        return current, 'every declared choice is walled; its saved choice stays'
+            return current, f"saved choice retained; room unknown on {', '.join(unknown)}{waiting}"
+        if not saved_counts and waits is not None:
+            raise ShipError(f'{self.name}: not launched: {waits}; no subscription it lists is shown to have room')
+        return current, f'every declared choice is walled; its saved choice stays{waiting}'
+
+    def _key_admission(self, target: str, *, running: bool) -> str | None:
+        """Why a key is not yet this seat's to take, read afresh from the ledger; None for a subscription, or a key with
+        room of its own that every subscription the seat lists is proved spent for (quota.key_wait)."""
+        from . import ledger, quota
+        if not quota.by_key(self.ship.pool(target)):
+            return None
+        book = ledger.Ledger.reading(self.ship.runtime / 'ledger.sqlite')
+        if book is None:
+            return 'no ledger proves its subscriptions spent'
+        try:
+            if not quota.cached_open(self.ship, book, target, self):
+                return f'its key {target} has no room: missing, refused or past its budget'
+            return quota.key_wait(book, self, running=running)
+        finally:
+            book.close()
 
     def failover_to(self, pool: str, *, ready=None) -> str | None:
         """Preserve the source before selecting another program or paying pool."""
@@ -1122,6 +1184,9 @@ class Seat:
                     if resume and (require_resume_target or prior_launch is not None) else None)
         if resume and prepared is None:
             prepared = self._resume_target(self.ship.pool(target))
+        if (pool is None and target != explicit and target in _fallback_keys(self)
+                and (waits := self._key_admission(target, running=False))):
+            raise ShipError(f'{self.name}: not launched on its key {target}: {waits}')  # read again at the last moment
         relaunch_intent.record_destination(self, resume, pool=target, harness=selected.harness, target=prepared)
         if target == current and pool is None and why == 'its saved choice':
             (self.trusted / EXPLICIT).unlink(missing_ok=True)
@@ -2091,6 +2156,8 @@ class Seat:
         with self._lifecycle(resting_clear=True):
             if explicit and self.withdrawn_pool is not None:
                 pool, _ = self.launch_choice()
+                if pool in _fallback_keys(self) and (waits := self._key_admission(pool, running=False)):
+                    raise ShipError(f'{self.name}: not started fresh on its key {pool}: {waits}')  # read again last
                 proof = self._fresh_on_pool(pool)
             else:
                 proof = self._fresh()
@@ -2233,6 +2300,8 @@ class Seat:
         same_program = selected.harness == self.spec.harness
         resume = resume and same_program and self.resumable()
         prepared = self._require_resume(selected, pool=target) if resume else None
+        if self._key_admission(target, running=True) is not None:
+            return None  # read again before the source is retired: the key waits, and the seat relaunches where it is
         from . import relaunch_intent
         relaunch_intent.record_destination(self, resume, pool=target, harness=selected.harness, target=prepared)
         stopped = self._relaunch_down()
@@ -2246,6 +2315,11 @@ class Seat:
             post.Store(self.ship.runtime).new('report', post.SHIP, self.name,
                                               f'Moved to pool {target} from {came_from} and {resume_target.NEW_CONVERSATION}.')
         return (stopped + f"\n{self.name}: relaunched on {target}, not on its walled {came_from} ({why})\n" + proof)
+
+
+def _fallback_keys(seat) -> list[str]:
+    from . import quota
+    return quota.fallback_keys(seat)
 
 
 _CHECK_CLEANUP_NOTICES: ContextVar[list[str] | None] = ContextVar('check_cleanup_notices', default=None)

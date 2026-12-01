@@ -47,37 +47,50 @@ def candidate_pools(seat) -> tuple[str, ...]:
     return tuple(name for name in ordered if name not in keys) + tuple(keys)
 
 
-def proved_spent(book, name: str, seat, now: datetime | None = None) -> bool:
-    """Whether a subscription is proved spent for this seat's model, by the readings that decide a limit today, under
-    its model scope: a current, complete reading of a window used in full and not yet reset, or the provider's refusal
-    at a limit. A subscription that is open, unread, resting, or known only by a stale or reset reading is not."""
+def proved_spent(book, name: str, seat, now: datetime | None = None, *, running: bool = False) -> bool:
+    """Whether a subscription is proved spent for this seat's model, by the readings that decide a limit today, read
+    afresh: a current, complete reading of a window used in full and not yet reset, or the provider's refusal at a
+    limit that applies to it. A subscription that is open, unread, resting, or known only by a stale or reset reading
+    is not. ``running``: the seat runs on it now, so the scope is its running model, and a refusal its own launch saw
+    without placing it counts too, as current_walled reads it; otherwise its declared model for that pool."""
     from .usage_cache import parse
     now = now or datetime.now().astimezone()
-    scope = model_scope(seat, name)
+    scope = (model_scope(seat, name, running=True, read_only=True, declared_fallback=True) if running
+             else model_scope(seat, name))
     for reading in book.usage.rows(name):
         resets = parse(reading.resets_at)
         if (window_applies(scope, reading.pool, reading.group) is True and reading.blocks and reading.complete
                 and reading.used >= 1.0 and resets is not None and resets > now and reading.current(now)):
             return True
+    if running:
+        return book.quota.blocked(seat.name, name, scope=scope) is not None
     return bool(book.quota.walls(now, scope=scope, pool=name, ship=seat.ship))
 
 
-def key_wait(book, seat, *, source_walled: bool = True, now: datetime | None = None) -> str | None:
-    """None when a key the seat names may be taken: every subscription it names is proved spent for it. Otherwise
-    why its key waits, for the status line. ``source_walled``: the seat's own pool is the wall that moves it, decided
-    as today (current_walled), and is not read again."""
-    for name in seat.spec.pools:
-        if getattr(_declared(seat, name), 'kind', None) != 'subscription':
-            continue
-        if source_walled and name == seat.pool.name:
-            continue
-        if not proved_spent(book, name, seat, now):
+def subscriptions(seat) -> list[str]:
+    return [name for name in seat.spec.pools if getattr(_declared(seat, name), 'kind', None) == 'subscription']
+
+
+def fallback_keys(seat) -> list[str]:
+    """The keys a seat lists after a subscription: fallbacks. A key listed before every subscription is the seat's
+    own first choice, and a launch takes it as before."""
+    names = list(seat.spec.pools)
+    first = next((index for index, name in enumerate(names) if name in subscriptions(seat)), len(names))
+    return [name for name in names[first:] if by_key(_declared(seat, name))]
+
+
+def key_wait(book, seat, *, running: bool = True, now: datetime | None = None) -> str | None:
+    """None when a key the seat names may be taken: every subscription it names is proved spent for it, the one it
+    runs on included, each read afresh at the moment of asking. Otherwise why its key waits, for the status line.
+    ``running``: the seat is up, so its own subscription is read under its running model; a seat that is down has
+    every subscription read under its declared model, its saved one included, since nothing proved a limit there."""
+    for name in subscriptions(seat):
+        if not proved_spent(book, name, seat, now, running=running and name == seat.pool.name):
             return f'its key waits until {name} is proved spent'
     return None
 
 
-def destination(book, seat, is_open, *, source_walled: bool = True,
-                now: datetime | None = None) -> tuple[str | None, str | None]:
+def destination(book, seat, is_open, *, now: datetime | None = None) -> tuple[str | None, str | None]:
     """The pool an automatic move at a limit takes, and why a key it names waits; the one decision every automatic
     route reads (the move at a limit, the resting move's admission, the status's preview). ``is_open(name)`` is the
     route's own room reading. Every subscription and other pool comes first, in candidate order; a key only when
@@ -89,7 +102,7 @@ def destination(book, seat, is_open, *, source_walled: bool = True,
             return name, None
     if not keys:
         return None, None
-    if (why := key_wait(book, seat, source_walled=source_walled, now=now)) is not None:
+    if (why := key_wait(book, seat, now=now)) is not None:
         return None, why
     return next((name for name in keys if is_open(name)), None), None
 

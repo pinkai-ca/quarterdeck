@@ -562,9 +562,17 @@ def _finish(service) -> None:
                     _write(runtime, {**data, 'phase': FAILED, 'error': reason})
                     service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='refused', reason=reason)
                     continue
+                if (rechosen := _key_rechosen(service, seat, data, destination)) is not None:
+                    if isinstance(rechosen, str):
+                        _write(runtime, {**data, 'phase': FAILED, 'error': rechosen[:200]})
+                        service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='refused',
+                                    reason=rechosen[:200])
+                        continue  # left as it is and named: a person decides, and nothing loops
+                    destination, kept = rechosen, destination
+                    data['destination'] = destination
                 left_by = data['owner']['pid']
                 data.update(phase=FINISHING, finisher=own, finishing_at=_now())
-                _write(runtime, data)  # before the up: a finish cut short is never tried twice
+                _write(runtime, data)  # before the up: a finish cut short is never tried twice, nor its old key
                 service.log('relaunch', seat=seat.name, kind=data['kind'], phase='finish-begin', left_by=left_by)
                 try:
                     saved = data.get('target')
@@ -574,6 +582,12 @@ def _finish(service) -> None:
                         target = seat._require_resume(expected=expected) if resume else None
                         proof = seat._up(resume=resume, target=target)
                     else:
+                        if data['kind'] != 'select' and (waits := _key_waits(seat, destination['pool'])):
+                            raise ShipError(f"its recorded key {destination['pool']} is not replayed: {waits}")
+                        if (rechosen is not None and data['resume']
+                                and _same_program(seat, destination['harness']) != destination['pool']):
+                            raise ShipError(left_down(kept['pool'], 'its readings changed before the start',
+                                                      destination['harness']))
                         selected = destination['pool'] if data['kind'] == 'select' else None
                         with selecting_pool(seat, selected):
                             proof = seat._up_on_recorded_pool(**destination, resume=data['resume'], expected=expected)
@@ -581,6 +595,9 @@ def _finish(service) -> None:
                         service.store.new('report', 'ship', seat.name,
                                           f"Moved to pool {destination['pool']} and {resume_target.NEW_CONVERSATION}.")
                 except Exception as error:
+                    if rechosen is not None and data['resume'] and isinstance(error, resume_target.Unproved):
+                        error = left_down(kept['pool'], f'its conversation is not proved on {destination["pool"]}',
+                                          destination['harness'])
                     data.update(phase=FAILED, error=str(error)[:200])
                     _write(runtime, data)
                     service.log('relaunch', seat=seat.name, kind=data['kind'], phase='finish-failed',
@@ -591,6 +608,65 @@ def _finish(service) -> None:
                             proof=proof)
         except lifecycle.Busy:
             continue  # another owns the seat's transition: the next pass looks again
+
+
+def _key_waits(seat, pool: str) -> str | None:
+    """Why a recorded key may not be launched now: the shared key rule, every subscription read afresh for the model
+    that would be used. The seat is down, so none is assumed spent."""
+    from . import quota
+    if not quota.by_key(seat.ship.pools.get(pool)):
+        return None
+    return seat._key_admission(pool, running=False)
+
+
+def _key_rechosen(service, seat, data, destination):
+    """None: replay the recorded destination as it is. A dict: the destination chosen again by the launch order,
+    because the recorded key may not be launched now. A str: why nothing may launch, the seat left as it is.
+
+    Only a person's choice ('select', which only Service.select records, for qd set) is replayed without the rule.
+    """
+    if destination is None or data['kind'] == 'select' or not (waits := _key_waits(seat, destination['pool'])):
+        return None
+    key, harness = destination['pool'], destination['harness']
+    if data['resume']:
+        # A resumed move continues its conversation or nothing: only a subscription running the same program.
+        if (pool := _same_program(seat, harness)) is None:
+            return left_down(key, waits, harness)
+        why = f'the first subscription running {harness} not proved spent, so its conversation continues'
+    else:
+        try:
+            pool, why = seat.launch_choice()  # a recorded fresh start stays a fresh start, with its carry
+        except (ShipError, OSError) as error:
+            return f'its recorded key {key} is not replayed ({waits}), and no other choice may launch: {error}'
+        harness = seat.declaration.for_pool(pool).harness
+    service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='rechosen', key=key, pool=pool,
+                reason=f'{waits}; {why}'[:200])
+    return {'pool': pool, 'harness': harness}
+
+
+def left_down(key: str, waits: str, harness: str) -> str:
+    return (f'its recorded key {key} is not replayed ({waits}); no subscription running {harness} may continue its '
+            'conversation, and no new one is started in its place')
+
+
+def _same_program(seat, harness: str) -> str | None:
+    """The subscription a resumed move takes in place of its recorded key, by the launch's reading rules (ii) among
+    the subscriptions running that program: the first with room, else the saved one while not proved spent, else the
+    first not proved spent. None: none may launch."""
+    from . import keyfile, ledger, quota
+    same = [name for name in quota.subscriptions(seat) if seat.declaration.for_pool(name).harness == harness
+            and keyfile.usable(seat.ship.pool(name))]
+    book = ledger.Ledger.reading(seat.ship.runtime / 'ledger.sqlite')
+    try:
+        if book is None:
+            return seat._saved_name() if seat._saved_name() in same else next(iter(same), None)
+        unspent = [name for name in same if not quota.proved_spent(book, name, seat)]
+        saved = seat._saved_name()
+        return next((name for name in same if quota.cached_open(seat.ship, book, name, seat)),
+                    saved if saved in unspent else next(iter(unspent), None))
+    finally:
+        if book is not None:
+            book.close()
 
 
 def _clock(stamp) -> str:

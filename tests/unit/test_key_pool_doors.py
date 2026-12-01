@@ -67,10 +67,12 @@ def test_with_only_an_unreadable_key_left_the_seat_is_held_and_the_line_says_so(
     assert facts.held == ['worker'] and 'worker held at limit' in facts.line()
 
 
-def test_a_down_seat_chooses_a_key_pool_whose_key_is_there(running, key_file):
+def test_a_down_seat_chooses_a_key_pool_whose_key_is_there_once_its_subscriptions_are_spent(running, key_file):
     r = running
     key_file.write(paid=KEY)
     keyed(r, 'second')  # the fixture's first choice is spent
+    assert r.seat.launch_choice()[0] == 'third', 'a subscription with room before the key listed after one'
+    usage(r.svc, 'third', 1.0)
     assert r.seat.launch_choice()[0] == 'second'
 
 
