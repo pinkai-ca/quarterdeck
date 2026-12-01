@@ -317,9 +317,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = verb('cancel', cmd_cancel, 'cancel one request that the service has not yet taken, by its complete id')
     p.add_argument('request', metavar='REQUEST', help='the complete request id')
     p = verb("refresh", cmd_refresh, "start a seat fresh, through the service, on the handoff it posted for an exact "
-                                     "request (its declaration must set refresh = true)")
+                                     "request: qd refresh SEAT ORDER --why compactions|plan-spent (its declaration "
+                                     "must set refresh = true)")
     p.add_argument("seat")
     p.add_argument("order", nargs="?", help="the request posted to the seat with the subject the refresh rule fixes")
+    p.add_argument("--why", choices=("compactions", "plan-spent"),
+                   help="the reason given, required for a refresh: compactions (two or more) or plan-spent; it is the "
+                        "caller's word, not checked")
     p.add_argument("--request-text", action="store_true", help="print the request's fixed words for this seat")
     p = verb('fresh-ready', cmd_fresh_ready, 'attest a natural break with an open handoff, or cancel prepared readiness')
     p.add_argument('seat', nargs='?', help='default: this seat; outside-seat cancellation is supported')
@@ -715,13 +719,14 @@ def cmd_refresh(args: argparse.Namespace) -> str:
     seat = seat_of(ship, args.seat)
     if args.request_text:
         return f'subject: {handoff_refresh.SUBJECT}\n' + handoff_refresh.request_text(seat.session.human)
-    if not args.order:
-        raise ShipError(f'{seat.name}: qd refresh names the request: qd refresh {seat.name} ORDER; nothing was ended')
+    if not args.order or args.why is None:
+        raise ShipError(f'{seat.name}: qd refresh names the request and the reason given: qd refresh {seat.name} ORDER '
+                        '--why compactions|plan-spent; nothing was filed or ended')
     if not service.alive(ship.runtime):
         raise ShipError(f'{seat.name} was not started fresh. The service must decide, and it is not running. '
                         'Nothing was ended.')
     try:
-        answer = service.request(ship.runtime, 'refresh', seat=seat.name, order=args.order,
+        answer = service.request(ship.runtime, 'refresh', seat=seat.name, order=args.order, why=args.why,
                                  caller=os.environ.get('QD_SEAT') or None)
     except ShipError as error:
         if str(error).startswith('service down'):

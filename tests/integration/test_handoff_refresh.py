@@ -39,8 +39,8 @@ def ship(drydock, tmux, monkeypatch):
 class Case:
     """One seat with its request, handoff and report, and a stand-in record whose last turn covers the report."""
 
-    def __init__(self, ship, tmux, monkeypatch, name='worker-1', statement=None, **state):
-        self.ship, self.name = ship, name
+    def __init__(self, ship, tmux, monkeypatch, name='worker-1', statement=None, why='compactions', **state):
+        self.ship, self.name, self.why = ship, name, why
         self.seat = seatmod.Seat(ship, ship.seat(name), tmux)
         self.seat.up()
         wait_for(lambda: self.seat.is_working() is False)
@@ -69,7 +69,7 @@ class Case:
     def act(self, *, late=False, ahead=False):
         asked = post.now() - timedelta(seconds=30 if late else -30 if ahead else 0)
         self.service.request_metadata = {'created_at': asked.isoformat()}
-        return handoff_refresh.act(self.service, {'seat': self.name, 'order': self.order.id})
+        return handoff_refresh.act(self.service, {'seat': self.name, 'order': self.order.id, 'why': self.why})
 
     def now(self):
         return seatmod.Seat(self.ship, self.ship.seat(self.name), self.seat.tmux)
@@ -237,16 +237,16 @@ def test_a_start_that_fails_after_the_stop_says_its_state_and_is_never_retried(s
     assert use['phase'] == 'failed' and case.store.is_open(case.handoff) and 'qd up' not in said
     assert any('worker-1 fresh start on request' in line for line in handoff_refresh.status(ship, case_seat(ship, tmux)))
     case.service.request_metadata = {'created_at': post.now().isoformat()}
-    assert 'already used' in handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': case.order.id})
+    assert 'already used' in handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': case.order.id, 'why': 'compactions'})
     second = case.store.new('order', 'operator', 'worker-1', 'x', subject=handoff_refresh.SUBJECT)
     case.service.request_metadata = {'created_at': post.now().isoformat()}
-    assert 'failed or is unsettled' in handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': second.id})
+    assert 'failed or is unsettled' in handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': second.id, 'why': 'plan-spent'})
 
 
 def test_a_start_left_unsettled_by_a_crash_holds_every_later_act(ship, tmux, monkeypatch):
     case = Case(ship, tmux, monkeypatch)
     from quarterdeck import compaction
-    handoff_refresh._save(ship.runtime, dict(version=1, seat='worker-1', order='ord-older', handoff='ord-x',
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-older', handoff='ord-x',
                                              phase='starting', at=post.now().isoformat(),
                                              launch=compaction.key_for(case.seat.launched())))
     said = case.act()
@@ -257,7 +257,7 @@ def test_a_start_left_unsettled_by_a_crash_holds_every_later_act(ship, tmux, mon
 def test_the_cli_never_acts_directly_and_ends_nothing_with_the_service_down(ship, tmux, monkeypatch, capsys):
     case = Case(ship, tmux, monkeypatch)
     monkeypatch.setattr(svcmod, 'alive', lambda runtime: False)
-    assert cli.main(['refresh', 'worker-1', case.order.id]) == 2
+    assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == 2
     assert ('worker-1 was not started fresh. The service must decide, and it is not running. Nothing was ended.'
             in capsys.readouterr().err)
     assert case.now().launched().pid == case.pid and case.uses() == []
@@ -268,7 +268,7 @@ def test_the_cli_time_out_words_promise_nothing(ship, tmux, monkeypatch, capsys)
     monkeypatch.setattr(svcmod, 'alive', lambda runtime: True)
     monkeypatch.setattr(svcmod, 'request', lambda *a, **k: 'pending: the service has not answered within 8s '
                                                            '(request 120000-refresh-9); it applies when it can')
-    assert cli.main(['refresh', 'worker-1', case.order.id]) == 3
+    assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == 3
     out = capsys.readouterr().out
     assert out.strip() == ('qd stopped waiting for the service to decide about worker-1 (request 120000-refresh-9), so '
                            'the result is unknown. The service may have started it fresh or refused it. Check its '
@@ -308,10 +308,10 @@ def test_a_second_caller_during_the_start_never_starts_it_again(ship, tmux, monk
 
 
 def test_an_unsettled_start_reads_as_unsettled_after_two_minutes(ship):
-    handoff_refresh._save(ship.runtime, dict(version=1, seat='worker-1', order='ord-a', handoff='ord-b',
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-a', handoff='ord-b',
                                              phase='starting', at=(post.now() - timedelta(minutes=5)).isoformat()))
     [line] = handoff_refresh.status(ship, lambda name: seatmod.Seat(ship, ship.seat(name), None))
-    assert line.startswith('worker-1 fresh start on handoff ord-b unsettled since ') and 'qd watch worker-1' in line
+    assert line.startswith('worker-1 fresh start on handoff ord-b (reason given: two or more compactions) unsettled since ') and 'qd watch worker-1' in line
 
 
 def case_seat(ship, tmux):
@@ -392,7 +392,7 @@ def test_an_unreadable_use_record_refuses_every_refresh(ship, tmux, monkeypatch)
 def test_a_failed_use_stops_holding_once_a_later_launch_is_up(ship, tmux, monkeypatch):
     from quarterdeck import compaction
     case = Case(ship, tmux, monkeypatch)
-    handoff_refresh._save(ship.runtime, dict(version=1, seat='worker-1', order='ord-old', handoff='ord-old-h',
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-old', handoff='ord-old-h',
                                              phase='failed', at=post.now().isoformat(),
                                              launch={'pane': '%0', 'pid': 1, 'at': 'an earlier launch'},
                                              state='synthetic'))
@@ -411,7 +411,7 @@ def test_only_a_proved_start_exits_zero(ship, tmux, monkeypatch, capsys, answer,
         'START', handoff_refresh.started_line('worker-1', case.order.id))
     monkeypatch.setattr(svcmod, 'alive', lambda runtime: True)
     monkeypatch.setattr(svcmod, 'request', lambda *a, **k: answer)
-    assert cli.main(['refresh', 'worker-1', case.order.id]) == code
+    assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == code
 
 
 @pytest.mark.parametrize('stage', ['first check', 'second check'])
@@ -455,7 +455,7 @@ def test_a_use_record_of_the_wrong_shape_is_unreadable_and_status_never_fails(sh
 @pytest.mark.parametrize('phase', ['done', 'refused', 'failed', 'starting'])
 def test_a_use_for_a_removed_seat_never_blocks_another_seat(ship, tmux, monkeypatch, phase):
     case = Case(ship, tmux, monkeypatch)
-    handoff_refresh._save(ship.runtime, dict(version=1, seat='retired-seat', order='ord-r', handoff='ord-rh',
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='retired-seat', order='ord-r', handoff='ord-rh',
                                              phase=phase, at=post.now().isoformat(), launch=None, state='synthetic'))
     lines = handoff_refresh.status(ship, case_seat(ship, tmux))
     assert bool([line for line in lines if 'retired-seat' in line]) == (phase in ('failed', 'starting'))
@@ -465,7 +465,7 @@ def test_a_use_for_a_removed_seat_never_blocks_another_seat(ship, tmux, monkeypa
 def test_a_seat_removed_and_added_again_is_held_until_its_records_settle_it(ship, tmux, monkeypatch):
     from quarterdeck import compaction
     case = Case(ship, tmux, monkeypatch)
-    handoff_refresh._save(ship.runtime, dict(version=1, seat='worker-1', order='ord-old', handoff='ord-oh',
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-old', handoff='ord-oh',
                                              phase='failed', at=post.now().isoformat(), state='synthetic',
                                              launch=compaction.key_for(case.seat.launched())))
     said = case.act()
@@ -474,7 +474,7 @@ def test_a_seat_removed_and_added_again_is_held_until_its_records_settle_it(ship
 
 def test_status_shows_the_local_time_and_survives_a_seat_that_cannot_be_built(ship, tmux, monkeypatch):
     at = post.now() - timedelta(minutes=5)
-    handoff_refresh._save(ship.runtime, dict(version=1, seat='worker-1', order='ord-a', handoff='ord-b',
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-a', handoff='ord-b',
                                              phase='starting', at=at.isoformat(), launch={'pane': '%0'}))
     def broken(name):
         raise OSError('synthetic: no seat')
@@ -543,3 +543,119 @@ def test_a_withheld_or_queued_delivery_does_not_hold_and_is_carried(ship, tmux, 
     case.service.attempts.close(case.service.attempts.open(message, 'worker-1', None, None, None), result)
     assert case.act().splitlines()[0] == handoff_refresh.started_line('worker-1', case.order.id)
     assert post.Attempts(ship.runtime).latest('worker-1').get(message.id) == 'launch'
+
+
+def through_the_service(case, monkeypatch, change=None):
+    """The CLI's request fields, as the service takes them up, to the real Service.answer."""
+    monkeypatch.setattr(svcmod, 'alive', lambda runtime: True)
+
+    def request(runtime, kind, **fields):
+        data = {'kind': kind, **fields}
+        if change:
+            change(data)
+        case.service.request_metadata = {'created_at': post.now().isoformat()}  # filed now, as the service reads it
+        return case.service.answer(data)
+    monkeypatch.setattr(svcmod, 'request', request)
+
+
+def claims_no_fact(text):
+    for words in ('two or more compactions', 'its plan is spent'):
+        assert text.count(words) == text.count(f'reason given: {words}'), text
+
+
+@pytest.mark.parametrize('why, words', [('compactions', 'reason given: two or more compactions'),
+                                        ('plan-spent', 'reason given: its plan is spent')])
+def test_each_reason_goes_from_the_cli_to_the_start_as_given(ship, tmux, monkeypatch, capsys, why, words):
+    case = Case(ship, tmux, monkeypatch)
+    through_the_service(case, monkeypatch)
+    lines = []
+    real = handoff_refresh._claimed
+
+    def seen(service, seat, store, desk, name, order_id, reason):  # the starting status line, during the act
+        if reason:
+            lines.extend(handoff_refresh.status(ship, case_seat(ship, tmux)))
+        return real(service, seat, store, desk, name, order_id, reason)
+    monkeypatch.setattr(handoff_refresh, '_claimed', seen)
+    real_fresh = seatmod.Seat._fresh
+
+    def fresh(self, *a, **k):
+        lines.extend(handoff_refresh.status(ship, case_seat(ship, tmux)))
+        return real_fresh(self, *a, **k)
+    monkeypatch.setattr(seatmod.Seat, '_fresh', fresh)
+    assert cli.main(['refresh', 'worker-1', case.order.id, '--why', why]) == 0
+    assert case.uses()[0]['why'] == why
+    notices = [m.body for m in post.Store(ship.runtime).all() if m.to == 'desk' and m.sender == post.SHIP]
+    assert any(words in body and 'starts fresh now' in body for body in notices), notices
+    assert any(words in body and 'started fresh' in body for body in notices), notices
+    assert any(words in line and 'starting fresh' in line for line in lines), lines
+    for text in [*notices, *lines, capsys.readouterr().out]:
+        claims_no_fact(text)
+
+
+@pytest.mark.parametrize('argv', [[], ['--why', 'tired'], ['--why', '']])
+def test_a_missing_or_unknown_reason_refuses_at_the_cli_before_anything_is_filed(ship, tmux, monkeypatch, argv):
+    case = Case(ship, tmux, monkeypatch)
+    filed = []
+    monkeypatch.setattr(svcmod, 'alive', lambda runtime: True)
+    monkeypatch.setattr(svcmod, 'request', lambda *a, **k: filed.append(k) or 'synthetic')
+    try:
+        code = cli.main(['refresh', 'worker-1', case.order.id, *argv])
+    except SystemExit as error:  # argparse refuses an unknown choice
+        code = error.code
+    assert code == 2 and filed == [] and case.uses() == [] and case.now().launched().pid == case.pid
+
+
+@pytest.mark.parametrize('change', ['dropped', 'unknown', 'empty', 'not a word'])
+def test_a_reason_lost_or_changed_on_the_way_refuses_at_the_service(ship, tmux, monkeypatch, capsys, change):
+    case = Case(ship, tmux, monkeypatch)
+    edit = {'dropped': lambda d: d.pop('why'), 'unknown': lambda d: d.update(why='tired'),
+            'empty': lambda d: d.update(why=''), 'not a word': lambda d: d.update(why=['compactions'])}[change]
+    through_the_service(case, monkeypatch, edit)
+    assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == 2
+    assert 'no reason given' in capsys.readouterr().out
+    assert case.uses() == [] and case.now().launched().pid == case.pid
+
+
+def test_an_old_caller_without_a_reason_is_refused_and_an_old_service_does_not_know_the_request(ship, tmux,
+                                                                                                monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    said = handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': case.order.id})  # a C3-era request
+    assert said.startswith('refused: ') and 'no reason given' in said
+    assert case.uses() == [] and case.now().launched().pid == case.pid
+    monkeypatch.setattr(svcmod, 'alive', lambda runtime: True)
+    monkeypatch.setattr(svcmod, 'request', lambda *a, **k: "unknown request 'refresh'")  # main's service today
+    assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == 2
+    assert case.uses() == [] and case.now().launched().pid == case.pid
+
+
+@pytest.mark.parametrize('form', ['missing', 'unknown'])
+def test_a_use_without_a_known_reason_is_unreadable(ship, tmux, monkeypatch, form):
+    case = Case(ship, tmux, monkeypatch)
+    use = dict(version=1, seat='worker-1', order='ord-a', handoff='ord-b', phase='done', at=post.now().isoformat(),
+               launch=None, why='compactions')
+    if form == 'missing':
+        use.pop('why')
+    else:
+        use['why'] = 'tired'
+    handoff_refresh._save(ship.runtime, use)
+    said = case.act()
+    assert said.startswith('refused: ') and 'cannot be read' in said and case.now().launched().pid == case.pid
+
+
+@pytest.mark.parametrize('why', ['compactions', 'plan-spent'])
+def test_a_refusal_a_failure_and_an_unsettled_start_each_say_the_reason_given(ship, tmux, monkeypatch, why):
+    from quarterdeck.ship import ShipError
+    words = handoff_refresh.REASONS[why]
+    refused = Case(ship, tmux, monkeypatch, why=why)
+    monkeypatch.setattr(handoff_refresh, 'check', lambda *a, own=None, **k: (None, 'synthetic hold') if own else
+                        (refused.handoff, None))
+    assert refused.act().startswith('refused: ')
+    notices = [m.body for m in post.Store(ship.runtime).all() if 'NOT started fresh' in m.body]
+    assert notices and all(words in body for body in notices)
+    monkeypatch.undo()
+    case = Case(ship, tmux, monkeypatch, name='desk', why=why)
+    monkeypatch.setattr(seatmod.Seat, '_up', lambda self, *a, **k: (_ for _ in ()).throw(ShipError('synthetic')))
+    assert case.act().startswith('failed: ')
+    failed = [line for line in handoff_refresh.status(ship, case_seat(ship, tmux)) if 'failed' in line]
+    assert failed and all(words in line for line in failed), failed
+    claims_no_fact('\n'.join(notices + failed))

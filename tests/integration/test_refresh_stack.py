@@ -186,3 +186,103 @@ def test_no_view_of_a_queued_refresh_request_offers_a_cancel_command(ship, tmux)
         assert refresh_lines and not any('cancel' in line for line in refresh_lines)
     import json
     assert 'qd restart' not in json.dumps(rows, default=str)
+
+
+def waits_a_moment(ship, name, *, holding=0.4):
+    """Take the seat's post admission as an ordinary caller while another holder keeps it for ``holding`` seconds;
+    the seconds it waited, or the Busy it met."""
+    from quarterdeck import ship_locks
+    ship_locks.prepare(admission_lock(ship, name))
+    descriptor = hold(ship, name)
+    threading.Timer(holding, os.close, (descriptor,)).start()
+    started = time.monotonic()
+    try:
+        with post.admission(ship.runtime, name):
+            return time.monotonic() - started
+    except ship_locks.Busy as error:
+        return error
+
+
+def test_the_limit_is_lifted_for_the_rest_of_the_act_once_its_post_was_owned(ship):
+    with post.ordinary_waits(), post.shared_limit(0.05):
+        with post.own_admission(ship.runtime, 'worker-1'):
+            time.sleep(0.1)  # the stop and the start spend the whole limit
+        waited = waits_a_moment(ship, 'worker-1')  # after the early release, inside the same act
+    assert isinstance(waited, float) and waited >= 0.3, waited
+
+
+def test_a_limit_never_owned_stays_and_refuses(ship):
+    from quarterdeck import ship_locks
+    with post.shared_limit(0.05):
+        time.sleep(0.1)
+        assert isinstance(waits_a_moment(ship, 'worker-1'), ship_locks.Busy)
+        assert isinstance(waits_a_moment(ship, 'desk'), ship_locks.Busy), 'every seat shares it'
+
+
+def test_the_lift_ends_with_its_act_even_on_an_error_and_never_reaches_another(ship):
+    from quarterdeck import ship_locks
+    with pytest.raises(RuntimeError):
+        with post.shared_limit(0.05):
+            with post.own_admission(ship.runtime, 'worker-1'):
+                raise RuntimeError('synthetic')
+    with post.shared_limit(0.05):  # a second act in a row starts afresh, its own limit in force
+        time.sleep(0.1)
+        assert isinstance(waits_a_moment(ship, 'worker-1'), ship_locks.Busy)
+    assert isinstance(waits_a_moment(ship, 'worker-1'), float), 'no act: the ordinary wait'
+
+
+def test_a_nested_act_lifts_only_itself(ship):
+    from quarterdeck import ship_locks
+    with post.shared_limit(0.05):
+        with post.shared_limit(0.05):
+            with post.own_admission(ship.runtime, 'worker-1'):
+                pass
+            time.sleep(0.1)
+            assert isinstance(waits_a_moment(ship, 'worker-1'), float), 'the inner act owned its post'
+        assert isinstance(waits_a_moment(ship, 'worker-1'), ship_locks.Busy), 'the outer act never did'
+
+
+def test_another_thread_keeps_its_own_waits(ship):
+    from quarterdeck import ship_locks
+    seen = []
+    with post.shared_limit(0.05):
+        time.sleep(0.1)
+        worker = threading.Thread(target=lambda: seen.append(waits_a_moment(ship, 'worker-1')))
+        worker.start()
+        worker.join()
+        assert isinstance(waits_a_moment(ship, 'desk'), ship_locks.Busy)
+    assert isinstance(seen[0], float)
+
+
+@pytest.mark.parametrize('start', ['started', 'failed'])
+def test_through_the_act_a_wait_after_the_early_release_gets_its_normal_wait(ship, tmux, monkeypatch, start):
+    from quarterdeck.ship import ShipError
+    case = Case(ship, tmux, monkeypatch)
+    monkeypatch.setattr(handoff_refresh, 'POST_LIMIT', 0.01)  # spent long before the launch is recorded
+    real, seen = seatmod.Seat._launch_recorded, []
+
+    def then_a_wait(self):
+        real(self)
+        seen.append(waits_a_moment(ship, 'worker-1'))
+        if start == 'failed':
+            raise ShipError('synthetic')
+    monkeypatch.setattr(seatmod.Seat, '_launch_recorded', then_a_wait)
+    said = case.act()
+    assert isinstance(seen[0], float) and seen[0] >= 0.3, seen
+    if start == 'started':
+        assert said.splitlines()[0] == handoff_refresh.started_line('worker-1', case.order.id)
+    else:
+        assert said.startswith('failed: '), said
+
+
+def test_the_notices_after_the_act_get_their_own_fresh_limit(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    real, seen = handoff_refresh._tell, []
+
+    def timed(store, desk, text):
+        seen.append(post._LIMIT.get())
+        return real(store, desk, text)
+    monkeypatch.setattr(handoff_refresh, '_tell', timed)
+    case.act()
+    assert seen and seen[-1] is not None and seen[-1]['lifted'] is False
+    assert seen[-1]['deadline'] - time.monotonic() > handoff_refresh.POST_LIMIT - 5, 'a fresh 30 s, not what was left'

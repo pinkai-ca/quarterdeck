@@ -21,7 +21,8 @@ from .ship import ShipError
 
 SUBJECT = 'Prepare your handoff for a fresh start'
 WAIT_SECONDS = 8.0  # a request the service takes up later than this is refused, never applied
-POST_LIMIT = 30.0  # every post wait before the stop together, across every seat (post.shared_limit)
+REASONS = {'compactions': 'reason given: two or more compactions', 'plan-spent': 'reason given: its plan is spent'}
+POST_LIMIT = 30.0  # one deadline from the act's start, its checks' time included, for every post wait before the stop
 LOSSES = ('input still waiting in its window (keyboard, phone or a published page), a draft in its box, its own '
           'unfinished background work and its inbox watch, and the thread of the old conversation')
 STATES = ('none open', 'finished')
@@ -99,7 +100,8 @@ def _shaped(data) -> bool:
         datetime.fromisoformat(data['at'])
         return (isinstance(data, dict) and data.get('version') == 1 and data.get('phase') in PHASES
                 and all(isinstance(data.get(key), str) and data[key] for key in ('seat', 'order', 'handoff'))
-                and isinstance(data.get('launch'), (dict, type(None))) and isinstance(data.get('state', ''), str))
+                and isinstance(data.get('launch'), (dict, type(None))) and isinstance(data.get('state', ''), str)
+                and isinstance(data.get('why'), str) and data['why'] in REASONS)
     except (KeyError, TypeError, ValueError):
         return False
 
@@ -146,13 +148,15 @@ def status(ship, seat_of) -> list[str]:
             if not held:
                 continue
             since = datetime.fromisoformat(data['at']).astimezone().strftime('%H:%M')
+            given = REASONS[data['why']]
             if data['phase'] == 'failed':
-                lines.append(f"{name} fresh start on request {data['order']} failed: {data.get('state', 'its state is unknown')}")
+                lines.append(f"{name} fresh start on request {data['order']} ({given}) failed: "
+                             f"{data.get('state', 'its state is unknown')}")
             elif post.now() - datetime.fromisoformat(data['at']) > timedelta(minutes=2):
-                lines.append(f"{name} fresh start on handoff {data['handoff']} unsettled since {since}: the service "
-                             f"stopped during it; read qd watch {name}")
+                lines.append(f"{name} fresh start on handoff {data['handoff']} ({given}) unsettled since {since}: the "
+                             f"service stopped during it; read qd watch {name}")
             else:
-                lines.append(f"{name} starting fresh on handoff {data['handoff']}; may lose {LOSSES}")
+                lines.append(f"{name} starting fresh on handoff {data['handoff']} ({given}); may lose {LOSSES}")
         except Exception:
             lines.append(f"a fresh start record {data.get('order')} cannot be shown; read it before any refresh")
     return lines
@@ -301,7 +305,7 @@ def check(service, seat, order_id, store, *, own=None):
     since = datetime.fromisoformat(launched.at)
     current = [one for one in attempts.all() if one.seat == seat.name and datetime.fromisoformat(one.at) >= since]
     if any(result not in SETTLED for result in attempts.latest(seat.name, attempts=current).values()):
-        return None, 'a delivery to it is in progress, queued or not confirmed'
+        return None, 'a delivery to it is in progress or not confirmed'
     if pending.active(seat):
         return None, 'a delivery to it is in progress'
     held = (recovery.held(seat) or (write_bound.path(service.runtime, seat.name).exists() and 'its write bound')
@@ -331,7 +335,10 @@ def started_line(name, order_id) -> str:
 def act(service, data) -> str:
     """The service's one fresh start for this request. 'refused:' means nothing was ended, 'failed:' that the start
     began and failed, 'unknown:' that its result could not be saved; a start begins with started_line()."""
-    name, order_id = data['seat'], data['order']
+    name, order_id, why = data['seat'], data['order'], data.get('why')
+    if not isinstance(why, str) or why not in REASONS:
+        return (f'refused: {name}: not started fresh on request {order_id}: it names no reason given, compactions or '
+                'plan-spent; nothing was ended')
     created = (getattr(service, 'request_metadata', None) or {}).get('created_at')
     try:
         age = (post.now() - datetime.fromisoformat(created)).total_seconds()
@@ -352,14 +359,15 @@ def act(service, data) -> str:
     with post.ordinary_waits(), post.shared_limit(POST_LIMIT):
         try:
             with seat._lifecycle(automatic=True):
-                return _claimed(service, seat, store, desk, name, order_id)
+                return _claimed(service, seat, store, desk, name, order_id, why)
         except lifecycle.Busy:
             return (f'refused: {name}: not started fresh on request {order_id}: another change of it is under way; '
                     'nothing was ended')
 
 
-def _claimed(service, seat, store, desk, name, order_id) -> str:
+def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
     """The act under its claim: every check, the one use, the notice, every check again, then the start."""
+    given = REASONS[reason]
     from . import compaction, relaunch_intent
     from .seat import TransitionBusy, process_alive
     try:
@@ -371,7 +379,7 @@ def _claimed(service, seat, store, desk, name, order_id) -> str:
     try:
         launch = compaction.key_for(seat.launched())
         use = dict(version=1, seat=name, order=order_id, handoff=handoff.id, phase='starting',
-                   at=post.now().isoformat(), launch=launch)
+                   at=post.now().isoformat(), launch=launch, why=reason)
         _save(service.runtime, use)  # one use, saved before the notice and the stop
     except Exception as error:
         return f'refused: {name}: not started fresh on request {order_id}: its use could not be saved ({error}); nothing was ended'
@@ -380,11 +388,11 @@ def _claimed(service, seat, store, desk, name, order_id) -> str:
         try:
             _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
         finally:
-            _tell(store, desk, f'{name} was NOT started fresh on request {order_id}: {why}. Nothing was ended.')
+            _tell(store, desk, f'{name} was NOT started fresh on request {order_id} ({given}): {why}. Nothing was ended.')
         return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
     try:
         store.new('report', post.SHIP, desk, f'{name} starts fresh now on request {order_id}, on its handoff '
-                  f'{handoff.id}. It may lose {LOSSES}.')
+                  f'{handoff.id} ({given}). It may lose {LOSSES}.')
     except Exception as error:
         _save(service.runtime, {**use, 'phase': 'refused', 'state': 'the notice could not be posted'})
         return f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended'
@@ -412,7 +420,7 @@ def _claimed(service, seat, store, desk, name, order_id) -> str:
             return not_started(f'its start was refused before the stop ({error})')
         state = _state(seat, store, handoff)
         with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
-            _tell(store, desk, f'{name}: its fresh start on request {order_id} failed: {error}. {state}')
+            _tell(store, desk, f'{name}: its fresh start on request {order_id} ({given}) failed: {error}. {state}')
         try:
             _save(service.runtime, {**use, 'phase': 'failed', 'state': state})
         except Exception:
@@ -427,7 +435,7 @@ def _claimed(service, seat, store, desk, name, order_id) -> str:
     except Exception:
         pass  # a later launch, now up, settles the use by the records
     with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
-        _tell(store, desk, f'{started_line(name, order_id)} {first}')
+        _tell(store, desk, f'{name} started fresh on request {order_id} ({given}). {first}')
     return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip()
 
 

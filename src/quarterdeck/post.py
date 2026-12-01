@@ -192,15 +192,17 @@ _ADMISSION_OWNERS: ContextVar[tuple] = ContextVar('admission_owners', default=()
 POST_WAIT = 90.0
 PASS_WAIT = 1.0  # a service pass waits at most this long in all for one seat's admission, then skips that seat
 _PASS: ContextVar[dict | None] = ContextVar('service_pass_admission', default=None)
-_LIMIT: ContextVar[float | None] = ContextVar('shared_admission_limit', default=None)
+_LIMIT: ContextVar[dict | None] = ContextVar('shared_admission_limit', default=None)
 
 
 @contextmanager
 def shared_limit(seconds: float):
-    """One limit for every post admission an act waits for, across every seat and explicit waits included, until the
-    act owns a seat's admission for its transition (own_admission, before its stop): from there that transition's
-    own waits stand, so the limit never takes away what its start needs."""
-    token = _LIMIT.set(time.monotonic() + seconds)
+    """One deadline, ``seconds`` from now, for every post admission an act waits for: across every seat, explicit
+    waits included, and counting the time the act spends on anything else, its checks too. Once the act owns a seat's
+    admission for its transition (own_admission, before its stop), the deadline is lifted for the rest of this act,
+    and the transition's own waits stand, even after it releases that admission. A deadline that runs out before
+    then stays. Each call is its own act: a nested or later one starts afresh and lifts only itself."""
+    token = _LIMIT.set({'deadline': time.monotonic() + seconds, 'lifted': False})
     try:
         yield
     finally:
@@ -241,8 +243,8 @@ def _bounded(seat: str, wait: float | None) -> tuple[float, dict | None]:
     else:
         seconds = max(0.0, PASS_WAIT - spent.get(seat, 0.0))
     limit = _LIMIT.get()
-    if limit is not None and not any(owner.active for owner in _ADMISSION_OWNERS.get()):
-        seconds = min(seconds, max(0.0, limit - time.monotonic()))
+    if limit is not None and not limit['lifted']:
+        seconds = min(seconds, max(0.0, limit['deadline'] - time.monotonic()))
     return seconds, spent
 
 
@@ -273,6 +275,8 @@ def admission_owner(runtime: Path, seat: str) -> AdmissionOwner | None:
 def own_admission(runtime: Path, seat: str, *, wait: float | None = None):
     """Take this seat's post admission for a whole transition, as its owner (AdmissionOwner)."""
     with _held(runtime, seat, wait) as descriptor:
+        if (limit := _LIMIT.get()) is not None:
+            limit['lifted'] = True  # the act owns its post for its transition: its own waits stand from here
         owner = AdmissionOwner(runtime, seat, descriptor)
         token = _ADMISSION_OWNERS.set(_ADMISSION_OWNERS.get() + (owner,))
         try:
