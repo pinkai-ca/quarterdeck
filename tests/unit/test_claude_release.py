@@ -15,6 +15,7 @@ import signal
 import stat
 import subprocess
 import sys
+from tempfile import mkdtemp
 import threading
 from types import SimpleNamespace
 
@@ -48,8 +49,7 @@ def test_publisher_trust_constants():
 @pytest.fixture(scope='module')
 def signer(tmp_path_factory):
     # Short, run-owned GnuPG paths also work where agent sockets have a short path limit.
-    home = tmp_path_factory.getbasetemp() / 'gpg-release'
-    home.mkdir(mode=0o700)
+    home = Path(mkdtemp(prefix='g-', dir=tmp_path_factory.getbasetemp()))
     env = releases._env(home)
 
     def gpg(*args, data=None):
@@ -147,6 +147,42 @@ def world(tmp_path, monkeypatch, signer):
                            folder=folder, ship=ship, clock=clock, advance=advance, net=net,
                            poll=poll, tomorrow=lambda: clock.now.replace(hour=16, minute=0, second=0) + releases.DAY,
                            state=lambda: releases._read_state(folder))
+
+
+@pytest.fixture
+def status_views(world, monkeypatch, capsys):
+    folder = world.runtime.parent
+    declaration = folder / 'ship.toml'
+    base = f"""[ship]
+name = "synthetic"
+release_sources = ["claude"]
+[programs.claude]
+path = "runtime/programs/{world.pin.path.name}"
+sha256 = "{world.pin.sha256}"
+"""
+    monkeypatch.delenv('QD_TMUX_SOCKET', raising=False)
+
+    def check(*, hold=None, notice=None, tended=False):
+        declaration.write_text(base.replace('[ship]\n', '[ship]\ntended_by = "synthetic-tender"\n') if tended else base)
+        argv = ['--ship', str(folder), 'status']
+        for options in ([], ['--line']):
+            assert cli.main([*argv, *options]) == 0
+            output = capsys.readouterr().out
+            if hold:
+                if options and hold not in output:
+                    assert output.count('1 release discovery hold') == 1
+                else:
+                    assert output.count(hold) == 1
+            elif notice:
+                assert output.count(notice) == 1
+            else:
+                assert all(word not in output for word in ('release discovery', 'release notice', 'publisher rollback'))
+            assert cli.main(['--json', *argv, *options]) == 0
+            data = json.loads(capsys.readouterr().out)
+            facts = data if options else data['facts']
+            assert facts['release_failures'] == ([hold] if hold else [])
+            assert facts['release_notices'] == ([notice] if notice else [])
+    return check
 
 
 def test_stages_verified_content_and_records_each_request(world):
@@ -259,7 +295,7 @@ def test_utc_cutoff_midnight_and_daylight_change(world):
         assert len(world.net.calls) == attempts
 
 
-def test_late_start_skips_old_dates_and_clock_rollback_keeps_the_latest_used_date(world):
+def test_late_start_skips_old_dates_and_clock_rollback_keeps_the_latest_used_date(world, status_views):
     world.net.set(LATEST, b'9.8.6')
     world.clock.now = datetime(2026, 12, 7, 20, tzinfo=UTC)
     assert world.poll() == datetime(2026, 12, 8, 16, tzinfo=UTC)
@@ -267,11 +303,11 @@ def test_late_start_skips_old_dates_and_clock_rollback_keeps_the_latest_used_dat
     world.clock.now = datetime(2026, 12, 5, 18, tzinfo=UTC)
     assert world.poll() == datetime(2026, 12, 8, 16, tzinfo=UTC)
     assert world.state().used_date == '2026-12-07'
-    (alert,), notices = releases.status(world.ship)
-    assert not notices and 'clock is before the saved date' in alert
+    status_views(hold='claude release discovery held (clock is before the saved date) · next look from 2026-12-08 16:00 UTC')
     world.clock.now = datetime(2026, 12, 7, 21, tzinfo=UTC)
     world.poll()
     assert len(world.net.calls) == 1
+    status_views()
     world.clock.now = datetime(2026, 12, 8, 16, tzinfo=UTC)
     world.poll()
     assert len(world.net.calls) == 2
@@ -397,7 +433,7 @@ def test_claim_failure_or_date_change_before_discovery_does_not_reach_source(wor
     assert not world.net.calls
 
 
-def test_missed_dates_show_one_alert_and_clear_after_the_next_look(world):
+def test_missed_dates_show_one_alert_and_clear_after_the_next_look(world, status_views):
     world.net.set(LATEST, b'9.8.6')
     world.poll()
     world.clock.now = datetime(2026, 12, 4, 23, 59, 59, tzinfo=UTC)
@@ -405,9 +441,9 @@ def test_missed_dates_show_one_alert_and_clear_after_the_next_look(world):
     world.clock.now += timedelta(seconds=1)
     (alert,), notices = releases.status(world.ship)
     assert not notices and alert == (
-        'claude release discovery: at active · used 2026-12-02 · '
-        'next 2026-12-05 16:00 UTC · no look recorded on two dates'
+        'claude release discovery held (no look recorded on two dates) · next look from 2026-12-05 16:00 UTC'
     )
+    status_views(hold=alert)
     assert releases.status(world.ship) == ([alert], [])
     assert len(world.net.calls) == 1
     world.ship.release_sources = ()
@@ -416,7 +452,43 @@ def test_missed_dates_show_one_alert_and_clear_after_the_next_look(world):
     world.clock.now += timedelta(hours=20)
     world.poll()
     assert not releases.status(world.ship)[0]
+    status_views()
     assert len(world.net.calls) == 2
+
+
+def test_no_state_activation_unchanged_and_a_tended_hold_in_status(world, status_views):
+    (world.folder / 'state.json').unlink()
+    (world.folder / 'poll.lock').unlink()
+    status_views()
+    assert not (world.folder / 'poll.lock').exists()
+    world.poll()
+    assert world.state().result == 'deferred'
+    status_views()
+    world.advance()
+    world.poll()
+    status_views()
+    world.advance()
+    world.net.set(LATEST, status=304)
+    world.poll()
+    assert world.state().result == 'unchanged'
+    status_views()
+    status_views(hold='claude release discovery held (this ship is tended)', tended=True)
+    status_views()
+
+
+@pytest.mark.parametrize('bad_path', ['folder', 'lock'])
+def test_unreadable_release_state_or_lock_shows_one_hold_until_fixed(world, status_views, bad_path):
+    target = world.folder if bad_path == 'folder' else world.folder / 'poll.lock'
+    before = target.stat().st_mode & 0o777
+    target.chmod(before | 0o020)
+    try:
+        expected = ('claude release discovery held (release state could not be read)' if bad_path == 'folder'
+                    else 'claude release discovery held (release poll lock could not be read) · next look from 2026-12-02 16:00 UTC')
+        status_views(hold=expected)
+    finally:
+        target.chmod(before)
+    status_views()
+    assert not world.net.calls
 
 
 def test_duplicate_manifest_reuses_inode_and_changed_digest_has_its_own_path(world):
@@ -445,38 +517,12 @@ def test_duplicate_manifest_reuses_inode_and_changed_digest_has_its_own_path(wor
     ('9.8.5', 'publisher-rollback', 'claude publisher rollback: latest 9.8.5, active 9.8.6'),
     ('9.8.6', 'at-active', None),
 ])
-def test_older_or_equal_release_in_status(world, latest, result, note, monkeypatch, capsys):
-    ship_folder = world.runtime.parent
-    (ship_folder / 'ship.toml').write_text(f"""[ship]
-name = "synthetic"
-release_sources = ["claude"]
-[programs.claude]
-path = "runtime/programs/{world.pin.path.name}"
-sha256 = "{world.pin.sha256}"
-""")
-    monkeypatch.delenv('QD_TMUX_SOCKET', raising=False)
-    status = ['--ship', str(ship_folder), 'status']
+def test_older_or_equal_release_in_status(world, latest, result, note, status_views):
     state_path = world.folder / 'state.json'
 
     def check_status(expected):
         before = state_path.read_bytes(), state_path.stat().st_ino, state_path.stat().st_mtime_ns
-        for options in ([], ['--line']):
-            assert cli.main([*status, *options]) == 0
-            output = capsys.readouterr().out
-            assert output.count('publisher rollback') == (1 if expected else 0)
-            if expected:
-                assert expected in output
-            assert 'release discovery hold' not in output
-        assert cli.main(['--json', *status, '--line']) == 0
-        facts = json.loads(capsys.readouterr().out)
-        assert facts['release_failures'] == []
-        notice, = facts['release_notices']
-        assert f'used {world.clock.now.date()}' in notice
-        assert f'next {world.tomorrow():%Y-%m-%d %H:%M} UTC' in notice
-        if expected:
-            assert expected in notice
-        else:
-            assert 'at active' in notice or 'at or below active' in notice
+        status_views(notice=expected)
         assert (state_path.read_bytes(), state_path.stat().st_ino, state_path.stat().st_mtime_ns) == before
 
     world.net.set(LATEST, latest.encode() + b'\n', ETag='"current"')
@@ -586,7 +632,7 @@ def test_invalid_release_never_publishes(world, signer, defect, reason):
         assert BINARY not in [url for url, _, _ in net.calls]
 
 
-def test_interrupted_transfer_leaves_no_public_file_and_recovers(world, monkeypatch):
+def test_interrupted_transfer_leaves_no_public_file_and_recovers(world, monkeypatch, status_views):
     original = releases.Fetch._get
 
     def interrupted(fetch, url, target, *args):
@@ -619,10 +665,12 @@ def test_interrupted_transfer_leaves_no_public_file_and_recovers(world, monkeypa
     assert world.poll() == world.tomorrow()
     assert not scratch.exists()
     assert world.state().result == 'held' and world.state().error == releases.Reason.INTERRUPTED
+    status_views(hold='claude release discovery held (release attempt interrupted) · next look from 2026-12-03 16:00 UTC')
     assert not world.net.calls
     world.advance()
     world.poll()
     assert world.state().result == 'staged'
+    status_views()
 
 
 def test_interruption_after_rename_reuses_verified_candidate(world, monkeypatch):
@@ -667,7 +715,7 @@ def test_missing_candidate_recovers_on_304(world):
     assert file.read_bytes() == ARTIFACT
 
 
-def test_failure_is_recorded_and_waits_for_the_next_day_across_restarts(world):
+def test_failure_is_recorded_and_waits_for_the_next_day_across_restarts(world, monkeypatch, status_views):
     original = world.net.replies[LATEST]
     world.net.set(LATEST, status=503)
     assert world.poll() == world.tomorrow()
@@ -676,15 +724,22 @@ def test_failure_is_recorded_and_waits_for_the_next_day_across_restarts(world):
     assert not notices
     assert releases.Reason.HTTP in alert
     assert alert in Facts('ok', 0, 0, 0, release_failures=[alert]).line()
+    status_views(hold='claude release discovery held (publisher request failed) · next look from 2026-12-03 16:00 UTC')
     world.clock.now += timedelta(hours=1)
     assert world.poll() == world.tomorrow()
     assert len(world.net.calls) == 1
     world.clock.now = world.tomorrow()
     world.net.replies[LATEST] = original
+    discover = releases._discover
+
+    def check_pending(*args):
+        assert world.state().result == 'attempting'
+        status_views(hold='claude release discovery held (publisher request failed) · next look from 2026-12-04 16:00 UTC')
+        return discover(*args)
+
+    monkeypatch.setattr(releases, '_discover', check_pending)
     assert world.poll() == world.tomorrow()
-    alerts, notices = releases.status(world.ship)
-    assert not alerts
-    assert 'staged' in notices[0]
+    status_views()
 
 
 def test_redirects_stay_on_allowed_https_origin(world):

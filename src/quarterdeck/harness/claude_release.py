@@ -600,9 +600,9 @@ def _claim_day(folder: Directory, state: State, now: datetime) -> State | None:
     """Consume today's batch under the poll lock before any source can run."""
     today, used = now.date(), _used_day(state.used_date)
     if used is None:
-        _write_state(folder, replace(state, used_date=today.isoformat(), result='deferred', error=None))
+        _write_state(folder, replace(state, used_date=today.isoformat(), result='deferred'))
     elif used < today and now >= _window(today):
-        claim = replace(state, used_date=today.isoformat(), result='attempting', error=None,
+        claim = replace(state, used_date=today.isoformat(), result='attempting',
                         failures=min(state.failures + 1, 6))
         _write_state(folder, claim)
         return claim
@@ -659,36 +659,41 @@ def status(ship) -> tuple[list[str], list[str]]:
         return [], []
     if getattr(ship, 'tended_by', None) is not None:
         return [f'{SOURCE} release discovery held (this ship is tended)'], []
+    reasons = []
     try:
         with _directory(ship.runtime) as root, _state_folder(root) as folder:
             state = _read_state(folder.path)
+            try:
+                os.close(_owned_file(folder.path / 'poll.lock', FILE_READ, 0o600))
+            except (Held, OSError) as error:
+                if not isinstance(error, FileNotFoundError) or state != State():
+                    reasons.append('release poll lock could not be read')
     except FileNotFoundError:
-        state = State()
+        return [], []
     except (Held, OSError):
-        return [f'{SOURCE} release discovery held ({Reason.STORAGE})'], []
+        return [f'{SOURCE} release discovery held (release state could not be read)'], []
     now = _clock()
     used = _used_day(state.used_date)
-    result = (state.result.replace('-', ' ') or 'result unknown') if used else 'date not recorded'
-    if state.result == 'deferred' and used:
-        result = 'date used without a look'
-    result = f'{SOURCE} release discovery: {result}'
-    if used and state.result in ('publisher-rollback', 'at-or-below-active') and state.version is not None:
+    if used is not None and now.date() < used:
+        reasons.append('clock is before the saved date')
+    elif used is not None and now.date() - used > 2 * DAY:
+        reasons.append('no look recorded on two dates')
+    if state.error:
+        reasons.append(state.error)
+    if reasons:
+        line = f'{SOURCE} release discovery held ({", ".join(reasons)})'
+        if used is not None:
+            line += f' · next look from {_next_window(now, used):%Y-%m-%d %H:%M} UTC'
+        return [line], []
+    if state.result in ('publisher-rollback', 'at-or-below-active') and state.version is not None:
         try:
             active = _active_version(ship.program_pins.get(SOURCE))
         except Held:
             pass
         else:
             if _version_parts(state.version) < _version_parts(active):
-                result = f'{SOURCE} publisher rollback: latest {state.version}, active {active}'
-    wake = _next_window(now, used)
-    line = f'{result} · used {used or "unknown"} · next {wake:%Y-%m-%d %H:%M} UTC'
-    if state.error:
-        line += f' · {state.error}'
-    if used is not None and now.date() < used:
-        return [f'{line} · clock is before the saved date'], []
-    if used is not None and now.date() - used > 2 * DAY:
-        return [f'{line} · no look recorded on two dates'], []
-    return ([line], []) if state.error else ([], [line])
+                return [], [f'{SOURCE} publisher rollback: latest {state.version}, active {active}']
+    return [], []
 
 
 class Schedule:
