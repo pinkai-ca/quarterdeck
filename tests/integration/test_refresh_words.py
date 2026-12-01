@@ -259,15 +259,14 @@ def test_an_unknown_result_says_its_state(ship, tmux, monkeypatch):
                     f'and that could not be saved, so its result is unknown. {DOWN} Its handoff is still open.')
 
 
-def test_an_unsettled_start_says_no_result_is_recorded(ship, tmux, monkeypatch):
+def test_a_start_cut_short_with_no_intent_shows_the_one_not_known_line(ship, tmux, monkeypatch):
+    from quarterdeck import relaunch_intent
     case = Case(ship, tmux, monkeypatch)
     at = (post.now() - timedelta(minutes=5))
     handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-a',
                                              handoff='ord-b', phase='starting', at=at.isoformat(), launch=None))
-    since = at.astimezone().strftime('%H:%M')
-    assert (f'worker-1 fresh start on handoff ord-b ({GIVEN}) unsettled since {since}: no result is recorded; the '
-            'service may have stopped during it; read qd watch worker-1 before any other step'
-            in handoff_refresh.status(ship, case_seat(ship, tmux)))
+    lines = [line for line in handoff_refresh.status(ship, case_seat(ship, tmux)) if 'worker-1' in line]
+    assert lines == [relaunch_intent.CUT_SHORT.format(seat='worker-1')], 'one line for the start, and no unsettled one'
 
 
 def test_a_record_that_cannot_be_shown_names_its_file_only_where_it_is(ship, tmux, monkeypatch):

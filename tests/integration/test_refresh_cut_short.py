@@ -60,7 +60,8 @@ POINTS = {
     'after the new launch is recorded': ((brief_change, 'mark', _before), 'later launch up', True, None),
     'after the start, before the intent goes': ((seatmod.Seat, '_fresh', _after), 'later launch up', True, None),
 }
-LINES = (RI.CUT_SHORT, RI.CUT_SHORT_RUNS, RI.CUT_SHORT_ENDED, RI.CUT_SHORT_MAYBE_NEW, RI.CUT_SHORT_NEW_DOWN)
+LINES = (RI.CUT_SHORT, RI.CUT_SHORT_RUNS, RI.CUT_SHORT_ENDED, RI.CUT_SHORT_ENDED_NO_PIN, RI.CUT_SHORT_MAYBE_NEW,
+         RI.CUT_SHORT_NEW_DOWN)
 
 
 def before_pin(case):
@@ -123,7 +124,7 @@ def test_a_cut_short_refresh_is_never_finished_and_never_called_forged(ship, tmu
     data = cut_short(case, monkeypatch, point)
     _, state, may_clear, expected = POINTS[point]
     if expected is RI.CUT_SHORT_ENDED and not before_pin(case):
-        expected = RI.CUT_SHORT_MAYBE_NEW  # this stand-in never pinned a record: nothing proves no new program
+        expected = RI.CUT_SHORT_ENDED_NO_PIN  # no pin: nothing to resume, and no 'opening' mark: no new window
     assert shown_lines(case, name) == [(expected or RI.CUT_SHORT_RUNS).format(seat=name)] if state != 'later launch up' \
         else shown_lines(case, name) == [], 'the one true line before the next service looks'
     before = snapshot(case)
@@ -240,7 +241,7 @@ def test_an_old_copy_reading_the_new_intent_refuses_it_and_starts_nothing(ship, 
     assert any('not an intent this service wrote' in line for line in status(case)), 'an old copy says so'
 
 
-def test_holds_the_ship_places_keep_it_and_only_a_persons_word_clears_it(ship, tmux, monkeypatch):
+def test_no_hold_and_no_command_clears_it_only_the_services_proof_does(ship, tmux, monkeypatch):
     case = Case(ship, tmux, monkeypatch)
     cut_short(case, monkeypatch, 'after the stop, before the record pin goes')
     for who in ('a relaunch refused while its program was ending', 'held: its old sandbox did not end',
@@ -248,7 +249,9 @@ def test_holds_the_ship_places_keep_it_and_only_a_persons_word_clears_it(ship, t
         assert relaunch_intent.clear(ship.runtime, 'worker-1', who) is False
     assert relaunch_intent.clear_all(ship, 'ship server recovery stopped', keep_server_choices=True) == []
     assert relaunch_intent.path(ship.runtime, 'worker-1').exists()
-    assert relaunch_intent.clear(ship.runtime, 'worker-1', 'qd down by sentry', by_person=True) is True
+    for who in ('qd down by sentry', 'qd fresh by sentry', 'qd stop by sentry', 'qd up'):
+        assert relaunch_intent.clear(ship.runtime, 'worker-1', who) is False, who
+    assert relaunch_intent.path(ship.runtime, 'worker-1').exists(), 'only the service\'s proof removes it'
 
 
 @pytest.fixture
@@ -328,14 +331,14 @@ ACTS = {'up': dict(seat='worker-1', fresh=False, pool=None), 'up --fresh': dict(
 TABLE = {
     ('after the stop, before the record pin goes', 'up'): ('new', 'kept'),  # the next service clears it: (b)
     ('after the stop, before the record pin goes', 'restart'): ('OLD', 'kept'),
-    ('after the stop, before the record pin goes', 'fresh'): ('new', 'cleared'),
-    ('after the stop, before the record pin goes', 'down'): ('down', 'cleared'),
+    ('after the stop, before the record pin goes', 'fresh'): ('new', 'kept'),
+    ('after the stop, before the record pin goes', 'down'): ('down', 'kept'),
     ('just after the new window opens', 'up'): ('second program', 'kept'),
     ('just after the new window opens', 'up --fresh'): ('second program', 'kept'),
     ('after the stop, before the record pin goes', 'up --fresh'): ('new', 'kept'),
     ('just after the new window opens', 'restart'): ('second program', 'kept'),
-    ('just after the new window opens', 'fresh'): ('second program', 'cleared'),
-    ('just after the new window opens', 'down'): ('down', 'cleared'),
+    ('just after the new window opens', 'fresh'): ('second program', 'kept'),
+    ('just after the new window opens', 'down'): ('down', 'kept'),
 }
 
 

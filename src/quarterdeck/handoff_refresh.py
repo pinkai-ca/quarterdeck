@@ -132,8 +132,25 @@ def _save(runtime, data):
     post_dir.replace_bytes(folder(runtime) / f"{data['order']}.json", (json.dumps(data) + '\n').encode())
 
 
+def _intent_state(runtime, name) -> str | None:
+    """A refresh's intent of this seat: 'under way' while its service runs its act, 'left' once that service has
+    ended (relaunch_intent.status then gives this start's one line), or None when none is on file."""
+    from . import relaunch_intent
+    if not relaunch_intent._refresh_intent(runtime, name):
+        return None
+    try:
+        data = relaunch_intent.read(runtime, relaunch_intent.path(runtime, name).name, {name})
+    except Exception:
+        return 'left'
+    if data['phase'] == relaunch_intent.RELAUNCHING and not relaunch_intent._gone(data['owner']):
+        return 'under way'
+    return 'left'
+
+
 def status(ship, seat_of) -> list[str]:
-    """The status line's words: a start under way, failed or unsettled, never any handoff content. Never raises."""
+    """The status line's words: a start under way, failed or cut short, never any handoff content. Never raises.
+    ONE line for each start: where a refresh's intent is on file, relaunch_intent.status gives it, and none here."""
+    from . import relaunch_intent
     lines = []
     for data in records(ship.runtime):
         try:
@@ -147,17 +164,22 @@ def status(ship, seat_of) -> list[str]:
                 held = name not in ship.seats or _open_use(data, seat_of(name))
             except Exception:
                 held = True
-            if not held:
+            intent = _intent_state(ship.runtime, name)
+            if not held or intent == 'left':
                 continue
-            since = datetime.fromisoformat(data['at']).astimezone().strftime('%H:%M')
             given = REASONS[data['why']]
-            if data['phase'] == 'failed':
-                lines.append(f"{name} fresh start on request {data['order']} ({given}) failed: "
-                             f"{data.get('state', 'its state is unknown')}")
+            if data['phase'] == 'starting' and intent == 'under way':
+                lines.append(f"{name} starting fresh on handoff {data['handoff']} ({given}); may lose {LOSSES}")
+            elif data['phase'] == 'failed':
+                try:  # its state now, not as it was when it failed
+                    store = post.Store(ship.runtime)
+                    state = _state(seat_of(name), store, store.get(data['handoff']))
+                except Exception:
+                    state = 'Its state cannot be read. Do not start it until its state has been checked.'
+                lines.append(f"{name} fresh start on request {data['order']} ({given}) failed: {state}")
             elif post.now() - datetime.fromisoformat(data['at']) > timedelta(minutes=2):
-                lines.append(f"{name} fresh start on handoff {data['handoff']} ({given}) unsettled since {since}: no "
-                             f"result is recorded; the service may have stopped during it; read qd watch {name} before "
-                             "any other step")
+                # Cut short, and no intent records how far: nothing proves whether its program was ended.
+                lines.append(relaunch_intent.CUT_SHORT.format(seat=name))
             else:
                 lines.append(f"{name} starting fresh on handoff {data['handoff']} ({given}); may lose {LOSSES}")
         except Exception:
@@ -328,7 +350,8 @@ def check(service, seat, order_id, store, *, own=None):
         return None, 'a delivery to it is in progress'
     held = (recovery.held(seat) or (write_bound.path(service.runtime, seat.name).exists() and 'its write bound')
             or (relaunch_intent.pending(seat) and 'a relaunch of it is pending')
-            or (compaction.lifecycle_pending(service.runtime, seat.name) and 'a request to relaunch, stop or move it is pending')
+            or (compaction.lifecycle_pending(service.runtime, seat.name)
+                and 'a request that could change it is pending, or a request cannot be read')
             or compaction_hold(service.runtime, seat.name)
             or (fresh_handoff.active(service.runtime, seat.name) and 'a conversation handoff of it is staged')
             or (refusal.launch_key(seat) in [event.get('launch') for event in refusal.load(service.runtime, seat.name)]

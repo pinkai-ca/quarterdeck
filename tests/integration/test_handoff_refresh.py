@@ -308,11 +308,12 @@ def test_a_second_caller_during_the_start_never_starts_it_again(ship, tmux, monk
     assert [use['phase'] for use in case.uses()] == ['done']
 
 
-def test_an_unsettled_start_reads_as_unsettled_after_two_minutes(ship):
+def test_a_start_cut_short_with_no_intent_reads_as_not_known_after_two_minutes(ship):
+    from quarterdeck import relaunch_intent
     handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-a', handoff='ord-b',
                                              phase='starting', at=(post.now() - timedelta(minutes=5)).isoformat()))
     [line] = handoff_refresh.status(ship, lambda name: seatmod.Seat(ship, ship.seat(name), None))
-    assert line.startswith('worker-1 fresh start on handoff ord-b (reason given: two or more compactions) unsettled since ') and 'qd watch worker-1' in line
+    assert line == relaunch_intent.CUT_SHORT.format(seat='worker-1')
 
 
 def case_seat(ship, tmux):
@@ -480,7 +481,8 @@ def test_status_shows_the_local_time_and_survives_a_seat_that_cannot_be_built(sh
     def broken(name):
         raise OSError('synthetic: no seat')
     [line] = handoff_refresh.status(ship, broken)
-    assert f"unsettled since {at.astimezone().strftime('%H:%M')}:" in line
+    from quarterdeck import relaunch_intent
+    assert line == relaunch_intent.CUT_SHORT.format(seat='worker-1')
 
 
 def test_after_a_start_nothing_turns_it_into_a_failure(ship, tmux, monkeypatch):
