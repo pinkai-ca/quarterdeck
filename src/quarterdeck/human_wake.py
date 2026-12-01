@@ -6,12 +6,13 @@ an input receipt; the ordinary inbox watch still delivers the actual messages.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import hashlib
 import json
 from datetime import datetime
 
 from . import trusted_files
-from . import durable, input_receipt, pending, post, recovery
+from . import durable, input_receipt, pending, post, recovery, ship_locks
 from .harness.base import record_fingerprint
 from .turn_failure import metadata
 from .ship import ShipError
@@ -516,7 +517,12 @@ def run(seat, *, observe_delivery=None) -> str | None:
         raise ShipError('human wake requires a human-owned session')
     if not seat.is_up:
         return None  # no pass or observation; failed ownership reads still raise
-    with post.admission(seat.ship.runtime, seat.name):
+    held = ExitStack()
+    try:
+        held.enter_context(post.admission(seat.ship.runtime, seat.name))
+    except ship_locks.Busy:
+        return None  # its post is busy: nothing was begun, and the next pass wakes it if a wake is still due
+    with held:
         if not seat.is_up:
             return None
         before, identity = record_stamp(seat), pending.identity(seat)

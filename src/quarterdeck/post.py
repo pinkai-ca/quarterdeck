@@ -184,8 +184,11 @@ class AdmissionOwner:
 
 _ADMISSION_OWNERS: ContextVar[tuple] = ContextVar('admission_owners', default=())
 
-# A post's save waits past the longest relaunch hold (the old program's end, RELAUNCH_END_SECONDS 60 s, then the
-# carriage and the window under the ordinary 30 s), so that a post never fails because its addressee is restarting.
+# A message saved straight into the store (Store.write: the service's own posts, and the few writers outside it named
+# in the design note) waits past the longest relaunch hold (the old program's end, RELAUNCH_END_SECONDS 60 s, then the
+# carriage and the window under the ordinary 30 s), one deadline for all its parties together, so that it never fails
+# because its addressee is restarting. qd post does not wait here: it saves a drop at once (write_drop), which the
+# service files later (publish_text) under the ordinary wait, retrying on a later pass.
 POST_WAIT = 90.0
 PASS_WAIT = 1.0  # a service pass waits at most this long in all for one seat's admission, then skips that seat
 _PASS: ContextVar[dict | None] = ContextVar('service_pass_admission', default=None)
@@ -196,6 +199,18 @@ def service_pass():
     """One service pass: an admission taken with the ordinary wait waits at most PASS_WAIT in all per seat, and a
     seat whose admission stayed busy is skipped for the rest of the pass; the next pass tries it again."""
     token = _PASS.set({})
+    try:
+        yield
+    finally:
+        _PASS.reset(token)
+
+
+@contextmanager
+def ordinary_waits():
+    """Inside a service pass, the ordinary wait (ship_locks.WAIT) again, as main has it: for a protocol that cannot
+    skip a busy post safely once it has begun (compaction's fresh start, the finish of a recorded relaunch), whose
+    carriage comes after its old launch was ended or retired."""
+    token = _PASS.set(None)
     try:
         yield
     finally:
@@ -365,9 +380,11 @@ class Store:
         if message.kind == 'report' and message.re:
             # A closing report is by the order's addressee, regardless of report recipient.
             names.add(viewed.sender)
+        deadline = None if wait is None else time.monotonic() + wait  # one deadline for every party
         with ExitStack() as held:
             for name in sorted(names):
-                held.enter_context(admission(runtime, name, wait=wait))
+                left = None if deadline is None else max(0.0, deadline - time.monotonic())
+                held.enter_context(admission(runtime, name, wait=left))
             from . import compaction
             compaction.protect_closure(runtime, viewed)
             compaction.admitting(runtime, viewed)
@@ -1391,6 +1408,8 @@ def _drop_steps(store: Store, ship=None, *, seats: frozenset[str] | None = None,
                 continue
             try:
                 store.publish_text(message, text)
+            except ship_locks.Busy:
+                continue  # a party's post is busy: nothing was filed, and the drop stays for a later pass
             except (OSError, ShipError, ValueError, TypeError):
                 hold(folder, "not a message")
                 continue

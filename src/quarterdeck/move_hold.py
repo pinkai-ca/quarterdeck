@@ -19,6 +19,7 @@ SELECTED = {
     'resume-unproved': 'its conversation could not be identified',
     'fresh-handoff-held': 'conversation handoff held',
     'outcome-unknown': 'move outcome unknown',
+    'post-busy': 'its post is busy for the moment, so nothing was ended',
     'resting-unit': 'configured user unit is running or its timer is due within five minutes',
     'resting-unit-unknown': 'configured user unit state unreadable; needs a human',
 }

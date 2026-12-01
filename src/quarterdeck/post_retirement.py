@@ -19,7 +19,7 @@ import stat
 import time
 
 from . import trusted_files
-from . import durable, post_dir
+from . import durable, post_dir, ship_locks
 from .ship import ShipError
 
 # These are finished outcomes, not a pending input or an unresolved receipt.
@@ -232,7 +232,7 @@ def _recover(service, progress, counts, limit):
                     return {**counts, 'held': 'batch delivery unsettled'}
                 _resume(service, path, data, progress, counts)
                 return _prune_watch_evidence(service, counts, progress, limit, records=records)
-        except lifecycle.Busy:
+        except (lifecycle.Busy, ship_locks.Busy):  # a busy post blocks as a busy lifecycle does: tried later
             progress.blocked = True
             continue
     return None
@@ -486,7 +486,7 @@ def _run(service, limit, counts, progress):
                         progress.phase = 'batch'
                         _batch(service, name, mine, selected, progress, counts, all_names)
                         return _prune_watch_evidence(service, counts, progress, limit, records=current)
-        except lifecycle.Busy:
+        except (lifecycle.Busy, ship_locks.Busy):  # a busy post blocks as a busy lifecycle does: tried later
             progress.blocked = True
             continue
         finally:

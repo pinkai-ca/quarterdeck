@@ -289,11 +289,25 @@ def run(service):
             post_dir.ensure_directory(path.parent)
             latest = dict(at=now.isoformat(), pool=seat.launched().pool, credential=stamp)
             attempts = (attempt['attempts'] if attempt else []) + [latest]
+            before = path.read_text() if post_dir.exists(path) else None
             durable.replace_file(path, json.dumps(dict(format=1, **latest, attempts=attempts)) + '\n')
             # Consume before the existing lifecycle path, including across process failure.
             step = 'the relaunch'
             service.request_wait = None
-            proof = service.relaunch(seat, True)
+            try:
+                proof = service.relaunch(seat, True)
+            except seat_busy():
+                # Its post was busy before anything began: nothing was ended, so the attempt was not made. The
+                # journal goes back as it was, and the next pass weighs the resume again; no alarm.
+                step = 'the return of an attempt not made'
+                if before is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    durable.replace_file(path, before)
+                service.log('authentication', seat=seat.name,
+                            proof=f'{seat.name}: sign-in resume waits: its post is busy for the moment, so nothing '
+                                  'was ended')
+                continue
             if proof is None:
                 # A held relaunch is recorded failed before any log line, so that no later failure leaves it waiting.
                 step = 'the record of a held relaunch'
@@ -316,6 +330,11 @@ def run(service):
                 except (OSError, ValueError, TypeError):
                     pass  # unrecorded, the status still reads waiting and no alarm goes, as before; the attempt stays consumed
             service.needs_human(seat)
+
+
+def seat_busy():
+    from .seat import TransitionBusy
+    return TransitionBusy
 
 
 def held_by(service) -> str:

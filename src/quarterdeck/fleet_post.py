@@ -20,7 +20,7 @@ import stat
 import time
 
 from . import trusted_files
-from . import post_dir
+from . import post_dir, ship_locks
 from .fleet import peers
 from .ship import ShipError
 
@@ -620,6 +620,7 @@ def export(ship, store, *, worklist=None):
     """
     from . import post
     started = time.time_ns()
+    busy = False
     before = worklist.stamp(ship) if worklist is not None else None
     certificate = worklist.certificate if worklist is not None else None
     reuse = (before is not None and certificate is not None
@@ -655,9 +656,11 @@ def export(ship, store, *, worklist=None):
                 offer(ship, message, target)
         except Settled:
             continue  # refused, and its sender told: nothing more to offer or to hold
+        except ship_locks.Busy:
+            busy = True  # a party's post is busy: offered on a later pass, with no hold; nothing is certified
         except (OSError, ValueError, KeyError, ShipError) as error:
             errors.append(_hold_line(f'{post.short_of(message.id)}: outbound held', error))
-    if worklist is not None and not errors and before is not None:
+    if worklist is not None and not errors and not busy and before is not None:
         after = worklist.stamp(ship)
         finished = time.time_ns()
         times = [max(s[-2:]) for s in before[1] if s is not None]
@@ -838,6 +841,8 @@ def _run(ship, store, *, worklist=None):
                         store._cache = None
                 except Settled:
                     continue  # refused here, and its sender told: settled, not incoming post held
+                except ship_locks.Busy:
+                    continue  # a party's post is busy: the offer stays where it is for a later pass, with no hold
                 except FileNotFoundError as error:
                     if not post_dir.gone(path):
                         errors.append(_hold_line(f'{name}: incoming post held', error))

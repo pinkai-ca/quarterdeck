@@ -11,7 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import durable, post, post_dir, structure_outcome
+from . import durable, post, post_dir, ship_locks, structure_outcome
 from .ship import Ship, ShipError
 
 FAILURE_REASONS = frozenset({'member no longer declared', 'provider refused this copy',
@@ -341,6 +341,8 @@ def _file_intent(ship: Ship, store: post.Store, seat: str, path: Path, taken: se
             _fanout(store, payload)
     except post.IdSpaceExhausted:
         raise  # its own fixed reason, given by the caller
+    except ship_locks.Busy:
+        return None  # a party's post is busy: the drops stay, and the saved journal resumes, on a later pass
     except ShipError as error:
         return LINK_HELD if str(error).startswith(post_dir.LINK_HELD) else PUBLICATION_REFUSED
     except OSError:
@@ -418,6 +420,8 @@ def advance(ship: Ship, store: post.Store, failures=None, *, outcomes=None) -> l
                 hold = ship.runtime / 'post/group-holds' / path.name
                 if post_dir.exists(hold):
                     post_dir.remove(hold)
+            except ship_locks.Busy:
+                continue  # a member's post is busy: the journal waits a pass, and no hold names it a fault
             except FileNotFoundError as error:
                 if post_dir.gone(path):
                     continue

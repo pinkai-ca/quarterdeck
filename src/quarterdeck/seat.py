@@ -83,6 +83,16 @@ class TransitionBusy(ShipError):
 
 
 BUSY_WORDS = '{seat}: its post is busy for the moment, so nothing was ended; its program and window are as they were'
+# An automatic act (a move, a return, a fresh start) held by a busy post: nothing was ended, nothing set it aside, and
+# the next pass weighs it again from the start.
+BUSY_HELD = 'its post is busy for the moment, so nothing was ended; the next pass tries again if the {due} is still due'
+
+
+class BusyHeld(TransitionBusy):
+    """An automatic act a busy post held, whose words are the whole hold (``{act} held: BUSY_HELD``)."""
+
+    def __init__(self, act: str, due: str):
+        super().__init__(f'{act} held: ' + BUSY_HELD.format(due=due))
 
 
 class _Releasable:
@@ -768,9 +778,17 @@ class Seat:
             if ready is not None:
                 if not ready():
                     return None
-                from . import compaction
-                compaction.disarm(self, adopt_successor=True)
+                self._disarm_compaction()
             return self._failover_to(pool, key_rule=key_rule)
+
+    def _disarm_compaction(self) -> None:
+        """Disarm a prepared compaction under the seat's post, before anything of the act begins: a post busy for the
+        whole wait changed nothing, so it is the busy transition, said in its words."""
+        from . import compaction, ship_locks
+        try:
+            compaction.disarm(self, adopt_successor=True)
+        except ship_locks.Busy:
+            raise TransitionBusy(BUSY_WORDS.format(seat=self.name)) from None
 
     @_transitional
     def _failover_to(self, pool: str, *, reserve=None, key_rule: bool = False) -> str | None:
@@ -1291,8 +1309,7 @@ class Seat:
             if resting_clear:
                 resting_failover.require_clear(self)
             if not automatic:
-                from . import compaction
-                compaction.disarm(self, adopt_successor=True)
+                self._disarm_compaction()
             yield
 
     def _settle_under_claim(self) -> None:
@@ -1325,6 +1342,7 @@ class Seat:
             raise ShipError(f"{self.name}: --pool {pool!r} is not one of its declared choices "
                             f"({', '.join(self.spec.pools)})")
 
+    @_transitional
     def _up_with_pool_choice(self, resume: bool, *, pool: str | None = None, fresh_after_order: bool = False,
                              recorded: bool = False, require_resume_target: bool = False,
                              expected: resume_target.Target | None = None) -> str:
@@ -1372,6 +1390,10 @@ class Seat:
                     if resume and (require_resume_target or prior_launch is not None) else None)
         if resume and prepared is None:
             prepared = self._resume_target(self.ship.pool(target))
+        if prior_launch is not None:
+            # A kept launch is retired below and a new one recorded after: one transition holds the post from before
+            # either, so nothing is admitted between the retirement and the new launch record.
+            self._admit_transition()
         if (pool is None and target != explicit and target in _fallback_keys(self)
                 and (waits := self._key_admission(target, running=False))):
             raise ShipError(f'{self.name}: not launched on its key {target}: {waits}')  # read again at the last moment

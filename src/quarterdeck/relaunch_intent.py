@@ -511,6 +511,8 @@ def finish(service) -> None:
 
 def _finish(service) -> None:
     from . import lifecycle, resting_failover
+    from . import post
+    from .seat import TransitionBusy
 
     runtime = service.ship.runtime
     refused = getattr(service, 'relaunch_refused', None)
@@ -529,7 +531,8 @@ def _finish(service) -> None:
         if held(seat) is not None:
             continue  # a later word or a hold keeps the seat as it is; the status line names it
         try:
-            with seat._lifecycle(automatic=True):
+            # Its carriage follows a retirement, so a busy post there is not safe to skip: main's full wait.
+            with seat._lifecycle(automatic=True), post.ordinary_waits():
                 try:
                     current = read(runtime, name, set(service.ship.seats))
                 except ShipError:
@@ -605,6 +608,13 @@ def _finish(service) -> None:
                     if destination is not None and not data['resume'] and data['kind'] in ('failover', 'select', 'server-recovery'):
                         service.store.new('report', 'ship', seat.name,
                                           f"Moved to pool {destination['pool']} and {resume_target.NEW_CONVERSATION}.")
+                except TransitionBusy:
+                    # Its post was busy before anything began: nothing was launched or ended, so the finish was not
+                    # cut short. The intent goes back exactly as it was read, and the next pass finishes it.
+                    _write(runtime, current)
+                    service.log('relaunch', seat=seat.name, kind=data['kind'], phase='finish-waits',
+                                reason='its post is busy for the moment, so nothing was ended')
+                    continue
                 except Exception as error:
                     if rechosen is not None and data['resume'] and isinstance(error, resume_target.Unproved):
                         error = left_down(kept['pool'], f'its conversation is not proved on {destination["pool"]}',

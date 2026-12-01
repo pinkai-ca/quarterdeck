@@ -8,6 +8,7 @@ import re
 from . import alarms, compaction, idle, keyfile, lifecycle, pending, post, post_dir, quota, recovery, relaunch_intent, resting_failover
 from .harness import resume_target
 from .ship import ShipError
+from .seat import BusyHeld, TransitionBusy
 from .tmux import TmuxError
 
 
@@ -194,6 +195,7 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                                               'waits for its report and an idle break before starting a new conversation.')
                 if ready is not None and not ready():
                     return FreshHandoffResult('waiting-idle', f'{name}: the pool move still waits for an idle break.')
+                previous = load(runtime, name)  # what a busy post puts back: this start ends nothing then
                 data['phase'] = 'starting'
                 data.pop('return_from', None)  # the wall move owns the handoff now
                 if pool is not None:
@@ -203,11 +205,13 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                             data['callers'].append(spec.name)
                 save(runtime, name, data)
             starting = True
-            return FreshHandoffResult('started', _start(service, seat, store, data, unable=not immediate,
-                                                        pool=pool, enclosed=enclosed))
+            return FreshHandoffResult('started', _start(service, seat, store, data, previous=previous,
+                                                        unable=not immediate, pool=pool, enclosed=enclosed))
     except (OSError, ShipError) as error:
         if ready is not None and isinstance(error, lifecycle.Busy):
             raise
+        if isinstance(error, TransitionBusy):
+            raise  # nothing was ended and the handoff is as it was: its caller waits a pass
         if starting:
             return FreshHandoffResult('start-failed', f'{name}: the fresh start could not be confirmed. {error}')
         return FreshHandoffResult('held', f'{name}: the conversation handoff is held. {error}')
@@ -254,7 +258,10 @@ def _settle_superseded(store, seat, data):
         return
 
 
-def _start(service, seat, store, data, *, unable=False, pool=None, enclosed=False):
+def _start(service, seat, store, data, *, previous, unable=False, pool=None, enclosed=False):
+    """Start the new conversation. ``previous`` is the handoff file as it was before this start claimed it (None: no
+    file): a post busy for the whole wait ends nothing, so the claim goes back to exactly that and the busy is raised
+    for the caller to wait a pass, with no failure saved and no notice sent."""
     runtime, name = seat.ship.runtime, seat.name
     explanation = data['reason']
     if unable:
@@ -263,6 +270,18 @@ def _start(service, seat, store, data, *, unable=False, pool=None, enclosed=Fals
     returning = data.get('return_from') is not None
 
     def begin():
+        with seat._transition():
+            try:
+                seat._admit_transition()  # before anything is cleared or ended
+            except TransitionBusy:
+                if previous is None:
+                    path(runtime, name).unlink(missing_ok=True)
+                else:
+                    save(runtime, name, previous)
+                raise
+            return started()
+
+    def started():
         if data.get('pool') is not None:
             _clear_move_alarm(runtime, name)
         try:
@@ -416,6 +435,7 @@ def tick(service, seat):
                 elif service._key_return_target(seat, cached=True) != pool:
                     refusal = f'{pool} is no longer the first earlier subscription known to have room'
             if refusal is None:
+                previous = load(runtime, name)  # what a busy post puts back: this start ends nothing then
                 data['phase'] = 'starting'
                 save(runtime, name, data)  # claim under the same admission used by input delivery and post
         if refusal is not None:
@@ -425,7 +445,12 @@ def tick(service, seat):
                           channel='staged-move', up=systems)
             raise ShipError(reason)  # the service's seat guard publishes the named hold
         source = seat.pool.name if pool is not None else None
-        proof = _start(service, seat, service.store, data, unable=unable, pool=pool)
+        try:
+            proof = _start(service, seat, service.store, data, previous=previous, unable=unable, pool=pool)
+        except TransitionBusy:  # the handoff is back as it was: the next pass weighs it again
+            act, due = ((f'return to {pool}', 'return') if returning else (f'move to {pool}', 'move') if pool is not None
+                        else ('fresh start', 'fresh start'))
+            raise BusyHeld(act, due) from None
         if returning:
             service._report_failover(seat, pool, source, proof, returning=True)
         elif pool is not None:

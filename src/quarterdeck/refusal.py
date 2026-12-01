@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from . import trusted_files
 from . import durable, input_receipt, post, recovery, relaunch_intent, resting_failover
+from .seat import TransitionBusy
 from .ship import ShipError
 from .tmux import TmuxError
 from .turn_failure import REFUSAL, current, describe
@@ -372,8 +373,8 @@ def _fresh(service: Service, seat: Seat, events: list[dict], event: dict) -> Non
     try:
         with relaunch_intent.section(service, seat, 'refusal', resume=False, automatic=True):
             proof = seat.fresh()  # law: context-is-cache -- every open message but the refused one, in full
-    except (resting_failover.Held, relaunch_intent.Pending):
-        raise  # the other lifecycle hold owns the outcome
+    except (resting_failover.Held, relaunch_intent.Pending, TransitionBusy):
+        raise  # the other lifecycle hold owns the outcome; a busy post ended nothing and the claim waits a pass
     except ShipError as error:
         reason = f'the automatic fresh start failed: {error}'
     except OSError:

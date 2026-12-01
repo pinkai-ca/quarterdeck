@@ -33,7 +33,7 @@ from . import service_status, service_timing, service_wait
 from . import shutdown, lifecycle, resting_failover
 from .harness import held_reading, reader_stamp
 from . import pending as pending_delivery, delivery_record
-from . import accounting_health, credential, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, standing
+from . import accounting_health, credential, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
 from .door import CONFIRM_SECONDS, Door
 from .harness.base import record_fingerprint
 from .harness.capabilities import validate_effort, validate_mode
@@ -41,7 +41,7 @@ from . import ledger
 from .ledger import Ledger
 from .provenance import UNKNOWN
 from .post import Attempts, Store
-from .seat import SEAT_HOLDS, Seat, SelectionChanging, SelectionError, TransitionBusy, UnresolvedSeat, launch_pool_refusal, seats
+from .seat import BUSY_HELD, SEAT_HOLDS, BusyHeld, Seat, SelectionChanging, SelectionError, TransitionBusy, UnresolvedSeat, launch_pool_refusal, seats
 from .servicectl import (  # noqa: F401  (the process control, reachable as service.* too)
     acquire_lock, alive, heartbeat_path, locked, read_heartbeat, remove_heartbeat, request, stale,
     start, stop, write_heartbeat,
@@ -54,6 +54,7 @@ STATUS_INTERVAL = 0.7  # cheap change checks; deadlines start after the check/co
 FULL_STATUS_INTERVAL = 5.0  # a non-post change collects in full at most this often; post traffic refreshes post facts
 ACCOUNT_RETRY = 60.0  # unchanged transient source failures, never provider pacing
 RELAUNCH_RETRY = 30.0  # transient automatic lifecycle failures, per seat and decision
+REQUEST_BUSY = 'its post is busy for the moment, so nothing was ended; the request waits for the next pass'
 QUICK_REQUEST_SECONDS = 0.02
 QUICK_REQUEST_OPERATIONS = 128
 
@@ -783,6 +784,8 @@ class Service:
             yield
         except resting_failover.Held:
             Service.seat_hold(self, step, seat, None)  # the resting hold has its own status
+        except BusyHeld as held:
+            Service.seat_hold(self, step, seat, str(held))  # its own words, whole: nothing was ended
         except Exception as error:
             Service.seat_hold(self, step, seat, error)
         else:
@@ -870,8 +873,8 @@ class Service:
             reason, wait = 'another lifecycle transition is in progress; retry delayed', RELAUNCH_RETRY
         except TransitionBusy:  # nothing was ended: the seat is as it was; no cooldown, so the next pass tries again
             category = 'post-busy'
-            reason, wait = ('its post is busy for the moment, so nothing was ended; the next pass tries again if the '
-                            'move is still due'), 0.0
+            due = 'return' if returning else 'move' if target else 'fresh start'
+            reason, wait = BUSY_HELD.format(due=due), 0.0
         except (OSError, ShipError, TmuxError, sqlite3.DatabaseError) as error:
             category = 'outcome-unknown'
             reason, wait = f'could not finish ({type(error).__name__}); retry delayed', RELAUNCH_RETRY
@@ -883,7 +886,7 @@ class Service:
             down = not seat.is_up
         except (OSError, ShipError, TmuxError):
             down = False  # unreadable is not proof that the seat is down
-        if down:
+        if down and category != 'post-busy':  # a busy post ended nothing: a seat down now was down before it
             reason, wait = 'seat is down after the failed transition; needs a human', float('inf')
             inputs = (Service._relaunch_inputs(seat), destination, returning)
         retries[key] = RelaunchRetry(inputs, time.monotonic() + wait, down)
@@ -901,7 +904,10 @@ class Service:
             else:
                 from . import alarms
                 if alarms.path(self.runtime, seat.name, 'selection').exists():
-                    alarms.notify(self, seat.name, seat.session.human, None, None, channel='selection')
+                    try:
+                        alarms.notify(self, seat.name, seat.session.human, None, None, channel='selection')
+                    except ship_locks.Busy:
+                        pass  # its post is busy: the journal is unchanged, and a later reading settles it
                 seat.defer_opening = True
                 found.append(seat)
         return found
@@ -1055,6 +1061,8 @@ class Service:
                             self.needs_human(seat)  # genuine alarms survive a down seat or failed wake
                         except alarms.JournalError:
                             raise  # the delivery hold is visible even without a human wake launch
+                        except ship_locks.Busy:
+                            pass  # its post is busy: the alarm's journal is unchanged and the next pass raises it
                         except Exception as error:
                             self.human_wake_error(seat, 'alarm', error)
                         continue
@@ -1588,6 +1596,10 @@ class Service:
                         if 'control_confirmation' not in meta:
                             self.clear_request_claim(claim)
                         continue  # this request stays held; later healthy-seat requests still run
+                    except TransitionBusy:
+                        # Its relaunch ended nothing: the request is not used up. It waits, its reason shown, and the
+                        # next pass weighs it again from the start, its quiet moment included.
+                        answer, self.request_wait = None, ('post-busy', REQUEST_BUSY)
                     except ShipError as error:
                         if isinstance(data, dict) and data.get("kind") == "rebrief":
                             raise  # an immutable notice conflict must retain the rebrief's durable baseline/notices
@@ -2466,7 +2478,8 @@ class Service:
             if seat.name not in selected:
                 continue
             try:
-                compaction.tick(seat)
+                with post.ordinary_waits():  # its fresh start is out of the lock-first change: main's waits, whole
+                    compaction.tick(seat)
                 compaction_alert.step(self, seat)
             except (OSError, ShipError) as error:
                 self.log('error', step='compactions', seat=seat.name, error=repr(error))

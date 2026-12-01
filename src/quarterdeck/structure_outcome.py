@@ -16,7 +16,7 @@ import stat
 from pathlib import Path
 
 from . import trusted_files
-from . import durable, input_receipt, pending, post, post_dir, record_owner, recovery
+from . import durable, input_receipt, pending, post, post_dir, record_owner, recovery, ship_locks
 from .door import Door
 from .ship import ShipError
 from .tmux import TmuxError
@@ -399,6 +399,9 @@ def observe(service, name, order):
             seat = service.seat(name)
             held.enter_context(seat._lifecycle(automatic=True))
             held.enter_context(post.admission(service.runtime, name))
+        except ship_locks.Busy:
+            yield None  # its post is busy: the candidate and its wait stand as they were, read again next pass
+            return
         except READ_ERRORS:
             tracker.candidates.pop(order.id, None)
             _wait(service, name, order, 'ownership unknown')
