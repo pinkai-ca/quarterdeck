@@ -220,19 +220,48 @@ class SyntheticMemoryRoots:
         self.tmp_path = tmp_path
         self.checks = checks
         self.bases = set(scratch.candidates()) | {tmp_path}
-        self.named = set()
+        self.named = {}  # project path -> (its folder identity, its frozen root name), fixed when it is named
 
     def name(self, project):
         """A synthetic project this test made under its own tmp_path whose inner pytest may take memory storage
         without ever making .testruns there. Its root at every base is in the census from now on, so a teardown
-        that is refused, cut short or never reached is still reported; its exact name is all teardown removes."""
-        project = Path(project).absolute()
-        if project.is_symlink() or not project.is_dir() or not project.is_relative_to(self.tmp_path):
-            raise layout.Refused(f'{project}: a synthetic project must be a plain folder inside this test\'s tmp_path')
-        self.named.add(project)
+        that is refused, cut short or never reached is still reported; its exact name is all teardown removes.
+
+        The path must be absolute, already normal (no '.', '..', doubled or trailing separator), and exactly its own
+        real path: no linked component anywhere. It must lie strictly inside this test's real tmp_path, on its
+        device, every component a plain folder. Its identity and root name are fixed now; nothing is recorded
+        unless every check passes."""
+        raw = os.fspath(project)
+        refused = f"{raw}: a synthetic project must be a plain folder strictly inside this test's tmp_path"
+        if not os.path.isabs(raw) or os.path.normpath(raw) != raw or raw.startswith('//'):
+            raise layout.Refused(refused + ' (an absolute, normal path)')
+        given, home = Path(raw), Path(self.tmp_path)
+        try:
+            real, real_home = given.resolve(strict=True), home.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise layout.Refused(refused + ' (it does not resolve)') from None
+        if real != given or real_home != home or real == home or not real.is_relative_to(home):
+            raise layout.Refused(refused + ' (no link, no way out, and not tmp_path itself)')
+        device = os.lstat(home).st_dev
+        for folder in [*reversed(real.parents[:len(real.parents) - len(home.parents) - 1]), real]:
+            info = os.lstat(folder)
+            if not stat.S_ISDIR(info.st_mode) or info.st_dev != device:
+                raise layout.Refused(refused + f' ({folder} is not a plain folder on its device)')
+        frozen = (layout.identity(os.lstat(real)), scratch.project_name(real))
+        self.named[real] = frozen
         for base in self.bases:
-            self.checks.add(str(base / scratch.project_name(project)))
-        return project
+            self.checks.add(str(base / frozen[1]))
+        return real
+
+    def unchanged(self, project):
+        """Whether a named project still stands at its exact path with the identity it had when it was named."""
+        identity, _ = self.named[project]
+        try:
+            info = os.lstat(project)
+            return (stat.S_ISDIR(info.st_mode) and layout.identity(info) == identity
+                    and project.resolve(strict=True) == project)
+        except (OSError, RuntimeError):
+            return False
 
     def projects(self):
         projects, local_roots = set(self.named), []
@@ -281,7 +310,14 @@ class SyntheticMemoryRoots:
     def finish(self):
         failures = []
         for project in sorted(self.projects()):
-            name = scratch.project_name(project)
+            if project in self.named:
+                name = self.named[project][1]  # frozen when named; never worked out again
+                if not self.unchanged(project):
+                    failures.append(f'{project}: named project missing, replaced or linked since it was named; '
+                                    f'its root {name} is held for the census')
+                    continue
+            else:
+                name = scratch.project_name(project)
             for base in sorted(self.bases):
                 path = base / name
                 self.checks.add(str(path))
@@ -321,15 +357,21 @@ def synthetic_project(project):
     return CURRENT_SYNTHETIC_ROOTS[-1].name(project)
 
 
-@pytest.fixture(autouse=True)
-def synthetic_memory_roots(tmp_path, request):
-    roots = SyntheticMemoryRoots(tmp_path, request.config._qd_synthetic_memory_checks)
+def _synthetic_roots_lifecycle(tmp_path, checks):
+    """One test's teardown: current while the test runs, removed from the current list even if the test raises,
+    and finished once the test has ended."""
+    roots = SyntheticMemoryRoots(tmp_path, checks)
     CURRENT_SYNTHETIC_ROOTS.append(roots)
     try:
         yield roots
     finally:
         CURRENT_SYNTHETIC_ROOTS.remove(roots)
     roots.finish()
+
+
+@pytest.fixture(autouse=True)
+def synthetic_memory_roots(tmp_path, request):
+    yield from _synthetic_roots_lifecycle(tmp_path, request.config._qd_synthetic_memory_checks)
 
 
 @pytest.fixture
