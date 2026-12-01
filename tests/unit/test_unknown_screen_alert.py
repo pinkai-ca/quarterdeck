@@ -14,6 +14,9 @@ from quarterdeck.tmux import Pane
 from tests.conftest import FIXTURES
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def observed(drydock, monkeypatch):
     ship = shipmod.load(drydock)

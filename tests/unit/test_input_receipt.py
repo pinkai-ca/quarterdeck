@@ -15,6 +15,9 @@ from quarterdeck.record_owner import register
 from quarterdeck.service import Service
 from .test_pending_delivery import setup, send, input_row  # shared synthetic seat fixture
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 T0 = datetime(2025, 1, 1, tzinfo=timezone.utc)
 
 

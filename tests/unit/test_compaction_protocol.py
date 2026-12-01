@@ -21,6 +21,9 @@ from tests.compaction_shapes import AT, Native
 from .resting_attempts import UNSETTLED, save_attempt, settle
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture(params=['claude', 'codex'])
 def world(tmp_path, monkeypatch, request):
     program = request.param

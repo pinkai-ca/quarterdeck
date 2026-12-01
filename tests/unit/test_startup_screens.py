@@ -13,6 +13,9 @@ from quarterdeck.seat import Launched, Seat
 from tests.conftest import FIXTURES
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture(params=[("pi", "0.74.2", "startup-blank", "fresh"),
                        ("opencode", "1.19.5", "startup-blank", "fresh"),
                        ("codex", "0.166.0", "startup-logo", "startup-ready"),

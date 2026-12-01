@@ -16,6 +16,9 @@ from quarterdeck.service import Service
 from tests.integration.waiting import wait_for
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 
 def beat_everywhere(runtime,text):
     """The heartbeat as the service leaves it, in its folder."""

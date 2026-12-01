@@ -34,6 +34,9 @@ from quarterdeck.tmux import Pane
 from .resting_attempts import UNSETTLED, save_attempt
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def dead_pid() -> int:
     child = subprocess.Popen([sys.executable, '-c', ''])
     child.wait()
@@ -289,7 +292,7 @@ def test_a_deliberate_down_between_the_proof_and_the_effect_wins(ship, monkeypat
     assert any('taken down meanwhile, left down: worker-1' in body for body in reports(ship))
 
 
-def test_stopped_and_unknown_show_in_qd_status_with_no_server_and_none_is_started(ship, capsys, monkeypatch, synthetic_disk_room):
+def test_stopped_and_unknown_show_in_qd_status_with_no_server_and_none_is_started(ship, capsys, monkeypatch):
     from quarterdeck import cli
     from quarterdeck.tmux import ship_socket
     absent = ship_socket(ship.ship)  # the ship's own server, which qd now names; nothing has started it

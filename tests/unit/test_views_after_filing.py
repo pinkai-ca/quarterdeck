@@ -15,6 +15,9 @@ from quarterdeck import post, post_view, ship as shipmod
 from quarterdeck.service import Service
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def svc(drydock: Path):
     path = drydock / "ship.toml"

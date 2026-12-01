@@ -10,6 +10,9 @@ import pytest
 from quarterdeck import headlines, post, presentation, servicectl, ship as shipmod, watch
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def test_a_post_refresh_gives_what_a_full_collection_would_and_shows_a_blind_delivery_at_once(drydock, tmux):
     ship = shipmod.load(drydock)
     store, attempts = post.Store(ship.runtime), post.Attempts(ship.runtime)
@@ -35,7 +38,6 @@ def test_a_post_refresh_declines_where_a_seats_reading_stopped_at_a_post_step(dr
     assert watch.refresh_post(kept, store=store, attempts=attempts) is None, 'only a full collection can say'
 
 
-@pytest.mark.usefixtures('synthetic_disk_room')
 def test_waiting_headline_uses_the_oldest_destination_in_full_and_post_only_publications(drydock, tmux, monkeypatch):
     ship = shipmod.load(drydock)
     store, attempts = post.Store(ship.runtime), post.Attempts(ship.runtime)

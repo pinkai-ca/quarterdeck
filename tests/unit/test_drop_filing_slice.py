@@ -11,6 +11,9 @@ from quarterdeck import group_post, post, service, ship as shipmod, ship_locks, 
 from .test_check_lifetime import synthetic_ship
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def drop(store, sender='worker', body='synthetic private payload'):
     message = store.prepare('report', sender, 'ship', body)
     return message, post.write_drop(store.dir.parent.parent, message)

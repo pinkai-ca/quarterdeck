@@ -14,6 +14,9 @@ from quarterdeck.ledger import Ledger
 from .test_headlines import AT, ship_at
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def crowded():
     wide = '界' * 90
     exempt = {'needs_human', 'record_bounds', 'disks', 'login', 'usage', 'walls', 'pool_forecasts'}

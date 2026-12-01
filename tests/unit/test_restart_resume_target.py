@@ -23,6 +23,9 @@ from .test_cross_program_failover import running, usage  # noqa: F401
 from .resting_attempts import UNSETTLED, save_attempt, settle
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def cross_read_bound(path, reader, monkeypatch):
     """Set the reader limit at the current fixture size, then cross it by one byte."""
     bound_name = 'CLAUDE_STREAM_BOUND' if reader == 'claude' else 'LINES_BOUND'

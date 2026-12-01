@@ -15,6 +15,9 @@ from quarterdeck import credential, seat as seatmod, service, ship as shipmod
 from .waiting import start_with_conversation, wait_for
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 GATED_PROGRAM = """
 import os, signal, sys, time
 from pathlib import Path

@@ -18,6 +18,9 @@ import pytest
 from quarterdeck import cli, doctor, fleet_post, install, post, ship as shipmod, standing
 from quarterdeck.ship import ShipError
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 DRYDOCK = Path(__file__).resolve().parents[2] / "ships" / "drydock" / "ship.toml"
 
 

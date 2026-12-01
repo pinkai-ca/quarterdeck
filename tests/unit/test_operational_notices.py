@@ -12,6 +12,9 @@ from quarterdeck import servicectl, ship, watch
 from quarterdeck.tmux import Tmux
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 FIRST = 'backup waiting for local disk'
 SECOND = 'index rebuilding 4 files'
 

@@ -23,6 +23,9 @@ import pytest
 from quarterdeck import (check_outcome, install, lifecycle, pending_lifecycle, post, provenance, raise_ship,
                          record_owner, request_queue, sandbox, servicectl, ship as shipmod, ship_locks)
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 BOUND = 60.0  # seconds the whole outside run may take while the jail holds everything it can
 
 # The one lock a jail can still reach: the temporary check seat's lease. Its own jailed `qd inbox` must read it,

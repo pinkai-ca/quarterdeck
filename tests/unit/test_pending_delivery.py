@@ -18,6 +18,9 @@ from quarterdeck.ship import Pool, SeatSpec, Session, Ship
 from quarterdeck.tmux import Pane
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     pool = Pool("test", "codex")

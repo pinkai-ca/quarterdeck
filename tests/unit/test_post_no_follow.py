@@ -18,6 +18,9 @@ from quarterdeck import durable, pane_obstruction as pane_meta, pending, post, p
 from quarterdeck.ship import ShipError
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def runtime_of(folder: Path) -> Path:
     runtime = folder / 'ship' / 'runtime'
     (runtime / 'post').mkdir(parents=True)

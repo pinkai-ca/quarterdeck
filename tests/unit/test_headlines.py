@@ -10,6 +10,9 @@ from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.ledger import Ledger
 from quarterdeck.ship import load
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 AT = datetime(2032, 1, 1, tzinfo=timezone.utc)
 
 

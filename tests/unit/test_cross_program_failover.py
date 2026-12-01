@@ -20,6 +20,9 @@ from quarterdeck.ship import Pool, SeatSpec, Session, Ship, ShipError
 from quarterdeck.tmux import Pane
 from .test_pool_choices import declaration
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 CHOICES = '["first", {pool="second",harness="claude",model="synthetic-target"}, {pool="third",harness="claude",model="synthetic-third"}]'
 
 

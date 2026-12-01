@@ -9,6 +9,9 @@ import pytest
 from quarterdeck import check, group_post, post, post_dir, ship as shipmod
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def queue(store, count, sender='worker'):
     messages, paths = [], []
     for n in range(count):

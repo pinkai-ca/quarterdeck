@@ -22,6 +22,9 @@ from quarterdeck.harness import claude_release as releases
 from quarterdeck.ship import ProgramPin, ShipError, _from_text
 from quarterdeck.watch import Facts
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 VERSION = '9.8.7'
 PLATFORM = 'linux-x64'
 ARTIFACT = b'synthetic Claude release executable\n'

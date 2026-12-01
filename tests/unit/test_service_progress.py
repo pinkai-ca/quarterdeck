@@ -8,6 +8,9 @@ from quarterdeck import service, ship as shipmod
 from tests.integration.progress import service_progress
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def test_progress_does_not_pass_a_heartbeat_before_a_blocked_delivery(drydock, monkeypatch):
     ship = shipmod.load(drydock)
     svc = service.Service(ship, None)

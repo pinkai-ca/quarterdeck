@@ -21,6 +21,9 @@ from .progress import service_progress
 from quarterdeck.harness.synthetic_control import Rendezvous, events
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def ship(drydock: Path, tmux: Tmux, monkeypatch) -> shipmod.Ship:
     """The example ship with quick fakes, the CLI pointed at the private tmux server."""

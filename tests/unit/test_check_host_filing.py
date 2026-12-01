@@ -5,8 +5,13 @@ import fcntl
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from quarterdeck import check, post, post_dir, servicectl, watch
 from .test_check_lifetime import synthetic_ship
+
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 
 def waiting_report(tmp_path):

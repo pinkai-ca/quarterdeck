@@ -15,6 +15,9 @@ from quarterdeck.ship import ShipError, load
 from .test_check_lifetime import synthetic_ship
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def svc(tmp_path, monkeypatch):
     ship = synthetic_ship(tmp_path, survivor=True)

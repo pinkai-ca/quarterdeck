@@ -16,6 +16,9 @@ from quarterdeck.ledger_reading import collect as ledger_reading, render_pools
 from quarterdeck.ship import load
 from quarterdeck.watch import Facts
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 AT = datetime(2030, 1, 1, tzinfo=timezone.utc)
 RESET = AT + timedelta(days=7)
 

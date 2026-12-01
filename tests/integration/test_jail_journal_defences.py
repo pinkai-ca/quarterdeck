@@ -26,7 +26,8 @@ from quarterdeck.seat import Seat
 
 from .test_sandbox import namespaces_allowed
 
-pytestmark = pytest.mark.skipif(not namespaces_allowed(), reason="bubblewrap cannot make a namespace here")
+pytestmark = [pytest.mark.skipif(not namespaces_allowed(), reason="bubblewrap cannot make a namespace here"),
+              pytest.mark.usefixtures('synthetic_disk_room')]
 
 FORGED = "FORGED-BY-THE-JAIL"
 PROBE = r"""

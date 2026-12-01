@@ -22,6 +22,9 @@ from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 TOKEN = "synthetic-secret-token"
 ACCOUNT = "account-holder@example.invalid"
 GOOD = {"five_hour": None, "seven_day": {"utilization": 42.0, "resets_at": "2099-01-01T00:00:00+00:00"},

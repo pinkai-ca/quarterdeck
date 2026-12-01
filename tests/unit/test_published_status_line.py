@@ -8,6 +8,9 @@ from quarterdeck import cli, headlines, output, presentation, watch
 from .test_status_presentation import live
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def no_collection(*args, **kwargs):
     raise AssertionError('a text status job must not collect live post/seat facts')
 

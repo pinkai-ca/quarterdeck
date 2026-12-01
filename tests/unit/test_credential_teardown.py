@@ -30,6 +30,9 @@ from quarterdeck.tmux import Pane
 from tests.measure_status_service import identity as file_identity
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def live(token: str, expires_in: float) -> str:
     expiry = int((time.time() + expires_in) * 1000)
     return json.dumps({"claudeAiOauth": {"accessToken": token, "refreshToken": token, "expiresAt": expiry}})

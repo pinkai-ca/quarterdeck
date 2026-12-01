@@ -15,6 +15,9 @@ from .test_pending_delivery import setup
 from ..contract.test_grok_native_queue import frame, sample
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.mark.parametrize(("layout", "composer", "first"), [
     (112, "empty", "queued"),
     ("response-256", "empty", "queued"),

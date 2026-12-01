@@ -14,6 +14,9 @@ from quarterdeck.harness.types import Screen
 from quarterdeck.output import value
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def outcome(runtime, harness, result, reason):
     check_outcome.publish(runtime, harness, check_outcome.event(result, 'synthetic-version', reason))
     return check_outcome.read(runtime, harness)

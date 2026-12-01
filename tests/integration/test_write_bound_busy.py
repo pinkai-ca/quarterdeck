@@ -25,6 +25,9 @@ from quarterdeck import ship as shipmod, write_bound
 
 from .test_write_bound import MiB, SMALL, jail_for, jailed, logger, until
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 # An idle program that says from inside the jail that it runs. A jail is up only once its own program runs: one killed by its
 # outer bwrap earlier can lose the race to the inner bwrap arming its death with its parent, and that inner bwrap, the
 # jail's pid 1, then lives on under the user's manager. Measured under load, 15 Nov.

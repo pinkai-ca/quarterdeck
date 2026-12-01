@@ -23,6 +23,9 @@ from quarterdeck.ship import ShipError
 from .test_check_lifetime import synthetic_ship
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 class Server:
     """The ship's tmux server as a check sees it: sessions, and one pane per seat whose process the test owns."""
 

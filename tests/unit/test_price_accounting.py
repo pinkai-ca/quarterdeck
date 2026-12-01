@@ -17,6 +17,9 @@ from quarterdeck.seat import Launched, Seat
 from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship, load
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 AT = datetime(2032, 1, 1, tzinfo=timezone.utc)
 RATES = dict(currency='USD', unit='million_tokens', input=2, output=4, cache_read=1, cache_write=3)
 

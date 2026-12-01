@@ -15,6 +15,9 @@ from quarterdeck.service import Service
 from quarterdeck import ship as shipmod
 from quarterdeck.tmux import Pane
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 PLANTED = ('qzxv-record-content-7731', 'qzxv-screen-4410', 'qzxv-body-9902', 'qzxv-record-path-5521')
 
 

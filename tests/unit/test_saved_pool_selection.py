@@ -21,6 +21,9 @@ from quarterdeck.service import Service
 from quarterdeck.tmux import Pane
 from .test_pool_choices import declaration
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 CHOICES = '["first", {pool="second",harness="claude",model="synthetic-target"}]'
 
 
@@ -118,7 +121,6 @@ def unresolved(r):
     assert not (r.worker.trusted/'pool').exists()
 
 
-@pytest.mark.usefixtures('synthetic_disk_room')  # the machine's disk is not this test's subject
 def test_unresolved_selection_reads_unknown_without_reading_a_guessed_record(migrated, monkeypatch, capsys):
     r = migrated
     unresolved(r)

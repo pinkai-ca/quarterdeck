@@ -18,6 +18,9 @@ from tests.unit.test_opencode_record import AT, MS, database, message, part
 from tests.unit.test_thinking_generation import append_auto_cap, append_compaction, capped
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 class Native:
     """Owned fake transport; native SQLite rows still pass through the actual reader/receipt path."""
     def __init__(self, seat, record):

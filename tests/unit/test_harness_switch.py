@@ -25,6 +25,9 @@ from quarterdeck.tmux import Pane
 from .test_quota_walls import append_error
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def setup_seat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     pools = {"google": Pool("google", "antigravity"), "codex": Pool("codex", "codex")}
     specs = {"worker": SeatSpec("worker", "crew", "worker", "antigravity", ("google",), cwd=tmp_path),

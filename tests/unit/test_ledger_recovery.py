@@ -16,6 +16,9 @@ from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship, ShipError
 from .test_ledger import worked_record
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 BROKEN = b'not a SQLite database\x00synthetic original bytes\xff'
 
 

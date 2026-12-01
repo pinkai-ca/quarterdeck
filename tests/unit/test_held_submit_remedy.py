@@ -10,6 +10,9 @@ from quarterdeck.door import Door
 from .test_pending_delivery import send, setup  # noqa: F401
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.mark.parametrize("box", ["exact", "other", "empty", "ambiguous", "human", "unreadable"])
 @pytest.mark.parametrize("phase", ["submitted", "pasting"])
 def test_watch_and_status_name_submit_only_for_one_exact_pending_message(setup, monkeypatch, box, phase):

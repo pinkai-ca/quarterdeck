@@ -13,6 +13,9 @@ from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship, ShipError
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     def make(*, choices=False, role='worker'):

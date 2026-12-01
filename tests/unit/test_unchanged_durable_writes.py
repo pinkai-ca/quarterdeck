@@ -30,6 +30,9 @@ from .test_durable_writes import Disk, ProcessCrash, journal_data, message
 from .test_pending_delivery import setup, send, input_row  # noqa: F401
 from .test_status_presentation import live  # noqa: F401
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 OLD_NS = 1_000_000_000_000_000_000  # a mark no write made today can carry
 
 

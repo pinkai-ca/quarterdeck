@@ -34,6 +34,9 @@ from .resting_attempts import UNSETTLED, save_attempt, settle
 from .test_spent_only_walls import refusal, terminal_refusal_rows
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def make_sign_in(pool, expiry, *, refresh=True, grant=None):
     source = pool.config_dir / ClaudeHarness.credential_file
     body = {

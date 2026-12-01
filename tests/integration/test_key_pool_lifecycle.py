@@ -20,6 +20,9 @@ from quarterdeck.tmux import Tmux
 
 from .waiting import start_with_conversation
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 KEY = 'sk-synthetic-Q7wM2xC9zT4lP8rV3nH6'
 TAIL = KEY[-8:]
 PATIENCE = 60.0

@@ -12,6 +12,9 @@ import pytest
 from quarterdeck import (cli, fleet_post, post, post_dir, presentation, service, servicectl, ship as shipmod,
                          status_snapshot, watch)
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 POLICY = 'office_seats = ["CoUnSeL"]\nprivate_ships = ["pRiVaTe-rEvIeW"]\n'
 TEXT = 'Synthetic private message text'
 SUBJECT = 'Synthetic private subject'

@@ -22,6 +22,9 @@ from quarterdeck.ledger import UsageCommitRolledBack, UsageCommitUnproved
 from quarterdeck.ship import Pool, Ship
 from .test_ledger_pass_boundaries import AT, grow, world
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 SECRET = 'synthetic record body q7 that must never reach an alarm'
 
 

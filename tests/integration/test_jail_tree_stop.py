@@ -30,6 +30,9 @@ from .test_write_bound import jail_for, jailed
 from .waiting import wait_for
 from tests.own_tmux_servers import OwnServers
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 SRC = Path(jail_end.__file__).resolve().parent.parent
 READY = "import sys, time; open(sys.argv[1] + '/ready', 'w').close(); time.sleep(600)"
 

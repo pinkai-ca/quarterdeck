@@ -16,6 +16,9 @@ from .test_list_sessions import owned_inventory_processes, read
 from .waiting import wait_for
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture(autouse=True)
 def actor_left_behind(monkeypatch):
     """A routed command sets the actor in this process's environment before its handoff to the target's copy;

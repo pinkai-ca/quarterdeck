@@ -12,6 +12,9 @@ from quarterdeck.door import Reading
 from quarterdeck.ship import ShipError
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 OLD = unconfirmed_alert.PREFIX + '; synthetic old submission (worker)'
 OTHER = unconfirmed_alert.PREFIX + '; synthetic other submission (worker)'
 UNKNOWN = 'pending delivery journal unreadable; never resent (worker)'

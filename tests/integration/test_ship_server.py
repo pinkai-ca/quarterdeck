@@ -24,6 +24,9 @@ from ..conftest import ROOT, TEST_TICK
 from tests.own_tmux_servers import OwnServers
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def ship(monkeypatch):
     """The drydock in a short folder, so that its own socket fits; its server is ended by its path."""

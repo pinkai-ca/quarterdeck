@@ -17,6 +17,9 @@ from quarterdeck import lock_holders, servicectl, shutdown
 from quarterdeck.ship import ShipError
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 HOLDER = r'''
 import fcntl, os, signal, subprocess, sys
 from contextlib import nullcontext

@@ -14,6 +14,9 @@ from .progress import service_progress
 from .waiting import wait_for
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 KEY = 'sk-synthetic-pool-selection-test'
 SEAT = 'captain'
 

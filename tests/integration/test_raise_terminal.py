@@ -20,6 +20,9 @@ import pytest
 
 from quarterdeck import post, raise_notice, setup, ship
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 SRC = Path(__file__).resolve().parents[2] / "src"
 CHILD = '''
 import json, sys

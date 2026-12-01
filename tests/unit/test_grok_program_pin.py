@@ -18,6 +18,9 @@ from quarterdeck.ship import Pool, ProgramPinError, Session, ShipError, load
 from quarterdeck.tmux import Pane
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def pinned(tmp_path, monkeypatch):
     program = tmp_path / 'runtime/programs/grok-8.6.4-linux-x86_64'

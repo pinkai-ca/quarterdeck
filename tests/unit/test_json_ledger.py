@@ -11,6 +11,9 @@ from quarterdeck.harness.limits import Usage, Wall, Window
 from quarterdeck.ledger import Ledger
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def invoke(drydock, capsys, monkeypatch):
     monkeypatch.delenv("QD_SHIP", raising=False)

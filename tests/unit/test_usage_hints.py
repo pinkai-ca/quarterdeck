@@ -10,6 +10,9 @@ from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.ledger import Ledger
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.mark.parametrize("state", ["current", "stale", "failed", "unknown", "never"])
 def test_cli_hints_are_contextual_and_readings_stay_read_only(tmp_path, monkeypatch, capsys, state):
     (tmp_path / "ship.toml").write_text('[ship]\ncode="checkout"\nname="synthetic"\n[pools.pool]\nprovider="claude"\n')

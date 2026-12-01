@@ -11,8 +11,13 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 from quarterdeck import cli, output, post, service, ship as shipmod, status_snapshot, watch
 from quarterdeck.seat import Seat
+
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 
 def run_service(folder, release_fd):

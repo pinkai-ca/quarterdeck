@@ -23,6 +23,9 @@ from quarterdeck.ship import ShipError
 
 from .test_sandbox import namespaces_allowed
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 MiB = write_bound.MiB
 SMALL = {write_bound.SEAT: 64 * MiB, write_bound.WORKSPACE: 64 * MiB, write_bound.SMALL: 8 * MiB}
 jailed = pytest.mark.skipif(not namespaces_allowed(), reason='bubblewrap cannot make a namespace here')

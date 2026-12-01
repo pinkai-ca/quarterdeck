@@ -15,6 +15,9 @@ from quarterdeck.tmux import Tmux, TmuxError
 from .test_status_presentation import live
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def metadata(ident='%1',pid=101,width=80):
     return f'{ident}\tcrew\tworker\t{pid}\t{width}\t24\t0\t0\t\n'
 

@@ -16,6 +16,9 @@ from .progress import service_progress
 from .test_list_sessions import owned_inventory_processes, read, unseated  # noqa: F401
 from .waiting import attached_client, wait_for
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 WATCHED = {'path': None, 'opened': []}
 
 

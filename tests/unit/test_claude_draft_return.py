@@ -19,6 +19,9 @@ from .test_input_receipt import append, bind
 from .test_pending_delivery import setup
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 AT = datetime(2030, 1, 1, tzinfo=timezone.utc)
 FIRST = "Synthetic  answer\nsecond line"
 OTHER = "Synthetic unrelated input"
@@ -261,7 +264,6 @@ def test_known_empty_queue_preserves_tool_and_turn_completion_then_relaunch(tmp_
         svc.ledger.close()
 
 
-@pytest.mark.usefixtures('synthetic_disk_room')  # the machine's disk is not this test's subject
 def test_queue_unknown_is_visible_and_holds_only_proved_empty_queue_actions(setup, monkeypatch):
     svc, original, _, _ = setup
     path = original.home / "claude.jsonl"

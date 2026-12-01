@@ -12,6 +12,9 @@ from quarterdeck.post import Store
 from .test_order_attribution import AT, message, turn, measurement_snapshot
 from .test_price_rollback import old
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 BASE='fdd98eca6766e8e9662f21da34b7cb347d4c728f'
 
 

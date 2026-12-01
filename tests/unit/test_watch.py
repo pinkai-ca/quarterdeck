@@ -72,6 +72,7 @@ def test_ages_read_as_a_person_says_them():
     assert str(watch.Activity("working", "in Bash 3m")) == "working, in Bash 3m" and str(watch.Activity("idle")) == "idle"
 
 
+@pytest.mark.usefixtures('synthetic_disk_room')  # the machine's disk is not this test's subject
 def test_watch_and_seat_count_what_was_read_and_mark_what_was_not(tmp_path: Path):
     import json
     import sqlite3

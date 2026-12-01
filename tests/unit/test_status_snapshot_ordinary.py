@@ -9,6 +9,9 @@ import pytest
 from quarterdeck import cli, output, post, presentation, service, servicectl, ship as shipmod, status_snapshot, watch
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 @pytest.fixture
 def published(tmp_path, monkeypatch):
     (tmp_path / 'ship.toml').write_text('[ship]\nname="synthetic"\ncode="checkout"\n')

@@ -21,6 +21,9 @@ from quarterdeck.tmux import Tmux
 from .progress import service_progress
 from .waiting import wait_for
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 ROOT = Path(__file__).resolve().parents[2]
 QD = Path(sys.executable).parent / 'qd'  # this checkout's own qd, never an installed copy on the PATH
 

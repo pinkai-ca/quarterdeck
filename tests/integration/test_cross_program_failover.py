@@ -19,6 +19,9 @@ from tests.unit.test_pool_choices import declaration
 from .waiting import wait_for
 
 
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+
 def test_private_process_moves_fresh_with_full_messages_and_destination_program(tmp_path, tmux, monkeypatch, capsys):
     ship = declaration(tmp_path, '["first", {pool="second",harness="claude",model="synthetic-target",settings={step_seconds="0.05"}}]')
     # Program execution/configuration are synthetic; record and ownership adapters

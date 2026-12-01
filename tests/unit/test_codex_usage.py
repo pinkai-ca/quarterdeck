@@ -13,6 +13,9 @@ from quarterdeck.seat import Seat, Launched
 from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship
 
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
 AT = datetime(2032, 1, 1, tzinfo=timezone.utc)
 FIXTURE = Path(__file__).parents[1] / 'fixtures/codex/0.166.0/usage.jsonl'
 
