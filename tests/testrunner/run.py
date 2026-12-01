@@ -206,8 +206,9 @@ class Runner:
         except ChildProcessError:
             raise Refused('a step\'s leader was collected elsewhere: its session is unproved; held, nothing signalled') from None
 
-    def signal_session(self, process, handle, number) -> int:
-        """Signal every member of the step's own session by its handle; how many there were."""
+    def signal_session(self, process, handle, number) -> None:
+        """Signal every member of the step's own session that can be held, by its handle. One that can't be held is
+        not signalled and stays alive: who has ended is read from the session, never from the handles opened."""
         self.ended(process, handle)  # still held, uncollected: the session's number is still this step's
         held = procs.held_members(process.pid)
         try:
@@ -216,13 +217,13 @@ class Runner:
         finally:
             for each in held.values():
                 os.close(each)
-        return len(held)
 
     def stop_group(self, process, handle):
         """Wait for the whole step session, even when its shell has already exited."""
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
-            if not self.signal_session(process, handle, number):
+            if not procs.session_members(process.pid):
                 return
+            self.signal_session(process, handle, number)
             deadline = time.monotonic() + GRACE
             while procs.session_members(process.pid) and time.monotonic() < deadline:
                 time.sleep(.05)
@@ -235,14 +236,23 @@ class Runner:
         left = len(procs.session_members(process.pid))
         if left:
             for number in (signal.SIGTERM, signal.SIGKILL):
-                if not self.signal_session(process, handle, number):
-                    break
+                self.signal_session(process, handle, number)
                 deadline = time.monotonic() + 5
                 while procs.session_members(process.pid) and time.monotonic() < deadline:
                     time.sleep(0.1)
                 if not procs.session_members(process.pid):
                     break
+            if procs.session_members(process.pid):  # a run with live members never looks finished
+                raise Refused('a finished step still has live session members; retained for recovery')
         return left
+
+    @staticmethod
+    def end_unheld(process):
+        """A step with no handle on it: ended through this Popen's own child, not yet collected, so its number is still
+        its own. Its session is not proved ended, so the run is held."""
+        if process.returncode is None:
+            process.kill()
+            process.wait()
 
     def execute(self, argv, *, env, cwd, title, jailed=False):
         """One step in its own session, its output appended to the console, the run lock inherited."""
@@ -255,26 +265,38 @@ class Runner:
                                    pass_fds=(self.lock,),
                                    preexec_fn=partial(resources.apply_memory, self.args.memory_mib)
                                    if title == 'pytest' else None)
-        handle = os.pidfd_open(process.pid)  # this run's own child, not yet collected: the very process
+        handle = None
         try:
+            try:
+                handle = os.pidfd_open(process.pid)  # this run's own child, not yet collected: the very process
+            except OSError:
+                pass  # ended below, once its group is on the record for recovery
             self.state.setdefault('groups', []).append([process.pid, procs.start_time(process.pid)])
             write_json(self.scratch_fd, 'state.json', self.state)
             clean.record(self.root, self.run, self.state)
+            if handle is None:
+                raise Refused('a step started without a handle on it: its session is not proved ended; '
+                              'retained for recovery')
             while not self.ended(process, handle):  # never Popen's poll: it would collect the leader
                 self.check()
                 time.sleep(0.2)
         except (Stop, Refused):
-            self.stop_group(process, handle)
+            if handle is not None:
+                self.stop_group(process, handle)
             raise
         finally:
             try:
-                self.survivors += self.sweep(process, handle)
+                if handle is not None:
+                    self.survivors += self.sweep(process, handle)
+                else:
+                    self.end_unheld(process)
             finally:
                 try:
-                    if self.ended(process, handle):
+                    if handle is not None and self.ended(process, handle):
                         process.wait()  # collected only now, after its session's sweep
                 finally:
-                    os.close(handle)
+                    if handle is not None:
+                        os.close(handle)
                     self.last_exit = process.returncode
                     self.console.write(f'## {title}: exit {process.returncode}\n')
                     self.console.flush()

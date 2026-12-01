@@ -307,3 +307,105 @@ def test_the_step_loop_never_collects_its_leader_before_the_sweep():
     for name in ('stop_group', 'sweep', 'signal_session', 'ended'):
         body = inspect.getsource(getattr(run.Runner, name))
         assert not any(word in body for word in ('.poll(', '.wait(', 'killpg', 'os.kill(')), 'SIGNAL-BY-NUMBER'
+
+
+# -- a process that can't be held is never counted as ended -------------------------------------------------------------
+
+def no_handles(monkeypatch, only=None):
+    """pidfd_open fails as it does with no free descriptors: for every process, or only for ``only``'s pids."""
+    import errno
+    real = os.pidfd_open
+
+    def failing(pid, *args):
+        if only is None or pid in only():
+            raise OSError(errno.EMFILE, 'Too many open files')
+        return real(pid, *args)
+    monkeypatch.setattr(os, 'pidfd_open', failing)
+    return real
+
+
+def test_a_stopped_step_whose_members_cant_be_held_is_held_not_ended(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, 'GRACE', 0.2)
+    process, handle, stay, left, starts = step(tmp_path, 'stay')
+    real = no_handles(monkeypatch)
+    try:
+        with pytest.raises(Refused):
+            runner().stop_group(process, handle)
+        assert procs.alive({stay: starts[stay]}), 'UNHELD-SIGNALLED'
+    finally:
+        monkeypatch.setattr(os, 'pidfd_open', real)
+        cleanup(process, handle, starts)
+
+
+def test_a_finished_step_whose_members_cant_be_held_holds_the_run(tmp_path, monkeypatch):
+    process, handle, stay, left, starts = step(tmp_path, 'exit')
+    try:
+        wait_for(lambda: runner().ended(process, handle))
+        real = no_handles(monkeypatch)
+        with pytest.raises(Refused):
+            runner().sweep(process, handle)
+        monkeypatch.setattr(os, 'pidfd_open', real)
+        assert procs.alive({stay: starts[stay]}), 'UNHELD-SIGNALLED'
+    finally:
+        cleanup(process, handle, starts)
+
+
+def test_a_service_child_that_cant_be_held_leaves_the_service_held(tmp_path, scratch, monkeypatch):
+    monkeypatch.setattr(services, 'STOP_SECONDS', 0.5)
+    root, ship = scratch
+    process, start, child, child_start = service_stand_in(tmp_path, ship)
+    real = no_handles(monkeypatch, only=lambda: {child})
+    try:
+        stopped = services.stop(tmp_path / 'records', root)
+        monkeypatch.setattr(os, 'pidfd_open', real)
+        [entry] = [entry for entry in stopped['entries'] if entry.get('pid') == process.pid]
+        assert entry['outcome'] == 'held' and child in entry['left'], 'UNHELD-COUNTED-ENDED'
+        assert stopped['outcome'] == 'held', 'CLEANUP-NOT-HELD'
+        assert procs.alive({child: child_start}), 'UNHELD-SIGNALLED'
+    finally:
+        monkeypatch.setattr(os, 'pidfd_open', real)
+        end_own(child, child_start)
+        end_own(process.pid, start)
+        process.wait()
+
+
+STARTED = r"""
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])
+Path(sys.argv[1]).write_text(f'{child.pid}')
+time.sleep(600)
+"""
+
+
+def test_a_step_started_without_a_handle_is_ended_and_holds_the_run(tmp_path, monkeypatch):
+    note = tmp_path / 'started'
+    real = os.pidfd_open
+
+    def failing(pid, *args):  # once the stand-in has started its child, as a full descriptor table would refuse
+        wait_for(note.exists)
+        import errno
+        raise OSError(errno.EMFILE, 'Too many open files')
+    monkeypatch.setattr(os, 'pidfd_open', failing)
+    monkeypatch.setattr(run, 'write_json', lambda *args, **kwargs: None)
+    monkeypatch.setattr(run.clean, 'record', lambda *args, **kwargs: None)
+    worker = runner()
+    worker.console = (tmp_path / 'console').open('w')
+    worker.lock = os.open('/dev/null', os.O_RDONLY)
+    worker.state, worker.scratch_fd, worker.root, worker.run, worker.survivors = {}, None, None, 'synthetic', 0
+    child = None
+    try:
+        with pytest.raises(Refused):
+            worker.execute([sys.executable, '-c', STARTED, str(note)], env=dict(os.environ), cwd=tmp_path,
+                           title='synthetic')
+        monkeypatch.setattr(os, 'pidfd_open', real)
+        leader, leader_start = worker.state['groups'][0]
+        assert not procs.alive({leader: leader_start}), 'UNHELD-STEP-LEFT'
+        child = int(note.read_text())
+        assert procs.alive({child: procs.start_time(child)}), 'CHILD-COUNTED-ENDED'  # not proved ended: the run holds
+    finally:
+        monkeypatch.setattr(os, 'pidfd_open', real)
+        if child is not None:
+            end_own(child, procs.start_time(child))
+        worker.console.close()
+        os.close(worker.lock)

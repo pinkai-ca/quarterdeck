@@ -255,7 +255,12 @@ def stop(folder: Path | None, scratch: Path) -> dict:
             held = True
             entries.append({**entry, 'outcome': 'held', 'reason': "its ship lies outside the run's scratch; left running"})
             continue
-        handle = procs.hold(pid, start) if proved(service, scratch) else None
+        try:
+            handle = procs.hold(pid, start) if proved(service, scratch) else None
+        except procs.Unheld:
+            held = True
+            entries.append({**entry, 'outcome': 'held', 'reason': 'it could not be held; left running'})
+            continue
         if handle is not None and not proved(service, scratch):  # read again once held: the very process
             os.close(handle)
             handle = None
