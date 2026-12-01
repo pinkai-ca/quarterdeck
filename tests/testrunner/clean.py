@@ -743,9 +743,11 @@ def keep(args) -> int:
         fcntl.flock(keeps_fd, fcntl.LOCK_EX)
         try:
             fd = storage.child(root, run, create=False)
-        except (Refused, FileNotFoundError):
+        except FileNotFoundError:
             raise Refused(f'run {run} has no scratch left to keep; its result, report and failure output are '
                           'always retained') from None
+        except Refused as error:
+            raise Refused(f'run {run}: its scratch could not be reopened, so nothing was kept: {error}') from None
         try:
             state = read_json(fd, 'state.json', storage.path(root, run) / 'state.json')
             if state is None or identity(os.fstat(fd)) != state['scratch']:

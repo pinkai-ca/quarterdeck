@@ -1,5 +1,7 @@
 """Ordinary storage selection, measurement and recovery, with synthetic projects and small files."""
+import json
 import os
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,6 +9,17 @@ import pytest
 
 from tests.testrunner import clean, gitops, owned, scratch
 from tests.testrunner.layout import RESULTS, RUNS, Refused, Root, identity, new_run_id
+
+
+def stand_in_memory(monkeypatch, memory: Path, kind: str = 'tmpfs') -> None:
+    """The real filesystem reading names ``memory`` (and what is under it) as memory, by path: the stand-in lies on
+    whatever the test's own folder is, memory or disk, so a test of reopening runs where no memory is available."""
+    real = scratch.physical_filesystem
+
+    def reading(fd):
+        where = Path(os.readlink(f'/proc/self/fd/{fd}'))
+        return kind if where == memory or memory in where.parents else real(fd)
+    monkeypatch.setattr(scratch, 'physical_filesystem', reading)
 
 
 @pytest.fixture
@@ -21,6 +34,7 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(scratch, 'choose', lambda: (memory, 'tmpfs'))
     monkeypatch.setattr(scratch, 'choices', lambda bound=scratch.BOUND: iter([(memory, 'tmpfs')]))
     monkeypatch.setattr(scratch, 'filesystem', lambda fd: 'tmpfs')
+    stand_in_memory(monkeypatch, memory)
     device, measure = memory.stat().st_dev, os.fstatvfs
 
     def room(fd):  # ample room on the stand-in's device, measured truthfully elsewhere
@@ -319,3 +333,72 @@ def test_empty_files_and_directories_are_charged_for_metadata(tmp_path):
     measured = scratch.usage(tmp_path)
     assert measured['metadata_allowance_bytes'] == 2 * scratch.METADATA_ALLOWANCE
     assert measured['bytes'] >= 2 * scratch.METADATA_ALLOWANCE
+
+
+# -- a recorded reservation is reopened by its real filesystem; what is not that reservation is refused --------------
+
+@pytest.mark.parametrize('flag', [False, True], ids=['no-flag', 'disk-flag'])
+def test_a_recorded_memory_reservation_is_reopened_with_the_disk_flag_or_without(project, monkeypatch, flag):
+    run, _, _ = make_run(project)
+    if flag:
+        monkeypatch.setenv(scratch.CI_DISK_ENV, '1')
+        monkeypatch.setattr(scratch, 'filesystem', lambda fd: None)  # the disk model: nothing is memory
+    parent = scratch.parent(project, run)
+    os.close(parent)
+    fd = scratch.child(project, run, create=False)
+    os.close(fd)
+
+
+@pytest.mark.parametrize('flag', [False, True], ids=['no-flag', 'disk-flag'])
+@pytest.mark.parametrize('case', ['replaced', 'on-disk', 'identity', 'owner'])
+def test_what_is_not_the_recorded_reservation_is_refused(project, monkeypatch, case, flag):
+    run, _, _ = make_run(project)
+    record = scratch.record(project, run)
+    root = Path(record['base']) / record['root']
+    if flag:
+        monkeypatch.setenv(scratch.CI_DISK_ENV, '1')
+        monkeypatch.setattr(scratch, 'filesystem', lambda fd: None)
+    if case == 'replaced':
+        root.rename(root.with_name(root.name + '-moved'))
+        root.mkdir(mode=0o700)
+        words = 'recorded memory root identity changed'
+    elif case == 'on-disk':
+        monkeypatch.setattr(scratch, 'physical_filesystem', lambda fd: None)  # the base is no longer memory
+        words = 'recorded working storage is no longer tmpfs or ramfs'
+    elif case == 'identity':
+        data = json.loads((project.path / RESULTS / run / scratch.RECORD).read_text())
+        data['identity'] = [data['identity'][0], data['identity'][1] + 1, data['identity'][2]]
+        (project.path / RESULTS / run / scratch.RECORD).write_text(json.dumps(data))
+        words = 'recorded memory root identity changed'
+    else:
+        owner, opening = os.stat(root).st_uid, scratch.memory_root
+
+        def as_another_user(*args, **kwargs):  # only the recorded root's own opening reads another owner
+            with monkeypatch.context() as patch:
+                patch.setattr(os, 'getuid', lambda: owner + 1)
+                return opening(*args, **kwargs)
+        monkeypatch.setattr(scratch, 'memory_root', as_another_user)
+        words = re.escape(f'{root} belongs to uid')
+    with pytest.raises(Refused, match=words):
+        os.close(scratch.parent(project, run, create=False))
+
+
+def test_keep_names_a_refused_reopen_and_says_no_scratch_only_when_none_is_shown(project, monkeypatch):
+    from types import SimpleNamespace as Args
+    gitops.git(project.path, '-c', 'user.name=synthetic', '-c', 'user.email=synthetic@example.invalid',
+               'commit', '-q', '--allow-empty', '-m', 'synthetic')  # keep resolves the project by its commit
+    run, _, _ = make_run(project)
+    monkeypatch.chdir(project.path)
+    monkeypatch.setattr(scratch, 'physical_filesystem', lambda fd: None)  # its recorded memory is not memory now
+    with pytest.raises(Refused, match=(f'^run {run}: its scratch could not be reopened, so nothing was kept: .*'
+                                       'recorded working storage is no longer tmpfs or ramfs$')):
+        clean.keep(Args(run=run, reason='synthetic keep'))
+    monkeypatch.undo()
+    stand_in = Path(scratch.record(project, run)['base'])
+    stand_in_memory(monkeypatch, stand_in)
+    monkeypatch.setattr(scratch, 'filesystem', lambda fd: 'tmpfs')
+    monkeypatch.chdir(project.path)
+    import shutil
+    shutil.rmtree(scratch.path(project, run))  # the run's scratch is shown gone
+    with pytest.raises(Refused, match=f'^run {run} has no scratch left to keep; '):
+        clean.keep(Args(run=run, reason='synthetic keep'))

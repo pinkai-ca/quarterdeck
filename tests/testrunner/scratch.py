@@ -132,7 +132,9 @@ def parent(root, run, *, create=True):
     from . import procs
     where = Path(data['base']) / data['root']
     try:
-        where, fd = memory_root(root.project, data['base'], create=False, name=data['root'])
+        # A recorded reservation is reopened by its real filesystem: the disk flag decides only where NEW storage
+        # goes. The base must still be real tmpfs or ramfs, and the root its recorded identity, owner and device.
+        where, fd = memory_root(root.project, data['base'], create=False, name=data['root'], physical=True)
     except FileNotFoundError:
         if not data.get('boot') or data['boot'] == procs.boot_id():
             raise Refused(f'{where}: recorded memory project root is missing in the same or unknown boot; held') from None

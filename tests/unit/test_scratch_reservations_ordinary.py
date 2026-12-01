@@ -10,6 +10,7 @@ import pytest
 
 from tests.testrunner import clean, owned, procs, scratch
 from tests.testrunner.layout import RESULTS, Root, identity, new_run_id, reserve_run_id, write_json
+from tests.unit.test_testrun_scratch_memory import stand_in_memory
 
 
 @pytest.fixture
@@ -23,6 +24,7 @@ def capacity(tmp_path, monkeypatch):
     free = SimpleNamespace(bytes=16 * 1024 ** 3)
     monkeypatch.setattr(scratch, 'candidates', lambda: [base])
     monkeypatch.setattr(scratch, 'filesystem', lambda fd: 'tmpfs')
+    stand_in_memory(monkeypatch, base)  # a recorded reservation is reopened by its real reading
     monkeypatch.setattr(os, 'fstatvfs', lambda fd: SimpleNamespace(
         f_bavail=free.bytes, f_frsize=1, f_flag=0))
     root = Root(project)
