@@ -19,7 +19,7 @@ Here one sentence is typed in a shell. The desk passes it to the captain, on Cod
 Every agent runs in its own agent harness, such as Claude Code or Codex, in the terminal interface made for people. Each runs in a pane of tmux, which holds many terminals in one window and keeps them running when you close it. Attach at any time to watch an agent work, scroll back through what it did, or type to it yourself.
 
 - **Office and crews.** A ship is a group of agents, and there are two kinds:
-  - Your office holds the agents you talk to directly: your desk, and any others you add. You may be typing to any of them, so `qd` doesn't type into their input boxes. Instead, each one watches its inbox in the background and reads its messages as they arrive. The one exception: if that watch stops while a message is waiting, `qd` types a one-line reminder, and only into an empty input box.
+  - Your office holds the agents you talk to directly: your desk, and any others you add. You may be typing to any of them, so `qd` doesn't type into their input boxes. Instead, each one watches its inbox in the background and reads its messages as they arrive. The one exception: if that watch stops while a message is waiting, `qd` types a one-line reminder, and only into an empty input box. On Antigravity it can't, so the message waits until you next type to that agent.
   - A crew does the work. `qd` types each message into a crew agent's input box, as you would, then checks the harness's own record to see that it arrived.
 - **Your plans, your harnesses.** Quarterdeck doesn't stand between you and your subscriptions. Each subscription agent is the vendor's own harness, signed in as you. Quarterdeck types into the crew's agents and reads their records.
 - **Automatic failover.** In the ship file (`ship.toml`), set where each seat fails over to when its provider hits a limit: another plan, an API key or a local model. The seat moves at its next pause, to the next one on its list that still has room.
@@ -33,7 +33,7 @@ Linux (tested on Ubuntu 26.04.1 LTS) · Python 3.12+ · tmux 3.x · Git · MIT �
 
 ## Quick start
 
-You need at least one agent harness you can run, on a subscription you are signed in to, an API key or a local model. Setup commits what it writes, so Git needs your name and email (`git config --global user.name` and `user.email`).
+You need at least one agent harness you can run, on a subscription you are signed in to, an API key or a local model. Antigravity needs another harness beside it, since setup gives it one seat only. Setup commits what it writes, so Git needs your name and email (`git config --global user.name` and `user.email`).
 
 The agents work without approval prompts, so they never stop to ask permission. Claude Code runs with its permission prompts bypassed and Codex runs with full access. Agents on local models and other endpoints run in a bubblewrap jail by default. [What each agent may do](SECURITY.md).
 
@@ -122,6 +122,13 @@ qd attach  # open the crew in this terminal; Ctrl-b d leaves it running
 qd down    # end every agent and the service; qd down captain ends one
 ```
 
+Bring your office back, after the machine restarts for example, from the `quarterdeck` folder:
+
+```sh
+qd init                  # bring your office's desk up again
+qd --ship office attach  # open your office
+```
+
 Give orders, and follow them:
 
 ```sh
@@ -155,7 +162,8 @@ The drill is the proof you can run yourself: it kills the service in the middle 
 Keep it up to date, from the `quarterdeck` folder:
 
 ```sh
-git pull && qd sync  # bring your ship's copy of the code up to date
+git pull && qd sync    # bring your ship's copy of the code up to date
+qd --ship office sync  # the same for your office
 ```
 
 Every command that changes the ship says what it did, and every refusal says why and what would lift it. `qd --help` lists them all, and `--json` gives `status`, `watch` and `ledger` as JSON.
