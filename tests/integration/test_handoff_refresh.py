@@ -615,7 +615,7 @@ def test_a_reason_lost_or_changed_on_the_way_refuses_at_the_service(ship, tmux, 
             'empty': lambda d: d.update(why=''), 'not a word': lambda d: d.update(why=['compactions'])}[change]
     through_the_service(case, monkeypatch, edit)
     assert cli.main(['refresh', 'worker-1', case.order.id, '--why', 'compactions']) == 2
-    assert 'no reason given' in capsys.readouterr().out
+    assert 'no reason was given with it' in capsys.readouterr().out
     assert case.uses() == [] and case.now().launched().pid == case.pid
 
 
@@ -623,7 +623,7 @@ def test_an_old_caller_without_a_reason_is_refused_and_an_old_service_does_not_k
                                                                                                 monkeypatch):
     case = Case(ship, tmux, monkeypatch)
     said = handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': case.order.id})  # a C3-era request
-    assert said.startswith('refused: ') and 'no reason given' in said
+    assert said.startswith('refused: ') and 'no reason was given with it' in said
     assert case.uses() == [] and case.now().launched().pid == case.pid
     monkeypatch.setattr(svcmod, 'alive', lambda runtime: True)
     monkeypatch.setattr(svcmod, 'request', lambda *a, **k: "unknown request 'refresh'")  # main's service today
