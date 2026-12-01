@@ -13,7 +13,7 @@ What the vendors say, in their own words:
 
 ## Failover
 
-At a limit, a seat moves only to pools in its own list. It tries its other subscriptions first: those later in the list, then those earlier. It moves to a key by itself only when every subscription in the list is proved spent for that seat. When a seat starts, a key listed before every subscription is its first choice. A key listed after any subscription is used only as above, when every listed subscription is proved spent for that seat. The examples on this page move between vendors and kinds: a plan and a key. A second account with the same vendor is your own decision; read that vendor's terms first.
+At a limit, a seat moves only to pools in its own list. It first tries the pools that use no key: those later in the list, then those earlier. It moves to a key by itself only when every subscription in the list is proved spent for that seat. When a seat that is down starts by itself, it first takes a key listed before every subscription, if that key can be used. It uses a key listed after any subscription by itself only when every subscription in the list is proved spent for that seat. You can still choose a key yourself. The examples on this page move between vendors and kinds: a plan and a key. A second account with the same vendor is your own decision; read that vendor's terms first.
 
 This page quotes the vendors. It is not legal advice.
 
@@ -28,9 +28,9 @@ Every key lives in one file of yours, `~/.config/quarterdeck/keys.toml`, one lin
 
 To use a key as a fallback, list its pool after the subscription pool in the seat's pool list, for example `pool = ["claude", "anthropic-api"]`. With `qd setup`, answer `key_fallback.<program>` with the key's name in `keys.toml`. For Claude Code, include `"key_fallback": {"claude": "anthropic"}` in the JSON file you pass to `--answers`.
 
-When a provider refuses work at its limit or reports 100% usage, Quarterdeck tries eligible pools after the current one in list order and wraps to the beginning if needed. It moves the seat at the next idle break. A running seat stays on its subscription while it has room, even if an earlier subscription resets. It can return to an earlier subscription the next time it reaches a limit or when it relaunches.
+When a provider refuses work at its limit or reports 100% usage, Quarterdeck first tries the seat's other pools that use no key and have known room: those later in its list, then those earlier. It tries a usable key last, and only when every subscription in the list is proved spent for that seat. It moves the seat at the next idle break. A running seat stays on its subscription while it has room, even if an earlier subscription resets. It can return to an earlier subscription the next time it reaches a limit or when it relaunches.
 
-On each automatic launch, Quarterdeck checks pools in list order and chooses the first with known room. If it reaches a usable saved pool whose allowance is unknown, it can choose that pool even if a later one has known room.
+When Quarterdeck automatically starts a seat that is down, it checks pools in list order and chooses the first with known room. If it reaches a usable saved pool whose allowance is unknown, it can choose that pool even if a later one has known room. The exception is a key listed after a subscription. Quarterdeck does not choose that key by itself, even if it is the saved pool, until every subscription in the list is proved spent for that seat. While the key waits, Quarterdeck can start the seat on a subscription that is not proved spent, even if its room is unknown. It says when it does this. You can choose the key yourself for that launch.
 
 A key selected automatically gives way at idle to the first earlier subscription known to have room. A same-provider return keeps the conversation when Quarterdeck can verify that the program will resume it.
 
