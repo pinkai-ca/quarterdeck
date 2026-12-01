@@ -30,7 +30,8 @@ def attempt(tmp_path, monkeypatch):
 
 def go(one, **changes):
     facts = dict(launch=hashlib.sha256((one.trusted / trusted_files.LAUNCH).read_bytes()).hexdigest(), pane='%7',
-                 pid=os.getpid(), start=start_gate._start_ticks(os.getpid()), boot=start_gate._boot())
+                 pid=os.getpid(), start=start_gate._start_ticks(os.getpid()), at='2026-12-01T00:00:00+00:00',
+                 boot=start_gate._boot())
     facts.update(changes)
     return one.decide(sa.GO, facts)
 

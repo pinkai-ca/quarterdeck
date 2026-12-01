@@ -18,13 +18,16 @@ def trusted(tmp_path):
     return folder
 
 
-def launch(trusted, text='{"synthetic": "launch"}\n'):
-    (trusted / trusted_files.LAUNCH).write_text(text)
-    return sa.launch_digest(trusted)
+def launch(trusted, pid=1234, notice=None):
+    """A made-up launch record with its identity (pane, pid, start, at); its identity back."""
+    data = dict(pane='%1', pid=pid, start='99', at=f'2026-12-01T00:00:{pid % 60:02d}+00:00', notice=notice)
+    (trusted / trusted_files.LAUNCH).write_text(json.dumps(data) + '\n')
+    return sa.identity_of(data)
 
 
-def go_facts(digest):
-    return dict(launch=digest, pane='%1', pid=1234, start='99', boot=sa.boot_id())
+def go_facts(identity):
+    pane, pid, start, at = identity if identity else ('%1', 1234, '99', '2026-12-01T00:00:00+00:00')
+    return dict(launch='digest', pane=pane, pid=pid, start=start, at=at, boot=sa.boot_id())
 
 
 def test_an_attempt_is_made_whole_private_and_named_latest(trusted):
@@ -38,7 +41,7 @@ def test_an_attempt_is_made_whole_private_and_named_latest(trusted):
 
 def test_the_first_decision_is_never_replaced(trusted):
     one = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
-    assert one.decide(sa.GO, go_facts('d'))['word'] == sa.GO
+    assert one.decide(sa.GO, go_facts(None))['word'] == sa.GO
     assert one.decide(sa.CANCEL)['word'] == sa.GO, 'cancel after go meets go'
     two = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
     assert two.decide(sa.CANCEL)['word'] == sa.CANCEL
@@ -51,7 +54,7 @@ def test_go_and_cancel_made_at_the_same_moment_give_one_decision(trusted):
 
     def make(word):
         start.wait()
-        seen.append(one.decide(word, go_facts('d') if word == sa.GO else None)['word'])
+        seen.append(one.decide(word, go_facts(None) if word == sa.GO else None)['word'])
     threads = [threading.Thread(target=make, args=(sa.GO if i % 2 else sa.CANCEL,)) for i in range(16)]
     for thread in threads:
         thread.start()
@@ -66,7 +69,7 @@ def test_a_late_wake_up_after_its_folder_went_makes_no_decision(trusted):
     import shutil
     shutil.rmtree(one.path)
     with pytest.raises(FileNotFoundError):
-        one.decide(sa.GO, go_facts('d'))
+        one.decide(sa.GO, go_facts(None))
     assert not one.path.exists()
 
 
@@ -91,21 +94,23 @@ def test_settle_cancels_an_undecided_attempt_so_it_can_never_go(trusted):
     one = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'["true"]')
     assert sa.settle(trusted) == []
     assert one.decision()['word'] == sa.CANCEL and not (one.path / sa.COMMAND).exists()
-    assert one.decide(sa.GO, go_facts('d'))['word'] == sa.CANCEL
+    assert one.decide(sa.GO, go_facts(None))['word'] == sa.CANCEL
 
 
 def test_settle_reads_a_go_by_its_launch(trusted):
     one = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
-    digest = launch(trusted)
-    one.decide(sa.GO, go_facts(digest))
+    identity = launch(trusted)
+    one.decide(sa.GO, go_facts(identity))
     assert sa.settle(trusted) == [], 'the launch on file is its own'
-    launch(trusted, '{"another": "launch"}\n')
+    launch(trusted, notice='updated in place by qd')
+    assert sa.settle(trusted) == [], 'an update in place keeps its identity'
+    launch(trusted, pid=4321)
     [hold] = sa.settle(trusted)
     assert 'no longer the one on file' in hold
     (trusted / trusted_files.LAUNCH).unlink()
     [hold] = sa.settle(trusted)
     assert 'missing without its retirement' in hold
-    one.mark_retired(digest)
+    one.mark_retired('digest', identity)
     assert sa.settle(trusted) == [], 'retired by proof: settled'
 
 
@@ -113,7 +118,7 @@ def test_settle_reads_a_go_by_its_launch(trusted):
 def test_a_later_boot_settles_an_attempt_whatever_it_decided(trusted, monkeypatch, decided):
     one = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
     if decided:
-        one.decide(sa.GO, go_facts('a launch lost in a power cut'))
+        one.decide(sa.GO, go_facts(None))  # its launch lost in a power cut
     monkeypatch.setattr(sa, 'boot_id', lambda: 'a later boot')
     assert sa.settle(trusted) == []
     assert (one.decision() is None) == (not decided), 'a later boot links nothing: it only settles'
@@ -121,7 +126,7 @@ def test_a_later_boot_settles_an_attempt_whatever_it_decided(trusted, monkeypatc
 
 def test_an_unreadable_boot_settles_nothing_by_boot(trusted, monkeypatch):
     one = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
-    one.decide(sa.GO, go_facts('lost'))
+    one.decide(sa.GO, go_facts(None))
     monkeypatch.setattr(sa, 'boot_id', lambda: None)
     assert len(sa.settle(trusted)) == 1
 
@@ -147,14 +152,14 @@ def test_prune_removes_only_what_is_settled_for_good_after_a_newer_go(trusted):
     cancelled = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
     cancelled.decide(sa.CANCEL)
     retired = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
-    old = launch(trusted, '{"old": 1}\n')
+    old = launch(trusted, pid=1)
     retired.decide(sa.GO, go_facts(old))
-    retired.mark_retired(old)
+    retired.mark_retired('digest', old)
     damaged = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
     (damaged.path / sa.DECISION).write_text('{broken')
     newest = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
     assert sa.prune(trusted, newest) == [], 'nothing goes before the newest has its go'
-    newest.decide(sa.GO, go_facts(launch(trusted, '{"new": 1}\n')))
+    newest.decide(sa.GO, go_facts(launch(trusted, pid=2)))
     assert sorted(sa.prune(trusted, newest)) == sorted([cancelled.id, retired.id])
     assert damaged.path.exists() and newest.path.exists()
 

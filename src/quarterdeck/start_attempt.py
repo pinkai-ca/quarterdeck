@@ -113,6 +113,27 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+IDENTITY = ('pane', 'pid', 'start', 'at')  # a launch's identity: qd may update its record in place (an answered
+# question, an opening's notice), which changes its digest but never these
+
+
+def identity_of(data) -> tuple | None:
+    if not isinstance(data, dict):
+        return None
+    return tuple(data.get(key) for key in IDENTITY)
+
+
+def launch_identity(trusted: Path) -> tuple | None:
+    """The identity of the launch record on file, or None when there is none; Damaged when it is not whole."""
+    raw = _read(Path(trusted) / trusted_files.LAUNCH, LAUNCH_LIMIT)
+    if raw is None:
+        return None
+    try:
+        return identity_of(json.loads(raw))
+    except ValueError:
+        raise Damaged('launch.json is not whole') from None
+
+
 def launch_digest(trusted: Path) -> str | None:
     """The digest of the launch record on file, or None when there is none."""
     raw = _read(Path(trusted) / trusted_files.LAUNCH, LAUNCH_LIMIT)
@@ -134,12 +155,12 @@ class Attempt:
         if data is not None and (data['word'] not in (GO, CANCEL) or data['attempt'] != self.id):
             raise Damaged('decision is not this attempt\'s')
         if data is not None and data['word'] == GO and any(
-                key not in data for key in ('launch', 'pane', 'pid', 'start', 'boot')):
+                key not in data for key in ('launch', 'pane', 'pid', 'start', 'at', 'boot')):
             raise Damaged('decision is not its form')
         return data
 
     def retired(self) -> dict | None:
-        return _json(self.path / RETIRED, ('attempt', 'launch'))
+        return _json(self.path / RETIRED, ('attempt', 'launch', 'identity'))
 
     def decide(self, word: str, facts: dict | None = None) -> dict:
         """Make the one decision, or meet the one already made; the decision on file, read back.
@@ -172,10 +193,10 @@ class Attempt:
     def opened(self) -> dict | None:
         return _json(self.path / OPENED, ('attempt', 'pane', 'pid', 'start'))
 
-    def mark_retired(self, launch: str) -> None:
+    def mark_retired(self, launch: str, identity: tuple) -> None:
         """Before a retirement removes the launch record: this attempt's launch was retired by proof."""
-        _create(self.path / RETIRED, (json.dumps(dict(version=VERSION, attempt=self.id, launch=launch),
-                                                 sort_keys=True) + '\n').encode())
+        _create(self.path / RETIRED, (json.dumps(dict(version=VERSION, attempt=self.id, launch=launch,
+                                                      identity=list(identity)), sort_keys=True) + '\n').encode())
 
     def take_command(self) -> bytes | None:
         """The command, read and removed: once 'go' is used or 'cancel' has won it is not needed again."""
@@ -249,7 +270,7 @@ def settle(trusted: Path) -> list[str]:
     holds = []
     boot = boot_id()
     try:
-        on_file = launch_digest(trusted)
+        on_file = launch_identity(trusted)
         attempts = every(trusted)
     except Damaged as error:
         return [f'its start records cannot be read ({error})']
@@ -268,7 +289,7 @@ def settle(trusted: Path) -> list[str]:
                 continue
             if attempt.retired() is not None:
                 continue
-            if on_file == made['launch']:
+            if on_file == identity_of(made):
                 continue  # its launch is the one on file: the recorded launch, read as ever
             holds.append(f'an earlier start of it ({short}) went with a launch record that is '
                          + ('missing without its retirement' if on_file is None else 'no longer the one on file'))
@@ -289,7 +310,7 @@ def prune(trusted: Path, newest: Attempt) -> list[str]:
         made = newest.decision()
         if made is None or made['word'] != GO:
             return removed
-        on_file = launch_digest(trusted)
+        on_file = launch_identity(trusted)
         attempts = every(trusted)
     except (Damaged, OSError):
         return removed
@@ -300,7 +321,7 @@ def prune(trusted: Path, newest: Attempt) -> list[str]:
             meta, decision = attempt.attempt(), attempt.decision()
             earlier_boot = bool(meta and boot and meta.get('boot') and meta['boot'] != boot)
             done = (decision is not None and (decision['word'] == CANCEL
-                                              or (attempt.retired() is not None and decision['launch'] != on_file)))
+                                              or (attempt.retired() is not None and identity_of(decision) != on_file)))
             if done or (earlier_boot and decision is not None):
                 shutil.rmtree(attempt.path)
                 removed.append(attempt.id)

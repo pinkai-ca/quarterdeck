@@ -862,15 +862,15 @@ class Seat:
                     raise LaunchUnreadable(f"{name}: its start was cancelled before it went; this seat is held, no "
                                            "other")
                 return
-            own = _launch_digest(self.trusted)
+            own = None if result is None else (result.pane, result.pid, result.start, result.at)
             retired = newest.retired()
             if retired is not None:
-                if own is None or own == retired['launch']:
+                if own is None or list(own) == retired['identity']:
                     return  # retired by proof: its record is gone, or goes with this retirement
                 raise LaunchUnreadable(f"{name}: a launch record is on file that its start did not go with; this "
                                        "seat is held, no other")
-            if own == made['launch']:
-                return
+            if own == start_attempt.identity_of(made):
+                return  # the launch its start went with (updated in place by qd, or as written)
             raise LaunchUnreadable(f"{name}: its start went with a launch record that is "
                                    + ('missing without its retirement' if own is None else 'not the one on file')
                                    + "; this seat is held, no other")
@@ -2008,7 +2008,7 @@ class Seat:
         if launched.start is None or own is None:
             raise ShipError(f'{self.name}: its start cannot be checked; nothing was started')
         made = attempt.decide(start_attempt.GO, dict(launch=own, pane=pane.id, pid=pane.pid, start=launched.start,
-                                                      boot=start_attempt.boot_id()))
+                                                      at=launched.at, boot=start_attempt.boot_id()))
         if made['word'] != start_attempt.GO:
             if start_attempt.launch_digest(self.trusted) == own:
                 (self.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
@@ -2228,10 +2228,11 @@ class Seat:
         newest = start_attempt.latest(self.trusted)
         if newest is None:
             return
-        made, own = newest.decision(), start_attempt.launch_digest(self.trusted)
-        if made is None or made['word'] != start_attempt.GO or made['launch'] != own or newest.retired() is not None:
+        made, own = newest.decision(), start_attempt.launch_identity(self.trusted)
+        if (made is None or made['word'] != start_attempt.GO or own != start_attempt.identity_of(made)
+                or newest.retired() is not None):
             return
-        newest.mark_retired(own)
+        newest.mark_retired(start_attempt.launch_digest(self.trusted), own)
 
     def relaunch_refused(self) -> str | None:
         """Plain words for the status line while the seat is down because its relaunch met a program still ending."""

@@ -40,12 +40,20 @@ def test_an_undecided_start_holds_the_seat(seat):
         again(seat).pane()
 
 
+def test_an_update_in_place_by_qd_reads_as_the_same_launch(seat):
+    path = seat.trusted / trusted_files.LAUNCH
+    data = json.loads(path.read_text())
+    data['notice'] = 'synthetic: an opening notice, written by qd in place'
+    path.write_text(json.dumps(data))
+    assert again(seat).launched() is not None
+
+
 @pytest.mark.parametrize('how', ['replaced', 'missing'])
 def test_a_go_whose_launch_is_not_on_file_holds_the_seat(seat, how):
     path = seat.trusted / trusted_files.LAUNCH
     if how == 'replaced':
         data = json.loads(path.read_text())
-        data['notice'] = 'synthetic: written by another copy'
+        data['at'] = '2001-01-01T00:00:00+00:00'  # another start's launch: another identity
         path.write_text(json.dumps(data))
         words = 'not the one on file'
     else:
@@ -63,7 +71,7 @@ def test_a_launch_retired_by_proof_is_not_a_mismatch(seat):
 
 def test_a_cut_between_the_retired_mark_and_the_removal_reads_the_record_as_it_stands(seat):
     newest = sa.latest(seat.trusted)
-    newest.mark_retired(sa.launch_digest(seat.trusted))  # the removal never came
+    newest.mark_retired(sa.launch_digest(seat.trusted), sa.launch_identity(seat.trusted))  # the removal never came
     assert again(seat).launched() is not None
 
 
