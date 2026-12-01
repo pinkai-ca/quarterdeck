@@ -69,5 +69,5 @@ def read(ship, seats) -> Caller:
     if claimed is not None:
         return Caller('seat', claimed, 'QD_SEAT names it')
     if ancestry is None:
-        return Caller('uncertain', why='its process ancestry cannot be read')
+        return Caller('uncertain', why="this process's ancestry cannot be read")
     return Caller('terminal', why='no QD_SEAT and no seat\'s pane above this process')

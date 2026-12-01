@@ -170,8 +170,12 @@ def test_an_uncertain_caller_holds_and_ends_nothing(ship, tmux, capsys, monkeypa
     stand_in = StandIn(monkeypatch)
     before = snapshot(ship, 'desk')
     code, out, err = run(capsys, 'fresh', 'desk')
-    assert code == 2 and err.startswith('qd: desk was not started fresh. qd could not tell which seat this command '
-                                        'came from (') and err.endswith('). Nothing was ended.')
+    why = {'conflicting': "QD_SEAT names worker-1 but this process runs in desk's pane",
+           'unknown seat': "QD_SEAT names 'ghost', which is no seat of this ship",
+           'two seats': 'this process descends from more than one seat (desk, worker-1)',
+           'ancestry unreadable': "this process's ancestry cannot be read"}[state]
+    assert code == 2 and err == (f'qd: desk was not started fresh. qd could not tell which seat this command came '
+                                 f'from ({why}). Nothing was ended.')
     assert stand_in.calls == [] and snapshot(ship, 'desk') == before
 
 
