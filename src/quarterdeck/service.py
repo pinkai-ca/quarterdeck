@@ -3090,7 +3090,10 @@ class Service:
                               if seat.declaration.for_pool(pool).harness != seat.spec.harness
                               else 'the existing conversation could not be identified')
                     raise resume_target.Unproved(seat.name, reason, launch=seat.launched(), pool=pool)
-                proof = seat.failover_to(pool)
+                if not returning and quota.by_key(seat.ship.pools.get(pool)):
+                    proof = seat.failover_to(pool, key_rule=True)  # the key rule again, the step before the down
+                else:
+                    proof = seat.failover_to(pool)
             except resume_target.Unproved as error:
                 if relaunch_intent.destination_recorded(seat):
                     raise ShipError(f'{seat.name}: resume became unproved after the move began') from error

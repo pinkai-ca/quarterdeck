@@ -688,23 +688,26 @@ class Seat:
         if book is None:
             return 'no ledger proves its subscriptions spent'
         try:
+            if found := keyfile.problem(self.ship.pool(target)):  # its key file's present state, read now
+                return f'its key {target} cannot be used: {found}'
             if not quota.cached_open(self.ship, book, target, self):
-                return f'its key {target} has no room: missing, refused or past its budget'
+                return f'its key {target} has no room: its budget is spent or its limit reached'
             return quota.key_wait(book, self, running=running)
         finally:
             book.close()
 
-    def failover_to(self, pool: str, *, ready=None) -> str | None:
-        """Preserve the source before selecting another program or paying pool."""
+    def failover_to(self, pool: str, *, ready=None, key_rule: bool = False) -> str | None:
+        """Preserve the source before selecting another program or paying pool. ``key_rule``: an automatic move, whose
+        key must still be admitted by the key rule when the destination is about to be committed."""
         with self._lifecycle(automatic=ready is not None, resting_clear=True):
             if ready is not None:
                 if not ready():
                     return None
                 from . import compaction
                 compaction.disarm(self, adopt_successor=True)
-            return self._failover_to(pool)
+            return self._failover_to(pool, key_rule=key_rule)
 
-    def _failover_to(self, pool: str, *, reserve=None) -> str | None:
+    def _failover_to(self, pool: str, *, reserve=None, key_rule: bool = False) -> str | None:
         """``reserve(target, unproved)`` admits the move once the conversation is read. With a reservation, a crew
         conversation that cannot be proved is offered to it as a new conversation; the reservation decides."""
         from .recovery import require_clear
@@ -727,11 +730,20 @@ class Seat:
                 return None
             from . import compaction
             compaction.disarm(self, adopt_successor=True)
-        from . import relaunch_intent
+        from . import relaunch_intent, quota
         relaunch_intent.record_destination(self, resume, pool=pool, harness=selected.harness, target=target)
         self.record()
         if self.launched() is None:
             self._reseed_for_launch()
+        # A key is read again as late as the source allows, the step before its retirement. An automatic move whose key
+        # the rule no longer admits, its key file included, returns with nothing moved: its section ends and clears
+        # its intent. A person's choice is refused at its own door (a select section clears its intent too).
+        if quota.by_key(self.ship.pools.get(pool)):
+            if key_rule:
+                if self._key_admission(pool, running=True) is not None:
+                    return None
+            else:
+                self._accept_pool(selected, self.ship.pool(pool))
         stopped = self._relaunch_down()
         self.move_to(pool)
         self.spec = selected
@@ -2300,10 +2312,12 @@ class Seat:
         same_program = selected.harness == self.spec.harness
         resume = resume and same_program and self.resumable()
         prepared = self._require_resume(selected, pool=target) if resume else None
-        if self._key_admission(target, running=True) is not None:
-            return None  # read again before the source is retired: the key waits, and the seat relaunches where it is
         from . import relaunch_intent
         relaunch_intent.record_destination(self, resume, pool=target, harness=selected.harness, target=prepared)
+        if self._key_admission(target, running=True) is not None:
+            # Read again the step before the source is retired: the key waits, and the seat relaunches where it is.
+            # Its caller records its own destination over this one before it ends anything.
+            return None
         stopped = self._relaunch_down()
         self.move_to(target)
         self.spec = selected

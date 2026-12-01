@@ -978,3 +978,162 @@ def test_a_crash_at_each_point_launches_once_at_most_and_never_the_old_key(resum
     else:
         assert saved is None and r.seat.pool.name == 'third' and len(r.launches) == 1
     print(point, relaunch_status(r))
+
+
+# -- the key's own usability, read again at the last boundary before the source is retired ------------------------------
+
+OTHER_KEY = 'sk-synthetic-R8xN3yD0uA5mQ9wS4oJ7'
+KEY_STATES = ['missing', 'unreadable', 'refused', 'replaced', 'working']
+
+
+def key_now(key_file, how):
+    """The key file after the key was chosen: never a real key, never read for its value here."""
+    if how == 'missing':
+        key_file.write(other=KEY)
+    elif how == 'unreadable':
+        key_file.path.chmod(0o000)
+    elif how == 'refused':
+        key_file.path.write_text('paid = "unterminated\n')
+    elif how == 'replaced':
+        key_file.write(paid=OTHER_KEY)
+
+
+def after(monkeypatch, owner, name, effect):
+    original = getattr(owner, name)
+
+    def then(*args, **kwargs):
+        found = original(*args, **kwargs)
+        effect()
+        return found
+    monkeypatch.setattr(owner, name, then)
+
+
+def source_kept(r):
+    return r.live['pane'] is not None and r.seat.pool.name == 'first' and r.launches == []
+
+
+@pytest.mark.parametrize('how', KEY_STATES)
+def test_the_move_at_a_limit_reads_its_key_again_before_the_source_is_retired(on_first, key_file, monkeypatch, how):
+    r = on_first
+    state(r.svc, 'third', 'spent')
+    after(monkeypatch, Seat, '_observe_selection', lambda: key_now(key_file, how))  # the door's own key read
+    r.svc.failover()
+    if how in ('replaced', 'working'):
+        assert r.seat.pool.name == 'second' and len(r.launches) == 1
+    else:
+        assert source_kept(r), 'the source is left as it is'
+
+
+@pytest.mark.parametrize('change', ['subscription-open', 'own-reset', 'key-budget'])
+def test_the_move_at_a_limit_reads_the_whole_rule_again_at_that_boundary(on_first, monkeypatch, change):
+    r = on_first
+    state(r.svc, 'third', 'spent')
+
+    def effect():
+        if change == 'subscription-open':
+            state(r.svc, 'third', 'room')
+        elif change == 'own-reset':
+            own(r.svc, 'reset')
+        else:
+            r.seat.ship.pools['second'] = replace(r.seat.ship.pools['second'], budget='1 USD/month')
+            monkeypatch.setattr(r.svc.ledger, 'spend', lambda pool, since: (2.0, 0) if pool == 'second' else (0.0, 0))
+    after(monkeypatch, Seat, '_observe_selection', effect)
+    r.svc.failover()
+    assert source_kept(r)
+
+
+@pytest.mark.parametrize('how', KEY_STATES)
+def test_a_restart_off_a_wall_reads_its_key_again_before_the_source_is_retired(on_first, key_file, monkeypatch, how):
+    r = on_first
+    state(r.svc, 'third', 'spent')
+    after(monkeypatch, Seat, '_observe_selection', lambda: key_now(key_file, how))
+    moved = r.seat._relaunch_off_wall(resume=True)
+    if how in ('replaced', 'working'):
+        assert moved is not None and r.seat.pool.name == 'second'
+    else:
+        assert moved is None and source_kept(r), 'relaunched where it is'
+
+
+@pytest.mark.parametrize('how', KEY_STATES)
+def test_a_launch_of_a_down_seat_reads_its_key_again(running, key_file, monkeypatch, how):
+    r = running
+    key_file.write(paid=KEY)
+    keyed(r, 'third')
+    usage(r.svc, 'second', 1.0)
+    r.live['pane'] = None
+    after(monkeypatch, Seat, 'launch_choice', lambda: key_now(key_file, how))
+    if how in ('replaced', 'working'):
+        r.seat.up()
+        assert r.seat.pool.name == 'third' and len(r.launches) == 1
+    else:
+        with pytest.raises(ShipError, match=r'^worker: (not launched on its key third: its key third cannot be used: '
+                                            r'.*|its pool third: .*; nothing was started)$'):
+            r.seat.up()  # refused at the launch's own key door, or at the key rule's: before anything starts
+        assert r.launches == [] and r.seat.pool.name == 'first', 'nothing started, its saved choice unchanged'
+
+
+@pytest.mark.parametrize('how', KEY_STATES)
+def test_a_fresh_start_from_a_withdrawn_pool_reads_its_key_again(running, key_file, monkeypatch, how):
+    r = running
+    key_file.write(paid=KEY)
+    keyed(r, 'third')
+    usage(r.svc, 'second', 1.0)
+    monkeypatch.setattr(Seat, 'withdrawn_pool', property(lambda seat: 'withdrawn'))
+    after(monkeypatch, Seat, 'launch_choice', lambda: key_now(key_file, how))
+    monkeypatch.setattr(Seat, '_fresh_on_pool', lambda seat, pool: f'started on {pool}')  # its launch, after the check
+    if how in ('replaced', 'working'):
+        assert r.seat.fresh(explicit=True) == 'started on third'
+    else:
+        with pytest.raises(ShipError, match='^worker: not started fresh on its key third: its key third cannot be used'):
+            r.seat.fresh(explicit=True)
+        assert r.live['pane'] is not None
+
+
+@pytest.mark.parametrize('how', ['missing', 'unreadable', 'refused'])
+def test_a_recorded_key_that_cannot_be_used_is_chosen_again_never_replayed(keyed_down, key_file, how):
+    r = keyed_down
+    recorded(r)  # a recorded fresh start; every subscription spent
+    key_now(key_file, how)
+    logs = next_service(r)
+    assert not (r.seat.is_up and r.seat.pool.name == 'second')
+    assert any(d.get('outcome') == 'rechosen' and 'cannot be used' in d.get('reason', '') for _, d in logs), logs
+
+
+@pytest.mark.parametrize('how', ['missing', 'unreadable', 'refused'])
+def test_a_persons_unusable_key_is_refused_without_falling_back(on_first, key_file, monkeypatch, how):
+    from quarterdeck.ship import KeyRefused
+    r = on_first
+    after(monkeypatch, Seat, '_observe_selection', lambda: key_now(key_file, how))
+    with pytest.raises(KeyRefused, match='^worker: its pool second: .*; nothing was started$'):
+        r.seat.failover_to('second')  # qd set worker pool=second: no key rule, its own door
+    assert source_kept(r)
+
+
+@pytest.mark.parametrize('how', ['missing', 'unreadable', 'refused'])
+def test_a_first_listed_key_that_cannot_be_used_gives_way(matrix, key_file, how):
+    svc, seat = matrix(('paid', 'sub1'), 'paid')
+    usage(svc, 'sub1', 0.2)
+    key_now(key_file, how)
+    assert seat.launch_choice()[0] == 'sub1'
+
+
+# -- the window that remains: a key changed after the last check, inside the down itself --------------------------------
+
+def test_after_the_last_check_at_a_limit_the_launch_refuses_and_the_seat_is_named_down(on_first, key_file, monkeypatch):
+    r = on_first
+    state(r.svc, 'third', 'spent')
+    after(monkeypatch, Seat, '_key_admission', lambda: key_now(key_file, 'missing'))  # the last in-process check
+    r.svc.failover()
+    assert r.live['pane'] is None and r.launches == [], 'the source was retired; the launch refused at its own door'
+    assert any('move to second held: seat is down after the failed transition; needs a human' in line
+               for line in watch.service_holds(r.svc.runtime))
+
+
+def test_after_the_last_check_off_a_wall_the_launch_refuses_nothing_started(on_first, key_file, monkeypatch):
+    from quarterdeck.ship import KeyRefused
+    r = on_first
+    state(r.svc, 'third', 'spent')
+    after(monkeypatch, Seat, '_key_admission', lambda: key_now(key_file, 'missing'))
+    with pytest.raises(KeyRefused, match='^worker: its pool second: key paid is not in .*; nothing was started$'):
+        r.seat._relaunch_off_wall(resume=True)
+    assert r.live['pane'] is None and r.launches == []
