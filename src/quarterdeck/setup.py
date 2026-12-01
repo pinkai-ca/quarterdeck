@@ -6,6 +6,7 @@ and qd set's application path; the conversation does not maintain another config
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shlex
 import shutil
@@ -19,7 +20,7 @@ from .drill import Check
 from .harness import setup_programs
 from .ship import Ship, ShipError
 from .setup_answers import Conversation, MAPS, SCALARS, ROLES, MISSING, read_answers
-from . import setup_answers, setup_proposal
+from . import setup_answers, setup_proposal, setup_save
 
 
 def _git_marker(folder: Path) -> bool | None:
@@ -61,6 +62,9 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--edit", action="append", metavar="FIELD=VALUE", help="revise a proposal field; JSON for structured values")
     parser.add_argument("--use-defaults", choices=("yes", "no"), help="explicitly use established suggestions for missing declaration answers")
     parser.add_argument("--accept", choices=("yes", "no"), help="accept the complete proposal before any writes; separate from check/start consent")
+    parser.add_argument("--proposal-code", metavar="CODE",
+                        help="detect a changed answers-file proposal before saving; show the full proposal and get approval "
+                             "separately. Requires a new office and crew with --accept yes --check no --start no")
     parser.add_argument("--disposable", choices=("yes", "no"),
                         help="mark this new project a throwaway (as qd init --disposable): every subscription pool is "
                              "staged inside it, linked to your shared sign-in, which receives only a renewal proved "
@@ -351,6 +355,19 @@ def git_identity(project: Path) -> dict[str, str]:
     return identity
 
 
+def office_templates() -> dict[str, str]:
+    source = standing.project_dir() / "ships" / "office"
+    names = ("ship.toml", "orders.md", "README.md", "roles/desk.md")
+    try:
+        return {name: (source / name).read_text() for name in names}
+    except (OSError, UnicodeError) as error:
+        raise ShipError(f"office template unavailable ({type(error).__name__}); install this version's packaged resources") from None
+
+
+def office_ignore(declared: Ship) -> str:
+    return "/runtime/\n" + ("/work/\n" if jailed_work_folders(declared) else "")
+
+
 def init_office(args: argparse.Namespace, *, operations: Operations | None = None, start: bool = True,
                 declaration: str | None = None, disposable: bool = False, life: str | None = None) -> list[str]:
     """Copy only the office declarations, commit them, then use normal up for its desk.
@@ -371,12 +388,7 @@ def init_office(args: argparse.Namespace, *, operations: Operations | None = Non
     if not folder.exists() or (folder.is_dir() and not any(folder.iterdir())):
         if not folder.parent.is_dir():
             raise ShipError(f"office parent {folder.parent} must already exist; create it before qd init")
-        source = standing.project_dir() / "ships" / "office"
-        names = ("ship.toml", "orders.md", "README.md", "roles/desk.md")
-        try:
-            files = {name: (source / name).read_text() for name in names}
-        except (OSError, UnicodeError) as error:
-            raise ShipError(f"office template unavailable ({type(error).__name__}); install this version's packaged resources") from None
+        files = office_templates()
         if declaration is not None:
             files["ship.toml"] = declaration
         declared = ships._from_text(files["ship.toml"], folder)
@@ -386,7 +398,7 @@ def init_office(args: argparse.Namespace, *, operations: Operations | None = Non
             from . import pool_fence
             files["ship.toml"], staged = pool_fence.stage(root, folder, files["ship.toml"], folder)
         # A jailed seat's own working folder under work/ is ignored with the runtime: nothing in it is the office's.
-        ignored = "/runtime/\n" + ("/work/\n" if jailed_work_folders(declared) else "")
+        ignored = office_ignore(declared)
         identity = git_identity(project)
         # law: one-folder
         # The fence's empty mount point is inside the project, where the office's
@@ -402,7 +414,7 @@ def init_office(args: argparse.Namespace, *, operations: Operations | None = Non
             ships._write_atomically(path, text)
         try:
             ships._git(folder, "init", "--quiet")
-            commit = ships.commit(folder, [*names, ".gitignore"], "qd init: declare office", identity=identity)
+            commit = ships.commit(folder, [*files, ".gitignore"], "qd init: declare office", identity=identity)
         except ShipError as error:
             raise ShipError(f"office files saved in {folder}, but its first commit is unfinished: {error}; "
                             "resolve git identity and commit only its declaration, orders, cards, README and .gitignore before rerunning qd init") from None
@@ -428,23 +440,39 @@ def init_office(args: argparse.Namespace, *, operations: Operations | None = Non
 
 
 def conversation_for(args: argparse.Namespace) -> Conversation:
-    return Conversation(read_answers(args), interactive=sys.stdin.isatty() and not args.json and not args.answers,
-                        write=lambda line: print(line, file=sys.stderr if args.json else sys.stdout, flush=True))
+    answers = read_answers(args)
+    strict_output = "proposal_code" in answers or (args.answers and not any(
+        field in answers for field in ("accept", "check", "start")))
+    stream_name = "stderr" if args.json else "stdout"
+
+    def write(line):
+        if strict_output:
+            setup_save.write_line(line, stream_name)
+        else:
+            print(line, file=getattr(sys, stream_name), flush=True)
+
+    return Conversation(answers, interactive=sys.stdin.isatty() and not args.json and not args.answers, write=write)
 
 
 def first_step(args: argparse.Namespace, *, operations: Operations | None = None,
                conversation: Conversation | None = None):
     """Create the office before the crew, sharing answers and a single acceptance."""
     operations = operations or Operations()
-    refuse_expired_project(operations.project_folder())
-    folder = office_folder(operations.project_folder())
+    project = operations.project_folder().resolve()
+    refuse_expired_project(project)
+    if conversation is not None or getattr(args, "answers", None) or getattr(args, "proposal_code", None) is not None:
+        conversation = conversation or conversation_for(args)
+        if "proposal_code" in conversation.answers:
+            require_coded_setup(args, conversation.answers, project)
+            return run(args, operations=operations, conversation=conversation, initialize_office=True)
+    folder = office_folder(project)
     if (folder / "ship.toml").exists():
         if ships.load(folder).kind != "office":
             raise ShipError(f"{folder} is not an office; resolve it before qd setup")
         return run(args, operations=operations, conversation=conversation)
     conversation = conversation or conversation_for(args)
     answers = conversation.answers
-    if _names_existing_ship(answers) and embedded_office(operations.project_folder().resolve()) is not None:
+    if _names_existing_ship(answers) and embedded_office(project) is not None:
         # The office still lives in a ship and has no folder of its own (SHIPS.md: it stays there until the person
         # moves it). Keeping or updating an existing ship runs the crew wizard on it, as before offices existed: no
         # office is made and nothing is moved. Any other run still goes toward an office, and is refused, naming it.
@@ -513,6 +541,54 @@ def require_program(name: str, available: dict) -> None:
     if not available[name][0].passed:
         raise ShipError(f"{setup_programs.label(name)} is not on PATH. "
                         "Install it or add it to PATH, or choose a program that was found.")
+
+
+def planned_crew(answers, project):
+    # Match the wizard's name and folder suggestions, and refuse aliases to other destinations.
+    name = answers.get("name", "aurora").strip()
+    target = Path(answers.get("folder", str(project / "ships" / name)).strip()).expanduser()
+    return Path(os.path.abspath(target))
+
+
+def ordinary_new_plan(answers, project):
+    from . import pool_fence
+    if answers.get("disposable") == "yes" or "life" in answers or pool_fence.marked(project):
+        raise setup_save.UnsupportedPlan("proposal codes do not support throwaway projects")
+    if "existing" in answers:
+        raise setup_save.UnsupportedPlan("proposal codes do not support keeping or updating an existing ship")
+    crew = planned_crew(answers, project)
+    setup_save.targets(project, crew)
+    return crew
+
+
+def require_coded_setup(args, answers, project):
+    if not args.answers:
+        raise ShipError("a proposal code requires --answers FILE; nothing was saved")
+    declarations = {name: value for name, value in answers.items() if name not in ("accept", "check", "start")}
+    if not setup_answers.asks_for_crew(declarations):
+        raise ShipError("proposal codes require both a new office and a new crew; nothing was saved")
+    for field, value in (("accept", "yes"), ("check", "no"), ("start", "no")):
+        if answers.get(field) != value:
+            raise ShipError(f"a proposal code requires explicit {field}={value}; nothing was saved")
+    try:
+        ordinary_new_plan(answers, project)
+    except setup_save.UnsupportedPlan as error:
+        raise ShipError(f"{error}; nothing was saved") from None
+
+
+def prepare_save(project, proposal, answers):
+    if proposal.mode != "new" or proposal.office is None:
+        raise setup_save.UnsupportedPlan("proposal codes require both a new office and a new crew")
+    crew = ordinary_new_plan(answers, project)
+    if crew != proposal.ship.folder or proposal.office.folder != project / "office":
+        raise setup_save.UnsupportedPlan("setup resolved a proposal destination through an alias")
+    if proposal.ship.tended_by is not None:
+        raise setup_save.UnsupportedPlan("proposal codes do not support a tendered crew")
+    refuse_embedded_office(project)
+    files = office_templates()
+    files["ship.toml"] = proposal.office_text
+    files[".gitignore"] = office_ignore(proposal.office)
+    return setup_save.freeze(project, crew, files, ships.crew_files(proposal.text, proposal.orders))
 
 
 def program_list(value: str, available: dict) -> list[str]:
@@ -768,14 +844,19 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
     operations = operations or Operations()
     conversation = conversation or conversation_for(args)
     text, orders, defaults = template()
-    office_path = office_folder(operations.project_folder())
-    office = ships.load(office_path) if (office_path / "ship.toml").exists() else None
+    project = operations.project_folder().resolve()
+    office_path = office_folder(project)
+    expected = conversation.answers.get("proposal_code")
+    office = ships.load(office_path) if expected is None and (office_path / "ship.toml").exists() else None
     if office is not None and office.kind != "office":
         raise ShipError(f"{office_path} is not an office; resolve it before qd setup")
     if office is not None or initialize_office:
         orders = orders.replace("through the desk.", "through the office's desk (desk@office).")
     available = operations.discover(defaults)
     show_programs(conversation, available)
+    preview = (initialize_office and getattr(args, "answers", None)
+               and not any(field in conversation.answers for field in ("accept", "check", "start")))
+    plan = None
     while True:
         proposal = setup_proposal.build(conversation, operations, text, orders, defaults, available,
                                         include_desk=office is None, project_office=office)
@@ -785,8 +866,28 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
             raise ShipError("this ship still holds a desk; move it explicitly before using the office's crew wizard")
         data = setup_proposal.summary(proposal.ship, setup_proposal.display_control, existing=proposal.existing,
                                       office=proposal.office or office)
-        for note in validate_declaration(proposal.ship):
+        notes = validate_declaration(proposal.ship)
+        for note in notes:
             conversation.say(note)
+        if expected is not None or preview:
+            try:
+                plan = prepare_save(project, proposal, conversation.answers)
+            except setup_save.UnsupportedPlan as error:
+                if expected is not None:
+                    raise ShipError(f"{error}; nothing was saved") from None
+            if plan is not None:
+                # Use the same rendering and missing-accept diagnostic as the ordinary review.
+                for line in setup_proposal.render_summary(data):
+                    conversation.say(line)
+                code = plan.code(data, notes)
+                if expected != code:
+                    conversation.say(f"Proposal code: {code}")
+                    conversation.say("Show the full proposal and get approval separately. The code only detects changes.")
+                    setup_save.check_output()
+                    if expected is None:
+                        conversation.missing("accept")
+                    raise ShipError("setup proposal changed; nothing was saved. Show the full new proposal and ask again")
+                break
         accepted = conversation.review(lambda: setup_proposal.render_summary(data))
         if accepted is not None:
             break
@@ -796,6 +897,10 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
             from .output import Reading
             return Reading({**data, "result": office_lines + lines}, lambda reading: reading["result"])
         return lines
+    if plan is not None:
+        identity = git_identity(project)
+        setup_save.check_output()
+        return finish(setup_save.Save(plan).run(identity))
     if not accepted:
         return finish(["Setup stopped before acceptance; no ship changes were written."])
     root = disposable_root(operations.project_folder(), conversation.answers.get("disposable") == "yes",

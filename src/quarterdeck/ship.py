@@ -1412,6 +1412,10 @@ def _write_atomically(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def crew_files(text: str, orders: str) -> dict[str, str]:
+    return {"ship.toml": text, "orders.md": orders, ".gitignore": f"/{RUNTIME}/\n"}
+
+
 def create(folder: Path, text: str, orders: str, *, identity: dict[str, str] | None = None) -> Ship:
     """Create one new ship from a validated declaration; never replace an existing folder."""
     declared = _from_text(text, folder)
@@ -1421,12 +1425,12 @@ def create(folder: Path, text: str, orders: str, *, identity: dict[str, str] | N
         folder.mkdir()  # exclusive creation; its parent must already exist
     except FileExistsError:
         raise ShipError(f"{folder} already exists; rerun qd setup to view or change its ship") from None
-    _write_atomically(folder / "ship.toml", text)
-    _write_atomically(folder / "orders.md", orders)
-    _write_atomically(folder / ".gitignore", f"/{RUNTIME}/\n")
+    files = crew_files(text, orders)
+    for name, content in files.items():
+        _write_atomically(folder / name, content)
     try:
         _git(folder, "init", "--quiet")
-        commit(folder, ["ship.toml", "orders.md", ".gitignore"], "qd setup: declare crew", identity=identity)
+        commit(folder, list(files), "qd setup: declare crew", identity=identity)
     except ShipError as error:
         raise ShipError(f"ship files saved in {folder}, but the first commit is unfinished: {error}; "
                         "resolve the git reason yourself, initialize this ship's repository if needed, "
@@ -1444,16 +1448,17 @@ def _git(folder: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
-def commit(folder: Path, paths: list[str], message: str, *, identity: dict[str, str] | None = None) -> str:
+def commit(folder: Path, paths: list[str], message: str, *, identity: dict[str, str] | None = None, git=None) -> str:
     """Stage ``paths`` and commit them in ``folder``; the short sha, or 'nothing' when clean."""
-    _git(folder, "add", "--", *paths)
-    if not _git(folder, "status", "--porcelain", "--", *paths):
+    git = _git if git is None else git
+    git(folder, "add", "--", *paths)
+    if not git(folder, "status", "--porcelain", "--", *paths):
         return "nothing"
     # New ships have independent repositories: carry the identity resolved in the
     # project into this commit only, without writing anyone's Git configuration.
     config = [part for key, value in (identity or {}).items() for part in ("-c", f"{key}={value}")]
-    _git(folder, *config, "commit", "--quiet", "--only", "-m", message, "--", *paths)  # the named files, nothing swept in (law: nothing-leaks)
-    return _git(folder, "rev-parse", "--short", "HEAD")
+    git(folder, *config, "commit", "--quiet", "--only", "-m", message, "--", *paths)  # the named files, nothing swept in (law: nothing-leaks)
+    return git(folder, "rev-parse", "--short", "HEAD")
 
 
 def fence(ship: Ship) -> str:

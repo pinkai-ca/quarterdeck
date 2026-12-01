@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import re
 from pathlib import Path
 
 from .ship import ShipError
@@ -15,6 +16,7 @@ SCALARS = ("programs", "desk", "captain", "engineer", "workspace", "name", "fold
 ROLES = ("desk", "captain", "engineering")
 SEAT_FIELDS = ("name", "harness", "model", "effort", "model_mode", "effort_mode", "pools")
 MISSING = object()
+PROPOSAL_VERSION = "v1"
 # What the office alone reads (setup.first_step, setup_proposal.build with desk_only): its two consents, the use of
 # defaults, and the desk's own answers, which a run with a crew carries into the office the same way: the operator, the
 # office's title, the desk's seat (``desk`` is its program) and that program's pool, in the maps keyed by program.
@@ -127,8 +129,14 @@ def revise(answers: dict, field: str, value) -> None:
 
 
 def validate(answers: dict) -> None:
-    if not isinstance(answers, dict) or set(answers) - set(SCALARS + MAPS + ("seats", "edits")):
+    if not isinstance(answers, dict) or set(answers) - set(SCALARS + MAPS + ("seats", "edits", "proposal_code")):
         raise ShipError("answers file must contain documented setup answer names only")
+    if "proposal_code" in answers:
+        code = answers["proposal_code"]
+        if not isinstance(code, str) or not re.fullmatch(r"v[0-9]+:[0-9a-f]{64}", code):
+            raise ShipError("proposal code must have a version followed by 64 lowercase hexadecimal digits")
+        if not code.startswith(PROPOSAL_VERSION + ":"):
+            raise ShipError("proposal code uses an unsupported version; preview again with this version of setup")
     for name, value in answers.items():
         if name in SCALARS and (not isinstance(value, str) or not value.strip()):
             raise ShipError(f"answer {name} must be nonempty text")
@@ -161,6 +169,10 @@ def read_answers(args: argparse.Namespace) -> dict:
         except (OSError, ValueError):
             raise ShipError("cannot read answers file as a JSON object; supply --answers FILE") from None
     validate(answers)
+    if (code := getattr(args, "proposal_code", None)) is not None:
+        if "proposal_code" in answers and answers["proposal_code"] != code:
+            raise ShipError("--proposal-code and the answers-file proposal_code differ")
+        answers["proposal_code"] = code
     for name in SCALARS:
         if (value := getattr(args, name, None)) is not None:
             answers[name] = value

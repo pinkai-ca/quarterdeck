@@ -269,6 +269,7 @@ The modules that the framework table does not list, the module of each part amon
 | `setup.py` | guided setup, which asks Git for a usable identity before it writes anything, with one replaceable boundary for every machine, account and live operation |
 | `setup_answers.py` | one answer resolver for setup's conversation, flags, file and summary edits |
 | `setup_proposal.py` | read-only setup discovery, and the one renderer of a proposed ship |
+| `setup_save.py` | freeze the proposed office and crew files, compare the proposal code and verify each save |
 | `ship.py` | the Ship: `ship.toml` read and checked, with its kind, sessions, pools, seats and groups; the line editor that `qd set` writes with; the runtime's fence |
 | `program_bundle.py` | digest a program bundle's selected entry and complete file tree, and stage the same verified layout on another ship |
 | `shutdown.py` | the service's stop at a durable delivery boundary, held through a relaunch section (`relaunch_intent.py`), the stop's own observations (signal, release, unwinding, a long hold), handed to a writer thread of their own for the service log, and read-only diagnosis of unresolved startup delivery evidence |
