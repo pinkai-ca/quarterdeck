@@ -41,7 +41,7 @@ from . import ledger
 from .ledger import Ledger
 from .provenance import UNKNOWN
 from .post import Attempts, Store
-from .seat import SEAT_HOLDS, Seat, SelectionChanging, SelectionError, UnresolvedSeat, launch_pool_refusal, seats
+from .seat import SEAT_HOLDS, Seat, SelectionChanging, SelectionError, TransitionBusy, UnresolvedSeat, launch_pool_refusal, seats
 from .servicectl import (  # noqa: F401  (the process control, reachable as service.* too)
     acquire_lock, alive, heartbeat_path, locked, read_heartbeat, remove_heartbeat, request, stale,
     start, stop, write_heartbeat,
@@ -867,6 +867,9 @@ class Service:
         except lifecycle.Busy:
             category = 'lifecycle-busy'
             reason, wait = 'another lifecycle transition is in progress; retry delayed', RELAUNCH_RETRY
+        except TransitionBusy:  # nothing was ended: the seat is as it was, and the next pass may move it
+            category = 'post-busy'
+            reason, wait = 'its post is busy, so nothing was ended; retry delayed', RELAUNCH_RETRY
         except (OSError, ShipError, TmuxError, sqlite3.DatabaseError) as error:
             category = 'outcome-unknown'
             reason, wait = f'could not finish ({type(error).__name__}); retry delayed', RELAUNCH_RETRY

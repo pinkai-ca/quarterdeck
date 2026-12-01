@@ -78,6 +78,47 @@ def wait_for_end(pid: int, start: str | None, seconds: float) -> bool:
     return True
 
 
+class TransitionBusy(ShipError):
+    """A relaunch found the seat's post admission held for its whole bounded wait: nothing of the seat was ended."""
+
+
+BUSY_WORDS = '{seat}: its post is busy, so nothing was ended; its program and window are as they were'
+
+
+class _Releasable:
+    """A context entered once and left once: early, by release(), or at its scope's end."""
+
+    def __init__(self, context):
+        self.context, self.held = context, False
+
+    def __enter__(self):
+        value = self.context.__enter__()
+        self.held = True
+        return self
+
+    def release(self):
+        if self.held:
+            self.held = False
+            self.context.__exit__(None, None, None)
+
+    def __exit__(self, *exc):
+        if self.held:
+            self.held = False
+            return self.context.__exit__(*exc)
+        return False
+
+
+def _transitional(method):
+    """A relaunch method: it opens this seat's transition, or joins the one already open."""
+    import functools
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._transition():
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class StrictResumeHeld(ShipError):
     """A strict restart (Seat.strict_resume) that would not continue the conversation on its program and pin."""
 
@@ -731,11 +772,13 @@ class Seat:
                 compaction.disarm(self, adopt_successor=True)
             return self._failover_to(pool, key_rule=key_rule)
 
+    @_transitional
     def _failover_to(self, pool: str, *, reserve=None, key_rule: bool = False) -> str | None:
         """``reserve(target, unproved)`` admits the move once the conversation is read. With a reservation, a crew
         conversation that cannot be proved is offered to it as a new conversation; the reservation decides."""
         from .recovery import require_clear
         require_clear(self)
+        self._admit_transition()
 
         selected = self.declaration.for_pool(pool)
         observation = self._observe_selection(selected, self.ship.pool(pool))
@@ -1638,6 +1681,7 @@ class Seat:
             raise
         finally:
             _IN_HAND.discard(attempt.id)
+        self._launch_recorded()  # on file and given its 'go': a relaunch's post admission is released here
         start_attempt.prune(self.trusted, attempt)
         from . import relaunch_intent
         (self.trusted / REFUSED_RELAUNCH).unlink(missing_ok=True)  # up again: a refused relaunch is over
@@ -2130,12 +2174,61 @@ class Seat:
         self._drop_cancelled_launch()
         return True
 
-    def _relaunch_down(self) -> str:
+    @contextmanager
+    def _transition(self):
+        """One relaunch of this seat, entered inside its lifecycle claim by the outermost relaunch method: the post
+        admission it takes (_admit_transition) is released when it ends, or once its new launch is recorded."""
+        if getattr(self, '_admission_scope', None) is not None:
+            yield  # a nested relaunch method: the outer one's scope
+            return
+        scope = ExitStack()
+        self._admission_scope = scope
+        try:
+            with scope:
+                yield
+        finally:
+            self._admission_scope = None
+
+    def _admit_transition(self) -> None:
+        """Take this seat's post admission before anything of its old launch is ended, and hold it, as its owner,
+        through the stop, the record links, the retirement, the carriage and the new launch decision, until the new
+        launch is recorded (_launch_recorded) or the transition ends. Busy for its whole bounded wait: nothing is
+        ended (TransitionBusy). Only inside a transition (_transition)."""
+        from . import ship_locks
+        scope = getattr(self, '_admission_scope', None)
+        if scope is None:
+            raise ShipError(f'{self.name}: a relaunch must run inside its transition; nothing was ended')
+        if post.admission_owner(self.ship.runtime, self.name) is not None:
+            return  # this transition already owns it
+        try:
+            self._admission_held = scope.enter_context(_Releasable(post.own_admission(self.ship.runtime, self.name)))
+        except ship_locks.Busy:
+            raise TransitionBusy(BUSY_WORDS.format(seat=self.name)) from None
+
+    def _launch_recorded(self) -> None:
+        """The new launch is on file: the transition's post admission is released now, before the program's start is
+        waited for, so that a post arriving during a slow start is admitted under its ordinary rules."""
+        held = getattr(self, '_admission_held', None)
+        if held is not None:
+            self._admission_held = None
+            held.release()
+
+    def _relaunch_down(self, *, admit: bool = True) -> str:
         """Down as the first half of a relaunch in this lifecycle: the longer observation applies. Every earlier start
-        of the seat is settled first (start_attempt): a hold refuses here, before the stop, and its program runs on."""
+        of the seat is settled first (start_attempt): a hold refuses here, before its post admission is taken and
+        before the stop, and its program runs on. Its post admission is taken next (_admit_transition), if its route
+        did not already take it. ``admit=False``: compaction's fresh start, whose own protocol keeps admission open
+        through its down so that arrivals are saved and carried; it keeps today's order (a busy post at its carriage
+        still refuses after the stop)."""
         from . import start_attempt
         if holds := start_attempt.settle(self.trusted):
             raise ShipError(f"{self.name}{holds[0]}; nothing was ended")
+        with self._transition():
+            if admit:
+                self._admit_transition()
+            return self._relaunch_down_admitted()
+
+    def _relaunch_down_admitted(self) -> str:
         self._relaunching = True
         try:
             return self._down()
@@ -2391,6 +2484,7 @@ class Seat:
                 return f"{self.name} retired · process {held['pid']} ended · credential reseeded, launch removed"
             return None
 
+    @_transitional
     def restart(self, *, strict: tuple[str, str] | None = None) -> str:
         """Relaunch with resume: the conversation continues in a new process.
 
@@ -2401,6 +2495,7 @@ class Seat:
             self._accept_pool()
             from .recovery import require_clear
             require_clear(self)
+            self._admit_transition()  # before anything of the old launch is ended or a destination recorded
             if strict is not None:
                 return self._strict_restart(*strict)
             hand = self._never_resumed()
@@ -2418,6 +2513,7 @@ class Seat:
                        if screened else ""))
 
     @resting_failover.reading_pass()
+    @_transitional
     def fresh(self, *, explicit: bool = False) -> str:
         """Relaunch without resume: a new conversation that begins with the brief and the open messages."""
         with self._lifecycle(resting_clear=True):
@@ -2432,12 +2528,14 @@ class Seat:
             proof = f'{self.name} {resume_target.NEW_CONVERSATION} on the explicit fresh request.\n{proof}'
         return proof
 
+    @_transitional
     def _fresh(self) -> str:
         """Start fresh under the caller's lifecycle claim."""
         resting_failover.require_clear(self)
         self._accept_pool()
         from .recovery import require_clear
         require_clear(self)
+        self._admit_transition()
         if moved := self._relaunch_off_wall(resume=False):
             return moved
         observation = self._observe_selection()
@@ -2445,11 +2543,13 @@ class Seat:
         relaunch_intent.record_destination(self, False)
         return self._relaunch_down() + "\n" + self._up(resume=False, observation=observation)
 
+    @_transitional
     def _fresh_on_pool(self, pool: str) -> str:
         """A new conversation on a pool the caller already chose. The caller holds the lifecycle claim."""
         resting_failover.require_clear(self)
         from .recovery import require_clear
         require_clear(self)
+        self._admit_transition()
         from . import relaunch_intent
         selected = self.declaration.for_pool(pool)
         observation = self._observe_selection(selected, self.ship.pool(pool))
@@ -2483,6 +2583,7 @@ class Seat:
                 return target, why
         return None
 
+    @_transitional
     def _strict_restart(self, program: str, sha256: str) -> str:
         """The committing branch of a strict restart, under the caller's lifecycle claim. The pool and the resume
         target are proved once (strict_resume), proved again at the last boundary before the seat is retired, and
@@ -2552,6 +2653,7 @@ class Seat:
                 if selected.harness == self.spec.harness:
                     self._require_resume(selected, pool=pool)
 
+    @_transitional
     def _relaunch_off_wall(self, *, resume: bool) -> str | None:
         """A relaunch never lands on a walled pool while a declared choice has room: it takes the launch's choice.
 

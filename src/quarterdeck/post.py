@@ -17,6 +17,7 @@ from contextvars import ContextVar
 import os
 import secrets
 import stat
+import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
@@ -152,14 +153,69 @@ def __getattr__(name):
     raise AttributeError(name)
 
 
+def _admission_lock(runtime: Path, seat: str) -> Path:
+    from . import ship_locks
+    return ship_locks.path(runtime, 'admission', hashlib.sha256(seat.encode()).hexdigest() + '.lock')
+
+
+class AdmissionOwner:
+    """One seat transition's own post admission: the exact lock it holds, by whom it was taken. A nested act of the
+    same transition is admitted by it alone, never by opening the lock again (flock is not reentrant)."""
+
+    def __init__(self, runtime: Path, seat: str, descriptor: int):
+        info = os.fstat(descriptor)
+        self.runtime, self.seat, self.descriptor = str(Path(runtime).resolve()), seat, descriptor
+        self.lock = _admission_lock(runtime, seat)
+        self.identity = (info.st_dev, info.st_ino)
+        self.process, self.thread, self.active = os.getpid(), threading.get_ident(), True
+
+    def owns(self, runtime: Path, seat: str) -> bool:
+        """This very holder: the same seat and runtime, this process and thread, its descriptor still the lock."""
+        if not self.active or seat != self.seat or str(Path(runtime).resolve()) != self.runtime:
+            return False
+        if os.getpid() != self.process or threading.get_ident() != self.thread:
+            return False
+        try:
+            held, current = os.fstat(self.descriptor), self.lock.lstat()
+        except OSError:
+            return False
+        return (held.st_dev, held.st_ino) == self.identity == (current.st_dev, current.st_ino)
+
+
+_ADMISSION_OWNERS: ContextVar[tuple] = ContextVar('admission_owners', default=())
+
+
+def admission_owner(runtime: Path, seat: str) -> AdmissionOwner | None:
+    return next((owner for owner in _ADMISSION_OWNERS.get() if owner.owns(runtime, seat)), None)
+
+
+@contextmanager
+def own_admission(runtime: Path, seat: str, *, wait: float | None = None):
+    """Take this seat's post admission for a whole transition, as its owner (AdmissionOwner)."""
+    from . import ship_locks
+    with ship_locks.held(_admission_lock(runtime, seat), f'{seat}: post admission',
+                         wait=ship_locks.WAIT if wait is None else wait) as descriptor:
+        owner = AdmissionOwner(runtime, seat, descriptor)
+        token = _ADMISSION_OWNERS.set(_ADMISSION_OWNERS.get() + (owner,))
+        try:
+            yield owner
+        finally:
+            owner.active = False
+            _ADMISSION_OWNERS.reset(token)
+
+
 @contextmanager
 def admission(runtime: Path, seat: str, *, wait: float | None = None):
     """Serialize publication/transition claims, never program startup; locks are not reentrant.
 
-    The lock lives under runtime/locks, which every jail hides, and the wait for it is bounded."""
+    The lock lives under runtime/locks, which every jail hides, and the wait for it is bounded. Inside a transition
+    that owns this seat's admission (own_admission), in its own process and thread, the owner admits the act; any
+    other caller waits for the lock as always."""
     from . import ship_locks
-    name = hashlib.sha256(seat.encode()).hexdigest()
-    with ship_locks.held(ship_locks.path(runtime, 'admission', name + '.lock'), f'{seat}: post admission',
+    if admission_owner(runtime, seat) is not None:
+        yield
+        return
+    with ship_locks.held(_admission_lock(runtime, seat), f'{seat}: post admission',
                          wait=ship_locks.WAIT if wait is None else wait):
         yield
 

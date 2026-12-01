@@ -723,7 +723,7 @@ def tick(seat):
             from . import relaunch_intent
             with relaunch_intent.section(None, seat, 'compaction', resume=False):  # a stop waits out the down and up
                 seat._accept_pool()  # a launch _up would refuse (a key missing or refused) leaves it running
-                seat._relaunch_down()
+                seat._relaunch_down(admit=False)  # its own protocol keeps admission open: arrivals are carried
                 if refused := seat.relaunch_refused():
                     raise ShipError(refused)
                 seat._up(resume=False)
