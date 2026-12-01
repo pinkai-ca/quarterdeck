@@ -109,6 +109,25 @@ def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activi
 
 
 @dataclass(frozen=True)
+class OpenOrder:
+    """What status shows of an open order: these fields, named one by one, and never its body. A field a message
+    gains later is not shown unless it is added here."""
+    id: str
+    short: str
+    sender: str
+    to: str
+    at: datetime
+    subject: str | None
+
+
+OPEN_ORDER_FIELDS = frozenset(('id', 'short', 'sender', 'to', 'at', 'subject'))
+
+
+def open_order(message) -> OpenOrder:
+    return OpenOrder(message.id, message.short, message.sender, message.to, message.at, message.subject)
+
+
+@dataclass(frozen=True)
 class SeatReading:
     name: str
     activity: Activity
@@ -403,7 +422,7 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
     data = {"service": service_state(ship.runtime), "seats": seat_rows,
             "programs": programs, "programs_error": program_error,
             "check_outcomes": outcomes[0], "check_outcome_errors": outcomes[1],
-            "open_orders": [m for m in store.all() if m.kind == "order" and store.is_open(m)],
+            "open_orders": [open_order(m) for m in store.all() if m.kind == "order" and store.is_open(m)],
             "requests": requests,
             "resting_provisional": resting_failover.provisional_status(
                 ship, (seat for seat in selected if not isinstance(seat, UnresolvedSeat))),

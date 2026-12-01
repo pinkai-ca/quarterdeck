@@ -22,7 +22,7 @@ What each reading holds:
 | Command | The document holds |
 | --- | --- |
 | `ls` | machine ship inventory, the selected folder and project, discovery availability and positively identified lifetime timers. Each ship has its state, root identity, service and server state, seat counts, session names and process evidence. The up count uses distinct declared names joined to live panes. Pane IDs and PIDs, detached seat trees and trees whose placement is unresolved have their own fields. An unavailable count or name list is null. A bound disposable ship adds its lease status, age and UTC expiry. A present retired-seat file adds sorted `retired_seats` names or a `retired_seats_error` |
-| `status`, or `watch` without a seat | every seat's reading, the open orders, and the status facts |
+| `status`, or `watch` without a seat | every seat's reading, the open orders, and the status facts. Each open order holds only its `id`, `short`, `sender`, `to`, `at` and `subject`, never its body; a saved reading that holds any other field is not served |
 | `status --public /absolute/path/to/post-privacy.toml` with `--json` | the dashboard status from the service, with the privacy policy applied |
 | `status --line` | the facts alone, with the counts of what waits and the operational warnings |
 | `watch <seat>` | that seat's reading, the full state of its record, and its screen as parsed |

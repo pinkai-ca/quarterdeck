@@ -102,8 +102,13 @@ def invalidate(runtime):
 
 
 def _complete(reading):
-    from .watch import Facts, SeatReading
+    from .watch import OPEN_ORDER_FIELDS, Facts, SeatReading
     if not isinstance(reading, dict) or not TOP <= reading.keys():
+        return False
+    # Each open order is exactly the allowed fields: an older snapshot that kept whole messages is refused here,
+    # so neither publishing nor serving passes a body on.
+    if not isinstance(reading['open_orders'], list) or any(
+            not isinstance(order, dict) or order.keys() != OPEN_ORDER_FIELDS for order in reading['open_orders']):
         return False
     required_facts = {field.name for field in fields(Facts)} - {'oldest_waiting_seat'}
     if not isinstance(reading['facts'], dict) or not required_facts <= reading['facts'].keys():
