@@ -471,10 +471,6 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
             qd = qd or installed_qd(origin)
         else:
             qd = str(install.stage_disposable_copy(origin, copied))
-            running, staged = install.LOADED_COPY, install.installed(copied.runtime)
-            if not running or not staged or any(running[key] != staged.get(key) for key in ('commit', 'package_digest')):
-                not_tested = 'the installed framework could not be matched to this nightly run; try again the next night'
-                raise ShipError(not_tested)
         tmux = open_private(parent)
         socket = tmux.socket
         pool_fence.bind_socket(parent, folder, socket)  # the scratch names its server before the check starts

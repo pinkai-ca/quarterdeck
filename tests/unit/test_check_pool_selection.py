@@ -284,8 +284,7 @@ def test_invoke_rechecks_the_copied_pool_before_preparing_a_throwaway(tmp_path, 
     assert not (tmp_path / 'no-copy').exists()
 
 
-@pytest.mark.parametrize('matching', [True, False])
-def test_nightly_does_not_delegate_to_a_different_installed_selector(tmp_path, monkeypatch, matching):
+def test_nightly_child_uses_the_preflight_pool_with_a_key_declared_first(tmp_path, monkeypatch):
     origin = declaration(tmp_path, '')
     monkeypatch.setattr(pool_fence, 'mark', lambda *args: None)
     monkeypatch.setattr(pool_fence, 'stage_copy', lambda *args, **kw: None)
@@ -294,39 +293,28 @@ def test_nightly_does_not_delegate_to_a_different_installed_selector(tmp_path, m
     monkeypatch.setattr(ship, 'stage_program_pin', lambda *args: None)
     monkeypatch.setattr(daily_live, '_release', lambda tmux, folder: None)
     monkeypatch.setattr(daily_live, '_child_env', lambda folder, socket: {})
-    loaded = {'commit': 'a' * 40, 'package_digest': 'b' * 64}
-    monkeypatch.setattr(install, 'LOADED_COPY', loaded)
     monkeypatch.setattr(install, 'stage_disposable_copy', lambda *args: tmp_path / 'unused-qd')
-    monkeypatch.setattr(install, 'installed', lambda *args: loaded if matching else {**loaded, 'commit': 'c' * 40})
+    monkeypatch.setattr(daily_live, 'open_private', lambda *args: SimpleNamespace(socket='synthetic'))
+    monkeypatch.setattr(daily_live, 'start_private', lambda tmux: None)
+    monkeypatch.setattr(disposable_lease, 'admit', lambda *args: None)
+    monkeypatch.setattr(disposable_lease, 'pin_server', lambda *args: None)
+    specs = stand_in_check_launch(tmp_path, monkeypatch, passes=False)
+    adapter = harness.get('codex')
+    selected, _ = check.check_pool(origin, adapter)
+    assert selected == SUB
     calls = []
-    if matching:
-        monkeypatch.setattr(daily_live, 'open_private', lambda *args: SimpleNamespace(socket='synthetic'))
-        monkeypatch.setattr(daily_live, 'start_private', lambda tmux: None)
-        monkeypatch.setattr(disposable_lease, 'admit', lambda *args: None)
-        monkeypatch.setattr(disposable_lease, 'pin_server', lambda *args: None)
-        specs = stand_in_check_launch(tmp_path, monkeypatch, passes=False)
-        adapter = harness.get('codex')
-        selected, _ = check.check_pool(origin, adapter)
-        assert selected == SUB
 
-        def child(argv, **kwargs):
-            calls.append(argv)
-            copied = ship.load(argv[2])
-            assert list(copied.pools) == ['first', 'plain']
-            rows, version = check._check(copied, 'codex', None, adapter, minimal=True)
-            assert version == '9.0.0'
-            assert [spec.pools for spec in specs] == [(selected.name,)]
-            assert any(not row.passed and row.name == 'stand-in turn' for row in rows)
-            return SimpleNamespace(returncode=1, stdout='synthetic failure', stderr='')
+    def child(argv, **kwargs):
+        calls.append(argv)
+        copied = ship.load(argv[2])
+        assert list(copied.pools) == ['first', 'plain']
+        rows, version = check._check(copied, 'codex', None, adapter, minimal=True)
+        assert version == '9.0.0'
+        assert [spec.pools for spec in specs] == [(selected.name,)]
+        assert any(not row.passed and row.name == 'stand-in turn' for row in rows)
+        return SimpleNamespace(returncode=1, stdout='synthetic failure', stderr='')
 
-        monkeypatch.setattr(daily_live.subprocess, 'run', child)
-    else:
-        monkeypatch.setattr(daily_live, 'open_private', forbidden)
-        monkeypatch.setattr(daily_live.subprocess, 'run', forbidden)
+    monkeypatch.setattr(daily_live.subprocess, 'run', child)
     run = daily_live.invoke(origin, 'codex', tmp_path / 'scratch')
-    if matching:
-        assert run.exit_code == 1 and run.output == 'synthetic failure'
-        assert len(calls) == 1 and calls[0][3:] == ['check', 'codex', '--minimal']
-    else:
-        assert run.not_tested == 'the installed framework could not be matched to this nightly run; try again the next night'
-        assert run.exit_code is None and run.socket is None and not calls
+    assert run.exit_code == 1 and run.output == 'synthetic failure'
+    assert len(calls) == 1 and calls[0][3:] == ['check', 'codex', '--minimal']

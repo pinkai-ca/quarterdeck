@@ -270,7 +270,7 @@ def test_the_daily_check_carries_its_copy_before_removing_it(tmp_path, monkeypat
     origin_folder.mkdir()
     (origin_folder / "ship.toml").write_text(
         f'[ship]\nname = "synthetic"\ncode = "checkout"\n\n[pools.claude]\nprovider = "anthropic"\n'
-        f'config_dir = {json.dumps(str(live))}\n')
+        f'config_dir = {json.dumps(str(live))}\n\n[pools.synthetic]\nprovider = "synthetic"\n')
     origin = shipmod.load(origin_folder)
     places = []
 

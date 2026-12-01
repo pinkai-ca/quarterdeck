@@ -117,7 +117,7 @@ def test_default_disk_root_is_external_and_explicit_scratch_is_respected(tmp_pat
 def test_install_preparation_failure_removes_the_partial_throwaway(tmp_path, monkeypatch):
     folder = tmp_path / 'origin'
     folder.mkdir()
-    (folder / 'ship.toml').write_text('[ship]\nname = "origin"\n')
+    (folder / 'ship.toml').write_text('[ship]\nname = "origin"\n\n[pools.synthetic]\nprovider = "synthetic"\n')
     origin = load(folder)
 
     def fail(original, copied):
@@ -152,6 +152,9 @@ code = "checkout"
 [pools.claude]
 provider = "anthropic"
 config_dir = {json.dumps(str(sign_in))}
+
+[pools.synthetic]
+provider = "synthetic"
 ''')
     origin = load(origin_folder)
     checked = []
