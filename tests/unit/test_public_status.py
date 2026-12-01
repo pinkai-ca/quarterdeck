@@ -121,7 +121,8 @@ def test_dashboard_schema_and_privacy_using_one_policy(fleet, monkeypatch, capsy
         assert cli.main(['--ship', str(ship.folder), '--json', 'status']) == 0
         full[ship.folder] = json.loads(capsys.readouterr().out)
         assert full[ship.folder]['reading']['mode'] == 'served'
-        assert full[ship.folder]['open_orders'][0]['body'] == TEXT
+        withheld = 'body' not in full[ship.folder]['open_orders'][0]
+        assert withheld, 'BODY-SHOWN'  # the served reading names an open order, never its text
     no_fallback(monkeypatch)
 
     for ship, _, _, orders in ships:

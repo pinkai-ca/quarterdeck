@@ -60,7 +60,9 @@ def test_status_and_line_expose_seats_orders_and_facts(invoke, drydock):
     assert captain["version"] is None and captain["harness"] == "fake"
     assert captain["order"] == order.id
     assert data["open_orders"][0]["id"] == order.id
-    assert data["open_orders"][0]["body"] == order.body
+    named = set(data["open_orders"][0]) == {"id", "short", "sender", "to", "at", "subject"}
+    assert named, "FIELDS-DIFFER"  # never the body (test_status_open_orders.py)
+    assert data["open_orders"][0]["subject"] == "a subject"
     assert datetime.fromisoformat(data["open_orders"][0]["at"]) == order.at
     assert data["facts"]["waiting"] == 1 and data["facts"]["service"] == "down"
     line = invoke("status", "--line")

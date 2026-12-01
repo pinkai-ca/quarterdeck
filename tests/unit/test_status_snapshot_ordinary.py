@@ -172,7 +172,7 @@ def test_whole_service_publication_uses_its_warm_store_and_both_indexes(tmp_path
         assert loads == [actor.store]
         served = status_snapshot.served(ship)
         assert served is not None
-        assert served['open_orders'] == [output.value(message)]
+        assert served['open_orders'] == [output.value(watch.open_order(message))]
         served.pop('reading')
         assert served == output.value(watch.status_reading(ship, SimpleNamespace()))
     finally:
