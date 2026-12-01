@@ -544,7 +544,18 @@ def _finish(service) -> None:
                     service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='cleared',
                                 reason='the durable handoff records whether its fresh start completed')
                     continue
-                up = seat.is_up
+                from . import start_attempt
+                from .seat import LaunchUnreadable
+                if holds := start_attempt.settle(seat.trusted):  # the finish is a start: earlier starts settled first
+                    _write(runtime, {**data, 'phase': FAILED, 'error': holds[0][:200]})
+                    service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='refused',
+                                reason=holds[0][:200])
+                    continue
+                seat._drop_cancelled_launch()
+                try:
+                    up = seat.is_up
+                except LaunchUnreadable:
+                    continue  # held: a person decides, and the status line says so
                 had_up = _had_up(seat, data)
                 settled = (up and had_up) if _automatic_failure(data) else (up or had_up)
                 if settled:
