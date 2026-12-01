@@ -259,7 +259,8 @@ def person(ship, tmux, monkeypatch):
     monkeypatch.setenv('QD_TMUX_SOCKET', tmux.socket)
     monkeypatch.delenv('QD_SEAT', raising=False)
     monkeypatch.setenv('QD_SHIP', str(ship.folder))
-    monkeypatch.setattr(cli, 'seat_of', lambda found, name: seatmod.Seat(found, found.seat(name), tmux))
+    monkeypatch.setattr(cli, 'seat_of', lambda found, name, **_: seatmod.Seat(found, found.seat(name), tmux))
+    no_service_process(monkeypatch, ship)
     return lambda verb, **extra: getattr(cli, f'cmd_{verb}')(argparse.Namespace(ship=str(ship.folder), **extra))
 
 
@@ -291,6 +292,20 @@ def test_a_pinned_conversation_tells_an_ended_program_from_a_possible_new_one(dr
     seats = {member: seatmod.Seat(ship, ship.seat(member), tmux) for member in ship.seats}
     line = [line for line in relaunch_intent.status(ship, seats) if line.startswith('worker-1: its fresh start')]
     assert line == [words.format(seat='worker-1')]
+
+
+def no_service_process(monkeypatch, ship):
+    """qd up starts the ship's service as a detached process that outlives the test. Here it starts nothing: the call
+    is recorded instead, so no test of this file can leave a service behind, even if it fails or is killed."""
+    from quarterdeck import service as servicemod, servicectl
+    started = []
+
+    def recorded(found, *args, **kwargs):
+        started.append(str(found.folder))
+        return f'service start recorded for {found.folder.name}; no process (test)'
+    monkeypatch.setattr(servicemod, 'start', recorded)
+    monkeypatch.setattr(servicectl, 'start', recorded)
+    return started
 
 
 def pinned(drydock, tmux):
@@ -339,6 +354,8 @@ def test_what_each_explicit_act_does_after_a_cut(drydock, tmux, monkeypatch, poi
     panes = lambda: set(tmux.run('list-panes', '-a', '-F', '#{pane_id}').splitlines()) if tmux.sessions() else set()
     stray = panes()  # the window the cut start left, if any
     import argparse
+    from quarterdeck import servicectl
+    no_service_process(monkeypatch, ship)
     monkeypatch.setenv('QD_TMUX_SOCKET', tmux.socket)
     monkeypatch.delenv('QD_SEAT', raising=False)
     monkeypatch.setenv('QD_SHIP', str(ship.folder))
@@ -359,6 +376,7 @@ def test_what_each_explicit_act_does_after_a_cut(drydock, tmux, monkeypatch, poi
         conversation = 'refused'
     if stray and stray <= panes() and panes() - stray:
         conversation = 'second program'  # a new window beside the stray one, whether the act then said refused
+    assert not servicectl.alive(ship.runtime), 'no service process was started for this ship'
     intent = 'kept' if relaunch_intent.path(ship.runtime, 'worker-1').exists() else 'cleared'
     print(f'\n[table] {point} | qd {act}: {conversation}, intent {intent}')
     assert (conversation, intent) == TABLE[(point, act)], (stray, panes())
