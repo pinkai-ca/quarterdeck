@@ -474,23 +474,40 @@ def test_a_deliberate_failure_after_the_service_start_point_leaves_nothing(drydo
 TWO_POINTS = ['after the stop, before the record pin goes', 'just after the new window opens']
 POOL_ACT = {'up --pool fake-b': dict(fresh=False, pool='fake-b')}
 # What a pool move (qd up --pool, to a second pool on the same program) does after a cut: (conversation, intent).
-POOL_TABLE = {point: None for point in TWO_POINTS}
+# worker-1's fresh = "after-order" with its order reported makes the move start a new conversation (seat.py
+# _up_with_pool_choice: reported -> resume False); at the window, beside the stray one.
+POOL_TABLE = {'after the stop, before the record pin goes': ('new', 'kept'),
+              'just after the new window opens': ('second program', 'kept')}
 
 
 @pytest.mark.parametrize('point', TWO_POINTS)
 def test_a_pool_move_after_a_cut(drydock, tmux, monkeypatch, point):
     found = act_after_a_cut(drydock, tmux, monkeypatch, point, 'up --pool fake-b', second_pool=True, words=POOL_ACT)
-    if POOL_TABLE[point] is not None:
-        assert found == POOL_TABLE[point]
+    assert found == POOL_TABLE[point], found
 
 
 PERSON_ACTS = ('up', 'up --fresh', 'restart', 'fresh', 'down', 'stop')
 # What each explicit act does on a PERSON's seat (the desk, in the human's session) after a cut.
-PERSON_TABLE = {(point, act): None for point in TWO_POINTS for act in PERSON_ACTS}
+# The desk declares no fresh = "after-order", so a plain qd up resumes what its pin names; qd restart of a person's
+# seat whose conversation is not proved refuses (cli.relaunch: no staged handoff for a human session); qd stop refuses
+# every seat in a human's session.
+PERSON_TABLE = {
+    ('after the stop, before the record pin goes', 'up'): ('OLD', 'kept'),
+    ('after the stop, before the record pin goes', 'up --fresh'): ('new', 'kept'),
+    ('after the stop, before the record pin goes', 'restart'): ('OLD', 'kept'),
+    ('after the stop, before the record pin goes', 'fresh'): ('new', 'kept'),
+    ('after the stop, before the record pin goes', 'down'): ('down', 'kept'),
+    ('after the stop, before the record pin goes', 'stop'): ('refused', 'kept'),
+    ('just after the new window opens', 'up'): ('second program', 'kept'),
+    ('just after the new window opens', 'up --fresh'): ('second program', 'kept'),
+    ('just after the new window opens', 'restart'): ('refused', 'kept'),
+    ('just after the new window opens', 'fresh'): ('second program', 'kept'),
+    ('just after the new window opens', 'down'): ('down', 'kept'),
+    ('just after the new window opens', 'stop'): ('refused', 'kept'),
+}
 
 
 @pytest.mark.parametrize('point, act', list(PERSON_TABLE))
 def test_each_explicit_act_on_a_persons_seat_after_a_cut(drydock, tmux, monkeypatch, point, act):
     found = act_after_a_cut(drydock, tmux, monkeypatch, point, act, name='desk')
-    if PERSON_TABLE[(point, act)] is not None:
-        assert found == PERSON_TABLE[(point, act)]
+    assert found == PERSON_TABLE[(point, act)], found
