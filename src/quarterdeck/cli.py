@@ -598,7 +598,7 @@ def _up_by_name(seat: seatmod.Seat, *, resume: bool, pool: str | None) -> list[s
                 raise
             unproved = error
         if seat.is_up and intent:
-            relaunch_intent.clear(runtime, seat.name, 'qd up')
+            relaunch_intent.clear(runtime, seat.name, 'qd up', by_person=True)
     if unproved is not None:
         if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
             choice = ['--pool', pool] if pool is not None else []
@@ -634,13 +634,13 @@ def cmd_down(args: argparse.Namespace) -> list[str] | str:
             # It retires only a check with no home, hold or session left; the same check below proves that holds.
             proof = seatmod.down_check_scratch(ship, Tmux.for_ship(ship), args.seat)
         else:
-            relaunch_intent.clear(ship.runtime, args.seat, f'qd down by {caller_of(ship)}')  # the person's word stands
+            relaunch_intent.clear(ship.runtime, args.seat, f'qd down by {caller_of(ship)}', by_person=True)  # the person's word stands
             proof = seat_of(ship, args.seat).down()
         if root is None:
             return proof
         return [proof, *_carried(args, ship, root, [args.seat])]
     tmux = Tmux.for_ship(ship)
-    relaunch_intent.clear_all(ship, f'qd down by {caller_of(ship)}')
+    relaunch_intent.clear_all(ship, f'qd down by {caller_of(ship)}', by_person=True)
     proofs = seatmod.bring_down(ship, tmux) + [service.stop(ship.runtime)]
     if tmux.legacy:
         proofs.append(f"tmux: brought down on tmux's default server {tmux.socket}, which is left running; "
@@ -812,7 +812,8 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
             return person_seat_by_service(ship, seat, resume, word, caller)
     write_bound.lift(ship.runtime, seat.name, f"qd {'restart' if resume else 'fresh'} by {caller_of(ship)}")
     if not resume:
-        relaunch_intent.clear(ship.runtime, seat.name, f'qd fresh by {caller_of(ship)}', keep_resting=True)
+        relaunch_intent.clear(ship.runtime, seat.name, f'qd fresh by {caller_of(ship)}', keep_resting=True,
+                              by_person=True)
 
     def ask_service():
         origin = request_queue.launch_binding(seat)
@@ -904,7 +905,7 @@ def cmd_stop(args: argparse.Namespace) -> str:
     seat = seat_of(ship, this_seat(ship, args.seat))
     if seat.session.human:
         raise ShipError(f"{seat.name} sits in a human's session; the ship sends no controls into a human's session")
-    relaunch_intent.clear(ship.runtime, seat.name, f'qd stop by {caller_of(ship)}')  # stays as the person left it
+    relaunch_intent.clear(ship.runtime, seat.name, f'qd stop by {caller_of(ship)}', by_person=True)  # stays as the person left it
     return service.request(ship.runtime, "stop", seat=seat.name, **actor_field())
 
 

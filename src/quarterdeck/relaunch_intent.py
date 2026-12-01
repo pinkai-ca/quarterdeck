@@ -23,6 +23,12 @@ that seat is down and has no launch since the intent, and only when the intent's
 intent as finishing before the up, so a finish that is itself cut short is never tried again. That one waits for a
 person, and the status line says so (``status``). law: nothing-waits-silently
 
+A refresh (qd refresh's one act, handoff_refresh) is never finished, retried or started from its intent: a service
+that ended inside it leaves the seat as it is. Its intent goes only when the records prove the act over, read twice
+under the seat's claim (its exact old launch still runs with nothing ended or pending, or a later launch of it is up),
+or at a person's explicit qd up, down, stop or fresh; a hold the ship places keeps it. Until then the status line
+says what the records prove of its old program (_cut_short_line), and server recovery leaves the seat alone.
+
 An intent never overrides a later word that the seat stays as it is. A person's ``qd down``, ``qd stop`` or
 ``qd fresh`` removes the seat's intent and logs who cleared it (``clear``). Service holds can also clear an
 intent. The refusal journal keeps an uncertain relaunch intent in place. The finish leaves an intent alone
@@ -53,9 +59,22 @@ GRACE = 30.0
 LIMIT = 4096  # an intent is a few hundred bytes; a larger file is not one
 RELAUNCHING, RELEASED, FINISHING, FAILED = 'relaunching', 'released', 'finishing', 'failed'
 RESTING = 'resting-failover'
+REFRESH = 'refresh'  # qd refresh's one act (handoff_refresh): never finished by a service, never retried
+# A refresh cut short, by what the records prove of its old program (_cut_short_line). None of these is approved yet.
+CUT_SHORT = ('{seat}: its fresh start was cut short; it is not known whether its program was ended; check its state '
+             'before it is started again: a plain qd up or qd restart may bring back its old conversation')
+CUT_SHORT_RUNS = ('{seat}: its fresh start was cut short before its program was ended; its program still runs; check '
+                  'its state before anything else is done to it')
+CUT_SHORT_ENDED = ('{seat}: its fresh start was cut short after its program was ended; check its state before it is '
+                   'started again: a plain qd up or qd restart may bring back its old conversation')
+CUT_SHORT_MAYBE_NEW = ('{seat}: its fresh start was cut short after its program was ended; a new program may have '
+                       'started without being recorded; check its state before it is started again: a plain qd up may '
+                       'start a second program beside it')
+CUT_SHORT_NEW_DOWN = ('{seat}: its fresh start was cut short after its program was ended; its new program is not '
+                      'running; check its state before it is started again')
 AUTOMATIC_OUTCOME_UNKNOWN = 'automatic transition outcome unknown'
 KINDS = frozenset({'after-order', 'relaunch', 'refusal', 'failover', 'select', 'compaction',
-                   'server-recovery', 'fresh-handoff', RESTING})
+                   'server-recovery', 'fresh-handoff', RESTING, REFRESH})
 ROUTING = frozenset({'after-order', 'relaunch', 'refusal', 'fresh-handoff'})
 _active = ContextVar('relaunch_intent', default=None)
 _selection = ContextVar('relaunch_pool_selection', default=None)
@@ -181,8 +200,11 @@ def _entries(runtime, declared):
     return found
 
 
-def clear(runtime, seat: str, who: str, *, keep_resting: bool = False) -> bool:
-    """A later word that the seat stays as it is: its intent goes, logged as cleared by ``who``. A link is left."""
+def clear(runtime, seat: str, who: str, *, keep_resting: bool = False, by_person: bool = False) -> bool:
+    """A later word that the seat stays as it is: its intent goes, logged as cleared by ``who``. A link is left.
+
+    A cut-short refresh's intent goes only at a person's explicit command (``by_person``) or when the service proves
+    it over (_refresh_over): a hold placed by the ship keeps it, so its status line stays until the state is known."""
     target = path(runtime, seat)
     try:
         mode = post_dir.mode(target)
@@ -197,6 +219,8 @@ def clear(runtime, seat: str, who: str, *, keep_resting: bool = False) -> bool:
             kind = None
         if keep_resting and kind == RESTING:
             return False
+        if kind == REFRESH and not by_person:
+            return False
         try:
             post_dir.remove(target)
         except FileNotFoundError:
@@ -205,10 +229,10 @@ def clear(runtime, seat: str, who: str, *, keep_resting: bool = False) -> bool:
     return True
 
 
-def clear_all(ship, who: str, *, keep_server_choices: bool = False) -> list[str]:
+def clear_all(ship, who: str, *, keep_server_choices: bool = False, by_person: bool = False) -> list[str]:
     """Clear for a word about the whole ship, retaining unfinished choices and resting holds at a server stop."""
     return [name for name in sorted(ship.seats) if not (keep_server_choices and pending_server_choice(ship, name))
-            and clear(ship.runtime, name, who)]
+            and clear(ship.runtime, name, who, by_person=by_person)]
 
 
 def held(seat) -> str | None:
@@ -272,7 +296,7 @@ def pending_server_choice(ship, name: str) -> bool:
         intent = read(ship.runtime, target.name, ship.seats)
     except (OSError, ShipError, TypeError):
         return True  # an unreadable intent cannot prove a new choice is safe
-    return (intent['kind'] == RESTING or _automatic_failure(intent)
+    return (intent['kind'] in (RESTING, REFRESH) or _automatic_failure(intent)
             or (intent['kind'] == 'server-recovery' and
                 ('destination' in intent or _destination_required(ship.seats[name], intent))))
 
@@ -480,7 +504,9 @@ def release(runtime, owner) -> list[str]:
             _write(runtime, data)
         except (OSError, ShipError, ValueError):
             continue
-        next_step = f'it needs a human (qd up {seat})' if data.get('kind') == RESTING else 'the next service finishes its up'
+        next_step = (f'it needs a human (qd up {seat})' if data.get('kind') == RESTING else
+                     'no service finishes it; check its state before anything is started' if data.get('kind') == REFRESH
+                     else 'the next service finishes its up')
         _log(runtime, 'relaunch-released', seat=seat, kind=data.get('kind'), pid=owner.get('pid'),
              detail=f'the stop waited {GRACE:g}s for the relaunch and killed the service; {next_step}')
         released.append(seat)
@@ -500,6 +526,121 @@ def _had_up(seat, data) -> bool:
         return datetime.fromisoformat(launched.at) >= datetime.fromisoformat(data['at'])
     except (TypeError, ValueError):
         return False
+
+
+def _cut_short_line(seat, data) -> str | None:
+    """The one true line for a cut-short refresh, from its records: None once a later start is proved up."""
+    from . import trusted_files
+    from .seat import REFUSED_RELAUNCH, process_alive
+    words = CUT_SHORT
+    try:
+        if seat is None:
+            return words.format(seat=data['seat'])
+        launched = seat.launched()
+        if launched is not None and launched.at == data['before']:  # its old launch is still on file
+            if (seat.retiring() is None and not (seat.trusted / REFUSED_RELAUNCH).exists() and launched.start
+                    and process_alive(launched.pid, launched.start) and seat.is_up):
+                words = CUT_SHORT_RUNS
+        elif launched is None:
+            if data['before'] is not None:
+                # Its launch goes only once its program's end is proved (Seat._finish_retirement); the new window
+                # opens only after the record pin goes (Seat._up), so a pin still there proves no new program.
+                pinned = (seat.trusted / trusted_files.RECORD).exists()
+                words = CUT_SHORT_ENDED if pinned else CUT_SHORT_MAYBE_NEW
+        elif datetime.fromisoformat(launched.at) > datetime.fromisoformat(data['at']):  # a later launch on file
+            if launched.start and process_alive(launched.pid, launched.start) and seat.is_up:
+                return None
+            words = CUT_SHORT_NEW_DOWN
+    except Exception:
+        words = CUT_SHORT
+    return words.format(seat=data['seat'])
+
+
+def _refresh_left(service, name: str, data: dict) -> None:
+    """A refresh's intent left by a service that ended inside its act. It is never finished and never retried, and
+    nothing is started for it. It is removed only when the records prove the act over (_refresh_over), read twice
+    under the seat's claim from the same unchanged intent, use and launch; otherwise it stays, and says so."""
+    from . import lifecycle
+    runtime = service.ship.runtime
+    kept = getattr(service, 'refresh_kept', None)
+    if kept is None:
+        kept = service.refresh_kept = set()
+    try:
+        seat = service.seat(data['seat'])
+        with seat._lifecycle(automatic=True):
+            first = _refresh_reading(runtime, name, seat)
+            over = first is not None and first[0] == data and _refresh_over(seat, *first)
+            if over and _refresh_reading(runtime, name, seat) == first:
+                _remove(runtime, seat.name)
+                service.log('relaunch-intent', seat=seat.name, kind=REFRESH, outcome='cleared', reason=over)
+                return
+    except lifecycle.Busy:
+        return  # another owns the seat's transition: the next pass looks again
+    except Exception as error:  # an unknown is kept: the intent stays and the status line says so
+        over = f'unknown ({type(error).__name__})'
+    if name not in kept:
+        kept.add(name)
+        service.log('relaunch-intent', seat=data['seat'], kind=REFRESH, outcome='kept',
+                    reason=_cut_short_line(service.seat(data['seat']), data) or 'kept')
+
+
+def _refresh_reading(runtime, name: str, seat):
+    """(intent, use, launch) as read now, or None if any of them cannot be read whole."""
+    from . import handoff_refresh
+    try:
+        intent = read(runtime, name, {seat.name})
+        every = handoff_refresh.records(runtime)
+        launched = seat.launched()
+    except (OSError, ShipError, ValueError, TypeError):
+        return None
+    if any(use.get('phase') == 'unknown' for use in every):
+        return None  # a use that cannot be read may be this seat's: nothing proves which act this was
+    uses = [use for use in every if use.get('seat') == seat.name]
+    if not uses:
+        return None
+    try:
+        use = max(uses, key=lambda use: datetime.fromisoformat(use['at']))
+        if datetime.fromisoformat(use['at']) > datetime.fromisoformat(intent['at']):
+            return None  # a later use than this intent: changed
+    except (TypeError, ValueError):
+        return None
+    return intent, use, launched
+
+
+def _refresh_over(seat, intent, use, launched) -> str | None:
+    """Why the act is proved over, or None. Either its exact old launch still runs, nothing of a stop or start
+    under way and nothing pending for the seat; or a later launch, recorded whole and up, followed this act."""
+    from . import compaction, jail_end
+    from .seat import process_alive, REFUSED_RELAUNCH
+    if launched is None or launched.start is None or not process_alive(launched.pid, launched.start):
+        return None
+    if hold(seat) is not None or seat.retiring() is not None or jail_end.held(seat.trusted) is not None:
+        return None
+    if (seat.trusted / REFUSED_RELAUNCH).exists() or not seat.is_up:
+        return None
+    key = compaction.key_for(launched)
+    if launched.at == intent['before'] and key == use.get('launch'):
+        from . import fresh_handoff
+        runtime = seat.ship.runtime
+        if (compaction.lifecycle_pending(runtime, seat.name) or fresh_handoff.active(runtime, seat.name)
+                or _pending_request(seat)):
+            return None  # the same pending starts the act itself refuses on
+        return 'its old launch still runs, with nothing ended'
+    try:
+        later = datetime.fromisoformat(launched.at) > datetime.fromisoformat(intent['at'])
+    except (TypeError, ValueError):
+        return None
+    if later and launched.at != intent['before'] and key != use.get('launch'):
+        return 'a later launch of it is up'
+    return None
+
+
+def _pending_request(seat) -> bool:
+    from . import request_queue
+    try:
+        return bool(request_queue.pending(seat.ship.runtime, seat.name))
+    except Exception:
+        return True
 
 
 def finish(service) -> None:
@@ -527,6 +668,9 @@ def _finish(service) -> None:
             continue
         if data['owner'] == own or not _gone(data['owner']):
             continue  # its own service is still running: its section, not this one's
+        if data['kind'] == REFRESH:
+            _refresh_left(service, name, data)  # never finished: cleared only once proved over
+            continue
         seat = service.seat(data['seat'])
         if held(seat) is not None:
             continue  # a later word or a hold keeps the seat as it is; the status line names it
@@ -712,6 +856,10 @@ def status(ship, seats=None) -> list[str]:
         seat = data['seat']
         if data['phase'] == RELAUNCHING and not _gone(data['owner']):
             continue  # a relaunch in progress
+        if data['kind'] == REFRESH:
+            if (line := _cut_short_line(seats.get(seat) if seats else None, data)) is not None:
+                lines.append(line)
+            continue
         if data['kind'] == RESTING:
             from . import resting_failover
             member = seats.get(seat) if seats else None
