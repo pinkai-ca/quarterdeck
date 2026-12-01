@@ -1137,3 +1137,84 @@ def test_after_the_last_check_off_a_wall_the_launch_refuses_nothing_started(on_f
     with pytest.raises(KeyRefused, match='^worker: its pool second: key paid is not in .*; nothing was started$'):
         r.seat._relaunch_off_wall(resume=True)
     assert r.live['pane'] is None and r.launches == []
+
+
+# -- an interrupted start on a key that is the seat's own first choice, or on a seat that names only keys ----------------
+
+@pytest.fixture(params=[False, True], ids=['crew', 'person'])
+def first_choice_down(request, key_file):
+    """[first (a codex key, its first choice), second, third (subscriptions)], down after a start was cut short."""
+    r = request.getfixturevalue('running')
+    if request.param:
+        r.seat.ship.sessions['crew'] = replace(r.seat.ship.sessions['crew'], human=True)
+    key_file.write(paid=KEY)
+    keyed(r, 'first')
+    return r
+
+
+AUTOMATIC_KINDS = ['failover', 'relaunch', 'after-order', 'refusal', 'compaction', 'server-recovery']
+
+
+@pytest.mark.parametrize('kind', AUTOMATIC_KINDS)
+@pytest.mark.parametrize('later', ['open', 'unread', 'stale', 'spent'])
+def test_a_first_choice_key_is_replayed_by_the_launch_rule_resumed(first_choice_down, later, kind):
+    r = first_choice_down
+    reading(r.svc, 'second', later)
+    recorded(r, kind, pool='first', harness='codex', resume=True)
+    logs = next_service(r)
+    assert r.seat.pool.name == 'first' and len(r.launches) == 1, logs
+    assert 'resume' in r.launches[0], 'the same conversation is kept'
+    assert intent(r) is None and not any(d.get('outcome') == 'rechosen' for _, d in logs)
+
+
+@pytest.mark.parametrize('kind', AUTOMATIC_KINDS)
+@pytest.mark.parametrize('later', ['open', 'unread', 'stale', 'spent'])
+def test_a_first_choice_key_is_replayed_by_the_launch_rule_fresh(first_choice_down, later, kind):
+    r = first_choice_down
+    reading(r.svc, 'second', later)
+    recorded(r, kind, pool='first', harness='codex', resume=False)
+    logs = next_service(r)
+    assert r.seat.pool.name == 'first' and len(r.launches) == 1, logs
+    assert 'resume' not in r.launches[0] and intent(r) is None
+
+
+@pytest.fixture(params=['["first"]', '["first", {pool="second",harness="claude",model="synthetic-target"}]'],
+                ids=['one-key', 'two-keys'])
+def keys_only_down(request, key_file, monkeypatch):
+    """A seat that names only keys: one, or two of them, every one of its pools paid by a key."""
+    monkeypatch.setattr(failover_fixture, 'CHOICES', request.param)
+    r = request.getfixturevalue('running')
+    key_file.write(paid=KEY)
+    for name in r.seat.spec.pools:
+        keyed(r, name)
+    assert quota.fallback_keys(r.seat) == [] and not quota.subscriptions(r.seat)
+    recorded(r, 'failover', pool='first', harness='codex', resume=False)
+    return r
+
+
+@pytest.mark.parametrize('state', ['ordinary', 'no-ledger', 'catching-up', 'budget-spent'])
+def test_a_seat_that_names_only_keys_is_replayed_as_before(keys_only_down, state, monkeypatch):
+    from quarterdeck import ledger
+    r = keys_only_down
+    if state == 'no-ledger':
+        monkeypatch.setattr(ledger.Ledger, 'reading', lambda path: None)
+    elif state in ('catching-up', 'budget-spent'):
+        r.seat.ship.pools['first'] = replace(r.seat.ship.pools['first'], budget='1 USD/month')
+        if state == 'catching-up':
+            monkeypatch.setattr(type(r.svc.ledger), 'catching_up', lambda self: True)
+        else:
+            monkeypatch.setattr(type(r.svc.ledger), 'spend', lambda self, pool, since: (2.0, 0))
+    logs = next_service(r)
+    assert r.seat.pool.name == 'first' and len(r.launches) == 1, logs
+    assert intent(r) is None and not any(d.get('outcome') == 'rechosen' for _, d in logs)
+
+
+@pytest.mark.parametrize('how', ['missing', 'unreadable', 'refused'])
+def test_an_unusable_first_choice_key_still_cannot_start_and_its_door_says_why(first_choice_down, key_file, how):
+    r = first_choice_down
+    recorded(r, 'failover', pool='first', harness='codex', resume=False)
+    key_now(key_file, how)
+    next_service(r)
+    assert r.launches == [] and intent(r)['phase'] == 'failed'
+    assert intent(r)['error'].startswith('worker: its pool first: key'), \
+        'the launch door refuses it: keyfile.problem in Seat._accept_pool, before anything is started'

@@ -612,9 +612,11 @@ def _finish(service) -> None:
 
 def _key_waits(seat, pool: str) -> str | None:
     """Why a recorded key may not be launched now: the shared key rule, every subscription read afresh for the model
-    that would be used. The seat is down, so none is assumed spent."""
+    that would be used. The seat is down, so this is the launch's rule: only a key listed after a subscription waits
+    (quota.fallback_keys). A key listed before every subscription, or on a seat that names only keys, is replayed as
+    it was, and its launch door still reads its key file."""
     from . import quota
-    if not quota.by_key(seat.ship.pools.get(pool)):
+    if not quota.by_key(seat.ship.pools.get(pool)) or pool not in quota.fallback_keys(seat):
         return None
     return seat._key_admission(pool, running=False)
 
