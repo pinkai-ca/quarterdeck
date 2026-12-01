@@ -1331,6 +1331,7 @@ class Seat:
         from . import start_attempt
         if holds := start_attempt.settle(self.trusted):  # every earlier start settled before anything changes
             raise ShipError(f"{self.name}: {holds[0]}; nothing was started")
+        self._drop_cancelled_launch()
         previous = self.launched()
         left = self._lifecycle_pane(previous)
         if left is not None and not left.dead:
@@ -1492,6 +1493,7 @@ class Seat:
                                       command=json.dumps(self._launch_words(argv, launch.env, path)).encode())
         try:
             pane = self._open_window(argv, launch.env, path, attempt=attempt)
+            attempt.mark_opened(pane.id, pane.pid, process_start(pane.pid))
             launched = self._gated_launch(pane, at, pool, resume_id, argv, version, prior, launch, route,
                                           records_prefix, carried)
             self._go(attempt, pane, launched)
@@ -1838,6 +1840,32 @@ class Seat:
             return None
         socket = getattr(self.tmux, "socket", None)
         return socket if socket and Path(socket).is_absolute() else None
+
+    def _drop_cancelled_launch(self) -> None:
+        """A launch record left by a start whose 'cancel' won: its gate never ran the program, so the record of that
+        exact pane, pid and start goes, and that gate's window too, by its pid, never another's."""
+        from . import start_attempt
+        newest = start_attempt.latest(self.trusted)
+        if newest is None:
+            return
+        made, opened = newest.decision(), newest.opened()
+        if made is None or made['word'] != start_attempt.CANCEL or opened is None:
+            return
+        try:
+            launched = self.launched()
+        except LaunchUnreadable:
+            return
+        if launched is None:
+            return
+        if (launched.pane, launched.pid, launched.start) != (opened['pane'], opened['pid'], opened['start']):
+            return  # another launch's record: read as ever
+        (self.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
+        provenance.launch_route_path(self.trusted, launched).unlink(missing_ok=True)
+        if self.tmux is not None and self.tmux.pane(launched.pane) is not None:
+            try:
+                self.tmux.kill_window(launched.pane, expected_pid=launched.pid)
+            except TmuxError:
+                pass  # a pane that is not that gate's any more is left as it is
 
     def _gated_launch(self, pane, at, pool, resume_id, argv, version, prior, launch, route, records_prefix,
                       carried) -> Launched:

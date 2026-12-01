@@ -32,6 +32,7 @@ LATEST = 'latest'
 ATTEMPT = 'attempt.json'
 COMMAND = 'command'
 DECISION = 'decision'
+OPENED = 'opened'  # the gate's exact pane, pid and start, written right after its window opens
 RETIRED = 'retired'
 GO, CANCEL = 'go', 'cancel'
 VERSION = 1
@@ -158,6 +159,14 @@ class Attempt:
         if made is None:
             raise Damaged('decision vanished after it was made')
         return made
+
+    def mark_opened(self, pane: str, pid: int, start: str | None) -> None:
+        """Right after the window opens, before the launch record: which pane, pid and start are this gate's."""
+        _create(self.path / OPENED, (json.dumps(dict(version=VERSION, attempt=self.id, pane=pane, pid=pid,
+                                                     start=start), sort_keys=True) + '\n').encode())
+
+    def opened(self) -> dict | None:
+        return _json(self.path / OPENED, ('attempt', 'pane', 'pid', 'start'))
 
     def mark_retired(self, launch: str) -> None:
         """Before a retirement removes the launch record: this attempt's launch was retired by proof."""
