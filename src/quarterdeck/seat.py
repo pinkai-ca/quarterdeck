@@ -2085,7 +2085,11 @@ class Seat:
             return self._down()
 
     def _relaunch_down(self) -> str:
-        """Down as the first half of a relaunch in this lifecycle: the longer observation applies."""
+        """Down as the first half of a relaunch in this lifecycle: the longer observation applies. Every earlier start
+        of the seat is settled first (start_attempt): a hold refuses here, before the stop, and its program runs on."""
+        from . import start_attempt
+        if holds := start_attempt.settle(self.trusted):
+            raise ShipError(f"{self.name}: {holds[0]}; nothing was ended")
         self._relaunching = True
         try:
             return self._down()

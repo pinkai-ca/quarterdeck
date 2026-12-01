@@ -65,3 +65,47 @@ def test_an_open_that_fails_is_cancelled_at_once(seat, tmux, monkeypatch):
     with pytest.raises(ShipError):
         seat.up(resume=False)
     assert sa.latest(seat.trusted).decision()['word'] == sa.CANCEL
+
+
+def test_a_hold_refuses_before_the_stop_and_the_program_runs_on(seat, tmux):
+    seat.up(resume=False)
+    wait_for(lambda: seat.is_working() is False)
+    launched = seat.launched()
+    held = sa.begin(seat.trusted, 'worker-1', server=None, copy=None, command=b'[]')
+    held.decide(sa.GO, dict(launch='a launch record that is gone', pane='%0', pid=1, start='1', boot=sa.boot_id()))
+    again = seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux)
+    with pytest.raises(ShipError, match='nothing was ended'):
+        again._relaunch_down()
+    assert tmux.pane(launched.pane) is not None and not tmux.pane(launched.pane).dead, 'the old program runs on'
+
+
+def test_the_services_finish_of_a_start_killed_before_its_decision_starts_one_program(seat, tmux, monkeypatch):
+    """Before the gate, a service's own fresh start killed between its window and its launch, then the next
+    service's finish, opened a second program. Through the gate the cut start never goes, the finish cancels it, and
+    exactly one program runs."""
+    import json
+    from types import SimpleNamespace
+    from quarterdeck import relaunch_intent, shutdown
+    seat.up(resume=False)
+    wait_for(lambda: seat.is_working() is False)
+    real = sa.Attempt.decide
+
+    def killed(self, word, facts=None):
+        raise Killed('the service killed between its window and its decision')
+    with monkeypatch.context() as cut:
+        cut.setattr(sa.Attempt, 'decide', killed)
+        cut.setattr(relaunch_intent, '_remove', lambda *_: None)  # a kill skips the section's cleanup
+        with shutdown.Stop(seat.ship.runtime).installed(), pytest.raises(Killed):
+            with relaunch_intent.section(None, seat, 'relaunch', resume=False):
+                seat.fresh()
+    assert sa.latest(seat.trusted).decision() is None, 'cut before its decision'
+    dead = json.loads(relaunch_intent.path(seat.ship.runtime, 'worker-1').read_bytes())['owner']
+    monkeypatch.setattr(relaunch_intent, '_gone', lambda owner: owner == dead)
+    logs = []
+    service = SimpleNamespace(runtime=seat.ship.runtime, ship=seat.ship,
+                              seat=lambda name: seatmod.Seat(seat.ship, seat.ship.seat(name), tmux),
+                              log=lambda event, **data: logs.append((event, data.get('phase') or data.get('outcome'))))
+    relaunch_intent.finish(service)
+    assert ('relaunch', 'finished') in logs
+    wait_for(lambda: len(live_panes(tmux)) == 1, 10)  # the cut start's gate read 'cancel' and exited
+    assert len(live_panes(tmux)) == 1, 'exactly one program: the finish\'s'
