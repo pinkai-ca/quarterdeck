@@ -6,6 +6,7 @@ import secrets
 import shutil
 import socket
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -290,8 +291,19 @@ def test_a_socket_that_vanishes_after_listing_refuses(ship, monkeypatch):
         first_install.require(ship)
 
 
+# The real replacement below is stamped by the kernel's own clock, and must be stamped later than the original. A
+# kernel without multigrain timestamps (before about 6.13) stamps both from its coarse clock, which moves once a tick:
+# 10 ms at HZ=100, the coarsest common setting. Made within one tick, the two sockets get equal ctimes, and the proof
+# rightly cannot tell them apart; a newer kernel differs only because the probe's first lstat asks it for a finer stamp.
+# Measured on 7.0 at HZ=1000 with no look between them: equal ctimes 300/300 with no gap, 79-110/300 at one tick, 0/300
+# from two ticks on. So the replacement waits 50 ms, five ticks at HZ=100 and 2.5 times the two-tick bound. It is not
+# slowness to trim: without it this test checks the kernel's timestamp grain, not the proof.
+REPLACEMENT_GAP = 0.05
+
+
 def test_a_socket_replaced_while_probed_refuses(ship, monkeypatch):
     path = dead_socket(ship)
+    time.sleep(REPLACEMENT_GAP)  # a real elapsed gap, never mocked: see REPLACEMENT_GAP
     real = first_install.socket.socket
 
     class Swapping:
