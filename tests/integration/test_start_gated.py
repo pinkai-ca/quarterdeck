@@ -72,7 +72,8 @@ def test_a_hold_refuses_before_the_stop_and_the_program_runs_on(seat, tmux):
     wait_for(lambda: seat.is_working() is False)
     launched = seat.launched()
     held = sa.begin(seat.trusted, 'worker-1', server=None, copy=None, command=b'[]')
-    held.decide(sa.GO, dict(launch='a launch record that is gone', pane='%0', pid=1, start='1', boot=sa.boot_id()))
+    held.decide(sa.GO, dict(launch='a launch record that is gone', pane='%0', pid=1, start='1',
+                            at='2001-01-01T00:00:00+00:00', boot=sa.boot_id()))
     again = seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux)
     with pytest.raises(ShipError, match='nothing was ended'):
         again._relaunch_down()

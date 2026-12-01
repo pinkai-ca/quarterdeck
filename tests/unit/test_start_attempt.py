@@ -45,7 +45,7 @@ def test_the_first_decision_is_never_replaced(trusted):
     assert one.decide(sa.CANCEL)['word'] == sa.GO, 'cancel after go meets go'
     two = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
     assert two.decide(sa.CANCEL)['word'] == sa.CANCEL
-    assert two.decide(sa.GO, go_facts('d'))['word'] == sa.CANCEL, 'go after cancel meets cancel'
+    assert two.decide(sa.GO, go_facts(None))['word'] == sa.CANCEL, 'go after cancel meets cancel'
 
 
 def test_go_and_cancel_made_at_the_same_moment_give_one_decision(trusted):
