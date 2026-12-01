@@ -295,8 +295,6 @@ def started_line(name, order_id) -> str:
 def act(service, data) -> str:
     """The service's one fresh start for this request. 'refused:' means nothing was ended, 'failed:' that the start
     began and failed, 'unknown:' that its result could not be saved; a start begins with started_line()."""
-    from . import compaction, relaunch_intent
-    from .seat import process_alive
     name, order_id = data['seat'], data['order']
     created = (getattr(service, 'request_metadata', None) or {}).get('created_at')
     try:
@@ -311,66 +309,88 @@ def act(service, data) -> str:
     if len(desks) != 1:
         return f'refused: {name}: the ship has {len(desks)} desk seats, and its notices need exactly one; nothing was ended'
     desk = desks[0]
-    with seat._lifecycle():
+    from . import lifecycle
+    # The ordinary 30 s wait for the act's post admissions, never a later pass: a refresh is never applied later.
+    # The automatic claim waits for no other transition and disarms nothing; compaction is disarmed only once every
+    # check has passed, just before the stop.
+    with post.ordinary_waits():
         try:
-            handoff, why = check(service, seat, order_id, store)
-        except Exception as error:
-            handoff, why = None, f'a check could not be made ({error})'
-        if why is not None:
-            return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+            with seat._lifecycle(automatic=True):
+                return _claimed(service, seat, store, desk, name, order_id)
+        except lifecycle.Busy:
+            return (f'refused: {name}: not started fresh on request {order_id}: another change of it is under way; '
+                    'nothing was ended')
+
+
+def _claimed(service, seat, store, desk, name, order_id) -> str:
+    """The act under its claim: every check, the one use, the notice, every check again, then the start."""
+    from . import compaction, relaunch_intent
+    from .seat import TransitionBusy, process_alive
+    try:
+        handoff, why = check(service, seat, order_id, store)
+    except Exception as error:
+        handoff, why = None, f'a check could not be made ({error})'
+    if why is not None:
+        return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+    try:
         launch = compaction.key_for(seat.launched())
         use = dict(version=1, seat=name, order=order_id, handoff=handoff.id, phase='starting',
                    at=post.now().isoformat(), launch=launch)
         _save(service.runtime, use)  # one use, saved before the notice and the stop
+    except Exception as error:
+        return f'refused: {name}: not started fresh on request {order_id}: its use could not be saved ({error}); nothing was ended'
 
-        def not_started(why):
-            try:
-                _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
-            finally:
-                _tell(store, desk, f'{name} was NOT started fresh on request {order_id}: {why}. Nothing was ended.')
-            return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+    def not_started(why):
         try:
-            store.new('report', post.SHIP, desk, f'{name} starts fresh now on request {order_id}, on its handoff '
-                      f'{handoff.id}. It may lose {LOSSES}.')
-        except Exception as error:
-            _save(service.runtime, {**use, 'phase': 'refused', 'state': 'the notice could not be posted'})
-            return f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended'
-        try:
-            _, why = check(service, seat, order_id, store, own=order_id)  # again, as late as it can be
-        except Exception as error:
-            why = f'a check could not be made ({error})'
-        if why is not None:
-            return not_started(why)
-        seat.bound_handoff = handoff.id
-        try:
-            with relaunch_intent.section(service, seat, 'refresh', resume=False):
-                proof = seat._fresh()
-        except Exception as error:
-            try:  # the old launch still running proves that nothing was ended
-                old = seat.launched()
-                intact = (old is not None and compaction.key_for(old) == launch and seat.is_up
-                          and process_alive(old.pid, old.start))
-            except Exception:
-                intact = False
-            if intact:
-                return not_started(f'its start was refused before the stop ({error})')
-            state = _state(seat, store, handoff)
-            _tell(store, desk, f'{name}: its fresh start on request {order_id} failed: {error}. {state}')
-            try:
-                _save(service.runtime, {**use, 'phase': 'failed', 'state': state})
-            except Exception:
-                return (f'unknown: {name}: its fresh start on request {order_id} failed after it began ({error}), and '
-                        f'that could not be saved, so its result is unknown. {state}')
-            return f'failed: {name}: its fresh start on request {order_id} failed after it began: {error}. {state}'
+            _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
         finally:
-            seat.bound_handoff = None
-        first = (proof or '').splitlines()[0] if (proof or '').strip() else 'its new conversation runs'
-        try:
-            _save(service.runtime, {**use, 'phase': 'done'})
+            _tell(store, desk, f'{name} was NOT started fresh on request {order_id}: {why}. Nothing was ended.')
+        return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
+    try:
+        store.new('report', post.SHIP, desk, f'{name} starts fresh now on request {order_id}, on its handoff '
+                  f'{handoff.id}. It may lose {LOSSES}.')
+    except Exception as error:
+        _save(service.runtime, {**use, 'phase': 'refused', 'state': 'the notice could not be posted'})
+        return f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended'
+    try:
+        _, why = check(service, seat, order_id, store, own=order_id)  # again, as late as it can be
+    except Exception as error:
+        why = f'a check could not be made ({error})'
+    if why is not None:
+        return not_started(why)
+    seat.bound_handoff = handoff.id
+    try:
+        seat._disarm_compaction()  # every check has passed: a prepared compaction no longer starts it again
+        with relaunch_intent.section(service, seat, 'refresh', resume=False):
+            proof = seat._fresh()
+    except TransitionBusy as error:  # its post was busy for the whole wait before anything was ended
+        return not_started(f'its post was busy, so nothing was ended ({error})')
+    except Exception as error:
+        try:  # the old launch still running proves that nothing was ended
+            old = seat.launched()
+            intact = (old is not None and compaction.key_for(old) == launch and seat.is_up
+                      and process_alive(old.pid, old.start))
         except Exception:
-            pass  # a later launch, now up, settles the use by the records
-        _tell(store, desk, f'{started_line(name, order_id)} {first}')
-        return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip()
+            intact = False
+        if intact:
+            return not_started(f'its start was refused before the stop ({error})')
+        state = _state(seat, store, handoff)
+        _tell(store, desk, f'{name}: its fresh start on request {order_id} failed: {error}. {state}')
+        try:
+            _save(service.runtime, {**use, 'phase': 'failed', 'state': state})
+        except Exception:
+            return (f'unknown: {name}: its fresh start on request {order_id} failed after it began ({error}), and '
+                    f'that could not be saved, so its result is unknown. {state}')
+        return f'failed: {name}: its fresh start on request {order_id} failed after it began: {error}. {state}'
+    finally:
+        seat.bound_handoff = None
+    first = (proof or '').splitlines()[0] if (proof or '').strip() else 'its new conversation runs'
+    try:
+        _save(service.runtime, {**use, 'phase': 'done'})
+    except Exception:
+        pass  # a later launch, now up, settles the use by the records
+    _tell(store, desk, f'{started_line(name, order_id)} {first}')
+    return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip()
 
 
 def _state(seat, store, handoff) -> str:
