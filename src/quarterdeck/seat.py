@@ -243,6 +243,28 @@ def launch_script(seat: str, words: list[str]) -> str:
 SEAT_HOLDS = "seat-holds.json"  # runtime/seat-holds.json: the service's steps held for one seat alone, for the line
 
 
+_DIGESTS: dict = {}
+
+
+def _launch_digest(trusted: Path) -> str | None:
+    """The launch record's digest, computed again only when its file's stamp changes (launched() is read often)."""
+    from . import start_attempt
+    path = Path(trusted) / trusted_files.LAUNCH
+    try:
+        stamp = trusted_cache.stamp(path)
+    except OSError:
+        stamp = None
+    if stamp is None:
+        _DIGESTS.pop(str(path), None)
+        return start_attempt.launch_digest(trusted)
+    kept = _DIGESTS.get(str(path))
+    if kept is not None and kept[0] == stamp:
+        return kept[1]
+    found = start_attempt.launch_digest(trusted)
+    _DIGESTS[str(path)] = (stamp, found)
+    return found
+
+
 class LaunchUnreadable(ShipError, ValueError):
     """A launch record that is not one qd wrote. The service holds that seat alone; no reader acts on it.
 
@@ -770,6 +792,50 @@ class Seat:
         return tuple(result)
 
     def launched(self) -> Launched | None:
+        """The launch on file, read as ever, and refused (LaunchUnreadable: held, nothing typed or started) while its
+        start is not decided or its decision does not name it (_start_decided)."""
+        result = self._read_launched()
+        self._start_decided(result)
+        return result
+
+    def _start_decided(self, result: Launched | None) -> None:
+        """A few small reads, no scan: the newest attempt ('latest'), its decision and its marks. A launch with no
+        attempt is an old one, read as today."""
+        from . import start_attempt
+        name = self.trusted.name
+        try:
+            newest = start_attempt.latest(self.trusted)
+            if newest is None:
+                return
+            made = newest.decision()
+            if made is None:
+                if getattr(self, '_starting_attempt', None) == newest.id:
+                    return  # this start's own, between its launch record and its 'go'
+                raise LaunchUnreadable(f"{name}: its start is not decided; this seat is held, no other")
+            if made['word'] == start_attempt.CANCEL:
+                opened = newest.opened() if result is not None else None
+                if opened is not None and (result.pane, result.pid, result.start) == (
+                        opened['pane'], opened['pid'], opened['start']):
+                    raise LaunchUnreadable(f"{name}: its start was cancelled before it went; this seat is held, no "
+                                           "other")
+                return
+            own = _launch_digest(self.trusted)
+            retired = newest.retired()
+            if retired is not None:
+                if own is None or own == retired['launch']:
+                    return  # retired by proof: its record is gone, or goes with this retirement
+                raise LaunchUnreadable(f"{name}: a launch record is on file that its start did not go with; this "
+                                       "seat is held, no other")
+            if own == made['launch']:
+                return
+            raise LaunchUnreadable(f"{name}: its start went with a launch record that is "
+                                   + ('missing without its retirement' if own is None else 'not the one on file')
+                                   + "; this seat is held, no other")
+        except start_attempt.Damaged as error:
+            raise LaunchUnreadable(f"{name}: its start record cannot be read ({error}); this seat is held, "
+                                   "no other") from None
+
+    def _read_launched(self) -> Launched | None:
         path = self.trusted / trusted_files.LAUNCH
         from . import seat_migration
         if (hold := seat_migration.unconfirmed(self.trusted)) is not None:
@@ -1491,6 +1557,7 @@ class Seat:
         # is written whole; then one decision. The gate becomes the program only on this attempt's exact 'go'.
         attempt = start_attempt.begin(self.trusted, self.name, server=None, copy=str(Path(__file__).resolve().parent),
                                       command=json.dumps(self._launch_words(argv, launch.env, path)).encode())
+        self._starting_attempt = attempt.id
         try:
             pane = self._open_window(argv, launch.env, path, attempt=attempt)
             attempt.mark_opened(pane.id, pane.pid, process_start(pane.pid))
@@ -1503,6 +1570,8 @@ class Seat:
             except Exception:
                 pass  # left undecided: the next start settles it, and nothing reads its launch as live
             raise
+        finally:
+            self._starting_attempt = None
         start_attempt.prune(self.trusted, attempt)
         from . import relaunch_intent
         (self.trusted / REFUSED_RELAUNCH).unlink(missing_ok=True)  # up again: a refused relaunch is over
@@ -1852,7 +1921,7 @@ class Seat:
         if made is None or made['word'] != start_attempt.CANCEL or opened is None:
             return
         try:
-            launched = self.launched()
+            launched = self._read_launched()  # launched() refuses this very record: read it as it stands
         except LaunchUnreadable:
             return
         if launched is None:
