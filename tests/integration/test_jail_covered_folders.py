@@ -37,13 +37,14 @@ def own_seat(ship):
     return own
 
 
-def jail_for(drydock: Path, tmp_path: Path, *extra_path: str):
+def jail_for(drydock: Path, tmp_path: Path, *extra_path: str, workspace: Path | None = None):
     ship = shipmod.load(drydock)
     shipmod.fence(ship)
     own = own_seat(ship)
-    (tmp_path / 'work').mkdir(exist_ok=True)
+    workspace = tmp_path / 'work' if workspace is None else workspace
+    workspace.mkdir(parents=True, exist_ok=True)
     path = os.pathsep.join([*extra_path, str(Path(sys.executable).parent), '/usr/bin', '/bin'])
-    return ship, sandbox.plan(ship, 'worker-1', own, own / 'home', tmp_path / 'work', sys.executable, path, home=HOME), path
+    return ship, sandbox.plan(ship, 'worker-1', own, own / 'home', workspace, sys.executable, path, home=HOME), path
 
 
 def run(jail, argv, path):
@@ -208,3 +209,50 @@ def test_a_jailed_qd_post_is_still_filed(drydock, tmp_path, monkeypatch, copy):
     assert done.returncode == 0, 'POST-REFUSED'
     drops = list((ship.runtime / 'post' / 'drop' / 'worker-1').glob('*.json'))
     assert len(drops) == 1, 'POST-NOT-SAVED'
+
+
+def made_up_checkout(root: Path) -> Path:
+    for folder in ('standing-orders', 'src', 'work/hands/x', 'work/hands/y', 'work/queue', '.git'):
+        (root / folder).mkdir(parents=True)
+    for marked in ('.git/marked', 'work/queue/marked', 'work/hands/y/marked'):
+        (root / marked).write_text('made-up')
+    return root
+
+
+WORKS = r"""
+import json, os, sys
+root, workspace = sys.argv[1], sys.argv[2]
+def readable(path):
+    try:
+        return open(path).read() == 'made-up'
+    except OSError:
+        return False
+written = True
+try:
+    open(os.path.join(workspace, 'written'), 'w').write('ok')
+except OSError:
+    written = False
+print(json.dumps(dict(read=readable(os.path.join(root, '.git', 'marked')), written=written,
+                      siblings=[readable(os.path.join(root, part)) for part in sys.argv[3:]])))
+"""
+
+
+@pytest.mark.parametrize('where', ['the checkout', 'a folder holding it'])
+def test_a_workspace_that_is_the_checkout_or_holds_it_is_shown_as_it_is(drydock, tmp_path, monkeypatch, where):
+    root = made_up_checkout(tmp_path / 'holder' / 'checkout')
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: root)
+    workspace = root if where == 'the checkout' else root.parent
+    _, jail, path = jail_for(drydock, tmp_path, workspace=workspace)
+    seen = probe(jail, WORKS, str(root), str(workspace), path=path)
+    assert seen['read'] and seen['written'], 'WORKSPACE-LOST'
+    assert (workspace / 'written').read_text() == 'ok', 'WORKSPACE-LOST'
+
+
+def test_a_hands_own_folder_inside_the_checkout_is_writable_and_the_rest_hidden(drydock, tmp_path, monkeypatch):
+    root = made_up_checkout(tmp_path / 'checkout')
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: root)
+    workspace = root / 'work' / 'hands' / 'x'
+    _, jail, path = jail_for(drydock, tmp_path, workspace=workspace)
+    seen = probe(jail, WORKS, str(root), str(workspace), 'work/hands/y/marked', 'work/queue/marked', path=path)
+    assert seen['written'] and (workspace / 'written').read_text() == 'ok', 'HAND-FOLDER-LOST'
+    assert not seen['read'] and seen['siblings'] == [False, False], 'CHECKOUT-SHOWN'

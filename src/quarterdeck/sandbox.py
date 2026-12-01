@@ -795,6 +795,17 @@ def checkout_shown() -> tuple[Path, tuple[Path, ...]] | None:
     return root, kept
 
 
+def checkout_cover(jail) -> Path | None:
+    """The one decision on a checkout's cover, which jail_mounts, shown() and sockets_masked all read: the checkout qd
+    runs from, unless the jail's own workspace is the checkout or holds it. The person gave the seat that folder, so
+    it is shown as it is; any other workspace, one inside the checkout included, gets the cover."""
+    shown = checkout_shown()
+    if shown is None:
+        return None
+    root, workspace = shown[0], Path(os.path.realpath(jail.workspace))
+    return None if root.is_relative_to(workspace) else root
+
+
 def hidden_folders(programs: tuple[str, ...], path: str, home: Path) -> list[Path]:
     """The same folders where they lie below the jail's own /tmp or fresh /dev, which hide them as the home is
     hidden: a test run's working storage in memory, or a program installed there. Each is bound back read-only;
@@ -955,8 +966,8 @@ def jail_mounts(jail: Jail) -> list[tuple[str, Path]]:
     mounts += [("--bind-try", folder) for folder in jail.writable]
     mounts += [("--declaration", file) for file in getattr(jail, 'declarations', ())]
     mounts += [("--tmpfs", runtime) for runtime in getattr(jail, 'foreign_runtimes', ())]
-    if (checkout := checkout_shown()) is not None:
-        mounts.append(("--checkout", checkout[0]))  # empty and read-only; what is shown of it is bound back above
+    if (checkout := checkout_cover(jail)) is not None:
+        mounts.append(("--checkout", checkout))  # empty and read-only; what is shown of it is bound back above
     return mounts
 
 
