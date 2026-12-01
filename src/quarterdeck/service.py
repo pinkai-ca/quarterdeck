@@ -1292,6 +1292,9 @@ class Service:
                 from . import compaction, fresh_handoff
                 if fresh_handoff.blocks_delivery(self.runtime, message):
                     return f'{seat.name}: handoff waits for the next conversation'
+                from .handoff_refresh import held_back
+                if held_back(self.runtime, self.store, message):
+                    return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
                 reserved, transitioning = compaction.withheld(self.runtime, seat.name)
                 if transitioning or message.id in reserved:
                     return f"{seat.name}: compaction handoff/transition reserved; held for successor"
@@ -1762,6 +1765,9 @@ class Service:
                 from . import compaction, fresh_handoff
                 if fresh_handoff.blocks_delivery(self.runtime, message):
                     return f'{seat.name}: handoff waits for the next conversation'
+                from .handoff_refresh import held_back
+                if held_back(self.runtime, self.store, message):
+                    return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
                 reserved, transitioning = compaction.withheld(self.runtime, seat.name)
                 if transitioning or message.id in reserved:
                     return f"{message.short}: held for the compaction successor"

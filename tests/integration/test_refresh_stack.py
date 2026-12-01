@@ -123,3 +123,66 @@ def test_compaction_is_disarmed_only_by_a_start_after_every_check(ship, tmux, mo
     said = case.act()
     assert said.startswith('refused: ') == (outcome == 'refused')
     assert disarmed == ([] if outcome == 'refused' else ['worker-1']), 'a refusal disarms nothing; a start, once'
+
+
+def test_a_short_post_wait_goes_through_under_the_shared_limit(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    monkeypatch.setattr(handoff_refresh, 'POST_LIMIT', 3.0)
+    descriptor = hold(ship, 'desk')  # the desk's post: the notice waits for it
+    threading.Timer(0.5, os.close, (descriptor,)).start()
+    assert case.act().splitlines()[0] == handoff_refresh.started_line('worker-1', case.order.id)
+
+
+def test_two_waits_share_one_limit_and_a_spent_limit_refuses_before_the_stop(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    monkeypatch.setattr(handoff_refresh, 'POST_LIMIT', 1.5)
+    desk = hold(ship, 'desk')
+    threading.Timer(1.0, os.close, (desk,)).start()  # the notice waits 1 s of the 1.5 s
+    real, held = case.store.new, []
+
+    def then_the_seat(kind, sender, to, body, **fields):
+        message = real(kind, sender, to, body, **fields)
+        if to == 'desk' and 'starts fresh now' in body:
+            held.append(hold(ship, 'worker-1'))  # the disarm and C2's admission now have 0.5 s between them
+            threading.Timer(1.5, os.close, (held[-1],)).start()
+        return message
+    monkeypatch.setattr(case.store, 'new', then_the_seat)
+    started = time.monotonic()
+    said = case.act()
+    took = time.monotonic() - started
+    assert said.startswith('refused: ') and 'its post was busy, so nothing was ended' in said
+    assert case.now().launched().pid == case.pid and case.uses()[0]['phase'] == 'refused'
+    print(f'\n[limit] two waits under one 1.5 s limit: refused after {took:.2f} s')
+    assert took < 4, f'one shared limit, not one per wait ({took:.1f} s)'
+
+
+def test_a_desk_whose_post_is_held_refuses_before_the_stop_within_the_limit(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    monkeypatch.setattr(handoff_refresh, 'POST_LIMIT', 1.0)
+    descriptor = hold(ship, 'desk')
+    try:
+        started = time.monotonic()
+        said = case.act()
+        took = time.monotonic() - started
+    finally:
+        os.close(descriptor)
+    assert said.startswith('refused: ') and 'the notice before its fresh start could not be posted' in said
+    print(f'\n[limit] a desk post held throughout, 1.0 s limit: refused after {took:.2f} s')
+    assert case.now().launched().pid == case.pid and took < 3, f'{took:.1f} s'
+
+
+def test_no_view_of_a_queued_refresh_request_offers_a_cancel_command(ship, tmux):
+    from quarterdeck import request_queue, watch
+    path = request_queue.enqueue(ship.runtime, 'refresh', {'seat': 'worker-1', 'order': 'ord-x'}, name='120000-refresh-1')
+    other = request_queue.enqueue(ship.runtime, 'stop', {'seat': 'worker-1'}, name='120000-stop-1')
+    rows = request_queue.pending(ship.runtime)
+    by_kind = {row['kind']: request_queue.describe(row) for row in rows}
+    assert 'cancel' not in by_kind['refresh'] and '--cancel' in by_kind['stop'], by_kind
+    assert 'cancel' not in request_queue.headline([r for r in rows if r['kind'] == 'refresh'][0])
+    table = '\n'.join(watch.render_table(watch.status_reading(ship, tmux)))
+    seat_view = '\n'.join(watch.table(ship, tmux))
+    for text in (table, seat_view):
+        refresh_lines = [line for line in text.splitlines() if '120000-refresh-1' in line]
+        assert refresh_lines and not any('cancel' in line for line in refresh_lines)
+    import json
+    assert 'qd restart' not in json.dumps(rows, default=str)

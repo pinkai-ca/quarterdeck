@@ -513,7 +513,8 @@ def describe(row, *, cancel=True):
              '; outcome unknown, already claimed' if row['claimed'] is True else
              '; claim state unknown' if row['claimed'] is None else '')
     target = row['seat'] or 'unknown seat'
-    hint = cancel_hint(row) if cancel else None
+    # A refresh request offers no cancel: none is shown for it.
+    hint = cancel_hint(row) if cancel and row.get('kind') != 'refresh' else None
     cancel = f'\n  cancel: {hint}' if hint else ''
     return (f'{target}: request {row["id"]} {row["kind"]} since {row["since"] or "unknown"}; '
             f'waiting: {row["reason"]}{claim}{cancel}')

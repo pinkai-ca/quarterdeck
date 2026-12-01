@@ -14,12 +14,14 @@ from datetime import datetime, timedelta
 import json
 import os
 import re
+from pathlib import Path
 
 from . import post, post_dir
 from .ship import ShipError
 
 SUBJECT = 'Prepare your handoff for a fresh start'
 WAIT_SECONDS = 8.0  # a request the service takes up later than this is refused, never applied
+POST_LIMIT = 30.0  # every post wait before the stop together, across every seat (post.shared_limit)
 LOSSES = ('input still waiting in its window (keyboard, phone or a published page), a draft in its box, its own '
           'unfinished background work and its inbox watch, and the thread of the old conversation')
 STATES = ('none open', 'finished')
@@ -38,6 +40,40 @@ UNSETTLED_AFTER = timedelta(minutes=10)  # longer than any stop and start: the a
 
 def folder(runtime):
     return runtime / 'post' / 'refresh'
+
+
+def held_back(runtime, store, message) -> bool:
+    """A seat's handoff for a refresh request: no delivery route types or prints it, and only a fresh start carries it.
+
+    It is an order from the seat to itself replying to an order to that seat with SUBJECT, from another sender, posted
+    no later than the handoff, while the seat's declaration sets refresh = true. Read from the immutable messages and
+    the ship file, so it holds from the moment the handoff is saved. A ship file that cannot be read holds it too:
+    held is never lost, since the next fresh start carries it."""
+    if message.kind != 'order' or message.sender != message.to or not message.re:
+        return False
+    try:
+        request = store.get(message.re)
+    except ShipError:
+        return False
+    if ((request.kind, request.to, request.subject) != ('order', message.to, SUBJECT) or request.sender == message.to
+            or request.at > message.at):
+        return False
+    return _refresh_set(Path(runtime), message.to)
+
+
+_SETTINGS: dict = {}
+
+
+def _refresh_set(runtime, seat) -> bool:
+    from . import ship as shipmod
+    try:
+        folder = runtime.parent  # the ship's folder holds its runtime and its ship file
+        stamp = os.stat(folder / 'ship.toml').st_mtime_ns
+        if _SETTINGS.get('key') != (folder, stamp):
+            _SETTINGS.update(key=(folder, stamp), seats={name: spec.refresh for name, spec in shipmod.load(folder).seats.items()})
+        return _SETTINGS['seats'].get(seat, False)
+    except Exception:
+        return True
 
 
 def records(runtime) -> list[dict]:
@@ -313,7 +349,7 @@ def act(service, data) -> str:
     # The ordinary 30 s wait for the act's post admissions, never a later pass: a refresh is never applied later.
     # The automatic claim waits for no other transition and disarms nothing; compaction is disarmed only once every
     # check has passed, just before the stop.
-    with post.ordinary_waits():
+    with post.ordinary_waits(), post.shared_limit(POST_LIMIT):
         try:
             with seat._lifecycle(automatic=True):
                 return _claimed(service, seat, store, desk, name, order_id)
@@ -375,7 +411,8 @@ def _claimed(service, seat, store, desk, name, order_id) -> str:
         if intact:
             return not_started(f'its start was refused before the stop ({error})')
         state = _state(seat, store, handoff)
-        _tell(store, desk, f'{name}: its fresh start on request {order_id} failed: {error}. {state}')
+        with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
+            _tell(store, desk, f'{name}: its fresh start on request {order_id} failed: {error}. {state}')
         try:
             _save(service.runtime, {**use, 'phase': 'failed', 'state': state})
         except Exception:
@@ -389,7 +426,8 @@ def _claimed(service, seat, store, desk, name, order_id) -> str:
         _save(service.runtime, {**use, 'phase': 'done'})
     except Exception:
         pass  # a later launch, now up, settles the use by the records
-    _tell(store, desk, f'{started_line(name, order_id)} {first}')
+    with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
+        _tell(store, desk, f'{started_line(name, order_id)} {first}')
     return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip()
 
 

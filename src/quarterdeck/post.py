@@ -192,6 +192,19 @@ _ADMISSION_OWNERS: ContextVar[tuple] = ContextVar('admission_owners', default=()
 POST_WAIT = 90.0
 PASS_WAIT = 1.0  # a service pass waits at most this long in all for one seat's admission, then skips that seat
 _PASS: ContextVar[dict | None] = ContextVar('service_pass_admission', default=None)
+_LIMIT: ContextVar[float | None] = ContextVar('shared_admission_limit', default=None)
+
+
+@contextmanager
+def shared_limit(seconds: float):
+    """One limit for every post admission an act waits for, across every seat and explicit waits included, until the
+    act owns a seat's admission for its transition (own_admission, before its stop): from there that transition's
+    own waits stand, so the limit never takes away what its start needs."""
+    token = _LIMIT.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _LIMIT.reset(token)
 
 
 @contextmanager
@@ -224,8 +237,13 @@ def _bounded(seat: str, wait: float | None) -> tuple[float, dict | None]:
     from . import ship_locks
     spent = _PASS.get()
     if wait is not None or spent is None:
-        return (ship_locks.WAIT if wait is None else wait), None
-    return max(0.0, PASS_WAIT - spent.get(seat, 0.0)), spent
+        seconds, spent = (ship_locks.WAIT if wait is None else wait), None
+    else:
+        seconds = max(0.0, PASS_WAIT - spent.get(seat, 0.0))
+    limit = _LIMIT.get()
+    if limit is not None and not any(owner.active for owner in _ADMISSION_OWNERS.get()):
+        seconds = min(seconds, max(0.0, limit - time.monotonic()))
+    return seconds, spent
 
 
 @contextmanager
@@ -2177,6 +2195,9 @@ class Attempts:
         # Only the seat's own messages are judged, never every message's latest result.
         waiting = [m for m in store.for_seat(seat)
                    if m.id not in reserved and m.id not in read and not skipped(m.id) and m.kind != "ack"]  # law: open-until-closed
+        if not for_launch:  # a refresh's handoff is carried by its fresh start alone (handoff_refresh.held_back)
+            from .handoff_refresh import held_back
+            waiting = [m for m in waiting if not held_back(store.dir.parent.parent, store, m)]
         # Settlement can affect only informational ship reports still eligible
         # for delivery. Accepted history must not trigger another notice scan.
         if not any(m.sender == SHIP and m.kind == 'report' for m in waiting):
