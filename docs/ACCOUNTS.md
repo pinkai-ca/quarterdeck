@@ -7,7 +7,7 @@ On a subscription, Quarterdeck runs the vendor's own, unmodified program, signed
 What the vendors say, in their own words:
 
 - **Anthropic.** Its authentication restrictions do not prevent "an end user from signing in to the unmodified Claude Code binary with their own Claude subscription", and its Pro, Max and Ultra plans' advertised usage limits "assume ordinary, individual usage". [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)
-- **OpenAI.** You may not "circumvent any rate limits or restrictions". [Terms of use](https://openai.com/policies/terms-of-use/)
+- **OpenAI.** You may not circumvent "any rate limits or restrictions". [Terms of use](https://openai.com/policies/terms-of-use/)
 - **Google.** For Antigravity CLI headless mode: "Wrapping `agy` inside third-party coding agents or applications, or automating account rotation, is not supported under consumer plans." [Antigravity FAQ](https://antigravity.google/docs/faq.md) Its terms also call using third-party software to access the service a breach. [Antigravity terms](https://antigravity.google/terms)
 - **xAI.** [Terms of service](https://x.ai/legal/terms-of-service)
 
