@@ -29,7 +29,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 
-from . import trusted_files
+from . import first_install, trusted_files
 from . import key_launch, keyfile
 from . import check_outcome, harness as harnesses, durable, human_wake, pending, post, providers, record_owner, sandbox, standing
 from .door import Delivery, Door
@@ -213,8 +213,8 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
         return checks, version
     like = next((s.for_pool(pool.name) for s in ship.seats.values()
                  if pool.name in s.pools and s.for_pool(pool.name).harness == name), None)
-    run = secrets.token_hex(2)
-    seat_name, session_name = f"check-{name}-{run}", f"qd-check-{name}-{run}"
+    run = secrets.token_hex(first_install.CHECK_RUN_BYTES)  # a first install accepts these seats' empty locks
+    seat_name, session_name = first_install.check_seat_names(name, run)[0], f"qd-check-{name}-{run}"
     spec = SeatSpec(seat_name, session_name, "worker", name, (pool.name,), model=model if model is not None else like.model if like else None,
                     effort=check_effort if check_effort is not None else like.effort if like else None,
                     cwd=ship.workspace, sandbox=like.sandbox if like else None,
@@ -244,7 +244,7 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
     if inapplicable is not None:
         checks.append(Check('human-session waking line', None, f'not applicable: {inapplicable}'))
     else:
-        human_spec = SeatSpec(f"check-wake-{name}-{run}", f"qd-check-wake-{name}-{run}", "worker", name,
+        human_spec = SeatSpec(first_install.check_seat_names(name, run)[1], f"qd-check-wake-{name}-{run}", "worker", name,
                               (pool.name,), model=model if model is not None else like.model if like else None,
                               effort=check_effort if check_effort is not None else like.effort if like else None,
                               cwd=ship.workspace,

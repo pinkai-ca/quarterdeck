@@ -132,7 +132,10 @@ def check_transition(ship, state: dict, commit: str, target_has_route: bool, *,
         if old is None and _entry(live) is None:
             if mode:
                 raise ShipError('provider route enrollment options require an installed predecessor')
-            require_virgin(ship)
+            from . import first_install
+            # require_virgin's acceptances plus two proved leftovers; the staged copy's --version proof of this same
+            # first install comes back here through check_install_proof, so parent and child run one predicate.
+            first_install.require(ship)
             return
         usable = copy_state.usable(live, old) is None
         if usable and _copy_has_guard(live, old):

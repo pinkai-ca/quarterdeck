@@ -49,6 +49,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `provenance.py` | which launch a record belongs to |
 | `launch_records.py` | the records a launch found before it began: its inline list, or a fixed-size reference to the beginning of the seat's record-reader journal, proved while that journal's name holds the file it was read from; every reader of a launch's earlier records goes through it |
 | `route_cutover.py` | the explicit first-cutover receipt that proves which legacy launches may resume |
+| `first_install.py` | what a ship's first install accepts in its runtime: today's absence of launch history, plus a dead tmux socket and unheld empty lifecycle locks |
 | `providers.py` | normalizes declared companies and builds public identity metadata |
 | `quota.py` | quota walls and the usage refresh |
 | `record_location.py` | logical record names that survive retirement without rewriting their ledger keys |
