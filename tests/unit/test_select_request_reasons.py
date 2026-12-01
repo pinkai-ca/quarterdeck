@@ -37,14 +37,14 @@ def test_the_first_recorded_hold_reaches_the_asker_whatever_its_kind(asking, hol
     answer = servicectl.request(runtime, 'select', seat='person', pool='primary', origin='launch')
     assert answer.startswith(f'accepted, not applied yet: person waits: {hold[1]} (request ')
     assert 'its result is unknown' in answer and 'it moves at' not in answer
-    assert 'while it waits, qd status and qd watch person show its reason' in answer
+    assert 'while it waits, qd status and qd watch person show its recorded reason' in answer
     assert 'cancel: qd restart person --cancel ' in answer
 
 
 def test_no_hold_recorded_reads_as_no_decision_yet(asking):
     runtime, _ = asking
     answer = servicectl.request(runtime, 'select', seat='person', pool='primary', origin='launch')
-    assert answer.startswith('not answered yet: qd stopped waiting for request ')
+    assert answer.startswith('qd stopped waiting for request ')
     assert 'service has not supplied its decision yet' in answer
 
 

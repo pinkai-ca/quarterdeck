@@ -735,17 +735,20 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int]) -> str
     raise ShipError(f"service {pid} still holds {lock_path(runtime)} after SIGKILL")
 
 
-_printed: list = []  # answers this process read, removed only once printed in full (answers_printed)
+_printed: list = []  # answers this process read: (file, identity, text), removed only once seen in its output
 
 
-def answers_printed() -> None:
-    """The answers this process printed: remove each only while its name still holds the very file read."""
+def answers_printed(document: str) -> None:
+    """Remove each answer this process read only if its text is in the document printed in full, as text or as
+    JSON, and only while its name still holds the very file read. Any other answer is kept."""
     while _printed:
-        answer, identity = _printed.pop(0)
+        answer, identity, text = _printed.pop(0)
+        if text not in document and json.dumps(text, ensure_ascii=False)[1:-1] not in document:
+            continue  # not shown in this output: kept, and listed by qd status while it is recent
         try:
             request_answers.remove_if_same(answer, identity)
         except OSError:
-            pass  # kept: qd status lists an answer file that remains
+            pass  # kept
 
 
 def _answered(answer: Path, path: Path, name: str, *, final: bool):
@@ -755,7 +758,7 @@ def _answered(answer: Path, path: Path, name: str, *, final: bool):
         return None  # none yet, or not yet readable: keep waiting until the last look
     if read.problem:
         return request_answers.unreadable(name, read.problem)
-    _printed.append((answer, read.identity))
+    _printed.append((answer, read.identity, read.text))
     request_queue.acknowledged(path)  # as before: the request's own state, never its answer
     return read.text
 
@@ -763,17 +766,18 @@ def _answered(answer: Path, path: Path, name: str, *, final: bool):
 def unanswered(name: str, kind: str, late, row: str | None) -> str:
     """What the caller knows when qd stops waiting: never what the service will decide."""
     from . import request_queue
-    listed = kind in request_queue.SEAT_KINDS
-    return (f"not answered yet: qd stopped waiting for request {name} after {ANSWER_SECONDS:.0f}s, and its "
-            "result is unknown" + (f"; the service last ticked {int(late)}s ago" if late else "")
-            + "; it may already be running, and may still be applied, held, refused or replaced by a later "
-            "request; after a service failure it may never get a recorded answer; check whether it took effect "
-            "before asking for the same act again"
-            + ("; qd status lists it only while it is queued, and an answer file that remains by request id and "
-               "age, never its result" if listed else
-               "; qd status does not list this kind of request, only an answer file that remains, by request id "
-               "and age, never its result")
-            + (f"; now: {row}" if listed and row else ""))
+    words = [f"qd stopped waiting for request {name} after {ANSWER_SECONDS:.0f}s, so its result is unknown.",
+             "It may already be running, or may still be applied, held, refused or replaced.",
+             "Check whether it took effect before asking again.",
+             "After a service failure, it may never get a recorded answer."]
+    if late:
+        words.append(f"The service last ticked {int(late)}s ago.")
+    words.append("If its answer file remains, qd status may show the request id and age for up to an hour, "
+                 "without its answer.")
+    if kind in request_queue.SEAT_KINDS and row:
+        # Last, and with no full stop, so that its cancel command copies whole.
+        words += ["While it is queued, qd status shows it.", f"Now: {row}"]
+    return ' '.join(words)
 
 
 def request(runtime: Path, kind: str, **data) -> str:
@@ -803,7 +807,7 @@ def request(runtime: Path, kind: str, **data) -> str:
                     return (f"accepted, not applied yet: {data['seat']} waits: {row['reason']} (request {name}); "
                             "its result is unknown: it may still move, stay held, be refused or be replaced by a "
                             f"later request; while it waits, qd status and qd watch {data['seat']} show its "
-                            f"reason; cancel: qd restart {data['seat']} --cancel {name}")
+                            f"recorded reason; cancel: qd restart {data['seat']} --cancel {name}")
             except (OSError, ValueError, TypeError, KeyError, ShipError):
                 pass  # the service's final answer or ordinary pending reading will say what is known
         time.sleep(0.1)

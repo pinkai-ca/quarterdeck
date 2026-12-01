@@ -15,8 +15,10 @@ import stat
 import time
 
 LIMIT = 64 * 1024  # bytes of one answer; the service writes one line or a few
-SCAN = 2000  # directory entries of the request folder read by one listing
+SCAN = 50000  # directory entries of the request folder read by one listing
+SCAN_SECONDS = 0.25  # measured bound on one listing's folder read
 SHOWN = 10
+HOUR = 3600  # an answer file older than this is not shown
 MARGIN = 5.0  # seconds after the longest normal client wait in which a client may still print its answer
 SAFE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}')
 UNCERTAIN = 'uncertain after a service restart'
@@ -104,10 +106,12 @@ def _safe_id(stem: str) -> str:
     return stem if SAFE_ID.fullmatch(stem) else 'with an unprintable name'
 
 
-def _outcome(path: Path, size: int) -> tuple[str | None, str | None]:
-    """A fixed outcome only where its exact text proves it; otherwise 'recorded answer'. Never the text."""
+def _outcome(path: Path, listed) -> tuple[str | None, str | None]:
+    """A fixed outcome only where its exact text proves it; otherwise 'recorded answer'. Never the text.
+
+    (None, None) when the name no longer holds the file that was listed: replaced, changed or gone."""
     from .request_queue import RESTART_SETTLEMENT
-    expected = RESTART_SETTLEMENT + '\n'
+    expected = (RESTART_SETTLEMENT + '\n').encode()
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -116,28 +120,34 @@ def _outcome(path: Path, size: int) -> tuple[str | None, str | None]:
         return None, problem_of(error)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return None, 'not a regular file'
-        if info.st_size != len(expected.encode()) or size != info.st_size:
+        if _identity(info) != _identity(listed):
+            return None, None
+        if info.st_size != len(expected):
             return 'recorded answer', None
         raw = os.read(fd, info.st_size + 1)
     except OSError as error:
         return None, problem_of(error)
     finally:
         os.close(fd)
-    return (UNCERTAIN if raw == expected.encode() else 'recorded answer'), None
+    return (UNCERTAIN if raw == expected else 'recorded answer'), None
 
 
-def remaining(runtime: Path, *, now: float | None = None) -> dict:
-    """Answer files left after the longest normal client wait: bounded, content-free, read-only."""
+def recent(age_ns: int) -> bool:
+    """Between the longest normal client wait and one hour, by the file's own time; a future time is never recent."""
     from .servicectl import ANSWER_SECONDS
+    return int((ANSWER_SECONDS + MARGIN) * 1e9) < age_ns <= HOUR * 10 ** 9
+
+
+def remaining(runtime: Path, *, now_ns: int | None = None) -> dict:
+    """Answer files of the last hour that remain: bounded, content-free, read-only; older files are not mentioned."""
     folder = Path(runtime) / 'requests'
-    now = time.time() if now is None else now
+    now_ns = time.time_ns() if now_ns is None else now_ns
     found, scanned, complete = [], 0, True
+    started = time.monotonic()
     try:
         with os.scandir(folder) as entries:
             for entry in entries:
-                if scanned >= SCAN:
+                if scanned >= SCAN or (scanned % 256 == 0 and time.monotonic() - started > SCAN_SECONDS):
                     complete = False
                     break
                 scanned += 1
@@ -146,31 +156,32 @@ def remaining(runtime: Path, *, now: float | None = None) -> dict:
                 try:
                     info = entry.stat(follow_symlinks=False)
                 except OSError:
-                    found.append((now, entry.name[:-5], None, 'unknown entry'))
+                    continue  # gone, or its time unknown: never shown as recent
+                if not recent(now_ns - info.st_mtime_ns):
                     continue
-                if now - info.st_mtime <= ANSWER_SECONDS + MARGIN:
-                    continue  # its client may still be waiting, or printing it
                 kind = None if stat.S_ISREG(info.st_mode) else ('a link' if stat.S_ISLNK(info.st_mode)
                                                                 else 'not a regular file')
-                found.append((info.st_mtime, entry.name[:-5], info.st_size, kind))
-    except FileNotFoundError:
-        return dict(rows=[], count=0, complete=True)
+                found.append((info.st_mtime_ns, entry.name[:-5], info, kind))
     except OSError as error:
-        return dict(rows=[], count=None, complete=False, problem=problem_of(error))
-    rows, gone = [], 0
-    for mtime, stem, size, problem in sorted(found, key=lambda item: item[0], reverse=True)[:SHOWN]:
+        if isinstance(error, FileNotFoundError):
+            return dict(rows=[], more=False, complete=True)
+        return dict(rows=[], more=False, complete=False, problem=problem_of(error))
+    found.sort(key=lambda item: item[0], reverse=True)
+    rows = []
+    for mtime_ns, stem, info, problem in found:
+        if len(rows) == SHOWN:
+            return dict(rows=rows, more=True, complete=complete)
         outcome = None
         if problem is None:
-            outcome, problem = _outcome(folder / f'{stem}.done', size)
+            outcome, problem = _outcome(folder / f'{stem}.done', info)
             if outcome is None and problem is None:
-                gone += 1
-                continue  # read since it was listed
-        rows.append(dict(id=_safe_id(stem), age=max(0, int(now - mtime)), outcome=outcome, problem=problem))
-    return dict(rows=rows, count=len(found) - gone if complete else None, complete=complete)
+                continue  # read, replaced or no longer recent since it was listed
+        rows.append(dict(id=_safe_id(stem), age=(now_ns - mtime_ns) // 10 ** 9, outcome=outcome, problem=problem))
+    return dict(rows=rows, more=False, complete=complete)
 
 
 def _age(seconds: int) -> str:
-    for size, unit in ((86400, 'd'), (3600, 'h'), (60, 'm')):
+    for size, unit in ((3600, 'h'), (60, 'm')):
         if seconds >= size:
             return f'{seconds // size}{unit}'
     return f'{seconds}s'
@@ -180,7 +191,7 @@ def render(listing: dict | None) -> list[str]:
     if not listing:
         return []
     if listing.get('problem'):
-        return [f"  answer files unknown: the request folder could not be read ({listing['problem']})"]
+        return [f"  recent answer files unknown: the request folder could not be read ({listing['problem']})"]
     lines = []
     for row in listing['rows']:
         if row['problem']:
@@ -188,8 +199,8 @@ def render(listing: dict | None) -> list[str]:
                          "not read")
         else:
             lines.append(f"  an answer file remains: request {row['id']} · {_age(row['age'])} old · {row['outcome']}")
+    if listing['more']:
+        lines.append('  more recent answer files may remain')
     if not listing['complete']:
-        lines.append(f'  more answer files may remain: only {SCAN} entries of the request folder were read')
-    elif listing['count'] > len(listing['rows']):
-        lines.append(f"  {listing['count'] - len(listing['rows'])} more answer files remain")
+        lines.append('  recent answer files may be incomplete: the request folder was too large to read in full')
     return lines

@@ -74,10 +74,9 @@ def _main(argv: list[str] | None) -> int:
     try:
         result = args.run(args)
         status = getattr(args, "exit_code", 0)
-        written = emit(args, result, completed_act=True)
-        if written:
-            from .servicectl import answers_printed
-            answers_printed()  # only an answer printed in full is removed
+        from .servicectl import answers_printed
+        # Only an answer whose text this output printed in full is removed.
+        written = emit(args, result, completed_act=True, emitted=answers_printed)
         if written and (after_emit := getattr(args, 'after_emit', None)):
             after_emit()
     except sqlite3.DatabaseError as error:

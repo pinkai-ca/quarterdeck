@@ -63,24 +63,57 @@ def plain(words):
         assert promise not in words, (promise, words)
 
 
+GENERAL = ('qd stopped waiting for request {name} after 8s, so its result is unknown. It may already be running, '
+           'or may still be applied, held, refused or replaced. Check whether it took effect before asking again. '
+           'After a service failure, it may never get a recorded answer.{tick} If its answer file remains, qd status '
+           'may show the request id and age for up to an hour, without its answer.')
+QUEUED = ' While it is queued, qd status shows it. Now: {row}'
+
+
+def hold_now(client, reason='synthetic hold'):
+    path = only(client.runtime)
+    with request_queue.coordination(client.runtime):
+        request_queue.hold(path, request_queue.metadata(path), 'tools-unknown', reason)
+
+
+def claim_now(client):
+    path = only(client.runtime)
+    request_queue.claim(path, path.read_text(), request_queue.metadata(path))
+
+
+def retire_now(client):
+    request_queue.retire(only(client.runtime), clear_claim=True)  # gone with no answer: an old service's loss
+
+
+STATES = {'queued': None, 'held': hold_now, 'claimed': claim_now, 'gone without an answer': retire_now,
+          'queued, service busy': 'busy'}
+
+
+@pytest.mark.parametrize('state', sorted(STATES))
 @pytest.mark.parametrize('kind', KINDS)
-def test_a_time_out_says_only_what_is_known_for_every_kind(client, kind):
+def test_every_time_out_message_in_full_for_every_kind_and_state(client, kind, state, monkeypatch):
+    act = STATES[state]
+    if act == 'busy':
+        monkeypatch.setattr(servicectl, 'stale', lambda runtime: 47.9)
+    elif act is not None:
+        client.at(30, lambda: act(client))
     seen = {}
-    client.at(5, lambda: seen.setdefault('before', folder_bytes(client.runtime)))
+    client.at(79, lambda: seen.setdefault('before', folder_bytes(client.runtime)))
     words = servicectl.request(client.runtime, kind, **data_for(kind))
-    name = only(client.runtime).stem
-    assert words.startswith(f'not answered yet: qd stopped waiting for request {name} after 8s, and its result '
-                            'is unknown; it may already be running, and may still be applied, held, refused or '
-                            'replaced by a later request; after a service failure it may never get a recorded '
-                            'answer; check whether it took effect before asking for the same act again; ')
+    names = [path.stem for path in (client.runtime / 'requests').glob('*.json')]
+    name = names[0] if names else re.search(r'request (\S+) after', words).group(1)
+    if kind == 'select' and state == 'held':
+        assert words.startswith(f'accepted, not applied yet: synthetic waits: synthetic hold (request {name}); ')
+        return  # its early answer, in full in test_select_accepted_words_do_not_promise_the_move
+    expected = GENERAL.format(name=name, tick=' The service last ticked 47s ago.' if act == 'busy' else '')
+    if kind in request_queue.SEAT_KINDS and names:
+        row = request_queue.describe(request_queue.view(only(client.runtime)))
+        expected += QUEUED.format(row=row)
+        assert (f'cancel: qd restart synthetic --cancel {name}' in row) == (state != 'claimed')
+        assert ('outcome unknown, already claimed' in row) == (state == 'claimed')
+        assert ('waiting: synthetic hold' in row) == (state == 'held')
+    assert words == expected
     plain(words)
-    if kind in request_queue.SEAT_KINDS:
-        assert 'qd status lists it only while it is queued' in words
-        assert f'now: synthetic: request {name} {kind} since ' in words
-        assert f'cancel: qd restart synthetic --cancel {name}' in words  # a seat kind's id cancellation
-    else:
-        assert 'qd status does not list this kind of request' in words and 'now:' not in words
-        assert '--cancel' not in words, 'no command that is not proved for this kind'
     assert folder_bytes(client.runtime) == seen['before'], 'waiting and speaking change nothing in the queue'
 
 
@@ -95,7 +128,7 @@ def test_a_claim_on_either_side_of_the_time_out_never_reads_as_a_decision(client
         client.at(40, claim)
     words = servicectl.request(client.runtime, kind, **data_for(kind))
     plain(words)
-    assert words.startswith('not answered yet: ')
+    assert words.startswith('qd stopped waiting for request ')
     if kind in request_queue.SEAT_KINDS and side == 'before':
         assert 'outcome unknown, already claimed' in words and '--cancel' not in words
     if side == 'after':
@@ -116,9 +149,13 @@ def test_a_result_during_the_wait_prints_as_written_and_is_removed_only_once_pri
     assert words == result
     answer = only(client.runtime, '.done')
     assert answer.read_text() == result + '\n', 'nothing is removed before it has been printed'
-    servicectl.answers_printed()
-    assert not answer.exists()
-    servicectl.answers_printed()  # a second call removes nothing more and never fails
+    servicectl.answers_printed('some other output\n')
+    assert answer.exists(), 'an answer its output did not show is kept'
+    client.at(10, lambda: request_queue.settle(only(client.runtime), result))
+    assert servicectl.request(client.runtime, kind, **data_for(kind)) == result
+    servicectl.answers_printed(f'  {result} (default ship: synthetic)\n')
+    assert answer.exists() and len(list((client.runtime / 'requests').glob('*.done'))) == 1
+    servicectl.answers_printed('')  # a second call removes nothing more and never fails
 
 
 def test_a_hold_that_changes_during_the_wait_shows_its_last_reason(client):
@@ -145,7 +182,7 @@ def test_select_accepted_words_do_not_promise_the_move(client):
     name = only(client.runtime).stem
     assert words == (f'accepted, not applied yet: synthetic waits: synthetic hold (request {name}); its result '
                      'is unknown: it may still move, stay held, be refused or be replaced by a later request; '
-                     'while it waits, qd status and qd watch synthetic show its reason; '
+                     'while it waits, qd status and qd watch synthetic show its recorded reason; '
                      f'cancel: qd restart synthetic --cancel {name}')
     assert 'cancelled request(s)' in request_queue.cancel(client.runtime, 'synthetic', name)
 
@@ -172,7 +209,7 @@ def test_a_client_stopped_mid_wait_leaves_the_request_and_its_later_answer(clien
     path = only(client.runtime)
     request_queue.settle(path, 'synthetic late result')
     assert servicectl._printed == []
-    servicectl.answers_printed()
+    servicectl.answers_printed('synthetic late result\n')
     assert only(client.runtime, '.done').exists(), 'an answer nobody printed is never removed'
 
 
@@ -194,7 +231,7 @@ def test_a_service_restart_after_qd_stopped_waiting_is_listed_as_uncertain(clien
     Service.settle_stale_claims(stand_in)
     answer = only(client.runtime, '.done')
     assert answer.read_text() == request_queue.RESTART_SETTLEMENT + '\n', 'the stored sentence is unchanged'
-    listing = request_answers.remaining(client.runtime, now=time.time() + 60)
+    listing = request_answers.remaining(client.runtime, now_ns=time.time_ns() + 60 * 10 ** 9)
     assert listing['rows'] == [dict(id=path.stem, age=listing['rows'][0]['age'],
                                     outcome='uncertain after a service restart', problem=None)]
     assert answer.read_text() == request_queue.RESTART_SETTLEMENT + '\n', 'listing never changes a file'
@@ -258,7 +295,7 @@ def test_an_unreadable_answer_says_the_result_is_unknown_and_is_kept_unchanged(c
                      'it is kept unchanged')
     assert str(client.runtime) not in words and 'synthetic\n' not in words
     before = os.lstat(answer)
-    servicectl.answers_printed()
+    servicectl.answers_printed(words + '\n')
     after = os.lstat(answer)
     assert (before.st_ino, before.st_mtime_ns, before.st_mode) == (after.st_ino, after.st_mtime_ns, after.st_mode)
     if case == 'permission':
@@ -276,7 +313,7 @@ def test_a_read_that_fails_during_the_read_is_unreadable_not_partial(client, mon
     monkeypatch.setattr(request_answers.os, 'read', failing)
     words = servicectl.request(client.runtime, 'stop', seat='synthetic')
     assert words.startswith('result unknown: an answer for request ') and '(io error)' in words
-    servicectl.answers_printed()
+    servicectl.answers_printed(words + '\n' + 'synthetic whole answer\n')
     assert only(client.runtime, '.done').read_text() == 'synthetic whole answer\n'
 
 
@@ -301,7 +338,7 @@ def test_an_answer_replaced_after_it_was_read_is_never_removed(client):
     assert words == 'synthetic first answer'
     answer = only(client.runtime, '.done')
     request_queue.answer(answer.with_suffix('.json'), 'synthetic other answer under the same name')
-    servicectl.answers_printed()
+    servicectl.answers_printed('synthetic first answer\nsynthetic other answer under the same name\n')
     assert answer.read_text() == 'synthetic other answer under the same name\n'
 
 
@@ -353,75 +390,213 @@ def test_an_incomplete_output_keeps_the_answer(client, monkeypatch):
     assert only(client.runtime, '.done').read_text() == 'synthetic printed answer\n'
 
 
-def aged(runtime, stem, text, age):
+def run_command(monkeypatch, body, *argv):
+    monkeypatch.setattr(cli, 'cmd_stop', body)
+    return cli.main([*argv, 'stop', 'synthetic'])
+
+
+def answered(client, text, step):
+    client.at(step, lambda: request_queue.settle(only(client.runtime), text))
+    return servicectl.request(client.runtime, 'stop', seat='synthetic')
+
+
+def dones(client):
+    return sorted(path.read_text() for path in (client.runtime / 'requests').glob('*.done'))
+
+
+def test_several_answers_in_one_output_are_each_removed(client, monkeypatch, capsys):
+    assert run_command(monkeypatch, lambda args: '\n'.join(
+        '  ' + answered(client, text, step) for text, step in (('synthetic model set', 2), ('synthetic effort set', 10)))) == 0
+    assert capsys.readouterr().out == '  synthetic model set\n  synthetic effort set\n'
+    assert dones(client) == []
+
+
+def test_a_json_output_removes_the_answer_it_carries(client, monkeypatch, capsys):
+    text = 'synthetic "quoted" answer\nsecond line · é'
+    assert run_command(monkeypatch, lambda args: answered(client, text, 2), '--json') == 0
+    assert '"proof": "synthetic \\"quoted\\" answer\\nsecond line · é"' in capsys.readouterr().out
+    assert dones(client) == []
+
+
+def test_an_error_after_the_first_answer_keeps_it(client, monkeypatch, capsys):
+    def body(args):
+        answered(client, 'synthetic first control', 2)
+        raise cli.ShipError('synthetic second control refused before any output')
+    assert run_command(monkeypatch, body) == 2
+    assert dones(client) == ['synthetic first control\n']
+
+
+def test_a_command_that_reads_an_answer_but_prints_other_words_keeps_it(client, monkeypatch, capsys):
+    assert run_command(monkeypatch, lambda args: (answered(client, 'synthetic inner answer', 2), 'done')[1]) == 0
+    assert capsys.readouterr().out == 'done\n'
+    assert dones(client) == ['synthetic inner answer\n']
+
+
+WAIT_NS = int((servicectl.ANSWER_SECONDS + request_answers.MARGIN) * 10 ** 9)
+HOUR_NS = request_answers.HOUR * 10 ** 9
+NOW_NS = 1_800_000_000 * 10 ** 9
+
+
+def aged(runtime, stem, age_ns, text='synthetic\n', now_ns=NOW_NS):
     answer = runtime / 'requests' / f'{stem}.done'
     answer.parent.mkdir(exist_ok=True)
     answer.write_text(text)
-    moment = time.time() - age
-    os.utime(answer, (moment, moment), follow_symlinks=False)
+    os.utime(answer, ns=(now_ns - age_ns, now_ns - age_ns), follow_symlinks=False)
     return answer
 
 
-def test_status_lists_remaining_answers_newest_first_without_their_text(tmp_path):
-    for index in range(14):
-        aged(tmp_path, f'1000{index:02d}-stop-1', f'{SECRET} {index}\n', 100 + index * 60)
-    aged(tmp_path, 'fresh-stop-1', SECRET + '\n', 1)  # its client may still be waiting
-    aged(tmp_path, 'settled-relaunch-1', request_queue.RESTART_SETTLEMENT + '\n', 50)
-    (tmp_path / 'requests' / 'queued-stop-1.json').write_text('{}')
-    listing = request_answers.remaining(tmp_path)
-    lines = request_answers.render(listing)
-    assert listing['count'] == 15 and len(listing['rows']) == 10
-    assert lines[0] == '  an answer file remains: request settled-relaunch-1 · 50s old · uncertain after a service restart'
-    assert lines[1] == '  an answer file remains: request 100000-stop-1 · 1m old · recorded answer'
-    assert lines[-1] == '  5 more answer files remain'
-    assert not any(SECRET in line or 'fresh' in line or 'queued' in line or 'not read' in line.split('·')[0]
-                   for line in lines)
-    assert all(re.fullmatch(r'  (an answer file remains: request [\w.-]+ · \d+[smhd] old · [a-z ]+|'
-                            r'\d+ more answer files remain)', line) for line in lines)
+def shown(runtime, now_ns=NOW_NS):
+    return request_answers.render(request_answers.remaining(runtime, now_ns=now_ns))
 
 
-def test_status_shows_an_unsafe_or_unreadable_answer_as_a_problem_without_reading_it(tmp_path, monkeypatch):
-    target = aged(tmp_path, 'target', SECRET + '\n', 300)
-    link = tmp_path / 'requests' / 'linked-stop-1.done'
-    link.symlink_to(target)
-    os.utime(link, (time.time() - 200,) * 2, follow_symlinks=False)
-    locked = aged(tmp_path, 'locked-stop-1', SECRET + '\n', 100)
+def test_the_hour_window_at_each_edge_by_the_files_own_time(tmp_path):
+    ages = {'a-just-before-the-wait': WAIT_NS - 1, 'b-at-the-wait': WAIT_NS, 'c-just-after-the-wait': WAIT_NS + 1,
+            'd-just-before-the-hour': HOUR_NS - 1, 'e-at-the-hour': HOUR_NS, 'f-just-after-the-hour': HOUR_NS + 1,
+            'g-in-the-future': -1, 'h-a-day-old': 86400 * 10 ** 9}
+    for stem, age in ages.items():
+        aged(tmp_path, stem, age)
+    assert shown(tmp_path) == [
+        '  an answer file remains: request c-just-after-the-wait · 13s old · recorded answer',
+        '  an answer file remains: request d-just-before-the-hour · 59m old · recorded answer',
+        '  an answer file remains: request e-at-the-hour · 1h old · recorded answer']
+    assert [request_answers.recent(age) for age in (WAIT_NS, WAIT_NS + 1, HOUR_NS, HOUR_NS + 1, 0, -1)] == [
+        False, True, True, False, False, False]
+
+
+@pytest.mark.parametrize('jump', ['back an hour', 'back a second', 'forward a day'])
+def test_a_clock_jump_never_shows_an_uncertain_time_as_recent(tmp_path, jump):
+    aged(tmp_path, 'recent-stop-1', 60 * 10 ** 9)
+    now = {'back an hour': NOW_NS - HOUR_NS, 'back a second': NOW_NS - 61 * 10 ** 9,
+           'forward a day': NOW_NS + 86400 * 10 ** 9}[jump]
+    assert shown(tmp_path, now) == []
+
+
+def test_old_files_alone_are_never_mentioned(tmp_path):
+    for index in range(6000):
+        aged(tmp_path, f'old-{index:05d}', HOUR_NS + 10 ** 9 * (index + 1))
+    assert shown(tmp_path) == []
+
+
+def test_the_newest_recent_files_are_found_among_6000_old_entries_in_any_order(tmp_path):
+    folder = tmp_path / 'requests'
+    folder.mkdir()
+    for index in range(6):
+        aged(tmp_path, f'early-{index}', (100 + index) * 10 ** 9, SECRET + '\n')
+    for index in range(6000):
+        old = aged(tmp_path, f'old-{index:05d}', HOUR_NS + 10 ** 9 * (index + 1), SECRET + '\n')
+        if index % 3 == 0:
+            (folder / f'old-{index:05d}.json').write_text('{}')
+    late = aged(tmp_path, 'late-settled', 20 * 10 ** 9, request_queue.RESTART_SETTLEMENT + '\n')
+    for index in range(6):
+        aged(tmp_path, f'late-{index}', (30 + index) * 10 ** 9, SECRET + '\n')
+    link = folder / 'late-link.done'
+    link.symlink_to(old)
+    os.utime(link, ns=(NOW_NS - 25 * 10 ** 9,) * 2, follow_symlinks=False)
+    os.mkfifo(folder / 'old-pipe.done')
+    os.utime(folder / 'old-pipe.done', ns=(NOW_NS - 2 * HOUR_NS,) * 2)
+    started = time.perf_counter()
+    lines = shown(tmp_path)
+    first = time.perf_counter() - started
+    started = time.perf_counter()
+    assert shown(tmp_path) == lines
+    again = time.perf_counter() - started
+    print(f'\n[listing] 6000 old answers, 2000 queued requests, 14 recent: {first * 1000:.1f} ms first, '
+          f'{again * 1000:.1f} ms again')
+    assert lines == ['  an answer file remains: request late-settled · 20s old · uncertain after a service restart',
+                     '  answer file problem: request late-link · 25s old · a link; not read',
+                     *(f'  an answer file remains: request late-{index} · {30 + index}s old · recorded answer'
+                       for index in range(6)),
+                     '  an answer file remains: request early-0 · 1m old · recorded answer',
+                     '  an answer file remains: request early-1 · 1m old · recorded answer',
+                     '  more recent answer files may remain']
+    assert not any(SECRET in line or 'old-' in line for line in lines)
+    assert late.read_text() == request_queue.RESTART_SETTLEMENT + '\n'
+
+
+def test_unsafe_unreadable_and_unprintable_recent_entries(tmp_path, monkeypatch):
+    folder = tmp_path / 'requests'
+    locked = aged(tmp_path, 'locked-stop-1', 100 * 10 ** 9, SECRET + '\n')
     locked.chmod(0)
-    os.mkfifo(tmp_path / 'requests' / 'pipe-stop-1.done')
-    os.utime(tmp_path / 'requests' / 'pipe-stop-1.done', (time.time() - 400,) * 2)
-    aged(tmp_path, 'bad\x1bname', SECRET + '\n', 500)
-    opened = []
-    real = os.open
+    os.mkfifo(folder / 'pipe-stop-1.done')
+    os.utime(folder / 'pipe-stop-1.done', ns=(NOW_NS - 400 * 10 ** 9,) * 2)
+    (folder / 'dir-stop-1.done').mkdir()
+    os.utime(folder / 'dir-stop-1.done', ns=(NOW_NS - 450 * 10 ** 9,) * 2)
+    aged(tmp_path, 'bad\x1bname', 500 * 10 ** 9, SECRET + '\n')
+    opened, real = [], os.open
     monkeypatch.setattr(request_answers.os, 'open', lambda path, *a, **k: (opened.append(Path(path).name),
                                                                            real(path, *a, **k))[1])
     try:
-        lines = request_answers.render(request_answers.remaining(tmp_path))
+        lines = shown(tmp_path)
     finally:
         locked.chmod(0o600)
     assert lines == ['  answer file problem: request locked-stop-1 · 1m old · permission denied; not read',
-                     '  answer file problem: request linked-stop-1 · 3m old · a link; not read',
-                     '  an answer file remains: request target · 5m old · recorded answer',
                      '  answer file problem: request pipe-stop-1 · 6m old · not a regular file; not read',
+                     '  answer file problem: request dir-stop-1 · 7m old · not a regular file; not read',
                      '  an answer file remains: request with an unprintable name · 8m old · recorded answer']
-    assert 'linked-stop-1.done' not in opened and 'pipe-stop-1.done' not in opened
+    assert 'pipe-stop-1.done' not in opened and 'dir-stop-1.done' not in opened
 
 
-def test_a_large_request_folder_is_read_within_its_bound(tmp_path):
-    folder = tmp_path / 'requests'
-    folder.mkdir()
-    old = time.time() - 3600
-    for index in range(request_answers.SCAN * 3):
-        path = folder / f'{index:06d}-stop-1.{"done" if index % 2 else "json"}'
-        path.write_text('synthetic\n')
-        os.utime(path, (old, old))
-    started = time.perf_counter()
-    listing = request_answers.remaining(tmp_path)
-    took = time.perf_counter() - started
-    print(f'\n[bound] {request_answers.SCAN * 3} entries: listing read in {took * 1000:.1f} ms')
-    assert listing['count'] is None and not listing['complete'] and len(listing['rows']) == 10
-    assert request_answers.render(listing)[-1] == (
-        f'  more answer files may remain: only {request_answers.SCAN} entries of the request folder were read')
-    assert took < 2.0
+def test_an_entry_that_vanishes_or_changes_after_the_scan_is_not_shown_wrongly(tmp_path, monkeypatch):
+    gone = aged(tmp_path, 'gone-stop-1', 60 * 10 ** 9)
+    changed = aged(tmp_path, 'changed-stop-1', 70 * 10 ** 9)
+    aged(tmp_path, 'kept-stop-1', 80 * 10 ** 9)
+    real = request_answers._outcome
+
+    def between(path, listed):
+        if path == gone:
+            gone.unlink(missing_ok=True)
+        if path == changed and changed.read_text() == 'synthetic\n':
+            request_queue.answer(changed.with_suffix('.json'), request_queue.RESTART_SETTLEMENT)
+        return real(path, listed)
+    monkeypatch.setattr(request_answers, '_outcome', between)
+    assert shown(tmp_path) == ['  an answer file remains: request kept-stop-1 · 1m old · recorded answer']
+
+
+def test_a_stat_that_fails_is_never_shown_as_recent(tmp_path, monkeypatch):
+    aged(tmp_path, 'a-stop-1', 60 * 10 ** 9)
+    real = os.scandir
+
+    class Entry:
+        def __init__(self, entry):
+            self.entry, self.name = entry, entry.name
+
+        def stat(self, follow_symlinks=True):
+            raise FileNotFoundError(errno.ENOENT, 'synthetic')
+
+    class Listing:
+        def __init__(self, path):
+            self.inner = real(path)
+
+        def __enter__(self):
+            return (Entry(entry) for entry in self.inner)
+
+        def __exit__(self, *exc):
+            self.inner.close()
+    monkeypatch.setattr(request_answers.os, 'scandir', Listing)
+    assert shown(tmp_path) == []
+
+
+def test_an_unreadable_request_folder_is_one_problem_line(tmp_path):
+    aged(tmp_path, 'a-stop-1', 60 * 10 ** 9)
+    (tmp_path / 'requests').chmod(0)
+    try:
+        assert shown(tmp_path) == [
+            '  recent answer files unknown: the request folder could not be read (permission denied)']
+    finally:
+        (tmp_path / 'requests').chmod(0o700)
+    assert shown(tmp_path / 'absent') == []
+
+
+@pytest.mark.parametrize('limit', ['entries', 'time'])
+def test_a_folder_too_large_to_read_says_only_that_recent_files_may_be_incomplete(tmp_path, monkeypatch, limit):
+    for index in range(600):
+        aged(tmp_path, f'old-{index:04d}', 2 * HOUR_NS)
+    if limit == 'entries':
+        monkeypatch.setattr(request_answers, 'SCAN', 300)
+    else:
+        monkeypatch.setattr(request_answers, 'SCAN_SECONDS', -1)
+    assert shown(tmp_path) == [
+        '  recent answer files may be incomplete: the request folder was too large to read in full']
 
 
 def test_the_listing_reaches_only_qd_status_in_its_own_client():
@@ -451,5 +626,5 @@ def test_two_requests_in_one_second_never_share_a_name_while_an_answer_waits_to_
     names = sorted(path.name for path in (client.runtime / 'requests').glob('*.done'))
     assert len(names) == 2 and names[0].removesuffix('.done') + '-2.done' == names[1] or \
         names[1].removesuffix('.done') + '-2.done' == names[0]
-    servicectl.answers_printed()
+    servicectl.answers_printed(f'  {first}\n  {second}\n')
     assert not list((client.runtime / 'requests').glob('*.done'))

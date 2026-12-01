@@ -95,7 +95,7 @@ def test_an_ordinary_request_is_invisible_until_publication_then_runs_once_with_
         assert called == ["healthy", "survivor"], "publication, reply and retirement execute the valid action once"
         assert not list(folder.glob("*.json")) and not list(folder.glob("*.claimed"))
         assert len(list(folder.glob("*.done"))) == 1, "the answer is kept until its client has printed it"
-        servicectl.answers_printed()
+        servicectl.answers_printed('survivor stopped\n')
         assert not list(folder.glob("*.done")) and not list(folder.glob("*.tmp"))
     finally:
         release.set()

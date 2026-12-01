@@ -117,7 +117,7 @@ def test_client_waits_for_complete_success_or_failure_answer(svc,monkeypatch,out
         assert result['answer'].startswith("failed: RuntimeError('synthetic action failure');")
         assert result['answer'].endswith('and the service log has the trace')
     assert len(list(folder.glob('*.done')))==1,'the answer is kept until its client has printed it'
-    servicectl.answers_printed()
+    servicectl.answers_printed('  ' + result['answer'] + '\n')  # as its command prints it
     service.requests()
     assert called==['survivor'],'answer publication/consumption never repeats the action'
     assert not list(folder.glob('*.json')) and not list(folder.glob('*.claimed'))
