@@ -45,6 +45,8 @@ def deepest(anchor: Path) -> int:
 def checkout(tmp_path: Path) -> Path:
     folder = tmp_path / "synthetic-hosted-length-checkout"
     folder.mkdir()
+    # Its inner pytest takes memory storage of its own and makes no .testruns: name it to this test's teardown.
+    conftest.synthetic_project(folder)
     conftest.git(folder, "init", "--quiet")
     (folder / "tests").mkdir()
     for name in ("__init__.py", "conftest.py"):

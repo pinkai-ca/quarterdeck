@@ -220,9 +220,22 @@ class SyntheticMemoryRoots:
         self.tmp_path = tmp_path
         self.checks = checks
         self.bases = set(scratch.candidates()) | {tmp_path}
+        self.named = set()
+
+    def name(self, project):
+        """A synthetic project this test made under its own tmp_path whose inner pytest may take memory storage
+        without ever making .testruns there. Its root at every base is in the census from now on, so a teardown
+        that is refused, cut short or never reached is still reported; its exact name is all teardown removes."""
+        project = Path(project).absolute()
+        if project.is_symlink() or not project.is_dir() or not project.is_relative_to(self.tmp_path):
+            raise layout.Refused(f'{project}: a synthetic project must be a plain folder inside this test\'s tmp_path')
+        self.named.add(project)
+        for base in self.bases:
+            self.checks.add(str(base / scratch.project_name(project)))
+        return project
 
     def projects(self):
-        projects, local_roots = set(), []
+        projects, local_roots = set(self.named), []
         primary = self.tmp_path / 'p'
         if primary.is_dir() and not primary.is_symlink():
             projects.add(primary)
@@ -298,10 +311,24 @@ class SyntheticMemoryRoots:
             pytest.fail('synthetic memory cleanup held: ' + '; '.join(failures))
 
 
+CURRENT_SYNTHETIC_ROOTS: list = []  # this test's teardown, for helpers that make a project and hold no fixture
+
+
+def synthetic_project(project):
+    """Name a project a test made, for the running test's own teardown and census (SyntheticMemoryRoots.name)."""
+    if not CURRENT_SYNTHETIC_ROOTS:
+        raise layout.Refused(f'{project}: no running test to name this synthetic project to')
+    return CURRENT_SYNTHETIC_ROOTS[-1].name(project)
+
+
 @pytest.fixture(autouse=True)
 def synthetic_memory_roots(tmp_path, request):
     roots = SyntheticMemoryRoots(tmp_path, request.config._qd_synthetic_memory_checks)
-    yield roots
+    CURRENT_SYNTHETIC_ROOTS.append(roots)
+    try:
+        yield roots
+    finally:
+        CURRENT_SYNTHETIC_ROOTS.remove(roots)
     roots.finish()
 
 
