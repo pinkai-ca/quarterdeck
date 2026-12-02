@@ -3,11 +3,14 @@ same, readable and self-contained, with the complete console) and ``failures/NNN
 complete text). Each is written atomically into the run's verified results folder."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 import os
+from pathlib import Path
 import re
+import stat
 
-from .layout import write_atomic, write_json
+from .layout import Refused, open_child, write_atomic, write_json
 
 
 def failure_text(number: int, failure: dict) -> str:
@@ -37,6 +40,56 @@ def write_failures(results_fd: int, failures: list[dict]) -> list[dict]:
     finally:
         os.close(folder)
     return index
+
+
+def write_drill_evidence(results_fd: int, scratch_fd: int) -> dict | None:
+    """Keep failed drydocks' staged diagnostics before the runner removes its scratch."""
+    limit = 64 * 1024 * 1024
+    files = size = 0
+    try:
+        with ExitStack() as stack:
+            def child(parent, name, *, create=False, owner=stack):
+                fd = open_child(parent, name, name, create=create, device=os.fstat(parent).st_dev)
+                owner.callback(os.close, fd)
+                return fd
+
+            evidence = child(scratch_fd, 'evidence')
+            staged = child(evidence, 'failed-drills')
+            failures = child(results_fd, 'failures')
+            kept = child(failures, 'drill', create=True)
+            device = os.fstat(staged).st_dev
+            for directory, children, names, source in os.fwalk('.', dir_fd=staged):
+                parts = Path(directory).parts
+                children.sort()
+                if len(parts) >= 12:
+                    children.clear()
+                with ExitStack() as parents:
+                    target = kept
+                    for part in parts:
+                        target = child(target, part, create=True, owner=parents)
+                    for name in sorted(names):
+                        if files >= 1024 or size >= limit:
+                            return dict(folder='failures/drill', files=files, bytes=size, limited=True)
+                        bound = min(limit - size, 4 * 1024 * 1024)
+                        try:
+                            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
+                            with os.fdopen(fd, 'rb') as handle:
+                                info = os.fstat(handle.fileno())
+                                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                                        or info.st_dev != device or info.st_nlink != 1 or info.st_size > bound):
+                                    continue
+                                data = handle.read(bound + 1)
+                            if len(data) <= bound:
+                                write_atomic(target, name, data)
+                                files += 1
+                                size += len(data)
+                        except OSError:
+                            continue  # an unavailable diagnostic never changes the test result
+    except FileNotFoundError:
+        return None
+    except (OSError, Refused) as error:
+        return dict(folder='failures/drill', files=files, bytes=size, error=type(error).__name__)
+    return dict(folder='failures/drill', files=files, bytes=size)
 
 
 def fence(text: str) -> str:
@@ -142,6 +195,14 @@ def render(result: dict, console: str, failures: list[dict]) -> str:
     if evidence.get('plugin') == [1] and evidence.get('collection') != 'unverified':
         out.append(PLUGIN_1)
     out += ['', '## Failures', '']
+    if drill := result.get('drill_evidence'):
+        out.append(f'Synthetic drill diagnostics retained in `{drill["folder"]}` '
+                   f'({drill["files"]} files, {drill["bytes"]} bytes).')
+        if drill.get('limited'):
+            out.append('The retention limit was reached.')
+        if drill.get('error'):
+            out.append(f'Retention ended with {drill["error"]}.')
+        out.append('')
     if not failures:
         out.append('None recorded.')
     for entry, failure in zip(result.get('failures', []), failures):

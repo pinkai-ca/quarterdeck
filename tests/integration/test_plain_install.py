@@ -54,8 +54,9 @@ def child_environment(folder, socket_root):
                PIP_NO_INPUT='1', PIP_DISABLE_PIP_VERSION_CHECK='1',
                GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                TMUX_TMPDIR=str(socket_root))
-    if evidence := os.environ.get('QD_DRILL_EVIDENCE'):
-        env['QD_DRILL_EVIDENCE'] = evidence  # the drill's scratch, copied for this test's failure (conftest)
+    for name in ('QD_DRILL_EVIDENCE', 'QD_DRILL_FAILURE_EVIDENCE'):
+        if evidence := os.environ.get(name):
+            env[name] = evidence  # drill diagnostics for this test's failure (conftest)
     return env
 
 

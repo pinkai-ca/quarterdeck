@@ -183,19 +183,21 @@ class FakeHarness(Harness):
         if len(rules) < 2:
             return Screen(text, box=None, interruption=interruption, unknown=unknown)
         top, bottom = rules[-2], rules[-1]
+        status = STATUS.fullmatch(lines[bottom + 1].rstrip()) if bottom + 1 < len(lines) else None
+        if status is None:
+            # Both rules can be visible during a redraw, before the status line is complete.
+            return Screen(text, box=None, interruption=interruption, unknown=unknown)
         box = "\n".join(line[2:] for line in lines[top + 1 : bottom])
         if not box.strip():
             box = ""
-        status = STATUS.match(lines[bottom + 1]) if bottom + 1 < len(lines) else None
-        shows = {"model": status.group(2), "effort": status.group(3)} if status else {}
         return Screen(
             text,
             box=box,
-            working=bool(status and status.group(4) == "working"),
+            working=status.group(4) == "working",
             interruption=interruption,
             unknown=unknown,
-            queued=int(status.group(5)) if status and status.group(5) else 0,
-            shows=shows,
+            queued=int(status.group(5)) if status.group(5) else 0,
+            shows={"model": status.group(2), "effort": status.group(3)},
         )
 
     def box(self, text: str) -> Box:

@@ -414,6 +414,16 @@ def drill_evidence(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def local_drill_evidence(tmp_path, monkeypatch):
+    """Stage the generated drydock's diagnostics until pytest has the test result."""
+    if not os.environ.get('TESTRUN_EVIDENCE'):
+        return None
+    folder = tmp_path / 'synthetic-drill-evidence'
+    monkeypatch.setenv('QD_DRILL_FAILURE_EVIDENCE', str(folder))
+    return folder
+
+
+@pytest.fixture(autouse=True)
 def per_test_tmpdir(tmp_path, monkeypatch):
     """Every child starts with temporary files inside this test's lifetime, including tool runs."""
     monkeypatch.setenv('TMPDIR', str(tmp_path))
@@ -426,15 +436,19 @@ def pytest_runtest_makereport(item, call):
         call.excinfo.value.add_note(f'test memory limit: RLIMIT_AS {item.config._qd_memory_limit} bytes; '
                                   'allocation refused within this test process')
     outcome = yield
-    retain_drill_evidence(item, outcome.get_result())
+    report = outcome.get_result()
+    retain_drill_evidence(item, report)
+    if evidence := os.environ.get('TESTRUN_EVIDENCE'):
+        retain_drill_evidence(item, report, source='local_drill_evidence',
+                              destination=Path(evidence) / 'failed-drills')
 
 
 # A failed drill-backed test's scratch, kept for the workflow's screened upload. Every test is given a folder of its
 # own, in its tmp_path, where a drill it runs copies its scratch before removing it (drill_evidence,
 # drill.EVIDENCE_VARIABLE). When a phase of a test fails and the workflow names a retention folder in DRILL_RETAINED,
 # that copy is moved there under the test's name; a passing test's copy, a failed test that ran no drill, and every run
-# without DRILL_RETAINED (the local test tool's among them) move nothing. The workflow's own step then screens the
-# folder for sign-in files and credential-like content before anything is uploaded.
+# without DRILL_RETAINED move no whole-scratch copy. The workflow screens that copy before upload. The local test
+# tool stages only the generated drydock's selected diagnostics with local_drill_evidence.
 DRILL_RETAINED = "QD_CI_DRILL_EVIDENCE"  # the workflow's folder for a failed drill-backed test's scratch
 
 
@@ -442,17 +456,19 @@ def _retained_name(nodeid: str, when: str) -> str:
     return (re.sub(r"[^A-Za-z0-9_.-]+", "_", nodeid).strip("_")[:160] or "test") + f"-{when}"
 
 
-def retain_drill_evidence(item, report) -> Path | None:
-    """Move this test's drill scratch copies into DRILL_RETAINED when this phase failed; the folder they went to, or None.
+def retain_drill_evidence(item, report, *, source='drill_evidence', destination: Path | None = None) -> Path | None:
+    """Move this failed test phase's drill evidence into the workflow or test tool's staging folder.
     Never raises: a test's own result stands whatever happens here."""
-    retained = os.environ.get(DRILL_RETAINED)
-    if not retained or not report.failed:
+    if not report.failed:
         return None
-    folder = getattr(item, "funcargs", {}).get("drill_evidence")
+    if destination is None:
+        if not (retained := os.environ.get(DRILL_RETAINED)):
+            return None
+        destination = Path(retained)
+    folder = getattr(item, "funcargs", {}).get(source)
     try:
         if not isinstance(folder, Path) or folder.is_symlink() or not folder.is_dir() or not any(folder.iterdir()):
             return None
-        destination = Path(retained)
         destination.mkdir(mode=0o700, parents=True, exist_ok=True)
         target = destination / _retained_name(item.nodeid, report.when)
         for number in range(2, 100):

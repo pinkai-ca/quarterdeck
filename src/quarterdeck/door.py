@@ -130,6 +130,7 @@ class Door:
         self.proof = None
         self.before_submit = None
         self.after_paste = None
+        self.submit_frame = None
         self.captured_pane = None
         self.captured_text: str | None = None
         self.human_wake = False
@@ -698,7 +699,23 @@ class Door:
         with shutdown.delivery(proof):
             if proof and shutdown.requested():
                 return Delivery('withheld', 'service stopping before paste')
-            return self._deliver(text, speed, confirm, proof, verify, human_wake=human_wake)
+            delivery = self._deliver(text, speed, confirm, proof, verify, human_wake=human_wake)
+            if (proof is not None and self.harness.name == 'fake' and runtime is not None
+                    and self.after_paste is not None and (runtime / pending.DRILL_CAPTURE_MARKER).is_file()):
+                self._save_drill_frames(proof)
+            return delivery
+
+    def _save_drill_frames(self, proof) -> None:
+        captures = {}
+        for name, frame in (('after_paste', self.after_paste), ('before_submit', self.submit_frame)):
+            capture = pending.screen_evidence(frame)
+            if frame is not None and frame.box is not None:
+                capture.update(reading='box visible', working=frame.working, queued=frame.queued)
+            captures[name] = capture
+        try:
+            proof.save(drill_box_captures=captures)
+        except (OSError, ValueError, TypeError):
+            pass  # diagnostics from the synthetic drill never decide delivery
 
     def _deliver(self, text: str, speed: str | None = None, confirm: bool = True, proof=None, verify=None, *, human_wake: bool = False) -> Delivery:
         """Type ``text`` once and confirm it, or withhold it and say why.
@@ -718,6 +735,7 @@ class Door:
             return Delivery("withheld", "human wake requires a human-owned session")
         self.before_submit = None
         self.after_paste = None
+        self.submit_frame = None
         self.since = datetime.now(timezone.utc)
         from .turn_failure import obstruction
         if reason := obstruction(self.seat):
@@ -1045,6 +1063,7 @@ class Door:
     def submit(self, pane_id: str) -> str | None:
         """Enter, or a raw carriage return when the pane is in copy mode, which swallows keys."""
         current = self.activity_screen()
+        self.submit_frame = current
         if reason := self.adapter_obstruction(current):
             return reason
         if current is None or current.working is None:

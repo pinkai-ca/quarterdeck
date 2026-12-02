@@ -491,6 +491,9 @@ class Runner:
         self.monitor = None
         result['evidence'] = {key: value for key, value in found.items() if key != 'failures'}
         result['failures'] = report.write_failures(results_fd, found['failures'])
+        if result['failures']:
+            if retained_drills := report.write_drill_evidence(results_fd, self.scratch_fd):
+                result['drill_evidence'] = retained_drills
         result['manifests'] = {'target': manifests_target(target, target_before) if target_before else {}}
         changed = self.changed_git_files()
         if changed is not None:

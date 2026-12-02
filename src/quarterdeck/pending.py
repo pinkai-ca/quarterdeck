@@ -50,6 +50,7 @@ UNSETTLED = {
 
 # A paste whose box the reader could not find keeps the screen it read, for a person to see what was drawn.
 SCREEN_ROWS, SCREEN_COLUMNS, SCREEN_CHARS = 120, 320, 24_000
+DRILL_CAPTURE_MARKER = "synthetic-drill-captures"
 SECRET_SHAPES = re.compile(
     r"\b(?:sk|xai|ghp|gho|ghs|ghu|github_pat|glpat)[-_][A-Za-z0-9_\-]{16,}"  # provider and forge tokens
     r"|\bAIza[0-9A-Za-z_\-]{16,}"  # a Google API key

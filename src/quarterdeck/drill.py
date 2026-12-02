@@ -24,7 +24,7 @@ from . import harness as harnesses, human_wake, inbox_watch, input_receipt, life
 from . import disposable_lease, service_wait, shutdown
 from .follow_geometry import mark_disposable
 from .post import Attempts, Store
-from .pending import WAIT_SECONDS, current_identity, journals
+from .pending import DRILL_CAPTURE_MARKER, WAIT_SECONDS, current_identity, journals
 from .harness.synthetic_control import Rendezvous, events
 from .harness.types import Input
 from .seat import Seat
@@ -35,6 +35,7 @@ DRILL_TICK = 0.1  # seconds: the generated drydock's service passes quickly; shi
 SETTLEMENT_GUARD = 180.0  # seconds per seat, independent of the matrix patience
 SETTLEMENT_FALLBACK = 1.0  # a flock release need not generate a directory notification
 EVIDENCE_VARIABLE = "QD_DRILL_EVIDENCE"  # a test's folder for a copy of the drill's scratch before it is removed
+FAILURE_EVIDENCE_VARIABLE = "QD_DRILL_FAILURE_EVIDENCE"  # the synthetic subset for the local test tool
 DRAWING_BOX = frozenset({
     "obstructed: starting, the input box is not drawn yet, time",
     "obstructed: blank screen, the program is starting or drawing, time",
@@ -562,6 +563,9 @@ def temporary_drydock() -> tuple[shipmod.Ship, Tmux, Path]:
     pool_fence.stage_copy(folder.parent, folder, DRYDOCK, socket=tmux.socket)  # before anything of it starts
     ship = shipmod.load(folder)
     mark_disposable(ship, tmux)
+    if os.environ.get(EVIDENCE_VARIABLE) or os.environ.get(FAILURE_EVIDENCE_VARIABLE):
+        ship.runtime.mkdir(exist_ok=True)
+        (ship.runtime / DRILL_CAPTURE_MARKER).touch()
     return ship, tmux, folder.parent
 
 
@@ -596,7 +600,22 @@ def temporary_copy(ship: shipmod.Ship) -> tuple[shipmod.Ship, Path]:
         raise
 
 
-def keep_evidence(folder: Path, destination: Path) -> Path | None:
+def synthetic_evidence(relative: Path) -> bool:
+    """The generated drydock's delivery attempts, journals, simulator events and records."""
+    parts = relative.parts
+    if relative.suffix == ".json":
+        return ((len(parts) == 3 and parts[:2] == ("post", "attempts"))
+                or (len(parts) == 4 and parts[:2] == ("post", "pending")))
+    if len(parts) < 4 or parts[0] != "seats" or parts[2] != "home" or relative.suffix != ".jsonl":
+        return False
+    home = parts[3:]
+    return (home == ("synthetic-events.jsonl",)
+            or (len(home) == 2 and home[0] == "pi-sessions")
+            or (len(home) == 3 and home[0] == "projects")
+            or (len(home) == 5 and home[0] == "sessions" and home[-1].startswith("rollout-")))
+
+
+def keep_evidence(folder: Path, destination: Path, *, selected=None, folder_name: str | None = None) -> Path | None:
     """Copy the scratch's regular files, bounded, into a new folder of its name under ``destination``: what a test
     keeps when it fails, timer.out among them. Links are never followed and other file types never read. Each file is
     judged by its opened descriptor: a regular file of this user's own, the same one the walk saw, with one link; and
@@ -607,7 +626,7 @@ def keep_evidence(folder: Path, destination: Path) -> Path | None:
 
     try:
         destination.mkdir(mode=0o700, parents=True, exist_ok=True)
-        kept = destination / folder.name
+        kept = destination / (folder_name or folder.name)
         kept.mkdir(mode=0o700)
     except OSError:
         return None
@@ -618,6 +637,8 @@ def keep_evidence(folder: Path, destination: Path) -> Path | None:
         for name in sorted(names):
             path = here / name
             relative = path.relative_to(folder)
+            if selected is not None and not selected(relative):
+                continue
             try:
                 seen = path.lstat()
                 if not stat.S_ISREG(seen.st_mode):
@@ -697,6 +718,8 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                         # A test's copy of the whole scratch, timer.out included, kept only if that test fails. It is
                         # taken before the private server's close, which may raise, and it never raises itself.
                         keep_evidence(pool_fence.root_of(folder) or folder, Path(evidence))
+                    if private and (evidence := os.environ.get(FAILURE_EVIDENCE_VARIABLE)):
+                        keep_evidence(ship.runtime, Path(evidence), selected=synthetic_evidence, folder_name=folder.name)
                     if private and not tmux.close():
                         raise TmuxError(f'private drill cleanup held: {tmux.held}; retained ship {ship.folder}')
                     # Its programs are ended: every renewal is carried before anything of the scratch goes.
