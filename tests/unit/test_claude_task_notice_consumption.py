@@ -131,6 +131,155 @@ def chained_rows():
     ]
 
 
+def request_rows(chain=False):
+    rows = (chained_rows() if chain else record_rows())[:-1]
+    attachment, reply = rows[-2:]
+    context = root('attachment', 5, 'synthetic-context', attachment['uuid'],
+                   attachment=dict(type='silent_turn_reminder', text='Synthetic context'))
+    request = dict(type='api-request', version=VERSION, sessionId=SESSION, querySource='repl_main_thread',
+                   id='synthetic-request', timestamp=stamp(6), keep=1, base='synthetic-base',
+                   shapeHash='a' * 64, requestDigest='b' * 64, tail=['c' * 64], params={}, cacheControl=[])
+    reply.update(parentUuid=context['uuid'], madeBy='model', requestRef=request['id'])
+    rows[-1:] = [context, request, reply]
+    return rows
+
+
+def resume():
+    return dict(type='derived-from', v=1, sessionId=SESSION,
+                sessions=[dict(type='claude_code_session', id=SESSION, via='resume')])
+
+
+@pytest.mark.parametrize('chain', [False, True])
+def test_request_link_proves_absorption_without_completing_the_turn(saved_record, chain):
+    record, _ = saved_record
+    rows = request_rows(chain)
+    write_rows(record, rows[:-1])
+    assert_hold(record, True)
+
+    write_rows(record, rows[-1:], 'a')
+    assert_hold(record, False)
+    task_queue, slot = consumption(record)
+    assert slot.last is None
+    assert not task_queue.ledger.proved(slot)
+    assert not claude.state(record).completed_turns
+
+    # Several blocks from the same model response can share the request.
+    write_rows(record, [dict(rows[-1], uuid='synthetic-reply-final', parentUuid=rows[-1]['uuid']),
+                        resume()], 'a')
+    assert_hold(record, False)
+    state = claude.state(record)
+    assert not state.completed_turns
+    assert state == claude._Reader(record).state()
+
+
+@pytest.mark.parametrize('difference', [
+    'no-request', 'no-ref', 'wrong-ref', 'invalid-ref', 'duplicate-request', 'duplicate-reply',
+    'other-assistant-branch', 'other-session-request', 'other-query-source', 'unmeasured-request',
+    'unmeasured-assistant', 'late-request', 'backdated-request', 'backdated-assistant',
+    'new-prompt', 'resume', 'compaction', 'wrong-prompt', 'timestamp-skew', 'other-attachment-envelope',
+])
+def test_request_link_requires_its_own_unambiguous_ordered_branch(saved_record, difference):
+    record, _ = saved_record
+    rows = request_rows()
+    request, reply = rows[-2:]
+    if difference == 'no-request':
+        del rows[-2]
+    elif difference == 'no-ref':
+        del reply['requestRef']
+    elif difference == 'wrong-ref':
+        reply['requestRef'] = 'other-request'
+    elif difference == 'invalid-ref':
+        request['id'] = reply['requestRef'] = 'invalid request'
+    elif difference == 'duplicate-request':
+        rows.append(dict(request))
+    elif difference == 'duplicate-reply':
+        rows.append(dict(reply))
+    elif difference == 'other-assistant-branch':
+        reply['parentUuid'] = 'synthetic-assistant-tool'
+    elif difference == 'other-session-request':
+        request['sessionId'] = 'other-session'
+    elif difference == 'other-query-source':
+        request['querySource'] = 'subagent'
+    elif difference == 'unmeasured-request':
+        del request['requestDigest']
+    elif difference == 'unmeasured-assistant':
+        reply['madeBy'] = 'system'
+    elif difference == 'late-request':
+        rows[-2:] = reply, request
+    elif difference == 'backdated-request':
+        request['timestamp'] = stamp(4)
+    elif difference == 'backdated-assistant':
+        reply['timestamp'] = stamp(5.5)
+    elif difference == 'new-prompt':
+        rows.insert(-1, prompt(6.5, 'synthetic-next-root', reply['parentUuid'], 'synthetic-next-prompt'))
+    elif difference == 'resume':
+        rows.insert(-1, resume())
+    elif difference == 'compaction':
+        rows.insert(-1, root('system', 6.5, 'synthetic-compaction', reply['parentUuid'],
+                             subtype='compact_boundary'))
+    elif difference == 'wrong-prompt':
+        rows[4]['promptId'] = 'synthetic-next-prompt'
+    elif difference == 'timestamp-skew':
+        rows[5]['timestamp'] = rows[5]['attachment']['timestamp'] = stamp(2.999)
+    elif difference == 'other-attachment-envelope':
+        attachment = rows[5]
+        del attachment['renderedInHumanTurn'], attachment['attachment']['rowSource'], attachment['attachment']['runId']
+        attachment['attachment']['humanTurn'] = True
+    write_rows(record, rows)
+
+    assert_hold(record, True)
+    assert not claude.state(record).completed_turns
+
+
+@pytest.mark.parametrize('difference', ['duplicate-request', 'other-assistant-branch', 'duplicate-reply-id'])
+def test_later_ambiguity_withdraws_the_request_link_in_both_walks(saved_record, difference):
+    record, _ = saved_record
+    rows = request_rows()
+    write_rows(record, rows)
+    assert_hold(record, False)
+
+    request, reply = rows[-2:]
+    later = {'duplicate-request': dict(request, querySource='subagent'),
+             'other-assistant-branch': dict(reply, uuid='synthetic-other-reply', parentUuid='synthetic-result'),
+             'duplicate-reply-id': {key: value for key, value in reply.items() if key != 'requestRef'}}[difference]
+    write_rows(record, [later], 'a')
+    assert_hold(record, True)
+    assert claude.state(record) == claude._Reader(record).state()
+
+
+def test_request_link_covers_only_its_notice_and_keeps_ownership_separate(saved_record):
+    record, _ = saved_record
+    rows = request_rows(chain=True)
+    rows[-4]['parentUuid'] = rows[-5]['parentUuid']  # separate attachments of the same tool result
+    write_rows(record, rows)
+    task_queue, slot = consumption(record)
+    assert task_queue.ledger.proved(slot) is False
+    other_holds = [hold for hold in task_queue.holds.values() if hold.slot is not slot]
+    own_holds = [hold for hold in task_queue.holds.values() if hold.slot is slot]
+    assert own_holds and all(task_queue.discharged(hold) for hold in own_holds)
+    assert other_holds and all(not task_queue.discharged(hold) for hold in other_holds)
+    task_queue.hold('early-watch-binding-unproved', text=NOTICE)
+    assert not task_queue.discharged(task_queue.holds['early-watch-binding-unproved', slot])
+    assert_hold(record, True)
+
+
+@pytest.mark.parametrize('boundary', [2.875, 6.5])
+def test_request_link_fits_the_same_saved_launch_as_every_attachment(saved_record, boundary):
+    record, trusted = saved_record
+    rows = request_rows(chain=True)
+    for row in rows[:2]:
+        del row['version']  # the ancestor enters only the ledger
+    write_rows(record, rows)
+    assert_hold(record, False)
+
+    record_bytes = record.read_bytes()
+    save_launch(record, trusted, 0, boundary)
+    assert record.read_bytes() == record_bytes
+    assert_hold(record, True)
+    assert 'consumption-launch-unproved' in ' '.join(claude.state(record).queue_holds)
+    assert 'consumption-launch-unproved' in ' '.join(claude.inputs(record).diagnostics()['queue_holds'])
+
+
 @pytest.mark.parametrize('chain', [False, True])
 def test_absorbed_notice_clears_after_its_linked_turn_ends(saved_record, chain):
     record, trusted = saved_record
