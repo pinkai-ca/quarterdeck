@@ -9,6 +9,7 @@ import argparse
 import re
 import shlex
 import shutil
+import stat
 import sys
 import tomllib
 from pathlib import Path
@@ -18,6 +19,17 @@ from .drill import Check
 from .ship import Ship, ShipError
 from .setup_answers import Conversation, MAPS, SCALARS, ROLES, MISSING, read_answers
 from . import setup_answers, setup_proposal
+
+
+def _git_marker(folder: Path) -> bool | None:
+    """A directory or worktree file marks the project. An unreadable entry is unknown."""
+    try:
+        mode = (folder / ".git").lstat().st_mode
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    return stat.S_ISDIR(mode) or stat.S_ISREG(mode)
 
 
 def arguments(parser: argparse.ArgumentParser) -> None:
@@ -88,25 +100,34 @@ class Operations:
     def project_folder(self) -> Path:
         from . import install
         try:
-            return install.source_repo()
-        except ShipError:
-            source = standing.checkout_dir()
-            if source is None:
-                # A packaged entry can use the current checkout, but a source
-                # archive in that path must not borrow an enclosing checkout.
-                cwd = Path.cwd()
-                for folder in (cwd, *cwd.parents):
-                    if not ((folder / "pyproject.toml").is_file() and (folder / "src/quarterdeck/install.py").is_file()):
-                        continue
-                    if (folder / ".git").exists():
-                        return folder.resolve()
-                    if (folder / "standing-orders").is_dir():
-                        source = folder
-                        break
-            if source is not None:
-                raise ShipError(f"Quarterdeck could not find its Git checkout at {source}. "
-                                "Clone Quarterdeck with Git, install it from the clone, then rerun this command there.") from None
-            raise ShipError("cannot identify the Quarterdeck project folder; run init or setup from the Quarterdeck checkout") from None
+            project = install.source_repo()
+        except (OSError, ShipError):
+            project = None
+        source = project or standing.checkout_dir()
+        marker = None
+        if source is not None:
+            marker = _git_marker(source)
+            if project is not None and marker is True:
+                return project
+        else:
+            # A packaged entry can use the current checkout, but a source
+            # archive in that path must not borrow an enclosing checkout.
+            cwd = Path.cwd()
+            for folder in (cwd, *cwd.parents):
+                if not ((folder / "pyproject.toml").is_file() and (folder / "src/quarterdeck/install.py").is_file()):
+                    continue
+                marker = _git_marker(folder)
+                if marker is True:
+                    return folder.resolve()
+                if marker is None:
+                    break
+                if (folder / "standing-orders").is_dir():
+                    source = folder
+                    break
+        if source is not None and marker is False:
+            raise ShipError(f"the copy of Quarterdeck at {source} is not a Git clone. "
+                            "Clone Quarterdeck with Git, install it from the clone, then run this command again there.")
+        raise ShipError("cannot identify the Quarterdeck project folder; run init or setup from the Quarterdeck checkout")
 
 
     def workspace_default(self) -> str | None:

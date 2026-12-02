@@ -204,10 +204,13 @@ def tree_contents(folder):
 
 @pytest.mark.parametrize("verb", ["setup", "init"])
 @pytest.mark.parametrize("entry", ["source", "source-from-outer", "packaged"])
-def test_archive_cannot_select_the_enclosing_checkout(project_lookup, tmp_path, capsys, entry, verb):
+@pytest.mark.parametrize("marker", ["absent", "symlink"])
+def test_archive_cannot_select_the_enclosing_checkout(project_lookup, tmp_path, capsys, entry, marker, verb):
     outer, notes, starts, invoke = project_lookup
     archive = outer / "quarterdeck-archive"
     package = source_landmarks(archive)
+    if marker == "symlink":
+        (archive / ".git").symlink_to(outer / ".git", target_is_directory=True)
     cwd = notes if entry == "source-from-outer" else archive
     if entry == "packaged":
         package = tmp_path / "prefix" / "lib" / "site-packages" / "quarterdeck"
@@ -220,12 +223,48 @@ def test_archive_cannot_select_the_enclosing_checkout(project_lookup, tmp_path, 
     assert result == 2, output.out
     assert output.out == ""
     assert output.err == (
-        f"qd: Quarterdeck could not find its Git checkout at {archive}. "
-        "Clone Quarterdeck with Git, install it from the clone, then rerun this command there.\n"
+        f"qd: the copy of Quarterdeck at {archive} is not a Git clone. "
+        "Clone Quarterdeck with Git, install it from the clone, then run this command again there.\n"
     )
     assert not starts
     assert not (archive / "office").exists()
     assert not (outer / "office").exists()
+    assert tree_contents(tmp_path) == before
+
+
+@pytest.mark.parametrize("verb", ["setup", "init"])
+@pytest.mark.parametrize("case", ["missing-project-metadata", "unreadable-source-marker", "unreadable-packaged-marker"])
+def test_incomplete_project_uses_the_general_refusal(project_lookup, tmp_path, capsys, monkeypatch, case, verb):
+    outer, _, starts, invoke = project_lookup
+    source = outer / "source"
+    package = source_landmarks(source)
+    ship._git(source, "init", "--quiet")
+    marker = source / ".git"
+    if case == "missing-project-metadata":
+        (source / "pyproject.toml").unlink()
+    if case == "unreadable-packaged-marker":
+        package = tmp_path / "prefix" / "lib" / "site-packages" / "quarterdeck"
+    args = (verb, "--accept", "yes", "--start", "no") if verb == "setup" else (verb,)
+    before = tree_contents(tmp_path)
+    lstat = Path.lstat
+
+    def unreadable(path):
+        if path == marker:
+            raise PermissionError("synthetic unreadable .git entry")
+        return lstat(path)
+
+    with monkeypatch.context() as patch:
+        if case != "missing-project-metadata":
+            patch.setattr(Path, "lstat", unreadable)
+        result = invoke(package, source, *args)
+    output = capsys.readouterr()
+
+    assert result == 2, output.out
+    assert output.out == ""
+    assert output.err == (
+        "qd: cannot identify the Quarterdeck project folder; run init or setup from the Quarterdeck checkout\n"
+    )
+    assert not starts
     assert tree_contents(tmp_path) == before
 
 
