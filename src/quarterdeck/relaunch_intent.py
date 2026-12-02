@@ -175,9 +175,12 @@ def read(runtime, name: str, seats) -> dict:
             or type(data.get('explicit_act', False)) is not bool
             or data.get('source_program') not in (None, *NAMES)
             or data.get('program_hold_destination') not in (None, *NAMES)
+            # An explicit pool names its recorded destination's pool. Where that destination is gone, the intent is
+            # still read, so that the finisher refuses it in its own words; the marker alone launches nothing.
             or ('explicit_pool' in data and (not data.get('explicit_act')
-                                             or not isinstance(data['explicit_pool'], str)
-                                             or data['explicit_pool'] != data.get('destination', {}).get('pool')))
+                                             or not isinstance(data['explicit_pool'], str) or not data['explicit_pool']
+                                             or ('destination' in data
+                                                 and data['explicit_pool'] != data['destination']['pool'])))
             or ('target' in data and not (data['resume'] and _target_valid(data['target'])))
             or not isinstance(data.get('at'), str) or not _owner_valid(data.get('owner'))
             or data.get('phase') not in (RELAUNCHING, RELEASED, FINISHING, FAILED)
