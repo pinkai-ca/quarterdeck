@@ -36,6 +36,7 @@ NEGATIVE_RECHECK = 60.0
 NEGATIVE_REASONS = ('unfinished', 'missing_message', 'open_message', 'unsettled_latest',
                     'unfinished_sibling', 'current_launch', 'journal_blocked', 'service_boundary')
 STALLED_AFTER = 300.0
+STALLED_SLICES = 5
 STATUS = 'retirement-status.json'
 PHASES = frozenset({'start', 'recovery', 'ledger catch-up', 'attempts read', 'store read', 'eligibility',
                     'seat selection', 'journals read', 'batch', 'moves'})
@@ -683,7 +684,10 @@ class _Progress:
         self.expired_negatives = self.negatives.expire(self.start)
         if self.expired_negatives:
             self.prior_names = frozenset()
-        self.native_reads = 0
+        self.native_reads = self.native_new = self.native_changed = self.native_equal = self.native_failed = 0
+        self.seats_completed = 0
+        self.selection_unproved = False
+        self.selection_incomplete = False
         self.examined = self.skipped = self.locked_examined = 0
         self.reasons = dict.fromkeys(NEGATIVE_REASONS, 0)
 
@@ -777,7 +781,10 @@ def run(service, *, limit=BATCH, seconds=SECONDS, complete_reads=False, prior_na
             read_seconds=progress.read_seconds, candidates=progress.candidates,
             retirable=progress.retirable, blocked=progress.blocked, attempts_examined=progress.examined,
             negatives_skipped=progress.skipped, locked_attempts_examined=progress.locked_examined,
-            negative_reasons=progress.reasons, native_records_read=progress.native_reads)
+            negative_reasons=progress.reasons, native_records_read=progress.native_reads,
+            native_records_new=progress.native_new, native_records_changed=progress.native_changed,
+            native_records_equal=progress.native_equal, native_records_failed=progress.native_failed,
+            seat_selections_completed=progress.seats_completed)
     return result
 
 
@@ -831,6 +838,10 @@ def _run(service, limit, counts, progress):
                     selection = select_seat(service, name, current, messages, pinned, progress)
                     if selection is None:
                         continue
+                    if progress.selection_unproved:
+                        progress.selection_incomplete = True
+                    else:
+                        progress.seats_completed += 1
                     mine = dict(list(selection.attempts.items())[:max(0, limit - counts['attempts'])])
                     selected = selection.journals[:limit]
                     if mine or selected:
@@ -865,6 +876,7 @@ def select_seat(service, name, records, messages, pinned, progress, *, targets=N
     """Apply production move predicates without taking locks or writing anything."""
     from . import pending, receipt_refresh
 
+    progress.selection_unproved = False
     launch_path = trusted_files.path(service.runtime, name, trusted_files.LAUNCH)
     launch_stamp = _launch_stamp(launch_path)
     try:
@@ -927,6 +939,7 @@ def select_seat(service, name, records, messages, pinned, progress, *, targets=N
         if not selected <= known.keys() or any(known[n].seat != name for n in selected):
             blocked.update(selected)
             progress.blocked = True
+            progress.selection_unproved = True
             continue
         # A journal must still have its ordinary delivery proof. A superseded
         # carriage or a positive proof for an attempt grants no new journal proof.
@@ -950,6 +963,7 @@ def select_seat(service, name, records, messages, pinned, progress, *, targets=N
                     progress.reasons['service_boundary'] += len((mine.keys() & cited) - blocked)
                 blocked.update(cited)
                 progress.blocked = True
+                progress.selection_unproved = True
             elif not inflight.is_file():
                 progress.blocked = True
                 return None
@@ -969,42 +983,56 @@ def reading(runtime):
             return 'retirement status unreadable'
         data = json.loads(path.read_text())
         if (not isinstance(data, dict) or set(data) != {'format', 'since', 'phase', 'misses'}
-                or type(data['format']) is not int or data['format'] != 2
-                or type(data['misses']) is not int or not 1 <= data['misses'] <= 2
+                or type(data['format']) is not int or data['format'] not in (2, 3)
+                or type(data['misses']) is not int
+                or not 1 <= data['misses'] <= (2 if data['format'] == 2 else STALLED_SLICES)
                 or type(data['since']) not in (int, float) or data['phase'] not in PHASES):
             return 'retirement status unreadable'
         age = time.time() - data['since']
         if not 0 <= age < float('inf'):
             return 'retirement status unreadable'
-        return f"retirement stalled: {data['phase']}" if age >= STALLED_AFTER and data['misses'] >= 2 else None
+        if data['format'] == 3 and age >= STALLED_AFTER and data['misses'] == STALLED_SLICES:
+            return f"retirement stalled: {data['phase']}"
+        return None
     except FileNotFoundError:
         return None
     except (OSError, ValueError, TypeError, KeyError):
         return 'retirement status unreadable'
 
 
-def _status(service, result, observation):
+@dataclass(frozen=True)
+class _Streak:
+    since: float
+    misses: int
+    wall: float
+    monotonic: float
+
+
+def _status(service, result, observation, started):
     path = service.runtime / STATUS
-    waiting = (result.get('paused') or observation['retirable']
-               or observation['candidates'] and observation['blocked'])
-    complete_empty = (not result.get('paused') and not result.get('held')
-                      and observation['candidates'] == 0 and not observation['blocked'])
-    if result['attempts'] or result['journals'] or complete_empty:
+    progress = getattr(service, '_post_retirement_progress', None)
+    complete = (not result.get('paused') and not result.get('held')
+                and observation['candidates'] == 0 and not observation['blocked']
+                and not getattr(progress, 'selection_incomplete', False)
+                and not getattr(progress, 'watch_pending', False))
+    if (complete or result['attempts'] or result['journals'] or observation.get('seat_selections_completed')
+            or observation.get('native_records_new') or observation.get('native_records_changed')):
+        service._post_retirement_streak = None
         path.unlink(missing_ok=True)
         return
-    if not waiting and not path.exists():
-        return  # no existing stall and no new evidence of one
-    since, misses = time.time(), 0
-    try:
-        previous = json.loads(path.read_text())
-        if reading(service.runtime) != 'retirement status unreadable':
-            since, misses = previous['since'], previous['misses']
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
-    if result.get('held') != 'ledger catch-up':
-        misses = min(2, misses + 1)
-    durable.replace_file(path, json.dumps(dict(format=2, since=since, phase=observation['phase'],
-                                             misses=max(1, misses))) + '\n')
+    wall = time.time()
+    previous = getattr(service, '_post_retirement_streak', None)
+    if previous is not None and (wall < previous.wall or started < previous.monotonic):
+        previous = None
+    if result.get('held') == 'ledger catch-up':
+        if previous is None:
+            service._post_retirement_streak = None
+            path.unlink(missing_ok=True)
+        return  # accounting holds run no retirement work
+    since = wall if previous is None else previous.since
+    misses = 1 if previous is None else min(STALLED_SLICES, previous.misses + 1)
+    service._post_retirement_streak = _Streak(since, misses, wall, started)
+    durable.replace_file(path, json.dumps(dict(format=3, since=since, phase=observation['phase'], misses=misses)) + '\n')
 
 
 def activity_stamp(runtime):
@@ -1065,7 +1093,7 @@ def due(service, *, idle=False):
         if gate is not None:
             gate.finish(service, result, getattr(service, '_post_retirement_progress', None), INTERVAL,
                         recheck_at=recheck_at)
-        _status(service, result, observation)
+        _status(service, result, observation, now)
         # Catch-up gates retirement before any inventory/pass can begin.
         # Actual passes, including failures and zero moves, always have a line.
         if result.get('held') != 'ledger catch-up':

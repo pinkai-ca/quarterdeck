@@ -459,11 +459,11 @@ def test_failed_pass_retains_stall_deadline_and_does_not_wait(tmp_path, clock, m
             candidates=None, retirable=0, blocked=False)
         raise OSError('synthetic read failure')
     monkeypatch.setattr(retirement, 'run', failed)
-    for now in (0, 300):
+    for now in (0, 75, 150, 225, 300):
         clock.mono = now
         wall[0] = 1000 + now
         with pytest.raises(OSError):
             retirement.due(s, idle=True)
     assert retirement.reading(s.runtime) == 'retirement stalled: store read'
-    assert len(s.logs) == 2
+    assert len(s.logs) == 5
     assert json.loads((s.runtime / retirement.STATUS).read_text())['since'] == 1000

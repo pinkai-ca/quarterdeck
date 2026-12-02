@@ -134,6 +134,8 @@ class Reads:
         self.records = set()
         self.retry = {}
         self.native_keys = {}
+        # Progress history survives both a lost sweep certificate and eviction of an observation.
+        self.native_stamps = {}
 
     def retain(self, paths):
         self.records = set(paths)
@@ -142,7 +144,7 @@ class Reads:
                 self.kept.drop(key)
                 self.retry.pop(key, None)
 
-    def stable(self, key, paths, read):
+    def stable(self, key, paths, read, *, retained=None):
         try:
             started = trusted_cache.now()
             before = tuple(trusted_cache.link_stamp(path) for path in paths)
@@ -150,12 +152,28 @@ class Reads:
                 return value
             result = read()
             after = tuple(trusted_cache.link_stamp(path) for path in paths)
-            self.kept.keep(key, before, after, started, result)
+            if self.kept.keep(key, before, after, started, result) and retained is not None:
+                retained.append(before)
             if after == before:
                 return result
         except READ_ERRORS:
             self.kept.drop(key)
         return None
+
+    def observe_native(self, key, current, progress):
+        """Classify an actual read using the same identity and stamps as the native cache."""
+        if current is None or current[0] is None:
+            progress.native_failed += 1
+            progress.selection_unproved = True
+            return
+        previous = self.native_stamps.get(key)
+        if previous is None:
+            progress.native_new += 1
+        elif previous != current:
+            progress.native_changed += 1
+        else:
+            progress.native_equal += 1
+        self.native_stamps[key] = current
 
 
 class Evidence:
@@ -203,6 +221,7 @@ class Evidence:
                 try:
                     reader = get(name)
                     if not stat.S_ISREG(path.lstat().st_mode):
+                        progress.selection_unproved = True
                         continue
                     stamp = record_fingerprint(path)
 
@@ -217,17 +236,25 @@ class Evidence:
                             raise NativeDeferred
                         progress.native_reads += 1
                         try:
-                            return _positive_inputs(reader, path)
+                            return _positive_inputs(reader, path), True
                         except READ_ERRORS:
                             self.reads.retry[key] = progress.start + NATIVE_RETRY
-                            return {}
+                            return {}, False
 
-                    observations = self.reads.stable(key, files, read)
+                    before_reads, retained = progress.native_reads, []
+                    result = self.reads.stable(key, files, read, retained=retained)
+                    observations, parsed = result if result is not None else ({}, False)
+                    if progress.native_reads > before_reads:
+                        self.reads.observe_native(key, retained[0] if retained and parsed else None, progress)
+                    if not parsed:
+                        progress.selection_unproved = True
                     cached[path, name] = (reader, stamp, observations or {})
                 except NativeDeferred:
                     progress.blocked = True  # a partial native reading cannot certify a sweep
+                    progress.selection_unproved = True
                     continue
                 except READ_ERRORS:
+                    progress.selection_unproved = True
                     cached[path, name] = (None, None, {})
             reader, stamp, observations = cached[path, name]
             inputs = [item for item in observations.get(message.short, ()) if item.at > since]
@@ -235,6 +262,7 @@ class Evidence:
                 continue
             try:
                 if record_fingerprint(path) != stamp:
+                    progress.selection_unproved = True
                     continue
                 def match():
                     matches = input_receipt.matcher(reader, path, post.delivered_forms(message), since)
@@ -243,7 +271,12 @@ class Evidence:
                 key = path, name, message.id, since
                 self.reads.native_keys.setdefault(path, set()).add(key)
                 matched = self.reads.stable(key, files, match)
-                if matched and record_fingerprint(path) == stamp:
+                if matched is None:
+                    progress.selection_unproved = True
+                if matched:
+                    if record_fingerprint(path) != stamp:
+                        progress.selection_unproved = True
+                        continue
                     for at, kind, consumed_at in matched:
                         # Name the exact accepted input without putting a record path or body in the index.
                         witness = repr((message.id, str(record), name, at.isoformat(), kind,
@@ -252,5 +285,6 @@ class Evidence:
                         if required is None or proof.witness == required:
                             return proof
             except READ_ERRORS:
+                progress.selection_unproved = True
                 continue
         return None

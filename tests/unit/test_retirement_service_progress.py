@@ -123,11 +123,11 @@ def test_each_wait_logs_and_persistent_wait_survives_status_overflow(tmp_path, m
     wall = [1000.0]
     monkeypatch.setattr(retirement.time, 'time', lambda: wall[0])
     monkeypatch.setattr(retirement, 'run', paused)
-    for age in (0, 120, retirement.STALLED_AFTER):
+    for age in (0, 60, 120, 180, retirement.STALLED_AFTER):
         wall[0] = 1000 + age
         s.post_retirement_due = 0
         retirement.due(s)
-    assert len(s.logs) == 3
+    assert len(s.logs) == 5
     assert all(event == 'post-retired' and fields['paused'] for event, fields in s.logs)
     assert json.loads((s.runtime / retirement.STATUS).read_text())['since'] == 1000
     text = retirement.reading(s.runtime)
@@ -168,7 +168,7 @@ def test_changed_retirement_wait_invalidates_cached_healthy_line(tmp_path, monke
     (runtime / presentation.NAME).write_text(json.dumps(dict(format=1, line=line, wall=1, monotonic=1,
         ship=[], framework=[], pid=1, process_start='1', accounting=None, ledger_recovery=[], retirement=None)))
     assert presentation.cached_line(folder) == line
-    (runtime / retirement.STATUS).write_text(json.dumps(dict(format=2, misses=2,
+    (runtime / retirement.STATUS).write_text(json.dumps(dict(format=3, misses=5,
         since=retirement.time.time() - retirement.STALLED_AFTER - 1, phase='store read')))
     assert presentation.cached_line(folder) is None
 
@@ -181,12 +181,12 @@ def test_failed_pass_is_logged_and_cannot_clear_a_wait(tmp_path, monkeypatch):
         paused(s)
         raise OSError('synthetic read failure')
     monkeypatch.setattr(retirement, 'run', failed)
-    for age in (0, retirement.STALLED_AFTER):
+    for age in (0, 60, 120, 180, retirement.STALLED_AFTER):
         wall[0] = 1000 + age
         s.post_retirement_due = 0
         with pytest.raises(OSError):
             retirement.due(s)
-    assert len(s.logs) == 2
+    assert len(s.logs) == 5
     assert s.logs[-1][1]['failed'] is True
     assert retirement.reading(s.runtime) == 'retirement stalled: attempts read'
 

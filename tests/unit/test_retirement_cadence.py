@@ -64,6 +64,11 @@ def test_spacing_itself_cannot_raise_no_progress_alert(tmp_path, monkeypatch):
     assert retirement.reading(s.runtime) is None
     clock[0]=300;retirement.due(s)
     assert calls == [0,300]
+    assert retirement.reading(s.runtime) is None
+    for now in (301, 302, 303):
+        clock[0] = now
+        retirement.due(s, idle=True)
+    assert calls == [0, 300, 301, 302, 303]
     assert retirement.reading(s.runtime) == 'retirement stalled: moves'
 
 
