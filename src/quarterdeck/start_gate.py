@@ -4,14 +4,14 @@ that attempt's exact 'go'.
 Run as ``python -I start_gate.py <attempt folder>``, from the launch script tmux runs: its arguments carry no text of
 the seat, and it prints nothing. It waits for ``decision`` in its attempt's folder (start_attempt), read without
 following a link. On 'go' it checks every fact again: the decision names this attempt; its own pid and start ticks;
-its own pane ($TMUX_PANE); the boot; and the launch record on file, by digest. Then it removes the command file, drops
+its own pane ($TMUX_PANE); the boot; and the launch record on file, by its identity (pane, pid, start, time), which
+qd's own updates of a live record in place never change. The digest in 'go' is evidence only. Then it removes the command file, drops
 any input typed into its terminal so far, and execs the command, in this same process. On 'cancel', a mismatch, a
 missing attempt folder or decision, or anything it cannot read, it exits and starts nothing. If no decision comes
 within its limit, it first tries to make 'cancel' itself; if 'go' won meanwhile, it checks and goes, or exits.
 
 Standard library only, and no import of the framework: it runs before anything of the seat's program exists.
 """
-import hashlib
 import json
 import os
 import secrets
@@ -81,11 +81,13 @@ def _boot():
 def _goes(folder, made):
     """Every fact of this attempt's 'go' checked again, by this process itself."""
     trusted = os.path.dirname(os.path.dirname(folder))  # runtime/trusted/<seat>/attempts/<id>
-    launch = _read(os.path.join(trusted, 'launch.json'))
+    raw = _read(os.path.join(trusted, 'launch.json'))
+    launch = json.loads(raw) if raw is not None else None
     return (made.get('word') == 'go' and made.get('attempt') == os.path.basename(folder)
             and made.get('pid') == os.getpid() and made.get('start') == _start_ticks(os.getpid())
             and made.get('pane') == os.environ.get('TMUX_PANE') and made.get('boot') == _boot()
-            and launch is not None and made.get('launch') == hashlib.sha256(launch).hexdigest())
+            and isinstance(launch, dict) and made.get('at') is not None
+            and all(launch.get(key) == made.get(key) for key in ('pane', 'pid', 'start', 'at')))
 
 
 def main(argv):

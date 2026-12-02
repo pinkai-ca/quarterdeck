@@ -143,3 +143,28 @@ def test_status_says_a_start_is_not_decided_and_reads_on(seat, tmux, monkeypatch
     assert 'a start of it is not yet decided; nothing is typed into it' in text, text
     line = watch.line(seat.ship, tmux)
     assert 'worker-1' in line, f'the ship\'s status line names the held seat: {line}'  # law: nothing-waits-silently
+
+
+def test_a_record_written_in_place_after_go_still_starts_the_program(seat, tmux, monkeypatch):
+    """Fix 1: an update in place between 'go' and the gate's check (an opening's notice, an answered question) changes
+    the record's digest but not its identity; the gate checks the identity, so the program starts. The 'go' here is
+    given the digest from before the write, which is the state of exactly that race."""
+    from dataclasses import replace
+    from quarterdeck import trusted_files
+    real_go = seatmod.Seat._go
+
+    def written_first(self, attempt, pane, launched):
+        before = sa.launch_digest(self.trusted)
+        replace(launched, notice='synthetic: written in place after go').write(self.trusted / trusted_files.LAUNCH)
+        with monkeypatch.context() as stale:
+            stale.setattr(sa, 'launch_digest', lambda trusted: before)
+            return real_go(self, attempt, pane, launched)
+    monkeypatch.setattr(seatmod.Seat, '_go', written_first)
+    seat.up(resume=False)
+    monkeypatch.setattr(seatmod.Seat, '_go', real_go)
+    made = sa.latest(seat.trusted).decision()
+    assert made['word'] == sa.GO and made['launch'] != sa.launch_digest(seat.trusted), 'the digest changed after go'
+    wait_for(lambda: seat.is_working() is False)
+    launched = seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).launched()
+    assert launched.notice == 'synthetic: written in place after go' and launched.pid == made['pid']
+    assert not (sa.latest(seat.trusted).path / sa.COMMAND).exists(), 'the gate took its command and went'
