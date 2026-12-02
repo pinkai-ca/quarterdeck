@@ -10,7 +10,7 @@ import time
 import pytest
 
 from quarterdeck import caller_seat, cli, lifecycle, output, post, presentation, program_holds, servicectl
-from quarterdeck import fresh_handoff, handoff_refresh, quota, refusal, relaunch_intent
+from quarterdeck import fresh_handoff, handoff_refresh, quota, record_growth, refusal, relaunch_intent
 from quarterdeck import resting_failover, server_recovery, status_snapshot, watch
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
@@ -76,6 +76,18 @@ def test_service_checks_both_acts(service, kind, caller):
         with pytest.raises(ShipError, match=program_holds.AUTHORITY):
             command(service, args(action=action, caller_kind=kind, caller=caller))
     assert not record(service.ship.runtime).parent.exists()
+
+
+@pytest.mark.parametrize(('changes', 'words'), [
+    ({'seat': None}, 'a program hold needs the name of a declared seat'),
+    ({'seat': 'undeclared'}, 'a program hold needs the name of a declared seat'),
+    ({'action': None}, 'a program hold request must say set or lift'),
+    ({'action': 'wait'}, 'a program hold request must say set or lift'),
+])
+def test_service_names_invalid_program_hold_requests(service, changes, words):
+    with pytest.raises(ShipError) as error:
+        command(service, args() | changes)
+    assert str(error.value) == words
 
 
 @pytest.mark.parametrize('until', ['2020-01-01T14:10:00+03:00', '2099-01-01T06:00:00', '2099-01-01',
@@ -150,8 +162,9 @@ def test_set_and_lift_use_the_lifecycle_claim_and_check_declaration(service, mon
             del service.ship.seats['worker']
 
     monkeypatch.setattr(service, 'refresh_ship', reload)
-    with pytest.raises(ShipError, match='no seat named worker'):
+    with pytest.raises(ShipError) as error:
         command(service, args())
+    assert str(error.value) == 'a program hold needs the name of a declared seat'
     assert not record(runtime).exists()
 
 
@@ -244,6 +257,16 @@ def test_wall_keeps_current_program_until_expiry_and_then_moves_with_notice(runn
     assert len(r.launches) == 1 and r.seat.launched().pool == 'second'
     assert any('moved to pool second from first at its wall' in message.body
                for message in r.svc.store.for_seat('worker'))
+
+
+def test_launch_names_the_saved_pool_set_aside_by_the_hold(running):
+    r = running
+    command(r.svc, args())
+    r.seat.move_to('second')  # a saved choice differs from the retained source's program
+    words = 'its program hold sets aside its saved choice, second'
+    assert r.seat.launch_choice() == ('first', f'{words} and every eligible choice is walled')
+    usage(r.svc, 'first', 0.1)
+    assert r.seat.launch_choice() == ('first', f'{words}; the first eligible choice with room')
 
 
 @pytest.mark.parametrize('damaged', [False, True])
@@ -405,6 +428,91 @@ def test_staged_return_rechecks_hold_before_claiming_start(key_return):
     command(r.svc, args(action='lift'))
     r.svc.fresh_handoffs()
     assert r.seat.launched().pool == 'first' and len(return_reports(r)) == 1
+
+
+def untyped_launch(r):
+    # A plain selection can retain an older launch whose command does not identify its program.
+    spec = replace(r.seat.spec, pools=('first',), pool_choices={})
+    r.seat.spec = r.seat._declaration = r.seat.ship.seats['worker'] = spec
+    launch = replace(r.seat.launched(), harness=None, argv=['synthetic-unknown'])
+    launch.write(r.seat.trusted / 'launch.json')
+    assert program_holds.proved_source(r.svc.seat('worker')) is None
+    return launch
+
+
+def test_record_growth_handoff_requires_a_proved_record_reader(running):
+    r = running
+    assert record_growth._sample(r.seat) is not None
+    launch = untyped_launch(r)
+    assert record_growth._sample(r.seat) is None
+
+    # Even if a published forecast reached staging, its real readiness still requires a joined record.
+    forecast = r.svc.store.new('report', post.SHIP, 'systems', 'Synthetic record growth forecast')
+    journal = dict(version=1, first=[0, 1], last=[900, 10], published=True, crew_accepted=False,
+                   report=forecast.to_json())
+    path = r.seat.trusted / record_growth.FOLDER / 'forecast.json'
+    record_growth._finish(r.svc, r.seat, path, journal, ['systems'], launch)
+    assert journal['crew_accepted']
+    waiting = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert waiting['restart'] is False and waiting['explicit_act'] is False and 'pool' not in waiting
+    [order] = r.svc.store.open_for('worker')
+    r.svc.attempts.close(r.svc.attempts.open(order, 'worker', launch.pane, launch.pid, launch.at), 'delivered')
+    r.source.begin('Synthetic handoff preparation', r.seat.spec.model, 'high')
+    handoff = r.svc.store.new('order', 'worker', 'worker', 'Synthetic handoff', re=order.id)
+    report = r.svc.store.new('report', 'worker', post.SHIP, f'Handoff: {handoff.id}', re=order.id)
+    r.source.end('Synthetic handoff complete')
+    assert fresh_handoff._reported_handoff(r.svc.store, order) == (report, handoff)
+    assert r.seat.record() is None
+    command(r.svc, args())
+    r.svc.fresh_handoffs()
+    assert fresh_handoff.load(r.svc.runtime, 'worker') == waiting
+
+    r.live['pane'] = replace(r.live['pane'], dead=True)
+    r.svc.fresh_handoffs()
+    assert fresh_handoff.load(r.svc.runtime, 'worker') == waiting
+    assert not r.launches and r.seat.launched() == launch
+
+
+@pytest.mark.parametrize('release', ['lift', 'expiry', 'explicit'])
+def test_no_pool_restart_handoff_waits_for_program_hold(running, monkeypatch, release):
+    r = running
+    launch = untyped_launch(r)
+    staged = fresh_handoff.request(r.seat, reason='synthetic unproved resume', expected_launch=launch,
+                                   service=r.svc, restart=True, explicit=release == 'explicit')
+    assert staged.disposition == 'staged'
+    waiting = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert 'pool' not in waiting and waiting['record'] is None
+    [order] = r.svc.store.open_for('worker')
+    assert order.to_json() == waiting['order']
+    clock = [datetime.now(timezone.utc)]
+    until = clock[0] + timedelta(minutes=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz) if tz else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(program_holds, 'datetime', Clock)
+    command(r.svc, args(until=until.isoformat()))
+    r.live['pane'] = replace(r.live['pane'], dead=True)
+    r.svc.fresh_handoffs()
+
+    if release != 'explicit':
+        assert fresh_handoff.load(r.svc.runtime, 'worker') == waiting
+        assert r.seat.launched() == launch and not r.launches
+        assert r.svc.store.is_open(order)
+        assert any('automatic move held by its program hold; its current program is unproved' in line
+                   for line in watch.service_holds(r.svc.runtime))
+        if release == 'lift':
+            command(r.svc, args(action='lift'))
+        else:
+            clock[0] = until
+        r.svc.fresh_handoffs()
+
+    assert fresh_handoff.load(r.svc.runtime, 'worker') == {**waiting, 'phase': 'done'}
+    assert len(r.launches) == 1 and r.seat.launched().resume is None
+    assert not r.svc.store.is_open(order)
+    assert not watch.service_holds(r.svc.runtime)
 
 
 def replay_record(r, monkeypatch, **changes):

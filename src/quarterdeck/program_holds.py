@@ -17,6 +17,7 @@ VERSION = 1
 MAX_REASON = 512
 MAX_RECORD = 4096
 AUTHORITY = 'only an ordinary terminal, the desk or a systems seat may set or lift a program hold'
+SEAT_REQUIRED = 'a program hold needs the name of a declared seat'
 EXPIRY = 'a program hold needs a future time with its offset, as in 2026-12-03T16:00-07:00'
 REASON = f"a program hold's reason must be one line, not empty, of at most {MAX_REASON} bytes"
 _LIVE = object()
@@ -290,16 +291,16 @@ def act(service, data):
     service.refresh_ship()
     setter = authority(service.ship, data.get('caller_kind'), data.get('caller'))
     name, action = data.get('seat'), data.get('action')
-    if not isinstance(name, str):
-        raise ShipError('name an explicit declared seat for the program hold')
-    name = service.ship.seat(name).name
+    if not isinstance(name, str) or name not in service.ship.seats:
+        raise ShipError(SEAT_REQUIRED)
     if action not in ('set', 'lift'):
-        raise ShipError('choose set or lift for the program hold')
+        raise ShipError('a program hold request must say set or lift')
     runtime = service.ship.runtime
     with lifecycle.claim(runtime, name):
         service.refresh_ship()
         setter = authority(service.ship, data.get('caller_kind'), data.get('caller'))
-        service.ship.seat(name)  # the declaration may have changed while the lifecycle claim was taken
+        if name not in service.ship.seats:
+            raise ShipError(SEAT_REQUIRED)
         if action == 'set':
             until, reason = set_values(data.get('until'), data.get('reason'))
         filename = _record_name(name)

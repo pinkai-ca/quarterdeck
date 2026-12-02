@@ -685,7 +685,7 @@ class Seat:
                 raise program_holds.Blocked(program.blocked(self.name, self.declaration.for_pool(self.spec.pools[0]).harness))
         filtered_saved = saved in self.spec.pools and saved not in pools
         choice_kind = 'eligible' if filtered_saved else 'declared'
-        saved_unavailable = (f'its program hold excludes its saved {saved}' if filtered_saved
+        saved_unavailable = (f'its program hold sets aside its saved choice, {saved}' if filtered_saved
                              else f'its saved {saved} is no longer declared')
         # A key listed after a subscription is a fallback: it is taken only once every subscription the seat lists is
         # proved spent for it, read afresh (quota.key_wait). A saved fallback key no person chose for this launch is no
@@ -718,6 +718,8 @@ class Seat:
                         return name, 'its saved choice'
                     continue  # spent: a declared choice with room after it may take its place
                 if book is not None and quota.cached_open(self.ship, book, name, self):
+                    if filtered_saved:
+                        return name, f'{saved_unavailable}; the first eligible choice with room'
                     return name, f'the first declared choice with room, before its saved {saved}'
                 if book is None or not book.walled(name, self.ship, scope=quota.model_scope(self, name)):
                     unknown.append(name)  # not shown walled, and its room not known either

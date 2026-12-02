@@ -446,10 +446,11 @@ def tick(service, seat):
                 elif service._key_return_target(seat, cached=True) != pool:
                     refusal = f'{pool} is no longer the first earlier subscription known to have room'
             blocked = None
-            if pool in seat.spec.pools and (returning or not data.get('explicit_act', False)):
+            if (pool is None or pool in seat.spec.pools) and (returning or not data.get('explicit_act', False)):
                 program = program_holds.policy(seat)
                 if program.hold.restricts:
-                    blocked = program.blocked(name, seat.declaration.for_pool(pool).harness)
+                    harness = seat.spec.harness if pool is None else seat.declaration.for_pool(pool).harness
+                    blocked = program.blocked(name, harness)
             if blocked is not None:
                 refusal = blocked
             if refusal is None:
