@@ -1622,8 +1622,7 @@ class Seat:
         route = provenance.provider_route(pool)
         # One certain start (start_attempt, start_gate): the window runs only the gate, which waits; the launch record
         # is written whole; then one decision. The gate becomes the program only on this attempt's exact 'go'.
-        attempt = start_attempt.begin(self.trusted, self.name, server=None, copy=str(Path(__file__).resolve().parent),
-                                      command=json.dumps(self._launch_words(argv, launch.env, path)).encode())
+        attempt = start_attempt.begin(self.trusted, self.name, server=None, copy=str(Path(__file__).resolve().parent))
         _IN_HAND.add(attempt.id)
         try:
             pane = self._open_window(argv, launch.env, path, attempt=attempt)
@@ -2076,6 +2075,7 @@ class Seat:
         if attempt is None:
             words = self._launch_words(argv, env, path)
         else:  # the gate alone, which execs the words its attempt holds only on that attempt's exact 'go'
+            attempt.write_command(json.dumps(self._launch_words(argv, env, path)).encode())  # these words, these alone
             from . import start_gate
             words = [sys.executable, '-I', str(Path(start_gate.__file__).resolve()), str(attempt.path)]
         durable.replace_file(script, launch_script(self.name, words))

@@ -234,9 +234,15 @@ class Attempt:
     def drop_command(self) -> None:
         (self.path / COMMAND).unlink(missing_ok=True)
 
+    def write_command(self, command: bytes) -> None:
+        """The words the gate execs on this attempt's 'go': created once, 0600, whole and synced, before the window
+        opens; a gate that finds none starts nothing."""
+        _create(self.path / COMMAND, command)
 
-def begin(trusted: Path, seat: str, *, server: dict | None, copy: str | None, command: bytes) -> Attempt:
-    """A new attempt, whole and synced, then named in ``latest``. Nothing is opened yet."""
+
+def begin(trusted: Path, seat: str, *, server: dict | None, copy: str | None, command: bytes | None = None) -> Attempt:
+    """A new attempt, whole and synced, then named in ``latest``. Nothing is opened yet. Its command is written here
+    when given, and otherwise by the window's opener (Seat._open_window), from the words it opens, before it opens."""
     base = folder(trusted)
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     attempt = Attempt(base / secrets.token_hex(16))
@@ -245,7 +251,8 @@ def begin(trusted: Path, seat: str, *, server: dict | None, copy: str | None, co
     _create(attempt.path / ATTEMPT, (json.dumps(dict(
         version=VERSION, id=attempt.id, seat=seat, boot=boot_id(), at=_now(), server=server, copy=copy),
         sort_keys=True) + '\n').encode())
-    _create(attempt.path / COMMAND, command)
+    if command is not None:
+        _create(attempt.path / COMMAND, command)
     own = base / f'.{LATEST}-{secrets.token_hex(8)}'
     _create(own, (attempt.id + '\n').encode())
     os.replace(own, base / LATEST)
