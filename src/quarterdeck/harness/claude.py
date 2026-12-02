@@ -38,7 +38,8 @@ from .claude_background import (notification as background_notification, Backgro
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
                                 AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
                                 bridge_link_event, bridge_pointer, bridge_status, dated_row, linked_notice_origin,
-                                linked_root, native_task_id, root_tool_result, user_notice)
+                                linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
+                                valid_request_hash)
 from .claude_children import Children, fingerprint as children_fingerprint
 
 from .. import durable, seat_files
@@ -206,9 +207,6 @@ _REMOTE_INPUT_ATTACHMENTS = (
     'deferred_tools_delta', 'agent_listing_delta', 'mcp_instructions_delta',
     'skill_listing', 'total_tokens_reminder', 'session_context',
 )
-_REQUEST_HASH = re.compile(r'[0-9a-f]{64}')
-_REQUEST_KEYS = {'type', 'sessionId', 'id', 'timestamp', 'version', 'querySource', 'shapeHash',
-                 'params', 'keep', 'tail', 'cacheControl', 'requestDigest'}
 
 
 class _RemoteTypedInput:
@@ -278,30 +276,18 @@ class _RemoteTypedInput:
 
     def blob(self, row):
         if (row.keys() != {'type', 'sessionId', 'hash', 'message'} or row['type'] != 'api-request-blob'
-                or row['sessionId'] != self.session or not self.valid_hash(row['hash'])
+                or row['sessionId'] != self.session or not valid_request_hash(row['hash'])
                 or row['hash'] in self.blobs or len(self.blobs) >= claude_record.ROW_BYTES // 67):
             return False
         message = row['message']
         return (isinstance(message, dict) and message.get('role') in ('user', 'system', 'assistant')
                 and isinstance(message.get('content'), list))
 
-    @staticmethod
-    def valid_hash(value):
-        return isinstance(value, str) and _REQUEST_HASH.fullmatch(value) is not None
-
     def request(self, row, at):
-        keep, tail = row.get('keep'), row.get('tail')
-        if (row.get('type') != 'api-request' or row.get('sessionId') != self.session
-                or row.get('version') != LINKED_VERSION or row.get('querySource') != 'repl_main_thread'
-                or at is None or at < self.at or type(keep) is not int or keep < 0
-                or row.keys() != (_REQUEST_KEYS | {'base'} if keep else _REQUEST_KEYS)
-                or not native_task_id(row['id']) or keep and not native_task_id(row['base'])
-                or not isinstance(row['params'], dict) or not isinstance(row['cacheControl'], list)
-                or not self.valid_hash(row['shapeHash']) or not self.valid_hash(row['requestDigest'])
-                or not isinstance(tail, list) or not tail or not all(map(self.valid_hash, tail))):
+        if at is None or at < self.at or not main_thread_request(row, self.session):
             return False
         # The writer emits only uncached blobs, in the same order as its request's changed wire messages.
-        hashes = iter(tail)
+        hashes = iter(row['tail'])
         return all(digest in hashes for digest in self.blobs)
 
 
@@ -618,9 +604,11 @@ class _ClaudeInputs(Inputs):
 @input_reader(lambda row: (row.get('type') not in ('assistant', 'system', *INPUT_IGNORED)
                            and not data_flow_metadata(row))
               or row.get('type') == 'derived-from'
-              or (row.get('type') == 'api-request' and row.get('version') == LINKED_VERSION
-                  and row.get('querySource') == 'repl_main_thread')
+              or (row.get('type') == 'api-request' and (native_task_id(row.get('id'))
+                  or row.get('version') == LINKED_VERSION and row.get('querySource') == 'repl_main_thread'))
               or row.get('type') == 'ai-title' and not ai_title(row)
+              or (row.get('type') in ('assistant', 'attachment') and row.get('version') == LINKED_VERSION
+                  and row.get('isSidechain') is False)
               or (row.get('type') == 'attachment' and isinstance(row.get('attachment'), dict)
                   and row['attachment'].get('type') == 'queued_command')
               or (row.get('type') == 'system' and row.get('subtype') in ('turn_duration', 'bridge_status',
@@ -1119,7 +1107,7 @@ class _Reader(JsonLinesReader):
         launch = [span for span in spans if not launch_window_owns(span, scope)]
         owner = [span for span in spans if not self.task_queue.monitor_owned(span)]
         carriers = {index for slot, index in self.carrier_turns
-                    if not (self.task_queue.ledger.proved(slot) and launch_window_owns(slot, scope))}
+                    if not launch_window_owns(self.task_queue.ledger.consumption_span(slot), scope)}
         self.unproved_turns = frozenset(span.turn for span in launch + owner if span.turn is not None) | carriers
         return bool(launch), bool(owner)
 

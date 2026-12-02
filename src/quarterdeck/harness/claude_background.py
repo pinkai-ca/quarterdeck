@@ -214,6 +214,28 @@ def native_task_id(value):
     return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]+', value) is not None
 
 
+REQUEST_HASH = re.compile(r'[0-9a-f]{64}')
+REQUEST_KEYS = {'type', 'sessionId', 'id', 'timestamp', 'version', 'querySource', 'shapeHash',
+                'params', 'keep', 'tail', 'cacheControl', 'requestDigest'}
+
+
+def valid_request_hash(value):
+    return isinstance(value, str) and REQUEST_HASH.fullmatch(value) is not None
+
+
+def main_thread_request(row, session):
+    """The measured request envelope, without any claim about its messages."""
+    keep, tail = row.get('keep'), row.get('tail')
+    return (row.get('type') == 'api-request' and row.get('sessionId') == session
+            and row.get('version') == LINKED_VERSION and row.get('querySource') == 'repl_main_thread'
+            and type(keep) is int and keep >= 0
+            and row.keys() == (REQUEST_KEYS | {'base'} if keep else REQUEST_KEYS)
+            and native_task_id(row['id']) and (not keep or native_task_id(row['base']))
+            and isinstance(row['params'], dict) and isinstance(row['cacheControl'], list)
+            and valid_request_hash(row['shapeHash']) and valid_request_hash(row['requestDigest'])
+            and isinstance(tail, list) and bool(tail) and all(map(valid_request_hash, tail)))
+
+
 def linked_notice_origin(entry):
     origin = entry.get('origin')
     return (entry.get('version') == LINKED_VERSION and entry.get('type') == 'user'
@@ -298,21 +320,14 @@ def launch_window_held(spans, scope):
 
 def launch_window_owns(span, scope):
     """The whole proof, including any ancestor attachments, lies within one window of the joined history."""
-    if scope is None:
+    if span is None or scope is None:
         return False
-    first, last = span.first, span.last
-    if isinstance(span, QueueSlot):
-        ancestor = span.through
-        while ancestor is not None:
-            first = min(first, ancestor.first)
-            last = max(last, ancestor.last)
-            ancestor = ancestor.through
     starts = [at for at, _ in scope[1]]
-    earlier = [index for index, at in enumerate(starts) if at <= first]
-    if not earlier or last < first:
+    earlier = [index for index, at in enumerate(starts) if at <= span.first]
+    if not earlier or span.last < span.first:
         return False
     following = earlier[-1] + 1
-    return following == len(starts) or last < starts[following]
+    return following == len(starts) or span.last < starts[following]
 
 
 def dated_row(at, row):
@@ -435,11 +450,25 @@ class FailedBashCallback:
         return 'open'
 
 
+@dataclass(frozen=True)
+class ConsumptionSpan:
+    first: datetime
+    last: datetime
+
+
+@dataclass
+class QueueRequest:
+    index: int
+    at: datetime
+    assistant: tuple[str, str] | None = None  # most recent block UUID and its response's message ID
+    ambiguous: bool = False
+
+
 @dataclass(eq=False)
 class QueueSlot:
     """One native enqueue of this record, followed to its own consumption: a textless dequeue at the exact head and
     its one recorded carrier, or the exact item removed as absorbed_mid_turn into the turn open at its enqueue
-    through its one bound attachment. Either way the consuming turn must reach its own linked, dated end."""
+    through its one bound attachment. Only the absorbing form can prove queue consumption without a dated end."""
     text: str
     at: datetime | None
     index: int  # its row's place in the record
@@ -453,7 +482,11 @@ class QueueSlot:
     opened_at: datetime | None = None
     chain: set = field(default_factory=set)
     last: datetime | None = None  # its consuming turn's own end
-    crossed: bool = False  # a resume or compaction came before that end
+    crossed: bool = False  # the turn ended or lost continuity before its own dated end
+    invalid: bool = False  # contradictory evidence for its consumption
+    recorded_attachment: str | None = None
+    reply_seen: bool = False
+    request_reply: tuple[QueueRequest, str, datetime] | None = None
 
     @property
     def first(self):
@@ -476,6 +509,8 @@ class QueueLedger:
         self.calls = {}  # root assistant row -> its tool-use IDs
         self.results = {}  # root tool-result row -> (index, prompt), or None where its links are not exact
         self.attachments = {}  # bound attachment row in this turn -> (root result, its own slot)
+        self.row_links = {}  # measured root assistant or attachment UUID -> (parent, index), None if repeated
+        self.requests = {}  # own-session request ID -> observed request, or None without an ordered native request
         self.prompts = defaultdict(int)  # root input rows per prompt
         self.open_turn = None  # the prompt of the root turn now open
         self.removal_ids = defaultdict(int)
@@ -483,15 +518,42 @@ class QueueLedger:
         self.current = None  # the slot of the enqueue row just observed
 
     def proved(self, slot):
-        if slot is None:
-            return False
+        """The linked, dated completion required for turn and ownership readings."""
+        return self.consumption_span(slot) is not None
+
+    def consumption_span(self, slot, *, queue_only=False):
+        """The bounds of every attachment's evidence. Only a queue hold can use a linked response without an end."""
+        first, last = None, None
         while slot is not None:
             if (not slot.exact or slot.position not in ('dequeued', 'removed') or slot.opened != 1
-                    or slot.last is None or slot.crossed or len(self.by_text[slot.text]) != 1
+                    or slot.invalid or len(self.by_text[slot.text]) != 1
                     or slot.removal is not None and any(self.removal_ids[value] != 1 for value in slot.removal)):
-                return False
+                return None
+            end = slot.last if not slot.crossed else None
+            if end is None and queue_only:
+                end = self._request_consumed_at(slot)
+            if end is None:
+                return None
+            first = slot.first if first is None else min(first, slot.first)
+            last = end if last is None else max(last, end)
             slot = slot.through
-        return True
+        return ConsumptionSpan(first, last) if first is not None else None
+
+    def _request_consumed_at(self, slot):
+        if slot.request_reply is None or self.prompts[slot.turn] != 1:
+            return None
+        request, reply, at = slot.request_reply
+        if request.ambiguous:
+            return None
+        link = self.row_links.get(reply)
+        while link is not None:
+            parent, index = link
+            link = self.row_links.get(parent)
+            if link is None or link[1] >= min(index, request.index):
+                return None  # the attachment branch must already exist when the request is written
+            if parent == slot.recorded_attachment:
+                return at
+        return None
 
     def unique(self, text):
         slots = self.by_text.get(text, ()) if isinstance(text, str) else ()
@@ -510,10 +572,18 @@ class QueueLedger:
         if kind == 'queue-operation':
             self._operation(row, at)
             return
+        if kind == 'api-request':
+            self._observe_request(row, at)
+            return
         if not linked_root(row, self.session):
             return
         uuid, parent = row.get('uuid'), row.get('parentUuid')
         dated = dated_row(at, row) is not None
+        measured = kind in ('assistant', 'attachment') and BashAbsorption.root(row, self.session)
+        if measured and native_task_id(uuid):
+            self.row_links[uuid] = ((parent, self.count) if uuid not in self.row_links
+                                    and native_task_id(parent) else None)
+        request = self._observe_reply(row, at if dated else None) if measured and kind == 'assistant' else None
         if kind == 'system' and row.get('subtype') == 'compact_boundary':
             for slot in self.following:
                 slot.crossed = True
@@ -539,10 +609,15 @@ class QueueLedger:
                         and at >= max(slot.opened_at, slot.moved_at)):
                     slot.last = at
                 else:
-                    slot.crossed = True  # its own end is not a complete, dated native duration
+                    slot.invalid = True  # its own end is not a complete, dated native duration
                 self.following.remove(slot)
             elif native_task_id(uuid):
                 slot.chain.add(uuid)
+                if (kind == 'assistant' and slot.recorded_attachment is not None and self.open_turn == slot.turn
+                        and not slot.reply_seen):
+                    slot.reply_seen = True
+                    if request is not None and request.at >= slot.moved_at:
+                        slot.request_reply = request, uuid, at
         if kind == 'assistant' and native_task_id(uuid):
             message = row.get('message')
             content = message.get('content') if isinstance(message, dict) else None
@@ -566,6 +641,43 @@ class QueueLedger:
         if kind == 'attachment' and native_task_id(uuid) and dated:
             self._observe_attachment(row, at, uuid, parent)
 
+    def _observe_request(self, row, at):
+        identity = row.get('id')
+        if row.get('sessionId') != self.session or not native_task_id(identity):
+            return
+        if identity in self.requests:
+            existing = self.requests[identity]
+            if existing is not None:
+                existing.ambiguous = True
+        else:
+            self.requests[identity] = (QueueRequest(self.count, at) if dated_row(at, row) is not None
+                                       and main_thread_request(row, self.session) else None)
+
+    def _observe_reply(self, row, at):
+        ref = row.get('requestRef')
+        if not native_task_id(ref):
+            return None
+        request = self.requests.setdefault(ref, None)
+        if request is None:
+            return None
+        uuid, parent, message = row.get('uuid'), row.get('parentUuid'), row.get('message')
+        content = message.get('content') if isinstance(message, dict) else None
+        if (at is None or at < request.at or not native_task_id(uuid) or not native_task_id(parent)
+                or uuid == parent or row.get('madeBy') != 'model' or row.get('error') is not None
+                or row.get('isApiErrorMessage', False) is not False or row.get('isVirtual', False) is not False
+                or not isinstance(content, list) or not content or message.get('role') != 'assistant'
+                or not native_task_id(message.get('id'))
+                or not all(isinstance(block, dict) and block.get('type') in (
+                    'text', 'thinking', 'redacted_thinking', 'tool_use') for block in content)):
+            request.ambiguous = True
+            return None
+        previous, request.assistant = request.assistant, (uuid, message['id'])
+        if previous is None:
+            return request
+        if previous != (parent, message['id']):
+            request.ambiguous = True
+        return None
+
     def _observe_attachment(self, row, at, uuid, parent):
         attachment = row.get('attachment')
         if (not isinstance(attachment, dict) or attachment.get('type') != 'queued_command'
@@ -573,7 +685,7 @@ class QueueLedger:
             return
         if uuid in self.attachments:
             _, earlier = self.attachments[uuid]
-            earlier.crossed = True  # an attachment row ID cannot identify two parents
+            earlier.invalid = True  # an attachment row ID cannot identify two parents
             return
         result, through = self.attachments.get(parent, (self.results.get(parent), None))
         removal = attachment.get('source_uuid'), attachment.get('delivery_id')
@@ -585,11 +697,12 @@ class QueueLedger:
                 continue
             if (result is None or result[0] <= slot.index or result[1] != slot.turn
                     or self.open_turn != slot.turn or self.prompts[slot.turn] != 1):
-                slot.crossed = True  # bound to another turn's or an inexact result
+                slot.invalid = True  # bound to another turn's or an inexact result
                 continue
             self._open(slot, uuid, at)
             if recorded and slot.opened == 1 and uuid not in self.results:
                 slot.through = through
+                slot.recorded_attachment = uuid
                 self.attachments[uuid] = result, slot
 
     def _recorded_attachment(self, slot, row, at):
@@ -767,7 +880,12 @@ class TaskNoticeQueue:
                 self.background.held_notice(notice if notice is not None else slot.text if slot else None)
 
     def discharged(self, hold):
-        return hold.cause not in self.NAMED | self.ATTRIBUTION and self.ledger.proved(hold.slot)
+        return self.hold_span(hold) is not None
+
+    def hold_span(self, hold):
+        if hold.cause not in self.NAMED | self.ATTRIBUTION:
+            return self.ledger.consumption_span(hold.slot, queue_only=True)
+        return None
 
     @property
     def causes(self):
@@ -782,11 +900,11 @@ class TaskNoticeQueue:
         return bool(self.causes)
 
     def expiry_spans(self):
-        """Each discharged hold's enqueue, and each carrier turn a settlement rests on, from its enqueue to its
-        consuming turn's end, for the launch proof read beside the record."""
-        slots = [hold.slot for hold in self.holds.values() if self.discharged(hold)]
-        slots += [carrier for carrier in self.provisional_owners.values() if self.ledger.proved(carrier)]
-        return list({id(slot): slot for slot in slots}.values())
+        """The full evidence for each discharged hold and each carrier turn a settlement rests on."""
+        spans = {span for hold in self.holds.values() if (span := self.hold_span(hold)) is not None}
+        spans.update(span for carrier in self.provisional_owners.values()
+                     if (span := self.ledger.consumption_span(carrier)) is not None)
+        return sorted(spans, key=lambda span: (span.first, span.last))
 
     def hold_details(self, *, also=()):
         causes = self.causes - {'stopped'} | set(also)

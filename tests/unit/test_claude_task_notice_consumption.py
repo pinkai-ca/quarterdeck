@@ -231,7 +231,8 @@ def test_request_link_requires_its_own_unambiguous_ordered_branch(saved_record, 
     assert not claude.state(record).completed_turns
 
 
-@pytest.mark.parametrize('difference', ['duplicate-request', 'other-assistant-branch', 'duplicate-reply-id'])
+@pytest.mark.parametrize('difference', ['duplicate-request', 'other-assistant-branch', 'duplicate-reply-id',
+                                        'different-response'])
 def test_later_ambiguity_withdraws_the_request_link_in_both_walks(saved_record, difference):
     record, _ = saved_record
     rows = request_rows()
@@ -239,9 +240,13 @@ def test_later_ambiguity_withdraws_the_request_link_in_both_walks(saved_record, 
     assert_hold(record, False)
 
     request, reply = rows[-2:]
-    later = {'duplicate-request': dict(request, querySource='subagent'),
-             'other-assistant-branch': dict(reply, uuid='synthetic-other-reply', parentUuid='synthetic-result'),
-             'duplicate-reply-id': {key: value for key, value in reply.items() if key != 'requestRef'}}[difference]
+    later = {
+        'duplicate-request': dict(request, querySource='subagent'),
+        'other-assistant-branch': dict(reply, uuid='synthetic-other-reply', parentUuid='synthetic-result'),
+        'duplicate-reply-id': {key: value for key, value in reply.items() if key != 'requestRef'},
+        'different-response': dict(reply, uuid='synthetic-other-reply', parentUuid=reply['uuid'],
+                                   message=dict(reply['message'], id='msg_other_response')),
+    }[difference]
     write_rows(record, [later], 'a')
     assert_hold(record, True)
     assert claude.state(record) == claude._Reader(record).state()
