@@ -135,10 +135,16 @@ PROJECT_FOLDER = setup.Operations.project_folder
 def framework_folder(folder):
     folder.mkdir(parents=True)
     (folder / ".git").mkdir()
+    source_landmarks(folder)
+
+
+def source_landmarks(folder):
+    (folder / "standing-orders").mkdir(parents=True)
     (folder / "pyproject.toml").write_text('[project]\nname = "quarterdeck"\n')
     package = folder / "src" / "quarterdeck"
     package.mkdir(parents=True)
     (package / "install.py").write_text("")
+    return package
 
 
 def test_an_installed_office_finds_its_project_at_the_new_depth(tmp_path, monkeypatch):
@@ -156,8 +162,106 @@ def test_packaged_init_can_identify_the_checkout_from_its_current_directory(tmp_
     nested = project / "notes"
     nested.mkdir()
     monkeypatch.chdir(nested)
-    monkeypatch.setattr(install, "__file__", str(tmp_path / "prefix" / "lib" / "quarterdeck" / "install.py"))
+    package = tmp_path / "prefix" / "lib" / "quarterdeck"
+    monkeypatch.setattr(install, "__file__", str(package / "install.py"))
+    monkeypatch.setattr(standing, "__file__", str(package / "standing.py"))
     assert PROJECT_FOLDER(setup.Operations()) == project
+
+
+@pytest.fixture
+def project_lookup(tmp_path, monkeypatch):
+    # Keep the real project finder while supplying synthetic code locations and a synthetic desk.
+    resources = standing.project_dir()
+    monkeypatch.setattr(standing, "project_dir", lambda: resources)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Office Example")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "office@example.invalid")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "QD_SHIP", "QD_SEAT"):
+        monkeypatch.delenv(name, raising=False)
+    starts = []
+    monkeypatch.setattr(setup.Operations, "up_desk", lambda _, office: starts.append(office.folder) or [])
+    outer = tmp_path / "outer"
+    source_landmarks(outer)
+    ship._git(outer, "init", "--quiet")
+    notes = outer / "notes"
+    notes.mkdir()
+
+    def invoke(package, cwd, *args):
+        monkeypatch.setattr(install, "__file__", str(package / "install.py"))
+        monkeypatch.setattr(standing, "__file__", str(package / "standing.py"))
+        monkeypatch.chdir(cwd)
+        return cli.main(list(args))
+
+    return outer, notes, starts, invoke
+
+
+def tree_contents(folder):
+    return {path.relative_to(folder): path.read_bytes() if path.is_file() else None
+            for path in folder.rglob("*")}
+
+
+@pytest.mark.parametrize("verb", ["setup", "init"])
+@pytest.mark.parametrize("entry", ["source", "source-from-outer", "packaged"])
+def test_archive_cannot_select_the_enclosing_checkout(project_lookup, tmp_path, capsys, entry, verb):
+    outer, notes, starts, invoke = project_lookup
+    archive = outer / "quarterdeck-archive"
+    package = source_landmarks(archive)
+    cwd = notes if entry == "source-from-outer" else archive
+    if entry == "packaged":
+        package = tmp_path / "prefix" / "lib" / "site-packages" / "quarterdeck"
+    args = (verb, "--accept", "yes", "--start", "no") if verb == "setup" else (verb,)
+    before = tree_contents(tmp_path)
+
+    result = invoke(package, cwd, *args)
+    output = capsys.readouterr()
+
+    assert result == 2, output.out
+    assert output.out == ""
+    assert output.err == (
+        f"qd: Quarterdeck could not find its Git checkout at {archive}. "
+        "Clone Quarterdeck with Git, install it from the clone, then rerun this command there.\n"
+    )
+    assert not starts
+    assert not (archive / "office").exists()
+    assert not (outer / "office").exists()
+    assert tree_contents(tmp_path) == before
+
+
+@pytest.mark.parametrize("entry", ["clone", "linked-worktree", "packaged"])
+def test_setup_and_init_use_the_proved_project(project_lookup, tmp_path, capsys, entry):
+    outer, notes, starts, invoke = project_lookup
+    if entry == "packaged":
+        project = outer
+        package = tmp_path / "prefix" / "lib" / "site-packages" / "quarterdeck"
+    else:
+        project = tmp_path / "source"
+        if entry == "linked-worktree":
+            ship._git(outer, "commit", "--allow-empty", "-m", "Test source")
+            ship._git(outer, "worktree", "add", "--detach", str(project), "HEAD")
+            assert (project / ".git").is_file()
+        package = source_landmarks(project)
+        if entry == "clone":
+            ship._git(project, "init", "--quiet")
+    folder = project / "office"
+    before = tree_contents(tmp_path)
+
+    assert invoke(package, notes, "setup", "--accept", "no") == 0
+    output = capsys.readouterr()
+    assert f"Office proposal (not written): {folder}" in output.out.splitlines()
+    assert output.err == ""
+    assert not starts and tree_contents(tmp_path) == before
+
+    assert invoke(package, notes, "init") == 0
+    output = capsys.readouterr()
+    assert f"office created at {folder} · committed " in output.out
+    assert output.err == ""
+    assert starts == [folder]
+    assert ship._git(folder, "log", "-1", "--format=%s") == "qd init: declare office"
+    assert not (notes / "office").exists()
+    if project != outer:
+        assert not (outer / "office").exists()
 
 
 def test_init_cli_does_not_take_the_inherited_ship_or_default(office_project, monkeypatch, capsys):

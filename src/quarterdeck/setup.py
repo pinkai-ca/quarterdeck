@@ -90,12 +90,22 @@ class Operations:
         try:
             return install.source_repo()
         except ShipError:
-            # A packaged entry has no checkout beside its module. The person's
-            # current checkout still identifies the project before an office exists.
-            for folder in (Path.cwd(), *Path.cwd().parents):
-                if ((folder / ".git").exists() and (folder / "pyproject.toml").is_file()
-                        and (folder / "src/quarterdeck/install.py").is_file()):
-                    return folder.resolve()
+            source = standing.checkout_dir()
+            if source is None:
+                # A packaged entry can use the current checkout, but a source
+                # archive in that path must not borrow an enclosing checkout.
+                cwd = Path.cwd()
+                for folder in (cwd, *cwd.parents):
+                    if not ((folder / "pyproject.toml").is_file() and (folder / "src/quarterdeck/install.py").is_file()):
+                        continue
+                    if (folder / ".git").exists():
+                        return folder.resolve()
+                    if (folder / "standing-orders").is_dir():
+                        source = folder
+                        break
+            if source is not None:
+                raise ShipError(f"Quarterdeck could not find its Git checkout at {source}. "
+                                "Clone Quarterdeck with Git, install it from the clone, then rerun this command there.") from None
             raise ShipError("cannot identify the Quarterdeck project folder; run init or setup from the Quarterdeck checkout") from None
 
 
