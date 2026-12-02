@@ -481,7 +481,6 @@ class Service:
         from . import request_queue
         if self.quick_request_scan is None:
             self.quick_request_scan = request_queue.arrival_paths(self.runtime, kinds=request_queue.QUICK_KINDS)
-            self.quick_request_scan_from = post.now()  # every request filed before this, the scan sees
         deadline = time.monotonic() + QUICK_REQUEST_SECONDS
         try:
             for _ in range(QUICK_REQUEST_OPERATIONS):
@@ -496,8 +495,6 @@ class Service:
                     break
         except StopIteration:
             self.quick_request_scan = None
-            # A refresh filed before this whole scan began and left by it was passed over: refused when next reached.
-            self.refresh_boundary = getattr(self, 'quick_request_scan_from', None)
         except Exception as error:
             self.quick_request_scan = None
             self.quick_request_retry = None
@@ -1580,8 +1577,11 @@ class Service:
                     if kinds is not None and data.get('kind') not in kinds:
                         continue
                     if (kinds is not None and data.get('kind') == 'refresh'
-                            and request_queue.earlier_waiting(self.runtime, path, data)):
-                        continue  # the full step keeps this seat's requests in their arrival order
+                            and (ahead := request_queue.earlier_waiting(self.runtime, path, data))):
+                        # This pause saw it and left it: refused when next reached (handoff_refresh.act), never
+                        # applied later. The full step keeps this seat's requests in their arrival order.
+                        self.__dict__.setdefault('refresh_passed_over', {}).setdefault(path.name, ahead)
+                        continue
                     try:
                         continuation = request_queue.control_continuation(path, data, meta)
                     except (OSError, ValueError, TypeError, ShipError):

@@ -135,7 +135,7 @@ def test_each_kept_check_refuses_and_ends_nothing(ship, tmux, monkeypatch, kept)
     words = {'turn open': 'turn is open', 'turn after the report': 'stale', 'turn untimed': 'stale', 'input after the handoff': 'stale',
              'no record turns': 'turn is open', 'screen working': 'screen', 'delivery unconfirmed': 'delivery',
              'write bound': 'write bound', 'relaunch pending': 'relaunch of it is pending',
-             'request it filed': 'request it filed', 'late': 'within 90s', 'ahead': 'within 90s',
+             'request it filed': 'request it filed', 'late': 'within 90 s', 'ahead': 'within 90 s',
              'newer self-order': 'newest open order', 'typed': 'delivery', 'uncertain': 'delivery',
              'wrong subject': 'subject',
              'request closed': 'reports', 'handoff before request': 'not its open handoff', 'two reports': 'reports',

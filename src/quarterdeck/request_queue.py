@@ -517,8 +517,8 @@ def _refresh_row(row):
     if row['claimed'] is True:
         return f'{head}; taken by the service; no result yet'
     if row['claimed'] is False:
-        return (f'{head}; not taken yet; a refresh not taken at the service\'s next pause between duties, or within '
-                '90 s, is refused, never applied later')
+        return (f"{head}; not taken yet; it is taken at the service's next pause between duties and within 90 s, or "
+                'refused and never applied later')
     return f'{head}; whether the service has taken it is not known'
 
 
@@ -837,13 +837,15 @@ def supersede(runtime, path, data):
 
 
 def earlier_waiting(runtime, path, data):
-    """Whether a request for the same seat, filed before this one in arrival order (arrival_paths' own), still waits
-    unsettled. The quick lane then leaves this one to the full step, which keeps their order. A request that cannot be
-    read, or whose time cannot be, counts as earlier: it may be."""
+    """What stands before this request, or None: 'earlier' where a readable request for the same seat, filed before it
+    in arrival order (arrival_paths' own), still waits unsettled; 'unknown' where a request, this one included, or its
+    time cannot be read, since it may be such a one. The quick lane then leaves this one to the full step, which keeps
+    their order."""
     try:
         mine = (datetime.fromisoformat(created(path, metadata(path))), path.stat().st_mtime_ns, path.name)
     except (OSError, ValueError, TypeError, ShipError):
-        return True
+        return 'unknown'
+    found = None
     for other in (runtime / 'requests').glob('*.json'):
         if other == path:
             continue
@@ -858,10 +860,10 @@ def earlier_waiting(runtime, path, data):
         except FileNotFoundError:
             continue  # settled meanwhile
         except (OSError, ValueError, TypeError, ShipError):
-            return True
+            return 'unknown'
         if theirs < mine:
-            return True
-    return False
+            found = 'earlier'
+    return found
 
 
 def enqueue(runtime, kind, data, *, name=None):

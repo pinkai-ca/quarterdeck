@@ -392,9 +392,16 @@ def act(service, data) -> str:
     except (TypeError, ValueError):
         age = None
     if age is None or not 0 <= age <= WAIT_SECONDS:
-        return f'refused: {name}: the service did not take up this refresh within {WAIT_SECONDS:.0f}s; it is never applied later; nothing was ended'
-    boundary = getattr(service, 'refresh_boundary', None)  # where the last whole quick-lane scan began
-    if boundary is not None and datetime.fromisoformat(created) < boundary:
+        return (f'refused: {name}: the service did not take up this refresh within {WAIT_SECONDS:.0f} s; it is never '
+                'applied later; nothing was ended')
+    # A pause between duties that saw this request and left it (service._requests) passed it over, for what stood
+    # before it: request_queue.earlier_waiting's 'earlier' or 'unknown'.
+    path = getattr(service, 'request_path', None)
+    ahead = (service.__dict__.get('refresh_passed_over') or {}).pop(path.name, None) if path is not None else None
+    if ahead == 'earlier':
+        return (f'refused: {name}: an earlier request for it stood before this refresh, so the service did not take it; '
+                'it is never applied later; nothing was ended')
+    if ahead is not None:
         return (f'refused: {name}: the service passed this refresh over at a pause between duties; it is never '
                 'applied later; nothing was ended')
     seat = service.seat(name)

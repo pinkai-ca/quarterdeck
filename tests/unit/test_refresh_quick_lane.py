@@ -14,8 +14,10 @@ from quarterdeck import handoff_refresh, post, request_queue, service, servicect
 BASE = datetime(2032, 4, 5, 6, 7, tzinfo=timezone.utc)
 SEAT = 'synthetic-seat'
 TAKEN = 'refused: synthetic: its act was reached within the window'
-LATE = (f'refused: {SEAT}: the service did not take up this refresh within 90s; it is never applied later; '
+LATE = (f'refused: {SEAT}: the service did not take up this refresh within 90 s; it is never applied later; '
         'nothing was ended')
+EARLIER = (f'refused: {SEAT}: an earlier request for it stood before this refresh, so the service did not take it; it '
+           'is never applied later; nothing was ended')
 PASSED = (f'refused: {SEAT}: the service passed this refresh over at a pause between duties; it is never applied '
           'later; nothing was ended')
 LONG, LONG_SECONDS, SHORT_SECONDS = 'deliveries', 41.0, 0.25  # 41 s: the longest single duty measured on 2 Dec
@@ -131,7 +133,7 @@ def test_behind_an_earlier_request_for_its_seat_a_refresh_waits_then_is_refused_
     assert not svc.answered and refresh.exists(), 'the quick lane does not overtake the earlier request'
     svc.requests()  # the full step keeps their order: the earlier one first
     assert [kind for kind, _ in svc.answered] == ['stop', 'refresh']
-    assert outcome(stop) == 'answered stop' and outcome(refresh) == PASSED
+    assert outcome(stop) == 'answered stop' and outcome(refresh) == EARLIER
 
 
 def test_a_refresh_passed_over_at_a_pause_is_refused_at_the_next(world):
@@ -145,15 +147,33 @@ def test_a_refresh_passed_over_at_a_pause_is_refused_at_the_next(world):
     clock.now += 1
     svc.drain_requests()
     assert [kind for kind, _ in svc.answered] == ['refresh']
+    assert outcome(refresh) == EARLIER
+
+
+def test_behind_an_unreadable_request_a_refresh_is_passed_over_in_those_words(world):
+    svc, clock = world
+    unreadable = svc.runtime / 'requests' / 'synthetic-unreadable.json'
+    refresh = arrive(svc, clock)
+    unreadable.write_text('not a request\n')  # its seat and time cannot be read: it may be an earlier request for it
+    clock.now += 0.1
+    svc.drain_requests()
+    assert not svc.answered and refresh.exists()
+    unreadable.unlink()  # settled elsewhere, as the full step settles an unreadable request
+    svc.drain_requests()
+    assert [kind for kind, _ in svc.answered] == ['refresh']
     assert outcome(refresh) == PASSED
 
 
-def test_a_scan_begun_before_its_filing_does_not_pass_it_over(world):
+def test_a_refresh_no_pause_saw_is_never_refused_as_passed_over(world):
+    """A request's time is its file's, written before the file appears by its rename: a whole scan may begin after
+    that time and still not see it. Only a pause that saw it and left it passes it over."""
     svc, clock = world
     file_request(svc, clock, 'submit', 'synthetic-submit')
-    svc.drain_requests()  # a whole scan that began before the refresh was filed
     clock.now += 1
-    refresh = arrive(svc, clock)
+    svc.drain_requests()  # a whole scan, begun after the refresh's own time, that never saw it
+    refresh = file_request(svc, clock, 'refresh', 'synthetic-refresh', order='ord-synthetic', why='compactions')
+    at = int((BASE + timedelta(seconds=0.5)).timestamp() * 1e9)
+    os.utime(refresh, ns=(at, at))  # dated before that scan began
     svc.drain_requests()
     assert outcome(refresh) == TAKEN
 
