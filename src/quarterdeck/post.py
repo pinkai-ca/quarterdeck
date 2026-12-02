@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import os
 import secrets
+import shlex
 import stat
 import threading
 import time
@@ -418,8 +419,14 @@ class Store:
                 left = None if deadline is None else max(0.0, deadline - time.monotonic())
                 held.enter_context(admission(runtime, name, wait=left))
             from . import compaction
-            compaction.protect_closure(runtime, viewed)
-            compaction.admitting(runtime, viewed)
+            try:
+                compaction.protect_closure(runtime, viewed)
+                compaction.admitting(runtime, viewed)
+            except ShipError as error:
+                # Only this fixed producer reason is safe to show in a hold.
+                if error.args == (DROP_ADMISSION_REASON,):
+                    raise _AdmissionRefused(DROP_ADMISSION_REASON) from None
+                raise
             return publish()
 
     def _write(self, message: Message) -> Path:
@@ -801,6 +808,9 @@ DROP_STALLED_REASON = "drop filing window made no progress"
 DROP_BACKLOG_ROUNDS = 3
 DROP_MAX_BYTES = 1024 * 1024
 DROP_SIZE_REASON = "drop exceeds size limit"
+DROP_ADMISSION_REASON = "the reserved handoff stays open for the successor; cancel readiness first"
+DROP_FILING_IO_REASON = "drop filing failed: I/O error"
+DROP_FILING_FAILED_REASON = "drop filing failed"
 # A seat's publish writes its drop whole into a temporary beside the name (post_dir.temporary_name) and renames it in.
 # The temporary holds at most DROP_MAX_BYTES, written in one loop with no storage sync and no lock to wait for, so it
 # lives for milliseconds, seconds on a machine stalled under load or swap. A pass that lists it meanwhile skips it. One
@@ -814,6 +824,9 @@ DROP_HOLD_REASONS = (
     "not a message",
     "drop folder is not a directory",
     "drop unreadable",
+    DROP_ADMISSION_REASON,
+    DROP_FILING_IO_REASON,
+    DROP_FILING_FAILED_REASON,
     # a staged group intent's own reasons, one for each way it is held (group_post.INTENT_REASONS)
     "group intent unreadable",
     "group intent malformed",
@@ -836,6 +849,10 @@ DROP_HOLD_REASONS = (
     DROP_TEMPORARY_REASON,
     ID_SPACE_REASON,
 )
+
+
+class _AdmissionRefused(ShipError):
+    """The admission refusal identified by the fixed store wording."""
 
 
 class IdSpaceExhausted(ShipError):
@@ -1079,7 +1096,7 @@ def _hold_name(folder: str, reason: str) -> str:
     return hashlib.sha256(f"{folder}\n{reason}".encode()).hexdigest()[:16]
 
 
-def drop_alarms(runtime: Path) -> list[str]:
+def drop_alarms(runtime: Path, *, seats: Collection[str] = ()) -> list[str]:
     """Status-line lines for drops the service refused. Each names the folder."""
     folder = _hold_dir(runtime)
     try:
@@ -1106,7 +1123,20 @@ def drop_alarms(runtime: Path) -> list[str]:
                     if rounds >= DROP_BACKLOG_ROUNDS:
                         lines.append(f"post drop waiting: {data['folder']}: {data['reason']}")
                     continue
-                lines.append(f"post drop held: {data['folder']}: {data['reason']}")
+                drop, reason = data["folder"], data["reason"]
+                if reason == DROP_ADMISSION_REASON:
+                    from .fleet_post import component
+                    root, _, seat = drop.partition("/")
+                    if (type(data["format"]) is not int or root != "drop" or seat not in seats
+                            or not component(seat) or seat.startswith("-")
+                            or name != f"{_hold_name(drop, reason)}.json"):
+                        lines.append("post drop held: drop-holds")
+                        continue
+                    reason = (
+                        "it would close the handoff reserved for the seat's fresh start; "
+                        f"filed by itself after that start, or after qd fresh-ready {shlex.quote(seat)} --cancel"
+                    )
+                lines.append(f"post drop held: {drop}: {reason}")
                 continue
         except FileNotFoundError:
             if post_dir.gone(folder / name):
@@ -1189,8 +1219,9 @@ def _same_stored(store: Store, message: Message, text: str) -> str | None:
         return None
     if not stat.S_ISREG(found):
         return "differs"
-    existing = _read_regular(path)
-    if existing is None:
+    try:
+        existing = post_dir.read_text(path)
+    except UnicodeDecodeError:
         return "differs"
     return "same" if existing == text else "differs"
 
@@ -1405,28 +1436,33 @@ def _drop_steps(store: Store, ship=None, *, seats: frozenset[str] | None = None,
             if intent is not None:
                 continue  # the group pass owns this root, even beyond the bounded window
             try:
-                text = _read_regular(path, limit=DROP_MAX_BYTES)
+                text = post_dir.read_text(path, limit=DROP_MAX_BYTES)
             except post_dir.ReadLimit:
                 hold(folder, DROP_SIZE_REASON)
                 continue
             except UnicodeDecodeError:
                 hold(folder, "not a message")
                 continue
-            if text is None:
-                if post_dir.gone(path):
-                    continue
+            except post_dir.NotRegular:
                 hold(folder, "not a regular file")
+                continue
+            except FileNotFoundError:
+                if not post_dir.gone(path):
+                    hold(folder, "drop unreadable")
+                continue
+            except (OSError, ShipError):
+                hold(folder, "drop unreadable")
                 continue
             try:
                 message = Message.from_json(text)
-            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            except (ValueError, KeyError, TypeError, AttributeError):
                 hold(folder, "not a message")
                 continue
             if message.id != path.stem or "/" in message.id:
                 hold(folder, "not a message")
                 continue
             named = id_sender(message.id)
-            if named is None or message.id[:3] != message.kind[:3]:
+            if named is None or not isinstance(message.kind, str) or message.id[:3] != message.kind[:3]:
                 hold(folder, "not a message")  # the id does not name its sender in today's form
                 continue
             if named != message.sender or message.sender not in _drop_senders(runtime, name):
@@ -1434,8 +1470,11 @@ def _drop_steps(store: Store, ship=None, *, seats: frozenset[str] | None = None,
                 continue
             try:
                 stored = _same_stored(store, message, text)
-            except (OSError, ShipError):
-                hold(folder, "drop unreadable")
+            except OSError:
+                hold(folder, DROP_FILING_IO_REASON)
+                continue
+            except (ShipError, ValueError, TypeError):
+                hold(folder, DROP_FILING_FAILED_REASON)
                 continue
             if stored == "same":
                 _remove_drop(path)
@@ -1454,8 +1493,14 @@ def _drop_steps(store: Store, ship=None, *, seats: frozenset[str] | None = None,
             except ship_locks.Busy:
                 waiting |= involved or set()  # nothing was filed: the drop, and the later ones it holds back, wait
                 continue
-            except (OSError, ShipError, ValueError, TypeError):
-                hold(folder, "not a message")
+            except _AdmissionRefused:
+                hold(folder, DROP_ADMISSION_REASON)
+                continue
+            except OSError:
+                hold(folder, DROP_FILING_IO_REASON)
+                continue
+            except (ShipError, ValueError, TypeError):
+                hold(folder, DROP_FILING_FAILED_REASON)
                 continue
             _remove_drop(path)
         full = len(files) == DROP_MAX_FILES

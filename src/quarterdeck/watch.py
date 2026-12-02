@@ -1304,7 +1304,7 @@ def _post_fields(ship, store, attempts, post_held, records, latest, waiting, rea
         relaunches=relaunch_intent.status(ship, resolved) + resting_failover.status(ship, resolved),
         post_held=list(post_held),
         group_held=group_post.holds(ship.runtime),
-        drop_held=post.drop_alarms(ship.runtime),
+        drop_held=post.drop_alarms(ship.runtime, seats=ship.seats),
         structure_waiting=structure_outcome.waits(ship, reading.readable),
     )
 
