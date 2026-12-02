@@ -179,6 +179,11 @@ def test_a_retirement_marks_its_own_attempt_when_a_later_start_was_cut_short(sea
     nothing holds afterwards."""
     seat.up(resume=False)
     wait_for(lambda: seat.is_working() is False)
+    if how == 'restart':  # one turn, so its conversation can be resumed
+        tmux.paste(seat.pane().id, 'work')
+        tmux.keys(seat.pane().id, 'Enter')
+        wait_for(lambda: seat.is_working() is True)
+        wait_for(lambda: seat.is_working() is False, 20)
     first = sa.latest(seat.trusted)
     # B: a start cut short after its attempt and before its window: its folder and 'latest', undecided, no window.
     sa.begin(seat.trusted, 'worker-1', server=None, copy=None, command=b'[]')
