@@ -200,5 +200,6 @@ def test_a_retirement_marks_its_own_attempt_when_a_later_start_was_cut_short(sea
         again.restart()
         wait_for(lambda: len(live_panes(tmux)) == 1, 10)
         assert seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).launched() is not None
-    assert later.decision()['word'] == sa.CANCEL
+    assert (not later.path.exists()) if how == 'restart' else later.decision()['word'] == sa.CANCEL, \
+        'cancelled; after the restart\'s own go, pruned'
     assert sa.settle(seat.trusted) == [], 'no hold afterwards'
