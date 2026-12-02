@@ -792,7 +792,8 @@ def request(runtime: Path, kind: str, **data) -> str:
     path = request_queue.enqueue(runtime, kind, data, name=name)
     folder, name = path.parent, path.stem
     answer = folder / f"{name}.done"
-    deadline = time.monotonic() + ANSWER_SECONDS
+    from .handoff_refresh import ASKER_SECONDS  # a refresh's window and its act: longer than any other answer
+    deadline = time.monotonic() + (ASKER_SECONDS if kind == 'refresh' else ANSWER_SECONDS)
     while time.monotonic() < deadline:
         if (proof := _answered(answer, path, name, final=False)) is not None:
             return proof

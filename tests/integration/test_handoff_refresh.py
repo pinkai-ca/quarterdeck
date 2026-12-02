@@ -67,7 +67,7 @@ class Case:
         self.pid = self.seat.launched().pid
 
     def act(self, *, late=False, ahead=False):
-        asked = post.now() - timedelta(seconds=30 if late else -30 if ahead else 0)
+        asked = post.now() - timedelta(seconds=handoff_refresh.WAIT_SECONDS + 30 if late else -30 if ahead else 0)
         self.service.request_metadata = {'created_at': asked.isoformat()}
         return handoff_refresh.act(self.service, {'seat': self.name, 'order': self.order.id, 'why': self.why})
 
@@ -135,7 +135,7 @@ def test_each_kept_check_refuses_and_ends_nothing(ship, tmux, monkeypatch, kept)
     words = {'turn open': 'turn is open', 'turn after the report': 'stale', 'turn untimed': 'stale', 'input after the handoff': 'stale',
              'no record turns': 'turn is open', 'screen working': 'screen', 'delivery unconfirmed': 'delivery',
              'write bound': 'write bound', 'relaunch pending': 'relaunch of it is pending',
-             'request it filed': 'request it filed', 'late': 'within 8s', 'ahead': 'within 8s',
+             'request it filed': 'request it filed', 'late': 'within 90s', 'ahead': 'within 90s',
              'newer self-order': 'newest open order', 'typed': 'delivery', 'uncertain': 'delivery',
              'wrong subject': 'subject',
              'request closed': 'reports', 'handoff before request': 'not its open handoff', 'two reports': 'reports',

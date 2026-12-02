@@ -20,11 +20,11 @@ from .ship import ShipError
 
 
 SEAT_KINDS = frozenset({'relaunch', 'control', 'select', 'stop', 'submit', 'press', 'type', 'set-aside', 'refresh'})
-# A refresh is never applied after its 8 s and its row offers no cancel: no command cancels it, by any way.
+# A refresh is never applied after its window and its row offers no cancel: no command cancels it, by any way.
 UNCANCELLABLE = frozenset({'refresh'})
 SUPERSEDING_KINDS = frozenset({'relaunch', 'select'})
-# Taken between duties as well as by the full step. A refresh is among them: it is refused unless taken within its
-# window (handoff_refresh.WAIT_SECONDS), and the full step comes round only once a pass.
+# Taken between duties as well as by the full step. A refresh is among them: it is refused unless taken at the first
+# pause between duties after its filing (handoff_refresh), and the full step comes round only once a pass.
 QUICK_KINDS = frozenset({'submit', 'resend', 'refresh'})
 NOTICE_RECEIPTS = 'request-notices.json'  # canonical trusted file; service alone writes it
 RESTART_SETTLEMENT = 'settled without applying: the service that claimed it restarted'
@@ -517,7 +517,8 @@ def _refresh_row(row):
     if row['claimed'] is True:
         return f'{head}; taken by the service; no result yet'
     if row['claimed'] is False:
-        return f'{head}; not taken yet; a refresh not taken within 8 s is refused, never applied later'
+        return (f'{head}; not taken yet; a refresh not taken at the service\'s next pause between duties, or within '
+                '90 s, is refused, never applied later')
     return f'{head}; whether the service has taken it is not known'
 
 

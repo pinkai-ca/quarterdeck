@@ -291,7 +291,8 @@ def rows(ship, claimed):
 
 
 @pytest.mark.parametrize('claimed, words', [
-    (False, 'not taken yet; a refresh not taken within 8 s is refused, never applied later'),
+    (False, "not taken yet; a refresh not taken at the service's next pause between duties, or within 90 s, is "
+            'refused, never applied later'),
     (True, 'taken by the service; no result yet'),
     (None, 'whether the service has taken it is not known')])
 def test_a_refresh_request_row_says_its_true_state_and_no_command(ship, claimed, words):

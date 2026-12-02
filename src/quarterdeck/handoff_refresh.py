@@ -20,9 +20,14 @@ from . import post, post_dir
 from .ship import ShipError
 
 SUBJECT = 'Prepare your handoff for a fresh start'
-WAIT_SECONDS = 8.0  # a request the service takes up later than this is refused, never applied
+# A refresh is taken at the service's first pause between duties after it is filed (the quick lane), or refused: one
+# that a pause passed over is never applied later. WAIT_SECONDS caps it whatever the pauses: a hung pass applies none
+# late. 90 s: on 1-2 Dec 2026 no pause came later than that after any moment of a pass (the longest work between two,
+# status work, ran 63 s). Its asker waits for the act too, ASKER_SECONDS in all.
+WAIT_SECONDS = 90.0
 REASONS = {'compactions': 'reason given: two or more compactions', 'plan-spent': 'reason given: its plan is spent'}
 POST_LIMIT = 30.0  # one deadline from the act's start, its checks' time included, for every post wait before the stop
+ASKER_SECONDS = WAIT_SECONDS + POST_LIMIT  # how long qd refresh waits for its answer; past it the result is unknown
 LOSSES = ('input still waiting in its window (keyboard, phone or a published page), a draft in its box, its own '
           'unfinished background work and its inbox watch, and the thread of the old conversation')
 STATES = ('none open', 'finished')
@@ -388,6 +393,10 @@ def act(service, data) -> str:
         age = None
     if age is None or not 0 <= age <= WAIT_SECONDS:
         return f'refused: {name}: the service did not take up this refresh within {WAIT_SECONDS:.0f}s; it is never applied later; nothing was ended'
+    boundary = getattr(service, 'refresh_boundary', None)  # where the last whole quick-lane scan began
+    if boundary is not None and datetime.fromisoformat(created) < boundary:
+        return (f'refused: {name}: the service passed this refresh over at a pause between duties; it is never '
+                'applied later; nothing was ended')
     seat = service.seat(name)
     store = service.store
     desks = [spec.name for spec in seat.ship.seats.values() if spec.role == 'desk']

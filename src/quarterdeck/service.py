@@ -481,6 +481,7 @@ class Service:
         from . import request_queue
         if self.quick_request_scan is None:
             self.quick_request_scan = request_queue.arrival_paths(self.runtime, kinds=request_queue.QUICK_KINDS)
+            self.quick_request_scan_from = post.now()  # every request filed before this, the scan sees
         deadline = time.monotonic() + QUICK_REQUEST_SECONDS
         try:
             for _ in range(QUICK_REQUEST_OPERATIONS):
@@ -495,6 +496,8 @@ class Service:
                     break
         except StopIteration:
             self.quick_request_scan = None
+            # A refresh filed before this whole scan began and left by it was passed over: refused when next reached.
+            self.refresh_boundary = getattr(self, 'quick_request_scan_from', None)
         except Exception as error:
             self.quick_request_scan = None
             self.quick_request_retry = None
