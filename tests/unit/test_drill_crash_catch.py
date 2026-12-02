@@ -10,11 +10,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from quarterdeck import drill
+from quarterdeck import drill, shutdown
 from quarterdeck.harness.synthetic_control import Rendezvous
 
 
 MARKER = 'drill: the service dies mid-delivery'
+BOX_DRAWING = 'obstructed: starting, the input box is not drawn yet, time'
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)  # the wall time that the catch's own clock begins at
 
 
@@ -25,7 +26,7 @@ def catching(tmp_path, monkeypatch):
     exercise = drill.Drill(SimpleNamespace(runtime=runtime), Mock(), patience=30, settlement_clock=lambda: clock[0])
     order = exercise.store.new('order', 'ship', 'captain', MARKER + '\n$ qd post report --re {this} survived')
     state = SimpleNamespace(phase=None, confirmed=None, payload=None, same_launch=True, alive=True, lease=None, began=START,
-                            pane=SimpleNamespace(pid=7, dead=False))
+                            pane=SimpleNamespace(pid=7, dead=False), earlier_proofs=[])
     captain = SimpleNamespace(name='captain', home=tmp_path / 'home', pane=lambda: state.pane)
     monkeypatch.setattr(drill, 'current_identity', lambda seat: dict(pane='%7', pid=7, launch='synthetic launch'))
     monkeypatch.setattr(drill.service, 'alive', lambda runtime: state.alive)
@@ -33,10 +34,9 @@ def catching(tmp_path, monkeypatch):
     monkeypatch.setattr(drill.post, 'now', lambda: START + timedelta(seconds=clock[0]))
 
     def journals(seat):
-        attempts = exercise.attempts.for_message(order.id)
-        if state.phase is None or not attempts:
-            return [], []
-        return [SimpleNamespace(data={'phase': state.phase, 'attempts': [attempts[0].path.name],
+        if state.phase is None:
+            return state.earlier_proofs, []
+        return [*state.earlier_proofs, SimpleNamespace(data={'phase': state.phase, 'attempts': [state.attempt.path.name],
                                       'at': state.began.isoformat(),
                                       'payload': state.payload or drill.post.delivered_forms(order)[0]},
                                 same_launch=lambda seat: state.same_launch,
@@ -83,7 +83,7 @@ def catching(tmp_path, monkeypatch):
         state.phase = 'submitted'
 
     def pend():  # the door's own confirmation wait ends: submitted once, waiting for the record
-        exercise.attempts.close(exercise.attempts.for_message(order.id)[0], 'pending',
+        exercise.attempts.close(state.attempt, 'pending',
                                 'submitted once; waiting for record confirmation')
     yield SimpleNamespace(exercise=exercise, order=order, captain=captain, gate=gate, events=events,
                           clock=clock, state=state, runtime=runtime, open_attempt=open_attempt,
@@ -118,6 +118,33 @@ def test_no_clock_ends_the_wait_before_the_rendezvous(catching):
     attempt, detail = catch(c)
     assert attempt is not None and detail == 'attempt open'
     assert c.clock[0] == 906
+
+
+def withhold_on_drawing(c, *, before_paste=True):
+    c.open_attempt()
+    attempt = c.state.attempt
+    c.state.earlier_proofs.append(SimpleNamespace(
+        data={'phase': 'cancelled', 'paste_boundary': shutdown.BEFORE_PASTE if before_paste else None,
+              'attempts': [attempt.path.name], 'payload': drill.post.delivered_forms(c.order)[0]},
+        same_launch=lambda _: True))
+    c.exercise.attempts.close(attempt, 'withheld', BOX_DRAWING)
+
+
+def test_the_catch_waits_through_a_pre_paste_withhold_for_the_submitted_attempt(catching):
+    c = catching
+    c.events.at = {5: lambda: withhold_on_drawing(c), 8: c.open_attempt, 9: c.arrive, 10: c.submit}
+    attempt, detail = catch(c)
+    assert attempt is not None, detail
+    assert attempt.path == c.state.attempt.path and detail == 'attempt open'
+    assert c.clock[0] == 10
+
+
+def test_a_withhold_without_pre_paste_evidence_is_not_ignored(catching):
+    c = catching
+    withhold_on_drawing(c, before_paste=False)
+    attempt, detail = catch(c)
+    assert attempt is None and detail == f'its attempt closed withheld: {BOX_DRAWING}'
+    assert c.clock[0] == 0
 
 
 @pytest.mark.parametrize('event, expected', [
