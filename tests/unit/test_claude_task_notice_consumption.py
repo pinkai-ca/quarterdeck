@@ -106,6 +106,11 @@ def assert_hold(record, expected):
     assert all(item.text != NOTICE for item in inputs)
 
 
+def consumption(record):
+    task_queue = claude._Reader(record).task_queue
+    return task_queue, task_queue.ledger.unique(NOTICE)
+
+
 def chained_rows():
     rows = record_rows()
     _, tool, enqueue, remove, result, attachment, reply, end = rows
@@ -142,6 +147,58 @@ def test_absorbed_notice_clears_after_its_linked_turn_ends(saved_record, chain):
     assert_hold(record, True)
     assert 'consumption-launch-unproved' in ' '.join(claude.state(record).queue_holds)
     assert 'consumption-launch-unproved' in ' '.join(claude.inputs(record).diagnostics()['queue_holds'])
+
+
+@pytest.mark.parametrize('difference', ['missing-id', 'invalid-id', 'sidechain', 'other-session'])
+def test_incomplete_prompt_identity_only_breaks_absorption_at_its_own_root(saved_record, difference):
+    record, _ = saved_record
+    rows = record_rows()
+    other_prompt = prompt(5, 'synthetic-other-root', 'synthetic-result', '')
+    if difference == 'missing-id':
+        del other_prompt['promptId']
+    elif difference == 'sidechain':
+        other_prompt['isSidechain'] = True
+    elif difference == 'other-session':
+        other_prompt['sessionId'] = other_prompt['session_id'] = 'other-session'
+    rows.insert(5, other_prompt)
+    write_rows(record, rows)
+
+    task_queue, slot = consumption(record)
+    blocked = difference in ('missing-id', 'invalid-id')
+    assert (slot.opened, task_queue.ledger.proved(slot), claude.state(record).queue_error,
+            bool(claude.inputs(record).diagnostics().get('queue_holds'))) == (
+                int(not blocked), not blocked, HELD if blocked else None, blocked)
+
+
+def test_saved_launch_covers_ancestor_without_its_own_hold(saved_record):
+    record, trusted = saved_record
+    rows = chained_rows()
+    # The first enqueue precedes the first versioned row. Both enqueues are
+    # tracked by the ledger, but only the later one enters the task notice queue.
+    for row in rows[:2]:
+        del row['version']
+    write_rows(record, rows)
+
+    task_queue, slot = consumption(record)
+    assert slot.through is not None and task_queue.ledger.proved(slot)
+    assert {hold.slot for hold in task_queue.holds.values()} == {slot}
+    assert not task_queue.provisional_owners
+    assert_hold(record, False)
+
+    # The new launch starts strictly between the ancestor and final enqueues.
+    record_bytes = record.read_bytes()
+    save_launch(record, trusted, 0, 2.875)
+    assert record.read_bytes() == record_bytes
+    state = claude.state(record)
+    inputs = claude.inputs(record)
+    assert (state.queue_error, getattr(state, 'queue_holds', ()), inputs.diagnostics().get('queue_holds')) == (
+        HELD, ('task queue: consumption-launch-unproved',), ['task queue: consumption-launch-unproved'])
+    assert state == claude._Reader(record).state()
+
+    # A launch after the entire proof leaves all its evidence in one window.
+    save_launch(record, trusted, 0, 9)
+    assert record.read_bytes() == record_bytes
+    assert_hold(record, False)
 
 
 @pytest.mark.parametrize('difference', [

@@ -297,15 +297,22 @@ def launch_window_held(spans, scope):
 
 
 def launch_window_owns(span, scope):
-    """The whole span, from its Monitor's call to its last row, lies within one window of the joined history."""
+    """The whole proof, including any ancestor attachments, lies within one window of the joined history."""
     if scope is None:
         return False
+    first, last = span.first, span.last
+    if isinstance(span, QueueSlot):
+        ancestor = span.through
+        while ancestor is not None:
+            first = min(first, ancestor.first)
+            last = max(last, ancestor.last)
+            ancestor = ancestor.through
     starts = [at for at, _ in scope[1]]
-    earlier = [index for index, at in enumerate(starts) if at <= span.first]
-    if not earlier or span.last < span.first:
+    earlier = [index for index, at in enumerate(starts) if at <= first]
+    if not earlier or last < first:
         return False
     following = earlier[-1] + 1
-    return following == len(starts) or span.last < starts[following]
+    return following == len(starts) or last < starts[following]
 
 
 def dated_row(at, row):
@@ -513,17 +520,21 @@ class QueueLedger:
             self.following, self.open_turn = [], None
             self.attachments.clear()
             return
-        if kind == 'system' and row.get('subtype') == 'turn_duration':
+        tool_result = root_tool_result(row)
+        new_prompt = kind == 'user' and tool_result is None
+        duration = kind == 'system' and row.get('subtype') == 'turn_duration'
+        if new_prompt or duration:
+            # A root prompt closes the old turn even if it cannot identify a new one.
             self.open_turn = None
             self.attachments.clear()
         for slot in list(self.following):
-            if slot.position == 'removed' and kind == 'user' and root_tool_result(row) is None:
+            if slot.position == 'removed' and new_prompt:
                 slot.crossed = True  # a new prompt's duration cannot end the absorbing turn
                 self.following.remove(slot)
                 continue
             if parent not in slot.chain:
                 continue
-            if kind == 'system' and row.get('subtype') == 'turn_duration':
+            if duration:
                 if (dated and type(row.get('durationMs')) is int and row['durationMs'] > 0
                         and at >= max(slot.opened_at, slot.moved_at)):
                     slot.last = at
@@ -538,17 +549,15 @@ class QueueLedger:
             self.calls[uuid] = {block.get('id') for block in content or () if isinstance(block, dict)
                                 and block.get('type') == 'tool_use'} if isinstance(content, list) else set()
         if kind == 'user' and native_task_id(uuid):
-            result = root_tool_result(row)
             prompt = row.get('promptId')
-            if result is not None:
-                call = result.get('tool_use_id')
+            if tool_result is not None:
+                call = tool_result.get('tool_use_id')
                 exact = (uuid not in self.results and native_task_id(prompt) and native_task_id(call)
                          and parent == row.get('sourceToolAssistantUUID') and call in self.calls.get(parent, ()))
                 self.results[uuid] = (self.count, prompt) if exact else None
             elif native_task_id(prompt):
                 self.prompts[prompt] += 1
                 self.open_turn = prompt
-                self.attachments.clear()
                 text = recorded_task_notice_text(row)
                 text = text if text is not None else recorded_task_notice_text(row, task_only=True)
                 for slot in self.by_text.get(text, ()) if text is not None and dated else ():
