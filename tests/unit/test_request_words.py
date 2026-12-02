@@ -202,7 +202,8 @@ def test_cancel_after_a_time_out_keeps_its_own_words_and_leaves_no_promise(clien
     assert not list((client.runtime / 'requests').glob('*.json'))
     answer = only(client.runtime, '.done')
     assert 'never applied by this request' in answer.read_text()  # its own durable outcome, unchanged
-    plain(words)
+    if kind != 'refresh':  # a refresh request's row says, in its own words, that it is refused if not taken in 8 s
+        plain(words)
 
 
 @pytest.mark.parametrize('kind', KINDS)
