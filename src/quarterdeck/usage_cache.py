@@ -18,6 +18,7 @@ from .harness.claude_sign_in import ExpiredAccess
 from .quota import ACCESS_LOGIN_NEEDED, ACCESS_TOKEN_MISSING, ACCESS_WAITING_FOR_RENEWAL, reset_text
 
 MAX_AGE = 3600  # the service's availability freshness bound
+LAST_KNOWN = "LAST KNOWN"
 MISSING = "window missing from latest usage read"
 ABSENT_SPENT = "provider reports no such window in its latest complete reading; the spent reading stands until its reset"
 READ_SKIPPED = "usage read skipped: "
@@ -116,6 +117,10 @@ class Reading:
         scope = f"{self.group} / " if self.group and self.group not in self.window else ""
         return f"{self.pool} {scope}{self.window}"
 
+    @property
+    def used_text(self) -> str:
+        return f"{self.used:.0%} used"
+
     def describe(self, now: datetime | None = None, *, inspect_command: str | None = "qd ledger") -> str:
         now = now or datetime.now(timezone.utc)
         label = self.label
@@ -127,8 +132,8 @@ class Reading:
         reading = f"read {self.read_at} ({age}m ago)"
         if skipped_access_read(self.error) and parse(self.resets_at) <= now:
             return f"{label} usage unknown · {reason} · {reset_text(self.resets_at)} · last {reading}{next_step}"
-        value = f"{self.used:.0%} used" + (f" ({self.bucket_name})" if self.bucket_name else "")
-        stale = f" · LAST KNOWN · {reason}" if reason else ""
+        value = self.used_text + (f" ({self.bucket_name})" if self.bucket_name else "")
+        stale = f" · {LAST_KNOWN} · {reason}" if reason else ""
         warning = " · provider warns it is near its limit" if self.warning else ""
         return f"{label} {value}{warning}{stale} · {reset_text(self.resets_at)} · {reading}{next_step}"
 

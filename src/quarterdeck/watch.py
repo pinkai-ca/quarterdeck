@@ -30,7 +30,7 @@ from .seat import SEAT_HOLDS, LaunchUnreadable, Seat, SelectionChanging, Unresol
 from .ship import Ship, ShipError
 from .servicectl import STALE_SECONDS
 from .tmux import Pane, Tmux, TmuxError
-from .usage_cache import MISSING, parse, skipped_access_read
+from .usage_cache import LAST_KNOWN, MAX_AGE, MISSING, parse, skipped_access_read
 
 STALL_SECONDS = 600
 DISK_WARN = 0.90
@@ -794,10 +794,14 @@ def headline_readings(ship: Ship, *, pools: set[str] | None = None) -> list[dict
                 for key in [key for key in missing if key[1] is None and (key[0], key[2]) in absent]:
                     del missing[key]
                 for pool, at, error in book.db.execute("SELECT pool,at,error FROM usage_reads"):
+                    if pool not in selected:
+                        continue
+                    reason = f"usage unknown: {error}" if error else "headline window missing from usage read"
+                    if error is None and selected[pool].usage_from_records is not None:
+                        reason = stale_usage_reason(pool_rows[pool], parse(at), now) or reason
                     for key, item in missing.items():
                         if key[0] == pool:
-                            item.update(attempted_at=at, error=error,
-                                        reason=f"usage unknown: {error}" if error else "headline window missing from usage read")
+                            item.update(attempted_at=at, error=error, reason=reason)
                 for key, item in missing.items():
                     pool = key[0]
                     reader = selected[pool]
@@ -821,6 +825,24 @@ def headline_readings(ship: Ship, *, pools: set[str] | None = None) -> list[dict
                 return [{"pool": None, "reading": None, "reason": SCHEMA_BEHIND}]
     return [row for key, item in missing.items() for row in skipped.get(key[0], [found.get(key, item)])] + [
         item for key, item in found.items() if key not in missing and key[0] not in skipped]
+
+
+def stale_usage_reason(rows, attempted_at: datetime | None, now: datetime) -> str | None:
+    """Describe a successful re-read whose newest retained observation is still old."""
+    if attempted_at is None:
+        return None
+    observed = [(at, row) for row in rows if row.error is None and parse(row.attempted_at) == attempted_at
+                and (at := parse(row.read_at)) is not None and at <= attempted_at]
+    latest = max((at for at, _ in observed), default=None)
+    if latest is None or (now - latest).total_seconds() < MAX_AGE:
+        return None
+    reason = "latest usage reading is older than one hour; current use unknown"
+    figures = [row for at, row in observed if at == latest and row.complete]
+    if len(figures) == 1:
+        figure, = figures
+        # The retained figure may be for a different window than the missing headline.
+        reason += f" ({figure.window} {figure.used_text} · {LAST_KNOWN})"
+    return reason
 
 
 def reported_without(rows, key: tuple, fallback: tuple | None):

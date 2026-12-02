@@ -242,14 +242,50 @@ def test_a_failed_read_after_an_absence_makes_the_window_unknown_again(tmp_path,
     assert 'one 5h usage unknown' in text
 
 
-def test_a_receipt_older_than_an_hour_proves_nothing_now(tmp_path, monkeypatch):
+@pytest.mark.parametrize('reread', [False, True])
+def test_a_receipt_older_than_an_hour_proves_nothing_now(tmp_path, monkeypatch, reread):
     the_ship = ship(tmp_path)
+    now = AT + timedelta(hours=2)
     with book_at(tmp_path) as book:
-        book.record_usage('one', snap(primary=slot(), secondary=None), attempted_at=AT)
+        usage = snap(primary=slot(), secondary=None)
+        book.record_usage('one', usage, attempted_at=AT)
         assert book.usage.absent(AT + timedelta(minutes=59)) == {('one', '5h')}
         assert book.usage.absent(AT + timedelta(minutes=60)) == set()
-    monkeypatch.setattr(post, 'now', lambda: AT + timedelta(hours=2))
-    assert 'one 5h headline window missing' in '\n'.join(watch.render_headlines(watch.headline_readings(the_ship)))
+        if reread:
+            book.record_usage('one', usage, attempted_at=now)
+            assert book.usage.absent(now) == set()
+        weekly = row(book, '7d').describe(now)
+    monkeypatch.setattr(post, 'now', lambda: now)
+    assert watch.ledger_usage(the_ship) == [
+        'one 5h latest usage reading is older than one hour; current use unknown (7d 42% used · LAST KNOWN)',
+        weekly,
+    ]
+
+
+def test_stale_observation_without_a_retained_figure_still_names_its_age(tmp_path, monkeypatch):
+    the_ship = ship(tmp_path)
+    now = AT + timedelta(hours=2)
+    with book_at(tmp_path) as book:
+        book.record_usage('one', snap(primary=slot(), secondary=None), attempted_at=AT)
+        book.db.execute("UPDATE pools SET used=NULL WHERE pool='one' AND window='7d'")
+        book.db.commit()
+        weekly = row(book, '7d').describe(now)
+    monkeypatch.setattr(post, 'now', lambda: now)
+    assert watch.ledger_usage(the_ship) == [
+        'one 5h latest usage reading is older than one hour; current use unknown',
+        weekly,
+    ]
+
+
+def test_a_current_successful_read_really_missing_a_window_keeps_the_existing_reason(tmp_path, monkeypatch):
+    the_ship = ship(tmp_path)
+    now = AT + timedelta(minutes=5)
+    with book_at(tmp_path) as book:
+        # A complete 7d measurement with no proof that 5h is explicitly absent.
+        book.record_usage('one', Usage((Window('7d', .42, WEEK, bucket='codex'),), AT), attempted_at=AT)
+        weekly = row(book, '7d').describe(now)
+    monkeypatch.setattr(post, 'now', lambda: now)
+    assert watch.ledger_usage(the_ship) == ['one 5h headline window missing from usage read', weekly]
 
 
 def test_a_book_an_older_writer_kept_reads_without_the_receipt_table(tmp_path, monkeypatch):
