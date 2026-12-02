@@ -1241,12 +1241,31 @@ class Seat:
 
         seconds = 0 if automatic else lifecycle.WAIT_SECONDS if wait else lifecycle.explicit_wait()
         with lifecycle.claim(self.ship.runtime, self.name, wait=seconds):
+            self._settle_under_claim()
             if resting_clear:
                 resting_failover.require_clear(self)
             if not automatic:
                 from . import compaction
                 compaction.disarm(self, adopt_successor=True)
             yield
+
+    def _settle_under_claim(self) -> None:
+        """Every start runs under this claim for its whole _up, and the claim is one lock no second holder shares; so
+        once it is held, a start not decided is one that was cut short, and is settled before any act of the seat
+        reads its launch (restart, fresh, a pool move, a down, the service's own). Its holds are not raised here: each
+        act reads them where it must (G2, G3, G5)."""
+        from . import start_attempt
+        self._start_cancelled = False
+        try:
+            newest = start_attempt.latest(self.trusted)
+            if newest is not None and newest.id in _IN_HAND:
+                return  # this process's own start, in hand
+            undecided = newest is not None and newest.decision() is None
+            start_attempt.settle(self.trusted)
+            self._start_cancelled = undecided and newest.decision()['word'] == start_attempt.CANCEL  # G4, for down
+            self._drop_cancelled_launch()
+        except (OSError, start_attempt.Damaged, LaunchUnreadable):
+            pass  # unreadable: the act's own reading holds, in its words
 
     def up(self, resume: bool = True, *, pool: str | None = None) -> str:
         """Bring the seat up. A seat with declared choices, being down, launches on ``launch_choice``, or on
@@ -2084,7 +2103,7 @@ class Seat:
             from . import seat_migration
             if (lifted := seat_migration.close_unconfirmed(self.ship, self.name, self.tmux)) is not None:
                 return lifted  # a person's down on a seat its files move held: its own window alone
-            cancelled = self._cancel_undecided_start()
+            cancelled = self._cancel_undecided_start() or getattr(self, '_start_cancelled', False)
             proof = self._down()
             from . import start_attempt
             return (f'{self.name}: {start_attempt.CANCELLED}\n{proof}' if cancelled
