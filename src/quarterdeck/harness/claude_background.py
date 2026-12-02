@@ -506,6 +506,10 @@ class QueueLedger:
         if kind == 'system' and row.get('subtype') == 'turn_duration':
             self.open_turn = None
         for slot in list(self.following):
+            if slot.position == 'removed' and kind == 'user' and root_tool_result(row) is None:
+                slot.crossed = True  # a new prompt's duration cannot end the absorbing turn
+                self.following.remove(slot)
+                continue
             if parent not in slot.chain:
                 continue
             if kind == 'system' and row.get('subtype') == 'turn_duration':
@@ -544,13 +548,25 @@ class QueueLedger:
             if (isinstance(attachment, dict) and attachment.get('type') == 'queued_command'
                     and isinstance(attachment.get('prompt'), str)):
                 for slot in self.by_text.get(attachment['prompt'], ()):
-                    if (slot.position == 'removed' and at >= slot.moved_at
-                            and slot.removal == (attachment.get('source_uuid'), attachment.get('delivery_id'))):
+                    if (slot.position == 'removed'
+                            and slot.removal == (attachment.get('source_uuid'), attachment.get('delivery_id'))
+                            and (at >= slot.moved_at or self._recorded_attachment(slot, row, at))):
                         if (result is not None and result[0] > slot.index and result[1] == slot.turn
                                 and self.prompts[slot.turn] == 1):
                             self._open(slot, uuid, at)
                         else:
                             slot.crossed = True  # bound to another turn's or an inexact result
+
+    def _recorded_attachment(self, slot, row, at):
+        """The native Bash attachment is written after removal and retains the enqueue's timestamp."""
+        slug = row.get('slug')
+        return (at == slot.at == when(row['attachment'].get('timestamp'))
+                and (notice := linked_notice(slot.text)) is not None and notice.kind == 'bash'
+                and native_task_id(notice.task) and native_task_id(notice.call)
+                and BashAbsorption.root(row, self.session)
+                and row.keys() in (ABSORBED_ATTACHMENT_KEYS, ABSORBED_ATTACHMENT_KEYS | {'slug'})
+                and ('slug' not in row or isinstance(slug, str) and bool(slug))
+                and row['uuid'] != row['parentUuid'] and absorbed_attachment(row, slot.text, slot.removal))
 
     def _open(self, slot, uuid, at):
         slot.opened += 1
@@ -584,15 +600,15 @@ class QueueLedger:
                      and slot.position == 'queued')
             slot.position, slot.moved_at = ('dequeued', at) if exact else ('uncertain', None)
         elif operation in ('dequeue', 'remove') and isinstance(text, str):
-            match = next((index for index, slot in enumerate(self.queue) if slot.text == text), None)
-            if match is None:
-                return
-            slot = self.queue.pop(match)
             command, delivery = row.get('commandUuid'), row.get('deliveryId')
             if operation == 'remove':
                 for value in (command, delivery):
                     if isinstance(value, str):
                         self.removal_ids[value] += 1
+            match = next((index for index, slot in enumerate(self.queue) if slot.text == text), None)
+            if match is None:
+                return
+            slot = self.queue.pop(match)
             if (operation == 'remove' and set(row) == self.REMOVE_KEYS and row['reason'] == 'absorbed_mid_turn'
                     and dated and slot.at is not None and at > slot.at and slot.position == 'queued'
                     and slot.turn is not None and native_task_id(command) and native_task_id(delivery)

@@ -418,6 +418,57 @@ def early_enqueued_bash_transcript():
                      foreground_result, snapshot, attachment], tail
 
 
+@pytest.mark.parametrize('difference', [None, 'missing-attachment', 'missing-end', 'wrong-delivery',
+                                        'wrong-origin', 'wrong-attachment-time', 'unrelated-end',
+                                        'new-prompt', 'duplicate-attachment', 'reused-removal',
+                                        'duplicate-enqueue', 'inexact-enqueue'])
+def test_held_bash_notice_needs_its_own_recorded_absorption(tmp_path, difference):
+    start, rows, tail = absorbed_bash_transcript()
+    enqueue, _, _, _, removal, _, attachment = rows
+    # The queue can prove this delivery without finding a matching Bash acknowledgement.
+    notice = enqueue['content'].replace('/synthetic/shell.output', '/synthetic/other-shell.output')
+    enqueue['content'] = removal['content'] = attachment['attachment']['prompt'] = notice
+    end = tail[-1]
+    end.update(parentUuid=attachment['uuid'], uuid='synthetic-end', durationMs=8000)
+
+    if difference == 'missing-attachment':
+        rows.pop()
+    elif difference == 'missing-end':
+        tail.pop()
+    elif difference == 'wrong-delivery':
+        attachment['attachment']['delivery_id'] = 'synthetic-other-delivery'
+    elif difference == 'wrong-origin':
+        attachment['attachment']['origin'] = {'kind': 'human'}
+    elif difference == 'wrong-attachment-time':
+        attachment['attachment']['timestamp'] = removal['timestamp']
+    elif difference == 'unrelated-end':
+        end['parentUuid'] = 'synthetic-unrelated'
+    elif difference == 'new-prompt':
+        next_prompt = prompt(7.5)
+        next_prompt.update(parentUuid=attachment['uuid'], uuid='synthetic-next-prompt', promptId='synthetic-next')
+        rows.append(next_prompt)
+        end['parentUuid'] = next_prompt['uuid']
+    elif difference == 'duplicate-attachment':
+        rows.append(dict(attachment, uuid='synthetic-duplicate'))
+    elif difference == 'reused-removal':
+        rows.append(dict(removal, content='synthetic unrelated input'))
+    elif difference == 'duplicate-enqueue':
+        rows.insert(1, dict(enqueue, timestamp=queue(5.01, 'enqueue')['timestamp']))
+    elif difference == 'inexact-enqueue':
+        enqueue['extraField'] = True
+
+    record = fixture(tmp_path, start + rows + tail)
+    live_reader = claude._Reader(record)
+    inputs = claude.recorded_inputs(record)
+    expected = difference is None
+    assert bool(live_reader.task_queue.expiry_spans()) is expected
+    assert live_reader.task_queue.unknown is not expected
+    assert bool(inputs.skipped) is not expected
+    if expected:
+        assert [item.text for item in inputs] == ['synthetic prompt']
+        assert live_reader.background.tasks[SHELL_CALL].terminal is None
+
+
 @pytest.mark.parametrize('transcript', [absorbed_bash_transcript, early_enqueued_bash_transcript],
                          ids=['direct-result-parent', 'snapshot-parent'])
 def test_an_absorbed_bash_notice_settles_the_existing_turn_incrementally(tmp_path, transcript):
