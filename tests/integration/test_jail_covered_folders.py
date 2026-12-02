@@ -309,12 +309,14 @@ def test_a_jailed_start_from_a_checkout_whose_venv_is_inside_it_reaches_its_prog
     jail, path = venv_jail(drydock, tmp_path, home)
     bound = [Path(os.path.realpath(f)) for f in jail.read_only]
     assert root.resolve() / '.venv' in bound and root.resolve() / 'src' in bound, 'INTERPRETER-NOT-BOUND'
+    assert root.resolve() / 'standing-orders' in bound, 'STANDING-ORDERS-LOST'
     done = run(jail, [sys.executable, '-I', '-c', VENV_PROBE, str(root), str(root / 'work' / 'marked'),
                       str(root / '.git' / 'marked')], path)
     assert done.returncode == 0, ('PROGRAM-NOT-REACHED', done.stderr[-400:])
     seen = json.loads(done.stdout.strip().splitlines()[-1])
     assert seen['reached'] is True
-    assert seen['listed'] == ['.venv', 'src'], 'CHECKOUT-SHOWN'  # its interpreter and the code it runs, never work
+    # Exactly its interpreter, the code it runs and its standing orders: never the checkout's work or .git.
+    assert seen['listed'] == ['.venv', 'src', 'standing-orders'], 'CHECKOUT-SHOWN'
     assert seen['hidden'] == [False, False], 'CHECKOUT-SHOWN'  # work and .git stay covered
 
 

@@ -298,10 +298,12 @@ def plan(ship: Ship, seat_name: str, seat_folder: Path, seat_home: Path, workspa
         raise ShipError(f"{seat_name}: sandboxed, and its qd resolves to {os.path.realpath(qd)}, inside another ship's "
                         f"runtime ({elsewhere}); no jail binds another ship's runtime, so the seat could not post. "
                         "Run qd from this ship's own installed copy, or from the framework's checkout")
-    # A covered checkout's interpreter is bound back wherever the checkout lies: program_folders takes only folders
-    # under the operator's home, and a checkout outside it would otherwise hide its own interpreter under its cover.
+    # A covered checkout's interpreter and its standing orders are bound back wherever the checkout lies:
+    # program_folders takes only folders under the operator's home, and a checkout outside it would otherwise hide
+    # them under its own cover. Nothing else of it: its work, .git and the rest stay covered.
     checkout = checkout_shown()
-    interpreter = ([folder for folder in interpreter_shown(checkout[0]) if folder.is_dir()]
+    interpreter = ([folder for folder in (*interpreter_shown(checkout[0]), checkout[0] / 'standing-orders')
+                    if folder.is_dir()]
                    if checkout is not None and not checkout[0].is_relative_to(workspace) else [])
     folders = [f for f in dict.fromkeys((*program_folders(programs, path, home), *hidden_folders(programs, path, home),
                                          *interpreter))
