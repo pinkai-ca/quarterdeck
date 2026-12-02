@@ -411,6 +411,28 @@ def test_an_earlier_start_left_unfinished_holds_the_start(world):
         'an earlier start of it is not finished; automatic fresh held')
 
 
+def test_a_start_the_gate_still_holds_holds_the_start_and_is_never_a_failed_pass(world, monkeypatch):
+    """An earlier start the gate holds (its launch refused: its record unreadable, or a 'go' that does not match):
+    the same hold, its own words, nothing claimed or ended, and no reading marked unknown; once it is settled, one
+    start follows."""
+    from quarterdeck.seat import LaunchUnreadable
+    w = world
+    due(w)
+    real = type(w.seat).launched
+
+    def held(seat):
+        raise LaunchUnreadable(f'{seat.name} held: an earlier start of it was given its go, but its launch record '
+                               'does not match; a program of it may be running; nothing more is started')
+    monkeypatch.setattr(type(w.seat), 'launched', held)
+    compaction.tick(w.seat)
+    data = compaction.load(w.svc.runtime, w.seat.name)
+    assert w.calls == [] and data['reason'] == 'an earlier start of it is not finished; automatic fresh held'
+    assert not data.get('reading_unknown') and not data.get('transition'), 'a hold, not a failed pass or a claim'
+    monkeypatch.setattr(type(w.seat), 'launched', real)
+    compaction.tick(w.seat)
+    assert w.calls == ['down', 'fresh'], 'settled: one start follows'
+
+
 def with_desk(w, monkeypatch):
     monkeypatch.setitem(w.svc.ship.seats, 'desk', SeatSpec('desk', 'crew', 'desk', w.program, ('synthetic',)))
     monkeypatch.setattr(w.svc, 'seat', lambda name: w.seat)

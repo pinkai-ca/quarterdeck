@@ -332,9 +332,20 @@ def incoming(runtime, name, request):
     return hashlib.sha256(json.dumps(ids).encode()).hexdigest()
 
 
+UNFINISHED = 'an earlier start of it is not finished; automatic fresh held'
+
+
+class UnfinishedStart(ShipError):
+    """The gate holds an earlier start of the seat (its launch is refused): a hold, never a failed reading."""
+
+
 def current(seat):
+    from .seat import LaunchUnreadable
     try:
         launched = seat.launched()
+    except LaunchUnreadable:
+        raise UnfinishedStart(UNFINISHED) from None
+    try:
         joined = seat.join()
         if joined.record is None or record_owner.pinned_reader(seat, joined.record) != seat.spec.harness:
             raise ShipError('current owned record identity not proved')
@@ -607,7 +618,7 @@ def obstruction(seat, data, record, reading):
     if refresh_pending(seat):
         return 'a refresh request of it, or its fresh start, is pending or unsettled; automatic fresh held'
     if relaunch_intent.pending(seat):  # an earlier start cut short (a refresh's among them) is left to its own finish
-        return 'an earlier start of it is not finished; automatic fresh held'
+        return UNFINISHED
     attempts, store = post.Attempts(seat.ship.runtime), post.Store(seat.ship.runtime)
     latest = attempts.latest(seat.name)
     if any(value in (None, 'pending', 'blind', 'queued') for value in latest.values()):
@@ -776,6 +787,14 @@ def tick(seat):
                 seat.bound_handoff = None
     except BusyHeld:
         raise  # its words are the whole hold; nothing of the journal changes
+    except UnfinishedStart as held:  # before any claim: nothing is claimed or ended, and the reading is not unknown
+        with post.admission(runtime, seat.name):
+            try:
+                data = load(runtime, seat.name) or new()
+            except ShipError:
+                return
+            data['reason'] = str(held)
+            save(runtime, seat.name, data)
     except (OSError, ShipError) as error:
         if isinstance(error, ship_locks.Busy) and not lifecycle_taken and armed(runtime, seat.name):
             raise BusyHeld('fresh start', 'fresh start') from None  # before the claim: nothing saved or ended
