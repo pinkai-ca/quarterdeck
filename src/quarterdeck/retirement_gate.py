@@ -130,7 +130,7 @@ class Gate:
     def prior(self):
         return frozenset(self.sweep.visited) if self.sweep is not None else frozenset()
 
-    def finish(self, service, result, progress, interval):
+    def finish(self, service, result, progress, interval, *, recheck_at=None):
         after = capture(service) if self.before is not None else None
         finished = time.monotonic()
         reversed_clock = (self.monotonic is not None and finished < self.monotonic
@@ -146,7 +146,8 @@ class Gate:
             return
         if progress.names is None:
             return  # a recovery, not a whole eligibility sweep
-        if self.sweep.names is not None and self.sweep.names != progress.names:
+        if (getattr(progress, 'expired_negatives', False)
+                or self.sweep.names is not None and self.sweep.names != progress.names):
             self.sweep = Sweep(after)
         self.sweep.names = progress.names
         self.sweep.visited.update(progress.visited)
@@ -154,4 +155,6 @@ class Gate:
                 and self.sweep.visited >= self.sweep.names):
             self.certificate = after
             self.until = finished + interval
+            if recheck_at is not None:
+                self.until = min(self.until, recheck_at)
             self.sweep = None

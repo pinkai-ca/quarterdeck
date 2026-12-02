@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import post, post_retirement as retirement, retirement_gate as gate
+from quarterdeck import pending, post, post_retirement as retirement, retirement_gate as gate
 
 
 @pytest.fixture
@@ -196,6 +196,219 @@ def test_moving_batches_keep_draining_and_preserve_original_bytes(tmp_path, cloc
     certify(s)
     for path, original in originals:
         assert retirement.retired(path, s.runtime).read_bytes() == original
+
+
+def stand_in(s, number, name, result, *, message=None, sequence=1):
+    at = post.now()
+    if message is None:
+        identifier = f'ans-{at:%Y%m%d-%H%M}-lead-{number:06x}'
+        message = post.Message(identifier, 'answer', 'lead', name, at, 'Synthetic task')
+        s.store.dir.mkdir(parents=True, exist_ok=True)
+        (s.store.dir / f'{identifier}.json').write_text(message.to_json())
+    path = s.attempts.dir / f'{message.id}-{sequence}.json'
+    attempt = post.Attempt(message.id, name, '2000-01-01T00:00:00+00:00', '%1', 100,
+                           '2000-01-01T00:00:00+00:00', result=result, path=path)
+    path.write_text(json.dumps(retirement.row(attempt)))
+    return message, attempt
+
+
+def terminal_journal(s, message, attempt):
+    journal = s.runtime / 'post/pending' / attempt.seat / 'finished.json'
+    journal.write_text(json.dumps(dict(seat=attempt.seat, identity=dict(pane=attempt.pane,
+        pid=attempt.pid, harness='fake', launch=attempt.launched_at),
+        at=attempt.at, since=attempt.at, payload=post.typed([message]), phase='delivered',
+        record=None, shown=None, attempts=[attempt.path.name])))
+    return journal
+
+
+def test_warm_pass_skips_latest_and_current_launch_work(tmp_path, clock, monkeypatch):
+    s = service(tmp_path, ('alpha', 'beta', 'omega'))
+    latest_count, launch_count = 10_150, 1_088
+    for number in range(latest_count):
+        stand_in(s, number, 'alpha', 'launch')
+    for number in range(latest_count, latest_count + launch_count):
+        name = 'alpha' if number % 2 == 0 else 'beta'
+        message, current = stand_in(s, number, name, 'delivered')
+        if number == latest_count:
+            pinned_journal = terminal_journal(s, message, current)
+    for name in ('alpha', 'beta'):
+        launch = s.runtime / 'trusted' / name / 'launch.json'
+        launch.parent.mkdir(parents=True)
+        launch.write_text(json.dumps(dict(pane=current.pane, pid=current.pid, at=current.launched_at)))
+    reads, journal_reads = [], []
+    store_all = s.store.all
+    journals = pending._journals
+
+    def observed():
+        reads.append('store')
+        return store_all()
+
+    def observed_journals(runtime, name, **kwargs):
+        journal_reads.append(name)
+        return journals(runtime, name, **kwargs)
+
+    monkeypatch.setattr(s.store, 'all', observed)
+    monkeypatch.setattr(pending, '_journals', observed_journals)
+    retirement.due(s)
+    _, cold = s.logs[-1]
+    cold_reads = len(reads)
+    assert cold_reads == 4 and journal_reads == ['alpha', 'beta', 'omega']
+    reads.clear()
+    journal_reads.clear()
+    later, later_attempt = stand_in(s, latest_count + launch_count, 'omega', 'delivered')
+    journal = terminal_journal(s, later, later_attempt)
+    clock.mono += 1
+    retirement.due(s)
+    event, warm = s.logs[-1]
+    assert len(reads) == 3 and journal_reads == ['alpha', 'omega']
+    assert event == 'post-retired'
+    assert (cold['attempts_examined'], cold['negatives_skipped'], cold['attempts']) == (11_238, 0, 0)
+    assert (warm['attempts_examined'], warm['negatives_skipped'], warm['attempts'], warm['journals']) == (
+        1, 11_238, 1, 1)
+    assert warm['negative_reasons'] == dict(unfinished=0, missing_message=0, open_message=0,
+        unsettled_latest=10_150, unfinished_sibling=0, current_launch=1_088,
+        journal_blocked=0, service_boundary=0)
+    assert (cold['locked_attempts_examined'], warm['locked_attempts_examined']) == (1_088, 1)
+    assert pinned_journal.exists()
+    assert retirement.retired(later_attempt.path, s.runtime).exists() and not later_attempt.path.exists()
+    assert retirement.retired(journal, s.runtime).exists() and not journal.exists()
+    assert len(s.attempts.all()) == 11_239
+    print(f'Synthetic retirement: cold {cold["attempts_examined"]} examined, '
+          f'{cold["locked_attempts_examined"]} locked candidate checks, {cold_reads} store reads. '
+          f'Warm {warm["attempts_examined"]} examined, {warm["locked_attempts_examined"]} locked candidate check, '
+          f'{warm["negatives_skipped"]} skipped, '
+          f'{len(reads)} store reads, {warm["attempts"]} attempt and {warm["journals"]} journal retired.')
+
+
+@pytest.mark.parametrize('dependency', ['intrinsic', 'same-name', 'new-latest', 'sibling', 'missing', 'closure', 'launch'])
+def test_cached_negative_rechecks_changed_input(tmp_path, clock, dependency):
+    s = service(tmp_path)
+    # Keep the earlier attempt unchanged when a sibling supplies the missing evidence.
+    if dependency == 'closure':
+        message = s.store.new('order', 'lead', 'builder', 'Synthetic task')
+        _, attempt = stand_in(s, 1, 'builder', 'delivered', message=message)
+    else:
+        result = {'intrinsic': 'blind', 'same-name': 'launch', 'new-latest': 'launch'}.get(dependency, 'delivered')
+        message, attempt = stand_in(s, 1, 'builder', result, sequence=2)
+    launch = s.runtime / 'trusted/builder/launch.json'
+    store_path = s.store.dir / f'{message.id}.json'
+    if dependency == 'sibling':
+        _, sibling = stand_in(s, 1, 'builder', 'blind', message=message)
+    elif dependency == 'missing':
+        store_path.unlink()
+    elif dependency == 'launch':
+        launch.parent.mkdir(parents=True)
+        launch.write_text(json.dumps(dict(pane=attempt.pane, pid=attempt.pid, at=attempt.launched_at)))
+    certify(s)
+    requests = s.runtime / 'requests'
+    requests.mkdir()
+    clock.mono += 1
+    retirement.due(s)
+    assert s.logs[-1][1]['negatives_skipped'] >= 1
+    assert attempt.path.exists()
+    before = attempt.path.stat()
+    if dependency in ('intrinsic', 'same-name'):
+        attempt.path.write_text(json.dumps(retirement.row(attempt) | {'result': 'watch'}))
+        assert attempt.path.stat().st_ino == before.st_ino
+    elif dependency == 'new-latest':
+        stand_in(s, 1, 'builder', 'delivered', message=message, sequence=3)
+    elif dependency == 'sibling':
+        sibling.path.write_text(json.dumps(retirement.row(sibling) | {'result': 'cancelled'}))
+    elif dependency == 'missing':
+        store_path.write_text(message.to_json())
+    elif dependency == 'closure':
+        s.store.new('report', 'builder', 'lead', 'Done', re=message.id)
+    else:
+        launch.unlink()
+    if dependency not in ('intrinsic', 'same-name'):
+        assert attempt.path.stat() == before
+    clock.mono += 1
+    retirement.due(s)
+    assert s.logs[-1][1]['attempts'] >= 1
+    assert not attempt.path.exists() and retirement.retired(attempt.path, s.runtime).exists()
+
+
+def test_negative_deadline_limits_certificate_and_expires_incomplete_sweep(tmp_path, clock, monkeypatch):
+    s = service(tmp_path)
+    _, attempt = stand_in(s, 1, 'builder', 'launch')
+    certify(s)
+    deadline = s.post_retirement_gate.until
+    assert deadline == retirement.NEGATIVE_RECHECK
+
+    clock.mono = deadline - 2
+    (s.runtime / 'requests').mkdir()
+    certify(s)
+    assert s.logs[-1][1]['negatives_skipped'] == 1
+    assert s.post_retirement_gate.until == deadline
+
+    # Start a new stable sweep and yield after visiting its first seat.
+    names = ('alpha', 'builder', 'omega')
+    for name in ('alpha', 'omega'):
+        (s.runtime / 'post/pending' / name).mkdir()
+    original = retirement._Progress.examining
+    examined = []
+
+    @contextmanager
+    def examining(progress, name):
+        with original(progress, name):
+            yield
+        examined.append(name)
+        clock.mono += 1
+
+    clock.mono = deadline - 1
+    s.post_retirement_cursor = 'alpha'
+    with monkeypatch.context() as patch:
+        patch.setattr(retirement._Progress, 'examining', examining)
+        retirement.due(s)
+    assert s.logs[-1][1]['paused'] and s.post_retirement_gate.prior() == {'alpha'}
+    assert examined == ['alpha'] and clock.mono == deadline
+    assert s.post_retirement_gate.sweep.names == frozenset(names)
+
+    priors = []
+    run = retirement.run
+
+    def observed(service, **kwargs):
+        priors.append(kwargs['prior_names'])
+        return run(service, **kwargs)
+
+    monkeypatch.setattr(retirement, 'run', observed)
+    certify(s)
+    assert priors == [frozenset()]
+    assert s.logs[-1][1]['attempts_examined'] == 1 and s.logs[-1][1]['negatives_skipped'] == 0
+    assert attempt.path.exists()
+
+
+def test_definite_journal_and_service_boundary_blocks_are_logged_and_read_fresh(tmp_path, clock):
+    s = service(tmp_path)
+    message, attempt = stand_in(s, 1, 'builder', 'delivered')
+    journal = terminal_journal(s, message, attempt)
+    terminal = json.loads(journal.read_text())
+    journal.write_text(json.dumps(terminal | {'phase': 'queued'}))
+    retirement.due(s)
+    assert s.logs[-1][1]['negative_reasons']['journal_blocked'] == 1
+    assert s.logs[-1][1]['negative_reasons']['service_boundary'] == 0
+    assert attempt.path.exists()
+
+    journal.write_text(json.dumps(terminal))
+    pointer = s.runtime / 'service.delivery'
+    pointer.write_text(json.dumps({'journal': str(journal.relative_to(s.runtime))}))
+    clock.mono += 1
+    retirement.due(s)
+    assert s.logs[-1][1]['negative_reasons']['journal_blocked'] == 0
+    assert s.logs[-1][1]['negative_reasons']['service_boundary'] == 1
+    assert s.logs[-1][1]['negatives_skipped'] == 0 and attempt.path.exists()
+
+    pointer.write_text('{')
+    clock.mono += 1
+    retirement.due(s)
+    assert not any(s.logs[-1][1]['negative_reasons'].values())
+    assert s.logs[-1][1]['blocked'] and attempt.path.exists()
+
+    pointer.unlink()
+    clock.mono += 1
+    retirement.due(s)
+    assert s.logs[-1][1]['attempts'] == s.logs[-1][1]['journals'] == 1
+    assert not attempt.path.exists() and not journal.exists()
 
 
 @pytest.mark.parametrize('change', ['closure', 'receipt', 'journal', 'launch'])

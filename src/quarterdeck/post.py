@@ -612,6 +612,7 @@ class Store:
         except FileNotFoundError:
             self._cache = None
             self._validated = {}
+            self._validated_complete = True  # the canonical store is absent
             return [], {}
         try:
             info = os.fstat(descriptor)
@@ -621,11 +622,14 @@ class Store:
                      forwarding_stamp(self.dir.parent.parent))
             if (self._cache is None or self._cache[0] != stamp or cached_at is None
                     or not cached_at <= started <= checked):
+                listed = True
                 try:
                     children = post_dir.list_children(self.dir, with_stat=True)
                 except FileNotFoundError:
                     children = []
+                    listed = False
                 messages = self._refresh_messages(children, (stamp[0], stamp[1], stamp[4]), started)
+                self._validated_complete = listed and self._validated_complete
                 imports = self._imports
                 messages.sort(key=lambda m: (m.at, m.id))
                 replies: dict[str, list[Message]] = {}
@@ -664,6 +668,10 @@ class Store:
     def all(self) -> list[Message]:
         """Every message, oldest first."""
         return list(self._loaded()[0])
+
+    def inventory_complete(self) -> bool:
+        """Whether the last canonical store reading can establish negative evidence."""
+        return self._validated_complete
 
     def _shorts(self) -> frozenset[str]:
         """The stored shorts, built once for each load of the store as get's index is, not once for each id."""
@@ -2112,6 +2120,11 @@ class Attempts:
         return (records, {name: item[0] for name, item in self._cache.items()},
                 {name: item[0] for name, item in self._retired_cache.items()})
 
+    def active_stamp(self, attempt):
+        """No-follow file identity paired with this exact active inventory row."""
+        cached = self._cache.get(attempt.path.name)
+        return cached[0] if cached is not None and cached[1] is attempt else None
+
     def recheck_inventory(self, snapshot):
         """Re-stat before legacy handling; decode changes, preserving in-place visibility.
 
@@ -2149,12 +2162,19 @@ class Attempts:
             cached = self._cache.get(name)
             if cached is None or cached[0] != stamp:
                 try:
-                    cached = stamp, Attempt(**json.loads(post_dir.read_text(path)), path=path)
+                    attempt = Attempt(**json.loads(post_dir.read_text(path)), path=path)
                 except FileNotFoundError:
                     if not post_dir.gone(path):
                         raise
                     self._cache.pop(name, None)
                     continue
+                # The guarded reader can return a whole replacement during a read.
+                # Keep that row as evidence, but never pair it with the replaced stamp.
+                try:
+                    confirmed = self._inventory_stamp(path.lstat()) == stamp
+                except FileNotFoundError:
+                    confirmed = False
+                cached = (stamp if confirmed else None), attempt
                 # Retain parsed work even if a retirement slice ends mid-scan.
                 # Re-list and re-stat on every call; this cache is no snapshot.
                 self._cache[name] = cached
