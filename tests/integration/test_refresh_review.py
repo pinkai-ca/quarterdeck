@@ -1,5 +1,5 @@
-"""The review's rules for a cut-short refresh: its intent and warning outlive every command and section,
-its 'window' mark keeps the unrecorded-window line whatever happens later, each start shows one line, true now.
+"""The review's rules for a cut-short refresh: its intent and warning outlive every command and section, its own
+start record (start_attempt) says how far its start went, each start shows one line, true now.
 
 The fake program on a private tmux server; in-process services and sections; no service process is started."""
 from __future__ import annotations
@@ -74,40 +74,55 @@ def test_an_automatic_start_is_still_pending_under_it(ship, tmux, monkeypatch):
                 pytest.fail('it started')
 
 
-def test_the_opening_mark_keeps_the_warning_through_a_later_start(ship, tmux, monkeypatch):
-    """Cut just after its window opened: a later qd up beside it, up and running, clears nothing."""
+def test_a_start_cut_before_its_go_is_cancelled_by_a_later_start_which_proves_the_act_over(ship, tmux, monkeypatch):
+    """Cut just after its window opened, before its 'go': its own start is not decided, and the line says its new
+    program may be starting. A person's later qd up settles it first ('cancel' wins: no program of it ever starts),
+    then starts its own; that later launch, up, proves the act over."""
     case = Case(ship, tmux, monkeypatch)
     data = cut_short(case, monkeypatch, 'just after the new window opens')
-    assert data['window'] == 'opening'
-    case.now().up(resume=False)  # a person's later start: a new launch on file, up, beside the window no record names
-    assert case.now().is_up
-    assert [line['outcome'] for line in next_service(case)] == ['kept']
-    assert shown_lines(case, 'worker-1') == [RI.CUT_SHORT_MAYBE_NEW.format(seat='worker-1')]
+    assert relaunch_intent._act_start(case.now(), data) == 'undecided'
+    assert shown_lines(case, 'worker-1') == [RI.CUT_SHORT_STARTING.format(seat='worker-1')]
+    case.now().up(resume=False)  # a person's later start: it settles the cut one, then a new launch on file, up
+    assert case.now().is_up and relaunch_intent._act_start(case.now(), data) == 'cancel'
+    assert [line['outcome'] for line in next_service(case)] == ['cleared']
+    assert every_line(case) == []
 
 
-def test_without_the_mark_a_later_start_proves_the_act_over(ship, tmux, monkeypatch):
+def test_with_no_start_of_its_own_a_later_start_proves_the_act_over(ship, tmux, monkeypatch):
     case = Case(ship, tmux, monkeypatch)
     data = cut_short(case, monkeypatch, 'after the stop, before the record pin goes')
-    assert 'window' not in data, 'cut before its window: no mark'
+    assert relaunch_intent._act_start(case.now(), data) == 'none', 'cut before its window: no start of its own'
     case.now().up(resume=False)  # a later fresh start: this stand-in has no conversation to resume
     assert [line['outcome'] for line in next_service(case)] == ['cleared']
     assert every_line(case) == []
 
 
-@pytest.mark.parametrize('where, kept', [('before the window', False), ('after the window', True)])
-def test_a_failure_keeps_the_intent_only_when_its_window_may_have_opened(ship, tmux, monkeypatch, where, kept):
+@pytest.mark.parametrize('where, kept', [('before the window', False), ('after the window, its start cancelled', False),
+                                         ('after the window, its cancel not written', True)])
+def test_a_failure_keeps_the_intent_only_when_its_start_is_not_decided(ship, tmux, monkeypatch, where, kept):
+    """A failure inside the act cancels its own start, so no program of it can start and the intent goes; only a
+    start whose 'cancel' could not be written stays undecided, and keeps the intent and its warning."""
+    from quarterdeck import start_attempt
     case = Case(ship, tmux, monkeypatch)
     if where == 'before the window':
         monkeypatch.setattr(write_bound, 'require_clear', lambda seat: (_ for _ in ()).throw(ShipError('synthetic')))
     else:
         monkeypatch.setattr(seatmod.Launched, 'write', lambda *a, **k: (_ for _ in ()).throw(ShipError('synthetic')))
+    if where == 'after the window, its cancel not written':
+        real = start_attempt.Attempt.decide
+
+        def unwritable(self, word, facts=None):
+            if word == start_attempt.CANCEL:
+                raise OSError('synthetic: its cancel cannot be written')
+            return real(self, word, facts)
+        monkeypatch.setattr(start_attempt.Attempt, 'decide', unwritable)
     with shutdown.Stop(ship.runtime).installed():
         said = case.act()
     assert said.startswith('failed: '), said
     target = relaunch_intent.path(ship.runtime, 'worker-1')
     assert target.exists() == kept
     if kept:
-        assert json.loads(target.read_bytes())['window'] == 'opening'
+        assert relaunch_intent._act_start(case.now(), json.loads(target.read_bytes())) == 'undecided'
 
 
 def test_each_start_shows_one_line_while_under_way_and_once_cut_short(ship, tmux, monkeypatch):
@@ -126,7 +141,7 @@ def test_each_start_shows_one_line_while_under_way_and_once_cut_short(ship, tmux
     cut_short(other, monkeypatch, 'just after the new window opens')
     lines = [line for line in status(other) + handoff_refresh.status(ship, case_seat(ship, tmux))
              if line.startswith('desk')]
-    assert lines == [RI.CUT_SHORT_MAYBE_NEW.format(seat='desk')], 'the intent\'s line, and none from its use'
+    assert lines == [RI.CUT_SHORT_STARTING.format(seat='desk')], 'the intent\'s line, and none from its use'
 
 
 def test_each_line_is_true_now_after_a_later_qd_down(ship, tmux, monkeypatch):
@@ -150,13 +165,17 @@ def test_a_filed_control_request_is_named_as_a_request_that_could_change_it(ship
                                              'cannot be read') in said
 
 
-def test_qd_down_then_qd_up_after_a_cut_at_the_window_keeps_the_one_warning(ship, tmux, monkeypatch):
+def test_qd_down_then_qd_up_after_a_cut_at_the_window_proves_the_act_over(ship, tmux, monkeypatch):
+    """qd down cancels the cut start (its program never starts, and its gate ends); a later start, up, proves the act
+    over: the warning goes because the records now prove it, never because a command cleared it."""
     case = Case(ship, tmux, monkeypatch)
-    cut_short(case, monkeypatch, 'just after the new window opens')
-    case.now().down()  # nothing on file to take down: the window no record names is left as it is
-    case.now().up(resume=False)  # then a later start beside it
-    assert [line['outcome'] for line in next_service(case)] == ['kept']
-    assert every_line(case) == [RI.CUT_SHORT_MAYBE_NEW.format(seat='worker-1')]
+    data = cut_short(case, monkeypatch, 'just after the new window opens')
+    assert case.now().down().startswith('worker-1: its undecided start was cancelled; it never started')
+    assert relaunch_intent.path(ship.runtime, 'worker-1').exists(), 'no command clears it'
+    case.now().up(resume=False)  # then a later start
+    assert relaunch_intent._act_start(case.now(), data) == 'cancel'
+    assert [line['outcome'] for line in next_service(case)] == ['cleared']
+    assert every_line(case) == []
 
 
 def test_a_persons_start_killed_under_the_refresh_intent_leaves_it_and_is_never_finished(ship, tmux, monkeypatch):

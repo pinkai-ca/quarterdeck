@@ -24,10 +24,11 @@ intent as finishing before the up, so a finish that is itself cut short is never
 person, and the status line says so (``status``). law: nothing-waits-silently
 
 A refresh (qd refresh's one act, handoff_refresh) is never finished, retried or started from its intent: a service
-that ended inside it leaves the seat as it is. Its intent records how far its start went ('window': 'opening' just
-before its new window opens, 'launched' once its launch is on file), and it goes only when the records prove the act
-over (_refresh_over), read twice under the seat's claim: its exact old launch still runs with nothing ended or
-pending, or a later launch of it is up and its own window never reached 'opening' without a launch. No command's
+that ended inside it leaves the seat as it is. How far its start went is read from the seat's own start record
+(start_attempt), the first start begun after its intent (_act_start): none, not yet given its go, cancelled, or given
+its go. It goes only when the records prove the act over (_refresh_over), read twice under the seat's claim: its exact
+old launch still runs with nothing ended or pending, or a later launch of it is up and no start of it is undecided or
+unreadable. No command's
 clear() removes it, and no hold the ship places does. Another start's section never replaces it: a person's relaunch,
 select or staged handoff runs under it, writing and removing nothing; compaction's start and another refresh are
 refused before they change anything. Until it goes the status line says what the records prove now
@@ -76,10 +77,8 @@ CUT_SHORT_ENDED = ('{seat}: its fresh start was cut short, and its program has e
                    'started again: a plain qd up or qd restart may bring back its old conversation')
 CUT_SHORT_ENDED_NO_PIN = ('{seat}: its fresh start was cut short, and its program has ended; check its state before '
                           'it is started again')
-CUT_SHORT_MAYBE_NEW = ('{seat}: its fresh start was cut short when its new window may have opened; a program may be '
-                       'running in a window that no record names; check its state before anything is started: qd up, '
-                       'qd up --fresh, qd restart or qd fresh may start a second program beside it, and qd down leaves '
-                       'it running')
+CUT_SHORT_STARTING = ('{seat}: its fresh start was cut short; a start of it is recorded but not yet given its go, '
+                      'so its new program may be starting; check its state before anything is started')
 CUT_SHORT_NEW_DOWN = ('{seat}: its fresh start was cut short; a later start of it is not running; check its state '
                       'before it is started again')
 AUTOMATIC_OUTCOME_UNKNOWN = 'automatic transition outcome unknown'
@@ -465,8 +464,8 @@ def _section(service, seat, kind: str, *, resume, automatic):
             outcome = f'failed: {type(error).__name__}'
             if kind == RESTING:
                 _hold_resting(runtime, intent)
-            elif kind == REFRESH and intent.get('window') == 'opening':
-                retain = True  # its new window may run with no launch on file: the warning must stay
+            elif kind == REFRESH and _act_start(seat, intent) in ('undecided', 'unreadable'):
+                retain = True  # its start is not decided or cannot be read: the warning must stay
             elif automatic:
                 retain = True
                 if not isinstance(error, Exception):
@@ -515,21 +514,27 @@ def _refresh_intent(runtime, name: str) -> bool:
         return False
 
 
-def mark_window(seat, stage: str) -> None:
-    """How far a refresh's start went, on its own intent, saved before the step it names: 'opening' just before its
-    new window opens, 'launched' once its launch is on file. Any other section, or none, records nothing."""
-    active = _active.get()
-    if active is None or active[0] is not seat or active[1].get('kind') != REFRESH:
-        return
-    _, intent = active
-    runtime = seat.ship.runtime
-    with _intent_lock(runtime, seat.name):
-        current = read(runtime, path(runtime, seat.name).name, {seat.name})
-        if current != intent:
-            raise ShipError(f"{seat.name}: its fresh start's record changed during the start")
-        current['window'] = stage
-        _write(runtime, current)
-        intent.update(current)
+def _act_start(seat, intent) -> str:
+    """How far a refresh's own start went, from the seat's start records (start_attempt): the first start begun after
+    its intent. 'none' when no start was begun since (no window of the act opened); else that start's 'undecided',
+    'cancel' (no program of it ever started) or 'go' (its launch record decides); 'unreadable' when it cannot be read."""
+    from . import start_attempt
+    try:
+        since = datetime.fromisoformat(intent['at'])
+        own = []
+        for attempt in start_attempt.every(seat.trusted):
+            made = attempt.attempt()
+            if made is None:
+                continue  # never named in 'latest': its window never opened
+            begun = datetime.fromisoformat(made['at'])
+            if begun >= since:
+                own.append((begun, attempt))
+        if not own:
+            return 'none'
+        decision = min(own, key=lambda found: found[0])[1].decision()
+        return 'undecided' if decision is None else decision['word']
+    except (start_attempt.Damaged, OSError, KeyError, TypeError, ValueError, AttributeError):
+        return 'unreadable'
 
 
 def held_by(runtime, owner) -> list[str]:
@@ -590,17 +595,19 @@ def _had_up(seat, data) -> bool:
 def _cut_short_line(seat, data) -> str | None:
     """The one true line, now, for a cut-short refresh, from its records; None once its act is proved over.
 
-    Its intent's 'window' mark decides first: 'opening' was saved just before its new window opened and no launch of
-    that window was recorded, so a program may run that no record names, whatever was launched, downed or pinned
-    since; that line stays until a proof that no such window remains (F1). Without that mark, the records now speak:
-    its old launch still on file, none (its program's end proved by its retirement), or a later one."""
+    Its own start decides first (_act_start): not yet given its go, its new program may be starting; unreadable, nothing
+    is known. Otherwise no program of it runs without its go, and the records now speak: its old launch still on file,
+    none (its program's end proved by its retirement), or a later one."""
     from . import trusted_files
     from .seat import REFUSED_RELAUNCH, process_alive
     words = CUT_SHORT
     try:
-        if data.get('window') == 'opening':
-            return CUT_SHORT_MAYBE_NEW.format(seat=data['seat'])
         if seat is None:
+            return words.format(seat=data['seat'])
+        start = _act_start(seat, data)
+        if start == 'undecided':
+            return CUT_SHORT_STARTING.format(seat=data['seat'])
+        if start == 'unreadable':
             return words.format(seat=data['seat'])
         launched = seat.launched()
         if launched is not None and launched.at == data['before']:  # its old launch is still on file
@@ -610,8 +617,8 @@ def _cut_short_line(seat, data) -> str | None:
         elif launched is None:
             if data['before'] is not None:
                 # A launch goes only once its program's end is proved (Seat._finish_retirement, and qd down's own);
-                # with no 'opening' mark, no new window of this act opened. A pin still there names the old
-                # conversation, which a plain qd up or qd restart may resume.
+                # its own start was cancelled or never begun, so no program of it ran. A pin still there names the
+                # old conversation, which a plain qd up or qd restart may resume.
                 pinned = (seat.trusted / trusted_files.RECORD).exists()
                 words = CUT_SHORT_ENDED if pinned else CUT_SHORT_ENDED_NO_PIN
         elif datetime.fromisoformat(launched.at) > datetime.fromisoformat(data['at']):  # a later launch on file
@@ -679,6 +686,8 @@ def _refresh_over(seat, intent, use, launched) -> str | None:
     under way and nothing pending for the seat; or a later launch, recorded whole and up, followed this act."""
     from . import compaction, jail_end
     from .seat import process_alive, REFUSED_RELAUNCH
+    if _act_start(seat, intent) in ('undecided', 'unreadable'):
+        return None  # its own start may yet go, or cannot be read: nothing is proved over
     if launched is None or launched.start is None or not process_alive(launched.pid, launched.start):
         return None
     if hold(seat) is not None or seat.retiring() is not None or jail_end.held(seat.trusted) is not None:
@@ -693,8 +702,6 @@ def _refresh_over(seat, intent, use, launched) -> str | None:
                 or _pending_request(seat)):
             return None  # the same pending starts the act itself refuses on
         return 'its old launch still runs, with nothing ended'
-    if intent.get('window') == 'opening':
-        return None  # a window of this act may run with no record: a later launch alone proves nothing of it (F1)
     try:
         later = datetime.fromisoformat(launched.at) > datetime.fromisoformat(intent['at'])
     except (TypeError, ValueError):

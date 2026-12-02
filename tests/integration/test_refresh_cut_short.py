@@ -13,7 +13,7 @@ import os
 import pytest
 
 from quarterdeck import (brief_change, handoff_refresh, post, recovery, relaunch_intent, seat as seatmod, shutdown,
-                         trusted_files, write_bound)
+                         start_attempt, trusted_files, write_bound)
 from quarterdeck.service import Service
 
 from .test_handoff_refresh import Case, ship  # noqa: F401  (the fixture: refresh = true for worker-1 and desk)
@@ -53,14 +53,18 @@ POINTS = {
     'in the wait for the old program to end': ((seatmod, 'wait_for_end', _before), 'ending', False, RI.CUT_SHORT),
     'after the stop, before the record pin goes': ((write_bound, 'require_clear', _before), 'down', False,
                                                    RI.CUT_SHORT_ENDED),
-    'just after the new window opens': ((seatmod.Seat, '_open_window', _after), 'half-started', False,
-                                        RI.CUT_SHORT_MAYBE_NEW),
-    'before the new launch is recorded': ((seatmod.Launched, 'write', _before), 'half-started', False,
-                                          RI.CUT_SHORT_MAYBE_NEW),
+    # Cut after its window opened and before its 'go': the gate waits and no program of it runs; the next service's
+    # claim cancels that start, and the old launch's line, as the records then prove it, stands.
+    'just after the new window opens': ((seatmod.Seat, '_open_window', _after), 'starting', False,
+                                        RI.CUT_SHORT_STARTING),
+    'before the new launch is recorded': ((seatmod.Launched, 'write', _before), 'starting', False,
+                                          RI.CUT_SHORT_STARTING),
+    'after the new launch is recorded, before its go': ((seatmod.Seat, '_go', _before), 'starting', False,
+                                                        RI.CUT_SHORT_STARTING),
     'after the new launch is recorded': ((brief_change, 'mark', _before), 'later launch up', True, None),
     'after the start, before the intent goes': ((seatmod.Seat, '_fresh', _after), 'later launch up', True, None),
 }
-LINES = (RI.CUT_SHORT, RI.CUT_SHORT_RUNS, RI.CUT_SHORT_ENDED, RI.CUT_SHORT_ENDED_NO_PIN, RI.CUT_SHORT_MAYBE_NEW,
+LINES = (RI.CUT_SHORT, RI.CUT_SHORT_RUNS, RI.CUT_SHORT_ENDED, RI.CUT_SHORT_ENDED_NO_PIN, RI.CUT_SHORT_STARTING,
          RI.CUT_SHORT_NEW_DOWN)
 
 
@@ -79,6 +83,7 @@ def cut_short(case, monkeypatch, point):
     with monkeypatch.context() as hard:
         hard.setattr(owner, name, cut)
         hard.setattr(relaunch_intent, '_remove', lambda *_: None)  # a kill skips the section's cleanup
+        no_cleanup(hard)  # and the start's own cancel
         with shutdown.Stop(case.ship.runtime).installed(), pytest.raises(ServiceEnded):
             case.act()
     assert fired, f'the kill at {point} was reached'
@@ -89,6 +94,25 @@ def cut_short(case, monkeypatch, point):
     real_gone = relaunch_intent._gone
     monkeypatch.setattr(relaunch_intent, '_gone', lambda owner: owner == dead or real_gone(owner))
     return data
+
+
+def no_cleanup(patch):
+    """A kill runs no cleanup: the start's own 'cancel' of its attempt never comes (its 'go' does, if reached)."""
+    real = start_attempt.Attempt.decide
+
+    def decide(self, word, facts=None):
+        if word == start_attempt.CANCEL:
+            raise ServiceEnded('a kill runs no cleanup')
+        return real(self, word, facts)
+    patch.setattr(start_attempt.Attempt, 'decide', decide)
+
+
+def launch_reading(seat):
+    """The seat's launch as launched() reads it, or the line of its refusal (a start not yet given its go)."""
+    try:
+        return seat.launched()
+    except seatmod.LaunchUnreadable as refused:
+        return str(refused)
 
 
 def next_service(case, passes=2):
@@ -113,7 +137,8 @@ def status(case):
 
 def snapshot(case):
     seat = case.now()
-    return dict(launch=seat.launched(), windows=windows(seat.tmux), up=seat.is_up,
+    launch = launch_reading(seat)
+    return dict(launch=launch, windows=windows(seat.tmux), up=isinstance(launch, seatmod.Launched) and seat.is_up,
                 pin=(seat.trusted / trusted_files.RECORD).exists(), messages=len(post.Store(case.ship.runtime).all()))
 
 
@@ -124,15 +149,24 @@ def test_a_cut_short_refresh_is_never_finished_and_never_called_forged(ship, tmu
     data = cut_short(case, monkeypatch, point)
     _, state, may_clear, expected = POINTS[point]
     if expected is RI.CUT_SHORT_ENDED and not before_pin(case):
-        expected = RI.CUT_SHORT_ENDED_NO_PIN  # no pin: nothing to resume, and no 'opening' mark: no new window
+        expected = RI.CUT_SHORT_ENDED_NO_PIN  # no pin: nothing to resume, and no start of its own ran a program
     assert shown_lines(case, name) == [(expected or RI.CUT_SHORT_RUNS).format(seat=name)] if state != 'later launch up' \
         else shown_lines(case, name) == [], 'the one true line before the next service looks'
     before = snapshot(case)
-    if state == 'half-started':
-        assert before['launch'] is None and len(before['windows']) > 0, 'a program runs with no launch on file'
+    if state == 'starting':
+        own = start_attempt.latest(case.now().trusted)
+        assert own.decision() is None and len(before['windows']) > 0, 'its gate waits, with its start not decided'
+        assert not isinstance(before['launch'], seatmod.Launched), 'no launch is read as live before its go'
     lines = next_service(case)
     after = snapshot(case)
-    assert after == before, 'the next service started, stopped or posted nothing'
+    if state == 'starting':
+        # The next service's claim settles the cut start: 'cancel' wins, so no program of it ever starts, and its gate
+        # ends. Nothing else is started, stopped or posted, and the old launch's line now stands.
+        assert own.decision()['word'] == start_attempt.CANCEL
+        assert after['launch'] is None and not after['up'] and after['messages'] == before['messages']
+        expected = RI.CUT_SHORT_ENDED if before_pin(case) else RI.CUT_SHORT_ENDED_NO_PIN
+    else:
+        assert after == before, 'the next service started, stopped or posted nothing'
     assert not any(line.get('phase', '').startswith('finish') for line in lines), 'never finished'
     assert not any(line.get('outcome') == 'refused' for line in lines), 'never refused as not its own'
     shown = status(case)
@@ -268,7 +302,7 @@ def person(ship, tmux, monkeypatch):
 
 
 @pytest.mark.parametrize('point, words', [('after the stop, before the record pin goes', RI.CUT_SHORT_ENDED),
-                                          ('just after the new window opens', RI.CUT_SHORT_MAYBE_NEW)])
+                                          ('just after the new window opens', RI.CUT_SHORT_STARTING)])
 def test_a_pinned_conversation_tells_an_ended_program_from_a_possible_new_one(drydock, tmux, monkeypatch, point,
                                                                               words):
     """A conversation the fake program itself wrote and the seat pinned: the pin tells the two states apart."""
@@ -286,6 +320,7 @@ def test_a_pinned_conversation_tells_an_ended_program_from_a_possible_new_one(dr
     with monkeypatch.context() as hard:
         hard.setattr(owner, name, cut)
         hard.setattr(relaunch_intent, '_remove', lambda *_: None)
+        no_cleanup(hard)
         with shutdown.Stop(ship.runtime).installed(), pytest.raises(ServiceEnded):
             with relaunch_intent.section(None, seat, 'refresh', resume=False):
                 seat.fresh()

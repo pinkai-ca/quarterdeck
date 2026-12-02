@@ -1695,8 +1695,6 @@ class Seat:
         route = provenance.provider_route(pool)
         # One certain start (start_attempt, start_gate): the window runs only the gate, which waits; the launch record
         # is written whole; then one decision. The gate becomes the program only on this attempt's exact 'go'.
-        from . import relaunch_intent
-        relaunch_intent.mark_window(self, 'opening')  # a refresh's intent: its window may open from here
         attempt = start_attempt.begin(self.trusted, self.name, server=None, copy=str(Path(__file__).resolve().parent))
         _IN_HAND.add(attempt.id)
         try:
@@ -1713,7 +1711,6 @@ class Seat:
             raise
         finally:
             _IN_HAND.discard(attempt.id)
-        relaunch_intent.mark_window(self, 'launched')  # a refresh's intent: its launch is on file, with its 'go'
         self._launch_recorded()  # on file and given its 'go': a relaunch's post admission is released here
         start_attempt.prune(self.trusted, attempt)
         from . import relaunch_intent
