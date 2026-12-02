@@ -21,7 +21,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, pool_fence, post, seat as seatmod, seat_files, scratch_teardown, service, ship as shipmod, standing, watch
-from . import disposable_lease, service_wait
+from . import disposable_lease, service_wait, shutdown
 from .follow_geometry import mark_disposable
 from .post import Attempts, Store
 from .pending import WAIT_SECONDS, current_identity, journals
@@ -35,6 +35,11 @@ DRILL_TICK = 0.1  # seconds: the generated drydock's service passes quickly; shi
 SETTLEMENT_GUARD = 180.0  # seconds per seat, independent of the matrix patience
 SETTLEMENT_FALLBACK = 1.0  # a flock release need not generate a directory notification
 EVIDENCE_VARIABLE = "QD_DRILL_EVIDENCE"  # a test's folder for a copy of the drill's scratch before it is removed
+DRAWING_BOX = frozenset({
+    "obstructed: starting, the input box is not drawn yet, time",
+    "obstructed: blank screen, the program is starting or drawing, time",
+    "obstructed: starting, waiting for the input box, time",
+})
 EVIDENCE_FILE_LIMIT = 4 * 1024 * 1024  # bytes: a larger file is named in the skipped list, not copied
 EVIDENCE_TOTAL_LIMIT = 64 * 1024 * 1024
 
@@ -228,13 +233,34 @@ class Drill:
         return gate is None or bool(reached and reached["text"] in {form.strip() for form in forms} and
                                     reached["pid"] == captain.pane().pid)
 
+    def _crash_candidates(self, captain: Seat, order: post.Message, attempts: list[post.Attempt]) -> list[post.Attempt]:
+        """Keep every transport except leading startup holds proved cancelled before paste."""
+        if not attempts or attempts[0].result != "withheld" or attempts[0].detail not in DRAWING_BOX:
+            return attempts
+        proofs, errors = journals(captain)
+        if errors:
+            return attempts
+        forms = post.delivered_forms(order)
+        for index, attempt in enumerate(attempts):
+            if attempt.result != "withheld" or attempt.detail not in DRAWING_BOX:
+                return attempts[index:]
+            matched = [p for p in proofs if attempt.path.name in p.data["attempts"]]
+            if len(matched) != 1:
+                return attempts[index:]
+            proof, = matched
+            if (proof.data["phase"] != "cancelled" or proof.data.get("paste_boundary") != shutdown.BEFORE_PASTE
+                    or not proof.same_launch(captain) or proof.data["payload"] not in forms):
+                return attempts[index:]
+        return []
+
     def catch_submitted(self, captain: Seat, order: post.Message, gate: Rendezvous) -> tuple[post.Attempt | None, str]:
         """The synthetic catch: wait, on events, for this order's one attempt in the seat's current launch, the
         synthetic program at its accept rendezvous, and that launch's submitted, unconfirmed journal.
 
         No window runs from the order's creation. Before the rendezvous the wait ends only on an event: the drill's
-        own service or the seat's pane ending, the attempt finishing any way but unconfirmed, or the throwaway's
-        lifetime. From the arrival the program holds its acceptance, and so the attempt unconfirmed (open, or
+        own service or the seat's pane ending, a transport finishing any way but unconfirmed, or the throwaway's
+        lifetime. A startup hold proved to precede paste is only a readiness observation. From the arrival the
+        program holds its acceptance, and so the attempt unconfirmed (open, or
         ``pending`` once the door's own confirmation wait ends; neither reconcile nor the look settles a held
         journal of the live launch before it is WAIT_SECONDS old, which the catch proves the whole hold stays
         within), until the rendezvous release limit, which bounds the rest."""
@@ -252,9 +278,13 @@ class Drill:
             # The rendezvous folder too: the program's arrival can follow the submitted journal.
             notifications.refresh((captain.name,), extra=(runtime / 'post/attempts', runtime / 'post/pending',
                                                           runtime / 'post/pending' / captain.name, gate.folder))
-            attempts = self.attempts.for_message(order.id)
-            if not attempts:
+            history = self.attempts.for_message(order.id)
+            attempts = self._crash_candidates(captain, order, history)
+            if not history:
                 reason = "no attempt opened"
+                return None
+            if not attempts:
+                reason = "input box was still drawing; waiting for a transport"
                 return None
             if len(attempts) != 1:
                 return None, f"{len(attempts)} attempts opened"
@@ -334,8 +364,14 @@ class Drill:
         marker = "drill: the service dies mid-delivery"
         gate = Rendezvous(captain.home, "accept", marker, self.patience * 2) if captain.harness.synthetic else None
         with gate or nullcontext():
-            ready = wait_for(lambda: (pane := captain.pane()) and
-                             captain.harness.screen(self.tmux.capture(pane.id)).working is False, self.patience)
+            def idle():
+                pane = captain.pane()
+                if pane is None:
+                    return False
+                frame = captain.harness.screen(self.tmux.capture(pane.id))
+                return frame.working is False and (gate is None or frame.box == "")
+
+            ready = wait_for(idle, self.patience)
             if not ready:
                 self.check("service killed mid-delivery, recovered", False, "seat never became idle; no crash claimed")
                 return
@@ -361,8 +397,15 @@ class Drill:
             restarted = service.start(self.ship)
             if gate:
                 gate.release()
-            settled = wait_for(lambda: self.store.closing_report(order) and
-                               [a.result for a in self.attempts.for_message(order.id)] == ["delivered"], self.patience)
+            def recovered():
+                if not self.store.closing_report(order):
+                    return False
+                attempts = self.attempts.for_message(order.id)
+                if gate is not None:
+                    attempts = self._crash_candidates(captain, order, attempts)
+                return [(a.path, a.result) for a in attempts] == [(attempt.path, "delivered")]
+
+            settled = wait_for(recovered, self.patience)
             results = [a.result for a in self.attempts.for_message(order.id)]
             record = captain.record()
             forms = post.delivered_forms(order)  # any form it was typed in, a second delivery's too

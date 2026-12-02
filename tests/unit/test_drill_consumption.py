@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from quarterdeck import drill, input_receipt, post
+from quarterdeck import drill, input_receipt, post, shutdown
 from quarterdeck.harness import claude, synthetic_record
 from quarterdeck.harness.synthetic_record import ClaudeShape
 from quarterdeck.harness.types import Input
@@ -17,7 +17,7 @@ def crash(tmp_path, monkeypatch):
     shape = ClaudeShape(tmp_path / 'home', tmp_path / 'workspace', 'synthetic', 'model')
     shape.begin('previous input', 'model', 'low')
     adapter = SimpleNamespace(synthetic=True, inputs=claude.inputs,
-                              screen=lambda _: SimpleNamespace(working=False))
+                              screen=lambda _: SimpleNamespace(working=False, box=""))
     captain = SimpleNamespace(name='worker', home=tmp_path / 'home', harness=adapter,
                               session=SimpleNamespace(human=False),
                               pane=lambda: SimpleNamespace(id='%synthetic', pid=123), record=lambda: shape.path)
@@ -30,10 +30,19 @@ def crash(tmp_path, monkeypatch):
     kill = Mock()
     monkeypatch.setattr(drill.os, 'kill', kill)
     state = SimpleNamespace(exercise=exercise, shape=shape, sends=1, attempts=1, submissions=1,
-                            queued=False, stale=False, same_time=False, direct=False, kill=kill)
+                            queued=False, stale=False, same_time=False, direct=False, kill=kill,
+                            drawing_hold=False, proofs=[])
+    monkeypatch.setattr(drill, 'journals', lambda _: (state.proofs, []))
 
     def caught(_, order, gate):
         state.order = order
+        if state.drawing_hold:
+            held = exercise.attempts.open(order, captain.name, '%synthetic', 123, 'synthetic launch')
+            exercise.attempts.close(held, 'withheld', 'obstructed: starting, the input box is not drawn yet, time')
+            state.proofs.append(SimpleNamespace(
+                data={'phase': 'cancelled', 'paste_boundary': shutdown.BEFORE_PASTE,
+                      'attempts': [held.path.name], 'payload': post.delivered_forms(order)[0]},
+                same_launch=lambda _: True))
         state.attempt = exercise.attempts.open(order, captain.name, '%synthetic', 123, 'synthetic launch')
         return state.attempt, 'attempt open'  # The catch is tested in test_drill_crash_catch.py.
     monkeypatch.setattr(exercise, 'catch_submitted', caught)
@@ -93,6 +102,15 @@ def test_crash_still_accepts_one_direct_input(crash):
     assert [i.kind for i in crash.evidence] == ['accepted']
     assert crash.receipt == 'delivered'
     assert crash.exercise.checks[0].passed
+
+
+def test_crash_counts_one_delivered_transport_after_a_startup_hold(crash):
+    crash.drawing_hold = True
+    crash.exercise.crash()
+    check, = crash.exercise.checks
+    assert check.passed, str(check)
+    assert "attempts ['withheld', 'delivered']" in check.detail
+    assert 'in the record 1 time(s); submissions 1;' in check.detail
 
 
 @pytest.mark.parametrize('changes,receipt', [
