@@ -1,7 +1,8 @@
 """The gate against a rollback, a roll forward, a cut at every step of a start, and a window that closes before its
-'go': real starts of the fake program on the drydock and the test's private tmux server. Main's code is the commit
-this branch was made from (git merge-base HEAD main), taken from this repository by git archive into the test's own
-folder and loaded beside the new code as ``quarterdeck_base``. A test ends or checks only what it started itself."""
+'go': real starts of the fake program on the drydock and the test's private tmux server. The code without the gate is
+the parent of the commit that added start_gate.py, found in this repository's history whatever is checked out, taken by
+git archive into the test's own folder and loaded beside the new code as ``quarterdeck_base``. A test ends or checks
+only what it started itself."""
 from __future__ import annotations
 
 import importlib
@@ -45,8 +46,13 @@ def live_panes(tmux):
 
 @pytest.fixture
 def base(tmp_path):
-    """Main's code at this branch's base, loaded as quarterdeck_base; removed from this process afterwards."""
-    commit = subprocess.run(['git', '-C', str(ROOT), 'merge-base', 'HEAD', 'main'], capture_output=True, text=True,
+    """The code just before the gate, loaded as quarterdeck_base; removed from this process afterwards. Not the branch's
+    merge base with main: once the gate is on main, that is gated code, and the rollback would compare the gate with
+    itself."""
+    added = subprocess.run(['git', '-C', str(ROOT), 'log', '--format=%H', '--diff-filter=A', '--',
+                            'src/quarterdeck/start_gate.py'], capture_output=True, text=True,
+                           check=True).stdout.split()[-1]
+    commit = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', added + '^'], capture_output=True, text=True,
                             check=True).stdout.strip()
     archive = subprocess.run(['git', '-C', str(ROOT), 'archive', commit, 'src/quarterdeck', 'standing-orders'],
                              capture_output=True, check=True).stdout  # its resources, found as in a checkout
