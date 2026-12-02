@@ -7,8 +7,10 @@ import pytest
 
 from quarterdeck import trusted_files
 from quarterdeck.harness import claude, claude_background, claude_record
+from quarterdeck.harness.types import Input
 
-from .test_claude_2331_background import AT, SESSION, native_end, queue, result, row, tool, write
+from .test_claude_2331_background import (AT, SESSION, absorbed_bash_transcript, native_end, queue, result, row,
+                                          tool, write)
 from .test_claude_monitor_callback import agree, launch, reasons, seat_record
 
 
@@ -104,6 +106,31 @@ def cleared(state, receipts):
 
 def held(state, receipts):
     return state.queue_error == UNRESOLVED and state.pending_tools is None and reasons(receipts) == [UNRESOLVED]
+
+
+def test_recorded_bash_absorption_settles_under_a_saved_launch(tmp_path):
+    start, rows, tail = absorbed_bash_transcript()
+    enqueue, _, _, _, removal, _, attachment = rows
+    # Give the notice a different output so the queue reading alone must account for its absorption.
+    text = enqueue['content'].replace('/synthetic/shell.output', '/synthetic/other-shell.output')
+    enqueue['content'] = removal['content'] = attachment['attachment']['prompt'] = text
+    tail[-1] = native_end(8, 'synthetic-turn-end', attachment['uuid'])
+    taken, waiting = 'Synthetic taken input.', 'Synthetic waiting input.'
+    record = seat_record(tmp_path, start + rows + tail + [
+        queue(9, 'enqueue', content=taken), queue(10, 'remove', content=taken),
+        queue(11, 'enqueue', content=waiting),
+    ])
+    launch(record, -1)
+
+    state = claude.state(record)
+    receipts = claude.inputs(record)
+    assert state.queued == (waiting,)
+    assert state.consumed == (taken,)
+    assert receipts == [Input('synthetic prompt', AT),
+                        Input(taken, AT + timedelta(seconds=9), 'consumed', AT + timedelta(seconds=10)),
+                        Input(waiting, AT + timedelta(seconds=11), 'queued')]
+    assert state.queue_error is None, receipts.diagnostics()
+    assert not receipts.skipped
 
 
 @pytest.mark.parametrize('form', ['delayed', 'absorbed'])
