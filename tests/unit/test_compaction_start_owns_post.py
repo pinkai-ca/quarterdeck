@@ -365,11 +365,31 @@ def test_a_refresh_request_or_use_not_proved_over_holds_the_start(world, state):
     compaction.tick(w.seat)
     if holds:
         assert w.calls == [] and kept(w)['readiness'] == before['readiness'] and kept(w)['launch'] == before['launch']
-        assert compaction.load(w.svc.runtime, w.seat.name)['reason'] == (
-            'explicit lifecycle request pending or uncertain; automatic fresh held' if state == 'request unreadable'
-            else 'a refresh request of it, or its fresh start, is pending or unsettled; automatic fresh held')
+        assert compaction.load(w.svc.runtime, w.seat.name)['reason'] == WORDS[state]
     else:
         assert w.calls == ['down', 'fresh'] and hand in w.carried[-1]
+
+
+PENDING = 'a refresh of it is pending or unsettled; automatic fresh held'
+UNREADABLE = 'a refresh record cannot be read; automatic fresh held'
+WORDS = {'request filed': PENDING, 'request claimed': PENDING, 'use starting': PENDING, 'use failed': PENDING,
+         'use without its reason': UNREADABLE, 'use unreadable': UNREADABLE,
+         'request unreadable': 'explicit lifecycle request pending or uncertain; automatic fresh held'}
+
+
+@pytest.mark.parametrize('raw', ['{broken', json.dumps(dict(seat='SEAT'))])
+def test_a_request_unreadable_when_the_refresh_check_reads_it_holds_in_the_lifecycle_checks_words(world, raw):
+    """Unreadable, or of no known kind for this seat, between the lifecycle check and the refresh check: which
+    request it is, is not known, so the refresh check holds in the lifecycle check's own words, never in a
+    refresh's."""
+    w = world
+    request(w, 'json', raw.replace('SEAT', w.seat.name))
+    assert compaction.refresh_hold(w.seat) == compaction.LIFECYCLE_UNCERTAIN
+    assert compaction.refresh_hold(w.seat) == 'explicit lifecycle request pending or uncertain; automatic fresh held'
+
+
+def test_the_two_refresh_lines_are_the_desks_words():
+    assert compaction.REFRESH_PENDING == PENDING and compaction.REFRESH_UNREADABLE == UNREADABLE
 
 
 @pytest.mark.parametrize('settled', [False, True])

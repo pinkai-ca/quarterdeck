@@ -615,8 +615,8 @@ def obstruction(seat, data, record, reading):
         return 'recovery or delivery uncertainty; automatic fresh held'
     if lifecycle_pending(seat.ship.runtime, seat.name):
         return 'explicit lifecycle request pending or uncertain; automatic fresh held'
-    if refresh_pending(seat):
-        return 'a refresh request of it, or its fresh start, is pending or unsettled; automatic fresh held'
+    if reason := refresh_hold(seat):
+        return reason
     if relaunch_intent.pending(seat):  # an earlier start cut short (a refresh's among them) is left to its own finish
         return UNFINISHED
     attempts, store = post.Attempts(seat.ship.runtime), post.Store(seat.ship.runtime)
@@ -659,13 +659,38 @@ def carried_handoff(seat, data):
     return None
 
 
-def refresh_pending(seat):
-    """A refresh request for this seat goes first: filed, claimed or unreadable, or a use of it that the records do not
-    prove over (handoff_refresh's own rule; an unreadable use holds every seat, as it holds the refresh rule)."""
+REFRESH_PENDING = 'a refresh of it is pending or unsettled; automatic fresh held'
+REFRESH_UNREADABLE = 'a refresh record cannot be read; automatic fresh held'
+LIFECYCLE_UNCERTAIN = 'explicit lifecycle request pending or uncertain; automatic fresh held'
+
+
+def refresh_hold(seat) -> str | None:
+    """Why a refresh holds the automatic fresh start, or None; a refresh goes first. A refresh request for this seat,
+    filed or claimed, or a use of it that the records do not prove over: REFRESH_PENDING. A use record that cannot be
+    read, of any seat (handoff_refresh's own rule): REFRESH_UNREADABLE. A request file that cannot be read, or one of
+    this seat's of no known kind (the lifecycle check before this one holds them first; seen here only if one changes
+    between the two): that check's own words, since which request it is, is not known."""
     from . import handoff_refresh
-    return (lifecycle_pending(seat.ship.runtime, seat.name, kinds=frozenset({'refresh'}))
-            or any(use.get('phase') == 'unknown' or (use.get('seat') == seat.name and handoff_refresh._open_use(use, seat))
-                   for use in handoff_refresh.records(seat.ship.runtime)))
+    folder = seat.ship.runtime / 'requests'
+    for request in [*folder.glob('*.json'), *folder.glob('*.claimed')]:
+        try:
+            data = json.loads(request.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return LIFECYCLE_UNCERTAIN
+        if isinstance(data, dict) and data.get('seat') == seat.name:
+            if not isinstance(data.get('kind'), str):
+                return LIFECYCLE_UNCERTAIN
+            if data['kind'] == 'refresh':
+                return REFRESH_PENDING
+    uses = handoff_refresh.records(seat.ship.runtime)
+    if any(use.get('phase') != 'unknown' and use.get('seat') == seat.name and handoff_refresh._open_use(use, seat)
+           for use in uses):
+        return REFRESH_PENDING
+    if any(use.get('phase') == 'unknown' for use in uses):
+        return REFRESH_UNREADABLE
+    return None
 
 
 def lifecycle_pending(runtime, name, kinds=None):
