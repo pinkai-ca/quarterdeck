@@ -467,13 +467,13 @@ def render_table(data: dict) -> list[str]:
     recovery_lines += list(getattr(facts, "credential_recoveries", None) or [])
     recovery_lines += list(getattr(facts, "post_waits", None) or [])
     recovery_lines += list(getattr(facts, "pool_forecasts", None) or [])
-    rows = [head, *recovery_lines, f"{'seat':<10} {'activity':<24} {'door':<40} {'order':<10} {'today':>8}  harness · provider · pool · model · effort"]
+    rows = [head, *recovery_lines, f"{'seat':<10} {'activity':<24} {'door':<40} {'order':<10} {'tokens today':>12}  harness · provider · pool · model · effort"]
     if accounting := getattr(facts, 'accounting', None):
         rows.insert(1, accounting)
     if data.get('accounting_note'):
         rows.insert(1, data['accounting_note'])
     for r in data["seats"]:
-        rows.append(f"{r.name:<10} {str(r.activity):<24} {str(r.door):<40} {r.order_text:<10} {str(r.today):>8}  {r.harness_text} · {r.provider_name or 'unknown'} · {r.pool} · {r.model_text} · {r.effort_text}")
+        rows.append(f"{r.name:<10} {str(r.activity):<24} {str(r.door):<40} {r.order_text:<10} {str(r.today):>12}  {r.harness_text} · {r.provider_name or 'unknown'} · {r.pool} · {r.model_text} · {r.effort_text}")
         if warning := getattr(r, 'selection_text', None):
             rows.append(f"  {warning}")
         if r.compaction:

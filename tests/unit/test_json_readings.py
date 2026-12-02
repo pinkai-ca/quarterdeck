@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 
 from quarterdeck import cli, doctor, post, standing, watch
+from quarterdeck.door import Reading
 from quarterdeck.drill import Check
 from quarterdeck.harness.base import Join, Screen, State
+from quarterdeck.ledger import Count
 from quarterdeck.seat import Seat
 from quarterdeck.tmux import Pane
 
@@ -73,6 +75,23 @@ def test_status_and_line_expose_seats_orders_and_facts(invoke, drydock):
     assert text.startswith("service down; qd up restarts it\nseat ")
     assert f"  {order.short} desk → captain · " in text and text.endswith(" · a subject\n")
     assert invoke("status", "--line", json_output=False).startswith("SERVICE DOWN · 1 waiting, oldest 0m")
+
+
+@pytest.mark.parametrize("command", ["status", "watch"])
+def test_seat_table_labels_the_twelve_column_token_count(invoke, monkeypatch, command):
+    row = watch.SeatReading("quill", watch.Activity("off", "down"), Reading(False, "down", "qd up"),
+                            None, Count(640, 1), "synthetic", None, "fake", provider_name="Synthetic")
+    monkeypatch.setattr(watch, "status_reading",
+                        lambda *_: dict(service="down", seats=[row], open_orders=[], usage=[]))
+    monkeypatch.setattr("quarterdeck.status_snapshot.request", lambda _: False)
+    text = invoke(command, json_output=False).splitlines()
+    assert text[1:3] == [
+        "seat       activity                 door                                     order      tokens today  "
+        "harness · provider · pool · model · effort",
+        "quill      off, down                obstructed: down, qd up                  -                  640+  "
+        "fake · Synthetic · synthetic · - · -",
+    ]
+    assert invoke(command)["seats"][0]["today"] == {"known": 640, "unmeasured": 1}
 
 
 def test_watch_keeps_null_state_and_full_screen_fields(invoke, drydock, monkeypatch):

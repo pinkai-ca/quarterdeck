@@ -1680,7 +1680,7 @@ def cmd_ledger(args: argparse.Namespace) -> Reading:
     else:
         with book:
             data = ledger_reading.collect(book, ship, by=args.by, tools=args.tools)
-    return Reading(data, ledger_reading.render)
+    return Reading(data, ledger_reading.render, default_ship_heading=ship.name if data["available"] else None)
 
 
 def cmd_daily_live(args: argparse.Namespace) -> list[str]:

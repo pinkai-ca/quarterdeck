@@ -5,6 +5,7 @@ Every case runs in a synthetic project folder; nothing reads or writes the real 
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import shlex
@@ -15,7 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from quarterdeck import cli, doctor, fleet_post, install, post, ship as shipmod, standing
+from quarterdeck import cli, doctor, fleet_post, install, ledger_reading, post, ship as shipmod, standing
+from quarterdeck.ledger import Ledger
 from tests.checkout_free import checkout_free  # noqa: F401
 from quarterdeck.ship import ShipError
 
@@ -223,6 +225,41 @@ def test_the_json_reading_carries_the_default_ship_as_a_field(project, capsys):
     code, out, _ = run(capsys, "--json", "ledger")
     data = json.loads(out)
     assert code == 0 and data["default_ship"] == "endeavour"
+
+
+@pytest.mark.parametrize(("options", "first_line"), [
+    ((), "pool fake · provider Synthetic · subscription · native harness fake"),
+    (("--by", "seat"),
+     "seat                           turns     cached  uncached   cache-w  written     cost   tools    fail"
+     "     min   cpu-s written-MB"),
+    (("--tools",), "tool                      calls   seconds failed"),
+], ids=["pools", "rollup", "tools"])
+def test_default_ledger_tables_put_the_declared_ship_name_above_the_table(
+        project, capsys, monkeypatch, options, first_line):
+    folder = ship(project, "second")
+    (folder / "ship.toml").write_text(shipmod.edit(DRYDOCK.read_text(), "ship", "name", "Second"))
+    mark(project, "second\n")
+    with Ledger(folder / "runtime" / "ledger.sqlite"):
+        pass
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2030, 1, 12, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(ledger_reading, "datetime", Clock)
+    command = ("ledger", *options)
+    named = ("--ship", str(folder))
+    code, named_text, err = run(capsys, *named, *command)
+    assert code == 0 and not err and named_text.splitlines()[0] == first_line
+    code, default_text, err = run(capsys, *command)
+    assert (code, default_text, err) == (0, "Default ship: Second\n" + named_text, "")
+
+    code, named_json, err = run(capsys, "--json", *named, *command)
+    assert code == 0 and not err
+    code, default_json, err = run(capsys, "--json", *command)
+    assert code == 0 and not err
+    assert json.loads(default_json) == {**json.loads(named_json), "default_ship": "second"}
 
 
 def test_a_named_ship_is_not_called_the_default(project, capsys, monkeypatch):

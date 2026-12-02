@@ -16,6 +16,7 @@ from . import closed_pipe
 class Reading:
     data: Any
     render: Callable[[Any], str | list[str]]
+    default_ship_heading: str | None = None
 
 
 def value(item: Any) -> Any:
@@ -34,11 +35,16 @@ def value(item: Any) -> Any:
 
 
 def with_default_ship(result: Any, name: str) -> Any:
-    """A result acted on the default ship says so: its first line carries "(default ship: <name>)", and its JSON
-    the field default_ship."""
+    """Name the default ship with a heading when supplied, otherwise with a first-line suffix.
+
+    The JSON field default_ship always identifies the selected folder.
+    """
     note = f"(default ship: {name})"
 
     def first(rendered):
+        if isinstance(result, Reading) and result.default_ship_heading is not None:
+            heading = f"Default ship: {result.default_ship_heading}"
+            return [heading, rendered] if isinstance(rendered, str) else [heading, *rendered]
         if isinstance(rendered, str):
             head, newline, rest = rendered.partition("\n")
             return f"{head} {note}" + newline + rest if head else note + newline + rest
