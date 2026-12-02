@@ -174,12 +174,15 @@ def test_a_desk_whose_post_is_held_refuses_before_the_stop_within_the_limit(ship
 
 
 def test_no_view_of_a_queued_refresh_request_offers_a_cancel_command(ship, tmux):
-    from quarterdeck import request_queue, watch
+    from quarterdeck import request_queue, ship_locks, watch
+    lock = ship_locks.path(ship.runtime, 'request.lock')  # as a running ship has it: other kinds are offered a cancel
+    ship_locks.prepare(lock)
+    lock.touch(mode=0o600)
     path = request_queue.enqueue(ship.runtime, 'refresh', {'seat': 'worker-1', 'order': 'ord-x'}, name='120000-refresh-1')
     other = request_queue.enqueue(ship.runtime, 'stop', {'seat': 'worker-1'}, name='120000-stop-1')
     rows = request_queue.pending(ship.runtime)
     by_kind = {row['kind']: request_queue.describe(row) for row in rows}
-    assert 'cancel' not in by_kind['refresh'] and '--cancel' in by_kind['stop'], by_kind
+    assert 'cancel' not in by_kind['refresh'] and 'qd cancel 120000-stop-1' in by_kind['stop'], by_kind
     assert 'cancel' not in request_queue.headline([r for r in rows if r['kind'] == 'refresh'][0])
     table = '\n'.join(watch.render_table(watch.status_reading(ship, tmux)))
     seat_view = '\n'.join(watch.table(ship, tmux))

@@ -308,7 +308,16 @@ def test_a_real_claim_reads_as_taken(ship):
     assert row['claimed'] is True and request_queue.describe(row).endswith('taken by the service; no result yet')
 
 
+def request_lock(ship):
+    """The ship's request lock, as a running ship has it: a request is offered its exact-id cancel only then."""
+    from quarterdeck import ship_locks
+    lock = ship_locks.path(ship.runtime, 'request.lock')
+    ship_locks.prepare(lock)
+    lock.touch(mode=0o600)
+
+
 def test_other_kinds_rows_are_unchanged(ship):
+    request_lock(ship)
     request_queue.enqueue(ship.runtime, 'stop', {'seat': 'worker-1'}, name='120000-stop-1')
     [row] = [row for row in request_queue.pending(ship.runtime) if row['kind'] == 'stop']
-    assert request_queue.describe(row).endswith('; cancel: qd restart worker-1 --cancel 120000-stop-1')
+    assert request_queue.describe(row).endswith('\n  cancel: qd cancel 120000-stop-1')  # main's own exact-id cancel
