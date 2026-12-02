@@ -433,6 +433,38 @@ def test_a_start_the_gate_still_holds_holds_the_start_and_is_never_a_failed_pass
     assert w.calls == ['down', 'fresh'], 'settled: one start follows'
 
 
+
+def test_a_busy_post_while_saving_that_hold_ends_the_pass_quietly_and_the_next_saves_it(world, monkeypatch):
+    """The gate holds an earlier start, and the seat's post is busy just when that hold would be saved: the pass ends
+    with nothing saved and nothing raised, and the next pass saves the hold."""
+    from contextlib import contextmanager
+    from quarterdeck import ship_locks
+    from quarterdeck.seat import LaunchUnreadable
+    w = world
+    due(w)
+    seen = []
+
+    def held(seat):
+        seen.append(seat.name)
+        raise LaunchUnreadable(f'{seat.name} held: the record of an earlier start of it cannot be read; nothing '
+                               'more is started')
+    real_admission = compaction.post.admission
+
+    @contextmanager
+    def busy_after_the_reading(runtime, name, *args, **kwargs):
+        if seen:  # only once the held launch was read: the point where the hold would be saved
+            raise ship_locks.Busy('synthetic: the post is busy')
+        with real_admission(runtime, name, *args, **kwargs) as held_admission:
+            yield held_admission
+    before = compaction.load(w.svc.runtime, w.seat.name)
+    monkeypatch.setattr(type(w.seat), 'launched', held)
+    monkeypatch.setattr(compaction.post, 'admission', busy_after_the_reading)
+    compaction.tick(w.seat)  # raises nothing: the service logs no error for the pass
+    assert seen and w.calls == [] and compaction.load(w.svc.runtime, w.seat.name) == before, 'nothing saved'
+    monkeypatch.setattr(compaction.post, 'admission', real_admission)
+    compaction.tick(w.seat)
+    assert compaction.load(w.svc.runtime, w.seat.name)['reason'] == compaction.UNFINISHED and w.calls == []
+
 def with_desk(w, monkeypatch):
     monkeypatch.setitem(w.svc.ship.seats, 'desk', SeatSpec('desk', 'crew', 'desk', w.program, ('synthetic',)))
     monkeypatch.setattr(w.svc, 'seat', lambda name: w.seat)

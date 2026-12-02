@@ -788,13 +788,16 @@ def tick(seat):
     except BusyHeld:
         raise  # its words are the whole hold; nothing of the journal changes
     except UnfinishedStart as held:  # before any claim: nothing is claimed or ended, and the reading is not unknown
-        with post.admission(runtime, seat.name):
-            try:
-                data = load(runtime, seat.name) or new()
-            except ShipError:
-                return
-            data['reason'] = str(held)
-            save(runtime, seat.name, data)
+        try:
+            with post.admission(runtime, seat.name):
+                try:
+                    data = load(runtime, seat.name) or new()
+                except ShipError:
+                    return
+                data['reason'] = str(held)
+                save(runtime, seat.name, data)
+        except ship_locks.Busy:
+            return  # its post busy: nothing saved, and the next pass looks again
     except (OSError, ShipError) as error:
         if isinstance(error, ship_locks.Busy) and not lifecycle_taken and armed(runtime, seat.name):
             raise BusyHeld('fresh start', 'fresh start') from None  # before the claim: nothing saved or ended
