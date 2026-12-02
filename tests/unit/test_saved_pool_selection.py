@@ -60,7 +60,7 @@ def migrated(tmp_path, monkeypatch):
     healthy_source = own(healthy, '%2')
     worker = Seat(changed, changed.seat('worker'), tmux)
 
-    def open_window(seat, argv, env, path):
+    def open_window(seat, argv, env, path, attempt=None):
         launches.append((seat.spec.harness, seat.pool.name, argv))
         if 'resume' not in argv:
             fresh = CodexShape(seat.home, tmp_path, 'synthetic-fresh', seat.spec.model)

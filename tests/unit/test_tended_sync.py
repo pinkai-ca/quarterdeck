@@ -786,7 +786,7 @@ def test_the_service_applies_a_pin_restart_through_the_real_strict_restart(pinne
     monkeypatch.setenv('PATH', f'{machine.parent}{os.pathsep}{os.environ["PATH"]}')
     panes, launches = {}, []
 
-    def open_window(self, argv, env, path):
+    def open_window(self, argv, env, path, attempt=None):
         pane = Pane(f'%{len(launches) + 1}', 'Crew', self.name, os.getpid(), 100, 25, False, False, None)
         panes[pane.id] = pane
         launches.append(list(argv))

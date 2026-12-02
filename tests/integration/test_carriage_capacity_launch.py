@@ -26,7 +26,7 @@ def prepared(tmp_path, monkeypatch, *, policy=6000):
     brief.write_text('Invented standing instructions.\n')
     monkeypatch.setattr(standing, 'render', lambda *_args: brief)
     opened = []
-    def open_window(argv, env, path):
+    def open_window(argv, env, path, attempt=None):
         opened.append((argv, env, path))
         return SimpleNamespace(id='%synthetic-pane', pid=4321)
     monkeypatch.setattr(seat, '_open_window', open_window)

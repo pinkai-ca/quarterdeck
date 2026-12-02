@@ -90,7 +90,7 @@ def world(tmp_path, monkeypatch):
     (seat.trusted / 'record').write_text(str(record.path))
     seat.record()
 
-    def start(argv, env, path):
+    def start(argv, env, path, attempt=None):
         live.launches.append(argv)
         if live.start_error:
             raise live.start_error

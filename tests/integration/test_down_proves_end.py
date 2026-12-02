@@ -46,12 +46,13 @@ def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
     descriptor = None
     open_window = seat._open_window
 
-    def open_gated(argv, env, path):
+    def open_gated(argv, env, path, attempt=None):
         nonlocal descriptor
         if descriptor is not None:
-            return open_window(argv, env, path)
+            return open_window(argv, env, path, attempt=attempt)
         assert argv[1:3] == ["-m", "quarterdeck.fakeharness"]
-        pane = open_window([argv[0], "-c", GATED_PROGRAM, str(waiting), str(release), *argv[3:]], env, path)
+        pane = open_window([argv[0], "-c", GATED_PROGRAM, str(waiting), str(release), *argv[3:]], env, path,
+                           attempt=attempt)
         descriptor = os.pidfd_open(pane.pid)
         return pane
 

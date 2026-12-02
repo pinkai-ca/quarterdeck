@@ -114,7 +114,7 @@ def test_real_launch_writer_keeps_old_launch_and_model_readers_usable(tmp_path, 
     monkeypatch.setattr(endpoint, 'choose', lambda pool, model: endpoint.Choice('local', 'm', 4096, 1024))
     monkeypatch.setattr(seat.harness, 'version', lambda: 'synthetic')
     monkeypatch.setattr(seat.harness, 'program', sys.executable)
-    monkeypatch.setattr(seat, '_open_window', lambda *args: Pane('%1', 'crew', 'worker', 2, 80, 24, False, False, None))
+    monkeypatch.setattr(seat, '_open_window', lambda *args, attempt=None: Pane('%1', 'crew', 'worker', 2, 80, 24, False, False, None))
     monkeypatch.setattr(seat, '_survives', lambda *args: None)
     seat.up(resume=False)  # real persistence path, no actual program, pane or provider
     launched = seat.launched()

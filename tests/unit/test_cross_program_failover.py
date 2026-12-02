@@ -57,7 +57,7 @@ def running(tmp_path, monkeypatch, request):
         reseeds.extend((s.pool.name, s.harness.name, s.launched().pool) for s in seats if s.launched())
         return original_reseed(ship, seats, **bounds)
 
-    def open_window(argv, env, path):
+    def open_window(argv, env, path, attempt=None):
         launches.append(argv)
         if seat.harness.name == 'codex' and 'resume' in argv:
             record = source
@@ -293,7 +293,7 @@ def test_reported_submission_with_skipped_old_record_settles_on_its_original_ide
 def test_failed_destination_launch_keeps_its_selected_program_without_a_retry_loop(running, monkeypatch):
     r = running
     with monkeypatch.context() as patch:
-        def fail(*args):
+        def fail(*args, attempt=None):
             raise OSError('synthetic launch failure')
         patch.setattr(r.seat, '_open_window', fail)
         r.svc.failover()

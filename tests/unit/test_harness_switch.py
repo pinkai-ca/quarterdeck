@@ -112,7 +112,7 @@ def test_down_switch_fresh_join_and_history_use_original_reader_pool_and_quota(t
     # Real fresh lifecycle; only opening the synthetic process and its version are substituted.
     created = []
 
-    def open_window(*args):
+    def open_window(*args, attempt=None):
         rec = CodexShape(seat.home, tmp_path, "synthetic-new", "synthetic-model")
         rec.begin("new synthetic input", "synthetic-model", "low")
         rec.end("new synthetic reply")

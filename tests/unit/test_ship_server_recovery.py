@@ -362,7 +362,7 @@ def choice_world(tmp_path, monkeypatch):
                 svc.ledger.record_usage(pool, Usage((Window('5h', 0.2, at + timedelta(hours=1)),), at))
         starts, reseeds = [], []
 
-        def open_window(seat, argv, env, path):
+        def open_window(seat, argv, env, path, attempt=None):
             with pytest.raises(lifecycle.Busy):
                 with lifecycle.claim(ship.runtime, seat.name):
                     pytest.fail('the launch escaped its original lifecycle claim')
@@ -835,12 +835,12 @@ def test_named_up_leaves_sqlite_readable_and_writable_during_launch(choice_world
     stub_up_cli(w, monkeypatch)
     original = seatmod.Seat._open_window
 
-    def open_window(seat, *args):
+    def open_window(seat, *args, attempt=None):
         rows = resting_failover.attempts(runtime)
         assert rows[name] == shipmod.replace(attempt, phase='releasing', origin='failed')
         assert rows[neighbor.name] == other
         assert resting_failover.outcome(runtime, other, 'launched', 'neighbor destination')
-        return original(seat, *args)
+        return original(seat, *args, attempt=attempt)
 
     monkeypatch.setattr(seatmod.Seat, '_open_window', open_window)
     cli.cmd_up(SimpleNamespace(seat=name, fresh=False))
@@ -860,9 +860,9 @@ def test_busy_finish_leaves_live_release_for_retry(choice_world, monkeypatch):
     original = seatmod.Seat._open_window
     db = sqlite3.connect(runtime / resting_failover.FILE)
 
-    def open_window(seat, *args):
+    def open_window(seat, *args, attempt=None):
         db.execute('BEGIN IMMEDIATE')
-        return original(seat, *args)
+        return original(seat, *args, attempt=attempt)
 
     try:
         with monkeypatch.context() as launch:

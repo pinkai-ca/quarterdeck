@@ -315,7 +315,7 @@ def test_seat_launch_reads_the_selected_version_in_a_fresh_runtime_home(tmp_path
     seat = Seat(ship, spec, SimpleNamespace(pane=lambda ident: None))
     opened, executions = [], []
 
-    def open_window(argv, env, path):
+    def open_window(argv, env, path, attempt=None):
         opened.append((argv[0], path))
         return Pane("%7", "crew", "worker", 1007, 80, 24, False, False, None)
 

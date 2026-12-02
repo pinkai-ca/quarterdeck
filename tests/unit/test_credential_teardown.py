@@ -90,7 +90,7 @@ model="synthetic-model"
 ''')
     tmux = Tmux()
 
-    def open_window(self, argv, env, path):
+    def open_window(self, argv, env, path, attempt=None):
         ident = f"%{len(tmux.panes) + 10}"
         tmux.panes[ident] = Pane(ident, "crew", self.name, 200 + len(tmux.panes), 80, 24, False, False, None)
         return tmux.panes[ident]

@@ -312,7 +312,7 @@ def test_restart_rebuilds_generated_policy_before_opening_the_program(tmp_path, 
     monkeypatch.setattr(seatmod.shutil,'which',lambda *args,**kwargs:'/synthetic/codex')
     launches = []
 
-    def open_window(argv,env,path):
+    def open_window(argv,env,path, attempt=None):
         config = tomllib.loads((seat.home/'config.toml').read_text())
         assert config['sandbox_mode'] == 'danger-full-access' and config['approval_policy'] == 'never'
         assert 'sandbox_workspace_write' not in config

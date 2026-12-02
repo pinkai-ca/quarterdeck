@@ -68,7 +68,7 @@ def test_restart_adopts_pin_and_keeps_saved_conversation(machines, monkeypatch):
     launches = []
     tmux = SimpleNamespace(pane=panes.get)
 
-    def open_window(self, argv, env, path):
+    def open_window(self, argv, env, path, attempt=None):
         assert env['DISABLE_AUTOUPDATER'] == '1'
         assert json.loads((self.home / 'settings.json').read_text())['env']['DISABLE_AUTOUPDATER'] == '1'
         pane = Pane(f'%{len(launches) + 1}', 'Synthetic', 'example', os.getpid(), 100, 25, False, False, None)
@@ -155,7 +155,7 @@ def test_key_wrapper_keeps_the_pin_as_its_exec_program(machines, key_file, monke
     seat = Seat(replace(ship, pools={'test': pool}), ship.seats['example'], SimpleNamespace(pane=lambda ident: None))
     monkeypatch.setattr(seat, '_path', lambda: os.environ['PATH'])
     monkeypatch.setattr(seat, '_survives', lambda *args: None)
-    monkeypatch.setattr(seat, '_open_window', lambda *args: Pane('%1', 'Synthetic', '', os.getpid(), 100, 25, False, False, None))
+    monkeypatch.setattr(seat, '_open_window', lambda *args, attempt=None: Pane('%1', 'Synthetic', '', os.getpid(), 100, 25, False, False, None))
     seat.up(resume=False)
     argv = seat.launched().argv
     assert argv[3] == key_launch.MODULE and key_launch.inner(argv)[0] == str(program)

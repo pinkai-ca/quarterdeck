@@ -54,7 +54,7 @@ def test_account_same_record_failover_restart_and_delayed_metadata(tmp_path, mon
     monkeypatch.setattr(seat, '_survives', lambda *args: None)
     launches = []
 
-    def open_window(argv, env, path):
+    def open_window(argv, env, path, attempt=None):
         launches.append(argv)
         active['pane'] = Pane('%2', 'crew', 'worker', 1002, 80, 24, False, False, None)
         return active['pane']

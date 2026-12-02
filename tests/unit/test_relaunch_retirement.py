@@ -91,7 +91,7 @@ def leave_mid_wait(w, monkeypatch, kind, resume):
 
 
 def record_starts(w, monkeypatch, *, previous=None):
-    def open_window(seat, argv, env, path):
+    def open_window(seat, argv, env, path, attempt=None):
         assert not w.alive and not w.marker.exists() and seat.launched() == previous
         w.starts.append((argv, seat.pool.name))
         w.pane = SimpleNamespace(id='%2', pid=124, dead=False)

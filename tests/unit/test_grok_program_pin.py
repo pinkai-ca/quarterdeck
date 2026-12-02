@@ -193,7 +193,7 @@ def test_cross_program_move_verifies_the_pin_at_first_launch(pinned, monkeypatch
     assert candidate.harness.name == 'codex' and candidate.pool.name == 'source'
     launched = []
 
-    def open_window(argv, env, path):
+    def open_window(argv, env, path, attempt=None):
         output = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=5, check=True)
         launched.append((argv[0], output.stdout.strip()))
         return Pane('%1', 'Synthetic', 'example', os.getpid(), 100, 25, False, False, None)

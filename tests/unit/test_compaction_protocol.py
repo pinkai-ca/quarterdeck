@@ -883,7 +883,7 @@ sys.stdin.read(1)
         prompt.write_text(first)
         return Launch((sys.executable, str(fake), str(template.path), str(target), str(prompt), str(brief)), {})
     monkeypatch.setattr(w.seat.harness, 'launch', launch)
-    def open_window(argv, env, path):
+    def open_window(argv, env, path, attempt=None):
         assert not old_alive(old.pid, old.start)
         late.append(w.svc.store.new('answer', 'operator', w.seat.name, 'Synthetic arrival after the launch snapshot'))
         assert post.typed(late) not in first_messages[-1]

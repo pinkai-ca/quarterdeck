@@ -69,7 +69,7 @@ def test_claude_launch_uses_the_pin_model_and_existing_key_launcher(tmp_path, ke
     panes = {}
     tmux = SimpleNamespace(pane=panes.get)
 
-    def opened(self, argv, env, path):
+    def opened(self, argv, env, path, attempt=None):
         inner = key_launch.inner(argv)
         assert inner[0] == str(pinned)
         assert inner[inner.index('--model') + 1] == MODEL
