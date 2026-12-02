@@ -298,7 +298,13 @@ def plan(ship: Ship, seat_name: str, seat_folder: Path, seat_home: Path, workspa
         raise ShipError(f"{seat_name}: sandboxed, and its qd resolves to {os.path.realpath(qd)}, inside another ship's "
                         f"runtime ({elsewhere}); no jail binds another ship's runtime, so the seat could not post. "
                         "Run qd from this ship's own installed copy, or from the framework's checkout")
-    folders = [f for f in (*program_folders(programs, path, home), *hidden_folders(programs, path, home))
+    # A covered checkout's interpreter is bound back wherever the checkout lies: program_folders takes only folders
+    # under the operator's home, and a checkout outside it would otherwise hide its own interpreter under its cover.
+    checkout = checkout_shown()
+    interpreter = ([folder for folder in interpreter_shown(checkout[0]) if folder.is_dir()]
+                   if checkout is not None and not checkout[0].is_relative_to(workspace) else [])
+    folders = [f for f in dict.fromkeys((*program_folders(programs, path, home), *hidden_folders(programs, path, home),
+                                         *interpreter))
                if f != workspace and workspace not in f.parents
                and all(bindable(place, ship, fleet) for place in (f, Path(os.path.realpath(f))))
                and not reaches_through_link(f, ship, fleet)]
@@ -790,9 +796,22 @@ def checkout_shown() -> tuple[Path, tuple[Path, ...]] | None:
     if checkout is None:
         return None
     root = checkout.resolve()
-    prefix = Path(sys.prefix).resolve()
-    kept = (root / 'src', root / 'standing-orders', *((prefix,) if prefix != root and prefix.is_relative_to(root) else ()))
-    return root, kept
+    return root, (root / 'src', root / 'standing-orders', *interpreter_shown(root))
+
+
+def running_code() -> Path:
+    """The folder the framework's own code is imported from: a checkout's src, or an installed copy's packages."""
+    return Path(__file__).resolve().parent.parent
+
+
+def interpreter_shown(root: Path) -> tuple[Path, ...]:
+    """What the interpreter needs of a checkout to start a jail's launcher: its environment (sys.prefix, a .venv in
+    it), the install prefix of the real file its executable links to, and the framework code it runs; each only where
+    it lies inside the checkout and is not the checkout itself. A venv whose python links outside, as usual, adds
+    its own folder and the code it runs."""
+    real = Path(os.path.realpath(sys.executable)).parent
+    places = {Path(sys.prefix).resolve(), real.parent if real.name == 'bin' else real, running_code()}
+    return tuple(sorted(place for place in places if place != root and place.is_relative_to(root)))
 
 
 def checkout_cover(jail) -> Path | None:

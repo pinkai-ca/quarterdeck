@@ -256,3 +256,103 @@ def test_a_hands_own_folder_inside_the_checkout_is_writable_and_the_rest_hidden(
     seen = probe(jail, WORKS, str(root), str(workspace), 'work/hands/y/marked', 'work/queue/marked', path=path)
     assert seen['written'] and (workspace / 'written').read_text() == 'ok', 'HAND-FOLDER-LOST'
     assert not seen['read'] and seen['siblings'] == [False, False], 'CHECKOUT-SHOWN'
+
+
+VENV_PROBE = r"""
+import json, os, sys
+print(json.dumps(dict(reached=True, listed=sorted(os.listdir(sys.argv[1])),
+                      hidden=[os.path.exists(path) for path in sys.argv[2:]])))
+"""
+
+
+def venv_checkout(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """A made-up checkout whose interpreter is a .venv inside it, made as GitHub's workflow makes one (``python -m
+    venv .venv`` in the checkout, its python a link to the base interpreter outside, and the checkout's own code
+    installed into it editable), with work and .git beside it. It lies outside the operator's home and outside every
+    folder the jail hides and binds back (HIDDEN leaves out the root that holds tmp_path), as a checkout under a
+    runner's work folder lies against a made-up home."""
+    root = tmp_path / 'checkout'
+    for folder in ('standing-orders', 'work', '.git'):
+        (root / folder).mkdir(parents=True)
+    (root / 'work' / 'marked').write_text('made-up')
+    (root / '.git' / 'marked').write_text('made-up')
+    shutil.copytree(Path(sandbox.__file__).parent, root / 'src' / 'quarterdeck',
+                    ignore=shutil.ignore_patterns('__pycache__'))
+    base = shutil.which('python3', path='/usr/bin:/bin')
+    subprocess.run([base, '-I', '-m', 'venv', '--without-pip', str(root / '.venv')], check=True, timeout=120)
+    [packages] = (root / '.venv').glob('lib/python3*/site-packages')
+    (packages / 'checkout-src.pth').write_text(str(root / 'src') + '\n')  # an editable install of the checkout
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: root)
+    monkeypatch.setattr(sandbox, 'running_code', lambda: root / 'src')
+    monkeypatch.setattr(sys, 'prefix', str(root / '.venv'))
+    monkeypatch.setattr(sys, 'executable', str(root / '.venv' / 'bin' / 'python'))
+    monkeypatch.setattr(sandbox, 'HIDDEN', tuple(r for r in sandbox.HIDDEN if not tmp_path.resolve().is_relative_to(r)))
+    home = tmp_path / 'operator-home'
+    home.mkdir()
+    return root, home
+
+
+def venv_jail(drydock: Path, tmp_path: Path, home: Path):
+    ship = shipmod.load(drydock)
+    shipmod.fence(ship)
+    own = own_seat(ship)
+    workspace = tmp_path / 'work'
+    workspace.mkdir(parents=True, exist_ok=True)
+    path = os.pathsep.join([str(Path(sys.executable).parent), '/usr/bin', '/bin'])
+    return sandbox.plan(ship, 'worker-1', own, own / 'home', workspace, sys.executable, path, home=home), path
+
+
+def test_a_jailed_start_from_a_checkout_whose_venv_is_inside_it_reaches_its_program(drydock, tmp_path, monkeypatch):
+    """Before the mend: 'bwrap: execvp <checkout>/.venv/bin/python: No such file or directory'. The checkout's cover
+    hid its own interpreter and the code it runs, which program_folders took only from the operator's home."""
+    root, home = venv_checkout(tmp_path, monkeypatch)
+    jail, path = venv_jail(drydock, tmp_path, home)
+    bound = [Path(os.path.realpath(f)) for f in jail.read_only]
+    assert root.resolve() / '.venv' in bound and root.resolve() / 'src' in bound, 'INTERPRETER-NOT-BOUND'
+    done = run(jail, [sys.executable, '-I', '-c', VENV_PROBE, str(root), str(root / 'work' / 'marked'),
+                      str(root / '.git' / 'marked')], path)
+    assert done.returncode == 0, ('PROGRAM-NOT-REACHED', done.stderr[-400:])
+    seen = json.loads(done.stdout.strip().splitlines()[-1])
+    assert seen['reached'] is True
+    assert seen['listed'] == ['.venv', 'src'], 'CHECKOUT-SHOWN'  # its interpreter and the code it runs, never work
+    assert seen['hidden'] == [False, False], 'CHECKOUT-SHOWN'  # work and .git stay covered
+
+
+def test_a_venv_python_linked_inside_the_checkout_binds_that_target_and_nothing_wider(tmp_path, monkeypatch):
+    """A .venv whose python links to an interpreter built inside the checkout: the real target's install prefix is
+    bound back with the .venv; the checkout, its work and its .git are not."""
+    root = tmp_path / 'checkout'
+    for folder in ('standing-orders', 'src', 'work', '.git', 'python/bin', '.venv/bin'):
+        (root / folder).mkdir(parents=True)
+    (root / 'python' / 'bin' / 'python3').write_text('made-up interpreter')
+    (root / '.venv' / 'bin' / 'python').symlink_to('../../python/bin/python3')
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: root)
+    monkeypatch.setattr(sys, 'prefix', str(root / '.venv'))
+    monkeypatch.setattr(sys, 'executable', str(root / '.venv' / 'bin' / 'python'))
+    real = root.resolve()
+    assert sandbox.interpreter_shown(real) == (real / '.venv', real / 'python')
+    _, kept = sandbox.checkout_shown()
+    assert set(kept) == {real / 'src', real / 'standing-orders', real / '.venv', real / 'python'}
+    assert not set(kept) & {real, real / 'work', real / '.git'}, 'CHECKOUT-SHOWN'
+
+
+def test_a_venv_python_linked_outside_the_checkout_adds_only_its_own_folder(tmp_path, monkeypatch):
+    root = tmp_path / 'checkout'
+    (root / '.venv' / 'bin').mkdir(parents=True)
+    (root / '.venv' / 'bin' / 'python').symlink_to(shutil.which('python3', path='/usr/bin:/bin'))
+    monkeypatch.setattr(sys, 'prefix', str(root / '.venv'))
+    monkeypatch.setattr(sys, 'executable', str(root / '.venv' / 'bin' / 'python'))
+    assert sandbox.interpreter_shown(root.resolve()) == (root.resolve() / '.venv',)
+
+
+def test_an_installed_copy_binds_nothing_more(drydock, tmp_path, monkeypatch):
+    """No checkout: no cover, and the new bind is never consulted: an installed copy's jail is planned as before."""
+    monkeypatch.setattr(sandbox, 'checkout_shown', lambda: None)
+
+    def consulted(root):
+        raise AssertionError('INSTALLED-COPY-CHANGED')
+    monkeypatch.setattr(sandbox, 'interpreter_shown', consulted)
+    home = tmp_path / 'operator-home'
+    home.mkdir()
+    jail, _ = venv_jail(drydock, tmp_path, home)
+    assert not any(flag == '--checkout' for flag, _ in sandbox.jail_mounts(jail)), 'COVER-WITHOUT-CHECKOUT'
