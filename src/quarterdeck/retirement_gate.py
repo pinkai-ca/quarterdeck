@@ -7,7 +7,7 @@ import stat
 import sqlite3
 import time
 
-from . import post, trusted_files
+from . import post, retirement_proof, trusted_files
 
 
 @dataclass(frozen=True)
@@ -80,6 +80,14 @@ def capture(service):
             launch = trusted_files.path(runtime, name, trusted_files.LAUNCH)
             if stamp(launch) is None:
                 stamp(launch.parent)  # a young removal cannot date a stable missing launch
+            for path in retirement_proof.trusted_sources(runtime, name):
+                if stamp(path) is None:
+                    stamp(path.parent)
+        reads = getattr(service, '_post_retirement_reads', None)
+        if reads is not None:
+            for path in sorted(reads.records):
+                stamp(path)
+                stamp(Path(str(path) + '-wal'))
         if stamp(root) != root_before:
             valid = False
         catching_up = service.ledger.catching_up()

@@ -18,7 +18,8 @@ import secrets
 import stat
 import time
 
-from . import trusted_files
+from . import retirement_proof, trusted_files
+from .retirement_proof import Proof
 from . import durable, post_dir, ship_locks
 from .ship import ShipError
 
@@ -231,8 +232,13 @@ def _recover(service, progress, counts, limit):
         try:
             with lifecycle.claim(service.runtime, name), post.admission(service.runtime, name), service.attempts._locked():
                 records = progress.read('attempts read', service.attempts.all, progress=progress)
-                messages = _settled(service.store, records, progress)
-                if any(message not in messages for message in data['messages']):
+                messages = progress.read('store read', service.store.all)
+                targets = _batch_targets(data)
+                if targets is None:
+                    return {**counts, 'held': 'batch proof unreadable'}
+                selection = select_seat(service, name, records, messages, {}, progress, targets=targets,
+                                        legacy='proofs' not in data)
+                if selection is None or not _batch_still_eligible(service.runtime, data, selection):
                     return {**counts, 'held': 'batch delivery unsettled'}
                 _resume(service, path, data, progress, counts)
                 return _prune_watch_evidence(service, counts, progress, limit, records=records)
@@ -242,7 +248,37 @@ def _recover(service, progress, counts, limit):
     return None
 
 
-def _batch(service, name, mine, proofs, progress, counts, known):
+def _batch_targets(data):
+    """Legacy batches have no per-attempt proof. A damaged new field is never legacy."""
+    attempts = data.get('attempts')
+    if not isinstance(attempts, dict):
+        return None
+    if 'proofs' not in data:
+        return dict.fromkeys(attempts)
+    proofs = data['proofs']
+    if (not isinstance(proofs, dict) or proofs.keys() != attempts.keys()
+            or any(not isinstance(proof, list) or len(proof) != 2
+                   or not all(isinstance(part, str) and part for part in proof)
+                   or proof[0] not in retirement_proof.CLASSES for proof in proofs.values())):
+        return None
+    return proofs
+
+
+def _batch_still_eligible(runtime, data, selection):
+    if not data['attempts'].keys() <= selection.attempts.keys():
+        return False
+    if 'proofs' not in data and any(not selection.eligibility.legacy_proof(message)
+                                   for message in data['messages']):
+        return False
+    restored = {proof.path.name for proof in selection.journals}
+    for name in data['journals']:
+        source = runtime / 'post' / 'pending' / data['seat'] / name
+        if name not in restored and (post_dir.exists(source) or not post_dir.exists(retired(source, runtime))):
+            return False
+    return True
+
+
+def _batch(service, name, mine, proofs, progress, counts, known, *, attempt_proofs=None):
     runtime = service.runtime
     root = runtime / 'post' / 'retired'
     progress()
@@ -260,6 +296,8 @@ def _batch(service, name, mine, proofs, progress, counts, known):
     data = dict(format=1, seat=name, messages=sorted(message_ids),
                 attempts={n: row(a) for n, a in mine.items()},
                 journals=journals)
+    if attempt_proofs is not None:
+        data['proofs'] = {n: attempt_proofs[n].saved() for n in mine}
     path = root / 'index' / (secrets.token_hex(16) + '.json')
     # Exactly one immutable index publication per pass, before its first rename.
     _replace_file(path, json.dumps(data, sort_keys=True) + '\n')
@@ -270,46 +308,24 @@ class SliceEnded(Exception):
     """Ordinary progress: the next scheduled pass resumes from intact files."""
 
 
-def _settled(store, records, progress):
-    # Take one whole message snapshot and finish classifying it against the whole attempt inventory.
-    # A partial inventory cannot establish either a final attempt or closure.
-    messages = progress.read('store read', store.all)
-    return progress.read('eligibility', _settled_messages, records, messages, progress)
-
-
-def _settled_messages(records, messages, progress):
-    latest = {}
-    for index, attempt in enumerate(records):
-        if index % 200 == 0:
-            progress()
-        latest[attempt.message] = attempt
-    _, closed, reported = _closure(messages, progress)
-    settled = set()
-    for index, message in enumerate(messages):
-        if index % 200 == 0:
-            progress()
-        identifier = message.id
-        attempt = latest.get(identifier)
-        if attempt is not None and _settled_latest(attempt, message, identifier in reported) and (
-                not message.obligation or identifier in closed):
-            settled.add(identifier)
-    return settled
-
-
 def _closure(messages, progress):
     by_id = {m.id: m for m in messages}
-    closed = set()
-    reported = set()
+    closed, strict_closed, reported = {}, {}, {}
     for index, message in enumerate(messages):
         if index % 200 == 0:
             progress()
         parent = by_id.get(message.re)
-        if parent is not None and message.kind == 'report' and message.sender == parent.to:
-            reported.add(parent.id)
-        if parent is not None and (parent.kind == 'question' and message.kind == 'answer'
-                or parent.kind == 'order' and message.kind == 'report' and message.sender == parent.to):
-            closed.add(parent.id)
-    return by_id, closed, reported
+        if parent is None:
+            continue
+        by_addressee = message.sender == parent.to
+        if by_addressee and message.kind == 'report':
+            reported.setdefault(parent.id, message)
+        if (parent.kind, message.kind) == ('question', 'answer') or (
+                by_addressee and (parent.kind, message.kind) == ('order', 'report')):
+            closed.setdefault(parent.id, message)
+            if by_addressee:
+                strict_closed.setdefault(parent.id, message)
+    return by_id, closed, strict_closed, reported
 
 
 def _settled_latest(attempt, message, reported):
@@ -358,6 +374,10 @@ def _launch_stamp(path):
     return None
 
 
+def _join(attempt):
+    return attempt.pane, attempt.pid, attempt.launched_at
+
+
 def _boundary_absent(path):
     try:
         path.lstat()
@@ -368,18 +388,136 @@ def _boundary_absent(path):
     return False
 
 
-def _group_negative(group, message, closed, reported):
-    if message is None:
-        return 'missing_message', None
-    if message.obligation and not closed:
-        return 'open_message', None
-    latest = group[-1]
-    if not _settled_latest(latest, message, reported):
-        return 'unsettled_latest', (latest, message.to, reported)
-    sibling = next((a for a in group if a.result not in FINISHED), None)
-    if sibling is not None:
-        return 'unfinished_sibling', sibling
-    return None, None
+class _Eligibility:
+    """Shared attempt predicates for preliminary selection, locked selection and replay."""
+
+    def __init__(self, service, groups, messages, progress, *, legacy=False, preliminary=False):
+        self.groups = groups
+        self.messages, self.closed, self.strict_closed, self.reported = _closure(messages, progress)
+        self.evidence = retirement_proof.Evidence(service.runtime, progress.reads)
+        self.progress = progress
+        self.legacy = legacy
+        self.preliminary = preliminary
+        self.unfinished = {}
+        self.by_attempt = {}
+
+    def legacy_proof(self, identifier):
+        group = self.groups.get(identifier)
+        message = self.messages.get(identifier)
+        if not group or message is None or message.obligation and identifier not in self.closed:
+            return None
+        latest = group[-1]
+        if latest.result in SETTLED:
+            return Proof('settled-delivery', latest.path.name)
+        if _settled_latest(latest, message, identifier in self.reported):
+            return Proof('reported-abandonment', self.reported[identifier].id)
+        return None
+
+    def decision(self, attempt):
+        identifier = attempt.message
+        message = self.messages.get(identifier)
+        group = self.groups[identifier]
+        if message is None:
+            return None, 'missing_message', None
+        strict = not self.legacy and retirement_proof.sensitive(attempt)
+        closed = self.strict_closed if strict else self.closed
+        open_message = message.obligation and identifier not in closed
+        if open_message and (not strict or attempt.result != 'launch'):
+            return None, 'open_message', None
+        if identifier not in self.unfinished:
+            self.unfinished[identifier] = next((a for a in group if a.result not in FINISHED), None)
+        if (sibling := self.unfinished[identifier]) is not None:
+            return None, 'unfinished_sibling', sibling
+        key = attempt.path.name
+        if key not in self.by_attempt:
+            if not strict:
+                self.by_attempt[key] = self.legacy_proof(identifier)
+            else:
+                self.by_attempt[key] = self.positive(attempt, message, group)
+        proof = self.by_attempt[key]
+        if proof is not None:
+            return proof, None, None
+        if open_message:
+            return None, 'open_message', None
+        return None, 'unsettled_latest', (group[-1], message.to, identifier in self.reported)
+
+    def positive(self, attempt, message, group, *, saved=None):
+        if attempt.seat != message.to:
+            return None
+
+        def accept(proof):
+            return proof is not None and (saved is None or proof.saved() == saved)
+
+        if closing := self.strict_closed.get(message.id):
+            proof = Proof('closing-' + closing.kind, closing.id)
+            if accept(proof):
+                return proof
+        from .pending_lifecycle import REPORTED
+        if (attempt.result == 'abandoned' and attempt.detail == REPORTED
+                and (report := self.reported.get(message.id)) is not None):
+            proof = Proof('reported-abandonment', report.id)
+            if accept(proof):
+                return proof
+        since = retirement_proof.moment(attempt.at)
+        if since is None:
+            return None
+        same_seat = [a for a in group if a.seat == attempt.seat]
+        if not message.obligation and (saved is None or saved[0] == 'thread-receipt'):
+            carries = [retirement_proof.moment(a.at) for a in same_seat if retirement_proof.indexed(a)]
+            receipt = self.evidence.receipt(attempt.seat, message.id)
+            # A later whole reading still supports replay if it is after the latest carry.
+            proof = Proof('thread-receipt', message.id)
+            if receipt is not None and None not in carries and receipt > max([since, *carries]) and accept(proof):
+                return proof
+        if not message.obligation and (saved is None or saved[0] == 'native-delivery'):
+            for later in reversed(same_seat):
+                when = retirement_proof.moment(later.at)
+                if when is not None and when > since and retirement_proof.exact_delivery(later):
+                    proof = Proof('native-delivery', later.path.name)
+                    if accept(proof):
+                        return proof
+        if saved is None or saved[0] == 'superseded-carriage':
+            if proof := self.supersession(attempt, saved=saved):
+                return proof
+        if not message.obligation and (saved is None or saved[0] == 'native-input'):
+            launches = [retirement_proof.launch_time(a) for a in same_seat if a is attempt
+                        or a.result == 'launch' and retirement_proof.moment(a.at) is not None
+                        and retirement_proof.moment(a.at) > since]
+            sources, cached = self.evidence.owned(message.to, launches)
+            if sources and self.preliminary:
+                return Proof('native-candidate', message.id)  # schedule locked work, never publish this class
+            proof = self.evidence.native(message, since, sources, cached, self.progress,
+                                         required=None if saved is None else saved[1])
+            if accept(proof):
+                return proof
+        return None
+
+    def supersession(self, attempt, *, saved=None):
+        message = self.messages.get(attempt.message)
+        if self.legacy or message is None or message.to != attempt.seat or attempt.result != 'launch':
+            return None
+        for later in reversed(self.groups[attempt.message]):
+            if retirement_proof.supersedes(attempt, later):
+                proof = Proof('superseded-carriage', later.path.name)
+                if saved is None or proof.saved() == saved:
+                    return proof
+        return None
+
+    def confirms(self, attempt, saved):
+        proof, reason, _ = self.decision(attempt)
+        if reason in ('missing_message', 'open_message', 'unfinished_sibling'):
+            return False
+        if proof is not None and proof.saved() == saved:
+            return True
+        if not self.legacy and retirement_proof.sensitive(attempt):
+            return self.positive(attempt, self.messages[attempt.message], self.groups[attempt.message],
+                                 saved=saved) is not None
+        # A later ordinary delivery can become latest between interrupted passes.
+        # The named historical positive remains evidence, subject to the same holds.
+        return (saved[0] == 'settled-delivery'
+                and any(a.path.name == saved[1] and a.result in SETTLED
+                        for a in self.groups[attempt.message])
+                and self.legacy_proof(attempt.message) is not None)
 
 
 def _selection(service, records, messages, progress):
@@ -401,8 +539,9 @@ def _selection(service, records, messages, progress):
     complete = service.store.inventory_complete() and all(stamps.values())
     if not complete:
         progress.blocked = True
-    by_id, closed, reported = _closure(messages, progress)
-    group_results, launch_stamps = {}, {}
+    eligibility = _Eligibility(service, groups, messages, progress, preliminary=True)
+    by_id, closed, reported = eligibility.messages, eligibility.closed, eligibility.reported
+    launch_stamps = {}
     candidates, pinned, pinned_seats = set(), {}, set()
     count = 0
     for index, attempt in enumerate(active):
@@ -425,10 +564,14 @@ def _selection(service, records, messages, progress):
             if reason == 'missing_message':
                 valid = message is None
             elif reason == 'open_message':
-                valid = message is not None and message.obligation and not is_closed
+                valid = (message is not None and message.obligation
+                         and (eligibility.decision(attempt)[1] == reason if retirement_proof.sensitive(attempt)
+                              else not is_closed))
             elif reason == 'unsettled_latest':
                 valid = (message is not None and group[-1] is witness[0]
-                         and message.to == witness[1] and has_report == witness[2])
+                         and message.to == witness[1] and has_report == witness[2]
+                         and (not retirement_proof.sensitive(attempt)
+                              or eligibility.decision(attempt)[1] == 'unsettled_latest'))
             elif reason == 'unfinished_sibling':
                 valid = by_name.get(witness.path.name) is witness
             elif reason == 'current_launch':
@@ -436,7 +579,8 @@ def _selection(service, records, messages, progress):
                     path = trusted_files.path(service.runtime, attempt.seat, trusted_files.LAUNCH)
                     launch_stamps[attempt.seat] = _launch_stamp(path)
                 valid = (launch_stamps[attempt.seat] == witness[0]
-                         and by_name.get(witness[1].path.name) is witness[1])
+                         and by_name.get(witness[1].path.name) is witness[1]
+                         and (_join(attempt) == _join(witness[1]) or not eligibility.supersession(attempt)))
                 if valid:
                     pinned[name] = entry
                     pinned_seats.add(attempt.seat)
@@ -450,49 +594,61 @@ def _selection(service, records, messages, progress):
         if attempt.result not in FINISHED:
             reason, witness = 'unfinished', None
         else:
-            if identifier not in group_results:
-                group_results[identifier] = _group_negative(group, message, is_closed, has_report)
-            reason, witness = group_results[identifier]
+            _, reason, witness = eligibility.decision(attempt)
         if reason is None:
             candidates.add(attempt.seat)
             count += 1
         elif complete:
             progress.reasons[reason] += 1
             cache.remember(name, stamp, reason, witness, progress.start)
+    if complete:
+        progress.reads.retain(eligibility.evidence.paths)
     return candidates, pinned, pinned_seats, count
 
 
-def _locked_candidates(current, reader, seat, old, settled, known_pins, progress):
+def _groups(records, progress):
     all_names, groups = {}, {}
-    for index, attempt in enumerate(current):
-        if index and index % 200 == 0:
+    for index, attempt in enumerate(records):
+        if index % 200 == 0:
             progress()
         all_names[attempt.path.name] = attempt
         groups.setdefault(attempt.message, []).append(attempt)
-    mine, pinned, group_results = {}, [], {}
+    return all_names, groups
+
+
+def _locked_candidates(current, reader, seat, old, eligibility, known_pins, progress, *, targets=None):
+    mine, selection_proofs, pinned, live_siblings = {}, {}, [], {}
     for index, attempt in enumerate(current):
-        if index and index % 200 == 0:
+        if index % 200 == 0:
             progress()
-        if attempt.seat != seat or attempt.path.parent != reader.dir or attempt.message not in settled:
-            continue
         name = attempt.path.name
+        if (attempt.seat != seat or attempt.result not in FINISHED
+                or (attempt.path.parent != reader.dir if targets is None else name not in targets)):
+            continue
         entry = known_pins.get(name)
         if entry is not None and reader.active_stamp(attempt) == entry.stamp:
             _, witness = entry.evidence
-            if all_names.get(witness.path.name) is witness and not old(witness):
+            if (any(a is witness for a in eligibility.groups[attempt.message]) and not old(witness)
+                    and (not old(attempt) or not eligibility.supersession(attempt))):
                 continue  # the fresh launch and inventory independently confirm the pin
+        proof, _, _ = eligibility.decision(attempt)
+        if proof is None:
+            continue
         progress.locked_examined += 1
-        if attempt.message not in group_results:
-            group = groups[attempt.message]
-            group_results[attempt.message] = (all(a.result in FINISHED for a in group),
-                                              next((a for a in group if not old(a)), None))
-        finished, sibling = group_results[attempt.message]
-        if finished:
-            if sibling is None:
-                mine[name] = attempt
-            else:
+        if attempt.message not in live_siblings:
+            live_siblings[attempt.message] = next((a for a in eligibility.groups[attempt.message] if not old(a)), None)
+        saved = None if targets is None else targets[name]
+        if (sibling := live_siblings[attempt.message]) is not None:
+            # Only supersession exempts an older row from the current sibling hold.
+            # A replay must keep the proof it originally published.
+            proof = eligibility.supersession(attempt, saved=saved) if old(attempt) else None
+            if proof is None:
                 pinned.append((attempt, sibling))
-    return all_names, groups, mine, pinned
+                continue
+        if saved is None or eligibility.confirms(attempt, saved):
+            mine[name] = attempt
+            selection_proofs[name] = proof
+    return mine, selection_proofs, pinned
 
 
 class _Progress:
@@ -518,9 +674,13 @@ class _Progress:
         if getattr(service, '_post_retirement_negatives', None) is None:
             service._post_retirement_negatives = _Negatives()
         self.negatives = service._post_retirement_negatives
+        if getattr(service, '_post_retirement_reads', None) is None:
+            service._post_retirement_reads = retirement_proof.Reads()
+        self.reads = service._post_retirement_reads
         self.expired_negatives = self.negatives.expire(self.start)
         if self.expired_negatives:
             self.prior_names = frozenset()
+        self.native_reads = 0
         self.examined = self.skipped = self.locked_examined = 0
         self.reasons = dict.fromkeys(NEGATIVE_REASONS, 0)
 
@@ -576,12 +736,12 @@ def run(service, *, limit=BATCH, seconds=SECONDS, complete_reads=False, prior_na
             read_seconds=progress.read_seconds, candidates=progress.candidates,
             retirable=progress.retirable, blocked=progress.blocked, attempts_examined=progress.examined,
             negatives_skipped=progress.skipped, locked_attempts_examined=progress.locked_examined,
-            negative_reasons=progress.reasons)
+            negative_reasons=progress.reasons, native_records_read=progress.native_reads)
     return result
 
 
 def _run(service, limit, counts, progress):
-    from . import lifecycle, pending, post, receipt_refresh
+    from . import lifecycle, post
     if service.ledger.catching_up():
         progress.phase = 'ledger catch-up'
         return {**counts, 'held': 'ledger catch-up'}
@@ -626,88 +786,17 @@ def _run(service, limit, counts, progress):
                     if service.ledger.catching_up():
                         return {**counts, 'held': 'ledger catch-up'}
                     current = progress.read('attempts read', service.attempts.all, progress=progress)
-                    launch_path = trusted_files.path(service.runtime, name, trusted_files.LAUNCH)
-                    launch_stamp = _launch_stamp(launch_path)
-                    try:
-                        launch = json.loads(launch_path.read_text())
-                        live_join = (launch['pane'], launch['pid'], launch['at'])
-                    except FileNotFoundError:
-                        live_join = None
-                    except (OSError, ValueError, KeyError, TypeError):
-                        progress.blocked = True
-                        continue  # current ownership is unknown, so preserve this seat's files
-                    def old(a):
-                        return live_join is None or (a.pane, a.pid, a.launched_at) != live_join
-
-                    settled = _settled(service.store, current, progress)
-                    all_names, groups, mine, launch_negatives = _locked_candidates(
-                        current, service.attempts, name, old, settled, pinned, progress)
-                    if (launch_negatives and launch_stamp is not None and live_join is not None
-                            and isinstance(live_join[0], str) and live_join[0]
-                            and type(live_join[1]) is int and live_join[1] > 0
-                            and isinstance(live_join[2], str) and live_join[2]
-                            and _launch_stamp(launch_path) == launch_stamp and service.store.inventory_complete()):
-                        for index, (attempt, sibling) in enumerate(launch_negatives):
-                            if index and index % 200 == 0:
-                                progress()
-                            stamp = service.attempts.active_stamp(attempt)
-                            sibling_known = (sibling.path.parent != service.attempts.dir
-                                             or service.attempts.active_stamp(sibling) is not None)
-                            if stamp is not None and sibling_known:
-                                progress.reasons['current_launch'] += 1
-                                progress.negatives.remember(attempt.path.name, stamp, 'current_launch',
-                                                            (launch_stamp, sibling), progress.start)
-                    proofs, errors = progress.read('journals read', pending._journals,
-                                                   service.runtime, name, progress=progress)
-                    progress.phase = 'eligibility'
-                    if errors:
-                        progress.blocked = True
-                        continue  # incomplete journal inventory cannot authorize a move
-                    blocked, unknown, finished = set(), set(), []
-                    for proof in proofs:
-                        progress()
-                        selected = set(proof.data['attempts'])
-                        if not selected <= all_names.keys():
-                            unknown.update(selected)
-                            progress.blocked = True
-                            continue
-                        if (proof.data['phase'] not in JOURNALS or receipt_refresh.unfinished(proof.data)
-                                or any(all_names[n].message not in settled
-                                       or any(v.result not in FINISHED or not old(v)
-                                              for v in groups[all_names[n].message]) for n in selected)):
-                            blocked.update(selected)
-                        else:
-                            finished.append(proof)
-                    if service.store.inventory_complete():
-                        progress.reasons['journal_blocked'] += len(mine.keys() & blocked)
-                    blocked.update(unknown)
-                    # A recorded service boundary still cites its original path.
-                    if pointer.exists():
-                        try:
-                            data = json.loads(pointer.read_text())
-                            relative = data['journal']
-                            inflight = service.runtime / relative
-                            own = next((p for p in proofs if p.path == inflight), None)
-                            if own:
-                                cited = set(own.data['attempts'])
-                                if service.store.inventory_complete() and cited <= all_names.keys():
-                                    progress.reasons['service_boundary'] += len((mine.keys() & cited) - blocked)
-                                blocked.update(cited)
-                                progress.blocked = True
-                            elif not isinstance(relative, str) or not inflight.is_file():
-                                progress.blocked = True
-                                continue
-                        except (OSError, ValueError, KeyError, TypeError):
-                            progress.blocked = True
-                            continue
-                    mine = {n: a for n, a in mine.items() if n not in blocked}
-                    mine = dict(list(mine.items())[:max(0, limit - counts['attempts'])])
-                    selected = [proof for proof in finished
-                                if not set(proof.data['attempts']) & blocked][:limit]
+                    messages = progress.read('store read', service.store.all)
+                    selection = select_seat(service, name, current, messages, pinned, progress)
+                    if selection is None:
+                        continue
+                    mine = dict(list(selection.attempts.items())[:max(0, limit - counts['attempts'])])
+                    selected = selection.journals[:limit]
                     if mine or selected:
                         progress.retirable += len(mine) + len(selected)
                         progress.phase = 'batch'
-                        _batch(service, name, mine, selected, progress, counts, all_names)
+                        _batch(service, name, mine, selected, progress, counts, selection.known,
+                               attempt_proofs=selection.proofs)
                         return _prune_watch_evidence(service, counts, progress, limit, records=current)
         except (lifecycle.Busy, ship_locks.Busy):  # a busy post blocks as a busy lifecycle does: tried later
             progress.blocked = True
@@ -719,6 +808,115 @@ def _run(service, limit, counts, progress):
     if not progress.blocked:
         progress.candidates = 0  # a complete examination found no movable candidate
     return _prune_watch_evidence(service, counts, progress, limit)
+
+
+@dataclass(frozen=True)
+class SeatSelection:
+    known: dict
+    attempts: dict
+    proofs: dict
+    journals: list
+    eligibility: _Eligibility
+
+
+def select_seat(service, name, records, messages, pinned, progress, *, targets=None, legacy=False):
+    """Apply production move predicates without taking locks or writing anything."""
+    from . import pending, receipt_refresh
+
+    launch_path = trusted_files.path(service.runtime, name, trusted_files.LAUNCH)
+    launch_stamp = _launch_stamp(launch_path)
+    try:
+        launch = json.loads(launch_path.read_text())
+        live_join = (launch['pane'], launch['pid'], launch['at'])
+        if (not isinstance(live_join[0], str) or not live_join[0]
+                or type(live_join[1]) is not int or live_join[1] <= 0
+                or retirement_proof.moment(live_join[2]) is None or launch_stamp is None):
+            raise ValueError('invalid launch identity')
+    except FileNotFoundError:
+        live_join = None
+    except (OSError, ValueError, KeyError, TypeError):
+        progress.blocked = True
+        return None
+
+    def old(attempt):
+        return live_join is None or _join(attempt) != live_join
+
+    def inventory():
+        known, groups = _groups(records, progress)
+        if any(service.attempts.active_stamp(a) is None for a in records if a.path.parent == service.attempts.dir):
+            return known, None
+        return known, _Eligibility(service, groups, messages, progress, legacy=legacy)
+
+    known, eligibility = progress.read('eligibility', inventory)
+    if eligibility is None:
+        progress.blocked = True
+        return None
+    groups = eligibility.groups
+    progress.phase = 'seat selection'
+    mine, proofs, launch_negatives = _locked_candidates(
+        records, service.attempts, name, old, eligibility, pinned, progress, targets=targets)
+    complete = service.store.inventory_complete()
+    if not complete and post_dir.under_post(service.store.dir):
+        progress.blocked = True
+        return None
+    if _launch_stamp(launch_path) != launch_stamp:
+        progress.blocked = True
+        return None
+    if complete and launch_negatives and launch_stamp is not None and live_join is not None:
+        for index, (attempt, sibling) in enumerate(launch_negatives):
+            if index % 200 == 0:
+                progress()
+            stamp = service.attempts.active_stamp(attempt)
+            sibling_known = (sibling.path.parent != service.attempts.dir
+                             or service.attempts.active_stamp(sibling) is not None)
+            if stamp is not None and sibling_known:
+                progress.reasons['current_launch'] += 1
+                progress.negatives.remember(attempt.path.name, stamp, 'current_launch',
+                                            (launch_stamp, sibling), progress.start)
+    journals, errors = progress.read('journals read', pending._journals, service.runtime, name, progress=progress)
+    progress.phase = 'eligibility'
+    if errors:
+        progress.blocked = True
+        return None
+    blocked, finished = set(), []
+    for journal in journals:
+        progress()
+        selected = set(journal.data['attempts'])
+        if not selected <= known.keys() or any(known[n].seat != name for n in selected):
+            blocked.update(selected)
+            progress.blocked = True
+            continue
+        # A journal must still have its ordinary delivery proof. A superseded
+        # carriage or a positive proof for an attempt grants no new journal proof.
+        if (journal.data['phase'] not in JOURNALS or receipt_refresh.unfinished(journal.data)
+                or any(eligibility.legacy_proof(known[n].message) is None
+                       or any(a.result not in FINISHED or not old(a) for a in groups[known[n].message])
+                       for n in selected)):
+            blocked.update(selected)
+        else:
+            finished.append(journal)
+    progress.reasons['journal_blocked'] += len(mine.keys() & blocked)
+    pointer = service.runtime / 'service.delivery'
+    if not _boundary_absent(pointer):
+        try:
+            relative = json.loads(pointer.read_text())['journal']
+            inflight = service.runtime / relative
+            own = next((journal for journal in journals if journal.path == inflight), None)
+            if own:
+                cited = set(own.data['attempts'])
+                if cited <= known.keys():
+                    progress.reasons['service_boundary'] += len((mine.keys() & cited) - blocked)
+                blocked.update(cited)
+                progress.blocked = True
+            elif not inflight.is_file():
+                progress.blocked = True
+                return None
+        except (OSError, ValueError, KeyError, TypeError):
+            progress.blocked = True
+            return None
+    return SeatSelection(known, {n: a for n, a in mine.items() if n not in blocked}, proofs,
+                         [journal for journal in finished if not set(journal.data['attempts']) & blocked],
+                         eligibility)
 
 
 def reading(runtime):
@@ -790,6 +988,9 @@ def due(service, *, idle=False):
     now = time.monotonic()
     negatives = getattr(service, '_post_retirement_negatives', None)
     expired = negatives is not None and negatives.expire(now)
+    reads = getattr(service, '_post_retirement_reads', None)
+    if reads is not None and any(now >= retry for retry in reads.retry.values()):
+        expired = True
     gate = None
     if getattr(service, 'ship', None) is not None and getattr(service, 'ledger', None) is not None:
         from .retirement_gate import Gate
@@ -808,6 +1009,10 @@ def due(service, *, idle=False):
                   else run(service, complete_reads=True))
     finally:
         recheck_at = getattr(getattr(service, '_post_retirement_negatives', None), 'until', None)
+        reads = getattr(service, '_post_retirement_reads', None)
+        retry_at = min(reads.retry.values(), default=None) if reads is not None else None
+        if retry_at is not None:
+            recheck_at = retry_at if recheck_at is None else min(recheck_at, retry_at)
         service.post_retirement_due = time.monotonic() + INTERVAL
         if recheck_at is not None:
             service.post_retirement_due = min(service.post_retirement_due, recheck_at)
