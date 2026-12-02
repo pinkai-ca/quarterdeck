@@ -21,6 +21,7 @@ import subprocess
 import tomllib
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from io import StringIO
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -998,37 +999,57 @@ def literal(value: object) -> str:
 
 def edit(text: str, table: str, key: str, value: object) -> str:
     """Return ``text`` with ``key = value`` set in ``[table]``, every other line kept."""
-    lines = text.splitlines()
+    lines = StringIO(text).readlines()
     start, end = _table_span(lines, table)
     rendered = literal(value)
+    newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
     if start is None:
-        tail = [] if not lines or lines[-1] == "" else [""]
-        return "\n".join(lines + tail + [f"[{table}]", f"{key} = {rendered}"]) + "\n"
+        separator = ""
+        if lines and lines[-1] not in ("\n", "\r\n"):
+            separator = newline if text.endswith("\n") else newline * 2
+        return f"{text}{separator}[{table}]{newline}{key} = {rendered}{newline}"
     pattern = _key_line(key)
     for index in range(start + 1, end):
-        match = pattern.match(lines[index])
-        if match:
+        line = lines[index].rstrip("\r\n")
+        match = pattern.match(line)
+        if match and _toml_boundary(lines, start, index):
             indent, _, comment = match.groups()
-            lines[index] = f"{indent}{key} = {rendered}{comment or ''}"
+            ending = lines[index][len(line):]
+            lines[index] = f"{indent}{key} = {rendered}{comment or ''}{ending}"
+            return "".join(lines)
+
+    while end > start + 1:
+        line = lines[end - 1].lstrip()
+        if line and (not line.startswith("#") or not _toml_boundary(lines, start, end - 1)):
             break
+        end -= 1
+
+    previous = lines[end - 1]
+    if previous.endswith("\n"):
+        newline = "\r\n" if previous.endswith("\r\n") else "\n"
     else:
-        last = end
-        while last > start + 1 and lines[last - 1].strip() == "":
-            last -= 1
-        lines.insert(last, f"{key} = {rendered}")
-    return "\n".join(lines) + "\n"
+        lines[end - 1] += newline
+    lines.insert(end, f"{key} = {rendered}{newline}")
+    return "".join(lines)
+
+
+def _toml_boundary(lines: list[str], start: int, end: int) -> bool:
+    """A complete prefix distinguishes TOML syntax from lookalike lines inside multiline values."""
+    return toml_table("".join(lines[start:end]))[0] is not None
 
 
 def _table_span(lines: list[str], table: str) -> tuple[int | None, int]:
     """Line index of ``[table]`` and of the next header (or the end); None when absent."""
     start = None
     for index, line in enumerate(lines):
-        match = _HEADER.match(line)
-        if not match:
+        if not line.lstrip().startswith("["):
             continue
         if start is not None:
-            return start, index
-        if match.group(1).strip() == table:
+            if _toml_boundary(lines, start, index):
+                return start, index
+            continue
+        match = _HEADER.match(line)
+        if match and match.group(1).strip() == table and _toml_boundary(lines, 0, index):
             start = index
     return start, len(lines)
 

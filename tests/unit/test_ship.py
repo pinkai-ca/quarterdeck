@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -147,6 +148,83 @@ def test_edit_adds_a_missing_key_at_the_end_of_its_table():
     index = lines.index('cwd = "~/dev/other"')
     assert lines[index - 1] == 'effort = "xhigh"'
     assert lines[index + 1] == "" and lines[index + 2] == "[seats.desk]"
+
+
+def test_edit_adds_a_missing_key_before_the_next_tables_comments():
+    before = (
+        '[settings]\n'
+        '  # Keep this comment with the existing setting.\n'
+        '  choices = [\n'
+        '    ["first", "second"]\n'
+        '  ] # End of the setting.\n'
+        '\n'
+        '# Introduce the next table.\n'
+        '# Its comment block stays together.\n'
+        '[next]\n'
+        'enabled = false\n'
+    )
+    after = edit(before, "settings", "enabled", True)
+    assert after == (
+        '[settings]\n'
+        '  # Keep this comment with the existing setting.\n'
+        '  choices = [\n'
+        '    ["first", "second"]\n'
+        '  ] # End of the setting.\n'
+        'enabled = true\n'
+        '\n'
+        '# Introduce the next table.\n'
+        '# Its comment block stays together.\n'
+        '[next]\n'
+        'enabled = false\n'
+    )
+    assert tomllib.loads(after) == {
+        "settings": {"choices": [["first", "second"]], "enabled": True},
+        "next": {"enabled": False},
+    }
+
+
+def test_edit_adds_a_missing_key_before_trailing_comments_at_end_of_file():
+    before = (
+        '[settings]\r\n'
+        '  note = """\r\n'
+        'enabled = false\r\n'
+        '# This line is part of the value.\r\n'
+        '  """\r\n'
+        '\r\n'
+        '# End of the file.'
+    )
+    after = edit(before, "settings", "enabled", True)
+    assert after == (
+        '[settings]\r\n'
+        '  note = """\r\n'
+        'enabled = false\r\n'
+        '# This line is part of the value.\r\n'
+        '  """\r\n'
+        'enabled = true\r\n'
+        '\r\n'
+        '# End of the file.'
+    )
+    assert tomllib.loads(after) == {
+        "settings": {"note": "enabled = false\n# This line is part of the value.\n  ", "enabled": True},
+    }
+
+
+def test_edit_adds_the_first_key_directly_after_the_header():
+    before = (
+        '[settings] # Named settings.\n'
+        '# Introduce the next table.\n'
+        '\n'
+        '[next]\n'
+    )
+    after = edit(before, "settings", "enabled", True)
+    assert after == (
+        '[settings] # Named settings.\n'
+        'enabled = true\n'
+        '# Introduce the next table.\n'
+        '\n'
+        '[next]\n'
+    )
+    assert tomllib.loads(after) == {"settings": {"enabled": True}, "next": {}}
 
 
 def test_edit_adds_a_missing_table_at_the_end():
