@@ -24,8 +24,9 @@ def test_service_moves_after_slow_mandatory_shared_reads(tmp_path, monkeypatch):
     clock, beats, readers = [0.0], [], []
     s.heartbeat = lambda: beats.append(clock[0])
     monkeypatch.setattr(retirement.time, 'monotonic', lambda: clock[0])
-    for reader, seconds in ((s.attempts, 2), (s.store, 3)):
-        call = reader.all
+    for reader, method, seconds in ((s.attempts, '_all_current', 2), (s.attempts, 'recheck_inventory', 2),
+                                    (s.store, 'canonical_inventory', 3)):
+        call = getattr(reader, method)
         def slow(*args, _call=call, _reader=reader, _seconds=seconds, **kwargs):
             readers.append(_reader)
             value = _call(*args, **kwargs)
@@ -33,7 +34,7 @@ def test_service_moves_after_slow_mandatory_shared_reads(tmp_path, monkeypatch):
             if progress := kwargs.get('progress'):
                 progress()
             return value
-        monkeypatch.setattr(reader, 'all', slow)
+        monkeypatch.setattr(reader, method, slow)
     retirement.due(s)
     assert s.logs[-1][1]['attempts'] == 1
     assert s.logs[-1][1]['read_seconds'] >= 10

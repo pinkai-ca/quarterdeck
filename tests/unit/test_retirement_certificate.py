@@ -236,18 +236,18 @@ def test_warm_pass_skips_latest_and_current_launch_work(tmp_path, clock, monkeyp
         launch.parent.mkdir(parents=True)
         launch.write_text(json.dumps(dict(pane=current.pane, pid=current.pid, at=current.launched_at)))
     reads, journal_reads = [], []
-    store_all = s.store.all
+    inventory = s.store.canonical_inventory
     journals = pending._journals
 
     def observed():
         reads.append('store')
-        return store_all()
+        return inventory()
 
     def observed_journals(runtime, name, **kwargs):
         journal_reads.append(name)
         return journals(runtime, name, **kwargs)
 
-    monkeypatch.setattr(s.store, 'all', observed)
+    monkeypatch.setattr(s.store, 'canonical_inventory', observed)
     monkeypatch.setattr(pending, '_journals', observed_journals)
     retirement.due(s)
     _, cold = s.logs[-1]

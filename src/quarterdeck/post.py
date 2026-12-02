@@ -65,9 +65,9 @@ def reader_scope(*, store=None, attempts=None):
 
 
 @contextmanager
-def reading_pass(*, store=None, attempts=None, delivery_candidates=False, observe_store=None):
+def reading_pass(*, store=None, attempts=None, delivery_candidates=False, observe_store=None, fresh=False):
     """One post/attempt view for a read-only presentation, discarded when it ends."""
-    if _READING.get() is not None:
+    if not fresh and _READING.get() is not None:
         yield
         return
     reading = _Reading(delivery_candidates=delivery_candidates, observe_store=observe_store)
@@ -482,12 +482,14 @@ class Store:
         inventory = []
         self._imports = imports = {}  # each message's import record as read here, for the route lookup after
         reread = context != old_context
+        complete = True
         for name, info in sorted(children):
             if not name.endswith('.json'):
                 continue
             path = self.dir / name
             if stat.S_ISLNK(info.st_mode):
                 if post_dir.gone(path):
+                    complete = False
                     continue
                 post_dir._link_held(path)
             if not stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
@@ -501,7 +503,7 @@ class Store:
             inventory.append((path, info, key, record, cached))
         if previous.keys() - {path.name for path, *_ in inventory}:
             reread = True
-        messages, validated, complete = [], {}, True
+        messages, validated = [], {}
         for path, info, key, record, cached in inventory:
             if cached is not None and cached[3] is not None and cached[3] <= started and not reread:
                 message = cached[2]
@@ -517,6 +519,7 @@ class Store:
                         message = local_view(runtime, Message.from_json(data.decode('utf-8')), data=data,
                                              imported=record)
                 except post_dir.NotRegular:
+                    complete = False
                     continue
                 except FileNotFoundError:
                     if not post_dir.gone(path):
@@ -623,8 +626,14 @@ class Store:
             if (self._cache is None or self._cache[0] != stamp or cached_at is None
                     or not cached_at <= started <= checked):
                 listed = True
+
+                def missed(name):
+                    nonlocal listed
+                    if name.endswith('.json'):
+                        listed = False
+
                 try:
-                    children = post_dir.list_children(self.dir, with_stat=True)
+                    children = post_dir.list_children(self.dir, with_stat=True, on_missing=missed)
                 except FileNotFoundError:
                     children = []
                     listed = False
@@ -668,6 +677,11 @@ class Store:
     def all(self) -> list[Message]:
         """Every message, oldest first."""
         return list(self._loaded()[0])
+
+    def canonical_inventory(self) -> list[Message]:
+        """Read afresh, keeping the reader-owned list's identity while its proof holds."""
+        with reading_pass(store=self, fresh=True):
+            return self._loaded()[0]
 
     def inventory_complete(self) -> bool:
         """Whether the last canonical store reading can establish negative evidence."""
@@ -1885,6 +1899,7 @@ class Attempts:
         self.dir = runtime / "post" / "attempts"
         self._cache = {}
         self._retired_cache = {}
+        self._inventory_complete = False
         self._delivery_results = None
 
     @contextmanager
@@ -2075,7 +2090,11 @@ class Attempts:
                     if Path(name).name != name or not name.endswith('.json'):
                         raise ShipError('retired attempt index filename invalid; delivery held')
                     rows[name] = Attempt(**fields, path=self.dir.parent / 'retired' / 'attempts' / name)
-                cached = stamp, rows
+                try:
+                    confirmed = self._inventory_stamp(path.lstat()) == stamp
+                except FileNotFoundError:
+                    confirmed = False
+                cached = (stamp if confirmed else None), rows
             cache[path.name] = cached
             for name, attempt in cached[1].items():
                 if name in found and found[name] != attempt:
@@ -2097,19 +2116,30 @@ class Attempts:
         return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
 
     @staticmethod
-    def _inventory_children(folder):
+    def _inventory_children(folder, *, on_missing=None):
         try:
-            return [(name, info) for name, info in post_dir.list_children(folder, with_stat=True)
+            return [(name, info) for name, info in post_dir.list_children(folder, with_stat=True, on_missing=on_missing)
                     if name.endswith('.json')]
         except FileNotFoundError:
             return []
 
     def _inventory_metadata(self):
         """One no-follow stat per name, including the retired index batches."""
+        complete = True
+
+        def missed(name):
+            nonlocal complete
+            if name.endswith('.json'):
+                complete = False
+
         # Retirement publishes its index before moving the current receipt. Keep
         # the original read order: a move during the current scan is seen next pass.
-        retired = self._inventory_children(self.dir.parent / 'retired/index')
-        return self._inventory_children(self.dir), retired
+        retired = self._inventory_children(self.dir.parent / 'retired/index', on_missing=missed)
+        current = self._inventory_children(self.dir, on_missing=missed)
+        return current, retired, complete
+
+    def inventory_complete(self):
+        return self._inventory_complete
 
     def inventory_snapshot(self, records):
         """Pass-local read boundary, captured immediately after the first inventory.
@@ -2118,33 +2148,47 @@ class Attempts:
         A later legacy read must recheck every current file and retired batch.
         """
         return (records, {name: item[0] for name, item in self._cache.items()},
-                {name: item[0] for name, item in self._retired_cache.items()})
+                {name: item[0] for name, item in self._retired_cache.items()}, self._inventory_complete)
 
     def active_stamp(self, attempt):
         """No-follow file identity paired with this exact active inventory row."""
         cached = self._cache.get(attempt.path.name)
         return cached[0] if cached is not None and cached[1] is attempt else None
 
-    def recheck_inventory(self, snapshot):
+    def recheck_inventory(self, snapshot, *, progress=None):
         """Re-stat before legacy handling; decode changes, preserving in-place visibility.
 
         Every read rechecks the inventory. Changed listings get a full sort;
         otherwise only changed rows are sorted and merged into the earlier order.
         Any failed listing or read propagates without publishing a partial result.
         """
-        records, current, retired = snapshot
-        metadata = self._inventory_metadata()
-        stamps = tuple({name: self._inventory_stamp(info) for name, info in children}
-                       for children in metadata)
-        if stamps == (current, retired):
+        records, current, retired, complete = snapshot
+        self._inventory_complete = False
+        active_children, retired_children, listed = self._inventory_metadata()
+
+        def stamps(children, interval):
+            result = {}
+            for index, (name, info) in enumerate(children):
+                if progress is not None and index % interval == 0:
+                    progress()
+                result[name] = self._inventory_stamp(info)
+            return result
+
+        retired_stamps = stamps(retired_children, 1)
+        active_stamps = stamps(active_children, 200)
+        if complete and listed and (active_stamps, retired_stamps) == (current, retired):
+            self._inventory_complete = True
             return records
-        same_names = (stamps[0].keys() == current.keys() and stamps[1].keys() == retired.keys())
-        return self._all_current(metadata=metadata, ordered=records if same_names else None)
+        same_names = (complete and listed and active_stamps.keys() == current.keys()
+                      and retired_stamps.keys() == retired.keys())
+        return self._all_current(progress=progress, metadata=(active_children, retired_children, listed),
+                                 ordered=records if same_names else None)
 
     def _all_current(self, *, progress=None, metadata=None, ordered=None) -> list[Attempt]:
         # Attempts are mutable, including writes from another process. Directory
         # times alone miss same-path edits; stat every entry, parse only changes.
-        children, retired_children = self._inventory_metadata() if metadata is None else metadata
+        self._inventory_complete = False
+        children, retired_children, listed = self._inventory_metadata() if metadata is None else metadata
         retired = self._retired(progress, children=retired_children)
         current = {}
         for index, (name, info) in enumerate(children):
@@ -2184,11 +2228,18 @@ class Attempts:
         retired.update((name, value[1]) for name, value in current.items())
         key = lambda a: (a.at, a.path.name)
         if ordered is None or {a.path.name for a in ordered} != retired.keys():
-            return sorted(retired.values(), key=key)
-        unchanged = [a for a in ordered if retired[a.path.name] == a]
-        unchanged_names = {a.path.name for a in unchanged}
-        changed = [a for a in retired.values() if a.path.name not in unchanged_names]
-        return list(merge(unchanged, sorted(changed, key=key), key=key))
+            records = sorted(retired.values(), key=key)
+        else:
+            # Keep the order of equal rows, using the object paired with the fresh stamp.
+            unchanged = [retired[a.path.name] for a in ordered if retired[a.path.name] == a]
+            unchanged_names = {a.path.name for a in unchanged}
+            changed = [a for a in retired.values() if a.path.name not in unchanged_names]
+            records = list(merge(unchanged, sorted(changed, key=key), key=key))
+        self._inventory_complete = (listed and len(current) == len(children)
+                                    and len(self._retired_cache) == len(retired_children)
+                                    and all(stamp is not None for stamp, _ in current.values())
+                                    and all(stamp is not None for stamp, _ in self._retired_cache.values()))
+        return records
 
     def for_message(self, message_id: str) -> list[Attempt]:
         return [a for a in self.all() if a.message == message_id]

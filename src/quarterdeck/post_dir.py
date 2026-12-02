@@ -359,11 +359,12 @@ def exists_dir(path) -> bool:
     return True
 
 
-def list_children(directory, *, limit: int | None = None, with_stat: bool = False):
+def list_children(directory, *, limit: int | None = None, with_stat: bool = False, on_missing=None):
     """Child modes, or full lstat metadata; limit bounds names collected before any stat.
 
     Full metadata comes from the DirEntry's single no-follow stat, so readers
-    needing an identity do not have to stat each listed name again.
+    needing an identity do not have to stat each listed name again. Readers
+    certifying a complete listing can observe names that disappeared before stat.
     """
     directory = Path(directory)
     if limit is not None and limit < 0:
@@ -380,6 +381,8 @@ def list_children(directory, *, limit: int | None = None, with_stat: bool = Fals
                 except FileNotFoundError:
                     if not gone(directory / entry.name):
                         raise
+                    if on_missing is not None:
+                        on_missing(entry.name)
                     continue
                 found.append((entry.name, info if with_stat else info.st_mode))
         return found
@@ -394,6 +397,8 @@ def list_children(directory, *, limit: int | None = None, with_stat: bool = Fals
                 try:
                     info = entry.stat(follow_symlinks=False)
                 except FileNotFoundError:
+                    if on_missing is not None:
+                        on_missing(entry.name)
                     continue
                 found.append((entry.name, info if with_stat else info.st_mode))
         return found

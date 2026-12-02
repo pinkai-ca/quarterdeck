@@ -153,7 +153,7 @@ def _watch_candidates(folder, attempts, archive, progress):
 
 
 def _prune_watch_evidence(service, counts, progress, limit, *, records=None):
-    """Use the mover's locked inventory or take a fresh one under the same lock."""
+    """Use the mover's locked inventory or recheck under the same lock."""
     from . import inbox_watch
 
     root = service.runtime / 'post' / 'watch-evidence'
@@ -175,7 +175,7 @@ def _prune_watch_evidence(service, counts, progress, limit, *, records=None):
     try:
         with service.attempts._locked() if records is None else nullcontext():
             if records is None:
-                records = progress.read('attempts read', service.attempts.all, progress=progress)
+                records = progress.attempts()
             attempts = {a.path.name: a for a in records}
             for generation in generations:
                 progress()
@@ -231,8 +231,8 @@ def _recover(service, progress, counts, limit):
             raise ShipError('retirement batch seat invalid; originals retained')
         try:
             with lifecycle.claim(service.runtime, name), post.admission(service.runtime, name), service.attempts._locked():
-                records = progress.read('attempts read', service.attempts.all, progress=progress)
-                messages = progress.read('store read', service.store.all)
+                records = progress.attempts()
+                messages = progress.messages()
                 targets = _batch_targets(data)
                 if targets is None:
                     return {**counts, 'held': 'batch proof unreadable'}
@@ -240,6 +240,7 @@ def _recover(service, progress, counts, limit):
                                         legacy='proofs' not in data)
                 if selection is None or not _batch_still_eligible(service.runtime, data, selection):
                     return {**counts, 'held': 'batch delivery unsettled'}
+                progress.fold = None
                 _resume(service, path, data, progress, counts)
                 return _prune_watch_evidence(service, counts, progress, limit, records=records)
         except (lifecycle.Busy, ship_locks.Busy):  # a busy post blocks as a busy lifecycle does: tried later
@@ -391,9 +392,9 @@ def _boundary_absent(path):
 class _Eligibility:
     """Shared attempt predicates for preliminary selection, locked selection and replay."""
 
-    def __init__(self, service, groups, messages, progress, *, legacy=False, preliminary=False):
+    def __init__(self, service, groups, closure, progress, *, legacy=False, preliminary=False):
         self.groups = groups
-        self.messages, self.closed, self.strict_closed, self.reported = _closure(messages, progress)
+        self.messages, self.closed, self.strict_closed, self.reported = closure
         self.evidence = retirement_proof.Evidence(service.runtime, progress.reads)
         self.progress = progress
         self.legacy = legacy
@@ -539,7 +540,7 @@ def _selection(service, records, messages, progress):
     complete = service.store.inventory_complete() and all(stamps.values())
     if not complete:
         progress.blocked = True
-    eligibility = _Eligibility(service, groups, messages, progress, preliminary=True)
+    eligibility = _Eligibility(service, groups, progress.closure(records, messages), progress, preliminary=True)
     by_id, closed, reported = eligibility.messages, eligibility.closed, eligibility.reported
     launch_stamps = {}
     candidates, pinned, pinned_seats = set(), {}, set()
@@ -671,6 +672,8 @@ class _Progress:
         self.prior_names = frozenset(prior_names)
         self.moved_attempts = set()
         self.watch_pending = False
+        self.attempt_snapshot = None
+        self.fold = None
         if getattr(service, '_post_retirement_negatives', None) is None:
             service._post_retirement_negatives = _Negatives()
         self.negatives = service._post_retirement_negatives
@@ -683,6 +686,40 @@ class _Progress:
         self.native_reads = 0
         self.examined = self.skipped = self.locked_examined = 0
         self.reasons = dict.fromkeys(NEGATIVE_REASONS, 0)
+
+    def attempts(self):
+        """Pair an ordered inventory with its stamps, then recheck every listing."""
+        reader = self.service.attempts
+        previous, self.attempt_snapshot = self.attempt_snapshot, None
+        if previous is None:
+            records = self.read('attempts read', reader._all_current, progress=self)
+        else:
+            records = self.read('attempts read', reader.recheck_inventory, previous, progress=self)
+        if previous is not None and records is previous[0]:
+            self.attempt_snapshot = previous
+        else:
+            self.fold = None
+            self.attempt_snapshot = reader.inventory_snapshot(records)
+        return records
+
+    def messages(self):
+        store = self.service.store
+        messages = self.read('store read', store.canonical_inventory)
+        if self.fold is not None and (messages is not self.fold[1] or not store.inventory_complete()):
+            self.fold = None
+        return messages
+
+    def closure(self, records, messages):
+        """Reuse only the post closure fold across complete, unchanged observations."""
+        previous, self.fold = self.fold, None
+        complete = self.service.attempts.inventory_complete() and self.service.store.inventory_complete()
+        if complete and previous is not None and records is previous[0] and messages is previous[1]:
+            self.fold = previous
+            return previous[2]
+        closure = _closure(messages, self)
+        if complete:
+            self.fold = records, messages, closure
+        return closure
 
     @contextmanager
     def examining(self, name):
@@ -705,6 +742,9 @@ class _Progress:
         self.reading = self.complete_reads
         try:
             return reader(*args, **kwargs)
+        except BaseException:
+            self.fold = None
+            raise
         finally:
             elapsed = max(0.0, time.monotonic() - start)
             self.read_seconds += elapsed
@@ -729,6 +769,7 @@ def run(service, *, limit=BATCH, seconds=SECONDS, complete_reads=False, prior_na
     except SliceEnded:
         result = {**counts, 'paused': True}
     finally:
+        progress.attempt_snapshot = progress.fold = None
         service._post_retirement_progress = progress
         service.post_retirement_counts = dict(counts)
         service.post_retirement_observation = dict(
@@ -749,8 +790,8 @@ def _run(service, limit, counts, progress):
     recovered = _recover(service, progress, counts, limit)
     if recovered is not None:
         return recovered
-    records = progress.read('attempts read', service.attempts.all, progress=progress)
-    messages = progress.read('store read', service.store.all)
+    records = progress.attempts()
+    messages = progress.messages()
     candidates, pinned, pinned_seats, progress.candidates = progress.read(
         'eligibility', _selection, service, records, messages, progress)
     progress.phase = 'seat selection'
@@ -785,8 +826,8 @@ def _run(service, limit, counts, progress):
                 with service.attempts._locked():
                     if service.ledger.catching_up():
                         return {**counts, 'held': 'ledger catch-up'}
-                    current = progress.read('attempts read', service.attempts.all, progress=progress)
-                    messages = progress.read('store read', service.store.all)
+                    current = progress.attempts()
+                    messages = progress.messages()
                     selection = select_seat(service, name, current, messages, pinned, progress)
                     if selection is None:
                         continue
@@ -795,6 +836,7 @@ def _run(service, limit, counts, progress):
                     if mine or selected:
                         progress.retirable += len(mine) + len(selected)
                         progress.phase = 'batch'
+                        progress.fold = None
                         _batch(service, name, mine, selected, progress, counts, selection.known,
                                attempt_proofs=selection.proofs)
                         return _prune_watch_evidence(service, counts, progress, limit, records=current)
@@ -845,7 +887,7 @@ def select_seat(service, name, records, messages, pinned, progress, *, targets=N
         known, groups = _groups(records, progress)
         if any(service.attempts.active_stamp(a) is None for a in records if a.path.parent == service.attempts.dir):
             return known, None
-        return known, _Eligibility(service, groups, messages, progress, legacy=legacy)
+        return known, _Eligibility(service, groups, progress.closure(records, messages), progress, legacy=legacy)
 
     known, eligibility = progress.read('eligibility', inventory)
     if eligibility is None:
