@@ -132,7 +132,7 @@ def native(actor, tmp_path, monkeypatch):
 
     def candidates(current, reader, seat, old, eligibility, pinned, progress, *, targets):
         sources = tuple(((path, 'synthetic'), path) for path in state.sources)
-        eligibility.evidence.native(SimpleNamespace(short='ans-0000'), None, sources, {}, progress)
+        eligibility.evidence.native(SimpleNamespace(short='synthetic-lookup-key'), None, sources, {}, progress)
         return {}, {}, []
 
     monkeypatch.setattr(retirement, '_selection', preliminary)
