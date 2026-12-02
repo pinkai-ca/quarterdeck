@@ -441,6 +441,7 @@ class QueueSlot:
     position: str = 'queued'  # queued, dequeued, removed, disposed or uncertain
     moved_at: datetime | None = None  # its dequeue or removal
     removal: tuple[str, str] | None = None  # (command, delivery) of an absorbed_mid_turn removal
+    through: 'QueueSlot | None' = None  # earlier bound attachment between this one and the tool result
     opened: int = 0  # carriers or bound attachments that opened its consuming turn
     opened_at: datetime | None = None
     chain: set = field(default_factory=set)
@@ -467,6 +468,7 @@ class QueueLedger:
         self.by_text = defaultdict(list)
         self.calls = {}  # root assistant row -> its tool-use IDs
         self.results = {}  # root tool-result row -> (index, prompt), or None where its links are not exact
+        self.attachments = {}  # bound attachment row in this turn -> (root result, its own slot)
         self.prompts = defaultdict(int)  # root input rows per prompt
         self.open_turn = None  # the prompt of the root turn now open
         self.removal_ids = defaultdict(int)
@@ -474,9 +476,15 @@ class QueueLedger:
         self.current = None  # the slot of the enqueue row just observed
 
     def proved(self, slot):
-        return (slot is not None and slot.exact and slot.position in ('dequeued', 'removed') and slot.opened == 1
-                and slot.last is not None and not slot.crossed and len(self.by_text[slot.text]) == 1
-                and (slot.removal is None or all(self.removal_ids[value] == 1 for value in slot.removal)))
+        if slot is None:
+            return False
+        while slot is not None:
+            if (not slot.exact or slot.position not in ('dequeued', 'removed') or slot.opened != 1
+                    or slot.last is None or slot.crossed or len(self.by_text[slot.text]) != 1
+                    or slot.removal is not None and any(self.removal_ids[value] != 1 for value in slot.removal)):
+                return False
+            slot = slot.through
+        return True
 
     def unique(self, text):
         slots = self.by_text.get(text, ()) if isinstance(text, str) else ()
@@ -490,6 +498,7 @@ class QueueLedger:
             for slot in self.queue + self.following:
                 slot.crossed = True  # a resume: no consumption may span it
             self.following, self.open_turn = [], None
+            self.attachments.clear()
             return
         if kind == 'queue-operation':
             self._operation(row, at)
@@ -502,9 +511,11 @@ class QueueLedger:
             for slot in self.following:
                 slot.crossed = True
             self.following, self.open_turn = [], None
+            self.attachments.clear()
             return
         if kind == 'system' and row.get('subtype') == 'turn_duration':
             self.open_turn = None
+            self.attachments.clear()
         for slot in list(self.following):
             if slot.position == 'removed' and kind == 'user' and root_tool_result(row) is None:
                 slot.crossed = True  # a new prompt's duration cannot end the absorbing turn
@@ -514,7 +525,7 @@ class QueueLedger:
                 continue
             if kind == 'system' and row.get('subtype') == 'turn_duration':
                 if (dated and type(row.get('durationMs')) is int and row['durationMs'] > 0
-                        and at >= slot.opened_at):
+                        and at >= max(slot.opened_at, slot.moved_at)):
                     slot.last = at
                 else:
                     slot.crossed = True  # its own end is not a complete, dated native duration
@@ -537,25 +548,40 @@ class QueueLedger:
             elif native_task_id(prompt):
                 self.prompts[prompt] += 1
                 self.open_turn = prompt
+                self.attachments.clear()
                 text = recorded_task_notice_text(row)
                 text = text if text is not None else recorded_task_notice_text(row, task_only=True)
                 for slot in self.by_text.get(text, ()) if text is not None and dated else ():
                     if slot.position == 'dequeued' and at > slot.moved_at:
                         self._open(slot, uuid, at)
         if kind == 'attachment' and native_task_id(uuid) and dated:
-            attachment = row.get('attachment')
-            result = self.results.get(parent)
-            if (isinstance(attachment, dict) and attachment.get('type') == 'queued_command'
-                    and isinstance(attachment.get('prompt'), str)):
-                for slot in self.by_text.get(attachment['prompt'], ()):
-                    if (slot.position == 'removed'
-                            and slot.removal == (attachment.get('source_uuid'), attachment.get('delivery_id'))
-                            and (at >= slot.moved_at or self._recorded_attachment(slot, row, at))):
-                        if (result is not None and result[0] > slot.index and result[1] == slot.turn
-                                and self.prompts[slot.turn] == 1):
-                            self._open(slot, uuid, at)
-                        else:
-                            slot.crossed = True  # bound to another turn's or an inexact result
+            self._observe_attachment(row, at, uuid, parent)
+
+    def _observe_attachment(self, row, at, uuid, parent):
+        attachment = row.get('attachment')
+        if (not isinstance(attachment, dict) or attachment.get('type') != 'queued_command'
+                or not isinstance(attachment.get('prompt'), str)):
+            return
+        if uuid in self.attachments:
+            _, earlier = self.attachments[uuid]
+            earlier.crossed = True  # an attachment row ID cannot identify two parents
+            return
+        result, through = self.attachments.get(parent, (self.results.get(parent), None))
+        removal = attachment.get('source_uuid'), attachment.get('delivery_id')
+        for slot in self.by_text.get(attachment['prompt'], ()):
+            if slot.position != 'removed' or slot.removal != removal:
+                continue
+            recorded = self._recorded_attachment(slot, row, at)
+            if not recorded and (through is not None or at < slot.moved_at):
+                continue
+            if (result is None or result[0] <= slot.index or result[1] != slot.turn
+                    or self.open_turn != slot.turn or self.prompts[slot.turn] != 1):
+                slot.crossed = True  # bound to another turn's or an inexact result
+                continue
+            self._open(slot, uuid, at)
+            if recorded and slot.opened == 1 and uuid not in self.results:
+                slot.through = through
+                self.attachments[uuid] = result, slot
 
     def _recorded_attachment(self, slot, row, at):
         """The native Bash attachment is written after removal and retains the enqueue's timestamp."""
