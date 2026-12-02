@@ -164,3 +164,38 @@ def test_the_cost_report_when_named(seat, monkeypatch, request):
                 f'check, {(gated - plain) * 1e6:.1f} us more per call; one status pass on this ship '
                 f'({len(seat.ship.seats)} seats): {len(calls) // passes} checks, '
                 f'{len(calls) // passes * (gated - plain) * 1e3:.3f} ms of {elapsed * 1e3:.1f} ms')
+
+
+def test_the_undecided_moment_report_when_named(drydock, tmux, monkeypatch, request):
+    """Runs only when named exactly, and then fails on purpose with its measurements: how long an ordinary start is
+    undecided (from 'latest' naming its attempt to its 'go'), when another process's launched() reads it as G1."""
+    if not any(request.node.name in str(arg) for arg in request.config.args):
+        pytest.skip('a measurement report: runs only when named exactly')
+    ship = shipmod.load(drydock)
+    seat = seatmod.Seat(ship, ship.seat('worker-1'), tmux)
+    marks = []
+    real_begin, real_decide = sa.begin, sa.Attempt.decide
+
+    def begin(*args, **kwargs):
+        made = real_begin(*args, **kwargs)
+        marks.append(['begin', time.perf_counter()])
+        return made
+
+    def decide(self, word, facts=None):
+        made = real_decide(self, word, facts)
+        marks.append([word, time.perf_counter()])
+        return made
+    monkeypatch.setattr(sa, 'begin', begin)
+    monkeypatch.setattr(sa.Attempt, 'decide', decide)
+    spans = []
+    for _ in range(8):
+        marks.clear()
+        seat.up(resume=False)
+        start = next(at for word, at in marks if word == 'begin')
+        went = next(at for word, at in marks if word == sa.GO)
+        spans.append((went - start) * 1e3)
+        wait_for(lambda: seat.is_working() is False)
+        seat.down()
+    spans.sort()
+    pytest.fail(f'UNDECIDED MOMENT (on purpose): {len(spans)} starts, ms from latest to go: min {spans[0]:.0f}, '
+                f'median {spans[len(spans) // 2]:.0f}, max {spans[-1]:.0f}')
