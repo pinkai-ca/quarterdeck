@@ -61,6 +61,57 @@ def drop_worktree_admin(admin: Path) -> bool:
     return not os.path.lexists(admin)
 
 
+def _gitdir_text(backlink: Path) -> str | None:
+    """A worktree admin entry's gitdir: its text when it is a regular file reached without a link; None when it is
+    absent; Refused when it is anything else or cannot be read."""
+    try:
+        fd = os.open(backlink, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise Refused(f'{backlink}: not a plain gitdir file ({type(error).__name__})') from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused(f'{backlink}: not a plain gitdir file')
+        chunks = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    try:
+        return b''.join(chunks).decode()
+    except UnicodeError:
+        raise Refused(f'{backlink}: gitdir is not text') from None
+
+
+def points_to(admin: Path, checkout: Path) -> bool:
+    """A whole admin entry of this checkout: a real directory whose plain gitdir names the checkout's .git."""
+    try:
+        return (not admin.is_symlink() and admin.is_dir()
+                and (_gitdir_text(admin / 'gitdir') or '').strip() == str(checkout / '.git'))
+    except Refused:
+        return False
+
+
+def interrupted_add(admin: Path, checkout: Path, state: dict, project: Path) -> bool:
+    """The run's own 'git worktree add', cut short by the run's stop: git, interrupted, can leave its new admin entry
+    half made or half removed, its gitdir missing or only begun. It is the run's own only when the run recorded that
+    checkout under its own name, which it checked absent before the add began (checkout_intent 1); when the entry is a
+    real directory directly under the project's .git/worktrees, by that name; and when its gitdir is absent, or a
+    plain file whose text is a prefix of the checkout's own .git path, the empty text included."""
+    if state.get('checkout_intent') != 1 or admin.name != checkout.name:
+        return False
+    if admin.parent != project / '.git' / 'worktrees':
+        return False
+    try:
+        if not stat.S_ISDIR(os.lstat(admin).st_mode):
+            return False
+        text = _gitdir_text(admin / 'gitdir')
+    except (OSError, Refused):
+        return False
+    return text is None or str(checkout / '.git').startswith(text)
+
+
 def kept(root: Root, run: str) -> dict | None:
     fd = root.child(KEEPS)
     try:
@@ -111,8 +162,7 @@ def _retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=Fa
                 return {'outcome': 'held', 'reason': 'independent .git is not a real directory; nothing removed'}
         if not independent and os.path.lexists(admin):
             path = Path(admin)
-            backlink = path / 'gitdir'
-            if path.is_symlink() or backlink.is_symlink() or backlink.read_text().strip() != str(own / '.git'):
+            if not points_to(path, own) and not interrupted_add(path, own, state, root.project):
                 return {'outcome': 'held', 'scratch': str(storage.path(root, run)),
                         'reason': f'Git admin {admin} does not point to this run\'s checkout {own}; retained'}
     # Every ship service the run's tests started is stopped before anything is deleted: a service lives in a scope
@@ -145,17 +195,17 @@ def _retire_run(root: Root, runs_fd: int, run: str, state: dict, *, releasing=Fa
                                 'repository_kind': 'independent', 'external_admin': False}
     elif admin and cleanup['outcome'] == 'complete':
         path = Path(admin)
-        expected = str(Path(state['checkout']) / '.git')
-        backlink = path / 'gitdir'
-        matches = (path.is_dir() and not path.is_symlink() and backlink.is_file() and not backlink.is_symlink()
-                   and backlink.read_text().strip() == expected)
+        checkout = Path(state['checkout'])
+        partial = False
         if not os.path.lexists(path):
             done = True
-        elif matches:
+        elif points_to(path, checkout) or (partial := interrupted_add(path, checkout, state, root.project)):
             done = drop_worktree_admin(path)
         else:
             done = False
         cleanup['git_admin'] = {'path': admin, 'removed': not os.path.lexists(path), 'command_ok': done}
+        if partial:
+            cleanup['git_admin']['interrupted_add'] = True  # git's own add, cut short by the run's stop
         if os.path.lexists(path):
             cleanup['outcome'] = 'held'
             cleanup['reason'] = f'git worktree admin {admin} remains; the recorded entry was not removed'
