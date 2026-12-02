@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 from types import SimpleNamespace
+from tests.gate_stand_in import made_up_go
 
 import pytest
 
@@ -115,6 +116,7 @@ def test_real_launch_writer_keeps_old_launch_and_model_readers_usable(tmp_path, 
     monkeypatch.setattr(seat.harness, 'version', lambda: 'synthetic')
     monkeypatch.setattr(seat.harness, 'program', sys.executable)
     monkeypatch.setattr(seat, '_open_window', lambda *args, attempt=None: Pane('%1', 'crew', 'worker', 2, 80, 24, False, False, None))
+    made_up_go(monkeypatch)  # its made-up pane runs no gate: the start's 'go' is made for it
     monkeypatch.setattr(seat, '_survives', lambda *args: None)
     seat.up(resume=False)  # real persistence path, no actual program, pane or provider
     launched = seat.launched()

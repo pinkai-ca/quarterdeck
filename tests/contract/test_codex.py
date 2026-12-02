@@ -10,6 +10,7 @@ from quarterdeck.harness.codex import CodexHarness
 from quarterdeck.ship import Pool, SeatSpec
 
 from tests.conftest import FIXTURES
+from tests.gate_stand_in import made_up_go
 
 VERSION = "0.166.0"
 SCREENS = FIXTURES / "codex" / VERSION
@@ -321,6 +322,7 @@ def test_restart_rebuilds_generated_policy_before_opening_the_program(tmp_path, 
         return SimpleNamespace(id='%1',pid=1234)
 
     monkeypatch.setattr(seat,'_open_window',open_window)
+    made_up_go(monkeypatch)  # its made-up pane runs no gate: the start's 'go' is made for it
     assert 'resumed synthet' in seat.restart()
     assert len(launches) == 1 and launches[0][-2:] == ['resume','synthetic-resume']
 

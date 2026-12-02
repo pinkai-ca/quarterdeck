@@ -203,3 +203,15 @@ def test_a_retirement_marks_its_own_attempt_when_a_later_start_was_cut_short(sea
     assert (not later.path.exists()) if how == 'restart' else later.decision()['word'] == sa.CANCEL, \
         'cancelled; after the restart\'s own go, pruned'
     assert sa.settle(seat.trusted) == [], 'no hold afterwards'
+
+
+def test_a_start_whose_process_start_cannot_be_read_never_goes(seat, tmux, monkeypatch):
+    """_go refuses a start it cannot check: a window whose first process has no start to read (a made-up pid, as a
+    stand-in's) never gets 'go', and its attempt ends cancelled. tests/gate_stand_in.made_up_go makes that 'go' only
+    for a test that models the window, and changes nothing here."""
+    from quarterdeck.tmux import Pane
+    made_up = Pane('%999', 'Crew', 'worker-1', 2 ** 22 + 7, 80, 24, False, False, None)
+    monkeypatch.setattr(seatmod.Seat, '_open_window', lambda self, argv, env, path, attempt=None: made_up)
+    with pytest.raises(ShipError, match='its start cannot be checked; nothing was started'):
+        seat.up(resume=False)
+    assert sa.latest(seat.trusted).decision()['word'] == sa.CANCEL

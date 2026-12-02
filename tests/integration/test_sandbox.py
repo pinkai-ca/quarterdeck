@@ -472,7 +472,7 @@ printf '%s\\n' "$PATH" > "$1/path.txt"
 """
 
 
-def test_a_jailed_seat_sees_the_qd_only_folder_first_and_the_machines_interpreters_never_a_venv(drydock: Path, tmux: Tmux, tmp_path: Path):
+def test_a_jailed_seat_sees_the_qd_only_folder_first_and_the_machines_interpreters_never_a_venv(drydock: Path, tmux: Tmux, tmp_path: Path, monkeypatch):
     import shlex
     import shutil
     import sys
@@ -485,10 +485,13 @@ def test_a_jailed_seat_sees_the_qd_only_folder_first_and_the_machines_interprete
     (drydock / "ship.toml").write_text(text + '\n[seats.worker-1.settings]\nstep_seconds = "0.05"\n')
     ship = shipmod.load(drydock)
     seat = seatmod.Seat(ship, ship.seat("worker-1"), tmux)
+    # The words the window runs: launch.sh starts the gate, which execs exactly these on its 'go'.
+    computed, real_words = [], seatmod.Seat._launch_words
+    monkeypatch.setattr(seatmod.Seat, '_launch_words', lambda self, *a, **k: computed.append(real_words(self, *a, **k)) or computed[-1])
     try:
         seat.up(resume=False)
         assert sandbox.seats_hidden(seat.launched().argv) is True
-        words = shlex.split((seat.trusted / "launch.sh").read_text().splitlines()[-1])
+        words = computed[-1]
         launch_path = next(word for word in words if word.startswith("PATH="))[len("PATH="):]
         wait_for(lambda: Door(seat).reading().open)
         store = post.Store(ship.runtime)

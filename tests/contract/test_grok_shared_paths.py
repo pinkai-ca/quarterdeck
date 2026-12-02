@@ -19,6 +19,7 @@ from quarterdeck.seat import Launched, Seat
 from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship
 from quarterdeck.tmux import Pane, Tmux
+from tests.gate_stand_in import made_up_go
 
 RECEIPTS = Path(__file__).parents[1] / "fixtures/receipt-time"
 PAYLOAD = "qd > answer from synthetic · ans-a1b2\nReturn a synthetic greeting."
@@ -330,6 +331,7 @@ def test_seat_launch_reads_the_selected_version_in_a_fresh_runtime_home(tmp_path
 
     monkeypatch.setattr(grok, "program_version", version)
     monkeypatch.setattr(seat, "_open_window", open_window)
+    made_up_go(monkeypatch)  # its made-up pane runs no gate: the start's 'go' is made for it
     monkeypatch.setattr(seat, "_survives", lambda *args: None)
     seat.up(resume=False)
 

@@ -23,6 +23,7 @@ from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship
 from quarterdeck.tmux import Pane
 from .test_quota_walls import append_error
+from tests.gate_stand_in import made_up_go
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -120,6 +121,7 @@ def test_down_switch_fresh_join_and_history_use_original_reader_pool_and_quota(t
         active["pane"] = Pane("%2", "crew", "worker", 12346, 80, 24, False, False, None)
         return active["pane"]
     monkeypatch.setattr(seat, "_open_window", open_window)
+    made_up_go(monkeypatch)  # its made-up pane runs no gate: the start's 'go' is made for it
     monkeypatch.setattr(seat, "_survives", lambda *args: None)
     monkeypatch.setattr(CodexHarness, "version", lambda self: "synthetic")
     monkeypatch.setattr(CodexHarness, "launch", lambda *args: Launch(("sh", "-c", "exit 0"), {}))

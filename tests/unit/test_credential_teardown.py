@@ -28,6 +28,7 @@ from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, ShipError, load
 from quarterdeck.tmux import Pane
 from tests.measure_status_service import identity as file_identity
+from tests.gate_stand_in import made_up_go
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -96,6 +97,7 @@ model="synthetic-model"
         return tmux.panes[ident]
 
     monkeypatch.setattr(Seat, "_open_window", open_window)
+    made_up_go(monkeypatch)  # its made-up pane runs no gate: the start's 'go' is made for it
     monkeypatch.setattr(Seat, "_survives", lambda *a: None)
     monkeypatch.setattr(seatmod.shutil, "which", lambda *a, **k: "/usr/bin/sh")
     monkeypatch.setattr(ClaudeHarness, "version", lambda self: "synthetic")

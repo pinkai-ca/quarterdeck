@@ -10,6 +10,7 @@ from quarterdeck import cli, output, post, post_threads, recovery, standing
 from quarterdeck.harness import resume_target
 from quarterdeck.seat import Seat
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship, ShipError
+from tests.gate_stand_in import made_up_go
 
 
 def prepared(tmp_path, monkeypatch, *, policy=6000):
@@ -30,6 +31,7 @@ def prepared(tmp_path, monkeypatch, *, policy=6000):
         opened.append((argv, env, path))
         return SimpleNamespace(id='%synthetic-pane', pid=4321)
     monkeypatch.setattr(seat, '_open_window', open_window)
+    made_up_go(monkeypatch)  # its made-up pane runs no gate: the start's 'go' is made for it
     return seat, opened
 
 

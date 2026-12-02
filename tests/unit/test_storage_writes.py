@@ -121,7 +121,10 @@ def test_only_the_three_fixed_call_sites_can_reach_the_forced_storage_helper():
                              'harness/claude_release.py:_publish', 'harness/claude_release.py:_publish',
                              'harness/claude_release.py:_write_state', 'harness/claude_release.py:_write_state',
                              'post_dir.py:_replace_bytes', 'post_dir.py:_replace_bytes',
-                             'seat_files.py:_write', 'seat_files.py:_write']
+                             'seat_files.py:_write', 'seat_files.py:_write',
+                             # A start's attempt: each file created whole and synced with its folder, and the gate's
+                             # own 'cancel' at its limit, so a power cut leaves no decision half made.
+                             'start_attempt.py:_create', 'start_attempt.py:_sync_folder', 'start_gate.py:_cancel']
     assert post_law == ['durable.py:_replace_law_record', 'durable.py:_replace_law_record']
     assert folder_callers == ['durable.py:_replace_law_record']
     assert sorted(private_writes) == [('_replace_law_bytes', True), ('replace_bytes', False)]
