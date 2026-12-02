@@ -220,7 +220,7 @@ def test_request_link_requires_its_own_unambiguous_ordered_branch(saved_record, 
     elif difference == 'wrong-prompt':
         rows[4]['promptId'] = 'synthetic-next-prompt'
     elif difference == 'timestamp-skew':
-        rows[5]['timestamp'] = rows[5]['attachment']['timestamp'] = stamp(2.999)
+        rows[5]['timestamp'] = rows[5]['attachment']['timestamp'] = stamp(2.998)  # beyond the measured 1 ms lead
     elif difference == 'other-attachment-envelope':
         attachment = rows[5]
         del attachment['renderedInHumanTurn'], attachment['attachment']['rowSource'], attachment['attachment']['runId']
@@ -393,7 +393,7 @@ def test_absorbed_notice_stays_held_without_its_own_unique_consumption(saved_rec
     elif difference == 'timestamp-mismatch':
         attachment['attachment']['timestamp'] = stamp(2.999)
     elif difference == 'timestamp-skew':
-        attachment['timestamp'] = attachment['attachment']['timestamp'] = stamp(2.999)
+        attachment['timestamp'] = attachment['attachment']['timestamp'] = stamp(2.998)  # beyond the measured 1 ms lead
     write_rows(record, rows)
     assert_hold(record, True)
 
@@ -411,3 +411,19 @@ def test_chained_notice_requires_bound_parent_and_linked_end(saved_record, diffe
                           querySource='repl_main_thread', id='synthetic-request', timestamp=stamp(5))]
     write_rows(record, rows)
     assert_hold(record, True)
+
+
+@pytest.mark.parametrize('outer, embedded, settles', [
+    (0, 0, True), (-0.001, -0.001, True), (-0.002, -0.002, False), (0.001, 0.001, False), (-0.001, 0, False),
+    (0, -0.001, False)])
+def test_a_recorded_attachment_may_lead_its_enqueue_by_one_millisecond(saved_record, outer, embedded, settles):
+    """Real records date the absorbed attachment at its enqueue, or 1 ms before it (the same instant rounded twice),
+    and its own two times always agree. Nothing earlier, later or disagreeing takes the recorded form."""
+    record, _ = saved_record
+    rows = record_rows()
+    attachment = rows[5]
+    assert attachment['type'] == 'attachment'
+    attachment['timestamp'] = stamp(3 + outer)
+    attachment['attachment']['timestamp'] = stamp(3 + embedded)
+    write_rows(record, rows)
+    assert_hold(record, not settles)

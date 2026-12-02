@@ -706,9 +706,12 @@ class QueueLedger:
                 self.attachments[uuid] = result, slot
 
     def _recorded_attachment(self, slot, row, at):
-        """The native Bash attachment is written after removal and retains the enqueue's timestamp."""
+        """The native Bash attachment is written after removal and keeps the enqueue's timestamp: the same instant,
+        or 1 ms before it where it is rounded the other way (LATE_ATTACHMENT_LEAD, as the late-bound form measured),
+        its row's time and its own always equal."""
         slug = row.get('slug')
-        return (at == slot.at == when(row['attachment'].get('timestamp'))
+        return (at is not None and slot.at is not None and at == when(row['attachment'].get('timestamp'))
+                and slot.at - LATE_ATTACHMENT_LEAD <= at <= slot.at
                 and (notice := linked_notice(slot.text)) is not None and notice.kind == 'bash'
                 and native_task_id(notice.task) and native_task_id(notice.call)
                 and BashAbsorption.root(row, self.session)
