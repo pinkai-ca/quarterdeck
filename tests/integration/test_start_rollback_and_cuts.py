@@ -111,7 +111,7 @@ def test_rollback_reads_an_undecided_start_as_its_gate_up_and_can_end_it(seat, b
     wait_for(lambda: not (live_panes(tmux) & gate), 10)
     assert first.decision() is None, 'old code makes no decision'
     # Roll forward: the start is still undecided, so the seat is held until a start or a down settles it.
-    with pytest.raises(LaunchUnreadable, match='a start of it is not yet decided'):
+    with pytest.raises(LaunchUnreadable, match='worker-1: its start is recorded but not yet given its go; nothing is typed into it'):
         fresh(seat).launched()
     assert fresh(seat).down().startswith('worker-1: its undecided start was cancelled; it never started')
     assert fresh(seat).launched() is None

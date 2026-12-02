@@ -547,9 +547,9 @@ def _finish(service) -> None:
                 from . import start_attempt
                 from .seat import LaunchUnreadable
                 if holds := start_attempt.settle(seat.trusted):  # the finish is a start: earlier starts settled first
-                    _write(runtime, {**data, 'phase': FAILED, 'error': holds[0][:200]})
+                    _write(runtime, {**data, 'phase': FAILED, 'error': f'{seat.name}{holds[0]}'[:200]})
                     service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='refused',
-                                reason=holds[0][:200])
+                                reason=f'{seat.name}{holds[0]}'[:200])
                     continue
                 seat._drop_cancelled_launch()
                 try:

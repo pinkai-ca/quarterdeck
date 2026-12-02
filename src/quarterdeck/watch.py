@@ -52,6 +52,12 @@ def _ago(moment: datetime | None, now: datetime) -> str:
     return f"{int(seconds // 60)}m" if seconds >= 60 else f"{int(seconds)}s"
 
 
+def _held_words(name: str, refused) -> str:
+    """A refused launch's line without the seat's name that the row already shows: 'held: ...' stays as the line says."""
+    text = str(refused)
+    return (text[len(name):] if text.startswith(name) else text).removeprefix(': ').strip()
+
+
 def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activity:
     """idle, working, question-only human wait, stalled, off, or an explicitly unknown reading."""
     if isinstance(seat, UnresolvedSeat):
@@ -62,7 +68,7 @@ def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activi
     except (OSError, TmuxError):
         return Activity("unknown", "could not read the owned pane")
     except LaunchUnreadable as refused:  # held, in its own words: a start not decided, a record refused
-        return Activity("unknown", str(refused).removeprefix(f"{seat.name}: "))
+        return Activity("unknown", _held_words(seat.name, refused))
     if pane is None:
         if seat.is_working() is None:
             return Activity("unknown", "owned pane identity or activity unreadable")
@@ -225,7 +231,7 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None) -> Sea
     try:
         seat.launched()
     except LaunchUnreadable as refused:  # held: its start not decided, or its record refused. Nothing else is read.
-        words = str(refused).removeprefix(f"{seat.name}: ")
+        words = _held_words(seat.name, refused)
         return SeatReading(seat.name, Activity('unknown', words), Reading(False, words, 'needs a human'),
                            order, ledger.Count(None, 1), 'unknown', None, 'unknown')  # its records are not read
     if hold := getattr(seat, 'pool_move_hold', None):

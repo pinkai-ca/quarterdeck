@@ -858,12 +858,12 @@ class Seat:
             if made is None:
                 if newest.id in _IN_HAND:
                     return  # this process's own start, between its launch record and its 'go'
-                raise LaunchUnreadable(f"{name}: {start_attempt.NOT_DECIDED}")
+                raise LaunchUnreadable(f"{name}{start_attempt.NOT_DECIDED}")
             if made['word'] == start_attempt.CANCEL:
                 opened = newest.opened() if result is not None else None
                 if opened is not None and (result.pane, result.pid, result.start) == (
                         opened['pane'], opened['pid'], opened['start']):
-                    raise LaunchUnreadable(f"{name}: {start_attempt.CANCELLED} (its launch record is still on file)")
+                    raise LaunchUnreadable(f"{name}{start_attempt.CANCELLED} (its launch record is still on file)")
                 return
             own = None if result is None else (result.pane, result.pid, result.start, result.at)
             if newest.retired() is not None:
@@ -875,10 +875,10 @@ class Seat:
                 return  # the launch its start went with (updated in place by qd, or as written)
             if start_attempt.ended(made):
                 return  # its record is not on file and its program has ended: retired by that proof (as settle())
-            raise LaunchUnreadable(f"{name}: {start_attempt.MISMATCHED} (its launch record is "
+            raise LaunchUnreadable(f"{name}{start_attempt.MISMATCHED} (its launch record is "
                                    + ('missing without its retirement)' if own is None else 'not the one on file)'))
         except start_attempt.Damaged as error:
-            raise LaunchUnreadable(f"{name}: {start_attempt.UNREADABLE} ({error})") from None
+            raise LaunchUnreadable(f"{name}{start_attempt.UNREADABLE} ({error})") from None
 
     def _read_launched(self) -> Launched | None:
         path = self.trusted / trusted_files.LAUNCH
@@ -1460,7 +1460,7 @@ class Seat:
                 raise ShipError(self.relaunch_refused())
         from . import start_attempt
         if holds := start_attempt.settle(self.trusted):  # every earlier start settled before anything changes
-            raise ShipError(f"{self.name}: {holds[0]}")
+            raise ShipError(f"{self.name}{holds[0]}")  # each hold carries its own lead
         self._drop_cancelled_launch()
         previous = self.launched()
         left = self._lifecycle_pane(previous)
@@ -2033,7 +2033,7 @@ class Seat:
         if made['word'] != start_attempt.GO:
             if start_attempt.launch_digest(self.trusted) == own:
                 (self.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
-            raise ShipError(f'{self.name}: {start_attempt.CANCELLED}')
+            raise ShipError(f'{self.name}{start_attempt.CANCELLED}')
 
     def _open_window(self, argv: list[str], env: dict[str, str], path: str, *, attempt=None) -> Pane:
         self.server_started = None  # where this launch started the ship's own tmux server, if it did
@@ -2106,7 +2106,7 @@ class Seat:
             cancelled = self._cancel_undecided_start() or getattr(self, '_start_cancelled', False)
             proof = self._down()
             from . import start_attempt
-            return (f'{self.name}: {start_attempt.CANCELLED}\n{proof}' if cancelled
+            return (f'{self.name}{start_attempt.CANCELLED}\n{proof}' if cancelled
                     else proof)
 
     def _cancel_undecided_start(self) -> bool:
@@ -2120,7 +2120,7 @@ class Seat:
                 return False
             made = newest.decide(start_attempt.CANCEL)
         except start_attempt.Damaged as error:
-            raise ShipError(f'{self.name}: {start_attempt.UNREADABLE} ({error}); nothing was ended') from None
+            raise ShipError(f'{self.name}{start_attempt.UNREADABLE} ({error}); nothing was ended') from None
         if made['word'] != start_attempt.CANCEL:
             return False
         newest.drop_command()
@@ -2132,7 +2132,7 @@ class Seat:
         of the seat is settled first (start_attempt): a hold refuses here, before the stop, and its program runs on."""
         from . import start_attempt
         if holds := start_attempt.settle(self.trusted):
-            raise ShipError(f"{self.name}: {holds[0]}; nothing was ended")
+            raise ShipError(f"{self.name}{holds[0]}; nothing was ended")
         self._relaunching = True
         try:
             return self._down()

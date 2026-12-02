@@ -193,3 +193,25 @@ def test_a_go_whose_program_ended_and_whose_record_is_not_on_file_is_retired(tru
     (trusted / trusted_files.LAUNCH).unlink()
     [hold] = sa.settle(trusted)
     assert 'missing without its retirement' in hold, 'its program runs: it still holds'
+
+
+def test_the_lines_are_the_desks_words_exactly():
+    """G1 to G5 as the desk gave them: the seat's name, then ': ' or ' held: ', then the line."""
+    assert 'SEAT' + sa.NOT_DECIDED == 'SEAT: its start is recorded but not yet given its go; nothing is typed into it'
+    assert 'SEAT' + sa.NOT_CANCELLED == ('SEAT held: an earlier start of it was cut short before it was given its go, '
+                                         'and could not be cancelled; nothing was started')
+    assert 'SEAT' + sa.UNREADABLE == ('SEAT held: the record of an earlier start of it cannot be read; nothing more '
+                                      'is started')
+    assert 'SEAT' + sa.CANCELLED == 'SEAT: its undecided start was cancelled; it never started'
+    assert 'SEAT' + sa.MISMATCHED == ('SEAT held: an earlier start of it was given its go, but its launch record does '
+                                      'not match; a program of it may be running; nothing more is started')
+
+
+def test_a_cut_start_that_cannot_be_cancelled_holds_with_g2(trusted, monkeypatch):
+    one = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
+
+    def unwritable(self, word, facts=None):
+        raise PermissionError('synthetic: its folder cannot be written')
+    monkeypatch.setattr(sa.Attempt, 'decide', unwritable)
+    [hold] = sa.settle(trusted)
+    assert hold == f'{sa.NOT_CANCELLED} ({one.id[:8]}: PermissionError)'

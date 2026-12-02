@@ -34,7 +34,7 @@ def test_a_launch_its_go_names_is_read_as_ever(seat):
 
 def test_an_undecided_start_holds_the_seat(seat):
     sa.begin(seat.trusted, 'worker-1', server=None, copy=None, command=b'[]')  # a newer start, not yet decided
-    with pytest.raises(LaunchUnreadable, match='a start of it is not yet decided; nothing is typed into it'):
+    with pytest.raises(LaunchUnreadable, match='worker-1: its start is recorded but not yet given its go; nothing is typed into it'):
         again(seat).launched()
     with pytest.raises(LaunchUnreadable):
         again(seat).pane()
@@ -80,7 +80,7 @@ def test_a_cancelled_gates_record_is_held_and_another_record_is_not(seat):
     cut = sa.begin(seat.trusted, 'worker-1', server=None, copy=None, command=b'[]')
     cut.mark_opened(launched.pane, launched.pid, launched.start)  # as if this record were the cut start's gate
     cut.decide(sa.CANCEL)
-    with pytest.raises(LaunchUnreadable, match='its undecided start was cancelled; it never started'):
+    with pytest.raises(LaunchUnreadable, match='worker-1: its undecided start was cancelled; it never started'):
         again(seat).launched()
     other = sa.begin(seat.trusted, 'worker-1', server=None, copy=None, command=b'[]')
     other.mark_opened('%999', 1, '1')
@@ -92,7 +92,7 @@ def test_a_damaged_decision_holds_the_seat(seat):
     newest = sa.latest(seat.trusted)
     (newest.path / sa.DECISION).unlink()
     (newest.path / sa.DECISION).write_text('{broken')
-    with pytest.raises(LaunchUnreadable, match='the record of an earlier start of it cannot be read'):
+    with pytest.raises(LaunchUnreadable, match='worker-1 held: the record of an earlier start of it cannot be read; nothing more is started'):
         again(seat).launched()
 
 

@@ -142,7 +142,7 @@ def test_status_says_a_start_is_not_decided_and_reads_on(seat, tmux, monkeypatch
     from quarterdeck import watch
     killed_start(seat, monkeypatch)
     text = '\n'.join(watch.render_table(watch.status_reading(seat.ship, tmux)))
-    assert 'a start of it is not yet decided; nothing is typed into it' in text, text
+    assert 'its start is recorded but not yet given its go; nothing is typed into it' in text, text
     line = watch.line(seat.ship, tmux)
     assert 'worker-1' in line, f'the ship\'s status line names the held seat: {line}'  # law: nothing-waits-silently
 
@@ -189,7 +189,7 @@ def test_a_retirement_marks_its_own_attempt_when_a_later_start_was_cut_short(sea
     sa.begin(seat.trusted, 'worker-1', server=None, copy=None, command=b'[]')
     later = sa.latest(seat.trusted)
     assert later.id != first.id and later.decision() is None
-    with pytest.raises(seatmod.LaunchUnreadable, match='a start of it is not yet decided'):
+    with pytest.raises(seatmod.LaunchUnreadable, match='worker-1: its start is recorded but not yet given its go; nothing is typed into it'):
         seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).launched()
     again = seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux)
     if how == 'down':
