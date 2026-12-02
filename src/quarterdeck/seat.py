@@ -796,8 +796,10 @@ class Seat:
     def launched(self) -> Launched | None:
         """The launch on file, read as ever, and refused (LaunchUnreadable: held, nothing typed or started) while its
         start is not decided or its decision does not name it (_start_decided)."""
-        result = self._read_launched()
-        self._start_decided(result)
+        # Called through the class, so that launched() reads only the seat's attributes, as it always has: a reader
+        # that stands in for a seat with those attributes alone gets the same reading and the same check.
+        result = Seat._read_launched(self)
+        Seat._start_decided(self, result)
         return result
 
     def _start_decided(self, result: Launched | None) -> None:
@@ -822,14 +824,14 @@ class Seat:
         except OSError:
             pass  # read whole below, which says why
         try:
-            self._start_decided_read(result)
+            Seat._start_decided_read(self, result)
         except LaunchUnreadable as refused:
             if start_attempt.MISMATCHED in str(refused):
                 _DECIDED.pop(str(base), None)  # it rests on a live process, whose end moves no stamp: read again
             else:
-                self._keep_decided(base, result, str(refused))
+                Seat._keep_decided(self, base, result, str(refused))
             raise
-        self._keep_decided(base, result, None)
+        Seat._keep_decided(self, base, result, None)
 
     def _keep_decided(self, base, result, outcome) -> None:
         from . import start_attempt
