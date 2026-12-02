@@ -12,6 +12,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -700,9 +701,11 @@ class Door:
             if proof and shutdown.requested():
                 return Delivery('withheld', 'service stopping before paste')
             delivery = self._deliver(text, speed, confirm, proof, verify, human_wake=human_wake)
-            if (proof is not None and self.harness.name == 'fake' and runtime is not None
-                    and self.after_paste is not None and (runtime / pending.DRILL_CAPTURE_MARKER).is_file()):
-                self._save_drill_frames(proof)
+            if (proof is not None and self.after_paste is not None and runtime is not None
+                    and getattr(self.harness, 'synthetic', False) is True):
+                with suppress(Exception):  # diagnostics from the generated drill never decide delivery
+                    if (runtime / pending.DRILL_CAPTURE_MARKER).is_file():
+                        self._save_drill_frames(proof)
             return delivery
 
     def _save_drill_frames(self, proof) -> None:
@@ -712,10 +715,7 @@ class Door:
             if frame is not None and frame.box is not None:
                 capture.update(reading='box visible', working=frame.working, queued=frame.queued)
             captures[name] = capture
-        try:
-            proof.save(drill_box_captures=captures)
-        except (OSError, ValueError, TypeError):
-            pass  # diagnostics from the synthetic drill never decide delivery
+        proof.save(drill_box_captures=captures)
 
     def _deliver(self, text: str, speed: str | None = None, confirm: bool = True, proof=None, verify=None, *, human_wake: bool = False) -> Delivery:
         """Type ``text`` once and confirm it, or withhold it and say why.

@@ -13,6 +13,17 @@ import time
 from pathlib import Path
 
 
+def is_evidence_file(relative: Path) -> bool:
+    """Simulator events and record shapes, relative to the simulator's own home."""
+    parts = relative.parts
+    return relative.suffix == ".jsonl" and (
+        parts == ("synthetic-events.jsonl",)
+        or (len(parts) == 2 and parts[0] == "pi-sessions")
+        or (len(parts) == 3 and parts[0] == "projects")
+        or (len(parts) == 5 and parts[0] == "sessions" and parts[-1].startswith("rollout-"))
+    )
+
+
 def event(home: Path, kind: str, text: str) -> None:
     with (home / "synthetic-events.jsonl").open("a") as stream:
         stream.write(json.dumps({"event": kind, "text": text}) + "\n")

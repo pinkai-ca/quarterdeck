@@ -17,7 +17,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 
 from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, pool_fence, post, seat as seatmod, seat_files, scratch_teardown, service, ship as shipmod, standing, watch
@@ -25,7 +25,7 @@ from . import disposable_lease, service_wait, shutdown
 from .follow_geometry import mark_disposable
 from .post import Attempts, Store
 from .pending import DRILL_CAPTURE_MARKER, WAIT_SECONDS, current_identity, journals
-from .harness.synthetic_control import Rendezvous, events
+from .harness.synthetic_control import Rendezvous, events, is_evidence_file
 from .harness.types import Input
 from .seat import Seat
 from .tmux import Tmux, TmuxError
@@ -606,13 +606,7 @@ def synthetic_evidence(relative: Path) -> bool:
     if relative.suffix == ".json":
         return ((len(parts) == 3 and parts[:2] == ("post", "attempts"))
                 or (len(parts) == 4 and parts[:2] == ("post", "pending")))
-    if len(parts) < 4 or parts[0] != "seats" or parts[2] != "home" or relative.suffix != ".jsonl":
-        return False
-    home = parts[3:]
-    return (home == ("synthetic-events.jsonl",)
-            or (len(home) == 2 and home[0] == "pi-sessions")
-            or (len(home) == 3 and home[0] == "projects")
-            or (len(home) == 5 and home[0] == "sessions" and home[-1].startswith("rollout-")))
+    return len(parts) >= 4 and parts[0] == "seats" and parts[2] == "home" and is_evidence_file(Path(*parts[3:]))
 
 
 def keep_evidence(folder: Path, destination: Path, *, selected=None, folder_name: str | None = None) -> Path | None:
@@ -716,10 +710,14 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                 finally:
                     if evidence := os.environ.get(EVIDENCE_VARIABLE):
                         # A test's copy of the whole scratch, timer.out included, kept only if that test fails. It is
-                        # taken before the private server's close, which may raise, and it never raises itself.
-                        keep_evidence(pool_fence.root_of(folder) or folder, Path(evidence))
+                        # taken before the private server's close, which may raise.
+                        with suppress(Exception):  # diagnostics never replace the drill's own failure
+                            keep_evidence(pool_fence.root_of(folder) or folder, Path(evidence))
                     if private and (evidence := os.environ.get(FAILURE_EVIDENCE_VARIABLE)):
-                        keep_evidence(ship.runtime, Path(evidence), selected=synthetic_evidence, folder_name=folder.name)
+                        with suppress(Exception):
+                            if (runtime := getattr(ship, 'runtime', None)) is not None:
+                                keep_evidence(runtime, Path(evidence), selected=synthetic_evidence,
+                                              folder_name=folder.name)
                     if private and not tmux.close():
                         raise TmuxError(f'private drill cleanup held: {tmux.held}; retained ship {ship.folder}')
                     # Its programs are ended: every renewal is carried before anything of the scratch goes.
