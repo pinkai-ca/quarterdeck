@@ -709,7 +709,7 @@ def cmd_fresh(args: argparse.Namespace) -> str:
 def cmd_cancel(args: argparse.Namespace) -> str:
     from . import request_queue, tended_access
     if tended_access.actor() is not None:
-        raise ShipError('A tended ship’s actor cannot cancel requests.')
+        raise ShipError('A tended ship\'s actor cannot cancel requests.')
     ship = load_ship(args)
     return request_queue.cancel(ship.runtime, identifier=args.request, seat_allowed=lambda name: name in ship.seats)
 

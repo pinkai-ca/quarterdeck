@@ -33,11 +33,9 @@ release_sources = ["claude"]
 The declaration can name only this source. An omitted or empty list leaves
 discovery off. A configured source requires a versioned active pin, for example
 `runtime/programs/claude-2.1.317`, to decide which releases are newer. The
-service schedules one independent background job at a time. An attempt reserves
-its next discovery time on disk before any request. The minimum interval is
-one hour, with failure delays doubling to at most 24 hours. The reservation
-uses elapsed time across service restarts within the same Linux boot and the
-system wall clock across reboots. Disabled sources start no new work.
+service of an untended ship can look once per UTC date, at or after 16:00 UTC.
+It records the date before making a request. Restoring an older saved state
+can allow one extra release look that day. Disabled sources start no new work.
 
 The ship reads `runtime/program-releases/claude/state.json` for this source.
 After a successful staging or deduplication, `pending` identifies one candidate

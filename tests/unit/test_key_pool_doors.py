@@ -136,11 +136,12 @@ def test_qd_check_takes_a_key_pool_whose_key_is_there_and_says_why_when_it_is_no
     assert version is None and [(c.name, c.passed, c.detail) for c in checks] == [('pool', False, refused)]
     now = datetime(2026, 11, 16, tzinfo=timezone.utc)
     no_pool = 'no compatible subscription or local pool is declared for fake'
-    assert daily_live.wall_reason(only, 'fake', now) == f'{no_pool}; try again the next night'
+    nightly_reason = 'no subscription or local pool that fake can use is declared; the nightly check never pays by a key'
+    assert daily_live.wall_reason(only, 'fake', now) == nightly_reason
     key_file.write(paid=KEY)
     assert check._declared_check_pool(only, fake) == (paid, None)
     assert check.check_pool(only, fake) == (None, no_pool)
-    assert daily_live.wall_reason(only, 'fake', now) == f'{no_pool}; try again the next night'
+    assert daily_live.wall_reason(only, 'fake', now) == nightly_reason
     assert check._declared_check_pool(SimpleNamespace(pools={}), fake) == (None, None)
 
 def test_qd_doctor_names_the_key_when_only_pools_without_one_could_carry_its_seat(key_file, tmp_path):

@@ -20,6 +20,7 @@ LOCAL = Pool('local', 'local', endpoint='http://127.0.0.1:1234/v1')
 REMOTE = Pool('remote', 'elsewhere', endpoint='https://outside.invalid/v1')
 LOCAL_PAID = replace(LOCAL, name='local-paid', api_key='keys:synthetic')
 NO_CODEX = 'no compatible subscription or local pool is declared for codex'
+NO_NIGHTLY_CODEX = 'no subscription or local pool that codex can use is declared; the nightly check never pays by a key'
 
 
 def forbidden(*args, **kwargs):
@@ -143,7 +144,7 @@ def test_check_callers_prefer_the_subscription_then_allow_a_key_only_ship(tmp_pa
         monkeypatch.setattr(daily_live.shutil, 'copytree', forbidden)
         scratch = tmp_path / 'nightly'
         nightly = daily_live.invoke(origin, 'codex', scratch)
-        assert nightly.not_tested == f'{NO_CODEX}; try again the next night'
+        assert nightly.not_tested == NO_NIGHTLY_CODEX
         assert not scratch.exists() and len(specs) == expected
     assert usability_calls == ([KEY_PAID] if selected.paid_by_key else [])
 
@@ -226,7 +227,7 @@ def test_nightly_reports_only_key_pools_without_reading_walls_or_starting(nightl
     reading = dict(harness='codex', working_now=False, last_turn_ended=None)
     message, failed = daily_live.run(origin, now=NOW, readings=[reading])
     assert not failed and not checks and not walls
-    assert f'codex: not tested: {NO_CODEX}; try again the next night' in message.body
+    assert f'codex: not tested: {NO_NIGHTLY_CODEX}' in message.body.splitlines()
     assert 'first' not in message.body
 
 
@@ -242,8 +243,8 @@ def test_pool_only_program_is_reported_with_an_unusable_declaration(nightly, mon
     monkeypatch.setattr(check_capacity, 'reserve', forbidden)
     message, failed = daily_live.run(origin, now=NOW, runner=forbidden)
     assert not failed and not walls
-    assert ('muse: not tested: no compatible subscription or local pool is declared for muse; '
-            'try again the next night') in message.body
+    assert ('muse: not tested: no subscription or local pool that muse can use is declared; '
+            'the nightly check never pays by a key') in message.body.splitlines()
 
 
 DECLARATION = '''\
@@ -276,11 +277,16 @@ def test_invoke_rechecks_the_copied_pool_before_preparing_a_throwaway(tmp_path, 
     monkeypatch.setattr(daily_live, 'open_private', forbidden)
     monkeypatch.setattr(pool_fence, 'mark', forbidden)
     run = daily_live.invoke(origin, 'codex', tmp_path / 'scratch')
-    assert run.not_tested == 'the declared check pool changed; try again the next night'
+    assert run.not_tested == 'the declared check pool changed'
     assert run.exit_code is None and run.socket is None
+    choice = daily_live.Choice('codex', 'check', 'unused', 'not used that day')
+    body = daily_live.report_body(NOW, [choice], {'codex': run}, None)
+    assert 'codex: not tested tonight: the declared check pool changed' in body.splitlines()
     monkeypatch.setattr(daily_live.shutil, 'copytree', forbidden)
     run = daily_live.invoke(ship.load(origin.folder), 'codex', tmp_path / 'no-copy')
-    assert run.not_tested == f'{NO_CODEX}; try again the next night'
+    assert run.not_tested == NO_NIGHTLY_CODEX
+    body = daily_live.report_body(NOW, [choice], {'codex': run}, None)
+    assert f'codex: not tested: {NO_NIGHTLY_CODEX}' in body.splitlines()
     assert not (tmp_path / 'no-copy').exists()
 
 

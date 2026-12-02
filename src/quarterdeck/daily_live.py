@@ -61,10 +61,16 @@ class CheckRun:
     retained: str | None = None
     not_tested: str | None = None
     week: str | None = None  # what the check used of the program's week, or that no measured reading says
+    not_tested_tonight: bool = False
+
+
+def _no_pool_reason(program: str) -> str:
+    return (f'no subscription or local pool that {program} can use is declared; '
+            'the nightly check never pays by a key')
 
 
 def wall_reason(ship: Ship, program: str, now: datetime) -> str | None:
-    """Read the originating book for the exact first pool qd check will choose.
+    """Read the originating book for the first pool eligible for the nightly check.
 
     No native usage refresh or pool fallback belongs to this nightly preflight.
     A missing book has no recorded wall; an unreadable one cannot establish
@@ -74,9 +80,9 @@ def wall_reason(ship: Ship, program: str, now: datetime) -> str | None:
     from .quota import reset_text
     from .usage_cache import parse
     from .check import check_pool
-    pool, refused = check_pool(ship, harnesses.get(program))
+    pool, _ = check_pool(ship, harnesses.get(program))
     if pool is None:
-        return f'{refused}; try again the next night'
+        return _no_pool_reason(program)
     try:
         book = Ledger.reading(ship.runtime / 'ledger.sqlite')
         if book is None:
@@ -428,9 +434,9 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
     from .check import check_pool
 
     adapter = harnesses.get(program)
-    pool, refused = check_pool(origin, adapter)
+    pool, _ = check_pool(origin, adapter)
     if pool is None:
-        return CheckRun(program, None, '', not_tested=f'{refused}; try again the next night')
+        return CheckRun(program, None, '', not_tested=_no_pool_reason(program))
     parent = root / f"qd-daily-live-{secrets.token_hex(8)}"
     owned = None
     tmux = None
@@ -451,7 +457,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
         declaration = copied.file.read_text()
         original_layout = shipmod._from_text(declaration, origin.folder)
         if check_pool(original_layout, adapter)[0] != pool:
-            not_tested = 'the declared check pool changed; try again the next night'
+            not_tested = 'the declared check pool changed'
             raise ShipError(not_tested)
         workspace = parent / 'workspace'
         workspace.mkdir(mode=0o700)  # a fresh writable folder, never the originating workspace
@@ -499,7 +505,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
         except OSError as error:
             retained = f"throwaway retained at {parent}: {error}"
     return CheckRun(program, code, output, place=str(parent), socket=socket, retained=retained, week=week,
-                    not_tested=not_tested)
+                    not_tested=not_tested, not_tested_tonight=not_tested is not None)
 
 
 def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRun],
@@ -521,7 +527,8 @@ def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRu
             continue
         run = results[choice.program]
         if run.not_tested:
-            lines.append(f'{choice.program}: not tested: {run.not_tested}')
+            when = ' tonight' if run.not_tested_tonight else ''
+            lines.append(f'{choice.program}: not tested{when}: {run.not_tested}')
             if run.retained:
                 lines.append(f'  retained: {run.retained}')
             continue
