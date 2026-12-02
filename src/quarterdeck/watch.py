@@ -982,8 +982,10 @@ def limit_state(ship: Ship, selected: list[Seat | UnresolvedSeat], *, show_moves
                     if parts:
                         label += " (" + "; ".join(parts) + ")"
                     held.append(label)
-                if show_moves and (preview := program_holds.preview(seat.name, hold, source, chosen)):
-                    moves.append(preview)
+                if show_moves and hold.state == 'active':
+                    if message := (program.blocked(seat.name, None)
+                                   or program_holds.preview(seat.name, hold, source, chosen)):
+                        moves.append(message)
                 if show_moves and len(seat.spec.pools) > 1:
                     decision, observed = move_hold.wall_reading(seat)
                     if decision and observed:
@@ -1467,7 +1469,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         brief_git=brief_change.status(ship.runtime),
         model_mismatches=model_mismatch.unrouted(ship, readable, pending_model=request_queue.pending_model),
         held=held,
-        program_hold_alerts=[program_holds.unreadable(name) for name in ship.seats
+        program_hold_alerts=[program_holds.unreadable(name) for name in getattr(ship, 'seats', ())
                              if program_holds.read(ship.runtime, name).state == 'damaged'],
         move_holds=move_reasons,
         leftover_seats=leftover_seats(ship),

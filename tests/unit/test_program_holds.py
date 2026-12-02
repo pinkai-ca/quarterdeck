@@ -1,6 +1,7 @@
 """Program holds with synthetic launch, allowance and service evidence."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace
@@ -9,12 +10,15 @@ import time
 import pytest
 
 from quarterdeck import caller_seat, cli, lifecycle, output, post, presentation, program_holds, servicectl
-from quarterdeck import quota, resting_failover, status_snapshot, watch
+from quarterdeck import fresh_handoff, handoff_refresh, quota, refusal, relaunch_intent
+from quarterdeck import resting_failover, server_recovery, status_snapshot, watch
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
 
 from .test_cross_program_failover import running, usage  # noqa: F401
+from .test_key_moves import KEY, RETURN_RATES, keyed, key_return, report_return_handoff, return_orders, return_reports  # noqa: F401
 from .test_resting_failover import world, unprove  # noqa: F401
+from .test_ship_server_recovery import choice_world  # noqa: F401
 
 
 REASON = '  private synthetic program hold reason 702  '
@@ -127,7 +131,7 @@ def test_nonregular_path_is_left_alone(service):
     path.mkdir(parents=True)
     assert program_holds.read(service.ship.runtime, 'worker').state == 'damaged'
     for action in ('set', 'lift'):
-        with pytest.raises(ShipError, match='program hold path unsafe or unavailable'):
+        with pytest.raises(ShipError, match='program hold file unsafe or unavailable'):
             command(service, args(action=action))
         assert path.is_dir()
 
@@ -199,7 +203,7 @@ def test_write_outcome_unknown_after_possible_commit(service, monkeypatch):
         raise OSError('synthetic late write error')
 
     monkeypatch.setattr(program_holds.seat_files, 'write_bytes_at', uncertain)
-    with pytest.raises(ShipError, match='worker: could not confirm whether the program hold changed; check qd status'):
+    with pytest.raises(ShipError, match='worker: program hold change unconfirmed; read its state in status before relying on it'):
         command(service, args())
     assert program_holds.read(service.ship.runtime, 'worker').state == 'active'
 
@@ -213,9 +217,10 @@ def test_damaged_word_and_unproved_source(service):
     service.seat = lambda name: SimpleNamespace(launched=lambda: None)
     data = args()
     when = datetime.fromisoformat(data['until']).astimezone().strftime('%m-%d %H:%M')
-    assert command(service, data) == f'worker: program hold set until {when}; current program unproved'
+    assert command(service, data) == (f'worker: program hold set until {when}; its current program is unproved, '
+             'so every automatic move of it waits meanwhile')
     assert list(program_holds.details(service.ship, service.seat)) == [
-        f'worker: program hold until {when}. Reason: {REASON}']
+        f'worker: program hold until {when}; its current program is unproved. Reason: {REASON}']
 
 
 def test_wall_keeps_current_program_until_expiry_and_then_moves_with_notice(running, monkeypatch):
@@ -315,3 +320,225 @@ def test_resting_candidate_iterator_observes_a_new_hold(running, monkeypatch):
     # The ordered choices were captured just before the hold took effect.
     r.svc._try_resting_failover(r.seat, ['second', 'third'], None, 'first')
     assert not called and not r.launches and r.seat.launched() == launch
+
+
+@pytest.mark.parametrize('route', ['after-order', 'refusal', 'refresh', 'explicit'])
+def test_fresh_dispatch_uses_the_act_policy(running, monkeypatch, route):
+    r = running
+    command(r.svc, args())
+    monkeypatch.setattr(r.svc, 'seat', lambda name: r.seat)
+    if route == 'after-order':
+        r.svc._fresh_closed_order(r.seat)
+    elif route == 'refusal':
+        monkeypatch.setattr(refusal, '_tell', lambda *_: None)
+        monkeypatch.setattr(refusal, 'save', lambda *_: None)
+        event = {}
+        refusal.relaunch(r.svc, r.seat, [event], event)
+        assert event['stage'] == 'launched'
+    elif route == 'refresh':
+        r.seat.ship.seats['desk'] = replace(r.seat.spec, name='desk', role='desk')
+        handoff = r.svc.store.new('order', 'worker', 'worker', 'synthetic work to carry')
+        monkeypatch.setattr(handoff_refresh, 'check', lambda *a, **k: (handoff, None))
+        r.svc.request_metadata = {'created_at': post.now().isoformat()}
+        report = command(r.svc, dict(kind='refresh', seat='worker', order=handoff.id, why='plan-spent'))
+        assert report.startswith(handoff_refresh.started_line('worker', handoff.id))
+    else:
+        assert 'relaunched on second' in r.svc.relaunch(r.seat, False)
+    launch = r.seat.launched()
+    assert len(r.launches) == 1 and launch.resume is None
+    assert (launch.pool, launch.harness) == (('second', 'claude') if route == 'explicit' else ('first', 'codex'))
+
+
+def test_unproved_source_blocks_even_same_pool_automatic_choice(running, monkeypatch):
+    r = running
+    original = r.seat.launched()
+    command(r.svc, args())
+    monkeypatch.setattr(r.seat, 'launched', lambda: replace(original, harness=None, argv=['synthetic-unknown']))
+    with pytest.raises(program_holds.Blocked, match='automatic move held by its program hold; its current program is unproved'):
+        r.seat.launch_choice()
+    with pytest.raises(program_holds.Blocked, match='its current program is unproved'):
+        r.svc._fresh_closed_order(r.seat)
+    assert not r.launches and r.seat._off_wall_destination() is None
+
+
+def test_unproved_resume_inherits_automatic_or_explicit_policy(running, monkeypatch):
+    from quarterdeck.harness import resume_target
+
+    r = running
+    launch = r.seat.launched()
+    error = resume_target.Unproved('worker', launch=launch, pool='second')
+    command(r.svc, args())
+    automatic = r.svc._fresh_unproved_move(r.seat, error, 'second')
+    assert automatic.disposition == 'program-hold'
+    assert automatic.proof == 'worker: automatic move held by its program hold; the destination is on another program'
+    assert fresh_handoff.load(r.svc.runtime, 'worker') is None and not r.launches
+
+    usage(r.svc, 'first', 0.1)
+    explicit = r.svc._stage_unproved_select(r.seat, error, 'second')
+    assert 'waits for its report' in explicit
+    data = fresh_handoff.load(r.svc.runtime, 'worker')
+    assert data['pool'] == 'second' and data['explicit_act'] is True
+
+
+def test_server_recovery_keeps_the_proved_source_at_a_wall(choice_world):
+    w = choice_world('next')
+    command(w.svc, args('builder'))
+    assert server_recovery.pass_once(w.svc) == 'recovered'
+    assert [(pool, program) for pool, program, _ in w.starts] == [('first', 'codex')]
+    assert w.svc.seat('builder').launched().resume == 'synthetic-resume-target'
+
+
+def test_staged_return_rechecks_hold_before_claiming_start(key_return):
+    r = key_return
+    original = r.seat.launched()
+    [order] = return_orders(r)
+    report_return_handoff(r, order)
+    r.created[-1].end('Handoff ready.')
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['explicit_act'] is False
+    command(r.svc, args())
+    assert r.svc._key_return_target(r.seat, cached=True) is None
+    r.svc.fresh_handoffs()
+    assert fresh_handoff.load(r.svc.runtime, 'worker')['phase'] == 'waiting'
+    assert not return_reports(r) and r.seat.launched() == original
+    assert any('automatic move held by its program hold; the destination is on another program' in line
+               for line in watch.service_holds(r.svc.runtime))
+    command(r.svc, args(action='lift'))
+    r.svc.fresh_handoffs()
+    assert r.seat.launched().pool == 'first' and len(return_reports(r)) == 1
+
+
+def replay_record(r, monkeypatch, **changes):
+    before = r.seat.launched()
+    data = dict(version=1, seat='worker', kind='failover', resume=False,
+                at=post.now().isoformat(), phase=relaunch_intent.RELEASED,
+                owner={'pid': 999, 'start': 'synthetic-ended'}, before=before.at,
+                destination=dict(pool='second', harness='claude')) | changes
+    r.seat.down()
+    assert not r.seat.is_up
+    monkeypatch.setattr(r.svc, 'seat', lambda _: r.seat)
+    monkeypatch.setattr(relaunch_intent, '_gone', lambda _: True)
+    relaunch_intent._write(r.svc.runtime, data)
+    return data
+
+
+@pytest.mark.parametrize(('fields', 'reason'), [
+    ({}, 'its current program is unproved'),
+    ({'source_program': 'codex', 'explicit_act': False}, 'the destination is on another program'),
+])
+def test_replay_hold_remains_pending_before_finish_and_lift_allows_it(running, monkeypatch, fields, reason):
+    r = running
+    command(r.svc, args())
+    data = replay_record(r, monkeypatch, **fields)
+    runtime = r.svc.runtime
+    relaunch_intent.finish(r.svc)
+    assert relaunch_intent.read(runtime, 'worker.json', r.seat.ship.seats) == data
+    assert relaunch_intent.status(r.seat.ship) == [f'worker: automatic move held by its program hold; {reason}']
+    assert not r.launches
+    command(r.svc, args(action='lift'))
+    relaunch_intent.finish(r.svc)
+    assert r.seat.launched().pool == 'second' and len(r.launches) == 1
+    assert not relaunch_intent.path(runtime, 'worker').exists()
+
+
+@pytest.mark.parametrize('fields', [
+    {'kind': 'select'},
+    {'kind': 'relaunch'},
+    {'kind': 'server-recovery', 'source_program': 'codex', 'explicit_act': True, 'explicit_pool': 'second'},
+    {'source_program': 'claude', 'explicit_act': False},
+])
+def test_proved_same_program_and_explicit_choices_replay_with_hold(running, monkeypatch, fields):
+    r = running
+    command(r.svc, args())
+    replay_record(r, monkeypatch, **fields)
+    relaunch_intent.finish(r.svc)
+    launch = r.seat.launched()
+    assert launch.pool == 'second' and len(r.launches) == 1
+    assert launch.pool_selected is None  # ordinary subscriptions do not carry a key-selection marker
+
+
+def test_fresh_key_reselection_uses_recorded_source(running, monkeypatch):
+    r = running
+    command(r.svc, args())
+    replay_record(r, monkeypatch, source_program='claude', explicit_act=False,
+                  destination=dict(pool='third', harness='claude'))
+    usage(r.svc, 'first', 0.1)  # earlier and open, but runs Codex
+    monkeypatch.setattr(relaunch_intent, '_key_waits', lambda seat, pool: 'synthetic key wait' if pool == 'third' else None)
+    relaunch_intent.finish(r.svc)
+    assert r.seat.launched().pool == 'second' and r.seat.launched().resume is None
+    assert len(r.launches) == 1
+
+
+def test_explicit_recorded_key_choice_keeps_its_replay_admission(running, key_file, monkeypatch):
+    r = running
+    key_file.write(paid=KEY)
+    keyed(r, 'second', price=RETURN_RATES)
+    command(r.svc, args())
+    replay_record(r, monkeypatch, kind='server-recovery', source_program='codex',
+                  explicit_act=True, explicit_pool='second')
+    # A fallback key would wait for the third subscription. An explicit choice keeps its original admission.
+    relaunch_intent.finish(r.svc)
+    assert r.seat.launched().pool == 'second' and r.seat.launched().pool_selected == 'second'
+    assert len(r.launches) == 1
+
+
+def test_automatic_key_return_prefers_earlier_same_program_with_room(running, key_file):
+    r = running
+    key_file.write(paid=KEY)
+    keyed(r, 'third', price=RETURN_RATES)
+    usage(r.svc, 'second', 1.0)
+    r.svc.failover()
+    assert r.seat.launched().pool == 'third'
+    command(r.svc, args())
+    usage(r.svc, 'first', 0.1)
+    usage(r.svc, 'second', 0.1)
+    assert r.svc._key_return_target(r.seat) == 'second'
+    r.svc.failover()
+    assert r.seat.launched().pool == 'second'
+    assert len(return_reports(r)) == 1 and len(r.launches) == 2
+
+
+def test_single_saved_pool_recovery_holds_when_source_is_unproved(choice_world, monkeypatch):
+    w = choice_world('no-choice')
+    command(w.svc, args('builder'))
+    monkeypatch.setattr(program_holds, 'proved_source', lambda _: None)
+    assert server_recovery.pass_once(w.svc) == 'failed'
+    assert not w.starts
+    assert 'builder: automatic move held by its program hold; its current program is unproved' in (
+        server_recovery.read(w.ship.runtime)['stopped'])
+
+
+def test_reselection_blocked_by_hold_leaves_finish_for_later(running, key_file, monkeypatch):
+    r = running
+    key_file.write(paid=KEY)
+    keyed(r, 'second', price=RETURN_RATES)
+    spec = replace(r.seat.declaration, pools=('first', 'second'),
+                   pool_choices={name: choice for name, choice in r.seat.declaration.pool_choices.items()
+                                 if name in ('first', 'second')})
+    r.seat._declaration = r.seat.spec = spec
+    r.seat.ship.seats['worker'] = spec
+    command(r.svc, args())
+    replay_record(r, monkeypatch, source_program='claude', explicit_act=False)
+    r.seat.move_to('second')
+    r.seat.spec = spec.for_pool('second')
+    usage(r.svc, 'first', 0.1)
+    runtime = r.svc.runtime
+    relaunch_intent.finish(r.svc)
+    data = relaunch_intent.read(runtime, 'worker.json', r.seat.ship.seats)
+    assert data['phase'] == relaunch_intent.RELEASED and 'finisher' not in data and not r.launches
+    assert relaunch_intent.status(r.seat.ship) == [
+        'worker: automatic move held by its program hold; the destination is on another program']
+    command(r.svc, args(action='lift'))
+    relaunch_intent.finish(r.svc)
+    assert r.seat.launched().pool == 'first' and len(r.launches) == 1
+
+
+def test_recorded_key_on_another_program_can_give_way_to_proved_source(running, key_file, monkeypatch):
+    r = running
+    key_file.write(paid=KEY)
+    keyed(r, 'second', price=RETURN_RATES)
+    command(r.svc, args())
+    replay_record(r, monkeypatch, source_program='codex', explicit_act=False)
+    usage(r.svc, 'first', 0.1)
+    relaunch_intent.finish(r.svc)
+    assert r.seat.launched().pool == 'first' and r.seat.launched().harness == 'codex'
+    assert len(r.launches) == 1

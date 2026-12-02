@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import json
 import re
 
-from . import alarms, compaction, idle, keyfile, lifecycle, pending, post, post_dir, quota, recovery, relaunch_intent, resting_failover
+from . import alarms, compaction, idle, keyfile, lifecycle, pending, post, post_dir, program_holds, quota, recovery, relaunch_intent, resting_failover
 from .harness import resume_target
 from .ship import ShipError
 from .seat import BusyHeld, TransitionBusy
@@ -43,6 +43,7 @@ def load(runtime, name):
             or not isinstance(data.get('callers'), list) or not all(isinstance(c, str) for c in data['callers'])
             or not isinstance(data.get('reason'), str) or type(data.get('restart')) is not bool
             or data['phase'] == 'waiting' and not isinstance(data.get('order'), str)
+            or ('explicit_act' in data and type(data['explicit_act']) is not bool)
             or ('return_from' in data and (not isinstance(data['return_from'], str)
                                           or not isinstance(data.get('pool'), str)))):
         raise ShipError(f'{name}: conversation handoff state invalid')
@@ -114,12 +115,12 @@ def resume_unproved(seat, error, *, caller=None, service=None, selected_pool=Non
     """Recover an unproved resume on the selected route, with a handoff while the old program can run."""
     pool = selected_pool or (error.pool if error.pool is not None and error.pool != seat.pool.name else None)
     return request(seat, reason=error.reason, caller=caller, expected_launch=error.launch,
-                   service=service, restart=True, pool=pool, immediate=False)
+                   service=service, restart=True, pool=pool, immediate=False, explicit=True)
 
 
 @resting_failover.reading_pass()
 def request(seat, *, reason, caller=None, expected_launch=None, service=None, restart=False,
-            pool=None, enclosed=False, immediate=None, ready=None, return_from=None):
+            pool=None, enclosed=False, immediate=None, ready=None, return_from=None, explicit=None):
     """Stage once per live launch, or start immediately when this program cannot take a turn.
 
     ``pool`` is a destination the caller already chose. ``immediate`` defaults to that choice being set, which is
@@ -137,6 +138,8 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
         return FreshHandoffResult('held', f'{name}: {pool} is not one of its declared choices.')
     if immediate is None:
         immediate = pool is not None
+    if explicit is None:
+        explicit = program_holds.explicit_for(seat)
     store = service.store if service is not None else post.Store(runtime)
     starting = False
     try:
@@ -146,6 +149,11 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
             launch = compaction.key_for(launched)
             if (restart or expected_launch is not None) and compaction.key_for(expected_launch) != launch:
                 return FreshHandoffResult('changed-launch', f'{name}: the launch changed before its handoff was requested.')
+            if pool is not None and not explicit:
+                program = program_holds.policy(seat)
+                if program.hold.restricts:
+                    if refusal := program.blocked(name, seat.declaration.for_pool(pool).harness):
+                        return FreshHandoffResult('program-hold', refusal)
             held = recovery.held(seat) or ('the seat is declared down' if not seat.spec.up and not restart else None)
             if held:
                 return FreshHandoffResult('held', f'{name}: the handoff is held because {held}.')
@@ -164,7 +172,8 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                     return FreshHandoffResult('held', f'{name}: a handoff for this launch was already handled.')
                 if not current:
                     data = dict(version=1, seat=name, launch=launch, record=_current_record(seat),
-                                phase='waiting', reason=reason, callers=[], order=None, restart=False)
+                                phase='waiting', reason=reason, callers=[], order=None, restart=False,
+                                explicit_act=explicit)
                 data['restart'] = data['restart'] or restart
                 who = _caller(seat, caller)
                 if who and who not in data['callers']:
@@ -181,7 +190,7 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                         )
                         data['order'] = store.prepare('order', post.SHIP, name, body, subject=SUBJECT).to_json()
                     if pool is not None:
-                        data['pool'] = pool
+                        data.update(pool=pool, explicit_act=explicit)
                         if return_from is not None:
                             data['return_from'] = return_from
                         else:
@@ -196,7 +205,7 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                 if ready is not None and not ready():
                     return FreshHandoffResult('waiting-idle', f'{name}: the pool move still waits for an idle break.')
                 previous = load(runtime, name)  # what a busy post puts back: this start ends nothing then
-                data['phase'] = 'starting'
+                data.update(phase='starting', explicit_act=explicit)
                 data.pop('return_from', None)  # the wall move owns the handoff now
                 if pool is not None:
                     data['pool'] = pool
@@ -309,11 +318,13 @@ def _start(service, seat, store, data, *, previous, unable=False, pool=None, enc
             service.log('fresh-handoff', seat=name, proof=note)
         return proof
 
+    explicit = data.get('explicit_act', False) and not returning
     if enclosed:
-        proof = begin()
+        with program_holds.explicit_act(seat, explicit=explicit):
+            proof = begin()
     else:
         with relaunch_intent.section(service, seat, 'fresh-handoff', resume=False, automatic=returning,
-                                     selected_pool=None if returning else pool):
+                                     explicit=explicit, selected_pool=pool if data.get('explicit_act', True) and not returning else None):
             proof = begin()
     return f'{proof}\n{note}'
 
@@ -434,14 +445,22 @@ def tick(service, seat):
                     refusal = 'the source key is no longer usable'
                 elif service._key_return_target(seat, cached=True) != pool:
                     refusal = f'{pool} is no longer the first earlier subscription known to have room'
+            blocked = None
+            if pool in seat.spec.pools and (returning or not data.get('explicit_act', False)):
+                program = program_holds.policy(seat)
+                if program.hold.restricts:
+                    blocked = program.blocked(name, seat.declaration.for_pool(pool).harness)
+            if blocked is not None:
+                refusal = blocked
             if refusal is None:
                 previous = load(runtime, name)  # what a busy post puts back: this start ends nothing then
                 data['phase'] = 'starting'
                 save(runtime, name, data)  # claim under the same admission used by input delivery and post
         if refusal is not None:
-            reason = f'return to {pool} held: {refusal}' if returning else f'staged pool move held. {refusal}'
+            reason = (blocked or (f'return to {pool} held: {refusal}'
+                                  if returning else f'staged pool move held. {refusal}'))
             systems = alarms.systems(service, name, ship=seat.ship, dormant=True)
-            alarms.notify(service, name, None, [order.id, pool, refusal], f'{name}: {reason}',
+            alarms.notify(service, name, None, [order.id, pool, refusal], reason if blocked else f'{name}: {reason}',
                           channel='staged-move', up=systems)
             raise ShipError(reason)  # the service's seat guard publishes the named hold
         source = seat.pool.name if pool is not None else None

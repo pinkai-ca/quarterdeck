@@ -370,10 +370,12 @@ def relaunch(service: Service, seat: Seat, events: list[dict], event: dict) -> N
 
 
 def _fresh(service: Service, seat: Seat, events: list[dict], event: dict) -> None:
+    from . import program_holds
+
     try:
         with relaunch_intent.section(service, seat, 'refusal', resume=False, automatic=True):
             proof = seat.fresh()  # law: context-is-cache -- every open message but the refused one, in full
-    except (resting_failover.Held, relaunch_intent.Pending, TransitionBusy):
+    except (program_holds.Blocked, resting_failover.Held, relaunch_intent.Pending, TransitionBusy):
         raise  # the other lifecycle hold owns the outcome; a busy post ended nothing and the claim waits a pass
     except ShipError as error:
         reason = f'the automatic fresh start failed: {error}'

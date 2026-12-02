@@ -654,7 +654,7 @@ class Seat:
             return None
         return chosen if chosen in self.spec.pools and chosen == self.pool.name else None
 
-    def launch_choice(self, *, current_walled: bool = False) -> tuple[str, str]:
+    def launch_choice(self, *, current_walled: bool = False, program=None) -> tuple[str, str]:
         """The pool a launch of this down seat takes, and why: the ship file is the Admiral's order.
 
         A person's explicit choice for this launch (``qd set pool=`` on a down seat) is taken while declared. Otherwise
@@ -677,7 +677,16 @@ class Seat:
         saved = self._saved_name() or current
         if (explicit := self._explicit_launch_pool()) is not None:
             return explicit, 'chosen for this launch by qd set'
-        from . import ledger, quota
+        from . import ledger, program_holds, quota
+        program = program if program is not None else program_holds.policy(self)
+        if program.hold.restricts and not current_walled:
+            pools = tuple(name for name in pools if program.permits(self, name))
+            if not pools:
+                raise program_holds.Blocked(program.blocked(self.name, self.declaration.for_pool(self.spec.pools[0]).harness))
+        filtered_saved = saved in self.spec.pools and saved not in pools
+        choice_kind = 'eligible' if filtered_saved else 'declared'
+        saved_unavailable = (f'its program hold excludes its saved {saved}' if filtered_saved
+                             else f'its saved {saved} is no longer declared')
         # A key listed after a subscription is a fallback: it is taken only once every subscription the seat lists is
         # proved spent for it, read afresh (quota.key_wait). A saved fallback key no person chose for this launch is no
         # choice of this launch. A key listed before every subscription is the seat's own first choice, as before.
@@ -691,7 +700,8 @@ class Seat:
                 # later choices then earlier ones, every subscription before a key, the seat's own read afresh.
                 if book is None:
                     return current, 'no ledger shows another choice with room; it stays'
-                chosen, waits = quota.destination(book, self, lambda name: quota.cached_open(self.ship, book, name, self))
+                chosen, waits = quota.destination(book, self, lambda name: quota.cached_open(self.ship, book, name, self),
+                                                  program=program)
                 if chosen is None:
                     return current, 'no other choice is known to have room; it stays' + (f'; {waits}' if waits else '')
                 if quota.by_key(self.ship.pool(chosen)):
@@ -722,11 +732,11 @@ class Seat:
                     # before. One proved spent, a saved key no one chose for this launch, or a saved choice no longer
                     # declared gives way to the first subscription not proved spent, in list order: its room is not
                     # proved either, and no key is used to find out.
-                    subscriptions = quota.subscriptions(self)
+                    subscriptions = [name for name in quota.subscriptions(self) if name in pools]
                     if not saved_counts:
                         given = f'its saved key {saved} is a fallback no one chose for this launch'
                     elif saved not in pools:
-                        given = f'its saved {saved} is no longer declared'
+                        given = saved_unavailable
                     elif saved in subscriptions and book is not None and quota.proved_spent(book, saved, self):
                         given = f'its saved {saved} is proved spent'
                     else:
@@ -744,22 +754,23 @@ class Seat:
             # The ship file is the Admiral's order: a saved choice it no longer declares gives way even where no
             # declared choice's room is known, to the first one not shown walled, else to the first declared.
             if unknown:
-                return unknown[0], (f'its saved {saved} is no longer declared; the first declared choice not shown '
-                                    f'walled, its room unknown{waiting}')
+                return unknown[0], (f'{saved_unavailable}; the first {choice_kind} choice not shown walled, '
+                                    f'its room unknown{waiting}')
             if (first := next((name for name in pools if name not in gated), None)) is not None:
-                return first, f'its saved {saved} is no longer declared and every declared choice is walled{waiting}'
-            raise ShipError(f'{self.name}: not launched: its saved {saved} is no longer declared{waiting}')
+                return first, f'{saved_unavailable} and every {choice_kind} choice is walled{waiting}'
+            raise ShipError(f'{self.name}: not launched: {saved_unavailable}{waiting}')
         if unknown and (not keyfile.usable(self.ship.pool(saved)) or not saved_counts):
             if saved_counts:
                 return unknown[0], (f'the key of its saved {saved} is missing or refused; the first declared choice not '
                                     f'shown walled, its room unknown{waiting}')
             return unknown[0], (f'its saved key {saved} is a fallback no one chose for this launch; the first declared '
                                 f'choice not shown walled, its room not proved{waiting}')
+        retained = current if not program.hold.restricts or current in pools else saved
         if unknown:
-            return current, f"saved choice retained; room unknown on {', '.join(unknown)}{waiting}"
+            return retained, f"saved choice retained; room unknown on {', '.join(unknown)}{waiting}"
         if not saved_counts and waits is not None:
             raise ShipError(f'{self.name}: not launched: {waits}; no subscription it lists is shown to have room')
-        return current, f'every declared choice is walled; its saved choice stays{waiting}'
+        return retained, f'every declared choice is walled; its saved choice stays{waiting}'
 
     def _key_admission(self, target: str, *, running: bool) -> str | None:
         """Why a key is not yet this seat's to take, read afresh from the ledger; None for a subscription, or a key with
@@ -1369,7 +1380,7 @@ class Seat:
                     and self._last_delivered_order_reported())
         if reported:
             resume = False
-        from . import relaunch_intent
+        from . import program_holds, relaunch_intent
         explicit = None
         if not recorded:
             explicit = pool if pool is not None else self._explicit_launch_pool()
@@ -1384,8 +1395,12 @@ class Seat:
         if self.withdrawn_pool is not None and not (fresh_after_order or recorded):
             raise ShipError(self.pool_move_hold)
         if (len(self.spec.pools) < 2 and self.withdrawn_pool is None) or self.is_up:
+            if not recorded and explicit is None:
+                reason = program_holds.policy(self).blocked(self.name, self.spec.harness)
+                if reason is not None and not self.is_up:
+                    raise program_holds.Blocked(reason)
             prepared = self._require_resume(expected=expected) if resume and require_resume_target else None
-            relaunch_intent.record_destination(self, resume, target=prepared)
+            relaunch_intent.record_destination(self, resume, target=prepared, explicit=explicit is not None)
             return start(resume=resume, target=prepared)
         from .recovery import require_clear
         require_clear(self)
@@ -1412,7 +1427,8 @@ class Seat:
         if (pool is None and target != explicit and target in _fallback_keys(self)
                 and (waits := self._key_admission(target, running=False))):
             raise ShipError(f'{self.name}: not launched on its key {target}: {waits}')  # read again at the last moment
-        relaunch_intent.record_destination(self, resume, pool=target, harness=selected.harness, target=prepared)
+        relaunch_intent.record_destination(self, resume, pool=target, harness=selected.harness, target=prepared,
+                                           explicit=explicit is not None)
         if target == current and pool is None and why == 'its saved choice':
             (self.trusted / EXPLICIT).unlink(missing_ok=True)
             return start(resume=resume, target=prepared)  # nothing chosen: the launch is as it always was
@@ -2597,8 +2613,10 @@ class Seat:
         self._admit_transition()
         if moved := self._relaunch_off_wall(resume=False):
             return moved
+        from . import program_holds, relaunch_intent
+        if reason := program_holds.policy(self).blocked(self.name, self.spec.harness):
+            raise program_holds.Blocked(reason)
         observation = self._observe_selection()
-        from . import relaunch_intent
         relaunch_intent.record_destination(self, False)
         return self._relaunch_down() + "\n" + self._up(resume=False, observation=observation)
 
@@ -2608,9 +2626,11 @@ class Seat:
         resting_failover.require_clear(self)
         from .recovery import require_clear
         require_clear(self)
-        self._admit_transition()
-        from . import relaunch_intent
+        from . import program_holds, relaunch_intent
         selected = self.declaration.for_pool(pool)
+        if reason := program_holds.policy(self).blocked(self.name, selected.harness):
+            raise program_holds.Blocked(reason)
+        self._admit_transition()
         observation = self._observe_selection(selected, self.ship.pool(pool))
         relaunch_intent.record_destination(self, False, pool=pool, harness=selected.harness)
         self.record()

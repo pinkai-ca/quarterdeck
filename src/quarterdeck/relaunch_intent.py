@@ -51,8 +51,8 @@ import json
 from pathlib import Path
 import stat
 
-from . import post_dir, ship_locks, shutdown
-from .harness import resume_target
+from . import post_dir, program_holds, ship_locks, shutdown
+from .harness import NAMES, resume_target
 from .ship import ShipError
 
 # The bound a stop waits for a relaunch, from the stop's signal. Measured on the crew (15 Nov), a fresh start's up
@@ -172,6 +172,12 @@ def read(runtime, name: str, seats) -> dict:
             or data.get('kind') not in KINDS or type(data.get('resume')) is not bool
             or type(data.get('needs_destination', False)) is not bool
             or ('destination' in data and not _destination_valid(data['destination']))
+            or type(data.get('explicit_act', False)) is not bool
+            or data.get('source_program') not in (None, *NAMES)
+            or data.get('program_hold_destination') not in (None, *NAMES)
+            or ('explicit_pool' in data and (not data.get('explicit_act')
+                                             or not isinstance(data['explicit_pool'], str)
+                                             or data['explicit_pool'] != data.get('destination', {}).get('pool')))
             or ('target' in data and not (data['resume'] and _target_valid(data['target'])))
             or not isinstance(data.get('at'), str) or not _owner_valid(data.get('owner'))
             or data.get('phase') not in (RELAUNCHING, RELEASED, FINISHING, FAILED)
@@ -354,7 +360,7 @@ def _hold_resting(runtime, intent):
 
 
 def record_destination(seat, resume: bool, *, pool: str | None = None, harness: str | None = None,
-                       target: resume_target.Target | None = None) -> None:
+                       target: resume_target.Target | None = None, explicit: bool = False) -> None:
     """Record the chosen pool and actual resume mode under the caller's lifecycle claim, before retirement."""
     active = _active.get()
     if active is None or active[0] is not seat:
@@ -371,6 +377,10 @@ def record_destination(seat, resume: bool, *, pool: str | None = None, harness: 
         if current != intent:
             raise ShipError(f'{seat.name}: relaunch intent changed before its destination was recorded')
         current.update(destination=destination, resume=resume)
+        if explicit or explicit_pool(seat, destination['pool']) is not None:
+            current.update(explicit_act=True, explicit_pool=destination['pool'])
+        else:
+            current.pop('explicit_pool', None)
         if target is not None:
             current['target'] = dict(id=target.id, record=str(target.record))
         else:
@@ -399,10 +409,10 @@ def explicit_pool(seat, pool: str) -> str | None:
 
 
 @contextmanager
-def section(service, seat, kind: str, *, resume, selected_pool=None, automatic=False):
-    from . import program_holds, resting_failover
+def section(service, seat, kind: str, *, resume, selected_pool=None, automatic=False, explicit=False):
+    from . import resting_failover
     with (resting_failover.reading_pass(), selecting_pool(seat, selected_pool),
-          program_holds.explicit_act(seat, explicit=kind in ('relaunch', 'select')),
+          program_holds.explicit_act(seat, explicit=explicit or kind in ('relaunch', 'select')),
           _section(service, seat, kind, resume=resume, automatic=automatic)):
         yield
 
@@ -499,10 +509,13 @@ def _section(service, seat, kind: str, *, resume, automatic):
 
 
 def _new_intent(seat, kind, resume, controller) -> dict:
+    from .record_owner import launch_reader
+
     launched = seat.launched()
     intent = dict(version=1, seat=seat.name, kind=kind, resume=bool(resume() if callable(resume) else resume),
                   at=_now(), phase=RELAUNCHING, owner=controller.owner,
-                  before=launched.at if launched is not None else None)
+                  before=launched.at if launched is not None else None,
+                  explicit_act=program_holds.explicit_for(seat), source_program=launch_reader(launched))
     if _needs_destination(getattr(seat, 'spec', None), kind):
         intent['needs_destination'] = True  # even if its choices change before recovery
     return intent
@@ -730,6 +743,17 @@ def finish(service) -> None:
         _finish(service)
 
 
+def _replay_policy(runtime, data):
+    # These older kinds already prove an explicit act. Compaction keeps its own pool.
+    if data.get('explicit_act', data['kind'] in ('relaunch', 'select')) or data['kind'] == 'compaction':
+        return program_holds.Policy(program_holds.Hold('absent'))
+    return program_holds.Policy(program_holds.read(runtime, data['seat']), data.get('source_program'))
+
+
+def _explicit_destination(data, pool):
+    return data['kind'] == 'select' or data.get('explicit_pool') == pool
+
+
 def _finish(service) -> None:
     from . import lifecycle, resting_failover
     from . import post
@@ -795,18 +819,32 @@ def _finish(service) -> None:
                 if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
                     continue
                 destination = data.get('destination')
+                program = _replay_policy(runtime, data)
+                if program.hold.restricts and program.source is None:
+                    continue  # status gives the program hold's current reason; no finish taken
                 if destination is None and _destination_required(getattr(seat, 'spec', None), data):
                     reason = 'its destination pool was not recorded'
                     _write(runtime, {**data, 'phase': FAILED, 'error': reason})
                     service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='refused', reason=reason)
                     continue
-                if (rechosen := _key_rechosen(service, seat, data, destination)) is not None:
-                    if isinstance(rechosen, str):
-                        _write(runtime, {**data, 'phase': FAILED, 'error': rechosen[:200]})
-                        service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='refused',
-                                    reason=rechosen[:200])
-                        continue  # left as it is and named: a person decides, and nothing loops
+                rechosen = (_key_rechosen(service, seat, data, destination, program=program)
+                            if program.hold.restricts else _key_rechosen(service, seat, data, destination))
+                if isinstance(rechosen, str):
+                    if program.blocked(seat.name, destination['harness']) is not None:
+                        continue  # the recorded choice is held and no alternative can launch
+                    _write(runtime, {**data, 'phase': FAILED, 'error': rechosen[:200]})
+                    service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='refused',
+                                reason=rechosen[:200])
+                    continue  # left as it is and named: a person decides, and nothing loops
+                if rechosen is not None:
                     destination, kept = rechosen, destination
+                if program.hold.restricts:
+                    selected = destination['harness'] if destination is not None else seat.spec.harness
+                    if program.blocked(seat.name, selected) is not None:
+                        if rechosen is not None and data.get('program_hold_destination') != selected:
+                            _write(runtime, {**data, 'program_hold_destination': selected})
+                        continue  # a key can give way later without spending this finish
+                if rechosen is not None:
                     data['destination'] = destination
                 left_by = data['owner']['pid']
                 data.update(phase=FINISHING, finisher=own, finishing_at=_now())
@@ -820,13 +858,14 @@ def _finish(service) -> None:
                         target = seat._require_resume(expected=expected) if resume else None
                         proof = seat._up(resume=resume, target=target)
                     else:
-                        if data['kind'] != 'select' and (waits := _key_waits(seat, destination['pool'])):
+                        explicit = _explicit_destination(data, destination['pool'])
+                        if not explicit and (waits := _key_waits(seat, destination['pool'])):
                             raise ShipError(f"its recorded key {destination['pool']} is not replayed: {waits}")
                         if (rechosen is not None and data['resume']
                                 and _same_program(seat, destination['harness']) != destination['pool']):
                             raise ShipError(left_down(kept['pool'], 'its readings changed before the start',
                                                       destination['harness']))
-                        selected = destination['pool'] if data['kind'] == 'select' else None
+                        selected = destination['pool'] if explicit else None
                         with selecting_pool(seat, selected):
                             proof = seat._up_on_recorded_pool(**destination, resume=data['resume'], expected=expected)
                     if destination is not None and not data['resume'] and data['kind'] in ('failover', 'select', 'server-recovery'):
@@ -866,13 +905,14 @@ def _key_waits(seat, pool: str) -> str | None:
     return seat._key_admission(pool, running=False)
 
 
-def _key_rechosen(service, seat, data, destination):
+def _key_rechosen(service, seat, data, destination, *, program=None):
     """None: replay the recorded destination as it is. A dict: the destination chosen again by the launch order,
     because the recorded key may not be launched now. A str: why nothing may launch, the seat left as it is.
 
     Only a person's choice ('select', which only Service.select records, for qd set) is replayed without the rule.
     """
-    if destination is None or data['kind'] == 'select' or not (waits := _key_waits(seat, destination['pool'])):
+    if (destination is None or _explicit_destination(data, destination['pool'])
+            or not (waits := _key_waits(seat, destination['pool']))):
         return None
     key, harness = destination['pool'], destination['harness']
     if data['resume']:
@@ -882,8 +922,17 @@ def _key_rechosen(service, seat, data, destination):
         why = f'the first subscription running {harness} not proved spent, so its conversation continues'
     else:
         try:
-            pool, why = seat.launch_choice()  # a recorded fresh start stays a fresh start, with its carry
+            # A recorded fresh start keeps its carry. A program hold uses the saved source, not today's selection.
+            pool, why = seat.launch_choice() if program is None else seat.launch_choice(program=program)
         except (ShipError, OSError) as error:
+            if program is not None:
+                try:
+                    pool, _ = seat.launch_choice(program=program_holds.Policy(program_holds.Hold('absent')))
+                    alternative = seat.declaration.for_pool(pool).harness
+                    if program.blocked(seat.name, alternative) is not None:
+                        return {'pool': pool, 'harness': alternative}
+                except (ShipError, OSError):
+                    pass  # the order had no choice even without the program hold
             return f'its recorded key {key} is not replayed ({waits}), and no other choice may launch: {error}'
         harness = seat.declaration.for_pool(pool).harness
     service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='rechosen', key=key, pool=pool,
@@ -964,6 +1013,14 @@ def status(ship, seats=None) -> list[str]:
             lines.append(f"{seat}: relaunch intent left as it is while held: {reason}")
             continue
         if data['phase'] in (RELAUNCHING, RELEASED):
+            destination = data.get('destination')
+            member = seats.get(seat) if seats else None
+            selected = (destination['harness'] if destination is not None
+                        else getattr(getattr(member, 'spec', None), 'harness', None))
+            program = _replay_policy(ship.runtime, data)
+            if why := program.blocked(seat, data.get('program_hold_destination') or selected):
+                lines.append(why)
+                continue
             how = ('released by a stop that waited for it' if data['phase'] == RELEASED
                    else 'left by a service that ended')
             lines.append(f"{seat}: relaunch at {_clock(data.get('released_at') or data['at'])} {how}, "

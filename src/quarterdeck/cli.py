@@ -946,11 +946,15 @@ def _act(args: argparse.Namespace, kind: str, **data) -> str:
 
 
 def cmd_hold_program(args: argparse.Namespace) -> str:
+    from types import SimpleNamespace
     from . import caller_seat, program_holds, tended_access
 
     ship = load_ship(args)
     target = ship.seat(args.seat).name
-    caller = caller_seat.read(ship, (seat_of(ship, name) for name in ship.seats))
+    # Let the caller's reader handle an individual seat whose launch cannot be read.
+    launches = (SimpleNamespace(name=name, launched=lambda name=name: seat_of(ship, name).launched())
+                for name in ship.seats)
+    caller = caller_seat.read(ship, launches)
     if tended_access.actor() is not None:
         raise ShipError(program_holds.AUTHORITY)
     program_holds.authority(ship, caller.kind, caller.name)
@@ -1336,11 +1340,10 @@ def cmd_status(args: argparse.Namespace) -> Reading:
         return Reading({**status_snapshot.labelled(reading, 'cold', wall), **fleet}, watch.render_table)
     from . import program_holds
 
-    def render_local(data):
-        return [*watch.render_table(data), *program_holds.details(ship, lambda name: seat_of(ship, name))]
-
-    return Reading({**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet, **_remaining_answers(ship)},
-                   render_local)
+    with program_holds.status_pass():
+        data = {**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet, **_remaining_answers(ship)}
+        hold_words = tuple(program_holds.details(ship, lambda name: seat_of(ship, name)))
+    return Reading(data, lambda rows: [*watch.render_table(rows), *hold_words])
 
 
 def _remaining_answers(ship) -> dict:

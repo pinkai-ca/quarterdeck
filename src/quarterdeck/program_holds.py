@@ -17,10 +17,16 @@ VERSION = 1
 MAX_REASON = 512
 MAX_RECORD = 4096
 AUTHORITY = 'only an ordinary terminal, the desk or a systems seat may set or lift a program hold'
-EXPIRY = 'program hold expiry must be a future ISO time with an offset'
-REASON = f'program hold reason must be one nonblank line of at most {MAX_REASON} UTF-8 bytes'
+EXPIRY = 'a program hold needs a future time with its offset, as in 2026-12-03T16:00-07:00'
+REASON = f"a program hold's reason must be one line, not empty, of at most {MAX_REASON} bytes"
+_LIVE = object()
 _EXPLICIT = ContextVar('program_hold_explicit_act', default=None)
+_STATUS = ContextVar('local_program_hold_readings', default=None)
 UNREADABLE = 'program hold unreadable; it is moved to no other program until the hold is set again or lifted'
+
+
+class Blocked(ShipError):
+    """An automatic move waits under a program hold, with nothing started or ended."""
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,17 @@ class Policy:
     def permits(self, seat, pool):
         return not self.hold.restricts or allowed(seat, pool, self.source)
 
+    def blocked(self, seat, program):
+        if not self.hold.restricts:
+            return None
+        if self.source is None:
+            reason = 'its current program is unproved'
+        elif program is not None and program != self.source:
+            reason = 'the destination is on another program'
+        else:
+            return None
+        return f'{seat}: automatic move held by its program hold; {reason}'
+
 
 @contextmanager
 def explicit_act(seat, *, explicit=True):
@@ -62,12 +79,24 @@ def explicit_for(seat):
     return _EXPLICIT.get() is seat or lifecycle.explicit_wait() > 0
 
 
-def policy(seat, *, now=None):
+def policy(seat, *, now=None, source=_LIVE):
     runtime = getattr(getattr(seat, 'ship', None), 'runtime', None)
     if runtime is None or explicit_for(seat):
         return Policy(Hold('absent'))
     hold = read(runtime, seat.name, now=now)
-    return Policy(hold, proved_source(seat) if hold.restricts else None)
+    if hold.restricts and source is _LIVE:
+        source = proved_source(seat)
+    return Policy(hold, source if hold.restricts else None)
+
+
+@contextmanager
+def status_pass():
+    """Use one observation for the wall, preview and private text in local status."""
+    token = _STATUS.set(({}, {}))
+    try:
+        yield
+    finally:
+        _STATUS.reset(token)
 
 
 @contextmanager
@@ -137,7 +166,7 @@ def _stat_record(folder, filename):
     return info
 
 
-def _read(runtime, seat, *, now=None):
+def _load(runtime, seat, *, now):
     filename = _record_name(seat)
     try:
         with _directory(runtime) as folder:
@@ -163,18 +192,38 @@ def _read(runtime, seat, *, now=None):
         return Hold('damaged'), None
 
 
+def _read(runtime, seat, *, now=None):
+    if now is not None or (status := _STATUS.get()) is None:
+        return _load(runtime, seat, now=now)
+    key = runtime, seat
+    readings, _ = status
+    if key not in readings:
+        readings[key] = _load(runtime, seat, now=now)
+    return readings[key]
+
+
 def read(runtime, seat, *, now=None):
     """The policy reading excludes the reason, including for status collection."""
     return _read(runtime, seat, now=now)[0]
 
 
-def proved_source(seat):
+def _proved_source(seat):
     from .record_owner import launch_reader
 
     try:
         return launch_reader(seat.launched())
     except (OSError, ShipError, ValueError):
         return None
+
+
+def proved_source(seat):
+    if (status := _STATUS.get()) is None:
+        return _proved_source(seat)
+    key = seat.ship.runtime, seat.name
+    _, sources = status
+    if key not in sources:
+        sources[key] = _proved_source(seat)
+    return sources[key]
 
 
 def label(program):
@@ -221,7 +270,7 @@ def details(ship, seat_of):
         except ShipError:
             source = None
         if source is None:
-            yield f'{name}: program hold until {hold.time()}. Reason: {reason}'
+            yield f'{name}: program hold until {hold.time()}; its current program is unproved. Reason: {reason}'
         else:
             yield f'{name}: program hold: it stays on {label(source)} until {hold.time()}. Reason: {reason}'
 
@@ -274,9 +323,9 @@ def act(service, data):
                     os.unlink(filename, dir_fd=folder)
         except (OSError, ValueError) as error:
             if write_attempted:
-                raise ShipError(f'{name}: could not confirm whether the program hold changed; check qd status') from None
+                raise ShipError(f'{name}: program hold change unconfirmed; read its state in status before relying on it') from None
             if action == 'set' or not isinstance(error, FileNotFoundError):
-                raise ShipError(f'{name}: program hold path unsafe or unavailable; nothing changed') from None
+                raise ShipError(f'{name}: program hold file unsafe or unavailable; nothing changed') from None
         if action == 'lift':
             return f'{name}: program hold lifted'
         try:
@@ -285,5 +334,6 @@ def act(service, data):
             source = None
         when = Hold('active', until).time()
         if source is None:
-            return f'{name}: program hold set until {when}; current program unproved'
+            return (f'{name}: program hold set until {when}; its current program is unproved, '
+                    'so every automatic move of it waits meanwhile')
         return f'{name}: program hold set: it stays on {label(source)} until {when}'

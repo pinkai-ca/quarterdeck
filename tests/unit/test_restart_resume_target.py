@@ -736,7 +736,7 @@ def test_staged_move_rechecks_after_an_unlocked_usage_read(running, monkeypatch,
             return replacement
         if during == 'destination':
             return fresh_handoff.request(s, reason='synthetic retarget', expected_launch=before,
-                                         pool='first', immediate=False)
+                                         pool='first', immediate=False, explicit=True)
         return s.fresh()
 
     with ThreadPoolExecutor(max_workers=1) as executor:

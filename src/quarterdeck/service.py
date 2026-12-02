@@ -842,7 +842,7 @@ class Service:
 
     def _automatic_transition(self, seat, step, action, *, target=None, returning=False):
         """Pace failures of one decision on one seat after the caller's recovery check."""
-        from . import relaunch_intent
+        from . import program_holds, relaunch_intent
         from .harness import resume_target
 
         if relaunch_intent.pending(seat):
@@ -859,6 +859,8 @@ class Service:
         category = None
         try:
             action()
+        except program_holds.Blocked:
+            pass  # the program hold's own reading names it; its expiry needs no retry delay
         except (resting_failover.Held, relaunch_intent.Pending):
             pass  # their own status records the hold
         except resume_target.Unproved:
@@ -3013,7 +3015,7 @@ class Service:
         """The current pool can still take a turn, so the chosen pool waits on the shared handoff."""
         from . import fresh_handoff
         result = fresh_handoff.request(seat, reason=error.reason, expected_launch=error.launch, service=self,
-                                       restart=True, pool=pool, immediate=False)
+                                       restart=True, pool=pool, immediate=False, explicit=True)
         return result.proof
 
     def _fresh_unproved_move(self, seat: Seat, error, pool: str, *, ready=None):
@@ -3160,6 +3162,8 @@ class Service:
                         return
                 else:
                     result = self._fresh_unproved_move(seat, error, pool)
+                if result.disposition == 'program-hold':
+                    return
                 if result.disposition != 'started':
                     self.log('failover', seat=seat.name, pool=pool, skipped=result.disposition)
                     if result.disposition == 'start-failed':
@@ -3292,12 +3296,16 @@ class Service:
                  **({'fresh': unproved.reason} if unproved is not None else {}))
 
     def _key_return_target(self, seat: Seat, *, cached=False) -> str | None:
+        from . import program_holds
+
         source = seat.pool.name
         if (not getattr(seat.pool, 'paid_by_key', False) or source not in seat.spec.pools
                 or getattr(seat.launched(), 'pool_selected', None) == source):
             return None  # an explicit key choice remains in effect for the current launch
         earlier = seat.spec.pools[:seat.spec.pools.index(source)]
+        program = program_holds.policy(seat)
         return next((name for name in earlier if self.ship.pools[name].kind == 'subscription'
+                     and program.permits(seat, name)
                      and (quota.cached_open(self.ship, self.ledger, name, seat) if cached
                           else self.known_open(seat, name))), None)
 
