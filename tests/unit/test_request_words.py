@@ -197,13 +197,18 @@ def test_select_accepted_words_do_not_promise_the_move(client):
 def test_cancel_after_a_time_out_keeps_its_own_words_and_leaves_no_promise(client, kind):
     words = servicectl.request(client.runtime, kind, **data_for(kind))
     name = only(client.runtime).stem
+    if kind in request_queue.UNCANCELLABLE:  # a refresh: no command cancels it, and its own words say it is refused
+        with pytest.raises(cli.ShipError, match=f'Request {name} is of a kind that cannot be cancelled; nothing was '
+                                            'cancelled.'):
+            request_queue.cancel(client.runtime, 'synthetic', name)
+        assert only(client.runtime).stem == name, 'the request is left as it was'
+        return
     assert request_queue.cancel(client.runtime, 'synthetic', name) == (
         f'synthetic: cancelled request(s) {name}; settled without applying')
     assert not list((client.runtime / 'requests').glob('*.json'))
     answer = only(client.runtime, '.done')
     assert 'never applied by this request' in answer.read_text()  # its own durable outcome, unchanged
-    if kind != 'refresh':  # a refresh request's row says, in its own words, that it is refused if not taken in 8 s
-        plain(words)
+    plain(words)
 
 
 @pytest.mark.parametrize('kind', KINDS)

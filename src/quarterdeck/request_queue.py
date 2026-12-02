@@ -20,6 +20,8 @@ from .ship import ShipError
 
 
 SEAT_KINDS = frozenset({'relaunch', 'control', 'select', 'stop', 'submit', 'press', 'type', 'set-aside', 'refresh'})
+# A refresh is never applied after its 8 s and its row offers no cancel: no command cancels it, by any way.
+UNCANCELLABLE = frozenset({'refresh'})
 SUPERSEDING_KINDS = frozenset({'relaunch', 'select'})
 QUICK_KINDS = frozenset({'submit', 'resend'})
 NOTICE_RECEIPTS = 'request-notices.json'  # canonical trusted file; service alone writes it
@@ -600,6 +602,8 @@ def _retire(runtime, name, reason, identifier=None):
             continue
         if identifier is None and data['kind'] != 'relaunch':
             continue
+        if reason == 'cancelled' and data['kind'] in UNCANCELLABLE:  # qd restart --cancel R: refused before any change
+            raise ShipError(f'Request {path.stem} is of a kind that cannot be cancelled; nothing was cancelled.')
         meta = metadata(path)
         proof = meta.get('terminal') or _retirement_proof(path, data, reason)
         if claimed(path) is not False and not isinstance(meta.get('terminal'), str):
@@ -692,7 +696,7 @@ def _cancellation(path):
                         'It may already have been taken or answered.') from None
     except (OSError, ValueError, TypeError, RecursionError, ShipError):
         raise _unsafe_cancel_read(identifier) from None
-    if data['kind'] not in SEAT_KINDS:
+    if data['kind'] not in SEAT_KINDS or data['kind'] in UNCANCELLABLE:
         raise ShipError(f'Request {identifier} is of a kind that cannot be cancelled; nothing was cancelled.')
     if not isinstance(data.get('seat'), str) or not data['seat']:
         raise ShipError(f'Request {identifier} names no seat; nothing was cancelled.')

@@ -193,6 +193,29 @@ def test_no_view_of_a_queued_refresh_request_offers_a_cancel_command(ship, tmux)
     assert 'qd restart' not in json.dumps(rows, default=str)
 
 
+
+def test_no_command_cancels_a_refresh_request_and_its_use_is_unchanged(ship):
+    """qd cancel R and qd restart SEAT --cancel R both refuse a refresh request before any change: the request stays
+    as it was, with no answer, and the refresh's own use record is unchanged."""
+    from quarterdeck import handoff_refresh, request_queue, ship_locks
+    from quarterdeck.ship import ShipError
+    lock = ship_locks.path(ship.runtime, 'request.lock')  # as a running ship has it
+    ship_locks.prepare(lock)
+    lock.touch(mode=0o600)
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-x',
+                                             handoff='ord-y', phase='starting', at=post.now().isoformat(), launch=None))
+    path = request_queue.enqueue(ship.runtime, 'refresh', {'seat': 'worker-1', 'order': 'ord-x'}, name='120000-refresh-1')
+    request, use = path.read_bytes(), handoff_refresh.records(ship.runtime)
+    words = 'Request 120000-refresh-1 is of a kind that cannot be cancelled; nothing was cancelled.'
+    with pytest.raises(ShipError) as by_id:  # qd cancel R
+        request_queue.cancel(ship.runtime, identifier='120000-refresh-1', seat_allowed=lambda name: name in ship.seats)
+    with pytest.raises(ShipError) as by_restart:  # qd restart SEAT --cancel R
+        request_queue.cancel(ship.runtime, 'worker-1', '120000-refresh-1')
+    assert str(by_id.value) == words and str(by_restart.value) == words
+    assert path.read_bytes() == request and request_queue.claimed(path) is False
+    assert not list((ship.runtime / 'requests').glob('*.done')), 'no answer: it was not settled'
+    assert handoff_refresh.records(ship.runtime) == use
+
 def waits_a_moment(ship, name, *, holding=0.4):
     """Take the seat's post admission as an ordinary caller while another holder keeps it for ``holding`` seconds;
     the seconds it waited, or the Busy it met."""

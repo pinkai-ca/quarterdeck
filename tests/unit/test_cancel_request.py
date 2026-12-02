@@ -134,11 +134,16 @@ def test_operator_and_local_seats_use_the_saved_seat(yard, capsys, monkeypatch, 
 def test_exact_and_legacy_saved_bytes_by_kind(yard, capsys, kind):
     runtime, run, file = yard
     path = file(kind=kind)
-    if kind not in request_queue.SEAT_KINDS:
+    if kind not in request_queue.SEAT_KINDS or kind in request_queue.UNCANCELLABLE:
         before = snapshot(runtime)
         assert run('cancel', REQUEST) == 2
         assert capsys.readouterr().err == f'qd: Request {REQUEST} is of a kind that cannot be cancelled; nothing was cancelled.\n'
         assert snapshot(runtime) == before
+        if kind in request_queue.UNCANCELLABLE:  # a refresh: qd restart's own --cancel refuses it the same way
+            assert run('restart', 'worker', '--cancel', REQUEST) == 2
+            assert capsys.readouterr().err == (f'qd: Request {REQUEST} is of a kind that cannot be cancelled; nothing '
+                                               'was cancelled.\n')
+            assert snapshot(runtime) == before
         return
     assert run('cancel', REQUEST) == 0
     new_answer = path.with_suffix('.done').read_bytes()
