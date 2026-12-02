@@ -1120,18 +1120,26 @@ def pool_order_guidance(ship: shipmod.Ship, seat: seatmod.Seat, raw: str, *, swi
 
 
 def apply_control(ship: shipmod.Ship, seat: seatmod.Seat, key: str, value: str) -> str:
-    """Hand a written change to the service, or say which relaunch applies it."""
+    """Hand a written change to the service, or say when the declaration is used."""
     if key in {'model_mode', 'effort_mode'}:
         return f"  {key} written; qd restart {seat.name} applies it"
     if key == 'fresh_after_compactions':
         return '  compaction threshold applies on the service tick; 0 disables it and leaves all posts open'
+    if key == 'refresh':
+        return '  refresh written; qd refresh takes it from now on'
+    if key == 'fresh':
+        return '  fresh written; the service reads it on its next tick, and qd up reads it when bringing the seat up'
+    if key == 'up':
+        return '  up written; the service reads it on its next tick, and qd up uses it when bringing up the ship'
+    if key in {'role', 'session'}:
+        return f'  {key} written; the service reads it on its next tick, and the next launch uses the new {key}'
     control = seat.harness.control(key)
     if key in RESTART_CONTROLS:
         return f"  {key} written; qd {RESTART_CONTROLS[key]} {seat.name} applies it"
     if key not in shipmod.SEAT_KEYS:
         return f"  {key} written under [seats.{seat.name}.settings]; qd restart {seat.name} passes it to the program"
-    if control is None or control.session is None or key == "up":
-        return f"  {key} written; qd restart {seat.name} applies it" if key != "up" else "  up written"
+    if control is None or control.session is None:
+        return f"  {key} written; qd restart {seat.name} applies it"
     if seat.session.human:
         return f"  {key} written; the ship sends no controls into a human's session: qd restart {seat.name} applies it, or type {control.command(value)} there"
     if not seat.is_up:

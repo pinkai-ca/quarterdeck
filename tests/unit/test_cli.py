@@ -138,6 +138,29 @@ def test_set_writes_the_ship_file_and_says_what_applies_it(drydock: Path, capsys
     assert captain.model == "fake-2" and captain.remote_control
 
 
+@pytest.mark.parametrize(("key", "value", "expected", "guidance"), [
+    ("refresh", "true", True, "refresh written; qd refresh takes it from now on"),
+    ("refresh", "false", False, "refresh written; qd refresh takes it from now on"),
+    ("fresh", "after-order", "after-order",
+     "fresh written; the service reads it on its next tick, and qd up reads it when bringing the seat up"),
+    ("fresh_after_compactions", "0", 0,
+     "compaction threshold applies on the service tick; 0 disables it and leaves all posts open"),
+    ("up", "false", False,
+     "up written; the service reads it on its next tick, and qd up uses it when bringing up the ship"),
+    ("role", "worker", "worker",
+     "role written; the service reads it on its next tick, and the next launch uses the new role"),
+    ("session", "crew", "crew",
+     "session written; the service reads it on its next tick, and the next launch uses the new session"),
+])
+def test_set_reports_when_the_declaration_is_used(drydock, capsys, monkeypatch, key, value, expected, guidance):
+    monkeypatch.delenv("QD_TMUX_SOCKET", raising=False)
+    code, out, err = run(capsys, "--ship", str(drydock), "set", "captain", f"{key}={value}")
+
+    assert code == 0 and err == ""
+    assert getattr(load(drydock).seat("captain"), key) == expected
+    assert out.splitlines()[-1] == f"  {guidance}"
+
+
 def test_set_takes_the_ship_from_the_environment_and_refuses_with_a_reason(drydock: Path, capsys, monkeypatch):
     monkeypatch.setenv("QD_SHIP", str(drydock))
     code, out, err = run(capsys, "set", "nobody", "model=x")
