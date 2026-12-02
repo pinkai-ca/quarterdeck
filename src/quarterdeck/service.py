@@ -1743,6 +1743,9 @@ class Service:
         # A tended ship's qualified actor is proved here again, for this act and seat, by the tender's declaration.
         if (refused := tended_access.service_refusal(self, data, getattr(self, 'request_metadata', None))) is not None:
             return refused
+        if kind == 'hold-program':
+            from . import program_holds
+            return program_holds.act(self, data)
         if kind == "profile-status":  # one full status collection of its own, profiled (status_profile)
             from . import status_profile
             return status_profile.ask(self, data.get("caller"))

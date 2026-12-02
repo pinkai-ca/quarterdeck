@@ -1,0 +1,253 @@
+"""Timed runtime policy for automatic changes of a seat's program."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import re
+import stat
+
+from . import lifecycle, post_dir, seat_files
+from .ship import ShipError
+
+DIRECTORY = 'program-holds'
+VERSION = 1
+MAX_REASON = 512
+MAX_RECORD = 4096
+AUTHORITY = 'only an ordinary terminal, the desk or a systems seat may set or lift a program hold'
+EXPIRY = 'program hold expiry must be a future ISO time with an offset'
+REASON = f'program hold reason must be one nonblank line of at most {MAX_REASON} UTF-8 bytes'
+UNREADABLE = 'program hold unreadable; it is moved to no other program until the hold is set again or lifted'
+
+
+@dataclass(frozen=True)
+class Hold:
+    state: str
+    until: datetime | None = None
+
+    @property
+    def restricts(self):
+        return self.state in ('active', 'damaged')
+
+    def time(self):
+        return self.until.astimezone().strftime('%m-%d %H:%M')
+
+
+@contextmanager
+def _directory(runtime, *, create=False):
+    root = os.open(runtime, seat_files.DIRECTORY)
+    try:
+        if create:
+            try:
+                os.mkdir(DIRECTORY, mode=0o700, dir_fd=root)
+            except FileExistsError:
+                pass
+        folder = os.open(DIRECTORY, seat_files.DIRECTORY, dir_fd=root)
+        try:
+            yield folder
+        finally:
+            os.close(folder)
+    finally:
+        os.close(root)
+
+
+def _record_name(seat):
+    return f'{seat}.json'
+
+
+def _time(raw):
+    if not isinstance(raw, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}[^\s]*', raw):
+        raise ValueError(EXPIRY)
+    when = datetime.fromisoformat(raw)
+    if when.utcoffset() is None:
+        raise ValueError(EXPIRY)
+    return when
+
+
+def _reason(raw):
+    if not isinstance(raw, str) or not raw.strip() or not raw.isprintable() or len(raw.encode()) > MAX_REASON:
+        raise ValueError(REASON)
+    return raw
+
+
+def set_values(until, reason, *, now=None):
+    try:
+        expiry = _time(until).astimezone(timezone.utc)
+        if expiry <= (now if now is not None else datetime.now(timezone.utc)):
+            raise ValueError(EXPIRY)
+    except (ValueError, OverflowError):
+        raise ShipError(EXPIRY) from None
+    try:
+        return expiry, _reason(reason)
+    except (ValueError, UnicodeError):
+        raise ShipError(REASON) from None
+
+
+def _unique(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError('duplicate program hold field')
+    return data
+
+
+def _stat_record(folder, filename):
+    try:
+        info = os.stat(filename, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError('unsafe program hold record')
+    return info
+
+
+def _read(runtime, seat, *, now=None):
+    filename = _record_name(seat)
+    try:
+        with _directory(runtime) as folder:
+            if _stat_record(folder, filename) is None:
+                return Hold('absent'), None
+            raw = post_dir._read_nofollow(folder, filename, filename, MAX_RECORD)
+        data = json.loads(raw, object_pairs_hook=_unique)
+        if (not isinstance(data, dict) or set(data) != {'version', 'seat', 'until', 'reason', 'setter'}
+                or type(data['version']) is not int or data['version'] != VERSION or data['seat'] != seat
+                or not isinstance(data['setter'], str)
+                or not data['setter'].strip() or not data['setter'].isprintable()):
+            return Hold('damaged'), None
+        until = _time(data['until'])
+        if until.utcoffset() != timedelta(0):
+            return Hold('damaged'), None
+        reason = _reason(data['reason'])
+        if until <= (now if now is not None else datetime.now(timezone.utc)):
+            return Hold('expired', until), None
+        return Hold('active', until), reason
+    except FileNotFoundError:
+        return Hold('absent'), None
+    except (OSError, ShipError, ValueError, OverflowError, RecursionError):
+        return Hold('damaged'), None
+
+
+def read(runtime, seat, *, now=None):
+    """The policy reading excludes the reason, including for status collection."""
+    return _read(runtime, seat, now=now)[0]
+
+
+def proved_source(seat):
+    from .record_owner import launch_reader
+
+    try:
+        return launch_reader(seat.launched())
+    except (OSError, ShipError, ValueError):
+        return None
+
+
+def label(program):
+    from . import harness
+
+    adapter = harness.get(program)
+    return adapter.display_name or adapter.name
+
+
+def allowed(seat, pool, source):
+    """A declared destination agrees with the proved program of the source launch."""
+    declaration = getattr(seat, 'declaration', seat.spec)
+    return source is not None and pool in declaration.pools and declaration.for_pool(pool).harness == source
+
+
+def unreadable(seat):
+    return f'{seat}: {UNREADABLE}'
+
+
+def wall_label(seat, hold, source):
+    if hold.state == 'active' and source is not None:
+        return f'{seat} (staying on {label(source)} until {hold.time()})'
+    return seat
+
+
+def preview(seat, hold, source, pool):
+    if hold.state != 'active' or source is None:
+        return None
+    program = label(source)
+    if pool is not None:
+        return f'{seat}: next eligible pool is {pool} on {program}'
+    return (f'{seat}: no eligible {program} pool is known to have room; '
+            f'its program hold keeps it on {program} until {hold.time()}')
+
+
+def details(ship, seat_of):
+    """Only the local text rendering calls this function."""
+    for name in ship.seats:
+        hold, reason = _read(ship.runtime, name)
+        if hold.state != 'active':
+            continue
+        try:
+            source = proved_source(seat_of(name))
+        except ShipError:
+            source = None
+        if source is None:
+            yield f'{name}: program hold until {hold.time()}. Reason: {reason}'
+        else:
+            yield f'{name}: program hold: it stays on {label(source)} until {hold.time()}. Reason: {reason}'
+
+
+def authority(ship, kind, caller):
+    if kind == 'terminal' and caller is None:
+        return 'operator'
+    if kind == 'seat' and isinstance(caller, str):
+        spec = ship.seats.get(caller)
+        if spec is not None and spec.role in ('desk', 'systems'):
+            return caller
+    raise ShipError(AUTHORITY)
+
+
+def act(service, data):
+    """Set or lift a runtime record under the same claim as a seat move."""
+    service.refresh_ship()
+    setter = authority(service.ship, data.get('caller_kind'), data.get('caller'))
+    name, action = data.get('seat'), data.get('action')
+    if not isinstance(name, str):
+        raise ShipError('name an explicit declared seat for the program hold')
+    name = service.ship.seat(name).name
+    if action not in ('set', 'lift'):
+        raise ShipError('choose set or lift for the program hold')
+    runtime = service.ship.runtime
+    with lifecycle.claim(runtime, name):
+        service.refresh_ship()
+        setter = authority(service.ship, data.get('caller_kind'), data.get('caller'))
+        service.ship.seat(name)  # the declaration may have changed while the lifecycle claim was taken
+        if action == 'set':
+            until, reason = set_values(data.get('until'), data.get('reason'))
+        filename = _record_name(name)
+        write_attempted = False
+        try:
+            with _directory(runtime, create=action == 'set') as folder:
+                info = _stat_record(folder, filename)
+                if action == 'set':
+                    payload = dict(version=VERSION, seat=name, until=until.isoformat(), reason=reason, setter=setter)
+                    raw = (json.dumps(payload, ensure_ascii=False) + '\n').encode()
+
+                    def recheck():
+                        nonlocal write_attempted
+                        if _stat_record(folder, filename) != info:
+                            raise ValueError('program hold record changed')
+                        write_attempted = True
+
+                    seat_files.write_bytes_at(folder, filename, raw, mode=0o600, times=None, before_replace=recheck)
+                elif info is not None:
+                    write_attempted = True
+                    os.unlink(filename, dir_fd=folder)
+        except (OSError, ValueError) as error:
+            if write_attempted:
+                raise ShipError(f'{name}: could not confirm whether the program hold changed; check qd status') from None
+            if action == 'set' or not isinstance(error, FileNotFoundError):
+                raise ShipError(f'{name}: program hold path unsafe or unavailable; nothing changed') from None
+        if action == 'lift':
+            return f'{name}: program hold lifted'
+        try:
+            source = proved_source(service.seat(name))
+        except ShipError:
+            source = None
+        when = Hold('active', until).time()
+        if source is None:
+            return f'{name}: program hold set until {when}; current program unproved'
+        return f'{name}: program hold set: it stays on {label(source)} until {when}'

@@ -331,6 +331,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--handoff', help="the seat's open self-addressed handoff order")
     p.add_argument('--at-break', action='store_true', help='attest no review/signature/landing is half done; finish this turn without new work')
     p.add_argument('--cancel', action='store_true')
+    p = verb('hold-program', cmd_hold_program, 'set or lift a timed program hold on one seat')
+    actions = p.add_subparsers(dest='action', required=True)
+    setting = actions.add_parser('set')
+    setting.add_argument('seat')
+    setting.add_argument('--until', required=True)
+    setting.add_argument('--reason', required=True)
+    actions.add_parser('lift').add_argument('seat')
     p = verb("stop", cmd_stop, "interrupt a seat's turn, nothing more")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p = verb("submit", cmd_submit, "press Enter on a seat's box when it holds exactly one of its pending messages")
@@ -938,6 +945,23 @@ def _act(args: argparse.Namespace, kind: str, **data) -> str:
     return service.request(ship.runtime, kind, seat=seat.name, caller=caller, **data)
 
 
+def cmd_hold_program(args: argparse.Namespace) -> str:
+    from . import caller_seat, program_holds, tended_access
+
+    ship = load_ship(args)
+    target = ship.seat(args.seat).name
+    caller = caller_seat.read(ship, (seat_of(ship, name) for name in ship.seats))
+    if tended_access.actor() is not None:
+        raise ShipError(program_holds.AUTHORITY)
+    program_holds.authority(ship, caller.kind, caller.name)
+    data = {}
+    if args.action == 'set':
+        program_holds.set_values(args.until, args.reason)
+        data.update(until=args.until, reason=args.reason)
+    return service.request(ship.runtime, 'hold-program', seat=target, action=args.action,
+                           caller_kind=caller.kind, caller=caller.name, **data)
+
+
 def cmd_press(args: argparse.Namespace) -> str:
     return _act(args, "press", choice=args.choice)
 
@@ -1310,8 +1334,13 @@ def cmd_status(args: argparse.Namespace) -> Reading:
         wall = time.time_ns()
         reading = watch.status_reading(ship, Tmux.for_ship(ship))
         return Reading({**status_snapshot.labelled(reading, 'cold', wall), **fleet}, watch.render_table)
+    from . import program_holds
+
+    def render_local(data):
+        return [*watch.render_table(data), *program_holds.details(ship, lambda name: seat_of(ship, name))]
+
     return Reading({**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet, **_remaining_answers(ship)},
-                   watch.render_table)
+                   render_local)
 
 
 def _remaining_answers(ship) -> dict:

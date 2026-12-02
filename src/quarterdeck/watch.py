@@ -691,6 +691,7 @@ class Facts:
     queue_diagnostics: list[dict] = field(default_factory=list)  # detailed status only
     compactions: list[str] = field(default_factory=list)
     held: list[str] = field(default_factory=list)
+    program_hold_alerts: list[str] = field(default_factory=list)
     turn_errors: list[str] = field(default_factory=list)
     output_limits: list[str] = field(default_factory=list)  # a seat stopped at its output limit with an order open
     group_held: list[str] = field(default_factory=list)
@@ -944,6 +945,8 @@ def _readable_up(seat: Seat, panes: dict[str, Pane | None] | None = None) -> boo
 
 def limit_state(ship: Ship, selected: list[Seat | UnresolvedSeat], *, show_moves=True, panes=None):
     """Up seats at a limit with no eligible destination in the recorded evidence."""
+    from . import program_holds
+
     up = [seat for seat in selected if not isinstance(seat, UnresolvedSeat) and _readable_up(seat, panes)]
     if not up:
         return [], [], []
@@ -962,9 +965,14 @@ def limit_state(ship: Ship, selected: list[Seat | UnresolvedSeat], *, show_moves
                         continue
                 except ShipError:
                     continue  # a seat whose own record is refused: its own line names it
-                chosen, waits = quota.destination(book, seat,
-                                                  lambda pool: quota.cached_open(ship, book, pool, seat))
-                if chosen is None:
+                hold = program_holds.read(ship.runtime, seat.name)
+                source = program_holds.proved_source(seat) if hold.restricts else None
+                chosen, waits = quota.destination(
+                    book, seat, lambda pool: (not hold.restricts or program_holds.allowed(seat, pool, source))
+                    and quota.cached_open(ship, book, pool, seat))
+                if chosen is None and hold.state == 'active' and source is not None:
+                    held.append(program_holds.wall_label(seat.name, hold, source))
+                elif chosen is None:
                     label = seat.name
                     parts = []
                     if seat.harness.model_scoped_quota:
@@ -975,6 +983,8 @@ def limit_state(ship: Ship, selected: list[Seat | UnresolvedSeat], *, show_moves
                     if parts:
                         label += " (" + "; ".join(parts) + ")"
                     held.append(label)
+                if show_moves and (preview := program_holds.preview(seat.name, hold, source, chosen)):
+                    moves.append(preview)
                 if show_moves and len(seat.spec.pools) > 1:
                     decision, observed = move_hold.wall_reading(seat)
                     if decision and observed:
@@ -1434,7 +1444,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
                                  for path in sorted((ship.runtime / "requests").glob("*.claimed"))]
     now = post.now()
     from . import brief_change, compaction_alert, jail_end, ledger_recovery, model_mismatch, pr_screen, stop_barrier, write_bound
-    from . import raise_notice
+    from . import program_holds, raise_notice
     outcomes, outcome_errors = check_reading if check_reading is not None else check_outcome.collect(ship.runtime)
     release_failures, release_notices = [], []
     if getattr(ship, "release_sources", ()):
@@ -1458,6 +1468,8 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         brief_git=brief_change.status(ship.runtime),
         model_mismatches=model_mismatch.unrouted(ship, readable, pending_model=request_queue.pending_model),
         held=held,
+        program_hold_alerts=[program_holds.unreadable(name) for name in ship.seats
+                             if program_holds.read(ship.runtime, name).state == 'damaged'],
         move_holds=move_reasons,
         leftover_seats=leftover_seats(ship),
         refreshes=handoff_refresh.status(ship, lambda name: Seat(ship, ship.seat(name), tmux)),

@@ -140,6 +140,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.login, 'login needed', lambda row: f'{row[0]} login needed by {row[1]}'),
         _named(facts.disks, 'disk alerts', lambda row: f'disk: {row[0]} {row[1]}%', singular='disk alert'),
         _named(facts.held, 'held at limit', lambda name: f'{name} held at limit', singular='limit hold'),
+        _named(getattr(facts, 'program_hold_alerts', ()), 'unreadable program holds', singular='unreadable program hold'),
         _named(past, 'past read bound'),
         _waiting(facts),
         _count(facts.queued, 'queued', f'{facts.queued} queued behind a turn, oldest {facts.oldest_queued}m'),
