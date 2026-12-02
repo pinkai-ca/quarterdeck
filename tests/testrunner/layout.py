@@ -182,9 +182,19 @@ def write_new(dir_fd: int, name: str, data: bytes) -> None:
         os.close(fd)
 
 
+TEMPORARY_BYTES = 4
+_TEMPORARY = re.compile(r'\.([^/]+)\.[1-9][0-9]*\.[0-9a-f]{%d}\.tmp' % (2 * TEMPORARY_BYTES))
+
+
+def is_temporary(name: str, *, suffix: str) -> bool:
+    """Match an atomic writer's sibling of a file with the given suffix."""
+    match = _TEMPORARY.fullmatch(name)
+    return match is not None and len(match[1]) > len(suffix) and match[1].endswith(suffix)
+
+
 def write_atomic(dir_fd: int, name: str, data: bytes) -> None:
     """Write beside, close, then rename over: readers see one whole file; no storage sync."""
-    temporary = f'.{name}.{os.getpid()}.{secrets.token_hex(4)}.tmp'
+    temporary = f'.{name}.{os.getpid()}.{secrets.token_hex(TEMPORARY_BYTES)}.tmp'
     write_new(dir_fd, temporary, data)
     try:
         os.replace(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)

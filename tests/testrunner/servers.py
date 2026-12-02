@@ -15,7 +15,7 @@ import subprocess
 import time
 
 from . import owned, procs
-from .layout import DIRECTORY, RESULTS, Root, Refused, identity, read_json, write_json
+from .layout import DIRECTORY, RESULTS, Root, Refused, identity, is_temporary, read_json, write_json
 
 LOCK = '.qd-tmux-lock'
 HEADER = b'quarterdeck private tmux namespace 1\n'
@@ -96,7 +96,7 @@ def record(server, *, registry=None, run=None) -> None:
         # The server must be below one of this run's recorded session containers.
         path = Path(server.path)
         with os.scandir(records) as files:
-            filenames = [entry.name for entry in files]
+            filenames = [entry.name for entry in files if not is_temporary(entry.name, suffix='.json')]
         for filename in filenames:
             data = read_json(records, filename, registry / filename)
             if not data:

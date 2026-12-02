@@ -10,7 +10,7 @@ from pathlib import Path
 import stat
 
 from . import owned, servers, socket_roots
-from .layout import RESULTS, ROOT_NAME, RUN_SOCKETS, SOCKETS, Root, Refused, identity, read_json, run_name, write_json
+from .layout import RESULTS, ROOT_NAME, RUN_SOCKETS, SOCKETS, Root, Refused, identity, is_temporary, read_json, run_name, write_json
 
 RECORD_ENV = 'TESTRUN_SESSION_RECORDS'
 
@@ -144,7 +144,8 @@ def retire(root: Root, run: str, *, budget=None) -> dict:
             filenames = []
             for item in iterator:
                 budget.check(root.path / RESULTS / run / 'sessions' / item.name)
-                filenames.append(item.name)
+                if not is_temporary(item.name, suffix='.json'):
+                    filenames.append(item.name)
         for filename in filenames:
             budget.check(root.path / RESULTS / run / 'sessions' / filename)
             record = read_json(records, filename, root.path / RESULTS / run / 'sessions' / filename)
@@ -244,7 +245,8 @@ def discard_records(root: Root, run: str, budget) -> None:
             names = []
             for item in iterator:
                 budget.check(root.path / RESULTS / run / 'sessions' / item.name)
-                names.append(item.name)
+                if not is_temporary(item.name, suffix='.json'):
+                    names.append(item.name)
         for filename in names:
             budget.check(root.path / RESULTS / run / 'sessions' / filename)
             record = read_json(records, filename, root.path / RESULTS / run / 'sessions' / filename)
