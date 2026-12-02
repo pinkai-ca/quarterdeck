@@ -1126,11 +1126,12 @@ def apply_control(ship: shipmod.Ship, seat: seatmod.Seat, key: str, value: str) 
     if key == 'fresh_after_compactions':
         return '  compaction threshold applies on the service tick; 0 disables it and leaves all posts open'
     if key == 'refresh':
-        return '  refresh written; qd refresh takes it from now on'
+        return '  refresh written; qd refresh reads it each time, so it holds at once'
     if key == 'fresh':
-        return '  fresh written; the service reads it on its next tick, and qd up reads it when bringing the seat up'
+        return '  fresh written; the service reads it on its next tick, and qd up uses it when bringing the seat up'
     if key == 'up':
-        return '  up written; the service reads it on its next tick, and qd up uses it when bringing up the ship'
+        return ('  up written; it starts and stops nothing by itself: the service reads it on its next tick, '
+                'and qd up uses it when bringing up the ship')
     if key in {'role', 'session'}:
         return f'  {key} written; the service reads it on its next tick, and the next launch uses the new {key}'
     control = seat.harness.control(key)

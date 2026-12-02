@@ -432,6 +432,7 @@ def test_common_seat_controls_remain_available_with_inline_choices(running, monk
     monkeypatch.setattr(cli, 'load_ship', lambda args: r.seat.ship)
     monkeypatch.setattr(cli, 'seat_of', lambda *args: r.seat)
     proofs = cli.cmd_set(SimpleNamespace(seat='worker', adopt=False, changes=['up=false']))
-    assert proofs[-1] == '  up written; the service reads it on its next tick, and qd up uses it when bringing up the ship'
+    assert proofs[-1] == ('  up written; it starts and stops nothing by itself: the service reads it on its next tick, '
+                          'and qd up uses it when bringing up the ship')
     assert not service.shipmod.load(r.seat.ship.folder).seat('worker').up
     assert r.svc.control(r.seat, 'pool', 'third') == 'pool written; qd restart worker applies it'

@@ -139,14 +139,15 @@ def test_set_writes_the_ship_file_and_says_what_applies_it(drydock: Path, capsys
 
 
 @pytest.mark.parametrize(("key", "value", "expected", "guidance"), [
-    ("refresh", "true", True, "refresh written; qd refresh takes it from now on"),
-    ("refresh", "false", False, "refresh written; qd refresh takes it from now on"),
+    ("refresh", "true", True, "refresh written; qd refresh reads it each time, so it holds at once"),
+    ("refresh", "false", False, "refresh written; qd refresh reads it each time, so it holds at once"),
     ("fresh", "after-order", "after-order",
-     "fresh written; the service reads it on its next tick, and qd up reads it when bringing the seat up"),
+     "fresh written; the service reads it on its next tick, and qd up uses it when bringing the seat up"),
     ("fresh_after_compactions", "0", 0,
      "compaction threshold applies on the service tick; 0 disables it and leaves all posts open"),
     ("up", "false", False,
-     "up written; the service reads it on its next tick, and qd up uses it when bringing up the ship"),
+     "up written; it starts and stops nothing by itself: the service reads it on its next tick, "
+     "and qd up uses it when bringing up the ship"),
     ("role", "worker", "worker",
      "role written; the service reads it on its next tick, and the next launch uses the new role"),
     ("session", "crew", "crew",
