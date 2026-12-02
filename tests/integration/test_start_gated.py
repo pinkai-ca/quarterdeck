@@ -168,3 +168,30 @@ def test_a_record_written_in_place_after_go_still_starts_the_program(seat, tmux,
     launched = seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).launched()
     assert launched.notice == 'synthetic: written in place after go' and launched.pid == made['pid']
     assert not (sa.latest(seat.trusted).path / sa.COMMAND).exists(), 'the gate took its command and went'
+
+
+@pytest.mark.parametrize('how', ['down', 'restart'])
+def test_a_retirement_marks_its_own_attempt_when_a_later_start_was_cut_short(seat, tmux, monkeypatch, how):
+    """Fix 2: up on attempt A, then a later start B cut short before its window opened, so B is newest and undecided
+    (G1). A down or a restart cancels B and retires A's launch: A, whose 'go' names that launch, gets the mark, so
+    nothing holds afterwards."""
+    seat.up(resume=False)
+    wait_for(lambda: seat.is_working() is False)
+    first = sa.latest(seat.trusted)
+    # B: a start cut short after its attempt and before its window: its folder and 'latest', undecided, no window.
+    sa.begin(seat.trusted, 'worker-1', server=None, copy=None, command=b'[]')
+    later = sa.latest(seat.trusted)
+    assert later.id != first.id and later.decision() is None
+    with pytest.raises(seatmod.LaunchUnreadable, match='a start of it is not yet decided'):
+        seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).launched()
+    again = seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux)
+    if how == 'down':
+        again.down()
+        assert first.retired() is not None, 'the attempt whose go names the retired launch has the mark'
+        assert seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).launched() is None
+    else:
+        again.restart()
+        wait_for(lambda: len(live_panes(tmux)) == 1, 10)
+        assert seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).launched() is not None
+    assert later.decision()['word'] == sa.CANCEL
+    assert sa.settle(seat.trusted) == [], 'no hold afterwards'

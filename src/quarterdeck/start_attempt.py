@@ -125,6 +125,16 @@ IDENTITY = ('pane', 'pid', 'start', 'at')  # a launch's identity: qd may update 
 # question, an opening's notice), which changes its digest but never these
 
 
+def ended(made: dict) -> bool:
+    """The process a 'go' allowed (its pid and start) has ended: no process of this user's has that pid and start.
+    The same proof a normal retirement rests on."""
+    from .seat import process_alive
+    try:
+        return not process_alive(int(made['pid']), str(made['start']))
+    except (KeyError, TypeError, ValueError):
+        return False  # not proven
+
+
 def identity_of(data) -> tuple | None:
     if not isinstance(data, dict):
         return None
@@ -303,6 +313,11 @@ def settle(trusted: Path) -> list[str]:
                 continue
             if on_file == identity_of(made):
                 continue  # its launch is the one on file: the recorded launch, read as ever
+            if ended(made):
+                # Its record is gone (or another stands in its place) and its program has ended: retired, by the same
+                # proof a retirement rests on (after a rollback, older code retires without the mark).
+                attempt.mark_retired(made['launch'], identity_of(made))
+                continue
             holds.append(f'{MISMATCHED} ({short}: its launch record is '
                          + ('missing without its retirement)' if on_file is None else 'no longer the one on file)'))
         except Damaged as error:

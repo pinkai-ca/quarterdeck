@@ -18,15 +18,22 @@ def trusted(tmp_path):
     return folder
 
 
-def launch(trusted, pid=1234, notice=None):
-    """A made-up launch record with its identity (pane, pid, start, at); its identity back."""
-    data = dict(pane='%1', pid=pid, start='99', at=f'2026-12-01T00:00:{pid % 60:02d}+00:00', notice=notice)
+from quarterdeck.seat import process_start
+
+LIVE = (os.getpid(), process_start(os.getpid()))  # this test's own process: a 'go' whose program still runs
+
+
+def launch(trusted, pid=None, notice=None, at='2026-12-01T00:00:00+00:00'):
+    """A made-up launch record with its identity (pane, pid, start, at); its identity back. By default its process is
+    this test's own, which runs; another pid is a made-up process that has ended."""
+    pid, start = LIVE if pid is None else (pid, '99')
+    data = dict(pane='%1', pid=pid, start=start, at=at, notice=notice)
     (trusted / trusted_files.LAUNCH).write_text(json.dumps(data) + '\n')
     return sa.identity_of(data)
 
 
 def go_facts(identity):
-    pane, pid, start, at = identity if identity else ('%1', 1234, '99', '2026-12-01T00:00:00+00:00')
+    pane, pid, start, at = identity if identity else ('%1', *LIVE, '2026-12-01T00:00:00+00:00')
     return dict(launch='digest', pane=pane, pid=pid, start=start, at=at, boot=sa.boot_id())
 
 
@@ -104,7 +111,7 @@ def test_settle_reads_a_go_by_its_launch(trusted):
     assert sa.settle(trusted) == [], 'the launch on file is its own'
     launch(trusted, notice='updated in place by qd')
     assert sa.settle(trusted) == [], 'an update in place keeps its identity'
-    launch(trusted, pid=4321)
+    launch(trusted, at='2026-12-01T01:00:00+00:00')
     [hold] = sa.settle(trusted)
     assert 'no longer the one on file' in hold
     (trusted / trusted_files.LAUNCH).unlink()
@@ -167,3 +174,22 @@ def test_prune_removes_only_what_is_settled_for_good_after_a_newer_go(trusted):
 def test_the_command_is_taken_once(trusted):
     one = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'["synthetic"]')
     assert one.take_command() == b'["synthetic"]' and one.take_command() is None
+
+
+@pytest.mark.parametrize('on_file', ['missing', 'another'])
+def test_a_go_whose_program_ended_and_whose_record_is_not_on_file_is_retired(trusted, on_file):
+    """Fix 3: after a rollback, older code retires without the mark. A 'go' whose process (its pid and start) has
+    ended reads as retired, by the same proof a retirement rests on; its program still running, it holds."""
+    one = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
+    ended = launch(trusted, pid=2 ** 22 + 7)  # a made-up process, not running
+    one.decide(sa.GO, go_facts(ended))
+    (trusted / trusted_files.LAUNCH).unlink()
+    if on_file == 'another':
+        launch(trusted, at='2026-12-01T02:00:00+00:00')  # a record no attempt names: an old one
+    assert sa.settle(trusted) == []
+    assert one.retired()['identity'] == list(ended)
+    alive = sa.begin(trusted, 'worker-1', server=None, copy=None, command=b'[]')
+    alive.decide(sa.GO, go_facts(launch(trusted, at='2026-12-01T03:00:00+00:00')))
+    (trusted / trusted_files.LAUNCH).unlink()
+    [hold] = sa.settle(trusted)
+    assert 'missing without its retirement' in hold, 'its program runs: it still holds'

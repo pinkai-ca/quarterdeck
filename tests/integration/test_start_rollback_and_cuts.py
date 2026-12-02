@@ -119,32 +119,42 @@ def test_rollback_reads_an_undecided_start_as_its_gate_up_and_can_end_it(seat, b
 
 # Roll forward: the gate reads what main's code did meanwhile.
 
-def test_roll_forward_after_old_code_took_a_gated_seat_down_holds_it(seat, base, drydock, tmux):
-    """COST: old code's retirement removes the record without the retired mark, so the newest 'go' has its record
-    missing without its retirement, and the seat is held after the roll forward; neither qd up nor qd down clears
-    it. The test pins the cost; it does not approve it."""
+def test_roll_forward_after_old_code_took_a_gated_seat_down_reads_it_down(seat, base, drydock, tmux):
+    """Fix 3: older code's retirement removes the record without the mark; the 'go' whose program has ended reads as
+    retired, so after the roll forward the seat is down, with no hold, and starts again."""
     seat.up(resume=False)
     wait_for(lambda: seat.is_working() is False)
     old(base, drydock, tmux).down()
-    with pytest.raises(LaunchUnreadable, match='missing without its retirement'):
-        fresh(seat).launched()
-    with pytest.raises(ShipError, match='missing without its retirement'):
-        fresh(seat).up(resume=False)
-    assert not live_panes(tmux), 'nothing was started'
+    assert fresh(seat).launched() is None and sa.settle(seat.trusted) == []
+    fresh(seat).up(resume=False)
+    wait_for(lambda: len(live_panes(tmux)) == 1, 10)
+    assert fresh(seat).launched() is not None
 
 
-def test_roll_forward_after_old_code_started_the_seat_again_holds_it(seat, base, drydock, tmux):
-    """COST: old code starts with no attempt, so the newest 'go' names a launch that is no longer on file, and the
-    seat is held after the roll forward, its program running on untouched."""
+def test_roll_forward_after_old_code_started_the_seat_again_reads_its_launch(seat, base, drydock, tmux):
+    """Fix 3: the gated start's program has ended, so its 'go' reads as retired; the record older code wrote names no
+    attempt, so it is an old one, read as today. Its program runs on, and a down after the roll forward ends it."""
     seat.up(resume=False)
     wait_for(lambda: seat.is_working() is False)
     reader = old(base, drydock, tmux)
     reader.down()
     reader.up(resume=False)
     running = reader.launched()
-    with pytest.raises(LaunchUnreadable, match='missing without its retirement|not the one on file'):
-        fresh(seat).launched()
-    assert tmux.pane(running.pane) is not None and not tmux.pane(running.pane).dead, 'its program runs on'
+    assert fresh(seat).launched().pid == running.pid and sa.settle(seat.trusted) == []
+    assert fresh(seat).down().startswith('worker-1 down')
+    assert not live_panes(tmux)
+
+
+def test_roll_forward_after_a_normal_down_and_an_old_start_reads_its_launch(seat, base, drydock, tmux):
+    """The newest attempt retired by its mark, and a record on file that no attempt names: no gated start wrote it
+    (each names a newer attempt first), so it is an old one, read as today, as settle() reads it."""
+    seat.up(resume=False)
+    wait_for(lambda: seat.is_working() is False)
+    seat.down()
+    assert sa.latest(seat.trusted).retired() is not None
+    reader = old(base, drydock, tmux)
+    reader.up(resume=False)
+    assert fresh(seat).launched().pid == reader.launched().pid and sa.settle(seat.trusted) == []
 
 
 def test_roll_forward_reads_a_seat_old_code_never_touched_as_ever(seat, base, drydock, tmux):

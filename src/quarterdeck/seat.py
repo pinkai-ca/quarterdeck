@@ -824,7 +824,10 @@ class Seat:
         try:
             self._start_decided_read(result)
         except LaunchUnreadable as refused:
-            self._keep_decided(base, result, str(refused))
+            if start_attempt.MISMATCHED in str(refused):
+                _DECIDED.pop(str(base), None)  # it rests on a live process, whose end moves no stamp: read again
+            else:
+                self._keep_decided(base, result, str(refused))
             raise
         self._keep_decided(base, result, None)
 
@@ -863,14 +866,15 @@ class Seat:
                     raise LaunchUnreadable(f"{name}: {start_attempt.CANCELLED} (its launch record is still on file)")
                 return
             own = None if result is None else (result.pane, result.pid, result.start, result.at)
-            retired = newest.retired()
-            if retired is not None:
-                if own is None or list(own) == retired['identity']:
-                    return  # retired by proof: its record is gone, or goes with this retirement
-                raise LaunchUnreadable(f"{name}: {start_attempt.MISMATCHED} (a launch record is on file after its "
-                                       "retirement)")
+            if newest.retired() is not None:
+                # Retired by proof. Its own record goes with the retirement (a cut may leave it, read as it stands);
+                # any other record on file is no gated start's, since every gated start names a newer attempt in
+                # 'latest' before it writes its record: it is an old one (older code, after a rollback), read as today.
+                return
             if own == start_attempt.identity_of(made):
                 return  # the launch its start went with (updated in place by qd, or as written)
+            if start_attempt.ended(made):
+                return  # its record is not on file and its program has ended: retired by that proof (as settle())
             raise LaunchUnreadable(f"{name}: {start_attempt.MISMATCHED} (its launch record is "
                                    + ('missing without its retirement)' if own is None else 'not the one on file)'))
         except start_attempt.Damaged as error:
@@ -2241,18 +2245,25 @@ class Seat:
         return True
 
     def _mark_launch_retired(self) -> None:
-        """The launch on file was retired by proof: its own attempt, whose 'go' names it by digest, says so before the
-        record is removed. A launch with no attempt (an old one) needs no mark. A cut between the mark and the removal
-        leaves the record with the mark: the next retirement removes it, and it is read as retired meanwhile."""
+        """The launch on file was retired by proof: the attempt whose 'go' names it, by identity, says so before the
+        record is removed. That attempt is found by reading every attempt of the seat (a retirement may, launched()
+        never does): a later start, cut short or cancelled, may be the newest. A launch with no attempt (an old one)
+        needs no mark. A cut between the mark and the removal leaves the record with the mark: the next retirement
+        removes it, and it is read as retired meanwhile."""
         from . import start_attempt
-        newest = start_attempt.latest(self.trusted)
-        if newest is None:
+        own = start_attempt.launch_identity(self.trusted)
+        if own is None:
             return
-        made, own = newest.decision(), start_attempt.launch_identity(self.trusted)
-        if (made is None or made['word'] != start_attempt.GO or own != start_attempt.identity_of(made)
-                or newest.retired() is not None):
-            return
-        newest.mark_retired(start_attempt.launch_digest(self.trusted), own)
+        for attempt in start_attempt.every(self.trusted):
+            try:
+                made = attempt.decision()
+                if made is None or made['word'] != start_attempt.GO or start_attempt.identity_of(made) != own:
+                    continue
+                if attempt.retired() is None:
+                    attempt.mark_retired(start_attempt.launch_digest(self.trusted), own)
+                return
+            except start_attempt.Damaged:
+                continue  # it holds by itself (G3); it is not this launch's proof
 
     def relaunch_refused(self) -> str | None:
         """Plain words for the status line while the seat is down because its relaunch met a program still ending."""
