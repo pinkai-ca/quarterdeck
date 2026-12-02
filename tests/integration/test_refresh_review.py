@@ -79,11 +79,15 @@ def test_a_start_cut_before_its_go_is_cancelled_by_a_later_start_which_proves_th
     program may be starting. A person's later qd up settles it first ('cancel' wins: no program of it ever starts),
     then starts its own; that later launch, up, proves the act over."""
     case = Case(ship, tmux, monkeypatch)
+    from quarterdeck import start_attempt
     data = cut_short(case, monkeypatch, 'just after the new window opens')
+    own = start_attempt.latest(case.now().trusted)
     assert relaunch_intent._act_start(case.now(), data) == 'undecided'
     assert shown_lines(case, 'worker-1') == [RI.CUT_SHORT_STARTING.format(seat='worker-1')]
     case.now().up(resume=False)  # a person's later start: it settles the cut one, then a new launch on file, up
-    assert case.now().is_up and relaunch_intent._act_start(case.now(), data) == 'cancel'
+    assert case.now().is_up
+    assert not own.path.exists() or own.decision()['word'] == start_attempt.CANCEL, 'cancelled, then pruned'
+    assert relaunch_intent._act_start(case.now(), data) == 'go', 'the later start, whose launch decides'
     assert [line['outcome'] for line in next_service(case)] == ['cleared']
     assert every_line(case) == []
 
@@ -172,8 +176,9 @@ def test_qd_down_then_qd_up_after_a_cut_at_the_window_proves_the_act_over(ship, 
     data = cut_short(case, monkeypatch, 'just after the new window opens')
     assert case.now().down().startswith('worker-1: its undecided start was cancelled; it never started')
     assert relaunch_intent.path(ship.runtime, 'worker-1').exists(), 'no command clears it'
-    case.now().up(resume=False)  # then a later start
     assert relaunch_intent._act_start(case.now(), data) == 'cancel'
+    case.now().up(resume=False)  # then a later start: once its go is on file, the cancelled one is pruned
+    assert relaunch_intent._act_start(case.now(), data) == 'go'
     assert [line['outcome'] for line in next_service(case)] == ['cleared']
     assert every_line(case) == []
 
