@@ -427,3 +427,58 @@ def test_a_recorded_attachment_may_lead_its_enqueue_by_one_millisecond(saved_rec
     attachment['attachment']['timestamp'] = stamp(3 + embedded)
     write_rows(record, rows)
     assert_hold(record, not settles)
+
+
+POSITION = dict(turnIndex=4, promptIndex=7)
+
+
+@pytest.mark.parametrize('second_input, settles', [
+    ('summary of the same turn', True),
+    ('summary of another turn index', False),
+    ('summary of another prompt index', False),
+    ('summary naming another turn prompt', False),
+    ('summary without its turn position', False),
+    ('a second ordinary input of the prompt', False),
+    ('a typed input after the summary', False),
+    ('the compaction after the attachment', False),
+])
+def test_a_compaction_summary_that_continues_the_turn_is_not_a_second_input(saved_record, second_input, settles):
+    """A turn compacted before the enqueue: its summary row (isCompactSummary) carries the same turnPromptId, turnIndex
+    and promptIndex as the turn's first input row, so it continues that turn and is not a second input of it. If any
+    one differs, or the row is no summary, it is a new input and the notice stays held; a typed input after the summary
+    still counts, and a compaction that the proof would span still crosses it."""
+    record, _ = saved_record
+    rows = record_rows()
+    turn = dict(turnPromptId='synthetic-prompt', turnPosition=dict(POSITION), turnOrigin='human')
+    rows[0].update(turn)
+    second = 1.4 if second_input != 'the compaction after the attachment' else 5.5
+    boundary = root('system', second, 'synthetic-boundary', None, subtype='compact_boundary')
+    summary = root('user', second + 0.2, 'synthetic-summary', 'synthetic-boundary', promptId='synthetic-prompt',
+                   message=dict(role='user', content='Synthetic summary'), isCompactSummary=True,
+                   isVisibleInTranscriptOnly=True, **turn)
+    if second_input == 'summary of another turn index':
+        summary['turnPosition'] = dict(POSITION, turnIndex=5)
+    elif second_input == 'summary of another prompt index':
+        summary['turnPosition'] = dict(POSITION, promptIndex=8)
+    elif second_input == 'summary naming another turn prompt':
+        summary['turnPromptId'] = 'synthetic-other-prompt'
+    elif second_input == 'summary without its turn position':
+        del summary['turnPosition']
+    elif second_input == 'a second ordinary input of the prompt':
+        del summary['isCompactSummary'], summary['isVisibleInTranscriptOnly']
+    if second_input == 'the compaction after the attachment':
+        # The summary itself continues the turn, but the proof from the attachment to the turn's end spans the
+        # compaction, which crosses it.
+        boundary['parentUuid'] = 'synthetic-attachment'
+        rows[6]['parentUuid'] = 'synthetic-summary'
+        write_rows(record, [*rows[:6], boundary, summary, *rows[6:]])
+    else:
+        boundary['parentUuid'] = 'synthetic-root'
+        rows[1]['parentUuid'] = 'synthetic-summary'
+        extra = []
+        if second_input == 'a typed input after the summary':
+            extra = [root('user', 1.7, 'synthetic-typed', 'synthetic-summary', promptId='synthetic-prompt',
+                          message=dict(role='user', content='Synthetic typed input'), **turn)]
+            rows[1]['parentUuid'] = 'synthetic-typed'
+        write_rows(record, [rows[0], boundary, summary, *extra, *rows[1:]])
+    assert_hold(record, not settles)

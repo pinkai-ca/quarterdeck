@@ -512,6 +512,7 @@ class QueueLedger:
         self.row_links = {}  # measured root assistant or attachment UUID -> (parent, index), None if repeated
         self.requests = {}  # own-session request ID -> observed request, or None without an ordered native request
         self.prompts = defaultdict(int)  # root input rows per prompt
+        self.firsts = {}  # prompt -> (turnPromptId, turnIndex, promptIndex) of its first counted input row
         self.open_turn = None  # the prompt of the root turn now open
         self.removal_ids = defaultdict(int)
         self.following = []  # slots whose consuming turn is being followed to its end
@@ -631,7 +632,9 @@ class QueueLedger:
                          and parent == row.get('sourceToolAssistantUUID') and call in self.calls.get(parent, ()))
                 self.results[uuid] = (self.count, prompt) if exact else None
             elif native_task_id(prompt):
-                self.prompts[prompt] += 1
+                if not self._continues(row, prompt):
+                    self.prompts[prompt] += 1
+                    self.firsts.setdefault(prompt, turn_place(row))
                 self.open_turn = prompt
                 text = recorded_task_notice_text(row)
                 text = text if text is not None else recorded_task_notice_text(row, task_only=True)
@@ -640,6 +643,14 @@ class QueueLedger:
                         self._open(slot, uuid, at)
         if kind == 'attachment' and native_task_id(uuid) and dated:
             self._observe_attachment(row, at, uuid, parent)
+
+    def _continues(self, row, prompt):
+        """A compaction's summary of the same turn is not a new input of its prompt: isCompactSummary true, and its
+        turnPromptId, turnIndex and promptIndex each equal to those of the prompt's first counted input row. If any one
+        differs or is missing, it counts as a new input, as does every other row."""
+        first = self.firsts.get(prompt)
+        return (row.get('isCompactSummary') is True and self.prompts[prompt] >= 1 and first is not None
+                and None not in first and turn_place(row) == first)
 
     def _observe_request(self, row, at):
         identity = row.get('id')
@@ -2806,6 +2817,17 @@ class TaskNoticeAbsorption:
 
 
 LATE_ATTACHMENT_LEAD = timedelta(milliseconds=1)
+
+
+def turn_place(row):
+    """(turnPromptId, turnIndex, promptIndex) of an input row: a string and two integers, each None where absent or
+    of another type."""
+    position = row.get('turnPosition')
+    position = position if isinstance(position, dict) else {}
+    identity = row.get('turnPromptId')
+    indexes = position.get('turnIndex'), position.get('promptIndex')
+    return (identity if isinstance(identity, str) and identity else None,
+            *(value if type(value) is int else None for value in indexes))
 
 
 def late_bookkeeping(row, session):
