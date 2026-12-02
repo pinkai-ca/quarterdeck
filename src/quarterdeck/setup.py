@@ -22,14 +22,14 @@ from . import setup_answers, setup_proposal
 
 
 def _git_marker(folder: Path) -> bool | None:
-    """A directory or worktree file marks the project. An unreadable entry is unknown."""
+    """Recognize a Git directory or worktree file and distinguish absence from uncertainty."""
     try:
         mode = (folder / ".git").lstat().st_mode
     except FileNotFoundError:
         return False
     except OSError:
         return None
-    return stat.S_ISDIR(mode) or stat.S_ISREG(mode)
+    return True if stat.S_ISDIR(mode) or stat.S_ISREG(mode) else None
 
 
 def arguments(parser: argparse.ArgumentParser) -> None:

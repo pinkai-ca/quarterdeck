@@ -130,6 +130,7 @@ def test_init_uses_normal_up_with_the_desk_named_explicitly(office_project, monk
 
 UP_DESK = setup.Operations.up_desk
 PROJECT_FOLDER = setup.Operations.project_folder
+GENERAL_PROJECT_REFUSAL = "qd: cannot identify the Quarterdeck project folder; run init or setup from the Quarterdeck checkout\n"
 
 
 def framework_folder(folder):
@@ -222,10 +223,11 @@ def test_archive_cannot_select_the_enclosing_checkout(project_lookup, tmp_path, 
 
     assert result == 2, output.out
     assert output.out == ""
-    assert output.err == (
+    archive_refusal = (
         f"qd: the copy of Quarterdeck at {archive} is not a Git clone. "
         "Clone Quarterdeck with Git, install it from the clone, then run this command again there.\n"
     )
+    assert output.err == (archive_refusal if marker == "absent" else GENERAL_PROJECT_REFUSAL)
     assert not starts
     assert not (archive / "office").exists()
     assert not (outer / "office").exists()
@@ -233,7 +235,9 @@ def test_archive_cannot_select_the_enclosing_checkout(project_lookup, tmp_path, 
 
 
 @pytest.mark.parametrize("verb", ["setup", "init"])
-@pytest.mark.parametrize("case", ["missing-project-metadata", "unreadable-source-marker", "unreadable-packaged-marker"])
+@pytest.mark.parametrize("case", [
+    "missing-project-metadata", "unreadable-source-marker", "unreadable-packaged-marker", "linked-source-marker",
+])
 def test_incomplete_project_uses_the_general_refusal(project_lookup, tmp_path, capsys, monkeypatch, case, verb):
     outer, _, starts, invoke = project_lookup
     source = outer / "source"
@@ -242,6 +246,10 @@ def test_incomplete_project_uses_the_general_refusal(project_lookup, tmp_path, c
     marker = source / ".git"
     if case == "missing-project-metadata":
         (source / "pyproject.toml").unlink()
+    if case == "linked-source-marker":
+        metadata = marker.rename(tmp_path / "source-git")
+        marker.symlink_to(metadata, target_is_directory=True)
+        assert ship._git(source, "rev-parse", "--show-toplevel") == str(source)
     if case == "unreadable-packaged-marker":
         package = tmp_path / "prefix" / "lib" / "site-packages" / "quarterdeck"
     args = (verb, "--accept", "yes", "--start", "no") if verb == "setup" else (verb,)
@@ -254,16 +262,14 @@ def test_incomplete_project_uses_the_general_refusal(project_lookup, tmp_path, c
         return lstat(path)
 
     with monkeypatch.context() as patch:
-        if case != "missing-project-metadata":
+        if case.startswith("unreadable-"):
             patch.setattr(Path, "lstat", unreadable)
         result = invoke(package, source, *args)
     output = capsys.readouterr()
 
     assert result == 2, output.out
     assert output.out == ""
-    assert output.err == (
-        "qd: cannot identify the Quarterdeck project folder; run init or setup from the Quarterdeck checkout\n"
-    )
+    assert output.err == GENERAL_PROJECT_REFUSAL
     assert not starts
     assert tree_contents(tmp_path) == before
 
