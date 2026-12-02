@@ -763,9 +763,17 @@ class Service:
         self.ship_stamp = stamp
         self.log("ship", reloaded="declaration changed since this pass loaded it")
 
+    def start_waits(self, name: str, error: BaseException) -> bool:
+        """Whether ``error`` is G1 for a start that is a wait (seat.start_waits): read again on the next pass, with no
+        G line and no alarm. Past the gate's bound, or unproved, it is G1 as ever."""
+        from .seat import start_waits
+        return start_waits(self.ship.runtime, name, error)
+
     def hold_selection(self, error: SelectionError) -> None:
         if isinstance(error, SelectionChanging):
             return  # a moving launch is read again on the next service pass
+        if Service.start_waits(self, error.seat, error):
+            return  # a start inside its gate's bound: read again on the next pass, its alarm left as it stands
         from . import alarms
         reason = str(error)
         if self.told.get(error.seat) != reason:
@@ -792,6 +800,8 @@ class Service:
         except BusyHeld as held:
             Service.seat_hold(self, step, seat, str(held))  # its own words, whole: nothing was ended
         except Exception as error:
+            if Service.start_waits(self, seat.name, error):
+                return  # a start inside its gate's bound: this step reads the seat again next pass; its hold stands
             Service.seat_hold(self, step, seat, error)
         else:
             Service.seat_hold(self, step, seat, None)
@@ -2833,7 +2843,8 @@ class Service:
             try:
                 pane, launched = seat.pane(), seat.launched()
             except ShipError as error:  # its own launch record refused: that seat alone is held, never the pass
-                Service.seat_hold(self, 'account_records', seat, error)
+                if not Service.start_waits(self, seat.name, error):  # a start inside its gate's bound waits instead
+                    Service.seat_hold(self, 'account_records', seat, error)
                 continue
             Service.seat_hold(self, 'account_records', seat, None)
             live = pane is not None and not pane.dead

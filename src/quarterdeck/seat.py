@@ -329,9 +329,12 @@ def _launch_digest(trusted: Path) -> str | None:
 class LaunchUnreadable(ShipError, ValueError):
     """A launch record that is not one qd wrote. The service holds that seat alone; no reader acts on it.
 
-    ``malformed``: the file is not JSON at all, which readers that name evidence say as such."""
+    ``malformed``: the file is not JSON at all, which readers that name evidence say as such.
+    ``undecided``: G1, the id of the seat's newest start, recorded but not yet given its go; a reader measures the
+    gate's wait from that attempt's own trusted files (start_attempt.undecided_wait), never from these words."""
 
     malformed = False
+    undecided: str | None = None
 
 
 # The fields qd writes in launch.json, and the types each may hold. The record sits in the seat's folder, which the
@@ -478,11 +481,28 @@ def declared_launch_pool(seat, launched, default):
 
 
 class SelectionError(ShipError):
-    """One seat's saved selection cannot establish its current program and pool."""
+    """One seat's saved selection cannot establish its current program and pool. ``undecided``: as LaunchUnreadable's,
+    when the selection could not be read because the seat's newest start is not yet decided (G1)."""
+
+    undecided: str | None = None
 
     def __init__(self, seat: str, reason: str):
         self.seat = seat
         super().__init__(reason)
+
+
+def start_waits(runtime: Path, name: str, error: BaseException) -> bool:
+    """Whether ``error`` is G1 for the seat's newest start, and that is a wait, not a hold: the gate's own bound for
+    its decision still runs (start_attempt.undecided_wait), or the attempt has its decision since it was read
+    (start_attempt.decided_since), so it is read again. Proved from the attempt's trusted files, never from the
+    refusal's words. Every other refusal, an unproved start and one undecided past the bound stay as they are."""
+    from . import start_attempt
+    attempt = error.undecided if isinstance(error, (LaunchUnreadable, SelectionError)) else None
+    if attempt is None:
+        return False
+    trusted = trusted_files.folder(runtime, name)
+    return (start_attempt.undecided_wait(trusted, name, attempt) is not None
+            or start_attempt.decided_since(trusted, attempt))
 
 
 class SelectionChanging(SelectionError):
@@ -529,7 +549,9 @@ class Seat:
             raise
         except (ShipError, OSError, ValueError, TypeError) as error:
             reason = str(error).removeprefix(f'{spec.name}: ')
-            raise SelectionError(spec.name, f"{spec.name}: selection unknown: {reason}") from error
+            held = SelectionError(spec.name, f"{spec.name}: selection unknown: {reason}")
+            held.undecided = error.undecided if isinstance(error, LaunchUnreadable) else None  # its attempt, if G1
+            raise held from error
 
     def _read_selection(self, launching: bool) -> SeatSpec:
         # A move removes the old launch before saving the new selection. A disagreement only holds if the
@@ -905,7 +927,9 @@ class Seat:
                 identity = None if result is None else (result.pane, result.pid, result.start)
                 if kept[2] == (tuple(stamps), identity):
                     if kept[3] is not None:
-                        raise LaunchUnreadable(kept[3])
+                        refused = LaunchUnreadable(kept[3][0])
+                        refused.undecided = kept[3][1]
+                        raise refused
                     return
         except OSError:
             pass  # read whole below, which says why
@@ -915,7 +939,7 @@ class Seat:
             if start_attempt.MISMATCHED in str(refused):
                 _DECIDED.pop(str(base), None)  # it rests on a live process, whose end moves no stamp: read again
             else:
-                Seat._keep_decided(self, base, result, str(refused))
+                Seat._keep_decided(self, base, result, (str(refused), refused.undecided))
             raise
         Seat._keep_decided(self, base, result, None)
 
@@ -946,7 +970,9 @@ class Seat:
             if made is None:
                 if newest.id in _IN_HAND:
                     return  # this process's own start, between its launch record and its 'go'
-                raise LaunchUnreadable(f"{name}{start_attempt.NOT_DECIDED}")
+                refused = LaunchUnreadable(f"{name}{start_attempt.NOT_DECIDED}")
+                refused.undecided = newest.id
+                raise refused
             if made['word'] == start_attempt.CANCEL:
                 opened = newest.opened() if result is not None else None
                 if opened is not None and (result.pane, result.pid, result.start) == (

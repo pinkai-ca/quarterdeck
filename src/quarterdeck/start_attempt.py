@@ -376,3 +376,60 @@ def prune(trusted: Path, newest: Attempt) -> list[str]:
 def _now() -> str:
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).isoformat()
+
+
+def _clock():
+    """Now, for undecided_wait: replaced by a test's own clock."""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+def undecided_wait(trusted: Path, seat: str, attempt: str) -> float | None:
+    """Seconds left of the gate's own bound for a decision (start_gate.LIMIT_SECONDS) while ``attempt``, the seat's
+    newest start, is undecided; None when that is not proved, or the bound has passed.
+
+    Proved from the attempt's own trusted files alone, never from a refusal's words: ``latest`` still names it; its
+    record is whole and names this seat, this attempt and this boot; it has no decision; its time is not in the future;
+    and a launch record on file is the one its gate's window opened (pane, pid and start), since nothing else may stand
+    on file while it is undecided. The bound runs from the attempt's own time, which comes before its gate starts."""
+    from datetime import datetime
+    from .start_gate import LIMIT_SECONDS
+    try:
+        newest = latest(trusted)
+        if newest is None or newest.id != attempt or newest.decision() is not None:
+            return None
+        record = newest.attempt()
+        if record is None or record['id'] != attempt or record['seat'] != seat:
+            return None
+        if record['boot'] is None or record['boot'] != boot_id():
+            return None
+        at = datetime.fromisoformat(record['at'])
+        raw = _read(Path(trusted) / trusted_files.LAUNCH, LAUNCH_LIMIT)  # None only when no launch is on file
+        if raw is not None:
+            launch = json.loads(raw)
+            opened = newest.opened()
+            if not isinstance(launch, dict) or opened is None or (
+                    tuple(launch.get(key) for key in ('pane', 'pid', 'start'))
+                    != (opened['pane'], opened['pid'], opened['start'])):
+                return None
+        age = (_clock() - at).total_seconds()
+    except (Damaged, OSError, TypeError, ValueError):
+        return None
+    if not 0 <= age < LIMIT_SECONDS:
+        return None
+    return LIMIT_SECONDS - age
+
+
+def decided_since(trusted: Path, attempt: str) -> bool:
+    """Whether ``attempt``, which a reading refused as undecided (G1), has its one decision now, read from its own
+    folder: that G1 is stale, and the seat is read again rather than held on it. A folder or a decision that cannot be
+    read is no proof."""
+    if len(attempt) != 32 or any(c not in '0123456789abcdef' for c in attempt):
+        return False
+    path = folder(trusted) / attempt
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return False
+        return Attempt(path).decision() is not None
+    except (Damaged, OSError):
+        return False
