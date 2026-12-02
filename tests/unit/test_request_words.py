@@ -17,7 +17,10 @@ import pytest
 from quarterdeck import cli, request_answers, request_queue, servicectl, watch
 from quarterdeck.service import Service
 
-KINDS = sorted(request_queue.SEAT_KINDS) + ['resend', 'profile-status', 'fresh-ready', 'unknown-kind']
+# A refresh request has a row of its own, in its own words (request_queue._refresh_row; test_refresh_words pins
+# them): taken or not, no cancel, and refused if not taken within 8 s. These general time-out rules are not its words.
+KINDS = [kind for kind in sorted(request_queue.SEAT_KINDS) if kind != 'refresh'] + ['resend', 'profile-status',
+                                                                                    'fresh-ready', 'unknown-kind']
 PROMISES = ('applies when it can', 'will apply', 'will be applied', 'ask again', 'not applied:', 'is refused')
 SECRET = 'synthetic private words 7f3a'
 
