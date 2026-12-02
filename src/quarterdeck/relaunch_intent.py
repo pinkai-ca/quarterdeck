@@ -825,7 +825,9 @@ def _finish(service) -> None:
                 program = _replay_policy(runtime, data)
                 if program.hold.restricts and program.source is None:
                     continue  # status gives the program hold's current reason; no finish taken
-                if destination is None and _destination_required(getattr(seat, 'spec', None), data):
+                # A surviving explicit pool was recorded with its destination: without it, refused whatever the kind.
+                if destination is None and ('explicit_pool' in data
+                                            or _destination_required(getattr(seat, 'spec', None), data)):
                     reason = 'its destination pool was not recorded'
                     _write(runtime, {**data, 'phase': FAILED, 'error': reason})
                     service.log('relaunch-intent', seat=seat.name, kind=data['kind'], outcome='refused', reason=reason)

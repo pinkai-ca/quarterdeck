@@ -1,11 +1,14 @@
 """An explicit select whose intent lost its recorded destination is refused in the existing words, launches nothing,
 and stays refused through later passes: the surviving explicit pool picks nothing and permits nothing."""
 import json
+from types import SimpleNamespace
 
-from quarterdeck import relaunch_intent
+import pytest
+
+from quarterdeck import relaunch_intent, seat as seatmod
 
 from tests.integration.test_relaunch_intent_finish import routed, ship  # noqa: F401 (its fixtures)
-from tests.integration.test_relaunch_intent_finish import cut_after_down, replacement, wall
+from tests.integration.test_relaunch_intent_finish import cut_after_down, leave, replacement, wall
 
 REASON = 'its destination pool was not recorded'
 
@@ -34,3 +37,28 @@ def test_a_lost_destination_is_refused_once_and_stays_refused(routed, monkeypatc
         assert any(REASON in line for line in lines), lines
     intents = [fields for event, fields in logs if event == 'relaunch-intent']
     assert [fields['outcome'] for fields in intents] == ['refused'] and intents[0]['reason'] == REASON
+
+
+@pytest.mark.parametrize('kind', ['relaunch', 'after-order', 'server-recovery'])
+def test_a_one_pool_explicit_intent_without_its_destination_never_reaches_a_start(ship, tmux, monkeypatch, kind):
+    """On a one-pool seat these kinds need no destination, yet an explicit move recorded one beside its explicit pool:
+    with that destination gone, the surviving marker is refused in the same words, and nothing starts."""
+    name = 'worker-1'
+    assert len(ship.seat(name).pools) == 1
+    assert not relaunch_intent._destination_required(ship.seat(name), {'kind': kind})
+    starts = []
+    monkeypatch.setattr(seatmod.Seat, '_up', lambda seat, *args, **kwargs: starts.append(seat.name))
+    monkeypatch.setattr(seatmod.Seat, '_up_on_recorded_pool', lambda seat, *a, **k: starts.append(seat.name))
+    pool = ship.seat(name).pools[0]
+    leave(ship, name, explicit_act=True, explicit_pool=pool)  # the helper's 'after-order' intent, then its kind
+    left = relaunch_intent.path(ship.runtime, name)
+    left.write_text(json.dumps({**json.loads(left.read_bytes()), 'kind': kind}) + '\n')
+    logs = []
+    finisher = SimpleNamespace(runtime=ship.runtime, ship=ship, log=lambda event, **data: logs.append((event, data)),
+                               seat=lambda seat: seatmod.Seat(ship, ship.seat(seat), tmux))
+    relaunch_intent.finish(finisher)
+    relaunch_intent.finish(finisher)  # a later pass reads it again and leaves it
+    assert starts == [], 'no start of any kind'
+    data = json.loads(relaunch_intent.path(ship.runtime, name).read_bytes())
+    assert data['phase'] == relaunch_intent.FAILED and data['error'] == REASON
+    assert [fields['outcome'] for _, fields in logs] == ['refused']
