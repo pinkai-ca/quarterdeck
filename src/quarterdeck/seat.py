@@ -2573,6 +2573,7 @@ class Seat:
             self.server_started = getattr(self.tmux, "started_server", None)
             status = shlex.join([str(qd_bin() / "qd"), "--ship", str(self.ship.folder), "status", "--line"])
             self.tmux.status_line(session.title, status)
+            self.tmux.session_label(session.title, self.ship.folder)
         disposable_lease.pin_server(self.ship, self.tmux)  # a throwaway's server, by its exact identity, before a pane
         from .jail_environment import without_refused
 
@@ -3425,6 +3426,7 @@ def temporary_seat(ship: Ship, tmux: Tmux, spec: SeatSpec, orders: list[post.Mes
             disposable_lease.pin_server(ship, tmux)
             status = shlex.join([str(qd_bin() / "qd"), "--ship", str(ship.folder), "status", "--line"])
             tmux.status_line(session.title, status)
+            tmux.session_label(session.title, ship.folder)
             seat._check_opening = minimal_opening
             try:
                 yield seat

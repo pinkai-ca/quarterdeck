@@ -33,7 +33,7 @@ from pathlib import Path
 from . import trusted_files
 from . import copy_state, durable, journal_generation, lock_holders, resources, route_cutover, servicectl
 from .ship import Ship, ShipError, fence
-from .tmux import Tmux
+from .tmux import Tmux, TmuxError, ship_sessions
 
 RECORD = copy_state.RECORD
 # Targets declare their own support. Never insert this into a historical target.
@@ -1107,6 +1107,7 @@ def _activate(ship: Ship, data: dict, fact: dict, tmux: Tmux | None) -> list[str
                                         at=datetime.now(timezone.utc).isoformat(timespec='seconds'))
             _save(ship.runtime, data)
             proofs.append('status-line update pending; installed code remains active; inspect qd doctor')
+    proofs += _reconcile_session_labels(ship, tmux)
     return proofs
 
 
@@ -1127,6 +1128,17 @@ def resolve_target(repo: Path, ref: str = 'HEAD') -> tuple[Path, str]:
     if copy_state.COMMIT.fullmatch(commit) is None:
         raise ShipError('local target did not resolve to a complete commit')
     return repo, commit
+
+
+def _reconcile_session_labels(ship: Ship, tmux: Tmux | None) -> list[str]:
+    """A same-copy sync refreshes labels without reapplying the right-hand settings."""
+    if tmux is not None:
+        try:
+            for title in ship_sessions(tmux, ship):
+                tmux.session_label(title, ship.folder)
+        except TmuxError:
+            return ["session label update pending; retry qd sync"]
+    return []
 
 
 def preflight_route_sync(ship: Ship, commit: str, *,
@@ -1286,6 +1298,7 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
             if problem := route_cutover.doctor(ship, selected.state):
                 raise ShipError(problem)
             return [*recovery_proofs, *dirty_notice(ship, selected.fact), *historical_notice(selected.fact),
+                    *_reconcile_session_labels(ship, tmux),
                     f'already runs {commit[:7]}; nothing to do']
         try:
             archive = archive if archive is not None else sync_archive(repo, commit)
@@ -1327,6 +1340,7 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
             if (not force and old and old['commit'] == commit
                     and copy_state.usable(ship.runtime / 'venv', old) is None):
                 return [*recovered, *dirty_notice(ship, old), *historical_notice(old),
+                        *_reconcile_session_labels(ship, tmux),
                         f'already runs {commit[:7]}; nothing to do']
             fact = dict(commit=commit, ref=ref, at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
                         instance=uuid4().hex, proof='unproven')

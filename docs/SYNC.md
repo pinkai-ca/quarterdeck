@@ -15,7 +15,7 @@ qd sync   # move your ship onto that code
 
 ## What a sync does
 
-1. Builds a new copy from the cloned folder's current commit, and downloads nothing. If the ship already runs that commit, sync says so and does nothing.
+1. Builds a new copy from the cloned folder's current commit, and downloads nothing. If the ship already runs that commit, sync says so and leaves the installed copy in place.
 2. Checks the new copy before the ship moves: the copy has to start and list Quarterdeck's [laws](LAWS.md), which shows that the copy runs with all of its files.
 3. Restarts the ship's service, the small program that delivers messages, on the new copy, in a second or two. Your agents are not touched: a [turn](PARTS.md) in progress goes on, and a message sent meanwhile is delivered afterwards.
 4. Tells only an agent whose brief, the agent's standing instructions, has changed. The other agents spend no turn.

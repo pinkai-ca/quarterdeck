@@ -17,6 +17,7 @@ import time
 from collections.abc import Set
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from .tmux_socket import Namespace, NamespaceBusy, NamespacePathTooLong, OwnedSocket, OwnershipError, ShutdownPending
 from .tmux_socket import OWNER, locked, private_endpoint
@@ -27,6 +28,20 @@ SOCKET_LIMIT = 108  # bytes in a Unix socket's path (sun_path), its terminating 
 CUTOVER = "qd down, then qd up, moves it to its own; the default server itself is left running"
 SHUTDOWN_WAIT = 10.0  # seconds a private server may take to end after its kill-server on a loaded machine
 TERM_AFTER = 3.0  # then its own recorded server, identity proved again, is asked once to end by its pid
+
+_SHORT_STOCK_STATUS_LEFT = ("3.0", "3.0a", "3.1", "3.1a", "3.1b", "3.1c")
+_BOUNDED_STATUS_LEFT = "[#{=7:session_name}] "
+_STATUS_LEFT_MARKER = "@qd-status-left"
+# Complete indexed output of `show-options -g status-format` for the upstream defaults.
+# Compare the whole array so extra, missing, empty and changed rows all count as custom.
+_STOCK_STATUS_ROWS = {
+    **dict.fromkeys(("3.0", "3.0a"), "54d193395e0ee1df1ed30a8474022d6b3445f50f9fb36c732d70c9a0742022de"),
+    **dict.fromkeys(("3.1", "3.1a", "3.1b", "3.1c", "3.2", "3.2a"),
+                    "876aeafc37dc29e48b59835a9b085cdac5b8b19a72527067208d8fdd67878d69"),
+    **dict.fromkeys(("3.3", "3.3a", "3.4", "3.5", "3.5a"),
+                    "337d9e436ce92305bd0d82d052ea575b47c2a0709336e8b63be4711835fe917c"),
+    **dict.fromkeys(("3.6", "3.6a"), "b120a305db1b9b763088e72ce23b1481632581ca187973bef08351b90ecadd97"),
+}
 # How long one tmux client command to a private server may go unanswered. A stopped (SIGSTOP) or hung server accepts
 # the client's connection and never replies, so without a bound the client, and the namespace lock held around it,
 # would wait forever. A healthy private server answers in milliseconds even under the suite's four test slots; the
@@ -1020,8 +1035,11 @@ class Tmux:
 
     def session_environment(self, session: str, name: str, *, strict: bool = False) -> str | None:
         """A variable set on the session with ``new_session``; None when unset."""
+        return self._target_environment(_session(session), name, strict=strict)
+
+    def _target_environment(self, target: str, name: str, *, strict: bool = False) -> str | None:
         try:
-            out = self.run("show-environment", "-t", _session(session), name)
+            out = self.run("show-environment", "-t", target, name)
         except TmuxError as error:
             if strict and str(error) != f"tmux show-environment: unknown variable: {name}":
                 raise
@@ -1102,3 +1120,50 @@ class Tmux:
         # The renderer budgets ordinary items. A second 160-column cut can hide a waiting person's name.
         self._invoke("set-option", "-t", _session(session), "status-right-length", "32767")
         self._invoke("set-option", "-t", _session(session), "status-right", f"#({command})")
+
+    def session_label(self, session: str, owner: Path) -> None:
+        """Fit the stock label inside its existing budget in a session owned by this ship."""
+        target = self._invoke("display-message", "-p", "-t", _session(session), "#{session_id}").strip()
+        if not target or self._target_environment(target, "QD_SHIP") != str(owner):
+            return
+
+        local = self._invoke(
+            "show-options", "-qt", target, "status-left", ";",
+            "show-options", "-qt", target, _STATUS_LEFT_MARKER, ";",
+            "show-options", "-qt", target, "status-left-length", ";",
+            "show-options", "-qt", target, "status-format",
+        )
+        options = dict(line.partition(" ")[::2] for line in local.splitlines())
+        bounded = f'"{_BOUNDED_STATUS_LEFT}"'
+        marked = options.get(_STATUS_LEFT_MARKER) == bounded
+        managed = marked and options.get("status-left") == bounded
+
+        stock = False
+        if not any(name == "status-left-length" or name.startswith("status-format") for name in options):
+            inherited = self._invoke(
+                "display-message", "-pt", target, "#{version}", ";",
+                "show-options", "-g", "status-left", ";",
+                "show-options", "-g", "status-left-length", ";",
+                "show-options", "-g", "status-format",
+            )
+            version, left, width, rows = inherited.split("\n", 3)
+            stock_left = "[#S] " if version in _SHORT_STOCK_STATUS_LEFT else "[#{session_name}] "
+            stock = (left == f'status-left "{stock_left}"' and width == "status-left-length 10"
+                     and sha256(rows.encode()).hexdigest() == _STOCK_STATUS_ROWS.get(version))
+
+        if managed and not stock:
+            # Recheck the exact values in tmux's queue before unsetting. An edit during the
+            # earlier reads must never be mistaken for the label Quarterdeck installed.
+            value = f"#{{l:{_BOUNDED_STATUS_LEFT}}}"
+            condition = f"#{{&&:#{{==:#{{status-left}},{value}}},#{{==:#{{{_STATUS_LEFT_MARKER}}},{value}}}}}"
+            unset_label = shlex.join(["set-option", "-u", "-t", target, "status-left"])
+            unset_marker = shlex.join(["set-option", "-u", "-t", target, _STATUS_LEFT_MARKER])
+            self._invoke("if-shell", "-F", "-t", target, condition, f"{unset_label} ; {unset_marker}")
+        elif "status-left" not in options and stock:
+            try:
+                # -o aborts the command queue if a local label appeared after our read.
+                self._invoke("set-option", "-o", "-t", target, "status-left", _BOUNDED_STATUS_LEFT, ";",
+                             "set-option", "-t", target, _STATUS_LEFT_MARKER, _BOUNDED_STATUS_LEFT)
+            except TmuxError as error:
+                if str(error) != "tmux set-option: already set: status-left":
+                    raise
