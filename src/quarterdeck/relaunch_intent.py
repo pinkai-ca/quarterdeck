@@ -77,8 +77,11 @@ CUT_SHORT_ENDED = ('{seat}: its fresh start was cut short, and its program has e
                    'started again: a plain qd up or qd restart may bring back its old conversation')
 CUT_SHORT_ENDED_NO_PIN = ('{seat}: its fresh start was cut short, and its program has ended; check its state before '
                           'it is started again')
+# Not 'no program of that start runs yet': only the process that began a start gives it its 'go' (Seat._go, in its
+# own _up), and the act's own service is gone once this shows; but where that service died before its start began, the
+# first start after the intent is a person's, whose own live process may still give it its 'go'.
 CUT_SHORT_STARTING = ('{seat}: its fresh start was cut short; a start of it is recorded but not yet given its go, '
-                      'so its new program may be starting; check its state before anything is started')
+                      'so its new program may be starting; check its state before it is started again')
 CUT_SHORT_NEW_DOWN = ('{seat}: its fresh start was cut short; a later start of it is not running; check its state '
                       'before it is started again')
 AUTOMATIC_OUTCOME_UNKNOWN = 'automatic transition outcome unknown'

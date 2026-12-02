@@ -12,6 +12,8 @@ import pytest
 from quarterdeck import handoff_refresh
 from quarterdeck.harness import after_turn, claude, codex
 from tests.unit.test_claude_background_ordinary import AT, ended, prompt, row
+from tests.unit.test_claude_background_ordinary import (call as background_call, notice as background_notice,
+                                                      result as background_result)
 from tests.unit.test_claude_monitor_notice import carried, event, flat, monitor_started, replied
 
 HANDOFF, REPORT = AT + timedelta(seconds=3), AT + timedelta(seconds=4)
@@ -52,6 +54,23 @@ def test_claude_the_closing_turn_counts(tmp_path):
     assert claude.state(path).last_input_at == AT + timedelta(seconds=2)
     assert counts('claude', path)
 
+
+
+# The inbox watch as the desk and every office seat arm theirs: a background command, armed after the report, in the
+# closing turn; its handle returned, and still waiting when the turn ends.
+WATCH = dict(command='qd inbox --watch', run_in_background=True)
+BACKGROUND_TURN = [prompt(2), reply(3.5), background_call(4.3, arguments=WATCH), background_result(4.4), reply(4.6),
+                   ended(5)]
+
+
+def test_claude_a_watch_armed_as_a_background_command_after_the_report_leaves_the_handoff_fresh(tmp_path):
+    assert counts('claude', write(tmp_path, BACKGROUND_TURN))
+
+
+@pytest.mark.parametrize('carrier', ['attachment', 'user', 'enqueue'])
+def test_claude_that_background_watch_waking_after_the_turn_is_later_work(tmp_path, carrier):
+    """When it wakes (its task's notice, by any carrier) the handoff no longer counts, as for a Monitor callback."""
+    assert not counts('claude', write(tmp_path, BACKGROUND_TURN + [background_notice(carrier, 6)]))
 
 CLAUDE_AFTER = {
     # the reader's own turns already show these
