@@ -1197,7 +1197,10 @@ class Seat:
         if self.harness.home_variable is None and self._shared_state_contended():
             return Join(None, f"ambiguous: another {self.harness.name} seat is up without a record of its own")  # law: one-record
         try:
-            found = self.harness.join(self.home, launched.when, tuple(Path(p) for p in launched.records_before))
+            # The same Path exclusions, hashed: each adapter join asks only whether a candidate is among them, and a
+            # long history made that a scan of the whole tuple for every candidate.
+            excluded = frozenset(Path(p) for p in launched.records_before)
+            found = self.harness.join(self.home, launched.when, excluded)
         except OSError as error:
             return Join(None, f"record unreadable: {error}; inspect with qd watch {self.name}")
         if found.record is not None and publish:
