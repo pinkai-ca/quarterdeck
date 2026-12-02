@@ -400,8 +400,9 @@ def explicit_pool(seat, pool: str) -> str | None:
 
 @contextmanager
 def section(service, seat, kind: str, *, resume, selected_pool=None, automatic=False):
-    from . import resting_failover
+    from . import program_holds, resting_failover
     with (resting_failover.reading_pass(), selecting_pool(seat, selected_pool),
+          program_holds.explicit_act(seat, explicit=kind in ('relaunch', 'select')),
           _section(service, seat, kind, resume=resume, automatic=automatic)):
         yield
 

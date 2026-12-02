@@ -782,7 +782,11 @@ class Seat:
     def failover_to(self, pool: str, *, ready=None, key_rule: bool = False) -> str | None:
         """Preserve the source before selecting another program or paying pool. ``key_rule``: an automatic move, whose
         key must still be admitted by the key rule when the destination is about to be committed."""
+        from . import program_holds
+
         with self._lifecycle(automatic=ready is not None, resting_clear=True):
+            if not program_holds.policy(self).permits(self, pool):
+                return None  # a set or lift ordered against the lifecycle claim may change the choice
             if ready is not None:
                 if not ready():
                     return None

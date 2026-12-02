@@ -1,6 +1,7 @@
 """Timed runtime policy for automatic changes of a seat's program."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -18,6 +19,7 @@ MAX_RECORD = 4096
 AUTHORITY = 'only an ordinary terminal, the desk or a systems seat may set or lift a program hold'
 EXPIRY = 'program hold expiry must be a future ISO time with an offset'
 REASON = f'program hold reason must be one nonblank line of at most {MAX_REASON} UTF-8 bytes'
+_EXPLICIT = ContextVar('program_hold_explicit_act', default=None)
 UNREADABLE = 'program hold unreadable; it is moved to no other program until the hold is set again or lifted'
 
 
@@ -32,6 +34,40 @@ class Hold:
 
     def time(self):
         return self.until.astimezone().strftime('%m-%d %H:%M')
+
+
+@dataclass(frozen=True)
+class Policy:
+    hold: Hold
+    source: str | None = None
+
+    def permits(self, seat, pool):
+        return not self.hold.restricts or allowed(seat, pool, self.source)
+
+
+@contextmanager
+def explicit_act(seat, *, explicit=True):
+    if not explicit:
+        yield
+        return
+    token = _EXPLICIT.set(seat)
+    try:
+        yield
+    finally:
+        _EXPLICIT.reset(token)
+
+
+def explicit_for(seat):
+    # The CLI scopes its own up, restart, fresh and pool selection as explicit lifecycle acts.
+    return _EXPLICIT.get() is seat or lifecycle.explicit_wait() > 0
+
+
+def policy(seat, *, now=None):
+    runtime = getattr(getattr(seat, 'ship', None), 'runtime', None)
+    if runtime is None or explicit_for(seat):
+        return Policy(Hold('absent'))
+    hold = read(runtime, seat.name, now=now)
+    return Policy(hold, proved_source(seat) if hold.restricts else None)
 
 
 @contextmanager

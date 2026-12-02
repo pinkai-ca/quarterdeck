@@ -1,5 +1,6 @@
 """Program holds with synthetic launch, allowance and service evidence."""
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace
@@ -8,11 +9,12 @@ import time
 import pytest
 
 from quarterdeck import caller_seat, cli, lifecycle, output, post, presentation, program_holds, servicectl
-from quarterdeck import status_snapshot, watch
+from quarterdeck import quota, resting_failover, status_snapshot, watch
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
 
-from .test_cross_program_failover import running  # noqa: F401
+from .test_cross_program_failover import running, usage  # noqa: F401
+from .test_resting_failover import world, unprove  # noqa: F401
 
 
 REASON = '  private synthetic program hold reason 702  '
@@ -214,3 +216,102 @@ def test_damaged_word_and_unproved_source(service):
     assert command(service, data) == f'worker: program hold set until {when}; current program unproved'
     assert list(program_holds.details(service.ship, service.seat)) == [
         f'worker: program hold until {when}. Reason: {REASON}']
+
+
+def test_wall_keeps_current_program_until_expiry_and_then_moves_with_notice(running, monkeypatch):
+    r = running
+    clock = [datetime.now(timezone.utc)]
+    until = clock[0] + timedelta(minutes=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz) if tz else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(program_holds, 'datetime', Clock)
+    command(r.svc, args(until=until.isoformat()))
+    assert r.seat._off_wall_destination() is None
+    r.svc.failover()
+    assert not r.launches and r.seat.launched().pool == 'first'
+    clock[0] = until
+    assert r.seat._off_wall_destination()[0] == 'second'
+    r.svc.failover()
+    assert len(r.launches) == 1 and r.seat.launched().pool == 'second'
+    assert any('moved to pool second from first at its wall' in message.body
+               for message in r.svc.store.for_seat('worker'))
+
+
+@pytest.mark.parametrize('damaged', [False, True])
+def test_explicit_move_sets_the_program_and_earlier_same_program_recovers(running, damaged):
+    r = running
+    command(r.svc, args())
+    if damaged:
+        record(r.svc.runtime).write_text('{}')
+    r.svc.select(r.seat, 'third')  # the explicit pool choice bypasses the hold
+    assert r.seat.launched().harness == 'claude'
+    usage(r.svc, 'third', 1.0)
+    usage(r.svc, 'second', 1.0)
+    usage(r.svc, 'first', 0.0)
+    r.svc.failover()
+    assert r.seat.launched().pool == 'third' and len(r.launches) == 1
+    usage(r.svc, 'second', 0.0)
+    if not damaged:
+        assert watch.limit_state(r.seat.ship, [r.seat])[2][0] == (
+            'worker: next eligible pool is second on Claude Code')
+    assert r.seat._off_wall_destination()[0] == 'second'
+    r.svc.failover()
+    assert r.seat.launched().pool == 'second' and len(r.launches) == 2
+
+
+def test_wall_rechecks_under_move_claim(running, monkeypatch):
+    r = running
+    claim = r.seat._lifecycle
+
+    @contextmanager
+    def with_new_hold(**kwargs):
+        command(r.svc, args())
+        with claim(**kwargs):
+            yield
+
+    monkeypatch.setattr(r.seat, '_lifecycle', with_new_hold)
+    r.svc.failover()
+    assert program_holds.read(r.svc.runtime, 'worker').restricts
+    assert r.seat.launched().pool == 'first' and not r.launches
+
+
+def test_key_admission_still_requires_every_subscription_spent(world, monkeypatch):
+    w = world
+    command(w.svc, args())
+    monkeypatch.setattr(quota, 'by_key', lambda pool: pool is w.ship.pools['third'])
+    monkeypatch.setattr(quota.keyfile, 'usable', lambda _: True)
+    monkeypatch.setattr(quota, 'proved_spent', lambda book, name, *args, **kw: name != 'rest')
+    chosen, waits = quota.destination(w.svc.ledger, w.seat, lambda name: name == 'third')
+    assert chosen is None and waits == 'its key waits until rest is proved spent'
+    monkeypatch.setattr(quota, 'proved_spent', lambda *args, **kw: True)
+    assert quota.destination(w.svc.ledger, w.seat, lambda name: name == 'third') == ('third', None)
+
+
+@pytest.mark.parametrize('fresh', [False, True])
+def test_resting_trial_same_program_at_hold(world, monkeypatch, fresh):
+    w = world
+    command(w.svc, args(until=(w.clock.wall + timedelta(hours=2)).isoformat()))
+    w.remember('rest', w.window())
+    w.expired()
+    if fresh:
+        unprove(w, monkeypatch, 'unidentified')
+    w.svc.failover()
+    launch = w.seat.launched()
+    assert launch.pool == 'rest'
+    assert (launch.resume is None) is fresh
+    assert len(w.live.launches) == 1
+
+
+def test_resting_candidate_iterator_observes_a_new_hold(running, monkeypatch):
+    r = running
+    called = []
+    monkeypatch.setattr(resting_failover, 'candidate', lambda *args: called.append(args))
+    launch = r.seat.launched()
+    command(r.svc, args())
+    # The ordered choices were captured just before the hold took effect.
+    r.svc._try_resting_failover(r.seat, ['second', 'third'], None, 'first')
+    assert not called and not r.launches and r.seat.launched() == launch

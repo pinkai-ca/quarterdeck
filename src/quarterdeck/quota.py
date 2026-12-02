@@ -10,7 +10,7 @@ import math
 import sqlite3
 import time
 
-from . import keyfile
+from . import keyfile, program_holds
 from .harness import claude_sign_in
 from .harness.limits import Wall, Usage
 from .provenance import UNKNOWN
@@ -90,12 +90,14 @@ def key_wait(book, seat, *, running: bool = True, now: datetime | None = None) -
     return None
 
 
-def destination(book, seat, is_open, *, now: datetime | None = None) -> tuple[str | None, str | None]:
+def destination(book, seat, is_open, *, now: datetime | None = None,
+                program=None) -> tuple[str | None, str | None]:
     """The pool an automatic move at a limit takes, and why a key it names waits; the one decision every automatic
     route reads (the move at a limit, the resting move's admission, the status's preview). ``is_open(name)`` is the
     route's own room reading. Every subscription and other pool comes first, in candidate order; a key only when
     ``key_wait`` finds every named subscription proved spent, and then only one that is itself open."""
-    ordered = candidate_pools(seat)
+    program = program if program is not None else program_holds.policy(seat, now=now)
+    ordered = [name for name in candidate_pools(seat) if program.permits(seat, name)]
     keys = [name for name in ordered if by_key(_declared(seat, name))]
     for name in ordered:
         if name not in keys and is_open(name):

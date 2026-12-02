@@ -965,11 +965,10 @@ def limit_state(ship: Ship, selected: list[Seat | UnresolvedSeat], *, show_moves
                         continue
                 except ShipError:
                     continue  # a seat whose own record is refused: its own line names it
-                hold = program_holds.read(ship.runtime, seat.name)
-                source = program_holds.proved_source(seat) if hold.restricts else None
+                program = program_holds.policy(seat)
+                hold, source = program.hold, program.source
                 chosen, waits = quota.destination(
-                    book, seat, lambda pool: (not hold.restricts or program_holds.allowed(seat, pool, source))
-                    and quota.cached_open(ship, book, pool, seat))
+                    book, seat, lambda pool: quota.cached_open(ship, book, pool, seat), program=program)
                 if chosen is None and hold.state == 'active' and source is not None:
                     held.append(program_holds.wall_label(seat.name, hold, source))
                 elif chosen is None:

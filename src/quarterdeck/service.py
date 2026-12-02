@@ -3117,10 +3117,12 @@ class Service:
                                       target=target)
 
     def _move_at_break(self, seat, pool, *, returning=False, unproved=None):
-        from . import fresh_handoff, keyfile, relaunch_intent
+        from . import fresh_handoff, keyfile, program_holds, relaunch_intent
         from .harness import resume_target
 
         source = seat.pool.name
+        if not program_holds.policy(seat).permits(seat, pool):
+            return
         if not returning and quota.by_key(seat.ship.pools.get(pool)):
             # Read again at the move, from the readings the decision left: a subscription that has room, or is no
             # longer proved spent, since the decision keeps the seat off its key, which waits for the next pass.
@@ -3181,10 +3183,13 @@ class Service:
         reservation. A same-route conversation resumes. A crew conversation that cannot be proved starts new on
         the same reservation, carrying its open work; a person's conversation holds for their choice.
         """
+        from . import program_holds
+
         def first_candidate():
             now = post.now()
-            return next((choice for name in ordered
-                         if (choice := resting_failover.candidate(self, seat, name, now)) is not None), None)
+            program = program_holds.policy(seat, now=now)
+            return next((choice for name in ordered if program.permits(seat, name)
+                         and (choice := resting_failover.candidate(self, seat, name, now)) is not None), None)
 
         choice = first_candidate()
         if choice is None:
