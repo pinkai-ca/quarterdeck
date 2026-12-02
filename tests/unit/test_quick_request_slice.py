@@ -38,16 +38,16 @@ def publish(owner, name, kind, arrival):
     return path
 
 
-def test_only_submit_and_resend_run_between_duties(owner, quick_clock):
-    kinds = ['relaunch', 'submit', 'select', 'control', 'resend', 'stop', 'press', 'type',
+def test_only_submit_resend_and_refresh_run_between_duties(owner, quick_clock):
+    kinds = ['relaunch', 'submit', 'select', 'control', 'resend', 'stop', 'press', 'type', 'refresh',
              'rebrief', 'fresh-ready']
     paths = [publish(owner, f'example-{i}', kind, i + 1) for i, kind in enumerate(kinds)]
     owner.drain_requests()
-    assert [row['kind'] for row in owner.calls] == ['submit', 'resend']
+    assert [row['kind'] for row in owner.calls] == ['submit', 'resend', 'refresh']
     assert all(path.exists() == (kind not in request_queue.QUICK_KINDS) for path, kind in zip(paths, kinds))
     owner.requests()
     assert len(owner.calls) == len(kinds)
-    assert [row['kind'] for row in owner.calls[2:]] == [kind for kind in kinds if kind not in request_queue.QUICK_KINDS]
+    assert [row['kind'] for row in owner.calls[3:]] == [kind for kind in kinds if kind not in request_queue.QUICK_KINDS]
 
 
 def test_arrival_order_is_not_the_filename_order(owner, quick_clock):

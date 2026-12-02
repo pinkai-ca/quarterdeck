@@ -23,7 +23,9 @@ SEAT_KINDS = frozenset({'relaunch', 'control', 'select', 'stop', 'submit', 'pres
 # A refresh is never applied after its 8 s and its row offers no cancel: no command cancels it, by any way.
 UNCANCELLABLE = frozenset({'refresh'})
 SUPERSEDING_KINDS = frozenset({'relaunch', 'select'})
-QUICK_KINDS = frozenset({'submit', 'resend'})
+# Taken between duties as well as by the full step. A refresh is among them: it is refused unless taken within its
+# window (handoff_refresh.WAIT_SECONDS), and the full step comes round only once a pass.
+QUICK_KINDS = frozenset({'submit', 'resend', 'refresh'})
 NOTICE_RECEIPTS = 'request-notices.json'  # canonical trusted file; service alone writes it
 RESTART_SETTLEMENT = 'settled without applying: the service that claimed it restarted'
 CANCEL_ID = re.compile(r'[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*')
@@ -831,6 +833,34 @@ def supersede(runtime, path, data):
         terminal(old, item, f'{data["seat"]}: {kind} request {old.stem} superseded by '
                  f'{winner.stem}; never applied by this request')
     return path == winner
+
+
+def earlier_waiting(runtime, path, data):
+    """Whether a request for the same seat, filed before this one in arrival order (arrival_paths' own), still waits
+    unsettled. The quick lane then leaves this one to the full step, which keeps their order. A request that cannot be
+    read, or whose time cannot be, counts as earlier: it may be."""
+    try:
+        mine = (datetime.fromisoformat(created(path, metadata(path))), path.stat().st_mtime_ns, path.name)
+    except (OSError, ValueError, TypeError, ShipError):
+        return True
+    for other in (runtime / 'requests').glob('*.json'):
+        if other == path:
+            continue
+        try:
+            item = load(other)
+            if not isinstance(item, dict) or item.get('seat') != data.get('seat'):
+                continue
+            meta = metadata(other)
+            if 'terminal' in meta:
+                continue
+            theirs = (datetime.fromisoformat(created(other, meta)), other.stat().st_mtime_ns, other.name)
+        except FileNotFoundError:
+            continue  # settled meanwhile
+        except (OSError, ValueError, TypeError, ShipError):
+            return True
+        if theirs < mine:
+            return True
+    return False
 
 
 def enqueue(runtime, kind, data, *, name=None):

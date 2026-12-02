@@ -474,7 +474,9 @@ class Service:
 
         Like filing, the budget is cooperative: a file inspection or one quick
         request finishes before yielding, within its existing door/lock bounds.
-        Lifecycle requests never run here; the full request step still owns them.
+        Lifecycle requests never run here, save a refresh: it is refused unless
+        taken within its few seconds, every check of its act made as in the full
+        step. It waits for that step while an earlier request for its seat waits.
         """
         from . import request_queue
         if self.quick_request_scan is None:
@@ -1574,6 +1576,9 @@ class Service:
                     data = request_queue.load(path)
                     if kinds is not None and data.get('kind') not in kinds:
                         continue
+                    if (kinds is not None and data.get('kind') == 'refresh'
+                            and request_queue.earlier_waiting(self.runtime, path, data)):
+                        continue  # the full step keeps this seat's requests in their arrival order
                     try:
                         continuation = request_queue.control_continuation(path, data, meta)
                     except (OSError, ValueError, TypeError, ShipError):
