@@ -139,7 +139,7 @@ def post_generation(runtime):
         return None
 
 
-def publish(ship, reading, *, wall, monotonic, framework, stamp, post_observation=None):
+def publish(ship, reading, *, wall, monotonic, framework, stamp, post_observation=None, observed=None):
     from . import presentation
     value = output.value(reading)
     beat = servicectl.read_heartbeat(ship.runtime)
@@ -152,6 +152,8 @@ def publish(ship, reading, *, wall, monotonic, framework, stamp, post_observatio
     envelope = dict(format=1, wall=wall, monotonic=monotonic, pid=os.getpid(), process_start=start,
                     ship=stamp, framework=framework)
     _write(ship.runtime, NAME, dict(envelope, reading=value))
+    if observed is not None:
+        observed.whole = value
     try:
         titles, coverage, clock = _title_proof(ship, value, post_observation, envelope)
         public = _projection(value, wall, titles, coverage)

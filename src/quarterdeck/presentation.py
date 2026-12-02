@@ -311,29 +311,30 @@ def _render_fleet(document, fleet, *, lead=None, notes=()):
     return headlines.render(document, lead=lead, notes=notes, extra=fleet_groups(fleet))
 
 
-def publish(ship, tmux, framework, store, attempts, keep: list | None = None, *, line_only=False) -> bool:
+def publish(ship, tmux, framework, store, attempts, keep: list | None = None, *, line_only=False, observed=None) -> bool:
     """A failed/refused collection cannot leave its prior healthy rendering available. ``keep``, a list, receives
     the full collection a post refresh reuses, when one was published."""
-    written, collection = publish_collected(ship, tmux, framework, store, attempts, line_only=line_only)
+    written, collection = publish_collected(ship, tmux, framework, store, attempts, line_only=line_only, observed=observed)
     if keep is not None and written is True and collection is not None:
         keep.append(collection)
     return written is True
 
 
-def publish_collected(ship, tmux, framework, store, attempts, *, kept=None, door_seats=frozenset(), line_only=False):
+def publish_collected(ship, tmux, framework, store, attempts, *, kept=None, door_seats=frozenset(), line_only=False,
+                      observed=None):
     """As publish. Without ``kept``, a full collection: returns (written, the collection a post refresh reuses).
     With ``kept``, a post refresh over it (watch.refresh_post); (None, kept) when it declines and a full collection
-    is owed, which leaves the rendering as it was."""
+    is owed, which leaves the rendering as it was. An optional service timing sample receives the published content."""
     written = False
     try:
-        written, collection = _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only)
+        written, collection = _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only, observed)
         return written, collection
     finally:
         if written is False:
             (ship.runtime / NAME).unlink(missing_ok=True)
 
 
-def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only):
+def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only, observed):
     """Only the service writes this rendering, dating collection and publication separately."""
     from . import post, record_owner, ship as shipmod, status_snapshot, watch
     from .harness import reading_scope
@@ -384,7 +385,9 @@ def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only
     os.replace(temporary, path)
     if whole_reading is not None:
         status_snapshot.publish(current, whole_reading, wall=wall, monotonic=monotonic,
-                                framework=framework, stamp=stamp, post_observation=post_observation)
+                                framework=framework, stamp=stamp, post_observation=post_observation, observed=observed)
+    if observed is not None:
+        observed.line = line
     return True, collection
 
 

@@ -523,7 +523,8 @@ def test_a_declined_post_refresh_collects_in_full(scheduled, monkeypatch):
     monkeypatch.setattr(servicemod.presentation, 'publish_collected',
                         lambda *args, **kwargs: calls.append('post') or (None, kwargs['kept']))
     monkeypatch.setattr(servicemod.presentation, 'publish',
-                        lambda *args, line_only: calls.append(('full', line_only)) or args[5].append('a new collection')
+                        lambda *args, line_only, observed: calls.append(('full', line_only))
+                        or args[5].append('a new collection')
                         or True)
     service.status_kept, service.status_request = 'a kept collection', ('post', frozenset())
     assert service.publish_status() is True

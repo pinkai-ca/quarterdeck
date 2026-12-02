@@ -187,6 +187,7 @@ class Service:
         self.status_kept = None  # the last full collection, which a post refresh reuses (watch.Collection)
         self.status_request = ('full', frozenset())  # what publish_status is asked for: full, or post with door seats
         self.status_done = None  # what publish_status did: 'full' or 'post'
+        self.status_sample = None  # measurement for the current scheduled request
         from .structure_outcome import Passes
         self.structure_passes = Passes()
         self.earlier_installer: tuple[int, str] | None = None  # an earlier-code installer that started this service
@@ -569,25 +570,39 @@ class Service:
                                    else ((), files))
             last = getattr(self, 'status_inputs', None)
             # (A post refresh with no kept collection collects in full: publish_status falls back.)
-            forced = (whole_owed or reversed_clock or files is None or last is None
-                      or now >= getattr(self, 'status_refresh', 0.0))
+            periodic_due = now >= getattr(self, 'status_refresh', 0.0)
+            forced = whole_owed or reversed_clock or files is None or last is None or periodic_due
             other_due = last is not None and other_now != last[1] and now >= getattr(self, 'status_full_after', 0.0)
             post_changed = last is not None and (post_now != last[0] or accounting != last[2])
             if forced or other_due:
                 request = ('full', frozenset())
+                trigger = next(reason for applies, reason in (
+                    (profile is not None, service_timing.StatusTrigger.PROFILE),
+                    (last is None, service_timing.StatusTrigger.FIRST),
+                    (reversed_clock, service_timing.StatusTrigger.REVERSED),
+                    (files is None, service_timing.StatusTrigger.UNREADABLE),
+                    (whole_owed, service_timing.StatusTrigger.WHOLE),
+                    (periodic_due, service_timing.StatusTrigger.PERIODIC),
+                    (other_due, service_timing.StatusTrigger.METADATA),
+                ) if applies)
+                mode = service_timing.StatusMode.FULL
             elif post_changed:
                 request = ('post', service_status.door_seats(self.ship, last[0], post_now))
+                trigger = service_timing.StatusTrigger.POST
+                mode = service_timing.StatusMode.POST
             else:
                 return
             self.heartbeat()
             self.status_request, self.status_done = request, None
             self.status_line_only = line_only
-            with self.timings().measure('status' if request[0] == 'full' else 'status_post'):
+            sample = self.status_sample = service_timing.StatusSample(trigger, mode)
+            with self.timings().measure('status' if request[0] == 'full' else 'status_post', status=sample):
                 if profile is not None and request[0] == 'full':
                     from . import status_profile
                     published = status_profile.run(self, profile, self.publish_status)
                 else:
                     published = self.publish_status()
+                sample.failed = published is False
             if published is False:
                 return
             # Remember the observation BEFORE collection: a change during it remains owed. No read or failed
@@ -603,6 +618,7 @@ class Service:
         except Exception as error:
             self.log('error', step='publish_status', error=repr(error), trace=traceback.format_exc())
         finally:
+            self.status_sample = None
             # A collection can cost more than an interval. Starting the deadline
             # here prevents the next duty/resting loop from being already overdue.
             self.next_status = time.monotonic() + STATUS_INTERVAL
@@ -617,6 +633,7 @@ class Service:
         self.status_line_only = False
         self.status_request = ('full', frozenset())  # a request is used once; a direct call collects in full
         kept = getattr(self, 'status_kept', None)
+        sample = getattr(self, 'status_sample', None)
         if getattr(self, 'status_readings', None) is None:
             from .watch import HeldReadings
             self.status_readings = HeldReadings()
@@ -625,13 +642,16 @@ class Service:
         with held_readings(self.status_readings), pending_delivery.journal_reading(self.journal_reader):
             if mode == 'post' and kept is not None:
                 written, _ = presentation.publish_collected(self.ship, self.tmux, self.status_framework, self.store,
-                                                            self.attempts, kept=kept, door_seats=door_seats)
+                                                            self.attempts, kept=kept, door_seats=door_seats,
+                                                            observed=sample)
                 if written is not None:
                     self.status_done = 'post'
                     return written
+            if mode == 'post' and sample is not None:
+                sample.mode = (service_timing.StatusMode.NO_KEPT if kept is None else service_timing.StatusMode.DECLINED)
             keep = []
             written = presentation.publish(self.ship, self.tmux, self.status_framework, self.store, self.attempts,
-                                           keep, line_only=line_only)
+                                           keep, line_only=line_only, observed=sample)
             self.status_done = 'full'
             self.status_kept = keep[0] if keep else None
             return written

@@ -172,7 +172,7 @@ def test_next_service_status_shows_and_clears_a_changed_journal_alarm(tmp_path, 
     svc.store, svc.attempts = post.Store(runtime), post.Attempts(runtime)
     lines, pending_details = [], []
 
-    def publish(*args, line_only=False):
+    def publish(*args, line_only=False, observed=None):
         with post.reading_pass():
             held = pending.held(seat, None)
             facts = watch.Facts('ok', 0, 0, 0, pending=[held[0]] if held else [])

@@ -142,7 +142,21 @@ Malformed outcome evidence appears as one unknown reading for its program. The n
 
 Ship sessions retain 50,000 scrollback lines. Framework behavior is configured only through a declared ship-file field when needed; presentation caches and operational observations are never configuration.
 
-The service log adds at most one `service-timing` summary per minute, after a duty or rest returns. It gives completed measurement counts, wall/CPU totals and maxima for every pass step, the between-duty `drain_drops`, `drain_accounting` and `drain_requests` calls, status collections, passes and sleep. Step names come from the code's methods and new names are carried automatically without a separate list edit. A carried name must be a Python identifier naming a Service method or one of the fixed pass, sleep, status, status_post, status_checks and drain labels; anything else is counted under `other` without retaining its name. The status count and cost cover actual full collection calls, including failed or refused calls, and status_post counts post refreshes apart; cheap scheduling checks have a separate numeric `status_checks` count and do not enter the collection timing. Pass time includes its duties, so those figures are not additive. A long duty belongs to the window in which it returns; summaries are observations, never scheduling or delivery evidence. The summary carries only numbers and duty names supplied by code, never runtime identities.
+The service log adds at most one `service-timing` summary per minute, after a duty or rest returns. It gives completed measurement counts, wall/CPU totals and maxima for every pass step, the between-duty `drain_drops`, `drain_accounting` and `drain_requests` calls, status collections, passes and sleep. Step names come from the code's methods and new names are carried automatically without a separate list edit. A carried name must be a Python identifier naming a Service method or one of the fixed pass, sleep, status, status_post, status_checks and drain labels. Other names are counted under `other` without retaining the name. The `status` duty covers requests for a full collection. The `status_post` duty covers requests for a post refresh, including fallbacks to a full collection. Both include failed requests. The separate `status_checks` count covers cheap scheduling checks. Pass time includes its duties, and a long duty belongs to the window in which it returns. Summaries carry only numbers under labels supplied by code.
+
+When a request runs, the same summary adds its `calls`, `wall` and `cpu` to `status_requests[trigger][mode][outcome]`. For a full request, the first applicable trigger wins in this order.
+
+1. `profile`
+2. `first_collection` (there is no previous successful input observation)
+3. `clock_reversal`
+4. `unreadable_hints`
+5. `line_to_whole`
+6. `periodic_deadline`
+7. `metadata_change` (the guard has elapsed)
+
+A post request uses `post_or_accounting_change`. The mode is `full`, `post`, `fallback_no_kept` or `fallback_declined`. A false result or exception yields `failed`, and successful requests yield `ok`. The counts and durations across these rows sum to the existing `status` and `status_post` totals.
+
+Each row also gives `line_compared`, `line_equal`, `whole_compared` and `whole_equal`. The first successful publication of each kind provides its baseline. Later publications compare against the previous successful publication of that kind, including across trigger rows and summary windows. The line comparison uses the rendered text. The whole comparison uses the ordinary JSON reading with its observation times, outside its publication envelope. A line-only refresh or a refused whole publication leaves the whole baseline in place. Only the comparison counts reach the log.
 
 ### JSON status served by the service
 

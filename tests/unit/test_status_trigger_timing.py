@@ -1,0 +1,293 @@
+"""Status timings use the existing scheduling and publication paths."""
+
+from collections import Counter
+from dataclasses import replace
+from hashlib import sha256
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import post, presentation, service, service_status, service_timing, servicectl
+from quarterdeck import ship as shipmod
+from quarterdeck import status_profile, status_snapshot, watch
+
+
+SEAT = 'PRIVATE-SYNTHETIC-SEAT'
+MESSAGE = 'PRIVATE-SYNTHETIC-MESSAGE'
+FRAMEWORK = 'PRIVATE-SYNTHETIC-FRAMEWORK'
+POST_TRIGGER = 'post_or_accounting_change'
+OBSERVED_AT = '2026-01-01T10:00:00+00:00'
+
+
+@pytest.fixture
+def actor(tmp_path, monkeypatch):
+    (tmp_path / 'ship.toml').write_text('[ship]\ncode="checkout"\n[sessions.crew]\n')
+    ship = replace(shipmod.load(tmp_path), tended_by='synthetic-tender')
+    probes, logs = Counter(), []
+    state = SimpleNamespace(wall=0.0, cpu=0.0, attached=True, demanded=False, readable=True, post=1, other=1,
+                            line=SEAT, seen_at=OBSERVED_AT, reverse=False, refuse_whole=False,
+                            post_result='ok', full_result='ok', probes=probes, logs=logs)
+    clock = SimpleNamespace(monotonic=lambda: state.wall, process_time=lambda: state.cpu,
+                            time_ns=lambda: 1_770_000_000_000_000_000 + round(state.wall * 1e9),
+                            monotonic_ns=lambda: round(state.wall * 1e9))
+    monkeypatch.setattr(service, 'time', clock)
+    monkeypatch.setattr(service_timing, 'time', clock)
+    monkeypatch.setattr(presentation, 'time', clock)
+
+    def attachments(sessions):
+        probes['attachments'] += 1
+        return state.attached
+
+    svc = service.Service(ship, SimpleNamespace(clients_attached=attachments))
+    svc.status_framework = [FRAMEWORK]
+    svc.heartbeat = lambda: probes.update(['heartbeat'])
+    svc.log = lambda kind, **fields: logs.append((kind, fields))
+    state.service = svc
+    state.kept = object()
+
+    def inputs(ship):
+        probes['hints'] += 1
+        if state.readable:
+            return ((str(ship.runtime / 'post' / 'store'), state.post),
+                    (str(ship.runtime / 'requests'), state.other))
+        return None
+
+    def demand(ship):
+        probes['demand'] += 1
+        return state.demanded
+
+    def load(folder):
+        probes['ship'] += 1
+        return ship
+
+    def beat(runtime):
+        probes['beat_check'] += 1
+        return os.getpid(), 0
+
+    def store_observation(runtime):
+        probes['store_observation'] += 1
+
+    def collection(mode, result):
+        probes[mode] += 1
+        state.wall += .25
+        state.cpu += .125
+        if result == 'raise':
+            raise OSError(MESSAGE)
+        return watch.Facts('down' if result == 'refuse' else 'ok', 0, 0, 0, needs_human=[state.line])
+
+    def facts(ship, tmux, *, store, attempts, keep):
+        assert store is svc.store and attempts is svc.attempts
+        value = collection('full', state.full_result)
+        keep.append(state.kept)
+        return value
+
+    def refresh(kept, *, store, attempts, door_seats):
+        assert kept is state.kept and store is svc.store and attempts is svc.attempts
+        value = collection('post', state.post_result)
+        return None if state.post_result == 'decline' else value
+
+    def whole(ship, tmux, *, store, collected):
+        assert store is svc.store
+        probes['whole'] += 1
+        detail = {'subject': MESSAGE, 'observed_at': state.seen_at}
+        if state.reverse:
+            detail = dict(reversed(tuple(detail.items())))
+        value = dict.fromkeys(sorted(status_snapshot.TOP), [])
+        value.update(service='ok', programs_error=None, facts=collected, synthetic_detail=detail)
+        if state.refuse_whole:
+            del value['programs']
+        return value
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail('timing must reuse the existing in-memory publication and store observation')
+
+    monkeypatch.setattr(service_status, 'inputs', inputs)
+    monkeypatch.setattr(status_snapshot, 'requested', demand)
+    monkeypatch.setattr(status_snapshot, '_read', unexpected_read)
+    monkeypatch.setattr(shipmod, 'load', load)
+    monkeypatch.setattr(servicectl, 'read_heartbeat', beat)
+    monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
+    monkeypatch.setattr(presentation, 'process_start', lambda pid: '1')
+    monkeypatch.setattr(post, 'store_observation', store_observation)
+    monkeypatch.setattr(post.Store, '_load_current', unexpected_read)
+    monkeypatch.setattr(watch, 'facts', facts)
+    monkeypatch.setattr(watch, 'refresh_post', refresh)
+    monkeypatch.setattr(watch, 'status_reading', whole)
+    try:
+        yield state
+    finally:
+        svc.ledger.close()
+
+
+def check(actor, when):
+    actor.wall = when
+    actor.service.status_due()
+
+
+def summary(actor):
+    timing = actor.service.timings()
+    actor.wall = max(actor.wall, timing.since + 60.0)
+    timing.publish(actor.service.log)
+    event, row = actor.logs[-1]
+    assert event == 'service-timing'
+    assert set(row) == {'seconds', 'passes', 'status_checks', 'duties', 'status_requests'}
+    return row
+
+
+def counts(*, steps=1, calls=1, line=0, same_line=0, whole=0, same_whole=0):
+    return dict(calls=calls, wall=steps * .25, cpu=steps * .125,
+                line_compared=line, line_equal=same_line, whole_compared=whole, whole_equal=same_whole)
+
+
+def unchanged(*, whole=1, calls=1):
+    return counts(steps=calls, calls=calls, line=calls, same_line=calls, whole=whole, same_whole=whole)
+
+
+def test_trigger_rows_follow_precedence_and_only_due_checks_read(actor, monkeypatch):
+    svc = actor.service
+    # First input observation wins over a reversed clock and unreadable hints.
+    svc.status_checked, actor.readable = 11.0, False
+    check(actor, 10)
+    assert svc.next_status == pytest.approx(10.95)
+    assert svc.status_refresh == 40.25
+    check(actor, 10.5)  # guard: no read at all
+    assert actor.probes['hints'] == 1
+    check(actor, 9)  # reversal wins over unreadable hints
+    svc.status_last_line_only = True
+    check(actor, 10)  # unreadable hints win over the switch to whole
+
+    svc.status_last_line_only = True
+    actor.attached, actor.demanded, actor.readable = False, True, True
+    check(actor, 41)  # the line-to-whole switch wins over the periodic deadline and changed hints
+    actor.attached = True
+    actor.post, actor.other = 2, 2
+    check(actor, 72)  # periodic deadline wins over both changed hints
+    actor.other = 3
+    check(actor, 73)  # metadata still inside the full guard
+    assert actor.probes['full'] == 5
+    actor.post = 3
+    check(actor, 77.25)  # guarded metadata wins over changed post
+    svc.accounting_health.committed()
+    check(actor, 79)  # accounting change by itself
+    actor.post = 4
+    check(actor, 80)  # post change by itself
+
+    profile = {'caller': SEAT, 'path': MESSAGE}
+    svc.status_profile = profile
+    svc.status_inputs = None  # model a profile before the first successful collection
+    svc.status_checked, svc.status_refresh = None, 0.0  # what the profile request sets
+    profiled = []
+
+    def run(call_svc, request, collect):
+        assert call_svc is svc and request is profile
+        profiled.append(request)
+        call_svc.status_profile = None
+        return collect()
+
+    monkeypatch.setattr(status_profile, 'run', run)
+    check(actor, 80.25)  # profile wins over first collection and the zeroed deadline
+    assert profiled == [profile]
+
+    logged = summary(actor)
+    assert logged['status_checks'] == 11
+    assert logged['status_requests'] == {
+        'first_collection': {'full': {'ok': counts()}},
+        'clock_reversal': {'full': {'ok': unchanged()}},
+        'unreadable_hints': {'full': {'ok': unchanged()}},
+        'line_to_whole': {'full': {'ok': unchanged()}},
+        'periodic_deadline': {'full': {'ok': unchanged()}},
+        'metadata_change': {'full': {'ok': unchanged()}},
+        'profile': {'full': {'ok': unchanged()}},
+        POST_TRIGGER: {'post': {'ok': unchanged(whole=0, calls=2)}},
+    }
+    assert actor.probes == dict(attachments=10, hints=10, heartbeat=9, demand=1, ship=7, full=7, whole=7,
+                                store_observation=7, beat_check=16, post=2)
+    assert logged['duties']['status']['calls'] == 7
+    assert logged['duties']['status_post']['calls'] == 2
+    rows = [row for modes in logged['status_requests'].values() for outcomes in modes.values()
+            for row in outcomes.values()]
+    for key in ('calls', 'wall', 'cpu'):
+        assert sum(row[key] for row in rows) == sum(row[key] for row in logged['duties'].values())
+
+
+@pytest.mark.parametrize(('kept', 'post_result', 'full_result', 'mode', 'outcome', 'steps'), [
+    (False, 'ok', 'ok', 'fallback_no_kept', 'ok', 1),
+    (True, 'decline', 'ok', 'fallback_declined', 'ok', 2),
+    (True, 'decline', 'raise', 'fallback_declined', 'failed', 2),
+    (True, 'refuse', 'ok', 'post', 'failed', 1),
+    (True, 'raise', 'ok', 'post', 'failed', 1),
+])
+def test_actual_mode_and_failure_keep_the_legacy_requested_mode(actor, kept, post_result, full_result,
+                                                              mode, outcome, steps):
+    check(actor, 10)
+    svc = actor.service
+    if not kept:
+        svc.status_kept = None
+    actor.post_result, actor.full_result, actor.post = post_result, full_result, 2
+    check(actor, 11)
+    after = 11 + steps * .25
+    assert svc.next_status == pytest.approx(after + .7)
+    success = int(outcome == 'ok')
+    whole = success * int(mode != 'post')
+    assert svc.status_refresh == (after + 30 if whole else 40.25)
+    assert svc.status_inputs[0][0][1] == (2 if success else 1)
+    assert actor.probes['post'] == int(kept)
+    assert actor.probes['full'] == 1 + int(mode != 'post')
+    assert sum(event == 'error' for event, _ in actor.logs) == int('raise' in (post_result, full_result))
+
+    logged = summary(actor)
+    assert logged['status_requests'] == {
+        'first_collection': {'full': {'ok': counts()}},
+        POST_TRIGGER: {mode: {outcome: counts(steps=steps, line=success, same_line=success,
+                                            whole=whole, same_whole=whole)}},
+    }
+    assert logged['duties']['status']['calls'] == 1
+    assert logged['duties']['status_post']['calls'] == 1
+    assert logged['duties']['status_post']['wall'] == steps * .25
+
+
+def test_line_and_whole_baselines_are_independent_across_rows_and_windows(actor):
+    check(actor, 10)
+    runtime = actor.service.ship.runtime
+    snapshot = status_snapshot.path(runtime)
+    line = runtime / presentation.NAME
+    first_whole, first_line = json.loads(snapshot.read_text()), json.loads(line.read_text())
+    assert MESSAGE in json.dumps(first_whole) and SEAT in first_line['line']
+    assert summary(actor)['status_requests'] == {'first_collection': {'full': {'ok': counts()}}}
+
+    actor.reverse = True
+    check(actor, 70)  # equal content in a new envelope and with reordered object keys
+    second_whole, second_line = json.loads(snapshot.read_text()), json.loads(line.read_text())
+    assert first_whole['wall'] != second_whole['wall'] and first_line['written'] != second_line['written']
+    assert first_whole['reading'] == second_whole['reading']
+    actor.line, actor.post = 'PRIVATE-SYNTHETIC-NEW-LINE', 2
+    check(actor, 71)  # post observes only the changed line
+    assert json.loads(snapshot.read_text()) == second_whole
+    actor.other, actor.refuse_whole, actor.seen_at = 2, True, '2026-01-01T11:00:00+00:00'
+    check(actor, 76)  # a refused whole cannot replace the last whole baseline
+    assert not snapshot.exists()
+    actor.attached, actor.refuse_whole = False, False
+    check(actor, 106.25)  # a tended headless service publishes only its line
+    assert not snapshot.exists() and actor.service.status_last_line_only
+    hints = actor.probes['hints']
+    check(actor, 107.25)
+    assert actor.probes['hints'] == hints  # headless checks wait out the refresh without reading hints
+    actor.demanded, actor.seen_at, actor.line = True, OBSERVED_AT, SEAT
+    check(actor, 108)  # compare the new whole to the success at 70
+    assert snapshot.exists()
+    actor.seen_at = '2026-01-01T12:00:00+00:00'
+    check(actor, 139)  # an observed timestamp belongs to the reading
+
+    logged = summary(actor)
+    assert logged['status_requests'] == {
+        'periodic_deadline': {'full': {'ok': counts(steps=3, calls=3, line=3, same_line=3, whole=2, same_whole=1)}},
+        POST_TRIGGER: {'post': {'ok': counts(line=1)}},
+        'metadata_change': {'full': {'ok': unchanged(whole=0)}},
+        'line_to_whole': {'full': {'ok': counts(line=1, whole=1, same_whole=1)}},
+    }
+    raw = json.dumps(logged)
+    assert 'PRIVATE-SYNTHETIC' not in raw and str(runtime) not in raw
+    for value in (first_line['line'], first_whole['reading']):
+        assert sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() not in raw
