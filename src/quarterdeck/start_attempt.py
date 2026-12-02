@@ -3,8 +3,9 @@
 A start makes a private attempt, ``runtime/trusted/<seat>/attempts/<id>/`` (no jail sees the trusted folder), with an
 id no one can guess. Its window runs only a small gate (start_gate), which waits. The launch record is written whole,
 as today; then exactly ONE decision is made: ``decision`` is created by link(), which fails if the name exists, so the
-first word made, 'go' or 'cancel', can never be replaced. 'go' names that launch record by its digest, with the gate's
-exact pane, pid and start, the boot and the time. The gate becomes the program by exec, with the same pid, only on that
+first word made, 'go' or 'cancel', can never be replaced. 'go' names that launch record by its identity, the gate's
+exact pane, pid and start with the launch's time, which qd's own updates in place never change; with the boot, and
+the record's digest as evidence only. The gate becomes the program by exec, with the same pid, only on that
 exact 'go'. A start cut short before 'go' is settled by the next one, which links 'cancel': if 'cancel' wins, that
 attempt's program can never start.
 
@@ -13,9 +14,15 @@ sync that fails stops the start before 'go'. After a power cut, a missing or unr
 
 ``latest`` names the newest attempt (replaced, and synced, before its window opens): launched() reads it and that one
 attempt alone, never a scan. Every start settles every earlier attempt before it makes its own, so at most the
-newest can be undecided. A launch retired by proof first gets ``retired``, naming its digest, in its attempt.
+newest can be undecided. A launch retired by proof first gets ``retired``, naming its identity, in the attempt whose
+'go' names it; a 'go' whose record is not on file and whose own process has ended is retired by that same proof.
 
-Standard library only, apart from the trusted folder's name, so that the gate can import it.
+A module that reads launch.json itself, not through Seat.launched(), relies on three facts: before 'go' nothing runs
+beneath a gate's pid but the gate; a start begins only once the seat's earlier launch is retired; a cancelled gate
+exits. A new direct reader that would type, signal, start, stop, deliver, claim or count on a record goes through
+launched() instead.
+
+The gate (start_gate) imports nothing of this module or the framework; it reads the same files by itself.
 """
 from __future__ import annotations
 

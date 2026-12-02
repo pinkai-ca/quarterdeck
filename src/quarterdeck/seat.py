@@ -1241,6 +1241,7 @@ class Seat:
 
         seconds = 0 if automatic else lifecycle.WAIT_SECONDS if wait else lifecycle.explicit_wait()
         with lifecycle.claim(self.ship.runtime, self.name, wait=seconds):
+            # Rule: every _up runs under this claim, so a start undecided once it is held was cut short: settled here.
             self._settle_under_claim()
             if resting_clear:
                 resting_failover.require_clear(self)

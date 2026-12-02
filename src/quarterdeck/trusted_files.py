@@ -20,7 +20,7 @@ from pathlib import Path
 
 TRUSTED = 'trusted'
 
-LAUNCH = 'launch.json'
+LAUNCH = 'launch.json'  # a direct reader of it keeps to the facts in start_attempt's docstring
 LAUNCH_OPENINGS = 'launch-openings'
 PRICE = 'launch-price.json'
 POOL = 'pool'
