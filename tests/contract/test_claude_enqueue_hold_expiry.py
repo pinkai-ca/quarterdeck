@@ -395,7 +395,9 @@ def test_both_walks_stay_conservative_on_an_unproved_callback_turn(tmp_path, fau
         assert 'dequeued-bash-owner-unproved' in live.task_queue.causes and owners
     elif fault in ('no-launch', 'later-launch'):
         (rested,) = owners.values()
-        assert rested in live.task_queue.expiry_spans()  # proved by the record, then refused by its launch
+        proved = live.task_queue.ledger.consumption_span(rested)
+        assert proved is not None, 'its consumption is proved by the record'
+        assert proved in live.task_queue.expiry_spans()  # then refused by its launch
         assert state.queue_error == UNRESOLVED
     else:
         assert not owners and BASH_CALL not in live.background.tasks  # no turn opened: nothing registered live
