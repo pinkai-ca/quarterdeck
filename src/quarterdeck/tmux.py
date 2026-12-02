@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import itertools
 import os
+import re
 import secrets
 import shlex
 import stat
@@ -32,6 +33,9 @@ TERM_AFTER = 3.0  # then its own recorded server, identity proved again, is aske
 _SHORT_STOCK_STATUS_LEFT = ("3.0", "3.0a", "3.1", "3.1a", "3.1b", "3.1c")
 _BOUNDED_STATUS_LEFT = "[#{=7:session_name}] "
 _STATUS_LEFT_MARKER = "@qd-status-left"
+# show-options quotes the whole value. Both branches of the write stamp's conditional are empty.
+_STAMPED_STATUS_LEFT = re.compile(r'"#\{\?qd-status-left-[0-9]+-[0-9a-f]{16},,\}'
+                                  + re.escape(_BOUNDED_STATUS_LEFT) + '"')
 # Complete indexed output of `show-options -g status-format` for the upstream defaults.
 # Compare the whole array so extra, missing, empty and changed rows all count as custom.
 _STOCK_STATUS_ROWS = {
@@ -1121,11 +1125,13 @@ class Tmux:
         self._invoke("set-option", "-t", _session(session), "status-right-length", "32767")
         self._invoke("set-option", "-t", _session(session), "status-right", f"#({command})")
 
-    def session_label(self, session: str, owner: Path) -> None:
-        """Fit the stock label inside its existing budget in a session owned by this ship."""
+    def session_label(self, session: str, owner: Path) -> bool:
+        """Fit the stock label in an owned session. Return whether the local label changed."""
         target = self._invoke("display-message", "-p", "-t", _session(session), "#{session_id}").strip()
-        if not target or self._target_environment(target, "QD_SHIP") != str(owner):
-            return
+        if not target:
+            raise TmuxFormatError("tmux did not return a session id for the label")
+        if self._target_environment(target, "QD_SHIP", strict=True) != str(owner):
+            return False
 
         local = self._invoke(
             "show-options", "-qt", target, "status-left", ";",
@@ -1134,9 +1140,8 @@ class Tmux:
             "show-options", "-qt", target, "status-format",
         )
         options = dict(line.partition(" ")[::2] for line in local.splitlines())
-        bounded = f'"{_BOUNDED_STATUS_LEFT}"'
-        marked = options.get(_STATUS_LEFT_MARKER) == bounded
-        managed = marked and options.get("status-left") == bounded
+        marker = options.get(_STATUS_LEFT_MARKER, "")
+        managed = marker == options.get("status-left") and _STAMPED_STATUS_LEFT.fullmatch(marker) is not None
 
         stock = False
         if not any(name == "status-left-length" or name.startswith("status-format") for name in options):
@@ -1146,7 +1151,10 @@ class Tmux:
                 "show-options", "-g", "status-left-length", ";",
                 "show-options", "-g", "status-format",
             )
-            version, left, width, rows = inherited.split("\n", 3)
+            try:
+                version, left, width, rows = inherited.split("\n", 3)
+            except ValueError:
+                raise TmuxFormatError("tmux did not return the inherited label, width and rows") from None
             stock_left = "[#S] " if version in _SHORT_STOCK_STATUS_LEFT else "[#{session_name}] "
             stock = (left == f'status-left "{stock_left}"' and width == "status-left-length 10"
                      and sha256(rows.encode()).hexdigest() == _STOCK_STATUS_ROWS.get(version))
@@ -1154,16 +1162,24 @@ class Tmux:
         if managed and not stock:
             # Recheck the exact values in tmux's queue before unsetting. An edit during the
             # earlier reads must never be mistaken for the label Quarterdeck installed.
-            value = f"#{{l:{_BOUNDED_STATUS_LEFT}}}"
+            value = f"#{{l:{marker[1:-1]}}}"
             condition = f"#{{&&:#{{==:#{{status-left}},{value}}},#{{==:#{{{_STATUS_LEFT_MARKER}}},{value}}}}}"
             unset_label = shlex.join(["set-option", "-u", "-t", target, "status-left"])
             unset_marker = shlex.join(["set-option", "-u", "-t", target, _STATUS_LEFT_MARKER])
-            self._invoke("if-shell", "-F", "-t", target, condition, f"{unset_label} ; {unset_marker}")
-        elif "status-left" not in options and stock:
+            confirm = "display-message -p 'session label removed'"
+            result = self._invoke("if-shell", "-F", "-t", target, condition, f"{unset_label} ; {unset_marker} ; {confirm}")
+            return "session label removed" in result.splitlines()
+        if "status-left" not in options and stock:
+            # Record the write time and distinguish simultaneous writes even on a coarse clock.
+            stamp = f"{time.time_ns()}-{secrets.token_hex(8)}"
+            value = f"#{{?qd-status-left-{stamp},,}}{_BOUNDED_STATUS_LEFT}"
             try:
                 # -o aborts the command queue if a local label appeared after our read.
-                self._invoke("set-option", "-o", "-t", target, "status-left", _BOUNDED_STATUS_LEFT, ";",
-                             "set-option", "-t", target, _STATUS_LEFT_MARKER, _BOUNDED_STATUS_LEFT)
+                self._invoke("set-option", "-o", "-t", target, "status-left", value, ";",
+                             "set-option", "-t", target, _STATUS_LEFT_MARKER, value)
             except TmuxError as error:
                 if str(error) != "tmux set-option: already set: status-left":
                     raise
+                return False
+            return True
+        return False

@@ -33,7 +33,7 @@ from pathlib import Path
 from . import trusted_files
 from . import copy_state, durable, journal_generation, lock_holders, resources, route_cutover, servicectl
 from .ship import Ship, ShipError, fence
-from .tmux import Tmux, TmuxError, ship_sessions
+from .tmux import Tmux, TmuxError
 
 RECORD = copy_state.RECORD
 # Targets declare their own support. Never insert this into a historical target.
@@ -1107,7 +1107,8 @@ def _activate(ship: Ship, data: dict, fact: dict, tmux: Tmux | None) -> list[str
                                         at=datetime.now(timezone.utc).isoformat(timespec='seconds'))
             _save(ship.runtime, data)
             proofs.append('status-line update pending; installed code remains active; inspect qd doctor')
-    proofs += _reconcile_session_labels(ship, tmux)
+    if _reconcile_session_labels(ship, tmux) == _SESSION_LABEL_REFUSAL:
+        proofs.append(_SESSION_LABEL_REFUSAL)
     return proofs
 
 
@@ -1130,15 +1131,28 @@ def resolve_target(repo: Path, ref: str = 'HEAD') -> tuple[Path, str]:
     return repo, commit
 
 
-def _reconcile_session_labels(ship: Ship, tmux: Tmux | None) -> list[str]:
-    """A same-copy sync refreshes labels without reapplying the right-hand settings."""
-    if tmux is not None:
-        try:
-            for title in ship_sessions(tmux, ship):
-                tmux.session_label(title, ship.folder)
-        except TmuxError:
-            return ["session label update pending; retry qd sync"]
-    return []
+_SESSION_LABEL_REFUSAL = "session labels not updated (tmux refused); the next qd sync sets them"
+
+
+def _reconcile_session_labels(ship: Ship, tmux: Tmux | None) -> str | None:
+    if tmux is None:
+        return None
+    changed = False
+    try:
+        sessions = tmux.session_details({session.title for session in ship.sessions.values()})
+        for title in sessions or ():
+            if tmux.session_label(title, ship.folder):
+                changed = True
+    except (TmuxError, OSError):
+        return _SESSION_LABEL_REFUSAL
+    return "session labels updated" if changed else None
+
+
+def _same_copy_result(ship: Ship, tmux: Tmux | None, commit: str) -> str:
+    outcome = _reconcile_session_labels(ship, tmux)
+    if outcome is None:
+        return f"already runs {commit[:7]}; nothing to do"
+    return f"already runs {commit[:7]}; installed copy unchanged; {outcome}"
 
 
 def preflight_route_sync(ship: Ship, commit: str, *,
@@ -1298,8 +1312,7 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
             if problem := route_cutover.doctor(ship, selected.state):
                 raise ShipError(problem)
             return [*recovery_proofs, *dirty_notice(ship, selected.fact), *historical_notice(selected.fact),
-                    *_reconcile_session_labels(ship, tmux),
-                    f'already runs {commit[:7]}; nothing to do']
+                    _same_copy_result(ship, tmux, commit)]
         try:
             archive = archive if archive is not None else sync_archive(repo, commit)
         except (ShipError, tarfile.TarError) as error:
@@ -1340,8 +1353,7 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
             if (not force and old and old['commit'] == commit
                     and copy_state.usable(ship.runtime / 'venv', old) is None):
                 return [*recovered, *dirty_notice(ship, old), *historical_notice(old),
-                        *_reconcile_session_labels(ship, tmux),
-                        f'already runs {commit[:7]}; nothing to do']
+                        _same_copy_result(ship, tmux, commit)]
             fact = dict(commit=commit, ref=ref, at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
                         instance=uuid4().hex, proof='unproven')
         gate = _journal_gate(ship, data, old, fact if back else None, fact['commit'], back=back,
