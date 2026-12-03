@@ -241,6 +241,7 @@ The modules that the framework table does not list, the module of each part amon
 | `watch.py` | the Watch: a seat's activity and door, and the status line |
 | `watch_absorption.py` | joins accepted inbox watch output to its completed native task for a passive status alert |
 | `watch_broker.py` | a jailed seat's inbox watch, kept by the service on the seat's behalf, so that nothing under `runtime/post` is writable inside the jail |
+| `watch_marker_retirement.py` | finished inbox-watch generation markers moved, unchanged and under their own names, from `runtime/post/attempts` to `runtime/post/retired/watch-markers` once no reader can consult them, in passes bounded in markers and time that resume from a cursor |
 | `write_bound.py` | the write-bound alarm: a jailed seat whose writable folders pass their bound, walked by descriptors in a thread of the service's own, has its jail killed and is held down until a person's word for it |
 
 ### Under `src/quarterdeck/harness/`

@@ -435,3 +435,170 @@ def test_an_empty_or_missing_attempts_folder_is_a_quiet_pass(tmp_path):
 
 def test_a_service_without_a_runtime_skips_the_duty():
     Service.retire_watch_markers(SimpleNamespace(log=None))
+
+
+# -- the pass budget: an injected clock, synthetic contention, measured work --------------------------------------
+
+
+class Ticks:
+    """A clock that moves one step at every reading: a pass's budget in seconds is its number of budget checks."""
+
+    def __init__(self):
+        self.now = 0
+
+    def __call__(self):
+        self.now += 1
+        return self.now
+
+
+def store(ship, count, *, running=(), bound=()):
+    """``count`` predecessors of a canonical generation 10_000, all ended unless ``running``."""
+    canonical(ship.runtime, 10_000)
+    write_marker(ship.runtime, 10_000, second=59)
+    for index in range(1, count + 1):
+        write_marker(ship.runtime, index, offered=index % 2 == 0, second=index % 59)
+    end(ship, *(index for index in range(1, count + 1) if index not in running))
+    for index in bound:
+        bind(ship.runtime, index)
+
+
+def checks(ship, **kwargs):
+    """The budget checks one unbounded pass makes, counted on a Ticks clock; the pass runs on a copy of the state."""
+    clock = Ticks()
+    cursor = getattr(ship.service, 'watch_marker_cursor', '')
+    result = sweep.run(ship.service, seconds=10**9, clock=clock, **kwargs)
+    return clock.now - 1, result, cursor  # the first reading sets the deadline
+
+
+def drain(ship, seconds, *, limit=sweep.BATCH, passes=10_000):
+    """Run passes of ``seconds`` checks until a cycle ends; every pass's result."""
+    results = []
+    for _ in range(passes):
+        results.append(sweep.run(ship.service, limit=limit, seconds=seconds, clock=Ticks()))
+        if not results[-1]['paused']:
+            return results
+    raise AssertionError('no cycle end')
+
+
+@pytest.mark.parametrize('seconds', range(0, 40))
+def test_a_pass_spent_at_any_check_keeps_every_unfinished_marker_and_resumes(ship, seconds):
+    store(ship, 12, running=(3, 8), bound=(5,))
+    raw = {path.name: path.read_bytes() for path in attempts(ship.runtime).iterdir()}
+    expected = {f'.watch-{generation(i)}-{"offered" if i % 2 == 0 else "unoffered"}'
+                for i in range(1, 13) if i not in (3, 5, 8)}
+    first = sweep.run(ship.service, seconds=seconds, clock=Ticks())
+    # Every movable marker the cursor has passed has moved; the rest wait in place, unchanged.
+    cursor = ship.service.watch_marker_cursor if first['paused'] else 'f' * 32
+    for name in expected:
+        if name[7:39] <= cursor:
+            assert (sweep.archive(ship.runtime) / name).exists()
+    for path in attempts(ship.runtime).iterdir():
+        assert path.read_bytes() == raw[path.name]
+    results = [first] + (drain(ship, 10**9) if first['paused'] else [])
+    assert set(archived(ship.runtime)) == expected
+    for name in expected:
+        assert (sweep.archive(ship.runtime) / name).read_bytes() == raw[name]
+    assert sum(r['moved'] for r in results) == len(expected)
+    assert ship.service.watch_marker_cursor == ''
+
+
+def test_a_pass_out_of_time_in_its_dependency_reading_decides_nothing_and_waits_its_interval(ship, monkeypatch):
+    store(ship, 4)
+    before = snapshot(ship.runtime)
+    calls = []
+    real = sweep.bound_generations
+
+    def reading(runtime, budget=None, wanted=None):
+        calls.append(wanted)
+        budget.deadline = budget.clock()  # its time runs out within the reading
+        return real(runtime, budget, wanted)
+
+    monkeypatch.setattr(sweep, 'bound_generations', reading)
+    result = sweep.run(ship.service)
+    assert result == dict(moved=0, examined=0, held={}, paused=True)
+    assert calls == [None] and ship.service.watch_marker_cursor == '' and snapshot(ship.runtime) == before
+    monkeypatch.setattr(sweep, 'run', lambda service: result)
+    Service.retire_watch_markers(ship.service)
+    assert ship.service.watch_marker_due > 0  # no progress: not run again pass after pass
+
+
+def test_a_pass_that_paused_after_deciding_runs_again_at_once(ship, monkeypatch):
+    store(ship, 4)
+    monkeypatch.setattr(sweep, 'run', lambda service: dict(moved=1, examined=1, held={}, paused=True))
+    sweep.due(ship.service)
+    assert ship.service.watch_marker_due <= sweep.time.monotonic()
+
+
+@pytest.mark.parametrize('lock', ['lifecycle', 'admission', 'attempts'])
+def test_a_held_lock_is_tried_once_without_waiting(ship, monkeypatch, lock):
+    store(ship, 3)
+    sleeps = []
+    monkeypatch.setattr(sweep.time, 'sleep', sleeps.append)  # lifecycle, post and ship_locks share this module
+    holder = {'lifecycle': lambda: lifecycle.claim(ship.runtime, SEAT),
+              'admission': lambda: post.admission(ship.runtime, SEAT, wait=0),
+              'attempts': lambda: post.Attempts(ship.runtime)._locked(wait=0)}[lock]
+    before = snapshot(ship.runtime)
+    with holder():
+        result = sweep.run(ship.service)
+    assert sleeps == []
+    assert result == dict(moved=0, examined=4, held={'busy': 3, 'current': 1}, paused=False)
+    assert snapshot(ship.runtime) == before
+    assert sweep.run(ship.service)['moved'] == 3  # held for one cycle, moved on the next
+
+
+def test_no_folder_is_listed_beneath_the_attempts_lock(ship, monkeypatch):
+    store(ship, 30, bound=(4,))
+    for index in range(1, 400):  # the attempts folder's other files: delivery attempts
+        (attempts(ship.runtime) / f'msg-{index}-a.json').write_text('{}\n')
+    locked, listed = [], []
+    real_lock, real_list, real_listdir = post.Attempts._locked, post_dir.list_children, os.listdir
+
+    @contextmanager
+    def watched(self, wait=None):
+        with real_lock(self, wait):
+            locked.append(True)
+            try:
+                yield
+            finally:
+                locked.pop()
+
+    def list_children(directory, **kwargs):
+        if locked:
+            listed.append(str(directory))
+        return real_list(directory, **kwargs)
+
+    def listdir(path='.'):
+        if locked:
+            listed.append(path if isinstance(path, str) else 'descriptor')
+        return real_listdir(path)
+
+    monkeypatch.setattr(post.Attempts, '_locked', watched)
+    monkeypatch.setattr(post_dir, 'list_children', list_children)
+    monkeypatch.setattr(sweep.os, 'listdir', listdir)
+    result = sweep.run(ship.service)
+    assert result['moved'] == 29 and result['held'] == {'cited': 1, 'current': 1}
+    # Beneath the lock: the trusted folders' seat and record folders, and the offers, one file a seat; never the
+    # attempts folder, the archive or the evidence folder.
+    assert not any(path.endswith(('attempts', 'watch-markers', 'watch-evidence')) for path in listed)
+
+
+def test_measured_work_a_pass_progresses_once_its_budget_passes_the_fixed_reading(ship):
+    store(ship, 600, bound=range(1, 600, 7))
+    total, whole, _ = checks(ship, limit=200)
+    assert whole['paused'] and whole['examined'] == 200
+    for path in sweep.archive(ship.runtime).iterdir():  # put the first pass's moves back: measure from the start
+        path.rename(attempts(ship.runtime) / path.name)
+    ship.service.watch_marker_cursor = ''
+    # The fixed reading before the first decision: the listing, every binding folder and the offers.
+    clock = Ticks()
+    fixed = sweep.run(ship.service, limit=200, seconds=0, clock=clock)
+    assert fixed['examined'] == 0
+    spent = [sweep.run(ship.service, limit=200, seconds=seconds, clock=Ticks()) for seconds in (1, 2, 3)]
+    assert all(r['examined'] == 0 and r['paused'] for r in spent)
+    assert ship.service.watch_marker_cursor == ''  # nothing decided: its place is kept
+    # A budget a little past the fixed reading decides markers, and a cycle of such passes ends with everything.
+    results = drain(ship, 40)
+    assert all(r['examined'] > 0 for r in results)
+    assert len(archived(ship.runtime)) == 600 - len(range(1, 600, 7))
+    # Every check is one unit of work: a whole window of 200 costs the same order of checks as the markers it reads.
+    assert total < 200 * 10

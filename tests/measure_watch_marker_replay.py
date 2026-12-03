@@ -151,7 +151,9 @@ def main():
     service = SimpleNamespace(runtime=target, attempts=post.Attempts(target), log=lambda *a, **k: None)
     passes, moved, held = [], 0, {}
     while True:
+        began = time.monotonic()
         result = sweep.run(service)
+        result['seconds'] = round(time.monotonic() - began, 4)
         passes.append(result)
         moved += result['moved']
         if not result['paused'] or len(passes) > 1000:
@@ -175,6 +177,8 @@ def main():
     evidence = dict(
         format=1, records=len(records), markers=len(plan), planned_decisions=decisions,
         moved=moved, passes=len(passes), final_held=held,
+        pass_figures=[dict(moved=r['moved'], examined=r['examined'], paused=r['paused'], seconds=r['seconds'])
+                      for r in passes],
         archived=len(archived), archived_bytes_equal_source=bytes_equal, markers_left=len(left),
         archived_generations_equal_plan=sorted(n.split('-')[1] for n in archived) == planned,
         readings_stable_before=all(v['stable'] for v in per_record.values()),

@@ -16,11 +16,22 @@ superseded it, its original watcher has ended, and no binding, pending offer, op
 warning names it. Nothing else reads it. Such a marker moves, under the same name and with its original bytes, to
 ``post/retired/watch-markers``; every other marker stays where it is, and no reader changes. The move is one
 no-replace rename, as post retirement's are: a cut leaves the marker under one name or the other, never both, and,
-as there, power-loss persistence is left to the operating system. Every reading here is
+as there, power-loss persistence is left to the operating system, with no forced storage sync. A move lost to a power
+cut leaves the marker at its source, where the next sweep finds it and tries it again. Every reading here is
 complete or holds: a link, an unreadable or malformed file, a conflicting pair or an archive collision holds its
 marker, and an incomplete dependency reading holds every marker. Decisions are made again under the seat's
-lifecycle claim, its post admission and the attempts lock, taken in that order. A pass is bounded in markers and
-in time, resumes from a cursor, and logs counts only.
+lifecycle claim, its post admission and the attempts lock, taken in that order, each tried once without waiting: a
+held lock holds that seat's markers for the cycle. Beneath the locks every name is asked for exactly, and neither
+the attempts folder nor the archive is listed.
+
+A pass is bounded in markers and in time, resumes from a cursor, and logs counts only. Its time is checked after
+its one listing of the attempts folder, before every folder and file of its dependency reading, before every marker
+it reads, before each seat's locks and before each marker beneath them. Its unlocked reading uses at most half that
+time, and the seat whose group holds the window's first undecided marker is decided first, so a pass with time for
+its fixed reading and one decision always moves its cursor. Where time runs out, the cursor stops before the first
+marker the pass did not decide, and a dependency reading cut short decides nothing. What a pass repeats: the
+attempts listing and the dependency reading, every pass; a marker decided after an undecided one, at the next pass;
+and a pass that decided nothing is not run again until the interval has passed.
 """
 
 from __future__ import annotations
@@ -49,6 +60,7 @@ SEAT_BOUND = 4096         # a seat's watch-generation or watch-retirement.json
 OFFER_BOUND = 1 << 20
 BATCH = 200               # marker generations examined in one pass
 SECONDS = 0.5             # wall time of one pass, past which it pauses at its cursor
+DISCOVERY = 0.5           # the share of a pass's time its unlocked reading may use before the locked decisions
 INTERVAL = 300.0
 ARCHIVE = ('retired', 'watch-markers')
 REASONS = ('current', 'running', 'not_superseded', 'cited', 'conflict', 'collision', 'unreadable', 'malformed',
@@ -61,6 +73,33 @@ class Hold(Exception):
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
+
+
+class Spent(Exception):
+    """The pass's time is spent: it stops where it is, before the next reading or marker."""
+
+
+class Budget:
+    """One pass's time, read from ``clock``, checked before every reading and every marker the pass makes."""
+
+    def __init__(self, seconds, clock=time.monotonic):
+        self.clock = clock
+        self.began = clock()
+        self.deadline = self.began + seconds
+
+    def check(self):
+        if self.clock() >= self.deadline:
+            raise Spent()
+
+    def past(self, share):
+        """Whether ``share`` of the pass's time is gone: the unlocked reading stops there and leaves the rest to the
+        locked decisions, so that a pass that can decide one marker always does."""
+        return self.clock() >= self.began + share * (self.deadline - self.began)
+
+
+def _check(budget):
+    if budget is not None:
+        budget.check()
 
 
 def archive(runtime: Path) -> Path:
@@ -137,19 +176,22 @@ def _entries(descriptor):
             for name in sorted(os.listdir(descriptor))]
 
 
-def bound_generations(runtime: Path):
+def bound_generations(runtime: Path, budget=None, wanted=None):
     """Every generation a durable watch binding names: runtime/trusted/<seat>/watch-bindings/<record>/<gen>.json.
 
     claude_watch.bindings_path is the only place a binding is written or read, and its reader resolves the marker
     from that folder's runtime. A name counts whatever its kind; a link anywhere on the way makes the reading
-    incomplete, which is None."""
+    incomplete, which is None. With ``wanted``, each record folder is asked for those exact names alone, not listed.
+    The budget is checked before every folder; Spent ends the reading, which is then no reading at all."""
     found = set()
     try:
+        _check(budget)
         trusted = _walk(runtime, ('trusted',))
         if trusted is None:
             return found
         try:
             for seat, mode in _entries(trusted):
+                _check(budget)
                 if stat.S_ISLNK(mode):
                     return None
                 if not stat.S_ISDIR(mode):
@@ -163,6 +205,7 @@ def bound_generations(runtime: Path):
                         continue
                     try:
                         for record, kind in _entries(bindings):
+                            _check(budget)
                             if stat.S_ISLNK(kind):
                                 return None
                             if not stat.S_ISDIR(kind):
@@ -171,7 +214,11 @@ def bound_generations(runtime: Path):
                             if folder is None:
                                 return None
                             try:
-                                found.update(name[:-5] for name in os.listdir(folder) if name.endswith('.json'))
+                                if wanted is None:
+                                    found.update(name[:-5] for name in os.listdir(folder) if name.endswith('.json'))
+                                else:
+                                    found.update(generation for generation in wanted
+                                                 if _present(folder, f'{generation}.json'))
                             finally:
                                 os.close(folder)
                     finally:
@@ -185,19 +232,50 @@ def bound_generations(runtime: Path):
     return found
 
 
-def pending_generations(runtime: Path):
-    """Generations an open offer or unpruned watch evidence names; None where either cannot be read whole."""
+def _present(folder, name):
+    """Whether an opened folder holds ``name``, of any kind, without following it."""
+    try:
+        os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def present(runtime: Path, parts, names):
+    """Which of ``names`` runtime/<parts> holds, of any kind, asked by exact name; a missing folder holds none.
+
+    A link on the way raises Hold('unsafe')."""
+    folder = _walk(runtime, parts)
+    if folder is None:
+        return set()
+    try:
+        return {name for name in names if _present(folder, name)}
+    finally:
+        os.close(folder)
+
+
+def pending_generations(runtime: Path, budget=None, wanted=None):
+    """Generations an open offer or unpruned watch evidence names; None where either cannot be read whole.
+
+    With ``wanted``, the evidence folder is asked for those exact names alone, not listed. The offers, one file a
+    seat, are read whole either way. The budget is checked before every file."""
     found = set()
     try:
-        try:
-            found.update(name for name, _ in post_dir.list_children(runtime / 'post' / 'watch-evidence'))
-        except FileNotFoundError:
-            pass
+        _check(budget)
+        if wanted is None:
+            try:
+                found.update(name for name, _ in post_dir.list_children(runtime / 'post' / 'watch-evidence'))
+            except FileNotFoundError:
+                pass
+        else:
+            found.update(present(runtime, ('post', 'watch-evidence'), wanted))
+        _check(budget)
         try:
             offers = post_dir.list_children(runtime / 'post' / 'watch-offers')
         except FileNotFoundError:
             offers = []
         for name, mode in offers:
+            _check(budget)
             if not name.endswith('.json'):
                 continue
             if not stat.S_ISREG(mode):
@@ -206,7 +284,7 @@ def pending_generations(runtime: Path):
             if not isinstance(data, dict) or not isinstance(data.get('generation'), str):
                 return None
             found.add(data['generation'])
-    except (OSError, ShipError, ValueError, UnicodeError, RecursionError):
+    except (OSError, ShipError, ValueError, UnicodeError, RecursionError, Hold):
         return None
     return found
 
@@ -352,23 +430,25 @@ def inventory(runtime: Path):
     return by_generation, unsafe
 
 
-def _archived(runtime):
-    try:
-        return {name for name, _ in post_dir.list_children(archive(runtime))}
-    except FileNotFoundError:
-        return set()
+def _names(generation):
+    return [f'.watch-{generation}-unoffered', f'.watch-{generation}-offered']
+
+
+def archived_names(runtime: Path, generation: str):
+    """This generation's names already in the archive, asked by exact name; the archive is never listed."""
+    return present(runtime, ('post', *ARCHIVE), _names(generation))
 
 
 def plan(runtime: Path):
     """Read-only: every generation's decision, 'move' or a hold reason. Used by the replay, never by the sweep."""
     by_generation, unsafe = inventory(runtime)
-    archived, bound, pending, seats = _archived(runtime), bound_generations(runtime), pending_generations(runtime), {}
+    bound, pending, seats = bound_generations(runtime), pending_generations(runtime), {}
     decisions = {}
     for generation, names in sorted(by_generation.items()):
         try:
             if generation in unsafe:
                 raise Hold('unsafe')
-            classify(runtime, generation, sorted(names), archived, bound, pending, seats)
+            classify(runtime, generation, sorted(names), archived_names(runtime, generation), bound, pending, seats)
             decisions[generation] = 'move'
         except Hold as hold:
             decisions[generation] = hold.reason
@@ -398,75 +478,131 @@ def _move(runtime, marker):
     return post_dir.read_bytes(destination, limit=MARKER_BOUND) == raw
 
 
-def run(service, *, limit=BATCH, seconds=SECONDS):
-    """One bounded pass from the cursor. Returns its counts: moved, examined, held by reason, paused."""
-    from . import lifecycle, post
-    runtime = service.runtime
-    deadline = time.monotonic() + seconds
-    counts = Counter()
-    by_generation, unsafe = inventory(runtime)
-    generations = sorted(by_generation)
-    cursor = getattr(service, 'watch_marker_cursor', '') or ''
-    start = bisect_right(generations, cursor)
-    # A cycle walks the sorted names once, from the start; a held marker is examined once a cycle, not every pass.
-    window = generations[start:start + limit]
-    paused = start + limit < len(generations)
-    # An unlocked reading groups the window by seat; nothing it finds is authority for a move.
-    archived, bound, pending, seats = _archived(runtime), bound_generations(runtime), pending_generations(runtime), {}
-    groups, done = {}, set()
-    for generation in window:
+def _attempt_names(runtime: Path, generation: str):
+    """This generation's marker names in the attempts folder, asked by exact name, and whether one is no plain file."""
+    folder = _walk(runtime, ('post', 'attempts'))
+    if folder is None:
+        return [], False
+    try:
+        names, unsafe = [], False
+        for name in _names(generation):
+            try:
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            names.append(name)
+            unsafe = unsafe or not stat.S_ISREG(info.st_mode)
+        return sorted(names), unsafe
+    finally:
+        os.close(folder)
+
+
+def _decide(runtime, seat, group, budget, counts, done):
+    """Under the seat's three locks: read again, by exact name, what this group's markers depend on, and move each
+    marker that is still finished. Only this seat's registration, admission-held writers and attempts are excluded
+    here, and the recheck asks for this group's names alone: the attempts folder and the archive are never listed
+    beneath the attempts lock. Spent stops before the next marker; a marker the reading cannot settle holds."""
+    bound = bound_generations(runtime, budget, wanted=set(group))
+    pending = pending_generations(runtime, budget, wanted=set(group))
+    fresh = {}
+    for generation in group:
+        budget.check()
+        done.add(generation)
         try:
-            if generation in unsafe:
+            if bound is None or pending is None:
+                raise Hold('incomplete')
+            names, unsafe = _attempt_names(runtime, generation)
+            if not names:
+                continue  # gone since the reading; nothing to move
+            if unsafe:
                 raise Hold('unsafe')
-            marker = classify(runtime, generation, sorted(by_generation[generation]), archived, bound, pending, seats)
-            groups.setdefault(marker[3]['seat'], []).append(generation)
-            continue
+            marker = classify(runtime, generation, names, archived_names(runtime, generation), bound, pending, fresh)
+            if marker[3]['seat'] != seat:
+                raise Hold('conflict')
+            counts['moved' if _move(runtime, marker) else 'changed'] += 1
         except Hold as hold:
             counts[hold.reason] += 1
         except (OSError, ShipError):
             counts['unreadable'] += 1
-        done.add(generation)
-    for seat, group in sorted(groups.items()):
-        if time.monotonic() >= deadline:
-            paused = True
-            break
-        done.update(group)
-        try:
-            with lifecycle.claim(runtime, seat), post.admission(runtime, seat), service.attempts._locked():
-                # Read again beneath every lock: a registration, an offer or a binding can no longer change.
-                current, unsafe = inventory(runtime)
-                archived, bound, pending = _archived(runtime), bound_generations(runtime), pending_generations(runtime)
-                fresh = {}
-                for generation in group:
-                    try:
-                        if generation not in current:
-                            continue  # gone since the reading; nothing to move
-                        if generation in unsafe:
-                            raise Hold('unsafe')
-                        marker = classify(runtime, generation, sorted(current[generation]), archived, bound,
-                                          pending, fresh)
-                        if marker[3]['seat'] != seat:
-                            raise Hold('conflict')
-                        counts['moved' if _move(runtime, marker) else 'changed'] += 1
-                    except Hold as hold:
-                        counts[hold.reason] += 1
-                    except (OSError, ShipError):
-                        counts['unreadable'] += 1
-        except (lifecycle.Busy, ship_locks.Busy):
-            counts['busy'] += len(group)
-    # The cursor stops before the first generation of the window this pass did not decide.
+
+
+def run(service, *, limit=BATCH, seconds=SECONDS, clock=time.monotonic):
+    """One bounded pass from the cursor. Returns its counts: moved, examined, held by reason, paused.
+
+    The budget is checked after the one listing of the attempts folder, before every folder and file of the
+    dependency reading, before every marker of the unlocked reading, before each seat's locks, and before each
+    marker beneath them. Every lock is tried once, without waiting: a held one holds its seat's group for this
+    cycle. A pass whose time is spent stops where it is; its cursor stops before the first generation it did not
+    decide, and a dependency reading cut short decides nothing."""
+    from . import lifecycle, post
+    runtime = service.runtime
+    budget = Budget(seconds, clock)
+    counts = Counter()
+    cursor = getattr(service, 'watch_marker_cursor', '') or ''
+    window, done, paused = [], set(), False
+    try:
+        by_generation, unsafe = inventory(runtime)
+        budget.check()
+        generations = sorted(by_generation)
+        start = bisect_right(generations, cursor)
+        # A cycle walks the sorted names once, from the start; a held marker is examined once a cycle, not every pass.
+        window = generations[start:start + limit]
+        paused = start + limit < len(generations)
+        # An unlocked reading groups the window by seat; nothing it finds is authority for a move.
+        bound = bound_generations(runtime, budget) if window else set()
+        pending = pending_generations(runtime, budget) if window else set()
+        seats, groups = {}, {}
+        for generation in window:
+            budget.check()
+            if budget.past(DISCOVERY):
+                paused = True
+                break  # the rest of the window is left undecided, and the cursor stops before it
+            try:
+                if generation in unsafe:
+                    raise Hold('unsafe')
+                marker = classify(runtime, generation, sorted(by_generation[generation]),
+                                  archived_names(runtime, generation), bound, pending, seats)
+                groups.setdefault(marker[3]['seat'], []).append(generation)
+                continue
+            except Hold as hold:
+                counts[hold.reason] += 1
+            except (OSError, ShipError):
+                counts['unreadable'] += 1
+            done.add(generation)
+        # The group holding the window's first undecided generation goes first: its decision moves the cursor.
+        for seat, group in sorted(groups.items(), key=lambda item: item[1][0]):
+            budget.check()
+            try:
+                with (lifecycle.claim(runtime, seat, wait=0), post.admission(runtime, seat, wait=0),
+                      service.attempts._locked(wait=0)):
+                    _decide(runtime, seat, group, budget, counts, done)
+            except (lifecycle.Busy, ship_locks.Busy):
+                counts['busy'] += len(group)
+                done.update(group)
+    except Spent:
+        paused = spent = True
+    else:
+        spent = False
+    # The cursor stops before the first generation of the window this pass did not decide; a pass spent before it
+    # had a window keeps its place.
+    if not window:
+        service.watch_marker_cursor = cursor if spent else ''
     for position, generation in enumerate(window):
         if generation not in done:
             service.watch_marker_cursor = window[position - 1] if position else cursor
             break
     else:
-        service.watch_marker_cursor = window[-1] if paused else ''
+        if window:
+            service.watch_marker_cursor = window[-1] if paused else ''
     moved = counts.pop('moved', 0)
     return dict(moved=moved, examined=len(done), held=dict(sorted(counts.items())), paused=paused)
 
 
 def due(service):
-    """A pass every INTERVAL, or at once after a pass that paused at its bound."""
+    """A pass every INTERVAL, or at once after a pass that paused at its bound having decided something.
+
+    A pass that decided nothing, its time spent before its first decision, waits the interval like a finished
+    cycle: it is never repeated pass after pass."""
     if not isinstance(getattr(service, 'runtime', None), Path) or getattr(service, 'attempts', None) is None:
         return
     now = time.monotonic()
@@ -476,8 +612,8 @@ def due(service):
     try:
         result = run(service)
     finally:
-        paused = result is None or result['paused']
-        service.watch_marker_due = now if paused and result is not None else time.monotonic() + INTERVAL
+        again = result is not None and result['paused'] and result['examined'] > 0
+        service.watch_marker_due = now if again else time.monotonic() + INTERVAL
         if result is not None and (result['moved'] or result['held'] != getattr(service, 'watch_marker_held', {})):
             service.watch_marker_held = result['held']
             service.log('watch-markers-retired', **result)
