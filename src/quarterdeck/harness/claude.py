@@ -1041,18 +1041,27 @@ class _ClaudeState(State):
 
 @dataclass
 class _WatchTurn:
-    """The root lineage from a proved recorded watch callback to its own timed end."""
+    """The root lineage from a proved recorded watch callback to its own timed end.
+
+    One model response with several tool calls is recorded as one row per call, each parented to the one before, and
+    each result parented to its own call: a small tree, not a chain. So a lineage assistant row that carries tool
+    calls opens them as pending calls of its message, and a root tool result whose parent is its source and names a
+    pending call links under every rule a row of the lineage keeps, answers that call, and continues the lineage. A
+    new message before every call is answered, or any row the lineage cannot take, drops it; the end needs every call
+    answered."""
 
     prompt: str
     parent: str | None
     latest: datetime
     answered: bool = False
+    pending: dict = field(default_factory=dict)  # a calling row's uuid -> [its message id, its calls not answered]
 
-    def linked(self, row, at, session):
+    def linked(self, row, at, session, *, parent=None):
+        parent = self.parent if parent is None else parent
         return (self.parent is not None and row.get('version') == TYPED_PASTE_VERSION
                 and linked_root(row, session) and row.get('session_id', session) == session
-                and row.get('parentUuid') == self.parent and native_task_id(row.get('uuid'))
-                and row['uuid'] != self.parent and dated_row(at, row) is not None and at >= self.latest)
+                and row.get('parentUuid') == parent and native_task_id(row.get('uuid'))
+                and row['uuid'] != parent and dated_row(at, row) is not None and at >= self.latest)
 
     def advance(self, row, at, session):
         kind = row.get('type')
@@ -1060,16 +1069,34 @@ class _WatchTurn:
             if kind == 'derived-from' or kind not in ('queue-operation', *DATA_FLOW_ROWS, *INPUT_IGNORED):
                 self.parent = None
             return
+        call = row.get('parentUuid')
+        if (kind == 'user' and call in self.pending and row.get('sourceToolAssistantUUID') == call
+                and root_tool_result(row) is not None):
+            if not self.linked(row, at, session, parent=call) or row.get('promptId') != self.prompt:
+                self.parent = None
+                return
+            self.pending[call][1] -= 1
+            if not self.pending[call][1]:
+                del self.pending[call]
+            self.parent, self.latest = row['uuid'], at
+            return
+        message = row.get('message') if isinstance(row.get('message'), dict) else {}
         if (not self.linked(row, at, session)
                 or kind == 'user' and (root_tool_result(row) is None or row.get('promptId') != self.prompt
-                                       or row.get('sourceToolAssistantUUID') != self.parent)):
+                                       or row.get('sourceToolAssistantUUID') != self.parent)
+                or kind == 'assistant' and any(owner != message.get('id') for owner, _ in self.pending.values())):
             self.parent = None
             return
         self.parent, self.latest = row['uuid'], at
         self.answered |= kind == 'assistant'
+        content = message.get('content') if kind == 'assistant' else None
+        calls = sum(1 for block in content if isinstance(block, dict) and block.get('type') == 'tool_use') \
+            if isinstance(content, list) else 0
+        if calls:
+            self.pending[row['uuid']] = [message.get('id'), calls]
 
     def ends(self, row, at, session):
-        return (self.answered and self.linked(row, at, session)
+        return (self.answered and not self.pending and self.linked(row, at, session)
                 and type(row.get('durationMs')) is int and row['durationMs'] > 0)
 
 
