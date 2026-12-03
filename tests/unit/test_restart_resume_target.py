@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 
 from quarterdeck import alarms, cli, fresh_handoff, post, provenance, quota, relaunch_intent, ship_locks, shutdown, watch
-from quarterdeck.harness import get, record_file, resume_target
+from quarterdeck.harness import get, record_file, resume_target, scratch
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.harness.synthetic_record import CodexShape
@@ -273,7 +273,11 @@ def damage_record(seat, case):
 def test_walled_crew_unproved_record_moves_fresh_to_the_open_pool_once(running, case, monkeypatch):
     from dataclasses import replace
     r = running
-    on_the_open_program(r)
+    with monkeypatch.context() as launch:
+        if case == 'oversized':
+            # Use a legacy synthetic filename so the bounded reader cannot prove the session ID from it.
+            launch.setattr(scratch, 'choose', lambda *_: None)
+        on_the_open_program(r)
     before = len(r.launches)
     message = r.svc.store.new('order', 'issuer', 'worker', 'synthetic open order')
     r.seat.ship.seats['sentry'] = replace(r.seat.ship.seat('worker'), name='sentry', role='systems', persona=None)
@@ -287,6 +291,7 @@ def test_walled_crew_unproved_record_moves_fresh_to_the_open_pool_once(running, 
         assert record.stat().st_size > record_file.bound_of(record, 'claude') == 64
         with pytest.raises(record_file.PastBound):
             r.seat.harness.session_id(record)
+        assert resume_target.identify(r.seat.harness, record) is None
     r.svc.failover()
     assert r.seat.pool.name == 'third' and r.seat.launched().resume is None
     assert len(r.launches) == before + 1 and '--resume' not in r.launches[-1]

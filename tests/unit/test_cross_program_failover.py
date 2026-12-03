@@ -4,11 +4,12 @@ from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 import json
+from uuid import UUID
 
 import pytest
 
 from quarterdeck import cli, credential, pending, post, provenance, quota, record_owner, resting_failover, seat as seatmod, service, standing, watch
-from quarterdeck.harness import record_file
+from quarterdeck.harness import record_file, scratch
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.codex import CodexHarness
 from quarterdeck.harness.limits import Usage, Window
@@ -50,7 +51,7 @@ def running(tmp_path, monkeypatch, request):
              provider_route=provenance.provider_route(seat.pool)).write(seat.trusted/'launch.json')
     (seat.trusted/'record').write_text(str(source.path))
     seat.record()
-    launches, created, reseeds = [], [], []
+    launches, scratch_paths, created, reseeds = [], [], [], []
     original_reseed = credential.reseed
 
     def reseed(ship, seats, **bounds):
@@ -59,13 +60,17 @@ def running(tmp_path, monkeypatch, request):
 
     def open_window(argv, env, path, attempt=None):
         launches.append(argv)
+        scratch_paths.append(env.get(scratch.VARIABLE))
         if seat.harness.name == 'codex' and 'resume' in argv:
             record = source
         elif '--resume' in argv:
             record = created[-1]
         else:
             shape = CodexShape if seat.harness.name == 'codex' else ClaudeShape
-            record = shape(seat.home, tmp_path, f'synthetic-target-{len(launches)}', seat.spec.model)
+            session = f'synthetic-target-{len(launches)}'
+            if shape is ClaudeShape and '--session-id' in argv:
+                session = argv[argv.index('--session-id') + 1]
+            record = shape(seat.home, tmp_path, session, seat.spec.model)
             created.append(record)
         bound = record_file.bound_of(record.path, seat.harness.name)
         if not record.path.exists() or record.path.stat().st_size <= bound:
@@ -92,7 +97,8 @@ def running(tmp_path, monkeypatch, request):
     usage(svc, 'first', 1.0)
     usage(svc, 'second', 0.0)
     usage(svc, 'third', 0.0)
-    yield SimpleNamespace(seat=seat, svc=svc, source=source, launches=launches, created=created, reseeds=reseeds, live=live)
+    yield SimpleNamespace(seat=seat, svc=svc, source=source, launches=launches, scratch_paths=scratch_paths,
+                          created=created, reseeds=reseeds, live=live)
     svc.ledger.close()
 
 
@@ -108,9 +114,14 @@ def test_actual_cross_program_move_is_fresh_carries_context_and_keeps_readers(ru
     assert 'started a new conversation' in (r.svc.runtime / 'log' / 'service.jsonl').read_text()
     assert r.seat.pool.name == 'second' and r.seat.harness.name == 'claude'
     assert r.seat.launched().harness == 'claude' and r.seat.launched().resume is None
-    assert '--resume' not in r.launches[0]
-    assert message.id in r.launches[0][-1] and f'qd thread {message.id}' in r.launches[0][-1]
-    assert message.body not in r.launches[0][-1]
+    fresh = r.launches[0]
+    assert '--resume' not in fresh
+    session = fresh[fresh.index('--session-id') + 1]
+    assert r.created[0].path.stem == session
+    scratch_path = r.seat.folder / scratch.ROOT / UUID(session).hex
+    assert scratch_path.is_dir() and r.scratch_paths == [str(scratch_path)]
+    assert message.id in fresh[-1] and f'qd thread {message.id}' in fresh[-1]
+    assert message.body not in fresh[-1]
     assert r.seat.spec.model == 'synthetic-target' and r.seat.spec.settings == {} and r.seat.spec.effort is None
     assert r.reseeds[0] == ('first', 'codex', 'first')
     assert r.svc.attempts.latest()[message.id] == 'launch'
@@ -134,8 +145,11 @@ def test_actual_cross_program_move_is_fresh_carries_context_and_keeps_readers(ru
     assert r.seat.launched() == launched and len(r.launches) == 1
     usage(r.svc, 'second', 1.0)
     r.svc.failover()
-    assert r.seat.pool.name == 'third' and r.seat.launched().resume is not None
-    assert '--resume' in r.launches[-1] and r.seat.record() == r.created[0].path
+    assert r.seat.pool.name == 'third' and r.seat.launched().resume == session
+    resumed = r.launches[-1]
+    assert resumed[resumed.index('--resume') + 1] == session and '--session-id' not in resumed
+    assert r.seat.record() == r.created[0].path
+    assert r.scratch_paths == [str(scratch_path)] * 2 and scratch_path.is_dir()
 
 
 def test_all_candidate_walls_hold_without_relaunch(running):
