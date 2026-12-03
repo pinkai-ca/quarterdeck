@@ -278,32 +278,42 @@ def test_a_hold_that_is_not_of_the_tool_state_is_not_the_seats_to_release(desk, 
     assert told(desk) == [], 'the telling is for the tool state alone'
 
 
-@pytest.mark.parametrize(('changes', 'why'), [
-    (dict(queued=('synthetic queued input',)), 'input is queued'),
-    (dict(queued=None), 'the queue is unknown'),
-    (dict(queue_error='synthetic ambiguity'), 'the queue is unresolved, which an explicit relaunch alone may pass'),
-    (dict(turn_open=True), 'a turn is open'),
-    (dict(turn_open=None), 'the turn is unknown'),
-    (dict(completed_turns=()), 'no completion'),
-    (dict(last_input_at=None), 'no input time'),
+@pytest.mark.parametrize(('changes', 'found', 'why'), [
+    (dict(queued=('synthetic queued input',)), 'queue-pending', 'input is queued'),
+    (dict(queued=None), 'queue-unknown', 'the queue is unknown'),
+    (dict(queue_error='synthetic ambiguity'), 'queue-unknown',
+     'the queue is unresolved, which an explicit relaunch alone may pass'),
+    (dict(turn_open=True), 'turn-open', 'a turn is open'),
+    (dict(turn_open=None), 'turn-unknown', 'the turn is unknown'),
+    (dict(completed_turns=()), 'completion', 'no completion'),
+    (dict(last_input_at=None), 'completion', 'no input time'),
 ])
-def test_the_record_must_still_show_the_turn_the_queue_and_the_completion(desk, shown, changes, why):
+def test_the_record_must_still_show_the_turn_the_queue_and_the_completion(desk, shown, changes, found, why):
     resting = unread(open_=False, input_at=-5, turns=[turn(-5, 3)])
     assert idle.release(desk.seat, resting, PENDING, desk.at(0)) is None
-    assert idle.release(desk.seat, replace(resting, **changes), PENDING, desk.at(0)) is PENDING, why
+    changed, reads = replace(resting, **changes), shown.reads
+    held = idle.release(desk.seat, changed, PENDING, desk.at(0))
+    # The word lifts nothing, and the hold it reports is the one the record still shows, not the tool state's.
+    assert held is not None and held.dimension == found, why
+    assert held == idle.check(replace(changed, pending_tools=(), active_tools=())), why
+    assert shown.reads == reads, 'a record that still holds is never settled by the screen'
 
 
-@pytest.mark.parametrize(('asked', 'turns', 'input_at', 'why'), [
-    (-6, [turn(-5, 3)], -5, 'given before the turn that ended began'),
-    (4, [turn(-5, 3)], -5, 'given after that turn ended'),
-    (0, [turn(-5, 1), turn(2, 3, index=1)], 2, 'a later turn has ended since'),
-    (0, [turn(-5, 3)], 1, 'an input arrived after the word'),
-    (0, [turn(-5, 3, timed=False)], -5, 'the end is not timed'),
-    (0, [turn(-5, None)], -5, 'the turn has no end'),
+NO_COMPLETION = idle.Hold('completion', 'its last input has no recorded completion')
+
+
+@pytest.mark.parametrize(('asked', 'turns', 'input_at', 'found', 'why'), [
+    (-6, [turn(-5, 3)], -5, UNKNOWN, 'given before the turn that ended began'),
+    (4, [turn(-5, 3)], -5, UNKNOWN, 'given after that turn ended'),
+    (0, [turn(-5, 1), turn(2, 3, index=1)], 2, UNKNOWN, 'a later turn has ended since'),
+    (0, [turn(-5, 3)], 1, UNKNOWN, 'an input arrived after the word'),
+    # Without a timed end the record itself holds for want of a completion, and that is the hold reported.
+    (0, [turn(-5, 3, timed=False)], -5, NO_COMPLETION, 'the end is not timed'),
+    (0, [turn(-5, None)], -5, NO_COMPLETION, 'the turn has no end'),
 ])
-def test_a_word_covers_the_turn_it_was_given_in_and_no_other(desk, shown, asked, turns, input_at, why):
+def test_a_word_covers_the_turn_it_was_given_in_and_no_other(desk, shown, asked, turns, input_at, found, why):
     resting = unread(open_=False, input_at=input_at, turns=turns)
-    assert idle.release(desk.seat, resting, UNKNOWN, desk.at(asked)) is UNKNOWN, why
+    assert idle.release(desk.seat, resting, UNKNOWN, desk.at(asked)) == found, why
     assert shown.reads == 0
 
 
