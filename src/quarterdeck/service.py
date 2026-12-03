@@ -2645,6 +2645,7 @@ class Service:
         closed = max((report.at for order in self.store.for_seat(seat.name)
                       if order.kind == "order" and order.id not in protocol
                       and not (order.sender == order.to and order.re in protocol)
+                      and not (seat.spec.role == 'hand' and post.marked_handoff(self.runtime, order))
                       and (report := self.store.closing_report(order))
                       and report.at > launched.when), default=None)
         if seat.spec.role == "hand":

@@ -2086,8 +2086,7 @@ class Seat:
         return self._newest_self_order(chosen.selection.roots, chosen.refused)
 
     def _in_hand(self, store: post.Store, messages: list[post.Message], refused) -> carriagemod.Carriage:
-        """The order in hand: the oldest open order or question to this hand, and every message below it that the
-        hand sent or received but an ack, each typed whole in thread order. The other open messages wait for it."""
+        """The order in hand and its conversation, excluding acknowledgments, refusals and marked handoffs."""
         from .hand_door import order_in_hand  # the door holds by this same reading
         from .post_threads import _descends
         order = order_in_hand(store, self.name, refused)
@@ -2096,7 +2095,8 @@ class Seat:
         by_id = {message.id: message for message in messages}
         below = [message for message in messages
                  if message.id not in refused and message.kind != 'ack'
-                 and self.name in (message.sender, message.to) and _descends(message, {order.id}, by_id)]
+                 and self.name in (message.sender, message.to) and _descends(message, {order.id}, by_id)
+                 and not post.marked_handoff(self.ship.runtime, message)]
         in_hand = [order, *sorted(below, key=lambda message: (message.at, message.id))]
         carried = [message for message in in_hand if message.to == self.name]
         return carriagemod.Carriage(post.typed(in_hand), carried, in_hand=True)

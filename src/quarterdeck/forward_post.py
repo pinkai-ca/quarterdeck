@@ -74,6 +74,7 @@ def resolve(ship, value):
 def projected(runtime, message, *, open_obligation=False, imported=_UNREAD):
     """Only a saved route changes historical party identity; a declaration hides old dispatch now. ``imported`` as
     for ``recorded``."""
+    from . import post
     from .fleet_post import address, owner
     here = owner(runtime)
     if here is None:
@@ -85,7 +86,9 @@ def projected(runtime, message, *, open_obligation=False, imported=_UNREAD):
             target, destination = address(saved['to'], here)
             return replace(message, to=target if destination == here else saved['to'])
         return message
-    target = declared(runtime).get(message.to) if open_obligation else None
+    if not open_obligation or post.marked_handoff(runtime, message):
+        return message
+    target = declared(runtime).get(message.to)
     if target:
         from . import compaction
         reserved, transition = compaction.withheld(runtime, message.to)
@@ -150,6 +153,9 @@ def pin(ship, message):
 
 
 def target(ship, message, store):
+    from . import post
+    if post.marked_handoff(ship.runtime, message):
+        return message.to
     saved = recorded(ship.runtime, message.id)
     if saved:
         return saved['to']

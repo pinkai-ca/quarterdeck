@@ -1,6 +1,7 @@
 """A generated marked self-order through filing, watches and synthetic fresh starts."""
 
 from dataclasses import replace
+from datetime import timedelta
 import os
 from pathlib import Path
 import subprocess
@@ -9,9 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import fresh_handoff, human_wake, post, post_threads, watch_broker
+from quarterdeck import fleet_post, fresh_handoff, hand_door, human_wake, post, post_threads, watch_broker
+from quarterdeck import ship as shipmod
+from quarterdeck.seat import Seat
 from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
+from tests.unit.test_hand_open_context import AT, world
 from tests.unit.test_watch_broker import armed
 
 from .test_refresh_handoff_held import opening, ship, up  # noqa: F401  (ship is the drydock fixture)
@@ -74,14 +78,75 @@ def test_a_marker_on_any_other_message_is_invalid(ship, kind, target):
     assert any(post.DROP_HANDOFF_REASON in line for line in post.drop_alarms(ship.runtime))
 
 
-def test_a_hand_cannot_acquire_a_marked_handoff(ship):
+@pytest.mark.parametrize('name', ['worker-1', 'undeclared'])
+def test_filing_a_marker_requires_a_current_non_hand_seat(ship, name):
     ship.file.write_text(ship.file.read_text().replace('role = "worker"', 'role = "hand"', 1))
     store = post.Store(ship.runtime)
-    handoff = marked(store, 'worker-1')
+    handoff = marked(store, name)
     drop = post.write_drop(ship.runtime, handoff)
-    assert not post.marked_handoff(ship.runtime, handoff)
-    assert ('drop/worker-1', post.DROP_HANDOFF_REASON) in post.file_drops(store)
+    assert (f'drop/{name}', post.DROP_HANDOFF_REASON) in post.file_drops(store)
     assert drop.exists() and not (store.dir / f'{handoff.id}.json').exists()
+
+
+def test_a_filed_handoff_keeps_its_disposition_when_the_declaration_cannot_be_read(ship, monkeypatch):
+    store = post.Store(ship.runtime)
+    handoff = marked(store, 'worker-1')
+    file_marked(ship, store, handoff)
+
+    def unreadable(*args, **kwargs):
+        raise OSError('synthetic declaration read failure')
+
+    monkeypatch.setattr(shipmod, '_from_text', unreadable)
+    attempts = post.Attempts(ship.runtime)
+    assert attempts.undelivered(store, handoff.to) == []
+    assert attempts.undelivered(store, handoff.to, for_launch=True) == [handoff]
+    assert attempts.for_message(handoff.id) == []
+
+
+def test_a_forward_declaration_routes_ordinary_work_and_keeps_the_handoff_local(ship):
+    store = post.Store(ship.runtime)
+    handoff = marked(store, 'worker-1')
+    file_marked(ship, store, handoff)
+    ordinary = store.new('order', 'operator', handoff.to, 'Ordinary work for the old address.')
+    with ship.file.open('a') as stream:
+        stream.write('\n[forward]\nworker-1 = "worker@another"\n')
+    changed = shipmod.load(ship.folder)
+
+    assert store.for_seat(handoff.to) == [handoff]
+    assert store.get(ordinary.id).to == 'worker@another'
+    assert fleet_post.destinations(changed, store, store.get(handoff.id)) == set()
+    assert post.Attempts(changed.runtime).undelivered(store, handoff.to) == []
+
+
+@pytest.mark.parametrize('in_thread', [False, True])
+def test_a_hand_opening_keeps_ordinary_work_and_skips_the_filed_handoff(tmp_path, monkeypatch, in_thread):
+    w = world(tmp_path / 'ship', 'worker')
+    when = AT + (timedelta(seconds=25) if in_thread else timedelta(seconds=2, milliseconds=500))
+    monkeypatch.setattr(post, 'now', lambda: when)
+    handoff = marked(w.store, w.seat.name, re=w.opened.id if in_thread else None)
+    file_marked(w.ship, w.store, handoff)
+    w.ship.file.write_text(w.ship.file.read_text().replace('role = "worker"', 'role = "hand"', 1))
+    changed = shipmod.load(w.ship.folder)
+    seat = Seat(changed, changed.seat(w.seat.name), object())
+    attempts = post.Attempts(changed.runtime)
+
+    assert w.store.is_open(handoff)
+    assert handoff not in attempts.undelivered(w.store, seat.name)
+    assert hand_door.order_in_hand(w.store, seat.name) == w.opened
+    text, carried = seat.first_message()
+    assert text == post.typed([w.opened, w.question, w.answer])
+    assert carried == [w.opened, w.answer]
+    assert attempts.for_message(handoff.id) == []
+    root = w.opened if in_thread else handoff
+    assert handoff.body in post_threads.render(post_threads.whole(w.store, root.id, seat.name))
+
+    monkeypatch.setattr(post, 'now', lambda: AT + timedelta(seconds=30))
+    w.store.new('report', seat.name, post.SHIP, 'Ordinary order done.', re=w.opened.id)
+    assert hand_door.order_in_hand(w.store, seat.name) == w.incoming
+    w.store.new('answer', seat.name, w.incoming.sender, 'Ordinary question answered.', re=w.incoming.id)
+    assert hand_door.order_in_hand(w.store, seat.name) is None
+    assert not hand_door.blocks_fresh(seat, w.store, attempts)
+    assert seat.first_message() == (None, [])
 
 
 def test_current_pane_and_resend_hold_the_handoff_and_deliver_unmarked_work(ship, tmux):
@@ -95,6 +160,7 @@ def test_current_pane_and_resend_hold_the_handoff_and_deliver_unmarked_work(ship
     service.deliveries()
     service.ledger.close()
 
+    ship.file.write_text(ship.file.read_text().replace('role = "worker"', 'role = "hand"', 1))
     service = Service(ship, tmux)
     try:
         for _ in range(2):

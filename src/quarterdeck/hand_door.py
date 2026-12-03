@@ -1,9 +1,9 @@
 """One order at a time at a hand's door.
 
-A hand holds one order at a time. Its order in hand is its oldest open order or question, less any message its
-provider refused (``refusal.excluded``): the reading a hand's fresh start carries (``Seat._in_hand`` takes it from
-here, so the carriage and the door never disagree). What belongs to the order in hand is the order itself and every
-message below it in its thread, by ``re`` at any depth.
+A hand holds one order at a time. Its order in hand is its oldest open order or question, excluding marked
+handoffs and messages its provider refused (``refusal.excluded``). A hand's fresh start uses this same reading
+(``Seat._in_hand``). What belongs to the order in hand is the order itself and every message below it in its thread,
+by ``re`` at any depth.
 
 The door types into a hand only what belongs to its order in hand, and that only while the hand's current launch
 has been given no other order or question. So a correction or a further order sent ``--re`` the order in hand, and an
@@ -20,15 +20,17 @@ from . import post
 
 
 def order_in_hand(store: post.Store, name: str, refused=None) -> post.Message | None:
-    """The hand's oldest open order or question, less those its provider refused; None when nothing is open."""
+    """The hand's oldest eligible open order or question, if any."""
+    runtime = store.dir.parent.parent
     if refused is None:
         from . import refusal
         refused = post.reading_value('hand-refused', (store.dir.absolute(), name),
-                                     lambda: refusal.excluded(store.dir.parent.parent, name))
+                                     lambda: refusal.excluded(runtime, name))
 
     def read():
         open_ = sorted((message for message in store.for_seat(name)
-                        if message.obligation and message.id not in refused and store.is_open(message)),
+                        if message.obligation and message.id not in refused
+                        and not post.marked_handoff(runtime, message) and store.is_open(message)),
                        key=lambda message: (message.at, message.id))
         return open_[0] if open_ else None
     # Once per seat within one reading pass (a status collection), as for_seat is; read afresh outside one.
@@ -68,6 +70,7 @@ def held(seat, store: post.Store, attempts: post.Attempts, message: post.Message
         return None
     other = sorted((each for identifier in (given(attempts, seat.name, launched.at) if attempts is not None else ())
                     if (each := by_id.get(identifier)) is not None and each.obligation
+                    and not post.marked_handoff(store.dir.parent.parent, each)
                     and not belongs(each, order, by_id)), key=lambda each: (each.at, each.id))
     if other:
         return f'waits: it comes at the fresh start after {other[-1].short}'
@@ -88,7 +91,11 @@ def blocks_fresh(seat, store: post.Store, attempts: post.Attempts) -> bool:
     """Whether open work holds a seat's fresh start after its order: any open message does, as before, except a
     hand's order in hand that waits at the door for that very fresh start."""
     open_ = store.open_for(seat.name)
-    if not open_ or seat.spec.role != 'hand' or attempts is None:
+    if seat.spec.role != 'hand':
+        return bool(open_)
+    runtime = store.dir.parent.parent
+    open_ = [message for message in open_ if not post.marked_handoff(runtime, message)]
+    if not open_ or attempts is None:
         return bool(open_)
     order = order_in_hand(store, seat.name)
     return order is None or held(seat, store, attempts, order) is None

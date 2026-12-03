@@ -319,15 +319,21 @@ def parties(runtime: Path, message: Message) -> set[str]:
 
 
 def marked_handoff(runtime: Path, message: Message) -> bool:
-    """A marked local self-order from a seat that carries handoffs between conversations."""
+    """Recognize a filed local handoff independently of today's seat declaration."""
     if message.speed != HANDOFF_SPEED or message.kind != 'order' or message.sender != message.to:
         return False
-    from . import fleet_post, forward_post, ship
-    if message.to == SHIP or not fleet_post.component(message.to) or fleet_post.owner(runtime) is None:
+    from . import fleet_post, forward_post
+    if message.to == SHIP or not fleet_post.component(message.to):
         return False
-    imported = fleet_post.provenance(runtime, message.id)
-    if imported is not None or forward_post.recorded(runtime, message.id, imported=None) is not None:
+    return (fleet_post.provenance(runtime, message.id) is None
+            and forward_post.recorded(runtime, message.id, imported=None) is None)
+
+
+def _eligible_handoff(runtime: Path, message: Message) -> bool:
+    """A new marked drop must come from a currently declared seat that carries handoffs."""
+    if not marked_handoff(runtime, message):
         return False
+    from . import ship
     folder = runtime.parent
     seats = reading_value('handoff-seats', folder.absolute(), lambda: ship._from_text(
         (folder / 'ship.toml').read_text(), folder, resolve_paths=False).seats)
@@ -1529,7 +1535,7 @@ def _drop_steps(store: Store, ship=None, *, seats: frozenset[str] | None = None,
                 hold(folder, "id already stored")  # law: post-is-files
                 continue
             try:
-                if message.speed == HANDOFF_SPEED and not marked_handoff(runtime, message):
+                if message.speed == HANDOFF_SPEED and not _eligible_handoff(runtime, message):
                     hold(folder, DROP_HANDOFF_REASON)
                     continue
                 involved = parties(runtime, message)
