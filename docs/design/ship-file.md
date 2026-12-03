@@ -211,9 +211,13 @@ The relationship also gives the tender's crew seats a narrow route into the tend
 
 Without the table the ship has no screen, and the program says so and reads nothing.
 
-`--ship` wins over `QD_SHIP`. Up sets `QD_SHIP` in each seat. Without either, a person's shell uses the invoking checkout's `ships/.default` or, when no mark exists, its sole non-template, non-practice ship. An invalid mark or several eligible ships without a mark refuses. `qd default` shows the project's default and how it was chosen. `qd default <ship>` validates the named eligible ship's declaration before writing `ships/.default`. Both forms use the invoking checkout, a checkout containing the working directory, or the project containing the installed copy's ship under `ships/`, in that order. The mark belongs to the project. Both forms refuse global `--ship` and report any shell override from `QD_SHIP` or `QD_SEAT`. A seat never selects a ship from the mark. Ship-specific commands run from an installed copy still require `--ship` or `QD_SHIP`.
+`--ship` wins over `QD_SHIP`. A bare name matches the exact `[ship].name`, which defaults to the folder's name. Fleet addresses and the argument to `qd default` use folder names. Use `./NAME` for a local folder formerly selected with a bare word.
 
-The invoking checkout passes the absolute selected folder to the ship's own copy. A copy that supports the default annotation includes it in the text proof or the JSON `default_ship` field. For an older copy the invoking checkout reports the selection on stderr before handing over the same command. Doctor warns about `QD_SHIP` in a shell that is no seat.
+A name lookup checks the invoking copy's own ship and its project's direct non-template ships and declared office. An unanchored executable can use the nearest enclosing checkout. A standalone installed copy knows its own declaration. Missing, ambiguous or incomplete lookups give a remedy before running the verb. The invoking `qd` passes a resolved absolute folder to the installed copy.
+
+With neither selector, a person's shell using the installed copy acts on that copy's ship for ordinary ship-specific commands. A checkout uses `ships/.default` or, when no mark exists, its sole non-template, non-practice ship. An invalid mark or several eligible ships without a mark refuses. Up sets `QD_SHIP` to the ship's absolute folder in every seat. A seat never selects an implicit ship.
+
+`qd default` shows the project's default and how it was chosen. `qd default <ship>` validates the eligible ship's declaration before writing `ships/.default`. Both forms use the invoking checkout, a checkout containing the working directory, or the project containing the installed copy's ship under `ships/`, in that order. Both refuse global `--ship` and report any shell override from `QD_SHIP` or `QD_SEAT`. A copy that supports the checkout default annotation includes it in the text proof or the JSON `default_ship` field. For an older copy the invoking checkout reports the selection on stderr. Doctor warns about `QD_SHIP` in a shell that is no seat.
 
 ### Project and runtime
 

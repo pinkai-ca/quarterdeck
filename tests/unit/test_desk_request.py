@@ -584,12 +584,24 @@ def test_one_word_and_global_verb_keep_the_command_parser(shell, capsys, monkeyp
     desk_request.read_stdin.assert_not_called()
 
 
-def test_ship_flag_and_no_wait_json_preserve_directed_body_and_id(shell, capsys, monkeypatch):
+@pytest.mark.parametrize('by_name', [False, True])
+def test_ship_flag_and_no_wait_json_preserve_directed_body_and_id(shell, capsys, monkeypatch, by_name):
     default = declare(shell.project / 'ships' / 'crew')
     scoped = declare(shell.project / 'ships' / 'scoped', role='member', human=False)
     (shell.project / 'ships/.default').write_text('crew\n')
+    monkeypatch.setattr(standing, 'checkout_dir', lambda: shell.project)
+    selector = 'scoped' if by_name else str(scoped)
     input_text(monkeypatch, 'file data\n')
-    assert cli.main(['--json', '--ship', str(scoped), '--no-wait', '--to', 'desk', '--', ' -literal ', 'line']) == 0
+    argv = ['--json', '--ship', selector, '--no-wait', '--to', 'desk', '--', ' -literal ', 'line']
+
+    def handoff(folder, words, *, desk_request: dict, terminal_replies):
+        cli.desk_request.read_stdin.assert_not_called()
+        assert folder == scoped and terminal_replies
+        assert desk_request[cli.copy_state.DESK_REQUEST_SCOPE_ENV] == str(scoped)
+        assert words == (['--ship', str(scoped), '--json', *argv[3:]] if by_name else argv)
+
+    monkeypatch.setattr(cli.install, 'handoff', handoff)
+    assert cli.main(argv) == 0
     order = drop(scoped)
     assert order.body == desk_request.body(' -literal  line', 'file data\n')
     assert (order.to, order.sender) == ('desk', 'ada')

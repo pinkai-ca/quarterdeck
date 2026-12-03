@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import closed_pipe, copy_state, fleet, post, post_index, ship as shipmod
+from . import closed_pipe, copy_state, fleet, post, post_index, ship as shipmod, ship_selection
 from .ship import ShipError
 
 FIRST_INPUT_SECONDS = 5
@@ -93,7 +93,7 @@ def candidate(argv: list[str]) -> Request | None:
             if not equals:
                 if i + 1 == len(argv) or argv[i + 1].startswith('-'):
                     if option == '--ship':
-                        return Request(error='--ship needs a ship folder') if explicit else None
+                        return Request(error='--ship needs a ship name or folder') if explicit else None
                     return Request(error=f'{option} needs a seat address')
                 i += 1
                 value = argv[i]
@@ -142,8 +142,11 @@ def origin(argument: str | None = None) -> tuple[shipmod.Ship | SimpleNamespace 
     """Find the shell's ship and whether its inbox needs an explicit --ship."""
     chosen = argument or os.environ.get('QD_SHIP')
     handed_scope = os.environ.pop(copy_state.DESK_REQUEST_SCOPE_ENV, None)
+    named = ship_selection.by_name(chosen)
+    if named is not None:
+        chosen = str(named)
     try:
-        ship = shipmod.load(shipmod.find(argument))
+        ship = shipmod.load(named if named is not None else shipmod.find(argument))
         return ship, None, bool(argument) or handed_scope == str(ship.folder)
     except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         refusal = (error if isinstance(error, ShipError)

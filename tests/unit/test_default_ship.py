@@ -575,23 +575,23 @@ raise SystemExit(cli.main())
     assert len(result.stderr.splitlines()) == 1
 
 
-def test_other_verbs_in_the_installed_copy_keep_requiring_a_named_ship(project, tmp_path):
+def test_an_ordinary_verb_in_the_installed_copy_uses_its_own_ship(project, tmp_path):
     folder = ship(project, "endeavour")
     qd = synthetic_copy(folder, capable=True)
-    mark(project, "endeavour\n")
-    refusal = "qd: this is a ship's own copy; name its ship with --ship or QD_SHIP\n"
+    ship(project, "defiant")
+    mark(project, "defiant\n")
 
     def invoke(*argv, **env):
         return subprocess.run([str(qd), *argv], cwd=project, capture_output=True, text=True,
                               env={**os.environ, **env})
 
     result = invoke("ledger")
-    assert (result.returncode, result.stdout, result.stderr) == (2, "", refusal)
+    assert result.returncode == 0 and "(default ship:" not in result.stdout and not result.stderr
     assert invoke("ledger", QD_SHIP=str(folder)).returncode == 0
     result = invoke("--ship", str(folder), "ledger", QD_SHIP=str(tmp_path / "absent"))
     assert result.returncode == 0 and "(default ship:" not in result.stdout
     assert invoke("laws").returncode == 0
-    assert (project / "ships/.default").read_bytes() == b"endeavour\n"
+    assert (project / "ships/.default").read_bytes() == b"defiant\n"
 
 
 @pytest.mark.parametrize(("ship_override", "seat", "notice"), [

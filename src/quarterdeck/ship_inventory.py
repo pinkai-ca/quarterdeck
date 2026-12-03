@@ -30,7 +30,7 @@ UNREADABLE = 'unreadable'
 MALFORMED = 'malformed'
 
 
-def _table(folder: Path, name: str, uid: int, *, parse=tomllib.loads) -> dict | str:
+def read_table(folder: Path, name: str, uid: int, *, parse=tomllib.loads) -> dict | str:
     try:
         with os.fdopen(os.open(folder / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
             info = os.fstat(stream.fileno())
@@ -65,14 +65,16 @@ def anchors(named: str | None, from_ship: str | None) -> tuple[Path | None, Path
     return project, _selection(project)
 
 
+def enclosing_checkout() -> Path | None:
+    here = Path.cwd()
+    return next((candidate for candidate in (here, *here.parents)
+                 if (candidate / '.git').exists() and (candidate / 'src/quarterdeck/install.py').is_file()
+                 and (candidate / 'pyproject.toml').is_file()), None)
+
+
 def project_anchor(*, allow_standalone: bool = False) -> Path | None:
     """Find the source checkout, the nearest checkout at or above cwd, or the project of the installed copy."""
-    project = standing.checkout_dir()
-    if project is None:
-        here = Path.cwd()
-        project = next((candidate for candidate in (here, *here.parents)
-                        if (candidate / '.git').exists() and (candidate / 'src/quarterdeck/install.py').is_file()
-                        and (candidate / 'pyproject.toml').is_file()), None)
+    project = standing.checkout_dir() or enclosing_checkout()
     if project is not None:
         return project
     installed = Path(sys.prefix)
@@ -192,7 +194,7 @@ def _row(folder: Path, uid: int) -> Row:
         row.problem = UNREADABLE
         return row
     row.identity = info.st_dev, info.st_ino
-    table = _table(folder, 'ship.toml', uid)
+    table = read_table(folder, 'ship.toml', uid)
     if isinstance(table, str):
         row.problem = table
     else:
@@ -214,7 +216,7 @@ def _row(folder: Path, uid: int) -> Row:
             row.tended_by = declaration.tended_by
         except (ship.ShipError, OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             row.problem = MALFORMED
-    retired = _table(folder, 'retired-seats.toml', uid)
+    retired = read_table(folder, 'retired-seats.toml', uid)
     if isinstance(retired, dict):
         seats = retired.get('seats')
         row.retired = sorted(seats) if isinstance(seats, dict) and all(process.seat_name(n) for n in seats) else MALFORMED
@@ -473,7 +475,7 @@ def _timer(item: Process, folder: Path, uid: int) -> tuple[dict, list[Path]]:
         if item.cwd is None or item.cwd[0] != Path('/') or folder.resolve() != folder:
             return result, []
         scratch = pool_fence._read(folder)
-        record = _table(folder / pool_fence.SCRATCH, disposable_lease.TIMER_RECORD, uid, parse=json.loads)
+        record = read_table(folder / pool_fence.SCRATCH, disposable_lease.TIMER_RECORD, uid, parse=json.loads)
         if not isinstance(record, dict) or (record.get('pid'), record.get('start')) != (item.pid, str(item.start)):
             return result, []
         lease = disposable_lease._lease(scratch)

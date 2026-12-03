@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 
-from . import copy_state, operational_notices, servicectl, ship as shipmod
+from . import copy_state, operational_notices, servicectl, ship as shipmod, ship_selection
 from . import headlines
 from .procstat import EXITED
 
@@ -404,7 +404,7 @@ def command_folder(argv):
         folder = os.environ['QD_SHIP']
     else:
         return None
-    if not folder or folder.startswith('-'):
+    if not folder or folder.startswith('-') or ship_selection.is_name(folder):
         return None
     return folder
 

@@ -472,7 +472,8 @@ def test_answers_file_validation_is_an_ordinary_refusal(tmp_path, document):
         setup.read_answers(args)
 
 
-def test_non_tty_cli_uses_same_setup_without_inherited_ship_handoff(answers, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("by_path", [False, True])
+def test_non_tty_cli_uses_same_setup_without_inherited_ship_handoff(answers, tmp_path, monkeypatch, capsys, by_path):
     text, orders, _ = setup.template("office")
     ship.create(tmp_path / "office", text, orders)
     file = tmp_path / "answers.json"
@@ -482,7 +483,10 @@ def test_non_tty_cli_uses_same_setup_without_inherited_ship_handoff(answers, tmp
     monkeypatch.setattr(cli, "handoff", lambda *_: pytest.fail("setup must use its explicit target, not an inherited ship"))
     monkeypatch.setenv("QD_SHIP", str(tmp_path / "unrelated"))
     monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False))
-    assert cli.main(["setup", "--answers", str(file)]) == 0
+    monkeypatch.chdir(tmp_path)
+    selector = ["--ship", "./ships/crew"] if by_path else []
+    assert cli.main([*selector, "setup", "--answers", str(file)]) == 0
+    assert ship.load(Path(answers["folder"])).name == "example"
     assert "Desk access" in capsys.readouterr().out
     assert operations.calls[-3:] == ["up", "status", "access"]
 

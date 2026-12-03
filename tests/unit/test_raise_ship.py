@@ -106,10 +106,13 @@ def test_desk_reuses_an_exact_person_approval_and_resumes_without_editing(projec
     assert answer_files == list((office.runtime / "raise" / "mission").glob("*.answer-*.json"))
 
 
-def test_cli_raise_uses_the_office_entry_in_a_persons_shell(project, monkeypatch, capsys):
+@pytest.mark.parametrize("by_name", [False, True])
+def test_cli_raise_uses_the_office_entry_in_a_persons_shell(project, monkeypatch, capsys, by_name):
     root, office, calls = project
     monkeypatch.setattr(cli, "handoff", lambda *_: pytest.fail("raise is a fleet entry"))
-    assert cli.main(["raise", "default", "new-crew", "--untended", "--accept", "yes"]) == 0
+    monkeypatch.setattr("sys.prefix", str(office.runtime / "venv"))
+    selector = ["--ship", "office"] if by_name else []
+    assert cli.main([*selector, "raise", "default", "new-crew", "--untended", "--accept", "yes"]) == 0
     assert calls[0].folder == root / "ships" / "new-crew"
     assert "Fleet address: new-crew" in capsys.readouterr().out
 

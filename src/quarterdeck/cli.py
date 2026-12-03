@@ -22,7 +22,7 @@ from . import resting_failover
 from . import (__version__, check, copy_state, daily_live, doctor, drill, harness as harnesses, install, ledger, post, relaunch_intent, sandbox, seat as seatmod, service,
                ship as shipmod, standing, watch)
 from .output import Reading
-from . import closed_pipe, desk_request, ledger_reading, lifecycle, output
+from . import closed_pipe, desk_request, ledger_reading, lifecycle, output, ship_selection
 from .ship import ShipError
 from .harness.capabilities import selection_label
 from .tmux import CUTOVER, Tmux, TmuxError, ship_socket as shipsocket
@@ -119,7 +119,16 @@ def ship_folder(args: argparse.Namespace) -> Path:
     resolved = getattr(args, 'ship_folder', None)
     if resolved is None:
         try:
-            resolved = shipmod.find(args.ship)
+            selector = args.ship or os.environ.get('QD_SHIP')
+            if takes_named_ship(args) and ship_selection.is_name(selector):
+                seat = getattr(args, 'seat', None)
+                plain_fresh = (args.run is cmd_fresh and seat and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', seat)
+                               and args.cancel is None and not args.release)
+                words = ('fresh', seat) if plain_fresh else ('status',)
+                resolved = ship_selection.by_name(selector, verb=words)
+                args.pin_ship_name = True
+            else:
+                resolved = shipmod.find(args.ship)
         except ShipError as error:
             resolved = error
         args.ship_folder = resolved
@@ -137,23 +146,26 @@ def needs_ship(args: argparse.Namespace) -> bool:
 
 
 def choose_default(args: argparse.Namespace, argv: list[str]) -> list[str]:
-    """With no --ship and no QD_SHIP, a person's shell acts on the default ship, named from then on.
+    """With no selector, a person acts on the installed copy's ship or the checkout default.
 
     The choice is made once, here, and passed on as --ship, so the ship's own copy acts on the same folder; the
     copy learns it was the default from HANDED, which nothing launched afterwards inherits."""
     handed = os.environ.pop(HANDED, None)
     args.default_ship = None
-    if handed and args.ship:
+    if handed and args.ship and not ship_selection.is_name(args.ship):
         if Path(args.ship).expanduser().resolve() == Path(handed).resolve():
             args.default_ship = Path(handed).name
         return argv
     if args.ship or os.environ.get("QD_SHIP") or os.environ.get("QD_SEAT") or not needs_ship(args):
         return argv
+    if (own := ship_selection.installed_ship()) is not None:
+        args.ship = str(own.resolve())
+        return ['--ship', args.ship, *argv]
     try:
         folder, name = shipmod.choose(None)
     except ShipError:
         return argv  # the verb refuses, saying why
-    args.ship, args.default_ship = str(folder), name
+    args.ship, args.default_ship, args.ship_folder = str(folder), name, folder
     return ["--ship", str(folder), *argv]
 
 
@@ -242,6 +254,8 @@ def handoff(args: argparse.Namespace, argv: list[str]) -> None:
         folder = ship_folder(args)
     except ShipError:
         return  # the verb says what is wrong with the ship folder
+    if getattr(args, 'pin_ship_name', False):
+        argv = ship_selection.pin(argv, folder)
     if args.default_ship:
         os.environ[HANDED] = str(folder)
     try:
@@ -269,7 +283,7 @@ class MainParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     parser = MainParser(prog="qd", description=__doc__.split("\n\n")[0], epilog=desk_request.help_text(),
                         formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
-    parser.add_argument("--ship", help="the ship folder (default: $QD_SHIP, else the default ship: qd default)")
+    parser.add_argument("--ship", help="the ship, by its exact name or by its folder; a bare word is a name, so write ./NAME for a folder where you stand; overrides QD_SHIP")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     parser.add_argument("--version", action="version", version=f"qd {__version__}")
     verbs = parser.add_subparsers(title="verbs", metavar="<verb>", parser_class=argparse.ArgumentParser)
@@ -520,6 +534,8 @@ def parse_value(raw: str) -> object:
 def cmd_setup(args: argparse.Namespace) -> list[str]:
     from . import setup
     try:
+        if (folder := ship_selection.by_name(args.ship)) is not None:
+            args.ship = str(folder)
         return setup.first_step(args)
     except OSError as error:
         raise ShipError(f"setup could not access its requested files: {error}; correct the path or permissions and rerun qd setup") from None
@@ -536,6 +552,8 @@ def cmd_init(args: argparse.Namespace) -> list[str]:
 def cmd_raise(args: argparse.Namespace) -> list[str]:
     from . import raise_ship
     try:
+        if (folder := ship_selection.by_name(args.ship)) is not None:
+            args.ship = str(folder)
         return raise_ship.run(args)
     except (OSError, ValueError) as error:
         raise ShipError(f"raise could not read or save its proposal: {error}; retain the office records and resolve the files before retrying") from None
@@ -712,7 +730,10 @@ def cmd_attach(args: argparse.Namespace) -> None:
 def cmd_ls(args: argparse.Namespace) -> Reading:
     from . import ship_inventory
 
-    return ship_inventory.reading(args.ship, os.environ.get('QD_SHIP'))
+    from_ship = os.environ.get('QD_SHIP')
+    if (folder := ship_selection.by_name(args.ship or from_ship)) is not None:
+        return ship_inventory.reading(str(folder), None)
+    return ship_inventory.reading(args.ship, from_ship)
 
 
 def cmd_restart(args: argparse.Namespace) -> str:
@@ -1401,6 +1422,8 @@ def cmd_desk_request(parser: argparse.ArgumentParser, argv: list[str], request: 
             handoff_env = {copy_state.DESK_REQUEST_ENTRY_ENV: qd}
             if scoped:
                 handoff_env[copy_state.DESK_REQUEST_SCOPE_ENV] = str(origin.folder)
+            if ship_selection.is_name(request.ship):
+                argv = ship_selection.pin(argv, origin.folder)
             install.handoff(origin.folder, argv, desk_request=handoff_env, terminal_replies=True)
 
         sentence = request.sentence if request.sentence.strip() else ''
