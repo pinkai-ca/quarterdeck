@@ -506,7 +506,7 @@ def program_label(name: str) -> str:
 
 
 def show_programs(conversation: Conversation, available: dict) -> None:
-    conversation.say("Setup programs")
+    conversation.say("Programs")
     for name in STANDARD_PROGRAMS:
         found = name in available and available[name][0].passed
         presence = "found on PATH" if found else "not found on PATH"

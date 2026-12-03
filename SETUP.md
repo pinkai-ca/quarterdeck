@@ -33,7 +33,7 @@ Ask in this order, a question or two at a time. Offer a suggestion with each, so
 4. **The project.** Ask for the existing folder the crew will work in. Setup requires that folder to exist.
 5. **The desk and the crew.** The desk is the agent they talk to, and it sits in their office. The crew is a captain, who turns their word into orders and reviews the work, and an engineer, who builds it. For each of the three:
    - a display name, such as Desk, Captain or Engineer;
-   - a harness, from the standard programs found on PATH;
+   - a harness, chosen from those of the six that are on your PATH;
    - a model and an effort. Suggest `high` when the program and model offer it. Otherwise, offer the program's default. `qd --json controls --harness <name>` shows the efforts Quarterdeck knows about. Tell your person that setup has not checked the choices against their account.
 6. **What each harness runs on**: a subscription they are signed in to, an API key, or a local model. For a key, ask for the name of the variable that holds it, never its value. For a local model, ask for its address: the model must be running there. Where a seat may fall back on a second of these, in which order.
 
@@ -66,7 +66,7 @@ For the ship below, this is the whole file:
 ```
 
 - `use_defaults` takes setup's own suggestion for every answer the file leaves out.
-- Standard setup uses `claude`, `codex`, `grok`, `antigravity`, `opencode` and `pi`. You can also name another registered program explicitly.
+- Setup offers `claude`, `codex`, `grok`, `antigravity`, `opencode` and `pi`. You can also name any other program Quarterdeck knows, if it is installed.
 - A key is given under `key_env` as the name of the variable that holds it, never as its value.
 - The project folder must exist: setup never makes it.
 - `qd setup --help` lists every answer. An answer's name in the file is its flag's name, with `_` for `-`.

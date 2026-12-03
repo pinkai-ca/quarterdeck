@@ -678,7 +678,7 @@ def test_terminal_can_stop_at_office_without_crew_questions(answers, tmp_path, m
     result = setup.first_step(argparse.Namespace(json=False), operations=operations, conversation=conversation)
     assert "Office ready" in result[-1]
     assert len(calls) == 1 and operations.calls == ["discover", "access"]
-    assert lines[1] == "Setup programs"
+    assert lines[1] == "Programs"
     assert len([line for line in lines if line.endswith("found on PATH")]) == 6
     assert len(prompts) == 3
     assert prompts[1].startswith("Create this project's office")
@@ -802,7 +802,7 @@ def test_ordinary_preview_lists_the_six_and_defaults_to_a_standard_program(path_
         install("muse")
     code, text, error = invoke()
     assert text.splitlines()[:7] == [
-        "Setup programs",
+        "Programs",
         "Claude Code (claude): found on PATH",
         "Codex (codex): found on PATH",
         "Grok Build (grok): not found on PATH",

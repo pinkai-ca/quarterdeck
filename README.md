@@ -45,7 +45,7 @@ Give the harness you already use this prompt:
 Clone https://github.com/pinkai-ca/quarterdeck and follow its SETUP.md to set up my first ship.
 ```
 
-It installs Quarterdeck, finds the standard programs on your PATH, and asks you the rest: what the crew calls you, your project's folder, and the harness, model and effort of each agent. It shows you the whole ship before it writes anything:
+It installs Quarterdeck, finds which of the six programs the guides cover are on your PATH, and asks you the rest: what the crew calls you, your project's folder, and the harness, model and effort of each agent. It shows you the whole ship before it writes anything:
 
 ```
 Operator name:  Admiral
