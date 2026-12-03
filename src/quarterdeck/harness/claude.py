@@ -194,12 +194,23 @@ def _derived_session(entry, session: str) -> bool:
             and (entry['via'] in ('resume', 'branch') or entry['via'] == 'compact' and entry['id'] == session))
 
 
+def _data_flow_web_search(item) -> bool:
+    """The program's record of its own WebSearch call, measured on 2.1.331: exactly its tool name, the call's id and
+    one result count, a single nested non-negative integer. No other tool is measured."""
+    web = item.get('web') if isinstance(item, dict) else None
+    return (isinstance(item, dict) and item.keys() == {'tool_name', 'tool_use_id', 'web'}
+            and item['tool_name'] == 'WebSearch'
+            and isinstance(item['tool_use_id'], str) and TOOL_USE_ID.fullmatch(item['tool_use_id']) is not None
+            and isinstance(web, list) and len(web) == 1 and isinstance(web[0], list) and len(web[0]) == 1
+            and type(web[0][0]) is int and web[0][0] >= 0)
+
+
 def _data_flow_snapshot_item(item) -> bool:
     # Remote Control events still need their own startup or input join.
     if _data_flow_event(item):
         return item['tool_name'] not in REMOTE_CONTROL_EVENTS
     return (_data_flow_snapshot_tool(item) or _data_flow_response(item)
-            or _data_flow_memory_write(item) or _data_flow_update_event(item))
+            or _data_flow_memory_write(item) or _data_flow_update_event(item) or _data_flow_web_search(item))
 
 
 def data_flow_metadata(row) -> bool:
@@ -219,7 +230,9 @@ def data_flow_metadata(row) -> bool:
             # link it restates is bookkeeping too; a Remote Control input never is.
             return all(_data_flow_snapshot_item(item) or _data_flow_link(item) for item in items)
         return (all(_data_flow_response(item) or _data_flow_memory_write(item) for item in items)
-                or _data_flow_update(items) or _data_flow_bookkeeping(items))
+                or _data_flow_update(items) or _data_flow_bookkeeping(items)
+                or any(map(_data_flow_web_search, items)) and any(map(_data_flow_response, items))
+                and all(_data_flow_web_search(item) or _data_flow_response(item) for item in items))
     if kind == 'data-flow-incomplete':
         codes = row.get('codes')
         return (fields == {'codes'} and isinstance(codes, list) and bool(codes)

@@ -335,6 +335,9 @@ UNKNOWN_EVENT = dict(event_id=EVENT.format(7), source=dict(type='unknown', id=No
 LISTED_RESPONSE = dict(listed=['msg_SyntheticOld'], response_id='msg_SyntheticNew')
 READ_EVENT = dict(event_id=EVENT.format(4), tool_name='Read')
 LINK = {'event_id': EVENT.format(1), 'tool_name': 'RemoteControlLinked'}
+# The program's record of its own WebSearch call (measured on 2.1.331): the call's id and one result count.
+WEB = {'tool_name': 'WebSearch', 'tool_use_id': 'toolu_SyntheticWeb', 'web': [[3]]}
+REMOTE_INPUT = {'event_id': EVENT.format(2), 'tool_name': 'RemoteControlInput'}
 
 
 MEASURED_RECORDS = [
@@ -536,6 +539,22 @@ def test_damaged_or_unknown_append_leaves_cold_and_carried_counts_unknown(tmp_pa
     ([SESSION_EVENT, RESPONSE], False),
     ([SESSION_EVENT, LISTED_RESPONSE, LISTED_RESPONSE], False),
     ([SHORT_MEMORY, SESSION_EVENT], False),
+    # Near misses of the measured WebSearch record: another tool, a bool, two numbers, an extra key, a mixed remote item.
+    ([dict(WEB, tool_name='WebFetch'), RESPONSE], False),
+    ([dict(WEB, web=[[True]]), RESPONSE], False),
+    ([dict(WEB, web=[[3, 4]]), RESPONSE], False),
+    ([dict(WEB, web=[[3], [4]]), RESPONSE], False),
+    ([dict(WEB, web=[[-1]]), RESPONSE], False),
+    ([dict(WEB, web=[3]), RESPONSE], False),
+    ([dict(WEB, extra=1), RESPONSE], False),
+    ([dict(WEB, tool_use_id='synthetic-id'), RESPONSE], False),
+    ([WEB, REMOTE_INPUT, RESPONSE], False),
+    ([WEB, SHORT_MEMORY], False),
+    ([WEB], False),  # references alone in a plain row: measured only beside a response
+    ([WEB, dict(WEB, tool_use_id='toolu_SyntheticWebTwo')], False),
+    ([dict(WEB, tool_name='WebFetch')], True),
+    ([dict(WEB, web=[[False]])], True),
+    ([WEB, REMOTE_INPUT], True),
 ])
 def test_331_remote_and_unmeasured_entries_stay_unknown(tmp_path, records, snapshot):
     native = Native(tmp_path / 'record.jsonl', 'claude')
@@ -596,6 +615,11 @@ def test_the_mixed_remote_input_is_a_named_move_hold_in_the_record_reading(tmp_p
     ([LINK, RESPONSE, {'tool_name': 'Write', 'tool_use_id': 'toolu_Synthetic'}], True),
     ([READ_EVENT], False),  # one native tool event alone in its row
     ([dict(READ_EVENT, tool_name='WebFetch')], False),
+    # The program's record of its WebSearch calls, beside response items, and in a compaction snapshot.
+    ([WEB, RESPONSE], False),
+    ([WEB, dict(WEB, tool_use_id='toolu_SyntheticWebTwo', web=[[0]]), RESPONSE, LISTED_RESPONSE], False),
+    ([WEB], True),
+    ([dict(tool_name='Bash', tool_use_id='toolu_SyntheticBash'), WEB, LINK, RESPONSE], True),
 ])
 def test_the_measured_bookkeeping_rows_read_as_metadata_never_as_input(tmp_path, records, snapshot):
     """The two shapes of 2 December's diagnosis: no input in them, so nothing is skipped, the quiet time reads, the tool
