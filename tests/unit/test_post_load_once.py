@@ -58,7 +58,7 @@ def test_bad_reply_reference_is_resolved_once_and_refused(
         drydock, capsys, operator, monkeypatch, ambiguous, address):
     ship = shipmod.load(drydock)
     store = post.Store(ship.runtime)
-    reference = 'ord-abcdef'
+    reference = 'ord-1234'
     if ambiguous:
         root = store.new('order', 'captain', 'operator', 'Synthetic work')
         store.write(replace(root, id=root.id.replace('-captain-', '-worker-1-'), sender='worker-1'))

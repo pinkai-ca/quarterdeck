@@ -1706,7 +1706,7 @@ def cmd_thread(args: argparse.Namespace) -> Reading:
         raise ShipError('--part is for text output and --snapshot requires --part')
     store = post.Store(ship.runtime)
     thread = None
-    if ship.post_index:
+    if getattr(ship, 'post_index', False):
         from .post_lookup import try_read
         thread = try_read(store, args.message, reader=reader)
         if thread is None:

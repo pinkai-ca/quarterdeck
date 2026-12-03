@@ -65,15 +65,15 @@ def test_reference_and_thread_use_the_canonical_bytes(ordinary_store, holder):
 
 def test_exact_legacy_and_current_shorts_and_missing(ordinary_store, holder):
     _, store, root, _ = ordinary_store
-    legacy = replace(root, id='ord-20261130-0000-captain-a1b2')
-    other = replace(legacy, id='ord-20261130-0001-captain-a1b2')
+    legacy = replace(root, id='ord-20300101-0000-captain-abcd')
+    other = replace(legacy, id=legacy.id.replace('-0000-', '-0001-'))
     store.write(legacy)
     holder.refresh()
     assert post.Message.from_json(holder.answer(legacy.short, None, deadline()).decode()) == legacy
     store.write(other)
     holder.refresh()
     assert holder.answer(legacy.short, None, deadline()) is None
-    assert holder.answer('ord-a1b', None, deadline()) is None
+    assert holder.answer(legacy.short[:-1], None, deadline()) is None
     assert post.Message.from_json(holder.answer(other.id, None, deadline()).decode()) == other
     assert post.Message.from_json(holder.answer(root.short, None, deadline()).decode()) == root
 
