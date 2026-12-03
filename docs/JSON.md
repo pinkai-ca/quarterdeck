@@ -47,7 +47,7 @@ Detailed seat rows show `scratch` for managed Claude scratch and
 null otherwise. Its `bytes` is the allocated size of the seat's scratch tree, or null
 if the bounded reading could not finish. Its `issue` reports filesystem
 exhaustion or unavailable evidence. Exhaustion describes the filesystem when
-read. A native spill failure earlier in a turn may leave no evidence there.
+read. A spill write the program refused while the disk was full is not recorded once space returns.
 
 Each JSON status call marks demand under the runtime's private status folder. While no
 clients are attached, the service makes its ordinary periodic whole readings only
