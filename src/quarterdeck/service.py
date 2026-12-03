@@ -226,8 +226,10 @@ class Service:
         from . import jail_end, write_bound  # noqa: F401  (jail_end registers its hold with relaunch_intent)
         bound = write_bound.Alarm(self).start()  # its own thread and period: a hung pass never delays it
         arrivals = service_wait.Arrivals(self.runtime)
+        stop = Stop(self.runtime, self.lock)
+        stop.log_path = getattr(self, 'log_path', None)  # its stop's observations go to this log
         try:
-            with Stop(self.runtime, self.lock).installed():
+            with stop.installed():
                 self.claim_service_start = None
                 try:
                     info = servicectl.lock_path(self.runtime).lstat()
@@ -262,6 +264,8 @@ class Service:
             bound.close()
             if driver := getattr(self, 'account_driver', None):
                 driver.close()
+            if (unwound := getattr(stop, 'unwound', None)) is not None:
+                unwound()  # last: a received stop's unwinding is done (a stop that observes nothing has none)
 
     def rebind(self) -> None:
         """A service that found its ship on tmux's default server follows it to its own once it has moved.
@@ -689,6 +693,7 @@ class Service:
         runtime = getattr(self, 'runtime', None)
         if runtime is None:
             return  # a partial service built for one step's test has no runtime to stamp
+        shutdown.note_duty(runtime, duty)  # in memory: what a stop finds the loop doing
         try:
             servicectl.write_pass(runtime, duty)
         except OSError:
