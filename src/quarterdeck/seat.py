@@ -316,6 +316,7 @@ SEAT_HOLDS = "seat-holds.json"  # runtime/seat-holds.json: the service's steps h
 _DIGESTS: dict = {}
 _DECIDED: dict = {}  # a seat's attempts folder -> its last answer, kept by the stamps of the files it read
 _IN_HAND: set = set()  # the attempts this process is starting now: its own readers may read them before 'go'
+_LAUNCH_READINGS = 3  # launched(): readings of a launch whose check moved under it, at most, in all
 
 
 def _launch_digest(trusted: Path) -> str | None:
@@ -917,9 +918,42 @@ class Seat:
         start is not decided or its decision does not name it (_start_decided)."""
         # Called through the class, so that launched() reads only the seat's attributes, as it always has: a reader
         # that stands in for a seat with those attributes alone gets the same reading and the same check.
-        result = Seat._read_launched(self)
-        Seat._start_decided(self, result)
-        return result
+        # The record and the attempt are two reads. A start between them (the old one retired and its record gone, a
+        # successor's record and 'go' written) leaves a reading of one moment checked against another. A mismatch is
+        # read again only where the launch or its newest attempt moved while it was read, three readings at most; one
+        # that stands on a steady reading holds as ever, and one still moving at the third says so.
+        from . import start_attempt
+        for reading in range(1, _LAUNCH_READINGS + 1):
+            seen = Seat._launch_moment(self)
+            result = Seat._read_launched(self)
+            try:
+                Seat._start_decided(self, result)
+            except LaunchUnreadable as refused:
+                if start_attempt.MISMATCHED not in str(refused) or seen is None:
+                    raise
+                after = Seat._launch_moment(self)
+                if after is None or after == seen:  # movement is two readable samples that differ, nothing less
+                    raise
+                if reading == _LAUNCH_READINGS:
+                    raise LaunchUnreadable(f"{self.trusted.name}{start_attempt.CHANGING}") from refused
+            else:
+                return result
+        raise AssertionError('unreachable: the last reading returns or raises')
+
+    def _launch_moment(self) -> tuple | None:
+        """The stamps a launch's check rests on: its record, 'latest', and the newest attempt's decision and retirement.
+        None where they cannot be read, before the read or after its check, which shows no movement: the refusal stands
+        as read. A file that is absent is its own None inside a readable sample, and its coming or going is movement."""
+        from . import start_attempt
+        try:
+            newest = start_attempt.latest(self.trusted)
+            marks = () if newest is None else tuple(
+                trusted_cache.stamp(newest.path / name) for name in (start_attempt.DECISION, start_attempt.RETIRED))
+            return (trusted_cache.stamp(self.trusted / trusted_files.LAUNCH),
+                    trusted_cache.stamp(start_attempt.folder(self.trusted) / start_attempt.LATEST),
+                    None if newest is None else newest.id, marks)
+        except (OSError, start_attempt.Damaged):
+            return None
 
     def _start_decided(self, result: Launched | None) -> None:
         """A few small reads, no scan: the newest attempt ('latest'), its decision and its marks. A launch with no

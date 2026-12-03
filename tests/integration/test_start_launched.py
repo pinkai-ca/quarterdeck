@@ -199,3 +199,74 @@ def test_the_undecided_moment_report_when_named(drydock, tmux, monkeypatch, requ
     spans.sort()
     pytest.fail(f'UNDECIDED MOMENT (on purpose): {len(spans)} starts, ms from latest to go: min {spans[0]:.0f}, '
                 f'median {spans[len(spans) // 2]:.0f}, max {spans[-1]:.0f}')
+
+
+
+def gap_reads(seat, monkeypatch, gaps):
+    """launched()'s reads of the launch, the first ``gaps`` of them landing in a start's gap: the record is not on file
+    at that moment and is back (a new stamp: renamed back) before the check reads the attempt."""
+    path = seat.trusted / trusted_files.LAUNCH
+    aside = path.with_name('synthetic-gap')
+    original, reads = seatmod.Seat._read_launched, []
+
+    def read(reader):
+        if len(reads) < gaps and path.exists():
+            path.rename(aside)
+            try:
+                reads.append(original(reader))
+            finally:
+                aside.rename(path)
+        else:
+            reads.append(original(reader))
+        return reads[-1]
+    monkeypatch.setattr(seatmod.Seat, '_read_launched', read)
+    return reads
+
+
+def test_a_start_between_the_launch_read_and_its_check_is_read_again(seat, monkeypatch):
+    """The record and the attempt are two reads: a launch read empty in the gap of a start (the old record gone, the
+    successor's record and 'go' not yet written), then checked against that successor's 'go', is a reading of two
+    moments. Its launch moved while it was read, so launched() reads it again and finds it; nothing was wrong."""
+    reader = again(seat)
+    reads = gap_reads(seat, monkeypatch, gaps=1)
+    launched = reader.launched()
+    assert reads[0] is None and launched is not None and len(reads) == 2, 'the gap was read, then the launch on file'
+    assert launched.pid == sa.latest(seat.trusted).decision()['pid']
+
+
+def test_a_mismatch_on_a_steady_reading_holds_as_ever_without_reading_again(seat, monkeypatch):
+    (seat.trusted / trusted_files.LAUNCH).unlink()
+    reader = again(seat)
+    reads = gap_reads(seat, monkeypatch, gaps=0)
+    with pytest.raises(LaunchUnreadable, match='missing without its retirement') as refused:
+        reader.launched()
+    assert str(refused.value) == 'worker-1' + sa.MISMATCHED + ' (its launch record is missing without its retirement)'
+    assert reads == [None], 'nothing moved: one reading, its refusal as before'
+
+
+def test_a_launch_still_moving_at_the_third_reading_says_so(seat, monkeypatch):
+    reader = again(seat)
+    reads = gap_reads(seat, monkeypatch, gaps=10)
+    with pytest.raises(LaunchUnreadable) as refused:
+        reader.launched()
+    assert str(refused.value) == 'worker-1: its start was changing while read' == 'worker-1' + sa.CHANGING
+    assert reads == [None, None, None], 'three readings in all, every one in a gap'
+
+
+@pytest.mark.parametrize('unavailable', ['before', 'after'])
+def test_a_sample_that_cannot_be_read_shows_no_movement(seat, monkeypatch, unavailable):
+    """Movement is two readable samples that differ: a sample that cannot be read, before the read or after its
+    check, keeps the refusal as read, though the launch did move in its gap."""
+    reader = again(seat)
+    reads = gap_reads(seat, monkeypatch, gaps=1)
+    original, samples = seatmod.Seat._launch_moment, []
+
+    def moment(holder):
+        samples.append(None if (unavailable == 'before') == (not samples) else original(holder))
+        return samples[-1]
+    monkeypatch.setattr(seatmod.Seat, '_launch_moment', moment)
+    with pytest.raises(LaunchUnreadable) as refused:
+        reader.launched()
+    assert str(refused.value) == 'worker-1' + sa.MISMATCHED + ' (its launch record is missing without its retirement)'
+    assert reads == [None], 'one reading, its refusal as before'
+    assert (samples[0] is None, samples[-1] is None) == ((True, True) if unavailable == 'before' else (False, True))

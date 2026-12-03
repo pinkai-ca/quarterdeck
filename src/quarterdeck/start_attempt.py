@@ -129,6 +129,7 @@ UNREADABLE = ' held: the record of an earlier start of it cannot be read; nothin
 CANCELLED = ': its undecided start was cancelled; it never started'
 MISMATCHED = (' held: an earlier start of it was given its go, but its launch record does not match; a program of it '
               'may be running; nothing more is started')
+CHANGING = ': its start was changing while read'  # launched(): a mismatch whose launch or attempt kept moving
 
 IDENTITY = ('pane', 'pid', 'start', 'at')  # a launch's identity: qd may update its record in place (an answered
 # question, an opening's notice), which changes its digest but never these
