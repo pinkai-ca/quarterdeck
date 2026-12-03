@@ -1674,6 +1674,8 @@ class Seat:
             (self.trusted / trusted_files.RECORD).unlink(missing_ok=True)
         path = self._path()
         jailed = self.ship.jailed(self.spec, pool)
+        from .harness import scratch as scratchmod
+        scratch = scratchmod.choose(self, resume_id)
 
         def command(opening: str | None) -> tuple[Launch, list[str]]:
             if self._check_opening is not None:
@@ -1683,6 +1685,8 @@ class Seat:
                 launch = launch_with_record(spec, pool, self.home, brief, target.id, opening, target.record)
             else:
                 launch = self.harness.launch(spec, pool, self.home, brief, resume_id, opening)
+            if scratch is not None:
+                launch = scratch.apply(launch)
             if shutil.which(launch.argv[0], path=path) is None:
                 raise ShipError(f"{self.name}: {launch.argv[0]} is not on the PATH qd runs with; install it, or put it on that PATH")
             if key_route is not None:  # the launcher fills it: a launch's environment reaches tmux's and bwrap's arguments
@@ -1753,6 +1757,8 @@ class Seat:
                 carriage_plan.publish(planned)
             except (OSError, UnicodeError, carriage_plan.ImpossibleBudget) as error:
                 raise ShipError(f'{self.name}: bounded carriage could not be published ({error}); nothing was started') from None
+        if scratch is not None:
+            scratch.prepare(self.name)
         at = datetime.now(timezone.utc).isoformat()  # before the program can write a record (law: one-record)
         route = provenance.provider_route(pool)
         # One certain start (start_attempt, start_gate): the window runs only the gate, which waits; the launch record

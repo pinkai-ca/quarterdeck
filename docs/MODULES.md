@@ -10,6 +10,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `status_snapshot.py` | service-produced full and dashboard JSON status, bounded by the reading’s age and owner, with the dashboard privacy policy applied on read and title withholding derived from the observed post graph |
 | `check.py` | `qd check`, the live proof of an installed program; scoped report filing through the shared post door when no service is alive |
 | `check_capacity.py` | a nightly check's one-pass reservation of an existing shared test slot, held through its cleanup |
+| `harness/scratch.py` | binds new Claude conversations to a private scratch directory and reports its allocated size and available space in detailed status |
 | `compaction_alert.py` | an idle seat that is ready for a fresh start by hand: one report to the systems seats for each such reading, and a named alarm while no systems seat is up |
 | `cost_evidence.py` | a turn's cost evidence, kept beside the Ledger's turns |
 | `credential.py` | the one link a seat shares with its pool, reseeded and relinked on the tick, never from a jailed seat, a seat on an endpoint pool, or a launch naming a pool not declared for the seat. Directory locking for subscription refreshes across ships. Metadata-only review holds and their audited release |

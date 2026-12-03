@@ -43,6 +43,12 @@ uses the independent reading and says `cold: independent reading at <time>`.
 All existing feed fields keep their names and values. Plain text status and watch
 continue to collect independently.
 
+Detailed seat rows show `scratch` for managed Claude scratch and
+null otherwise. Its `bytes` is the allocated size of the seat's scratch tree, or null
+if the bounded reading could not finish. Its `issue` reports filesystem
+exhaustion or unavailable evidence. Exhaustion describes the filesystem when
+read. A native spill failure earlier in a turn may leave no evidence there.
+
 Each JSON status call marks demand under the runtime's private status folder. While no
 clients are attached, the service makes its ordinary periodic whole readings only
 for five minutes after the latest call. The minute-by-minute site feed keeps that

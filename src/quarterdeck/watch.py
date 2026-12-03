@@ -23,7 +23,7 @@ from . import handoff_refresh, keyfile, trusted_files
 from . import post_retirement, accounting_health, acts, check_outcome, credential, idle, ledger, move_hold, server_recovery, pending as pending_delivery, post, post_dir, program_use, providers, quota, record_owner, recovery, request_queue, servicectl as service
 from .door import Door, Reading
 from .harness.capabilities import selection_label
-from .harness import operational_models, reading_scope
+from .harness import operational_models, reading_scope, scratch as scratchmod
 from .harness.base import record_fingerprint
 from . import resting_failover
 from .seat import SEAT_HOLDS, LaunchUnreadable, Seat, SelectionChanging, UnresolvedSeat, launch_pool_refusal, leftover_seats, seats
@@ -162,6 +162,7 @@ class SeatReading:
     person_quiet: dict | None = None  # human sessions only, from the kept fact alone
     selection_warning: str | None = None
     model_screen_effort: str | None = None  # only from the same footer as the observed model
+    scratch: scratchmod.Reading | None = None
 
     @property
     def selection_text(self) -> str | None:
@@ -263,7 +264,8 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None) -> Sea
                        model_mode=seat.spec.model_mode, effort_mode=seat.spec.effort_mode, wake=wake,
                        selection_warning=observed.get('selection_warning'),
                        model_screen_effort=observed.get('model_screen_effort'),
-                       person_quiet=person_quiet(seat) if seat.session.human else None)
+                       person_quiet=person_quiet(seat) if seat.session.human else None,
+                       scratch=scratchmod.reading(seat.folder))
 
 
 def tokens_today(seat: Seat | UnresolvedSeat) -> ledger.Count:
@@ -493,6 +495,8 @@ def render_table(data: dict) -> list[str]:
         rows.append(f"{r.name:<10} {str(r.activity):<24} {str(r.door):<40} {r.order_text:<10} {str(r.today):>12}  {r.harness_text} · {r.provider_name or 'unknown'} · {r.pool} · {r.model_text} · {r.effort_text}")
         if warning := getattr(r, 'selection_text', None):
             rows.append(f"  {warning}")
+        if scratch := getattr(r, 'scratch', None):
+            rows.append(f"  {scratch.text()}")
         if r.compaction:
             rows.append(f"  {r.compaction}")
         if r.wake:
@@ -602,6 +606,8 @@ def render_full(data: dict) -> list[str]:
              f"  {r.harness_text} · provider {r.provider_name or 'unknown'} · pool {r.pool} · model {r.model_text} · effort {r.effort_text}"]
     if warning := getattr(r, 'selection_text', None):
         lines.append(f"  {warning}")
+    if scratch := getattr(r, 'scratch', None):
+        lines.append(f"  {scratch.text()}")
     if r.compaction:
         lines.append(f"  {r.compaction}")
     lines += ['  ' + request_queue.describe(row) for row in data.get('requests', ())]
