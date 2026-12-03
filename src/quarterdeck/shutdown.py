@@ -10,8 +10,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import signal
 import stat
+import threading
 import time
 import uuid
 
@@ -32,6 +34,61 @@ _clock = time.monotonic_ns  # the stop observations' one clock; a test injects i
 LONG_DEFERRAL_NS = int(DELIVERY_GRACE * 1e9)  # a held stop past the grace would be killed: said when its section ends
 # The stop observations: fixed event names and labels, numbers otherwise. No seat, message or path is written.
 SIGNALLED, RELEASED, UNWOUND, LONG_DEFERRAL = 'stop-signal', 'stop-released', 'stop-unwound', 'stop-deferral-long'
+
+
+CHANNEL_ROWS = 64  # rows waiting for the writer; past this a row is dropped and counted, never waited for
+FLUSH_SECONDS = 0.1  # the most the end of unwinding gives the writer; a stalled sink is left behind
+_FLUSH, _CLOSE = 'flush', 'close'
+
+
+def _append(path: Path, data: bytes) -> None:
+    """The observation writer's one write, in its own thread only."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+class _Observations:
+    """The stop's rows, handed off: the stop puts a finished row of numbers (SimpleQueue.put_nowait, which a signal
+    handler may call) and a daemon thread of its own formats and appends it. Only that thread touches the file, so a
+    sink that stalls or fails delays or loses rows, never the stop. The channel holds CHANNEL_ROWS; a row past that is
+    dropped, and the next row written says how many were (dropped_before)."""
+
+    def __init__(self, path: Path):
+        self.path, self.rows, self.dropped, self.closed = path, queue.SimpleQueue(), 0, False
+        self.thread = threading.Thread(target=self._write, name='service-stop-observations', daemon=True)
+        self.thread.start()
+
+    def put(self, row: dict) -> None:
+        if self.rows.qsize() >= CHANNEL_ROWS:
+            self.dropped += 1
+            return
+        row['dropped_before'], self.dropped = self.dropped, 0
+        self.rows.put_nowait(row)
+
+    def flush(self, seconds: float, *, close: bool = False) -> bool:
+        """Whether the writer reached every row put before this within ``seconds``; it is never waited for longer."""
+        reached = threading.Event()
+        self.closed = self.closed or close
+        self.rows.put_nowait((_CLOSE if close else _FLUSH, reached))
+        return reached.wait(seconds)
+
+    def _write(self) -> None:
+        while True:
+            row = self.rows.get()
+            if isinstance(row, tuple):
+                row[1].set()
+                if row[0] == _CLOSE:
+                    return
+                continue
+            try:
+                wall = row.pop('wall_ns')
+                at = datetime.fromtimestamp(wall / 1e9).astimezone().isoformat(timespec='milliseconds')
+                _append(self.path, (json.dumps({'at': at, **row}) + '\n').encode())
+            except Exception:
+                pass  # this row is lost; the next is tried
 
 
 def _deferral(delivering: bool, relaunching: bool) -> str:
@@ -359,17 +416,21 @@ def annotate(runtime: Path, expected: dict | None, *, forced: bool) -> str:
 class Stop:
     """The service's stop: SIGTERM ends it at once, or, inside a delivery or relaunch section, when that section ends.
 
-    With ``log_path``, it also says when and where a stop met the service, without changing the stop: the handler
-    appends one line at once (the duty the main loop last stamped and its age, which deferral holds the stop, and how
-    long that one has held), the end of a deferral that held a stop is noted, and Service.run notes the end of its
-    unwinding (``unwound``). Every line carries the pid, the process start and the stop's own monotonic stamp, so a
-    stop with no unwinding line is a stop that never finished. A deferral held past the grace is noted when it ends,
-    whether or not a stop came. Each line is one O_APPEND write of numbers and fixed labels; a line that cannot be
-    written is skipped, and the stop goes on exactly as without it."""
+    Once it observes into a log (``observe``), it also says when and where a stop met the service, without changing
+    the stop: at SIGTERM the handler records the duty the main loop last stamped and its age, which deferral holds
+    the stop and for how long; the end of a deferral that held a stop is recorded; and Service.run records the end of
+    its unwinding (``unwound``). A deferral held past the grace is recorded when it ends, whether or not a stop came.
+    Every row carries the pid, the process start and the stop's own monotonic stamp, in numbers and fixed labels.
+
+    Recording is a hand-off, never a write (_Observations): the stop puts the row in memory and a thread of its own
+    writes it, so neither the handler nor the unwinding waits for the file. At the very end of unwinding the writer
+    gets at most FLUSH_SECONDS; the process does not wait longer. So a row can be lost (a full channel, a stalled or
+    failing sink, a process ended first), and a stop with no unwinding row has an UNPROVED completion, not a missing
+    one."""
 
     def __init__(self, runtime: Path, lock=None, *, log_path: Path | None = None):
         self.runtime, self.pid, self.lock = runtime, os.getpid(), lock
-        self.log_path = log_path
+        self.log_path, self.observations = None, None
         self.requested = False
         self._delivering = False
         self._relaunching = False  # inside a relaunch section (relaunch_intent.section): held like a delivery
@@ -377,6 +438,12 @@ class Stop:
         self.duty, self.duty_ns = None, None  # the main loop's last stamp (note_duty), a fixed label
         self.stop_ns = None  # the first SIGTERM's monotonic stamp: the stop's identity in every line
         self.held_ns = None  # when the current deferral began holding, None while nothing holds
+        self.observe(log_path)
+
+    def observe(self, log_path: Path | None) -> None:
+        """Record into ``log_path`` from now on, through a writer thread of its own; None records nothing."""
+        if log_path is not None and self.observations is None:
+            self.log_path, self.observations = log_path, _Observations(log_path)
 
     @property
     def delivering(self) -> bool:
@@ -418,21 +485,14 @@ class Stop:
         return None if self.stop_ns is None else (now - self.stop_ns) // 10**6
 
     def _observe(self, event: str, **fields) -> None:
-        """One line in the service's log, appended by one write: never a wait, a lock or an import."""
-        if self.log_path is None:
+        """A row handed to the writer: numbers only, built and put in memory, never written here."""
+        if self.observations is None:
             return
         try:
-            line = json.dumps({'at': datetime.now().astimezone().isoformat(timespec='milliseconds'), 'event': event,
-                               'pid': self.pid, 'start': (self.owner or {}).get('start'), 'stop_ns': self.stop_ns,
-                               **fields}) + '\n'
-            fd = os.open(self.log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_CLOEXEC
-                         | os.O_NOFOLLOW, 0o600)
-            try:
-                os.write(fd, line.encode())
-            finally:
-                os.close(fd)
+            self.observations.put({'wall_ns': time.time_ns(), 'event': event, 'pid': self.pid,
+                                   'start': (self.owner or {}).get('start'), 'stop_ns': self.stop_ns, **fields})
         except Exception:
-            pass  # the observation is lost, the stop is not
+            pass  # the row is lost, the stop is not
 
     def signal(self, *_):
         now = _clock()
@@ -448,9 +508,15 @@ class Stop:
             raise SystemExit(0)
 
     def unwound(self) -> None:
-        """The service's unwinding after its stop has ended (Service.run, last): said only for a stop it received."""
+        """The end of the service's unwinding (Service.run, last): a received stop's row, then the writer is given at
+        most FLUSH_SECONDS for what is left; past that the rows are left behind, and so may be lost."""
         if self.stop_ns is not None:
             self._observe(UNWOUND, since_signal_ms=self._since_stop(_clock()))
+        if self.observations is not None:
+            try:
+                self.observations.flush(FLUSH_SECONDS, close=True)
+            except Exception:
+                pass
 
     @contextmanager
     def installed(self):

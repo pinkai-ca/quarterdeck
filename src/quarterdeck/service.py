@@ -227,7 +227,8 @@ class Service:
         bound = write_bound.Alarm(self).start()  # its own thread and period: a hung pass never delays it
         arrivals = service_wait.Arrivals(self.runtime)
         stop = Stop(self.runtime, self.lock)
-        stop.log_path = getattr(self, 'log_path', None)  # its stop's observations go to this log
+        if (observe := getattr(stop, 'observe', None)) is not None:
+            observe(getattr(self, 'log_path', None))  # its stop's rows go to this log, by a writer of their own
         try:
             with stop.installed():
                 self.claim_service_start = None

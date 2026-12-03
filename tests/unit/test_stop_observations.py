@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 import pytest
@@ -17,7 +18,7 @@ import pytest
 from quarterdeck import shutdown
 from quarterdeck import service as servicemod
 
-KEYS = {'at', 'event', 'pid', 'start', 'stop_ns'}
+KEYS = {'at', 'event', 'pid', 'start', 'stop_ns', 'dropped_before'}
 FIELDS = {
     shutdown.SIGNALLED: {'signal_ns', 'repeat', 'duty', 'duty_ms', 'deferral', 'held_ms'},
     shutdown.RELEASED: {'deferral', 'held_ms', 'since_signal_ms'},
@@ -51,6 +52,11 @@ def stop(tmp_path):
 
 
 def lines(stop):
+    if stop.observations is not None and stop.observations.closed:
+        stop.observations.thread.join(timeout=30)  # closed by the unwinding: its writer ends after its last row
+        assert not stop.observations.thread.is_alive()
+    elif stop.observations is not None:
+        assert stop.observations.flush(30), 'the writer reached every row put so far'
     try:
         rows = [json.loads(line) for line in Path(stop.log_path).read_text().splitlines()]
     except FileNotFoundError:
@@ -181,20 +187,35 @@ def test_the_service_loop_stamp_names_its_duty_to_the_stop(stop, clock, monkeypa
 
 
 STAND_IN = textwrap.dedent('''
-    import sys, time
+    import sys, threading, time
     from pathlib import Path
     from quarterdeck import shutdown
-    runtime, log, mode = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+    runtime, log, mode, folder = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
+    if 'stalled' in mode:
+        shutdown._append = lambda path, data: threading.Event().wait()  # a sink that never returns
+    elif 'failing' in mode:
+        def failing(path, data):
+            raise OSError('synthetic: the sink refuses')
+        shutdown._append = failing
+    else:
+        shutdown.FLUSH_SECONDS = 60  # a healthy sink: the end of unwinding gives it time to write the last row
     stop = shutdown.Stop(runtime, log_path=log)
     try:
         with stop.installed():
             stop.note_duty('stand_in_duty')
-            if mode == 'held':
-                stop.delivering = True  # a section that never ends: only a kill ends this process
-            Path(sys.argv[4]).write_text('ready')
+            if 'held' in mode:
+                stop.delivering = True  # a section that holds a stop until it is released
+            (folder / 'ready').write_text('ready')
             while True:
+                if stop.requested and not (folder / 'requested').exists():
+                    (folder / 'requested').write_text('held')
+                if 'held' in mode and (folder / 'release').exists():
+                    stop.delivering = False  # the section ends; its caller then exits, as transaction_scope does
+                    if stop.requested:
+                        raise SystemExit(0)
                 time.sleep(0.01)
     finally:
+        (folder / 'cleaned').write_text('cleanup ran before the last row')  # the service's own cleanup, in order
         stop.unwound()
 ''')
 
@@ -202,23 +223,30 @@ STAND_IN = textwrap.dedent('''
 def stand_in(tmp_path, mode):
     runtime = tmp_path / 'runtime'
     runtime.mkdir()
-    log, ready = tmp_path / 'service.log', tmp_path / 'ready'
-    child = subprocess.Popen([sys.executable, '-c', STAND_IN, str(runtime), str(log), mode, str(ready)],
+    log = tmp_path / 'service.log'
+    child = subprocess.Popen([sys.executable, '-c', STAND_IN, str(runtime), str(log), mode, str(tmp_path)],
                              env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)))
-    while not ready.exists():
-        assert child.poll() is None, 'the stand-in ended before it was ready'
-        time.sleep(0.01)
+    wait(lambda: (tmp_path / 'ready').exists() or child.poll() is not None)
+    assert child.poll() is None, 'the stand-in ended before it was ready'
     return child, log
 
 
+def wait(test, seconds=60):
+    """A safety bound only: each wait ends at its event."""
+    deadline = time.monotonic() + seconds
+    while not test():
+        assert time.monotonic() < deadline, 'the event did not come'
+        time.sleep(0.01)
+
+
 def read(log):
-    return [json.loads(line) for line in log.read_text().splitlines()]
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
-def test_a_real_sigterm_is_said_at_once_and_its_unwinding_ends_the_record(tmp_path):
+def test_a_real_sigterm_is_recorded_and_its_unwinding_row_follows(tmp_path):
     child, log = stand_in(tmp_path, 'ordinary')
     child.send_signal(signal.SIGTERM)
-    assert child.wait(timeout=30) == 0
+    assert child.wait(timeout=60) == 0
     signalled, unwound = read(log)
     assert signalled['event'] == shutdown.SIGNALLED and signalled['duty'] == 'stand_in_duty'
     assert signalled['deferral'] == 'none' and signalled['pid'] == child.pid and signalled['start']
@@ -226,17 +254,67 @@ def test_a_real_sigterm_is_said_at_once_and_its_unwinding_ends_the_record(tmp_pa
         signalled['pid'], signalled['start'], signalled['stop_ns'])
 
 
-def test_a_stop_that_never_finishes_has_no_unwinding_line(tmp_path):
-    """A held stop, then a kill: its signal line stands alone, which is how an unfinished stop reads."""
+def test_a_stalled_sink_never_holds_an_ordinary_stop(tmp_path):
+    """The sink never returns: the stop still ends at once, its cleanup runs in order, and the rows are lost."""
+    child, log = stand_in(tmp_path, 'stalled')
+    child.send_signal(signal.SIGTERM)
+    assert child.wait(timeout=60) == 0, 'the process ended on SIGTERM with its writer stuck'
+    assert (tmp_path / 'cleaned').exists() and read(log) == []
+
+
+def test_a_stalled_sink_keeps_a_held_stop_held_and_then_ends_it(tmp_path):
+    """The handler's decision is the same with the sink stuck: held while the section runs, ended when it ends."""
+    child, log = stand_in(tmp_path, 'stalled-held')
+    child.send_signal(signal.SIGTERM)
+    wait(lambda: (tmp_path / 'requested').exists())
+    assert child.poll() is None, 'held: the stop waits for the section'
+    (tmp_path / 'release').write_text('end the section')
+    assert child.wait(timeout=60) == 0 and (tmp_path / 'cleaned').exists()
+
+
+def test_a_failing_sink_loses_rows_and_nothing_else(tmp_path):
+    child, log = stand_in(tmp_path, 'failing')
+    child.send_signal(signal.SIGTERM)
+    assert child.wait(timeout=60) == 0 and (tmp_path / 'cleaned').exists() and read(log) == []
+
+
+def test_a_stop_ended_by_a_kill_has_no_unwinding_row_so_its_completion_is_unproved(tmp_path):
+    """A held stop, then a kill: its signal row stands alone. A row can also be lost, so an absent unwinding row
+    leaves completion unproved; it does not prove an unfinished stop by itself."""
     child, log = stand_in(tmp_path, 'held')
     child.send_signal(signal.SIGTERM)
-    deadline = time.monotonic() + 30
-    while not (log.exists() and log.read_text()):
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
-    assert child.poll() is None, 'held: the stop waits for the section, as ever'
+    wait(lambda: bool(read(log)))
+    assert child.poll() is None
     child.kill()
-    child.wait(timeout=30)
+    child.wait(timeout=60)
     (signalled,) = read(log)
     assert signalled['event'] == shutdown.SIGNALLED and signalled['deferral'] == 'delivery'
-    assert not any(row['event'] == shutdown.UNWOUND for row in read(log))
+
+
+def test_the_handler_and_the_unwinding_never_write_the_file(tmp_path, clock, monkeypatch):
+    writers = []
+    real = shutdown._append
+    monkeypatch.setattr(shutdown, '_append', lambda path, data: (writers.append(threading.current_thread().name),
+                                                                  real(path, data))[1])
+    stop = shutdown.Stop(tmp_path, log_path=tmp_path / 'service.log')
+    with pytest.raises(SystemExit):
+        stop.signal(signal.SIGTERM, None)
+    stop.unwound()
+    stop.observations.thread.join(timeout=30)
+    assert writers == ['service-stop-observations'] * 2, 'only the writer thread touched the file'
+
+
+def test_a_full_channel_drops_rows_and_says_how_many(tmp_path, clock, monkeypatch):
+    gate = threading.Event()
+    real = shutdown._append
+    monkeypatch.setattr(shutdown, '_append', lambda path, data: (gate.wait(60), real(path, data))[1])
+    monkeypatch.setattr(shutdown, 'CHANNEL_ROWS', 2)
+    stop = shutdown.Stop(tmp_path, log_path=tmp_path / 'service.log')
+    stop.delivering = True
+    for _ in range(5):
+        stop.signal(signal.SIGTERM, None)  # never waits, however full
+    gate.set()
+    wait(lambda: stop.observations.rows.qsize() == 0)
+    stop.signal(signal.SIGTERM, None)
+    rows = lines(stop)
+    assert len(rows) < 6 and rows[-1]['dropped_before'] == 6 - len(rows)
