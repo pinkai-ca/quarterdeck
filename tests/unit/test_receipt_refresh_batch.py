@@ -3,10 +3,12 @@
 import hashlib
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from quarterdeck import durable, pending, receipt_refresh
+from quarterdeck import durable, pending, receipt_refresh, ship_locks
+from quarterdeck.ship import ShipError
 
 
 REVISION = '5' * 40
@@ -126,4 +128,33 @@ def test_failed_batch_publication_does_not_claim_durable_progress(refresh, monke
     monkeypatch.setattr(durable, 'replace_file', publish)
     receipt_refresh.run(service, REVISION)
     assert refresh.calls == [proof.key for proof in refresh.proofs] * 2
+    assert receipt_refresh.Checkpoint(refresh.runtime, REVISION).complete
+
+
+@pytest.mark.parametrize('error_type', [ship_locks.Busy, ShipError], ids=['lock-busy', 'error'])
+def test_seat_log_classifies_contention_and_leaves_the_observation_owed(refresh, monkeypatch, error_type):
+    refresh.add(2)
+    finished, unfinished = refresh.proofs
+    service = refresh.service()
+    service.log = Mock()
+    words = 'recipient: post admission is busy'
+
+    def interrupted(service, seat, proof, attempts, commit):
+        if proof is unfinished:
+            raise error_type(words)
+        return refresh.observe(service, seat, proof, attempts, commit)
+
+    monkeypatch.setattr(receipt_refresh, '_observe', interrupted)
+    receipt_refresh.run(service, REVISION)
+
+    if error_type is ship_locks.Busy:
+        service.log.assert_called_once_with('skipped', step='receipt-refresh', seat='synthetic-seat', reason=words)
+    else:
+        service.log.assert_called_once_with('error', step='receipt-refresh', seat='synthetic-seat', error=words)
+    checkpoint = receipt_refresh.Checkpoint(refresh.runtime, REVISION)
+    assert not checkpoint.complete and checkpoint.seen(finished.key) and not checkpoint.seen(unfinished.key)
+
+    monkeypatch.setattr(receipt_refresh, '_observe', refresh.observe)
+    receipt_refresh.run(service, REVISION)
+    assert refresh.calls == [finished.key, unfinished.key]
     assert receipt_refresh.Checkpoint(refresh.runtime, REVISION).complete

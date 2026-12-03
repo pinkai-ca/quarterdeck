@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import trusted_files
-from . import durable, input_receipt, post, recovery, relaunch_intent, resting_failover
+from . import durable, input_receipt, post, recovery, relaunch_intent, resting_failover, ship_locks
 from .seat import TransitionBusy
 from .ship import ShipError
 from .tmux import TmuxError
@@ -232,9 +232,14 @@ def run(service: Service) -> None:
             step(service, seat)
         except (JournalError, ShipError, OSError) as error:  # anything else is a fault for the tick, as before
             text = str(error)
-            if logged.get(seat.name) != text:
-                logged[seat.name] = text
-                service.log('error', step='refusals', seat=seat.name, error=text)
+            busy = isinstance(error, ship_locks.Busy)
+            key = (busy, text)
+            if logged.get(seat.name) != key:
+                logged[seat.name] = key
+                if busy:
+                    service.log('skipped', step='refusals', seat=seat.name, reason=text)
+                else:
+                    service.log('error', step='refusals', seat=seat.name, error=text)
             continue
         logged.pop(seat.name, None)
 

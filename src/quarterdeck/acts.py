@@ -21,7 +21,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import trusted_files
+from . import ship_locks, trusted_files
 from .ship import Ship, ShipError
 from .tmux import TmuxError
 
@@ -714,6 +714,9 @@ def settle_set_asides(service) -> None:
             text = f"{type(error).__name__}: {error}"
             if logged.get(seat.name) != text:
                 logged[seat.name] = text
-                service.log("error", step="set-asides", seat=seat.name, error=text)
+                if isinstance(error, ship_locks.Busy):
+                    service.log("skipped", step="set-asides", seat=seat.name, reason=str(error))
+                else:
+                    service.log("error", step="set-asides", seat=seat.name, error=text)
             continue
         logged.pop(seat.name, None)

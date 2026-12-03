@@ -854,7 +854,8 @@ class Service:
             text = error if isinstance(error, str) else f'{type(error).__name__}: {str(error)[:200]}'
             if holds.get(key) != text:
                 holds[key] = text
-                self.log('error', step=step, seat=seat.name, error=text, held='this seat alone')
+                event = 'skipped' if isinstance(error, ship_locks.Busy) else 'error'
+                self.log(event, step=step, seat=seat.name, error=text, held='this seat alone')
         Service._publish_seat_holds(self)
 
     def _publish_seat_holds(self) -> None:
@@ -1078,6 +1079,8 @@ class Service:
                         and post.watch_reading(self.runtime, seat.name).armed is True):
                     with post.admission(self.runtime, seat.name, wait=watch_broker.WAIT):
                         inbox_watch.retain_binding(seat)
+            except ship_locks.Busy as busy:
+                self.log('skipped', step='watch_broker', seat=seat.name, reason=str(busy))
             except Exception as error:
                 self.log('error', step='watch_broker', seat=seat.name, error=repr(error))
 
@@ -1231,6 +1234,8 @@ class Service:
                 alarms.notify(self, spec.name, self.ship.session_of(spec).human, words,
                               f'{spec.name}: {words}' if words else None, channel='write-bound-floor',
                               desk_now=True, up=self.systems_recipients(spec))
+            except ship_locks.Busy as busy:
+                self.log('skipped', step='write-bound-floor', seat=spec.name, reason=str(busy))
             except Exception as error:  # one seat's alarm never keeps the others'
                 self.log('error', step='write-bound-floor', seat=spec.name, error=repr(error))
             self.jail_sweep_alarm(spec)
@@ -1247,6 +1252,8 @@ class Service:
                          if other.role == 'security' and other.name != spec.name and other.name not in told]
             alarms.notify(self, spec.name, self.ship.session_of(spec).human, key, words, channel='jail-sweep',
                           initial=told)
+        except ship_locks.Busy as busy:
+            self.log('skipped', step='jail-sweep-alarm', seat=spec.name, reason=str(busy))
         except Exception as error:  # one seat's alarm never keeps the others'
             self.log('error', step='jail-sweep-alarm', seat=spec.name, error=repr(error))
 
@@ -1262,6 +1269,8 @@ class Service:
         for seat in self.resolved_seats():
             try:
                 model_mismatch.step(self, seat, request_queue.pending_model)
+            except ship_locks.Busy as busy:
+                self.log('skipped', step='model-mismatch', seat=seat.name, reason=str(busy))
             except Exception as error:
                 self.log('error', step='model-mismatch', seat=seat.name, error=repr(error))
 
@@ -2564,6 +2573,8 @@ class Service:
                 except BusyHeld as busy:
                     held = str(busy)
                 compaction_alert.step(self, seat)
+            except ship_locks.Busy as busy:
+                self.log('skipped', step='compactions', seat=seat.name, reason=str(busy))
             except (OSError, ShipError) as error:
                 self.log('error', step='compactions', seat=seat.name, error=repr(error))
             finally:
@@ -2575,6 +2586,8 @@ class Service:
         for seat in self.resolved_seats():
             try:
                 output_limit.step(self, seat)
+            except ship_locks.Busy as busy:
+                self.log('skipped', step='output-limits', seat=seat.name, reason=str(busy))
             except (OSError, ShipError) as error:
                 self.log('error', step='output-limits', seat=seat.name, error=repr(error))
 
@@ -2587,6 +2600,8 @@ class Service:
                 continue
             try:
                 person_quiet.tick(seat, self.store)
+            except ship_locks.Busy as busy:
+                self.log('skipped', step='person_quiet', seat=seat.name, reason=str(busy))
             except (OSError, ShipError) as error:
                 self.log('error', step='person_quiet', seat=seat.name, error=repr(error))
             stalled_turn.observe(seat)  # raises nothing: a failed reading keeps the fact as it was

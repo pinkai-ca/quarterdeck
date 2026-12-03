@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import trusted_files
-from . import durable, post_dir
+from . import durable, post_dir, ship_locks
 from .ship import ShipError
 
 
@@ -269,6 +269,9 @@ def run(service, commit):
                     checkpoint.mark(key)
                 else:
                     complete = False
+        except ship_locks.Busy as busy:
+            complete = False
+            service.log('skipped', step='receipt-refresh', seat=name, reason=str(busy))
         except (OSError, ValueError, TypeError, KeyError, AttributeError, ShipError, SelectionError, TmuxError) as error:
             complete = False
             service.log('error', step='receipt-refresh', seat=name, error=str(error))

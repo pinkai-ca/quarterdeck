@@ -7,7 +7,7 @@ from pathlib import Path
 import stat
 import time
 
-from . import alarms, compaction_alert, durable, human_wake, post, seat_files
+from . import alarms, compaction_alert, durable, human_wake, post, seat_files, ship_locks
 from .harness import record_file
 from .ship import ShipError
 
@@ -195,5 +195,7 @@ def notify(service):
             observe(service, seat, now)
         except FileNotFoundError:
             continue  # a pointer or file that went away during sampling supplies no evidence
+        except ship_locks.Busy:
+            service.log('skipped', step='record_growth', seat=seat.name, reason='lock busy')
         except (OSError, ValueError, ShipError) as error:
             service.log('error', step='record_growth', seat=seat.name, error=type(error).__name__)
