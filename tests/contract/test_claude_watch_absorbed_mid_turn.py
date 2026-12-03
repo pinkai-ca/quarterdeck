@@ -9,10 +9,10 @@ from datetime import timedelta
 
 import pytest
 
-from quarterdeck.harness import claude
+from quarterdeck.harness import claude, claude_background
 
-from .test_claude_own_watch import (AT, NEW, SESSION, absorbed, answer, completed_notice, duration, queue, record, row,
-                                    stamp, started_watch, tool, typed)
+from .test_claude_own_watch import (AT, CALL, DESC, NEW, OUT, SESSION, TASK, absorbed, answer, completed_notice,
+                                    duration, queue, record, row, stamp, started_watch, tool, typed)
 
 
 def settled(tmp_path, rows):
@@ -88,6 +88,59 @@ def test_two_completions_removed_together_each_settle_on_their_own_ids(tmp_path)
     rows.insert(removal, queue('remove', 8.05, content=other, reason='absorbed_mid_turn',
                                commandUuid='synthetic-command-2', deliveryId='synthetic-delivery-2'))
     assert settled(tmp_path, rows)
+
+
+REARMED_CALL, REARMED_TASK, REARMED_OUT = 'toolu_WatchQuillTwo', 'synthwatchtwo', '/synthetic/watch-two.output'
+
+
+def rearmed_and_both_absorbed():
+    """The watch completes, the turn re-arms it, the re-armed watch completes too, and both completions are absorbed
+    into the same turn: two enqueues, two removals, two attachments, each on its own text and ids."""
+    first = completed_notice()
+    second = first.replace(TASK, REARMED_TASK).replace(CALL, REARMED_CALL).replace(OUT, REARMED_OUT)
+    rearm = tool(6.3, NEW, REARMED_CALL, 'Bash', command='qd inbox --wait', description=DESC, run_in_background=True)
+    rearm.update(uuid='rearm-call', promptId='prompt-busy')
+    handle = (f'Command running in background with ID: {REARMED_TASK}. Output is being written to: {REARMED_OUT}. '
+              + claude_background.BASH_ACK_GUIDANCE)
+    ack = row('user', 6.4, NEW, promptId='prompt-busy', uuid='rearm-ack', parentUuid='rearm-call',
+              sourceToolAssistantUUID='rearm-call',
+              toolUseResult=dict(backgroundTaskId=REARMED_TASK, stdout='', stderr='', interrupted=False, isImage=False,
+                                 noOutputExpected=False),
+              message=dict(role='user', content=[dict(type='tool_result', tool_use_id=REARMED_CALL, is_error=False,
+                                                      content=handle)]))
+
+    def attachment(index, text, at, command, delivery):
+        return row('attachment', at, NEW, uuid=f'synthetic-attachment-{index}', parentUuid='rearm-ack',
+                   dataFlowOn=True, attachment=dict(
+                       type='queued_command', prompt=text, source_uuid=command, delivery_id=delivery,
+                       commandMode='task-notification', origin=dict(kind='task-notification', producer='session-task'),
+                       rowSource='recorded', runId=f'synthetic-run-{index}', timestamp=stamp(at)))
+    return [
+        typed(4, 'prompt-busy', 'Run foreground work.'),
+        queue('enqueue', 6, content=first),
+        rearm, ack,
+        queue('enqueue', 7, content=second),
+        queue('remove', 8, content=first, reason='absorbed_mid_turn', commandUuid='synthetic-command-1',
+              deliveryId='synthetic-delivery-1'),
+        queue('remove', 8.1, content=second, reason='absorbed_mid_turn', commandUuid='synthetic-command-2',
+              deliveryId='synthetic-delivery-2'),
+        attachment(1, first, 6, 'synthetic-command-1', 'synthetic-delivery-1'),
+        attachment(2, second, 7, 'synthetic-command-2', 'synthetic-delivery-2'),
+        answer(9, 'synthetic-busy-answer'), duration(9.5, 'synthetic-busy-answer', 'synthetic-busy-end'),
+    ]
+
+
+def test_a_rearmed_watch_absorbed_with_the_first_leaves_both_accounted_for(tmp_path):
+    """Two completions settled together: each watch ends on its own rows, so neither the first delivery nor the
+    re-arm is lost, and the one absorbed watch the state names is the later one, the current watch generation whose
+    batch the passive absorbed-watch alert reads."""
+    path = record(tmp_path, started_watch() + rearmed_and_both_absorbed())
+    reader = claude._Reader(path)
+    assert [(task.call, task.phase, task.terminal) for task in reader.background.task_states()] == [
+        (CALL, 'ended', 'completed'), (REARMED_CALL, 'ended', 'completed')]
+    state = claude.ClaudeHarness().state(path)
+    assert state.queue_error is None and state.pending_tools == ()
+    assert state.absorbed_watch is not None and state.absorbed_watch.task == REARMED_TASK
 
 
 @pytest.mark.parametrize('fault', ['other-reason', 'other-text', 'same-ids', 'other-delivery', 'other-source',

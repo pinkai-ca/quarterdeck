@@ -1463,7 +1463,7 @@ class BackgroundBash:
     def __init__(self, record: Path | None = None):
         self.watch_commands = ship_watch_commands(record)
         self.session = Path(record).stem if record is not None else None
-        self.manual_compact_at = None
+        self.compact_at, self.compact_trigger = None, None  # the root compaction a running attachment may restore
         self.calls = {}
         self.bash_calls = []
         self.tasks = {}  # includes terminal identities so later duplicate carriers can be joined
@@ -1743,17 +1743,22 @@ class BackgroundBash:
         version = self.version if kind == 'queue-operation' else entry.get('version')
         if kind == 'system' and entry.get('subtype') == 'compact_boundary':
             metadata = entry.get('compactMetadata')
-            self.manual_compact_at = (at if version == LINKED_VERSION and linked_root(entry, self.session)
-                                      and isinstance(metadata, dict) and metadata.get('trigger') == 'manual' else None)
-        elif self.manual_compact_at is not None and kind in ('assistant', 'user'):
+            # Measured on 2.1.331: the same running attachment follows a manual and an automatic boundary alike.
+            trigger = metadata.get('trigger') if isinstance(metadata, dict) else None
+            restoring = (version == LINKED_VERSION and linked_root(entry, self.session)
+                         and trigger in ('manual', 'auto'))
+            self.compact_at, self.compact_trigger = (at, trigger) if restoring else (None, None)
+        elif self.compact_at is not None and kind in ('assistant', 'user'):
             message = entry.get('message')
             content = message.get('content') if isinstance(message, dict) else None
+            # The summary follows either boundary; the /compact command's own rows follow only the manual one.
             local_compact = (kind == 'user' and version == LINKED_VERSION and linked_root(entry, self.session)
-                             and (entry.get('isCompactSummary') is True or isinstance(content, str)
+                             and (entry.get('isCompactSummary') is True or self.compact_trigger == 'manual'
+                                  and isinstance(content, str)
                                   and content.startswith(('<local-command-caveat>', '<command-name>/compact</command-name>',
                                                           '<local-command-stdout>'))))
             if not local_compact:
-                self.manual_compact_at = None
+                self.compact_at, self.compact_trigger = None, None
         text, notice, carrier = None, False, None
         if kind == 'queue-operation' and entry.get('operation') in ('enqueue', 'remove'):
             carrier = ('queue-operation', entry['operation'])
@@ -1858,10 +1863,11 @@ class BackgroundBash:
             task.phase, task.latest = 'pending', at
 
     def restored_watch(self, task, attachment):
-        """The manual-compact attachment preserves one already acknowledged root watch."""
+        """The running attachment after a manual or automatic compaction preserves one already acknowledged root
+        watch."""
         watch = task.watch
         return (task.version == LINKED_VERSION and task.phase == 'pending' and watch is not None
-                and self.manual_compact_at is not None and task.acknowledged_at < self.manual_compact_at
+                and self.compact_at is not None and task.acknowledged_at < self.compact_at
                 and attachment.keys() == {'type', 'taskId', 'taskType', 'status', 'description', 'deltaSummary',
                                          'outputFilePath', 'shell'}
                 and attachment['deltaSummary'] is None and attachment['outputFilePath'] == watch.output
@@ -2705,7 +2711,7 @@ class TaskNoticeAbsorption:
     (form R) or after one (form A, whose first block may be thinking or tool_use). Only the remove and the
     attachment settle it, and only on every measured equality: the remove's text is the notice's, the attachment's
     prompt, source and delivery are the enqueue's text and the remove's ids, its own time and its attachment's time
-    are one and the enqueue's (in the late-bound form alone, up to 1 ms before it), and its parent is the turn's
+    are one and the enqueue's or up to 1 ms before it, and its parent is the turn's
     tool result just before it. The notice is the one pending: its text is the exact completion of the task
     this record registered, by call, task and output file. Unmeasured intervening rows leave the queue unknown.
     An ordinary Bash notice opens this form on the remove. Both explicit background and timed-out Bash calls must
@@ -2718,7 +2724,6 @@ class TaskNoticeAbsorption:
     late: bool = False  # the late-bound form measured two more bookkeeping rows in its metadata run
     shell: BashAcknowledgement | None = None
     assistant: tuple[str, str] | None = None  # row and request reference of the last model block
-    remove_first_cwd: bool = False
 
     @classmethod
     def start(cls, pending, background, last_call, turn, *, prior_call, remove_first):
@@ -2732,8 +2737,7 @@ class TaskNoticeAbsorption:
                                   or task.called_at < turn.started):
             return None
         if cls.owns(task, pending, background, shell):
-            return cls(task, dict([last_call]) if last_call else {}, shell=shell,
-                       remove_first_cwd=remove_first and shell is not None and shell is task.absorption_ack)
+            return cls(task, dict([last_call]) if last_call else {}, shell=shell)
 
     @staticmethod
     def owns(task, pending, background, shell=None):
@@ -2835,12 +2839,12 @@ class TaskNoticeAbsorption:
                 and row['uuid'] != self.result and absorbed_attachment(row, pending.text, self.removal))
 
 
-    def timed(self, at, pending):
-        """The attachment's time, which its own timestamp must repeat: the enqueue's, as measured on every earlier
-        form. The late-bound watch and remove-first Bash with the cwd acknowledgement can lead by at most 1 ms."""
-        if self.late or self.remove_first_cwd:
-            return pending.at - LATE_ATTACHMENT_LEAD <= at <= pending.at
-        return at == pending.at
+    @staticmethod
+    def timed(at, pending):
+        """The attachment's time, which its own timestamp must repeat: the enqueue's, or at most 1 ms before it.
+        Measured in every form on 2.1.331: the late-bound watch, remove-first Bash with the cwd acknowledgement, and
+        a registered watch's own completion in the plain form each led by 1 ms."""
+        return pending.at - LATE_ATTACHMENT_LEAD <= at <= pending.at
 
 
 LATE_ATTACHMENT_LEAD = timedelta(milliseconds=1)

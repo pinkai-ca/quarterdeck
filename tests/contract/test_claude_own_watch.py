@@ -334,7 +334,51 @@ def test_a_compaction_restoration_retains_the_acknowledged_watch_and_needs_live_
     assert idle.check(state, seat) is None
 
 
-@pytest.mark.parametrize('fault', ['no-compact', 'auto', 'missing-task', 'other-task', 'other-tool',
+def auto_compact(command):
+    """As measured on 2.1.331: an automatic boundary, its summary and the restored files, then the same running form."""
+    boundary, status = compact(command)
+    boundary['compactMetadata']['trigger'] = 'auto'
+    summary = row('user', 5.3, NEW, isCompactSummary=True, message=dict(role='user', content='Synthetic summary.'))
+    restored = row('attachment', 5.3, NEW, attachment=dict(type='file', filename='/synthetic/file.py'))
+    return [boundary, summary, restored, restored, status]
+
+
+def test_an_automatic_compaction_restores_the_acknowledged_watch_as_a_manual_one_does(tmp_path, monkeypatch):
+    command = qd_command(tmp_path, 'inbox', '--wait')
+    path = record(tmp_path, origin(NEW, command) + auto_compact(command))
+    state = claude.state(path)
+    assert state.pending_tools == ('Bash',) and state.active_tools[0].inbox_watch_started.isoformat() == stamp(1)
+    seat = SimpleNamespace()
+    monkeypatch.setattr(inbox_watch, 'current', lambda actual, started: actual is seat and started.isoformat() == stamp(1))
+    assert idle.check(state, seat) is None
+
+
+@pytest.mark.parametrize('fault', ['other-trigger', 'no-trigger', 'command-rows', 'model-row', 'later-version',
+                                   'other-task', 'other-command'])
+def test_an_automatic_restoration_needs_the_same_measured_form(tmp_path, fault):
+    """The /compact command's own rows follow only a manual boundary; any other root row ends the restoration."""
+    command = 'qd inbox --wait'
+    rows = auto_compact(command)
+    boundary, status = rows[0], rows[-1]
+    if fault == 'other-trigger':
+        boundary['compactMetadata']['trigger'] = 'reactive'
+    elif fault == 'no-trigger':
+        del boundary['compactMetadata']['trigger']
+    elif fault == 'command-rows':
+        rows.insert(2, row('user', 5.3, NEW, message=dict(role='user', content='<local-command-stdout>x')))
+    elif fault == 'model-row':
+        rows.insert(2, row('assistant', 5.3, NEW, message=dict(role='assistant', stop_reason='end_turn',
+                                                               content=[dict(type='text', text='Synthetic.')])))
+    elif fault == 'later-version':
+        boundary['version'] = '2.1.332'
+    elif fault == 'other-task':
+        status['attachment']['taskId'] = 'other-task'
+    else:
+        status['attachment']['shell']['command'] = 'sleep 60'
+    assert claude.state(record(tmp_path, origin(NEW) + rows)).pending_tools is None
+
+
+@pytest.mark.parametrize('fault', ['no-compact', 'missing-task', 'other-task', 'other-tool',
                                    'other-output', 'other-command', 'outside-launch', 'other-session', 'later-version'])
 def test_a_running_attachment_needs_its_own_compaction_and_watch_bindings(tmp_path, fault):
     command = 'qd inbox --wait'
@@ -342,8 +386,6 @@ def test_a_running_attachment_needs_its_own_compaction_and_watch_bindings(tmp_pa
     attachment = status['attachment']
     if fault == 'no-compact':
         boundary['subtype'] = 'turn_duration'
-    elif fault == 'auto':
-        boundary['compactMetadata']['trigger'] = 'auto'
     elif fault == 'missing-task':
         del attachment['taskId']
     elif fault == 'other-task':

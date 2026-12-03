@@ -64,6 +64,8 @@ The Claude reader recognizes the measured version-one root forms of `data-flow-r
 
 The witnessed manual compaction adds a same-session `compact` provenance link and a data-flow snapshot with tool references for Bash, Agent and TaskStop. These references are bookkeeping. The tool and child readers still need their own native lifetime evidence.
 
+After a root compaction on 2.1.331, a `task_status` attachment in its measured running form restores one already acknowledged root watch: the watch's own task, output file, description, command and call. It may follow a manual or an automatic boundary, as both were measured on 3 December 2026. The compaction summary may come between the boundary and the attachment, but the `/compact` command's own rows may do so only after a manual boundary. Any other root model or input row ends the restoration.
+
 ### Model observations
 
 A live seat with the exact idle reading `no record yet` appears as `waiting for its first record` in the table and named watch. The record detail includes a separate reason when the two readings differ.

@@ -482,11 +482,14 @@ def test_a_malformed_attachment_time_stays_unknown_in_the_late_bound_form(tmp_pa
 
 
 @pytest.mark.parametrize('name', ['R', 'R-result-only', 'A-thinking', 'A-tool-use'])
-def test_the_earlier_forms_keep_the_enqueue_time_exactly(tmp_path, name):
-    """The millisecond is the late-bound form's alone; elsewhere the row and its own time must both be the enqueue's."""
+def test_the_earlier_forms_take_the_enqueue_time_or_one_millisecond_before(tmp_path, name):
+    """The same bound as the late-bound form, measured in the plain form too on a person seat's own watch: the row and
+    its own time are one, the enqueue's or 1 ms before it. Earlier, later or apart, the queue stays unknown."""
     from .test_claude_2331_watch_notice_absorption import armed, form, tail as earlier_tail
-    path = record(tmp_path / 'exact', armed() + retimed(form(name), 0) + earlier_tail())
-    assert claude.state(path).queue_error is None
-    for row_ms, embedded_ms in ((-1, None), (0, -1), (-1, 0)):
+    for row_ms in (0, -1):
+        reader = claude._Reader(record(tmp_path / f'at-{row_ms}', armed() + retimed(form(name), row_ms) + earlier_tail()))
+        assert reader.state().queue_error is None and not reader.task_queue.unknown
+        assert [task.terminal for task in reader.background.task_states()] == ['completed']
+    for row_ms, embedded_ms in ((-2, None), (1, None), (0, -1), (-1, 0)):
         rows = retimed(form(name), row_ms, embedded_ms)
         assert_unknown(record(tmp_path / f'{row_ms}-{embedded_ms}', armed() + rows + earlier_tail()))
