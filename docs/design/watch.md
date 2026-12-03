@@ -66,7 +66,9 @@ The witnessed manual compaction adds a same-session `compact` provenance link an
 
 ### Model observations
 
-Running model is read from the owned record first, then an adapter-proved screen identity. Comparison uses the effective pool/seat choice and that adapter's identity rule; default selection invents no expected ID. Only a matching pending model control suppresses its own temporary difference. Unknown observations neither create a difference alarm nor clear a previously proved one.
+A live seat with the exact idle reading `no record yet` appears as `waiting for its first record` in the table and named watch. The record detail includes a separate reason when the two readings differ.
+
+Running model is read from the owned record first, then an adapter-proved screen identity. With an explicit declaration and no observed model, the table and named watch show `not seen yet (ship file: MODEL)`. Comparison uses the effective pool/seat choice and that adapter's identity rule; default selection invents no expected ID. Only a matching pending model control suppresses its own temporary difference. Unknown observations neither create a difference alarm nor clear a previously proved one.
 
 A proved difference produces fixed report intents for up systems recipients, with saved deduplication. With none up, the status line retains the seat/difference even when crowded. Journals hold canonical model names and operational intents, not native captures. Visible startup model/effort refusals remain separate from declared and observed values; they neither rewrite the declaration nor change the model automatically.
 

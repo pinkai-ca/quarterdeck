@@ -481,7 +481,7 @@ def test_an_ack_wakes_nobody_and_a_resend_to_the_office_goes_to_its_watch(ship: 
 
 def test_status_shows_what_the_seat_runs_and_never_the_ship_file_as_a_fact(ship: shipmod.Ship, tmux: Tmux, capsys):
     rows = {r.split()[0]: r for r in qd(capsys, "status").splitlines()[2:5]}
-    assert "- (ship file: fake-1)" in rows["captain"], "down: nothing observed, the declaration shown as such"
+    assert "not seen yet (ship file: fake-1)" in rows["captain"], "down: nothing observed, the declaration shown as such"
     qd(capsys, "up", "captain")
     captain = seatmod.Seat(ship, ship.seat("captain"), tmux)
     wait_for(lambda: captain.harness.screen(tmux.capture(captain.pane().id)).shows.get("model") == "fake-1")

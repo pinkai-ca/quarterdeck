@@ -223,10 +223,14 @@ def _served_document(ship, name, *, stamp=None):
 
 
 def served(ship):
+    from . import watch
+
     try:
         data = _served_document(ship, NAME)
         if (data is not None and _complete(reading := data.get('reading')) and reading['service'] == 'ok'
-                and reading['facts']['service'] == 'ok' and _fresh(data, MAX_AGE_NS)):
+                and reading['facts']['service'] == 'ok' and watch.service_state(ship.runtime) == 'ok'
+                and reading['facts']['accounting'] == watch.accounting_reading(ship.runtime, 'ok')
+                and _fresh(data, MAX_AGE_NS)):
             return labelled(reading, 'served', data['wall'])
     except (OSError, ValueError, TypeError, KeyError, UnicodeError, OverflowError):
         return None

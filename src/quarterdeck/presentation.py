@@ -119,7 +119,7 @@ def published_reading(folder, *, status_refresh=None, notes=(), fleet=None):
     Stale alerts remain visible, but their old service heading never claims liveness.
     """
     folder = Path(folder).expanduser().resolve()
-    from . import stop_barrier
+    from . import accounting_health, stop_barrier
     runtime = folder / 'runtime'
     if stop_barrier.status(runtime):
         return None, None
@@ -158,6 +158,10 @@ def published_reading(folder, *, status_refresh=None, notes=(), fleet=None):
             return None, age // 1_000_000_000
         if data.get('operational_notices', []) != operational_notices.readings(runtime):
             return None, None
+        if lead == 'service ok':
+            current = accounting_health.alert(accounting_health.reading(runtime))
+            if current != accounting_health.alert(data.get('accounting')):
+                return None, None  # collect the current alarm when independent evidence disagrees
         if lead == 'service ok' and 0 <= age <= plain_ns:
             beat = servicectl.read_heartbeat(runtime)
             if (beat is not None and beat[0] == data['pid'] and 0 <= beat[1] <= servicectl.STALE_SECONDS

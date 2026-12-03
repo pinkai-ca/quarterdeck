@@ -68,21 +68,28 @@ def test_a_bounded_record_alarm_takes_precedence_over_a_usage_alarm():
     assert accounting_health.visible(worker).shown() == records.shown()
 
 
-@pytest.mark.parametrize(('checked', 'failures'), [(True, n) for n in (0, 1, 2, 3, 5)] + [(False, 0), (False, 3)])
-def test_current_owned_snapshot_reading(tmp_path, monkeypatch, checked, failures):
+@pytest.mark.parametrize(('checked', 'failures', 'cause', 'expected'), [
+    (True, 0, None, None),
+    (True, 1, 'database busy', None),
+    (True, 2, 'database busy', None),
+    (True, 3, 'database busy', 'failure'),
+    (True, 5, 'database busy', 'failure'),
+    (False, 0, None, 'accounting check pending'),
+    (False, 1, accounting_health.USAGE_ROLLED_BACK, 'accounting health unknown'),
+    (False, 3, accounting_health.USAGE_ROLLED_BACK, 'failure'),
+    (False, 3, 'database busy', 'accounting health unknown'),
+])
+def test_current_owned_snapshot_reading(tmp_path, monkeypatch, checked, failures, cause, expected):
     data = dict(format=1, pid=4107, process_start='209', observed=AT.timestamp(), checked=checked,
                 failures=failures, since=AT.isoformat(timespec='seconds') if failures else None,
-                cause='database busy' if failures else None,
-                causes={'database busy': failures} if failures else {})
+                cause=cause, causes={cause: failures} if failures else {})
     (tmp_path / accounting_health.NAME).write_text(json.dumps(data))
     monkeypatch.setattr(accounting_health, 'time', SimpleNamespace(time=lambda: AT.timestamp()))
     monkeypatch.setattr(accounting_health.servicectl, 'read_heartbeat', lambda runtime: (4107, 0.0))
     monkeypatch.setattr(accounting_health.servicectl, 'alive', lambda runtime: True)
     monkeypatch.setattr(accounting_health.presentation, 'process_start', lambda pid: '209')
-    if checked:
-        expected = f"accounting failing since {data['since']}: database busy" if failures >= 3 else None
-    else:
-        expected = accounting_health.UNKNOWN  # an unchecked snapshot cannot carry a record failure
+    if expected == 'failure':
+        expected = f"accounting failing since {data['since']}: {cause}"
     assert accounting_health.reading(tmp_path) == expected
 
 

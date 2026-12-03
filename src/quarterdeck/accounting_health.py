@@ -15,6 +15,7 @@ from . import presentation, servicectl
 BOUND = 3
 NAME = 'accounting-health.json'
 UNKNOWN = 'accounting health unknown'
+PENDING = 'accounting check pending'
 SQL_DIAGNOSTICS = {
     sqlite3.SQLITE_BUSY: ('database busy', 'SQLITE_BUSY'),
     sqlite3.SQLITE_LOCKED: ('database locked', 'SQLITE_LOCKED'),
@@ -164,10 +165,17 @@ def visible(service):
 
 
 def shown(checked, failures, since, current):
-    """Give bounded alarms priority over the initial unknown record state."""
+    """Give bounded alarms priority over the initial record check."""
     if failures >= BOUND:
         return f"accounting failing since {since}: {current}"
-    return None if checked else UNKNOWN
+    if checked:
+        return None
+    return UNKNOWN if failures else PENDING
+
+
+def alert(reading):
+    """The pending check is informational and belongs only in detailed status."""
+    return None if reading == PENDING else reading
 
 
 def publish(runtime, health):

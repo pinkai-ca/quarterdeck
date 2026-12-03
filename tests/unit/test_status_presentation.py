@@ -32,11 +32,10 @@ def live(tmp_path):
     try:
         svc.tick()
         assert (ship.runtime/presentation.NAME).exists()
-        # Publication alone is insufficient: the asynchronous accounting child
-        # must first establish health before the optional cache can be reused.
+        # Most cases use a settled accounting pass. The pending phase has its own test.
         def usable_snapshot():
             svc.tick()
-            return presentation.cached_line(ship.folder)
+            return presentation.cached_line(ship.folder) if svc.accounting_health.checked else None
         wait_for(usable_snapshot, seconds=60)
         yield ship,svc,lock
     finally:
@@ -202,7 +201,7 @@ def test_framework_identity_is_content_bound_even_with_matching_file_metadata(tm
     assert presentation.framework_stamp()!=before
 
 
-def test_pending_accounting_uses_independent_alarm_reader_then_enables_cache(tmp_path, monkeypatch):
+def test_pending_accounting_is_informational_while_the_first_job_is_running(tmp_path, monkeypatch):
     from quarterdeck import accounting_health, accounting_slices
     (tmp_path / 'ship.toml').write_text('[ship]\ncode="checkout"\nname="synthetic"\n')
     ship = shipmod.load(tmp_path)
@@ -212,7 +211,7 @@ def test_pending_accounting_uses_independent_alarm_reader_then_enables_cache(tmp
     start = accounting_slices.Driver.start
     def paused(driver, service):
         start(driver, service)
-        # Pause the first job to prove unknown health, and the next routine job
+        # Pause the first job to prove pending health, and the next routine job
         # to prove a healthy cache does not depend on the driver staying idle.
         # WUNTRACED makes both states independent of scheduling speed.
         os.kill(driver.process.pid, signal.SIGSTOP)
@@ -227,19 +226,16 @@ def test_pending_accounting_uses_independent_alarm_reader_then_enables_cache(tmp
         assert wait_for(first_job_started, seconds=60)
         first_job = svc.account_driver.job
         assert svc.account_driver.active and not svc.accounting_health.checked
-        assert presentation.cached_line(ship.folder) is None
-        assert accounting_health.UNKNOWN in presentation.command_line(
-            ['--ship', str(ship.folder), 'status', '--line'])
-        facts = watch.Facts('ok', 1, 0, 1, needs_human=['worker'],
-                            accounting=accounting_health.UNKNOWN)
+        assert accounting_health.reading(ship.runtime) == "accounting check pending"
+        facts = watch.Facts('ok', 1, 0, 1, needs_human=['worker'], accounting="accounting check pending")
         with monkeypatch.context() as reading:
             reading.setattr(watch, 'facts', lambda *args, **kwargs: facts)
             assert presentation.publish(ship, svc.tmux, svc.status_framework, svc.store, svc.attempts)
-            assert presentation.cached_line(ship.folder) is None
-            # An optional cache miss must retain both the operational alarm and
-            # the unknown marker, without waiting for the stopped child.
-            assert presentation.command_line(['--ship', str(ship.folder), 'status', '--line']) == facts.line()
-            assert 'worker needs a human' in facts.line() and accounting_health.UNKNOWN in facts.line()
+            line = presentation.command_line(['--ship', str(ship.folder), 'status', '--line'])
+            assert line == presentation.cached_line(ship.folder) == facts.line()
+            assert 'worker needs a human' in line and 'accounting' not in line
+            assert 'accounting check pending' in watch.render_table(
+                dict(service='ok', facts=facts, seats=[], open_orders=[], usage=[]))
         os.kill(svc.account_driver.process.pid, signal.SIGCONT)
         def ready():
             svc.tick()

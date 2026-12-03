@@ -460,5 +460,5 @@ def test_status_and_watch_properties_label_program_default_as_unchecked(observed
 def test_legacy_missing_observation_does_not_rename_literal_default():
     row = SeatReading("worker-example", "idle", "unknown", None, None, "pool-example", None, "fake",
                       declared_model="default", declared_effort="default")
-    assert row.model_text == "- (ship file: default)"
+    assert row.model_text == "not seen yet (ship file: default)"
     assert row.effort_text == "- (ship file: default)"

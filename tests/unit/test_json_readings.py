@@ -120,15 +120,58 @@ def test_watch_keeps_null_state_and_full_screen_fields(invoke, drydock, monkeypa
     def broken(self, record):
         raise OSError("synthetic unreadable")
     monkeypatch.setattr(type(reader), "state", broken)
+    monkeypatch.setattr(watch.Door, "screen", lambda _: None)
     data = invoke("watch", "captain")
     assert data["state"] is None and data["record_error"] == "synthetic unreadable"
     assert data["seat"]["activity"]["state"] == "unknown"
+    assert data["seat"]["model"] is None and data["seat"]["declared_model"] == "fake-1"
+    failure = invoke("watch", "captain", json_output=False)
+    assert "model not seen yet (ship file: fake-1)" in failure
+    assert f"record {path} · unreadable: synthetic unreadable" in failure
+    assert "waiting for its first record" not in failure
+
     def empty_error(self, record):
         raise OSError()
     monkeypatch.setattr(type(reader), "state", empty_error)
     data = invoke("watch", "captain")
     assert data["state"] is None and data["record_error"] == ""
     assert "unreadable:" in invoke("watch", "captain", json_output=False)
+
+
+
+@pytest.mark.parametrize('changed_reason', [None, "record missing: synthetic"])
+def test_first_record_wording_keeps_json_and_any_new_detail(invoke, monkeypatch, changed_reason):
+    monkeypatch.setattr(Seat, "pane", lambda s: Pane("%1", "synthetic", s.name, 1, 80, 24, False, False, None))
+    monkeypatch.setattr(Seat, "record", lambda _: None)
+    monkeypatch.setattr(Seat, "join", lambda _: Join(None, "no record yet"))
+    monkeypatch.setattr(watch.Door, "screen", lambda _: None)
+    for verb in ("status", "watch"):
+        row = next(line for line in invoke(verb, json_output=False).splitlines() if line.startswith("captain "))
+        assert "waiting for its first record" in row
+        assert "not seen yet (ship file: fake-1)" in row
+        json_row = next(row for row in invoke(verb)["seats"] if row["name"] == "captain")
+        assert json_row["activity"] == {"state": "idle", "detail": "no record yet"}
+        assert json_row["model"] is None and json_row["declared_model"] == "fake-1"
+
+    collect = watch.reading
+    def collect_seat(seat, *args, **kwargs):
+        result = collect(seat, *args, **kwargs)
+        reason = changed_reason or "no record yet"
+        monkeypatch.setattr(Seat, "join", lambda _: Join(None, reason))
+        return result
+
+    monkeypatch.setattr(watch, "reading", collect_seat)
+    text = invoke("watch", "captain", json_output=False)
+    assert text.count("waiting for its first record") == 1
+    assert "model not seen yet (ship file: fake-1)" in text
+    assert "record absent: no record yet" not in text
+    if changed_reason:
+        assert f"record absent: {changed_reason}" in text
+    monkeypatch.setattr(Seat, "join", lambda _: Join(None, "no record yet"))
+    named = invoke("watch", "captain")
+    assert named["record"] is named["state"] is named["record_error"] is None
+    assert named["record_absent"] == (changed_reason or "no record yet")
+    assert named["seat"]["activity"] == {"state": "idle", "detail": "no record yet"}
 
 
 

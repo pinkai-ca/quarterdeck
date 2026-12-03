@@ -34,6 +34,7 @@ from .usage_cache import LAST_KNOWN, MAX_AGE, MISSING, parse, skipped_access_rea
 
 STALL_SECONDS = 600
 DISK_WARN = 0.90
+NO_RECORD_YET = "no record yet"
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,8 @@ class Activity:
     detail: str = ""
 
     def __str__(self) -> str:
+        if self == Activity("idle", NO_RECORD_YET):
+            return "waiting for its first record"
         return f"{self.state}, {self.detail}" if self.detail else self.state
 
 
@@ -174,7 +177,7 @@ class SeatReading:
             declared = selection_label(self.declared_model, self.model_mode)
             return f"{self.model} (ship file: {declared})" if self.model else declared
         if self.model is None:
-            return f"- (ship file: {self.declared_model})" if self.declared_model else "-"
+            return f"not seen yet (ship file: {self.declared_model})" if self.declared_model else "-"
         if self.declared_model is None:
             return self.model
         from .harness import get
@@ -619,8 +622,8 @@ def render_full(data: dict) -> list[str]:
                 lines.append(f"  {detail}")
             if data.get("own_watch"):
                 lines.append(f"  {data['own_watch']}")
-    elif data["record_absent"]:
-        lines.append(f"  record absent: {data['record_absent']}")
+    elif (reason := data["record_absent"]) and not (reason == NO_RECORD_YET and r.activity == Activity("idle", NO_RECORD_YET)):
+        lines.append(f"  record absent: {reason}")
     if data["record_limits"]:
         lines.append(f"  record limits: {data['record_limits']}")
     if data.get('receipt_error'):
@@ -745,9 +748,9 @@ SCHEMA_BEHIND = "ledger written by an older service; qd up restarts it"
 
 
 def accounting_reading(runtime, state: str) -> str | None:
-    """The accounting alarm; unknown evidence is said only while the service runs, since its state says the rest."""
+    """Show a proven failure alongside the service state, which already explains an unavailable or pending check."""
     reading = accounting_health.reading(runtime)
-    return None if reading == accounting_health.UNKNOWN and state != "ok" else reading
+    return None if state != "ok" and reading in (accounting_health.UNKNOWN, accounting_health.PENDING) else reading
 
 
 def held_scope(reason: str, pool: str) -> str:

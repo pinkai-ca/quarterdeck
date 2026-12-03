@@ -106,7 +106,7 @@ def test_an_accounting_transition_forces_exactly_one_collection(scheduled):
     # published at once, and the same state across many checks forces nothing (the 30 s refresh aside).
     service, clock, published = scheduled
     health = service.accounting_health
-    assert health.shown() == accounting_health.UNKNOWN
+    assert health.shown() == "accounting check pending"
     service.status_due()
     assert published == [0.0]
     moment = [0.0]
@@ -118,8 +118,8 @@ def test_an_accounting_transition_forces_exactly_one_collection(scheduled):
             service.status_due()
 
     checks(5)
-    assert published == [0.0], 'unknown, unchanged'
-    health.committed()  # unknown -> healthy
+    assert published == [0.0], 'pending, unchanged'
+    health.committed()  # pending -> healthy
     checks(5)
     assert len(published) == 2 and published[-1] == pytest.approx(moment[0] - 3.2), \
         'one collection, at the first check after the transition, and none after'

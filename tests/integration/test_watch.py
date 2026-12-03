@@ -38,7 +38,8 @@ def test_activity_and_door_from_record_and_screen(ship: shipmod.Ship, tmux: Tmux
     assert str(watch.activity(captain)) == "off, down"
     captain.up()
     wait_for(lambda: watch.reading(captain).door.open)
-    assert str(watch.activity(captain)) == "idle, no record yet", "a seat that has never moved is idle, not stalled"
+    assert watch.activity(captain) == watch.Activity("idle", "no record yet")
+    assert str(watch.activity(captain)) == "waiting for its first record"
     tmux.paste(captain.pane().id, "work")
     tmux.keys(captain.pane().id, "Enter")
     wait_for(lambda: watch.activity(captain).state == "working")
@@ -79,7 +80,7 @@ def test_the_table_and_the_line(ship: shipmod.Ship, tmux: Tmux, capsys, monkeypa
     seated = [row for row in rows[2:listed] if not row.startswith((" ", "program "))]
     table = {row.split()[0]: row for row in seated}
     assert len(seated) == 3 and sorted(table) == ["captain", "desk", "worker-1"]
-    assert "idle" in table["captain"] and "open" in table["captain"]
+    assert "waiting for its first record" in table["captain"] and "open" in table["captain"]
     assert "obstructed: unknown dialog: Something else, needs a human" in table["worker-1"] and order.short in table["worker-1"]
     assert "obstructed: a human's session, its watch delivers" in table["desk"]
     assert rows[listed] == "open orders: 1" and rows[listed + 1].startswith(f"  {order.short} desk → worker-1")
@@ -88,7 +89,8 @@ def test_the_table_and_the_line(ship: shipmod.Ship, tmux: Tmux, capsys, monkeypa
     facts = watch.facts(ship, tmux)
     assert facts.needs_human == ["worker-1"] and facts.unarmed == ["desk"] and facts.blind == 0
     full = qd(capsys, "watch", "worker-1")
-    assert full.startswith("worker-1: idle, no record yet · door obstructed: unknown dialog") and "notice: unknown: Something else" in full
+    assert full.startswith("worker-1: waiting for its first record · door obstructed: unknown dialog")
+    assert "record absent:" not in full and "notice: unknown: Something else" in full
     saved = qd(capsys, "watch", "worker-1", "--save-screen")
     path = Path(saved.split("screen saved to ")[1])
     assert path.parent == ship.runtime / "screens" and "┌ Something else" in path.read_text()

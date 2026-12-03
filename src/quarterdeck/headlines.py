@@ -153,7 +153,10 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.post_held, 'post holds', singular='post hold'),
         _named(facts.post_waits, 'post waits', singular='post wait'),
     )
+    from .accounting_health import alert
+
     forecasts = facts.pool_forecasts if detailed else facts.pool_forecast_headlines
+    accounting = alert(facts.accounting)
     lower = (
         _named(facts.credential_recoveries, 'credential recoveries', singular='credential recovery'),
         _named(facts.pane_obstructions, 'pane holds', singular='pane hold'),
@@ -168,7 +171,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named((facts.startup_delivery,) if facts.startup_delivery else (), 'startup holds', singular='startup hold'),
         _named(facts.ledger_recovery, 'ledger recovery alerts', singular='ledger recovery alert'),
         _named(facts.release_failures, 'release discovery holds', singular='release discovery hold'),
-        _named((facts.accounting,) if facts.accounting else (), 'accounting alerts', singular='accounting alert'),
+        _named((accounting,) if accounting else (), 'accounting alerts', singular='accounting alert'),
         _named((facts.retirement,) if facts.retirement else (), 'retirement alerts', singular='retirement alert'),
         _named(barriers, 'service stop barriers', singular='service stop barrier'),
         _named(server, 'server recovery alerts', singular='server recovery alert'),

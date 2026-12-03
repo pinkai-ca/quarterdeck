@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import headlines, post, presentation, servicectl, ship as shipmod, watch
+from quarterdeck import accounting_health, headlines, post, presentation, servicectl, ship as shipmod, watch
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -56,8 +56,8 @@ def test_waiting_headline_uses_the_oldest_destination_in_full_and_post_only_publ
     pid = os.getpid()
     monkeypatch.setattr(servicectl, 'read_heartbeat', lambda *args, **kwargs: (pid, 0))
     monkeypatch.setattr(servicectl, 'read_pass', lambda *args, **kwargs: (pid, 0, 'pass'))
-    monkeypatch.setattr(watch, 'accounting_reading', lambda runtime, state: None)
     with servicectl.acquire_lock(ship.runtime):
+        accounting_health.publish(ship.runtime, accounting_health.Health(checked=True))
         facts = watch.facts(ship, tmux, store=store, attempts=attempts)
         assert (facts.waiting, facts.oldest, facts.oldest_waiting_seat, facts.unarmed) == (2, 25, desk.to, ['desk'])
         framework = presentation.framework_stamp()

@@ -1,12 +1,13 @@
 """Ordinary complete status publication, cold fallbacks and headless demand periods."""
 
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 import time
 
 import pytest
 
-from quarterdeck import cli, output, post, presentation, service, servicectl, ship as shipmod, status_snapshot, watch
+from quarterdeck import accounting_health, cli, output, post, presentation, service, servicectl, ship as shipmod, status_snapshot, watch
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -50,6 +51,90 @@ def test_fresh_json_status_preserves_every_feed_field(published, monkeypatch):
     assert label['mode'] == 'served' and label['label'] == 'served: service reading at ' + label['at']
     assert status_snapshot.path(ship.runtime).read_bytes() == before
     assert status_snapshot.requested(ship)
+
+
+@pytest.mark.parametrize(('change', 'state', 'accounting'), [
+    ('none', 'ok', 'accounting check pending'),
+    ('missing', 'ok', 'accounting health unknown'),
+    ('stale', 'ok', 'accounting health unknown'),
+    ('malformed', 'ok', 'accounting health unknown'),
+    ('wrong-pid', 'ok', 'accounting health unknown'),
+    ('wrong-start', 'ok', 'accounting health unknown'),
+    ('usage-first-failure', 'ok', 'accounting health unknown'),
+    ('failed', 'ok', 'failure'),
+    ('committed', 'ok', None),
+    ('busy-heartbeat', 'busy 11s', None),
+    ('busy-loop', 'busy 31s in accounting', None),
+    ('down', 'down', None),
+])
+def test_pending_and_changed_accounting_evidence_agree_across_views(published, monkeypatch, capsys,
+                                                                   change, state, accounting):
+    ship, lock, clock, _ = published
+    tmux = SimpleNamespace()
+    health = accounting_health.Health()
+    accounting_health.publish(ship.runtime, health)
+    assert presentation.publish(ship, tmux, presentation.framework_stamp(), None, None)
+    clock[:] = [time.time_ns(), time.monotonic_ns()]
+    assert presentation.cached_line(ship.folder) == 'service ok · 0 waiting · qd status'
+    assert status()['facts']['accounting'] == 'accounting check pending'
+
+    path = ship.runtime / accounting_health.NAME
+    if change == 'missing':
+        path.unlink()
+    elif change == 'malformed':
+        path.write_text('{')
+    elif change in ('stale', 'wrong-pid', 'wrong-start'):
+        observed = json.loads(path.read_text())
+        field, value = {
+            'stale': ('observed', 0),
+            'wrong-pid': ('pid', observed['pid'] + 1),
+            'wrong-start': ('process_start', observed['process_start'] + '1'),
+        }[change]
+        path.write_text(json.dumps({**observed, field: value}))
+    elif change == 'usage-first-failure':
+        usage = accounting_health.Health()
+        usage.failed(accounting_health.USAGE_ROLLED_BACK, datetime.now(timezone.utc))
+        accounting_health.publish(ship.runtime, accounting_health.visible(
+            SimpleNamespace(accounting_health=health, usage_accounting_health=usage)))
+    elif change == 'failed':
+        for _ in range(accounting_health.BOUND):
+            health.failed('database busy', datetime.now(timezone.utc))
+        accounting = f'accounting failing since {health.since}: database busy'
+        accounting_health.publish(ship.runtime, health)
+    elif change == 'committed':
+        health.committed()
+        accounting_health.publish(ship.runtime, health)
+    elif change == 'busy-heartbeat':
+        beat = servicectl.read_heartbeat(ship.runtime)
+        monkeypatch.setattr(servicectl, 'read_heartbeat', lambda _: (beat[0], 11.0))
+    elif change == 'busy-loop':
+        beat = servicectl.read_heartbeat(ship.runtime)
+        monkeypatch.setattr(servicectl, 'read_pass', lambda *args, **kwargs: (beat[0], 31.0, 'accounting'))
+    elif change == 'down':
+        lock.close()
+
+    reading = status()
+    assert reading['reading']['mode'] == ('served' if change == 'none' else 'cold')
+    assert reading['service'] == state and reading['facts']['accounting'] == accounting
+    expected_detail = [accounting] if accounting else []
+    for verb in ('status', 'watch'):
+        assert cli.main(['--ship', str(ship.folder), verb]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[0].startswith(f'service {state}')
+        assert [line for line in lines if line.startswith('accounting ')] == expected_detail
+    assert cli.main(['--ship', str(ship.folder), '--json', 'status', '--line']) == 0
+    assert json.loads(capsys.readouterr().out)['accounting'] == accounting
+    if change == 'busy-loop':
+        # A slow compact publication can still show a fresh heartbeat after
+        # the main loop stalls. This case checks the independent text collector.
+        (ship.runtime / presentation.NAME).unlink()
+    compact = presentation.command_line(['--ship', str(ship.folder), 'status', '--line'])
+    expected_lead = 'SERVICE DOWN' if state == 'down' else 'service ' + state
+    assert compact.startswith(expected_lead + ' · ')
+    assert 'accounting check pending' not in compact
+    if accounting and accounting != 'accounting check pending':
+        assert accounting in compact
+
 
 
 def test_fresh_json_status_accepts_a_publication_without_the_waiting_seat(published):
