@@ -301,7 +301,11 @@ def _start(service, seat, store, data, *, previous, unable=False, pool=None, enc
         if data.get('pool') is not None:
             _clear_move_alarm(runtime, name)
         try:
-            proof = seat._fresh_on_pool(pool) if pool is not None else seat._fresh()
+            seat._staged_handoff = True
+            try:
+                proof = seat._fresh_on_pool(pool) if pool is not None else seat._fresh()
+            finally:
+                seat._staged_handoff = False
             if returning:
                 launch = seat.launched()
                 if (launch is None or launch.pool != pool or compaction.key_for(launch) == data['launch']

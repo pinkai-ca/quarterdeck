@@ -539,6 +539,7 @@ EXPLICIT = trusted_files.EXPLICIT  # beside ``pool``: a person chose that pool f
 class Seat:
     _withdrawn_launch: Launched | None = None
     _check_opening_readiness = None  # set only by the temporary check that observes this launch
+    _staged_handoff = False
 
     def __init__(self, ship: Ship, spec: SeatSpec, tmux: Tmux, *, launching: bool = False):
         self.ship, self.spec, self.tmux = ship, spec, tmux
@@ -2016,9 +2017,11 @@ class Seat:
         handoff = None
         if not resume_id:
             # Open roots are ordered by timestamp and id. Refused bodies stay out of the opening.
-            handoff = self._newest_self_order(selection.roots, refused)
-            if getattr(self, 'bound_handoff', None) not in (None, handoff and handoff.id):
-                raise ShipError(f'{self.name}: its bound handoff {self.bound_handoff} is not open to carry; not started')
+            bound = getattr(self, 'bound_handoff', None)
+            handoff = self._newest_self_order(selection.roots, refused,
+                                             prefer_marked=bound is None and not self._staged_handoff)
+            if bound not in (None, handoff and handoff.id):
+                raise ShipError(f'{self.name}: its bound handoff {bound} is not open to carry; not started')
         carried = list({message.id: message for message in (*selection.roots, *pending_messages)
                         if message.id not in refused}.values())
         header = post.briefed_header(self.name, self.spec.role, list(selection.roots))
@@ -2063,14 +2066,20 @@ class Seat:
         return SimpleNamespace(refused=refused, history=history, latest=latest, queued=queued, outstanding=outstanding,
                                extra=extra, consumed=consumed, settled=settled, selection=selection)
 
-    def _newest_self_order(self, roots, refused):
-        """The handoff a fresh start carries: the newest open order the seat sent itself, not refused."""
-        return next((message for message in reversed(roots)
-                     if message.kind == 'order' and message.sender == self.name and message.id not in refused), None)
+    def _newest_self_order(self, roots, refused, *, prefer_marked=False):
+        """Choose among open self-orders whose bodies may appear in the opening."""
+        newest = None
+        for message in reversed(roots):
+            if message.kind != 'order' or message.sender != self.name or message.id in refused:
+                continue
+            if not prefer_marked or post.marked_handoff(self.ship.runtime, message):
+                return message
+            if newest is None:
+                newest = message
+        return newest
 
     def newest_handoff(self, store=None, attempts=None):
-        """Read-only: the handoff the next fresh start would carry, by the carriage's own selection. A caller that
-        keeps warm Store and Attempts readers (the service) passes them: the same reading, without a cold one."""
+        """Read-only selection for a request-bound start. The service can pass its warm post and attempt readers."""
         store = post.Store(self.ship.runtime) if store is None else store
         attempts = post.Attempts(self.ship.runtime) if attempts is None else attempts
         chosen = self._carry_selection(store, attempts)

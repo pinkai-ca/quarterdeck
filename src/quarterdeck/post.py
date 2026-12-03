@@ -30,6 +30,7 @@ from .ship import ShipError
 from .post_message import KINDS, REPLY_VERB, SECOND, Message, delivered_forms, line_ends, short_of, typed
 
 SPEEDS = ("now", "interrupt")
+HANDOFF_SPEED = 'fresh'  # reserved in stored messages; ordinary posting does not offer it
 SHIP = "ship"  # the sender of the ship's own notices, and an inbox a seat may answer to
 POST_TIMESTAMP_TICK_NS = 2_000_000_000  # conservative filesystem tick; see docs/design/post.md
 _FIXED_REPORT = ContextVar('quarterdeck_fixed_report', default=None)
@@ -315,6 +316,23 @@ def parties(runtime: Path, message: Message) -> set[str]:
     if message.kind == 'report' and message.re:
         names.add(viewed.sender)
     return names
+
+
+def marked_handoff(runtime: Path, message: Message) -> bool:
+    """A marked local self-order from a seat that carries handoffs between conversations."""
+    if message.speed != HANDOFF_SPEED or message.kind != 'order' or message.sender != message.to:
+        return False
+    from . import fleet_post, forward_post, ship
+    if message.to == SHIP or not fleet_post.component(message.to) or fleet_post.owner(runtime) is None:
+        return False
+    imported = fleet_post.provenance(runtime, message.id)
+    if imported is not None or forward_post.recorded(runtime, message.id, imported=None) is not None:
+        return False
+    folder = runtime.parent
+    seats = reading_value('handoff-seats', folder.absolute(), lambda: ship._from_text(
+        (folder / 'ship.toml').read_text(), folder, resolve_paths=False).seats)
+    spec = seats.get(message.to)
+    return spec is not None and spec.role != 'hand'
 
 
 class Store:
@@ -834,6 +852,7 @@ DROP_STALLED_REASON = "drop filing window made no progress"
 DROP_BACKLOG_ROUNDS = 3
 DROP_MAX_BYTES = 1024 * 1024
 DROP_SIZE_REASON = "drop exceeds size limit"
+DROP_HANDOFF_REASON = "invalid conversation handoff"
 DROP_ADMISSION_REASON = "the reserved handoff stays open for the successor; cancel readiness first"
 DROP_FILING_IO_REASON = "drop filing failed: I/O error"
 DROP_FILING_FAILED_REASON = "drop filing failed"
@@ -850,6 +869,7 @@ DROP_HOLD_REASONS = (
     "not a message",
     "drop folder is not a directory",
     "drop unreadable",
+    DROP_HANDOFF_REASON,
     DROP_ADMISSION_REASON,
     DROP_FILING_IO_REASON,
     DROP_FILING_FAILED_REASON,
@@ -1509,8 +1529,14 @@ def _drop_steps(store: Store, ship=None, *, seats: frozenset[str] | None = None,
                 hold(folder, "id already stored")  # law: post-is-files
                 continue
             try:
+                if message.speed == HANDOFF_SPEED and not marked_handoff(runtime, message):
+                    hold(folder, DROP_HANDOFF_REASON)
+                    continue
                 involved = parties(runtime, message)
             except (OSError, ShipError, ValueError, TypeError):
+                if message.speed == HANDOFF_SPEED:
+                    hold(folder, DROP_FILING_FAILED_REASON)
+                    continue
                 involved = None
             if involved is not None and involved & waiting:
                 continue  # an earlier drop to one of its parties waits: this one waits behind it
@@ -2319,9 +2345,10 @@ class Attempts:
         # Only the seat's own messages are judged, never every message's latest result.
         waiting = [m for m in store.for_seat(seat)
                    if m.id not in reserved and m.id not in read and not skipped(m.id) and m.kind != "ack"]  # law: open-until-closed
-        if not for_launch:  # a refresh's handoff is carried by its fresh start alone (handoff_refresh.held_back)
+        if not for_launch:  # handoffs held from the current conversation still belong to the next opening
             from .handoff_refresh import held_back
-            waiting = [m for m in waiting if not held_back(store.dir.parent.parent, store, m)]
+            runtime = store.dir.parent.parent
+            waiting = [m for m in waiting if not marked_handoff(runtime, m) and not held_back(runtime, store, m)]
         # Settlement can affect only informational ship reports still eligible
         # for delivery. Accepted history must not trigger another notice scan.
         if not any(m.sender == SHIP and m.kind == 'report' for m in waiting):

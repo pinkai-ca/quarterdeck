@@ -1,0 +1,215 @@
+"""A generated marked self-order through filing, watches and synthetic fresh starts."""
+
+from dataclasses import replace
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import fresh_handoff, human_wake, post, post_threads, watch_broker
+from quarterdeck.service import Service
+from quarterdeck.ship import ShipError
+from tests.unit.test_watch_broker import armed
+
+from .test_refresh_handoff_held import opening, ship, up  # noqa: F401  (ship is the drydock fixture)
+
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+BASE = 'bbaec0a96b6c715649df6130b27ea3b8c975b45c'
+
+
+def marked(store, name, body='Synthetic handoff.\nExact second line with café.', **fields):
+    return replace(store.prepare('order', name, name, body, **fields), speed='fresh')
+
+
+def file_marked(ship, store, message):
+    drop = post.write_drop(ship.runtime, message)
+    original = drop.read_bytes()
+    assert not post.file_drops(store, ship)
+    assert not drop.exists()
+    assert (store.dir / f'{message.id}.json').read_bytes() == original
+    assert store.get(message.id) == message
+    return original
+
+
+def test_filing_preserves_bytes_readable_with_the_pre_support_decoder(ship, tmp_path):
+    store = post.Store(ship.runtime)
+    request = store.new('order', 'operator', 'worker-1', 'Synthetic task')
+    handoff = marked(store, 'worker-1', re=request.id, subject='Conversation handoff')
+    original = file_marked(ship, store, handoff)
+    decoder = tmp_path / 'post_message.py'
+    decoder.write_bytes(subprocess.check_output(['git', 'show', f'{BASE}:src/quarterdeck/post_message.py'],
+                                                cwd=Path(__file__).parents[2]))
+    proof = '''
+from datetime import datetime
+import sys
+from post_message import Message
+
+raw = sys.stdin.buffer.read()
+message = Message.from_json(raw.decode('utf-8'))
+identifier, parent, sender, body, when, subject, speed = sys.argv[1:]
+assert (message.id, message.re, message.sender, message.to, message.kind, message.body,
+        message.at, message.subject, message.speed) == (identifier, parent, sender, sender, 'order', body,
+                                                       datetime.fromisoformat(when), subject, speed)
+assert message.to_json().encode('utf-8') == raw
+'''
+    subprocess.run([sys.executable, '-B', '-c', proof, handoff.id, request.id, handoff.sender, handoff.body,
+                    handoff.at.isoformat(), handoff.subject, handoff.speed], cwd=tmp_path, input=original, check=True)
+    with pytest.raises(ShipError, match='no speed'):
+        store.prepare('order', 'worker-1', 'worker-1', 'Synthetic task', speed='fresh')
+
+
+@pytest.mark.parametrize('kind, target', [('order', 'desk'), ('question', 'worker-1'), ('order', 'worker-1@another')])
+def test_a_marker_on_any_other_message_is_invalid(ship, kind, target):
+    store = post.Store(ship.runtime)
+    ordinary = store.prepare(kind, 'worker-1', target, 'Synthetic work')
+    invalid = replace(ordinary, speed='fresh')
+    drop = post.write_drop(ship.runtime, invalid, seat='worker-1')
+    assert not post.marked_handoff(ship.runtime, invalid)
+    assert ('drop/worker-1', post.DROP_HANDOFF_REASON) in post.file_drops(store, ship)
+    assert drop.exists() and not (store.dir / f'{invalid.id}.json').exists()
+    assert any(post.DROP_HANDOFF_REASON in line for line in post.drop_alarms(ship.runtime))
+
+
+def test_a_hand_cannot_acquire_a_marked_handoff(ship):
+    ship.file.write_text(ship.file.read_text().replace('role = "worker"', 'role = "hand"', 1))
+    store = post.Store(ship.runtime)
+    handoff = marked(store, 'worker-1')
+    drop = post.write_drop(ship.runtime, handoff)
+    assert not post.marked_handoff(ship.runtime, handoff)
+    assert ('drop/worker-1', post.DROP_HANDOFF_REASON) in post.file_drops(store)
+    assert drop.exists() and not (store.dir / f'{handoff.id}.json').exists()
+
+
+def test_current_pane_and_resend_hold_the_handoff_and_deliver_unmarked_work(ship, tmux):
+    seat = up(ship, tmux, 'worker-1')
+    service = Service(ship, tmux)
+    request = service.store.new('order', 'operator', seat.name, 'Synthetic completed task')
+    service.store.new('report', seat.name, post.SHIP, 'Task done', re=request.id)
+    service.attempts.close(service.attempts.open(request, seat.name, None, None, None), 'delivered')
+    handoff = marked(service.store, seat.name, re=request.id, subject='Conversation handoff')
+    file_marked(ship, service.store, handoff)
+    service.deliveries()
+    service.ledger.close()
+
+    service = Service(ship, tmux)
+    try:
+        for _ in range(2):
+            service.deliveries()
+        held = f'{seat.name}: its handoff waits for its fresh start; it is not typed'
+        assert service._deliver(seat, handoff) == held  # bypass the candidate list, as an already chosen batch would
+        assert service.answer({'kind': 'resend', 'message': handoff.id}) == held
+        assert service.attempts.for_message(handoff.id) == []
+        assert handoff.body.splitlines()[0] not in tmux.capture(seat.pane().id, history=200)
+
+        ordinary = service.store.new('order', seat.name, seat.name, 'Synthetic ordinary self-work.',
+                                     subject=handoff.subject, re=request.id)
+        service.deliveries()
+        assert service.attempts.latest()[ordinary.id] == 'delivered'
+        inputs = seat.harness.inputs(seat.record())
+        assert any(ordinary.body in entry.text for entry in inputs)
+        assert all(handoff.body.splitlines()[0] not in entry.text for entry in inputs)
+        assert service.attempts.for_message(handoff.id) == []
+    finally:
+        service.ledger.close()
+
+
+def test_neither_watch_prints_or_opens_an_attempt_for_a_marked_handoff(ship, tmux):
+    desk = up(ship, tmux, 'desk')
+    service = Service(ship, tmux)
+    try:
+        store = service.store
+        handoff = marked(store, desk.name)
+        file_marked(ship, store, handoff)
+        assert human_wake.metadata_context(desk)[1] is False
+        assert 'waits for its fresh start' in service.answer({'kind': 'resend', 'message': handoff.id})
+
+        direct = store.new('order', 'operator', desk.name, 'Synthetic direct watch work')
+        text, attempts = post.wait(ship.runtime, desk.name, stop_after=0)
+        assert direct.body in text and handoff.body not in text
+        assert [attempt.message for attempt in attempts] == [direct.id]
+        post.printed(ship.runtime, attempts)
+
+        _, lease = armed(ship.runtime, desk.name)
+        try:
+            watch_broker.run(service, desk)
+            assert watch_broker.read_offer(ship.runtime, desk.name) is None
+            brokered = store.new('order', 'operator', desk.name, 'Synthetic brokered watch work')
+            watch_broker.run(service, desk)
+            assert watch_broker.read_offer(ship.runtime, desk.name)['messages'] == [brokered.id]
+        finally:
+            os.close(lease)
+        assert service.attempts.for_message(handoff.id) == []
+    finally:
+        service.ledger.close()
+
+
+def test_fresh_prefers_the_newest_open_marker_while_bound_carriage_keeps_legacy_selection(ship, tmux):
+    seat = up(ship, tmux, 'worker-1')
+    store = post.Store(ship.runtime)
+    parent = store.new('order', 'operator', seat.name, 'Synthetic parent')
+    older = marked(store, seat.name, 'Older synthetic marked order.')
+    file_marked(ship, store, older)
+    handoff = marked(store, seat.name, re=parent.id)
+    file_marked(ship, store, handoff)
+    ordinary = store.new('order', seat.name, seat.name, 'Newer ordinary self-order.')
+    store.new('report', seat.name, post.SHIP, 'Synthetic parent done', re=parent.id)
+    store.new('ack', seat.name, seat.name, 'Synthetic claim', re=handoff.id)
+    store.new('report', 'captain', post.SHIP, 'Synthetic report by another seat', re=handoff.id)
+    assert store.is_open(handoff)
+    assert handoff.body in post_threads.render(post_threads.whole(store, parent.id, seat.name))
+
+    resumed, _ = seat.first_message(resume_id='synthetic')
+    assert handoff.id in resumed and handoff.body not in resumed
+    assert seat.newest_handoff() == ordinary
+    seat.bound_handoff = handoff.id
+    with pytest.raises(ShipError, match='bound handoff .* is not open to carry'):
+        seat.first_message()
+    seat.bound_handoff = ordinary.id
+    bound, _ = seat.first_message()
+    assert ordinary.body in bound and handoff.body not in bound
+    seat.bound_handoff = None
+
+    seat.fresh()
+    text = opening(seat)
+    assert text.count(handoff.body) == 1 and older.body not in text
+    assert ordinary.id in text and ordinary.body not in text
+    attempts = post.Attempts(ship.runtime)
+    assert attempts.latest(seat.name)[handoff.id] == 'launch'
+    assert handoff not in attempts.undelivered(store, seat.name)
+    assert store.is_open(handoff)
+
+    store.new('report', seat.name, post.SHIP, 'Synthetic handoff done', re=handoff.id)
+    assert not store.is_open(handoff)
+    text, carried = seat.first_message()
+    assert handoff.body not in text and handoff not in carried and older.body in text
+    store.new('report', seat.name, post.SHIP, 'Older handoff done', re=older.id)
+    assert ordinary.body in seat.first_message()[0]
+
+
+def test_a_staged_start_carries_the_newer_unmarked_handoff(ship, tmux, monkeypatch):
+    seat = up(ship, tmux, 'worker-1')
+    service = Service(ship, tmux)
+    try:
+        store = service.store
+        older = marked(store, seat.name)
+        file_marked(ship, store, older)
+        request = fresh_handoff.request(seat, reason='a synthetic staged start', service=service)
+        assert request.disposition == 'staged', request.proof
+        order, = [m for m in store.for_seat(seat.name) if m.subject == fresh_handoff.SUBJECT]
+        service.attempts.close(service.attempts.open(order, seat.name, None, None, None), 'delivered')
+        handoff = store.new('order', seat.name, seat.name, 'Synthetic staged handoff.', re=order.id)
+        report = store.new('report', seat.name, post.SHIP, f'Handoff: {handoff.id}', re=order.id)
+        state = SimpleNamespace(turn_open=False, queue_error=None, queued=(), last_input_at=order.at,
+                                completed_turns=(SimpleNamespace(ended=report.at, timed=True),))
+        monkeypatch.setattr(fresh_handoff.idle, 'reading', lambda seat: (state, None))
+        fresh_handoff.tick(service, seat)
+
+        assert fresh_handoff.load(ship.runtime, seat.name)['phase'] == 'done'
+        assert handoff.body in opening(seat) and older.body not in opening(seat)
+        assert older.body in seat.first_message()[0], 'ordinary preference applies again after the staged act'
+    finally:
+        service.ledger.close()
