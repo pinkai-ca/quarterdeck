@@ -251,3 +251,48 @@ def test_the_missed_cases_still_refuse_after_a_whole_block(tmp_path, case):
 def test_codex_has_no_block_and_stays_strict(tmp_path):
     rows = codex_turn(2, 2, 5) + [{**entry, 'timestamp': None} for entry in block()]
     assert not counts('codex', codex_record(tmp_path, rows))
+
+
+def bridge(session=SESSION, **changes):
+    """The Remote Control bridge pointer that follows a remote-control seat's block (generated; the measured form)."""
+    entry = dict(type='bridge-session', sessionId=session, bridgeSessionId='synthetic-bridge', lastSequenceNum=0,
+                 ownerAccountUuid='synthetic-account', ownerOrganizationUuid='synthetic-organization')
+    entry.update(changes)
+    return entry
+
+
+@pytest.mark.parametrize('after', [
+    pytest.param(lambda: [*block(), bridge()], id='8 rows'),
+    pytest.param(lambda: [*block(), *block(), bridge()], id='7 then 8'),
+    pytest.param(lambda: [*block(), bridge(), *block()], id='8 then 7'),
+    pytest.param(lambda: [*block(), bridge(), *block(), bridge()], id='8 then 8'),
+])
+def test_claude_a_block_followed_by_its_bridge_pointer_counts(tmp_path, after):
+    assert counts('claude', write(tmp_path, THE_TURN + after()))
+
+
+BRIDGE_BROKEN = {
+    'a bridge row alone': lambda: [bridge()],
+    'a bridge row before the block': lambda: [bridge(), *block()],
+    'two bridge rows': lambda: [*block(), bridge(), bridge()],
+    'another session': lambda: [*block(), bridge('another-session')],
+    'a sequence not 0': lambda: [*block(), bridge(lastSequenceNum=3)],
+    'a sequence as text': lambda: [*block(), bridge(lastSequenceNum='0')],
+    'an extra field': lambda: [*block(), bridge(extra='synthetic')],
+    'a missing field': lambda: [*block(), {k: v for k, v in bridge().items() if k != 'ownerAccountUuid'}],
+    'an empty id': lambda: [*block(), bridge(bridgeSessionId='')],
+    'a bridge row then another row': lambda: [*block(), bridge(), reply(6)],
+    'a bridge row inside the block': lambda: [*block()[:3], bridge(), *block()[3:]],
+}
+
+
+@pytest.mark.parametrize('case', list(BRIDGE_BROKEN))
+def test_claude_anything_but_one_measured_bridge_row_after_a_block_refuses(tmp_path, case):
+    assert not counts('claude', write(tmp_path, THE_TURN + BRIDGE_BROKEN[case]())), case
+
+
+def test_claude_a_block_and_bridge_of_another_session_than_the_end_row_refuses(tmp_path):
+    end = {**ended(5), 'sessionId': SESSION}
+    assert counts('claude', write(tmp_path, THE_TURN[:-1] + [end] + block() + [bridge()]))
+    assert not counts('claude', write(tmp_path, THE_TURN[:-1] + [end] + block('another-session')
+                                      + [bridge('another-session')], 'b.jsonl'))

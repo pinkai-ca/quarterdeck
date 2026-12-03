@@ -10,8 +10,10 @@ names, field names, value types and times only, 1 December 2026): of 455 turn_du
 by a block of seven untimed rows, always in this order and always before any file-history-snapshot; in 405 nothing
 came between the turn's end and the next input's first row. Every row of each kind (723 or 724 of each) had exactly
 these fields, all strings. A file-history-snapshot is dated 0.00 to 0.12 s after the next input's row and was never
-found to belong to the ended turn, so it is a sign of new input and refuses. Not measured: other seats, other
-versions, Remote Control and Codex, which stay strict here and may refuse. The block's values are never read, logged
+found to belong to the ended turn, so it is a sign of new input and refuses. Remote Control, measured on Claude Code
+2.1.331 (kinds, field names and flags only): on a remote-control seat the block may be followed by one bridge
+pointer row of the same session, in the reader's own measured bridge_pointer form; exactly one such row may follow
+each block. Not measured: other versions and Codex, which stay strict here and may refuse. The block's values are never read, logged
 or used, but for its one sessionId, compared within the block and with the end row's where that row has one.
 """
 
@@ -50,23 +52,42 @@ CLAUDE_BLOCK = (('last-prompt', {'lastPrompt', 'leafUuid', 'sessionId', 'type'})
 BLOCKS = {'claude': CLAUDE_BLOCK}
 
 
+def _claude_bridge(row, session) -> bool:
+    """The Remote Control bridge pointer a remote-control seat writes after its session block (measured on 2.1.331, in
+    the reader's own measured form), of that block's session."""
+    from .claude_background import bridge_pointer
+    return bridge_pointer(row) and row['sessionId'] == session
+
+
+# At most one row that may follow each whole block, by program.
+BLOCK_TAILS = {'claude': _claude_bridge}
+
+
 def _blocks(program, end, after) -> str | None:
     """Why the rows after a turn's end are not whole measured blocks, or None. Only kinds, field names, types and the
     one sessionId are looked at; no other value is read."""
     block = BLOCKS.get(program)
     if not after:
         return None
-    if block is None or len(after) % len(block):
-        return f'its record holds {len(after)} row(s) after the end of its turn'
-    for start in range(0, len(after), len(block)):
+    refused = f'its record holds {len(after)} row(s) after the end of its turn'
+    if block is None:
+        return refused
+    tail = BLOCK_TAILS.get(program)
+    start = 0
+    while start < len(after):
         rows = after[start:start + len(block)]
+        if len(rows) < len(block):
+            return refused
         session = rows[0].get('sessionId')
         for row, (kind, fields) in zip(rows, block):
             if (row.get('type') != kind or set(row) != fields or not all(isinstance(row[key], str) for key in fields)
                     or row['sessionId'] != session):
-                return f'its record holds {len(after)} row(s) after the end of its turn'
+                return refused
         if 'sessionId' in end and end['sessionId'] != session:
             return 'its record holds session rows of another session after the end of its turn'
+        start += len(block)
+        if tail is not None and start < len(after) and tail(after[start], session):
+            start += 1  # the block's one measured following row
     return None
 
 
