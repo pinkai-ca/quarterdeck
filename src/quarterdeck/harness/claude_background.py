@@ -1529,7 +1529,13 @@ class BackgroundBash:
         watch = name == 'Bash' and isinstance(command, str) and command in self.watch_commands
         if name == 'Bash':
             self.bash_calls.append((call, at))
-        self.calls[call] = name, wanted, at, version, watch, linked, command, arguments.get('description'), row_uuid
+        description = arguments.get('description')
+        if watch and version == LINKED_VERSION and 'description' not in arguments and command.startswith('/'):
+            # Measured on 2.1.331: a shell called with no description is named by its own command, in the notice's
+            # summary as everywhere else. Only the seat's own absolute watch command is read so; any other command,
+            # the bare form and an empty or other description keep every rule they had.
+            description = command
+        self.calls[call] = name, wanted, at, version, watch, linked, command, description, row_uuid
         if self.carrier_of is not None and (carrier := self.carrier_of(row_uuid)) is not None:
             self.call_carriers[call] = carrier
         if name == 'Bash' and (not isinstance(wanted, bool) or wanted and version not in CALL_VERSIONS):
