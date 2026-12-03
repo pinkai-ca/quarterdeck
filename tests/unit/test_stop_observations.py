@@ -51,8 +51,8 @@ def stop(tmp_path):
     return shutdown.Stop(tmp_path / 'runtime', log_path=tmp_path / 'service.log')
 
 
-def lines(stop):
-    if stop.observations is not None and stop.observations.closed:
+def lines(stop, *, closed=False):
+    if stop.observations is not None and closed:
         stop.observations.thread.join(timeout=30)  # closed by the unwinding: its writer ends after its last row
         assert not stop.observations.thread.is_alive()
     elif stop.observations is not None:
@@ -82,7 +82,7 @@ def test_an_ordinary_stop_says_its_duty_and_exits_at_once(stop, clock):
     assert row['stop_ns'] == row['signal_ns'] == clock.ns
     clock.advance(0.5)
     stop.unwound()
-    signalled, unwound = lines(stop)
+    signalled, unwound = lines(stop, closed=True)
     assert unwound['event'] == shutdown.UNWOUND and unwound['stop_ns'] == signalled['stop_ns']
     assert unwound['since_signal_ms'] == 500 and unwound['pid'] == signalled['pid']
 
@@ -318,3 +318,60 @@ def test_a_full_channel_drops_rows_and_says_how_many(tmp_path, clock, monkeypatc
     stop.signal(signal.SIGTERM, None)
     rows = lines(stop)
     assert len(rows) < 6 and rows[-1]['dropped_before'] == 6 - len(rows)
+
+
+def test_a_writer_that_cannot_start_leaves_the_stop_as_it_was(tmp_path, clock, monkeypatch):
+    def cannot_start(path):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(shutdown, '_Observations', cannot_start)
+    stop = shutdown.Stop(tmp_path, log_path=tmp_path / 'service.log')
+    assert stop.observations is None and stop.log_path is None
+    stop.delivering = True
+    stop.signal(signal.SIGTERM, None)  # held, as ever
+    with pytest.raises(SystemExit):
+        stop.delivering = False
+        if stop.requested:
+            raise SystemExit(0)  # the section's caller, as transaction_scope
+    stop.unwound()
+    assert not (tmp_path / 'service.log').exists()
+
+
+def test_the_service_starts_and_stops_with_its_normal_cleanup_when_the_writer_cannot_start(tmp_path, monkeypatch):
+    """Service.run with its passes stood in: the writer's start fails, the service runs a pass, a SIGTERM ends it,
+    and its cleanup runs in order with no writer."""
+    from types import SimpleNamespace
+    from quarterdeck import servicectl
+    from tests.unit.test_ship_tick import load
+
+    def cannot_start(path):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(shutdown, '_Observations', cannot_start)
+    ship = load(tmp_path, 'tick = 0.25')
+    service = servicemod.Service.__new__(servicemod.Service)
+    service.ship, service.runtime = ship, ship.runtime
+    service.copy_identity = service.copy_start_token = None
+    service.next_status = 0.0
+    service.log = lambda *args, **kwargs: None
+    service.status_due = lambda: None
+    service.log_path = tmp_path / 'service.log'
+    cleanup = []
+
+    def tick():
+        shutdown._controller.signal(signal.SIGTERM, None)  # a stop in a pass: no deferral, it ends at once
+
+    def acquire_lock(runtime):
+        runtime.mkdir(parents=True, exist_ok=True)
+        return servicectl.acquire_lock(runtime)
+    service.tick = tick
+    monkeypatch.setattr(servicemod, 'acquire_lock', acquire_lock)
+    monkeypatch.setattr(servicemod.servicectl, 'acknowledge', lambda *args: None)
+    monkeypatch.setattr(servicemod.service_wait, 'Arrivals', lambda runtime: SimpleNamespace(
+        wait=lambda seconds: None, refresh=lambda names: None, close=lambda: cleanup.append('arrivals')))
+    try:
+        with pytest.raises(SystemExit):
+            service.run()
+    finally:
+        service.lock.close()
+    assert cleanup == ['arrivals'], 'the normal cleanup ran'
+    assert shutdown._controller is None, 'the stop was installed and removed as ever'
+    assert not service.log_path.exists(), 'no writer, so no rows'

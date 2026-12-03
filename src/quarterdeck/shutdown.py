@@ -57,7 +57,7 @@ class _Observations:
     dropped, and the next row written says how many were (dropped_before)."""
 
     def __init__(self, path: Path):
-        self.path, self.rows, self.dropped, self.closed = path, queue.SimpleQueue(), 0, False
+        self.path, self.rows, self.dropped = path, queue.SimpleQueue(), 0
         self.thread = threading.Thread(target=self._write, name='service-stop-observations', daemon=True)
         self.thread.start()
 
@@ -71,7 +71,6 @@ class _Observations:
     def flush(self, seconds: float, *, close: bool = False) -> bool:
         """Whether the writer reached every row put before this within ``seconds``; it is never waited for longer."""
         reached = threading.Event()
-        self.closed = self.closed or close
         self.rows.put_nowait((_CLOSE if close else _FLUSH, reached))
         return reached.wait(seconds)
 
@@ -441,9 +440,16 @@ class Stop:
         self.observe(log_path)
 
     def observe(self, log_path: Path | None) -> None:
-        """Record into ``log_path`` from now on, through a writer thread of its own; None records nothing."""
-        if log_path is not None and self.observations is None:
-            self.log_path, self.observations = log_path, _Observations(log_path)
+        """Record into ``log_path`` from now on, through a writer thread of its own; None records nothing. Optional:
+        a writer that cannot start (Thread.start's RuntimeError, or any other failure) leaves the stop with none, and
+        the service starts and stops exactly as without it."""
+        if log_path is None or self.observations is not None:
+            return
+        try:
+            observations = _Observations(log_path)
+        except Exception:
+            return  # no writer: nothing is recorded, and nothing else changes
+        self.log_path, self.observations = log_path, observations
 
     @property
     def delivering(self) -> bool:
