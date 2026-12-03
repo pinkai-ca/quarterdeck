@@ -7,8 +7,14 @@ following a link. On 'go' it checks every fact again: the decision names this at
 its own pane ($TMUX_PANE); the boot; and the launch record on file, by its identity (pane, pid, start, time), which
 qd's own updates of a live record in place never change. The digest in 'go' is evidence only. Then it removes the command file, drops
 any input typed into its terminal so far, and execs the command, in this same process. On 'cancel', a mismatch, a
-missing attempt folder or decision, or anything it cannot read, it exits and starts nothing. If no decision comes
-within its limit, it first tries to make 'cancel' itself; if 'go' won meanwhile, it checks and goes, or exits.
+missing attempt folder or decision, or anything it cannot read, it removes the command file too, exits and starts
+nothing. If no decision comes within its limit, it first tries to make 'cancel' itself; if 'go' won meanwhile, it
+checks and goes, or exits.
+
+The command file holds the exec's words, a JSON list; or an object with those ``words`` and an ``environment``, which
+maps a variable's name to its value, set in this process before the exec, or to null, removed from it. That is how a
+launcher's own values reach its program without passing through tmux or any command line: an unjailed seat's proxy
+settings (jail_environment.PROXY), which may hold a user and password. The gate prints none of it.
 
 Standard library only, and no import of the framework: it runs before anything of the seat's program exists.
 """
@@ -68,6 +74,32 @@ def _cancel(folder):
         os.unlink(own)
 
 
+def _drop(folder):
+    """The command file goes whenever the gate will not exec it: it may hold a launcher's values."""
+    try:
+        os.unlink(os.path.join(folder, 'command'))
+    except OSError:
+        pass
+
+
+def _command(raw):
+    """The words and the environment of a command file, or None when it is not one of its two forms."""
+    data = json.loads(raw)
+    environment = {}
+    if isinstance(data, dict):
+        if set(data) != {'words', 'environment'} or not isinstance(data['environment'], dict):
+            return None
+        environment = data['environment']
+        if not all(isinstance(name, str) and name and '=' not in name and '\0' not in name
+                   and (value is None or (isinstance(value, str) and '\0' not in value))
+                   for name, value in environment.items()):
+            return None
+        data = data['words']
+    if not isinstance(data, list) or not data or not all(isinstance(word, str) for word in data):
+        return None
+    return data, environment
+
+
 def _start_ticks(pid):
     with open('/proc/%d/stat' % pid) as stat:
         return stat.read().rsplit(')', 1)[1].split()[19]
@@ -107,19 +139,27 @@ def main(argv):
             time.sleep(POLL_SECONDS)
             made = _decision(folder)
         if made is None or not _goes(folder, made):
+            _drop(folder)
             return 3
         raw = _read(os.path.join(folder, 'command'))
         os.unlink(os.path.join(folder, 'command'))
-        words = json.loads(raw)
-        if not isinstance(words, list) or not words or not all(isinstance(word, str) for word in words):
+        command = _command(raw)
+        if command is None:
             return 3
+        words, environment = command
     except Exception:
+        _drop(folder)
         return 3  # anything it cannot read or check: it starts nothing
     try:
         import termios
         termios.tcflush(0, termios.TCIFLUSH)  # nothing typed before 'go' reaches the program
     except Exception:
         pass
+    for name, value in environment.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
     try:
         os.execvp(words[0], words)
     except OSError:

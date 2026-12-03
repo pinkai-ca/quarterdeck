@@ -75,8 +75,11 @@ UNJAILED_PREFIXES = (*FROM_PANE_PREFIXES, *DESKTOP_PREFIXES)
 # GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY nor GIT_SSH*. QD_TMUX_SOCKET passes only where it is
 # declared (servicectl.start): a test's or the drill's private namespace.
 GIT_IDENTITY = ('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL')
-SERVICE = (*UNJAILED, 'TMUX_TMPDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
-           'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy', 'QD_SHIP', 'QD_DEFAULT_SHIP',
+# The proxy settings, in both cases. An unjailed seat's program gets the launcher's own (proxy_snapshot), never the
+# ship's tmux server's: they pass through the start gate's command file and the exec's environment alone, since a
+# proxy's address may hold a user and password. A jailed seat gets none: its one way out is its relayed endpoint.
+PROXY = ('HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy')
+SERVICE = (*UNJAILED, 'TMUX_TMPDIR', 'SSL_CERT_FILE', 'SSL_CERT_DIR', *PROXY, 'QD_SHIP', 'QD_DEFAULT_SHIP',
            'QD_TEST_CONFIG_HOME',  # a test's scratch for the key file (keyfile.TEST_CONFIG); no real ship sets it
            *GIT_IDENTITY)
 SERVICE_PREFIXES = UNJAILED_PREFIXES
@@ -98,6 +101,13 @@ def declared(environ, names, prefixes, keys=()) -> dict[str, str]:
 def unjailed_environment(environ) -> dict[str, str]:
     """What the ship's own tmux server starts with, and so what an unjailed seat's pane inherits."""
     return declared(environ, UNJAILED, UNJAILED_PREFIXES)
+
+
+def proxy_snapshot(environ) -> dict[str, str | None]:
+    """The launcher's proxy settings for an unjailed seat's program: each of the eight names with its value where the
+    launcher has it, and None where it has not, so that the start gate removes a value a warm tmux server still holds.
+    Values are carried, never judged, printed or stored beyond the gate's command file."""
+    return {name: environ.get(name) for name in PROXY}
 
 
 def service_environment(environ) -> dict[str, str]:

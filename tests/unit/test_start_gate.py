@@ -50,12 +50,13 @@ def test_an_exact_go_execs_the_command_and_takes_it(attempt):
 def test_a_go_that_does_not_match_this_process_starts_nothing(attempt, change):
     go(attempt, **change)
     assert start_gate.main([str(attempt.path)]) == 3
-    assert attempt.execs == [] and (attempt.path / sa.COMMAND).exists()
+    assert attempt.execs == [] and not (attempt.path / sa.COMMAND).exists(), 'nothing starts, and its command goes'
 
 
 def test_cancel_starts_nothing(attempt):
     attempt.decide(sa.CANCEL)
     assert start_gate.main([str(attempt.path)]) == 3 and attempt.execs == []
+    assert not (attempt.path / sa.COMMAND).exists(), 'the command goes with the cancel'
 
 
 def test_a_missing_attempt_folder_starts_nothing(attempt, tmp_path):
@@ -66,6 +67,7 @@ def test_at_its_limit_it_cancels_first_and_starts_nothing(attempt, monkeypatch):
     monkeypatch.setattr(start_gate, 'LIMIT_SECONDS', 0.1)
     assert start_gate.main([str(attempt.path)]) == 3
     assert attempt.decision()['word'] == sa.CANCEL and attempt.execs == []
+    assert not (attempt.path / sa.COMMAND).exists()
 
 
 def test_at_its_limit_a_go_that_won_is_checked_and_goes(attempt, monkeypatch):
@@ -101,3 +103,71 @@ def test_a_record_that_is_not_its_launch_starts_nothing(attempt, how):
     else:
         path.write_text('{broken')
     assert start_gate.main([str(attempt.path)]) == 3 and attempt.execs == []
+
+
+# An unjailed seat's command carries its launcher's proxy settings: a synthetic address with a user and password.
+SECRET = 'synthetic-user:synthetic-pass-7f3a'
+ADDRESS = f'http://{SECRET}@127.0.0.1:9/'
+
+
+@pytest.fixture
+def environ(attempt, monkeypatch):
+    """A copy of this process's environment for the gate to change, so nothing it sets outlives the test."""
+    copy = dict(os.environ)
+    monkeypatch.setattr(start_gate.os, 'environ', copy)
+    return copy
+
+
+def with_environment(one, environment, words=('synthetic-program', 'x')):
+    (one.path / sa.COMMAND).unlink()
+    one.write_command(json.dumps({'words': list(words), 'environment': environment}).encode())
+
+
+def test_a_go_sets_present_proxies_and_removes_absent_ones_before_the_exec(attempt, environ, monkeypatch):
+    environ.update(https_proxy='http://stale.invalid:1/', NO_PROXY='stale.invalid')  # what a warm server still holds
+    environ.pop('HTTPS_PROXY', None)
+    seen = {}
+    monkeypatch.setattr(start_gate.os, 'execvp', lambda file, words: (
+        seen.update(words=words, environ={k: os.environ.get(k) for k in ('HTTPS_PROXY', 'https_proxy', 'NO_PROXY')}),
+        (_ for _ in ()).throw(Execed()))[1])
+    with_environment(attempt, {'HTTPS_PROXY': ADDRESS, 'https_proxy': None, 'NO_PROXY': None})
+    go(attempt)
+    with pytest.raises(Execed):
+        start_gate.main([str(attempt.path)])
+    assert seen['words'] == ['synthetic-program', 'x'] and SECRET not in ' '.join(seen['words'])
+    assert seen['environ'] == {'HTTPS_PROXY': ADDRESS, 'https_proxy': None, 'NO_PROXY': None}
+    assert not (attempt.path / sa.COMMAND).exists()
+
+
+@pytest.mark.parametrize('decide', ['cancel', 'mismatch', 'damaged'])
+def test_a_gate_that_does_not_go_removes_the_command_and_its_address(attempt, environ, decide):
+    with_environment(attempt, {'HTTP_PROXY': ADDRESS})
+    if decide == 'cancel':
+        attempt.decide(sa.CANCEL)
+    elif decide == 'mismatch':
+        go(attempt, pid=1)
+    else:
+        (attempt.path / sa.DECISION).write_text('{broken')
+    assert start_gate.main([str(attempt.path)]) == 3 and attempt.execs == []
+    assert not (attempt.path / sa.COMMAND).exists()
+    assert environ.get('HTTP_PROXY') != ADDRESS, 'a gate that does not go sets nothing'
+    assert not any(SECRET.encode() in path.read_bytes() for path in attempt.path.rglob('*') if path.is_file())
+
+
+@pytest.mark.parametrize('environment', [[], {'': 'x'}, {'A=B': 'x'}, {'HTTP_PROXY': 7}, {'HTTP_PROXY': 'a\0b'}])
+def test_a_command_whose_environment_is_not_its_form_starts_nothing(attempt, environ, environment):
+    (attempt.path / sa.COMMAND).unlink()
+    attempt.write_command(json.dumps({'words': ['synthetic-program'], 'environment': environment}).encode())
+    go(attempt)
+    assert start_gate.main([str(attempt.path)]) == 3 and attempt.execs == []
+
+
+def test_an_exec_that_fails_prints_nothing_of_the_address(attempt, environ, monkeypatch, capfd):
+    def fails(file, words):
+        raise FileNotFoundError(2, 'No such file or directory', file)
+    monkeypatch.setattr(start_gate.os, 'execvp', fails)
+    with_environment(attempt, {'HTTP_PROXY': ADDRESS})
+    go(attempt)
+    assert start_gate.main([str(attempt.path)]) == 127
+    out, err = capfd.readouterr()
+    assert SECRET not in out + err and not (attempt.path / sa.COMMAND).exists()

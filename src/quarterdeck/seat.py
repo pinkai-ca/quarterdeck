@@ -291,6 +291,17 @@ def refuse_secret_names(seat: str, env: dict[str, str], pool) -> None:
                         "secret-named variable reaches a seat by its launch, so nothing was started")
 
 
+def gate_command(words: list[str], *, jailed: bool, environ=None) -> bytes:
+    """The start gate's command file. A jailed seat's is its words alone, as ever. An unjailed seat's adds this
+    launcher's proxy settings (jail_environment.proxy_snapshot), present ones set and absent ones removed, which the
+    gate applies to its own environment just before the exec: they never pass through tmux, the launch script, a
+    command line or the launch record, and the file goes at 'go', at 'cancel' and at the settling of a start cut short."""
+    if jailed:
+        return json.dumps(words).encode()
+    from .jail_environment import proxy_snapshot
+    return json.dumps({'words': words, 'environment': proxy_snapshot(os.environ if environ is None else environ)}).encode()
+
+
 def launch_script(seat: str, words: list[str]) -> str:
     """The seat's command as a script for tmux to run: tmux refuses a window command over 16 KiB, and a
     brief or a first message can be longer. The PATH travels inside it, since the login shell resets the
@@ -1756,7 +1767,9 @@ class Seat:
             self._go(attempt, pane, launched)
         except BaseException:
             try:
-                attempt.decide(start_attempt.CANCEL)  # before 'go': this attempt's program can never start
+                made = attempt.decide(start_attempt.CANCEL)  # before 'go': this attempt's program can never start
+                if made['word'] == start_attempt.CANCEL:
+                    attempt.drop_command()  # it may hold this launcher's proxy settings: gone with the start
             except Exception:
                 pass  # left undecided: the next start settles it, and nothing reads its launch as live
             raise
@@ -2225,7 +2238,8 @@ class Seat:
         if attempt is None:
             words = self._launch_words(argv, env, path)
         else:  # the gate alone, which execs the words its attempt holds only on that attempt's exact 'go'
-            attempt.write_command(json.dumps(self._launch_words(argv, env, path)).encode())  # these words, these alone
+            attempt.write_command(gate_command(self._launch_words(argv, env, path),  # these words, these alone
+                                               jailed=self.ship.jailed(self.spec, self.pool)))
             from . import start_gate
             words = [sys.executable, '-I', str(Path(start_gate.__file__).resolve()), str(attempt.path)]
         durable.replace_file(script, launch_script(self.name, words))
