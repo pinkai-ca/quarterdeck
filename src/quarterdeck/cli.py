@@ -1539,7 +1539,8 @@ def cmd_post(args: argparse.Namespace) -> str:
     # Resolve the reply and reserve its id from one read-only post view. The
     # repeat guard must read drops, then a fresh store view, after this ends.
     with post.reading_pass(store=store):
-        to = args.to or (store.get(args.re).sender if args.re else None)
+        reference = store.get(args.re) if args.re and not args.to else None
+        to = args.to or (reference.sender if reference is not None else None)
         if not to:
             raise ShipError(f"a {args.kind} needs --to <seat>" + (" or --re <message>" if args.kind != "order" else ""))
         to = post_target(ship, to, explain=office_seat)
@@ -1548,7 +1549,7 @@ def cmd_post(args: argparse.Namespace) -> str:
         if group and args.kind != 'order':
             raise ShipError(f'group {to}: {args.kind} is unsupported; groups accept orders only for now')
         message = (None if group else
-                   store.prepare(args.kind, sender, to, body, re=args.re, subject=args.subject,
+                   store.prepare(args.kind, sender, to, body, re=reference or args.re, subject=args.subject,
                                  due=args.due, speed=args.speed))
     if remote:
         if found := post.already_posted(store, message, seat=sender):

@@ -352,20 +352,24 @@ class Store:
                          open_obligation=message.kind in ("order", "question"), imported=imported)
 
     def prepare(self, kind: str, sender: str, to: str, body: str, *, taken: set[str] | None = None,
-                short_taken=None, **fields) -> Message:
+                short_taken=None, re: str | Message | None = None, **fields) -> Message:
         """Construct an immutable intent before publication, without changing its format.
 
+        A caller that already resolved a reply in this reading can pass its Message as ``re``.
         ``taken`` is a filing round's set of shorts (see ``_new_id``); the short chosen here is added to it."""
         if kind not in KINDS:
             raise ShipError(f"no message kind {kind!r}; the kinds are {', '.join(KINDS)}")
         if fields.get("speed") not in (None, *SPEEDS):
             raise ShipError(f"no speed {fields['speed']!r}; --now or --interrupt")
-        if fields.get("re"):
-            fields["re"] = self.get(fields["re"]).id
+        if isinstance(re, Message):
+            re = re.id
+        elif re:
+            re = self.get(re).id
         from .fleet_post import wire_parties
         sender, to = wire_parties(self.dir.parent.parent, sender, to)
         at = now()
-        message = Message(self._new_id(kind, sender, at, taken=taken, short_taken=short_taken), kind, sender, to, at, body, **fields)
+        message = Message(self._new_id(kind, sender, at, taken=taken, short_taken=short_taken),
+                          kind, sender, to, at, body, re=re, **fields)
         return message
 
     def _new_id(self, kind: str, sender: str, at: datetime, *, taken: set[str] | None = None, short_taken=None) -> str:
