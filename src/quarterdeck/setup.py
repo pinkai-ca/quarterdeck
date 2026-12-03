@@ -21,6 +21,9 @@ from .setup_answers import Conversation, MAPS, SCALARS, ROLES, MISSING, read_ans
 from . import setup_answers, setup_proposal
 
 
+STANDARD_PROGRAMS = ("claude", "codex", "grok", "antigravity", "opencode", "pi")
+
+
 def _git_marker(folder: Path) -> bool | None:
     """Recognize a Git directory or worktree file and distinguish absence from uncertainty."""
     try:
@@ -74,13 +77,14 @@ class Operations:
     def discover(self, defaults: dict) -> dict[str, tuple[Check, str]]:
         from .seat import program_path
         result = {}
+        path = program_path()
         for name in harness.NAMES:
             reader = harness.get(name)
             if reader.synthetic:
                 continue
-            found = shutil.which(reader.program, path=program_path())
+            found = shutil.which(reader.program, path=path)
             row = Check(f"program {name}", found is not None,
-                        f"{reader.program} found; version unchecked" if found else f"{reader.program} is not on PATH; choose an installed program")
+                        f"{reader.program} found; version unchecked" if found else f"{reader.program} is not on PATH")
             info = "sign-in unknown; the native program must complete its own sign-in"
             home = self.subscription_home(name, defaults)
             if home and reader.credential_file:
@@ -458,12 +462,12 @@ def first_step(args: argparse.Namespace, *, operations: Operations | None = None
         crew = choice == "yes"
     if crew:
         return run(args, operations=operations, conversation=conversation, initialize_office=True)
-    if setup_answers.names_office(answers):
+    named_office = setup_answers.names_office(answers)
+    text, orders, defaults = template("default" if named_office else "office")
+    available = operations.discover(defaults)
+    show_programs(conversation, available)
+    if named_office:
         # The office's own answers are applied, never dropped: its desk is built as a run with a crew builds it.
-        text, orders, defaults = template()
-        available = operations.discover(defaults)
-        for name, (row, sign_in) in available.items():
-            conversation.say(f"{row} · {sign_in}")
         proposal = setup_proposal.build(conversation, operations, text, orders, defaults, available, desk_only=folder)
         office, declaration = setup_proposal.office_declaration(proposal, folder)
         runs = {office.seat("desk").for_pool(pool).harness for pool in office.seat("desk").pools}
@@ -473,7 +477,7 @@ def first_step(args: argparse.Namespace, *, operations: Operations | None = None
             raise ShipError(f"answer {', '.join(unused)} names a program the office's desk does not run; drop it, "
                             "or add a crew answer to set up a crew with it; nothing was written")
     else:
-        declaration, _, _ = template("office")
+        declaration = text
         office = ships._from_text(declaration, folder)
         desk = office.seat("desk")
         effort = setup_proposal.new_effort(desk.harness, desk.model, None)
@@ -496,15 +500,33 @@ def first_step(args: argparse.Namespace, *, operations: Operations | None = None
                        life=answers.get("life"))
 
 
+def program_label(name: str) -> str:
+    reader = harness.get(name)
+    return f"{reader.display_name or name.capitalize()} ({name})"
+
+
+def show_programs(conversation: Conversation, available: dict) -> None:
+    conversation.say("Setup programs")
+    for name in STANDARD_PROGRAMS:
+        found = name in available and available[name][0].passed
+        presence = "found on PATH" if found else "not found on PATH"
+        conversation.say(f"{program_label(name)}: {presence}")
+
+
+def require_program(name: str, available: dict) -> None:
+    if name not in available:
+        raise ShipError(f"program {name!r} is not registered; choose {', '.join(available)}")
+    if not available[name][0].passed:
+        raise ShipError(f"{program_label(name)} is not on PATH. "
+                        "Install it or add it to PATH, or choose a program that was found.")
+
+
 def program_list(value: str, available: dict) -> list[str]:
     names = [part.strip() for part in value.split(",")]
     if not all(names) or len(set(names)) != len(names):
         raise ShipError("answer programs must name distinct comma-separated programs")
     for name in names:
-        if name not in available:
-            raise ShipError(f"program {name!r} is not registered; choose {', '.join(available)}")
-        if not available[name][0].passed:
-            raise ShipError(f"{available[name][0].detail}; rerun qd setup after putting that program on PATH")
+        require_program(name, available)
     return names
 
 
@@ -759,8 +781,7 @@ def run(args: argparse.Namespace, *, operations: Operations | None = None,
     if office is not None or initialize_office:
         orders = orders.replace("through the desk.", "through the office's desk (desk@office).")
     available = operations.discover(defaults)
-    for name, (row, sign_in) in available.items():
-        conversation.say(f"{row} · {sign_in}")
+    show_programs(conversation, available)
     while True:
         proposal = setup_proposal.build(conversation, operations, text, orders, defaults, available,
                                         include_desk=office is None, project_office=office)

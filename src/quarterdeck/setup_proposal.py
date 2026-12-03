@@ -178,36 +178,43 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
             if not folder.parent.is_dir():
                 raise ShipError("answer folder needs an existing parent; setup creates only its own ship folder")
     programs = MISSING if desk_only else c.supplied("programs")
-    candidates = (setup.program_list(c.ask("programs", "Programs"), available) if programs is not MISSING
-                  else sorted(name for name, row in available.items() if row[0].passed))
-    if not candidates:
-        raise ShipError("no registered program found on PATH; install a supported program before rerunning setup")
-    if len(candidates) == 1:
+    restricted = programs is not MISSING
+    candidates = (setup.program_list(c.ask("programs", "Programs"), available) if restricted
+                  else sorted(name for name in setup.STANDARD_PROGRAMS if name in available and available[name][0].passed))
+    if restricted and len(candidates) == 1:
         hints = harness.get(candidates[0]).setup_metadata()
         if hints.seat_limit is not None and hints.seat_limit < len(roles):
             count = "one" if hints.seat_limit == 1 else str(hints.seat_limit)
             raise ShipError(f"{hints.display_name} is limited to {count} declared seat in setup; choose other programs for the remaining roles")
-    preferred = sorted(candidates, key=lambda program: ("credential present" not in available[program][1], program))[0]
+    preferred = min(candidates, key=lambda program: ("credential present" not in available[program][1], program),
+                    default=None)
+    default_order = [preferred, *(name for name in candidates if name != preferred)] if preferred else []
+    limits = {name: harness.get(name).setup_metadata().seat_limit for name in candidates}
+
     c.say("Model and effort suggestions have not been checked against your account.")
     seats = {}
     for role in roles:
         saved = existing.seats.get(role) if existing else None
         sample = defaults["seats"][role]
         fields = {"name": c.ask(f"seats.{role}.name", f"{ROLE_LABELS[role]} name", saved.display if saved else sample.get("persona", role))}
+        field = f"seats.{role}.harness"
         legacy = c.supplied({"engineering": "engineer"}.get(role, role))
-        if legacy is not MISSING and c.supplied(f"seats.{role}.harness") is MISSING:
-            put(c.answers, f"seats.{role}.harness", legacy)
-        role_default = preferred
-        limit = harness.get(preferred).setup_metadata().seat_limit
-        if limit is not None and sum(fields["harness"] == preferred for fields in seats.values()) >= limit:
-            role_default = next((program for program in candidates
-                                 if harness.get(program).setup_metadata().seat_limit is None
-                                 or sum(fields["harness"] == program for fields in seats.values())
-                                 < harness.get(program).setup_metadata().seat_limit), None)
-            if role_default is None:
-                raise ShipError("selected programs' declared seat limits cannot supply the crew; choose another program")
-        program = c.choice(f"seats.{role}.harness", f"{ROLE_LABELS[role]} harness ({', '.join(candidates)})", candidates,
-                           legacy if legacy is not MISSING else saved.harness if saved and saved.harness in candidates else role_default)
+        if legacy is not MISSING and c.supplied(field) is MISSING:
+            put(c.answers, field, legacy)
+        role_default = next((name for name in default_order if limits[name] is None
+                             or sum(seat["harness"] == name for seat in seats.values()) < limits[name]), None)
+        if saved and (saved.harness in candidates or not restricted
+                      and saved.harness in available and available[saved.harness][0].passed):
+            role_default = saved.harness  # an existing explicit declaration is already the role's choice
+        if role_default is None and c.supplied(field) is MISSING and not c.interactive:
+            if not candidates:
+                raise ShipError("No standard setup program was found on PATH. Install one or name an available program explicitly.")
+            raise ShipError("selected programs' declared seat limits cannot supply the crew; choose another program")
+        menu = f" ({', '.join(candidates)})" if candidates else ""
+        program = c.ask(field, f"{ROLE_LABELS[role]} harness{menu}", role_default)
+        setup.require_program(program, available)
+        if restricted and program not in candidates:
+            raise ShipError(f"answer {field}: choose {', '.join(candidates)}; rerun with that answer")
         fields["harness"] = program
         compatible_legacy(c, role, program)
         metadata = operations.default_metadata(program)
@@ -233,7 +240,7 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
                 continue
             fields.update(c.control(role, field, suggestion))
         seats[role] = fields
-    selected = list(dict.fromkeys([fields["harness"] for fields in seats.values()] + (candidates if programs is not MISSING else [])))
+    selected = list(dict.fromkeys([fields["harness"] for fields in seats.values()] + (candidates if restricted else [])))
     key_fallbacks: dict = {}
     pools, served = setup.pool_answers(c, selected, defaults, operations=operations, existing=existing,
                                        fallbacks=key_fallbacks)
@@ -315,7 +322,8 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
             if isinstance(choice, dict):
                 path = f"seats.{role}.pools.{index}"
                 chosen_harness = c.ask(path + ".harness", f"Harness for pool choice {index + 1}")
-                if chosen_harness not in candidates:
+                setup.require_program(chosen_harness, available)
+                if restricted and chosen_harness not in candidates:
                     raise ShipError(f"answer {path}.harness: choose a found program; cross-harness fallback must be explicit")
                 requested_pool = c.supplied(path + ".pool")
                 if requested_pool is not MISSING and not isinstance(requested_pool, str):

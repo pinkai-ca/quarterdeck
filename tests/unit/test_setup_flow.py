@@ -102,7 +102,8 @@ def test_scripted_subscription_creates_committed_ship_then_checks_in_order(answe
     assert (folder / ".gitignore").read_text() == "/runtime/\n"
     assert "Ship's orders" in (folder / "orders.md").read_text()
     assert operations.calls == ["discover", ("readiness", ("codex",)), ("check", "codex"), "up", "status", "access"]
-    assert any("sign-in unknown" in line for line in lines)
+    assert "Codex (codex): found on PATH" in lines
+    assert "Credential file not found; sign-in will need attention." in lines
     assert any("First order" in line for line in result)
     assert (folder.parent / ship.MARK).read_text() == "crew\n"
     assert any("marked as your default ship: qd acts on it when no ship is named" in line for line in lines)
@@ -672,10 +673,13 @@ def test_terminal_can_stop_at_office_without_crew_questions(answers, tmp_path, m
     def respond(prompt):
         prompts.append(prompt)
         return "no" if prompt.startswith("Continue") else "yes"
-    conversation = setup.Conversation({}, interactive=True, read=respond, write=lambda _: None)
+    lines = []
+    conversation = setup.Conversation({}, interactive=True, read=respond, write=lines.append)
     result = setup.first_step(argparse.Namespace(json=False), operations=operations, conversation=conversation)
     assert "Office ready" in result[-1]
-    assert len(calls) == 1 and operations.calls == ["access"]
+    assert len(calls) == 1 and operations.calls == ["discover", "access"]
+    assert lines[1] == "Setup programs"
+    assert len([line for line in lines if line.endswith("found on PATH")]) == 6
     assert len(prompts) == 3
     assert prompts[1].startswith("Create this project's office")
     assert prompts[2].startswith("Start the office's desk")
@@ -755,3 +759,142 @@ def test_combined_setup_access_points_to_the_office(answers, tmp_path, monkeypat
                              conversation=setup.Conversation(answers, interactive=False, write=lambda _: None))
     assert seen == [tmp_path / "office", tmp_path / "office"]
     assert f"Desk access: {tmp_path / 'office'}" in result[0]
+
+
+@pytest.fixture
+def path_preview(tmp_path, monkeypatch, capsys):
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    (tmp_path / "ships").mkdir(exist_ok=True)
+    monkeypatch.setenv("PATH", str(bins))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("QD_SHIP", raising=False)
+    monkeypatch.delenv("QD_SEAT", raising=False)
+    monkeypatch.setattr(setup.Operations, "project_folder", lambda _: tmp_path)
+    monkeypatch.setattr(setup.Operations, "workspace_default", lambda _: str(tmp_path))
+    monkeypatch.setattr(setup.Operations, "readiness", lambda *_: pytest.fail("preview reached readiness"))
+
+    def install(*programs):
+        for program in programs:
+            executable = bins / program
+            executable.write_text("#!/bin/sh\nexit 99\n")
+            executable.chmod(0o755)
+
+    def invoke(*flags, **provided):
+        answers = tmp_path / "answers.json"
+        answers.write_text(json.dumps(dict(use_defaults="yes", workspace=str(tmp_path), **provided)))
+        code = cli.main(["setup", "--answers", str(answers), *flags])
+        captured = capsys.readouterr()
+        assert not list((tmp_path / "ships").iterdir())
+        assert not (tmp_path / "office").exists()
+        return code, captured.out, captured.err
+
+    return install, invoke
+
+
+@pytest.mark.parametrize("installed_muse", [False, True])
+def test_ordinary_preview_lists_the_six_and_defaults_to_a_standard_program(path_preview, installed_muse):
+    install, invoke = path_preview
+    install("claude", "codex", "agy")
+    if installed_muse:
+        install("muse")
+    code, text, error = invoke()
+    assert text.splitlines()[:7] == [
+        "Setup programs",
+        "Claude Code (claude): found on PATH",
+        "Codex (codex): found on PATH",
+        "Grok Build (grok): not found on PATH",
+        "Antigravity (antigravity): found on PATH",
+        "OpenCode (opencode): not found on PATH",
+        "pi (pi): not found on PATH",
+    ]
+    assert "muse" not in text.lower()
+    assert "Credential file not found; sign-in will need attention." in text.splitlines()[7:]
+    assert any(line.startswith("Office") and "Antigravity" in line for line in text.splitlines())
+    assert all(any(line.startswith("Ship") and role in line and "Claude Code" in line
+                   for line in text.splitlines()) for role in ("Captain", "Engineer"))
+    assert code == 2 and error == "qd: missing answer accept; pass --accept ANSWER or --answers FILE\n"
+
+
+def test_discovery_of_only_muse_does_not_suggest_it(path_preview):
+    install, invoke = path_preview
+    install("muse")
+    code, text, error = invoke()
+    assert code == 2 and "No standard setup program was found on PATH." in error
+    assert "muse" not in text.lower() and text.count("not found on PATH") == 6
+
+
+@pytest.mark.parametrize("choice,display", [("grok", "Grok Build"), ("muse", "Muse"), ("unknown-program", None)])
+def test_explicit_list_and_role_choices_explain_the_same_absence(path_preview, choice, display):
+    install, invoke = path_preview
+    install("claude", "codex")
+    outcomes = (invoke("--programs", f"claude,codex,{choice}"),
+                invoke("--seat", f"engineering.harness={choice}"))
+    for code, text, error in outcomes:
+        assert code == 2 and "Ship name:" not in text
+        if display:
+            assert error == (f"qd: {display} ({choice}) is not on PATH. "
+                             "Install it or add it to PATH, or choose a program that was found.\n")
+        else:
+            assert f"program {choice!r} is not registered" in error
+    assert outcomes[0][2] == outcomes[1][2]
+
+
+@pytest.mark.parametrize("route,seat_name", [("list", "worker-muse"), ("role", "Engineer")])
+def test_installed_muse_is_still_available_by_explicit_choice(path_preview, route, seat_name):
+    install, invoke = path_preview
+    install("claude", "codex", "muse")
+    seats = {"captain": {"harness": "codex"}, "engineering": {"harness": "codex"}}
+    flags = ("--programs", "claude,codex,muse") if route == "list" else (
+        "--seat", "engineering.harness=muse", "--seat", "engineering.model=muse-wonder-1.0")
+    code, text, error = invoke(*flags, desk="claude", seats=seats, model={"muse": "muse-wonder-1.0"},
+                               subscription_home={"muse": "~/synthetic-muse"})
+    assert code == 2 and error == "qd: missing answer accept; pass --accept ANSWER or --answers FILE\n"
+    assert "muse" not in "\n".join(text.splitlines()[:7]).lower()
+    assert any(seat_name in line and "muse-wonder-1.0" in line for line in text.splitlines())
+    assert "muse" in text.split("Runs on\n", 1)[1]
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_interactive_harness_menu_is_standard_even_when_muse_is_typed(answers, path_preview, typed):
+    install, _ = path_preview
+    install("claude", "codex", "muse")
+    replies = []
+    for field in ("programs", "desk", "captain", "engineer", "accept"):
+        answers.pop(field)
+    if typed:
+        answers["subscription_home"]["muse"] = "~/synthetic-muse"
+        answers["seats"] = {"engineering": {"model": "muse-wonder-1.0"}}
+
+    def read(prompt):
+        replies.append(prompt)
+        if prompt.startswith("Engineer harness") and typed:
+            return "muse"
+        return "stop" if prompt.startswith("Change an item") else ""
+
+    ops = setup.Operations()
+    # The test exercises real PATH discovery but deliberately stops at review.
+    result, lines, _ = execute(answers, ops, interactive=True, read=read)
+    assert [p for p in replies if " harness " in p] == [
+        f"{role} harness (claude, codex) [claude]: " for role in ("Desk", "Captain", "Engineer")
+    ]
+    assert any("muse-wonder-1.0" in line for line in lines) == typed
+    assert result == ["Setup stopped before acceptance; no ship changes were written."]
+
+
+@pytest.mark.parametrize("mode", ["keep", "update"])
+def test_rerun_preserves_an_existing_explicit_muse_declaration(answers, mode):
+    answers.update(programs="codex,muse", engineer="muse", check="no", start="no",
+                   seats={"engineering": {"model": "muse-wonder-1.0"}})
+    answers["subscription_home"]["muse"] = str(Path(answers["workspace"]) / "synthetic-muse")
+    execute(answers)
+    current = ship.load(Path(answers["folder"]))
+    assert current.seat("engineering").harness == "muse"
+    before = current.file.read_bytes()
+    preview = {k: v for k, v in answers.items() if k not in ("programs", "engineer", "seats")}
+    result, lines, _ = execute({**preview, "existing": mode, "accept": "no"})
+    assert result == ["Setup stopped before acceptance; no ship changes were written."]
+    assert any("Engineer" in line and "muse-wonder-1.0" in line for line in lines)
+    assert current.file.read_bytes() == before
