@@ -76,12 +76,12 @@ def test_ship_loading_derives_untitled_sessions_and_keeps_an_explicit_title(tmp_
 @pytest.mark.parametrize('declaration,expected', [
     ('[sessions.crew]\n', ()),
     ('[ship]\noperator = "Coordinator"\n', ()),
-    ('[ship]\npublic_title_operator_terms = []\n', ()),
-    ('[ship]\npublic_title_operator_terms = ["Coordinator", " Mara   Vale "]\n', ('Coordinator', 'Mara Vale')),
+    ('[ship]\npublic_title_withheld_terms = []\n', ()),
+    ('[ship]\npublic_title_withheld_terms = ["Coordinator", " Mara   Vale "]\n', ('Coordinator', 'Mara Vale')),
 ])
-def test_public_title_operator_terms_are_opt_in(tmp_path, declaration, expected):
+def test_public_title_withheld_terms_are_opt_in(tmp_path, declaration, expected):
     (tmp_path / 'ship.toml').write_text(declaration)
-    assert shipmod.load(tmp_path).public_title_operator_terms == expected
+    assert shipmod.load(tmp_path).public_title_withheld_terms == expected
 
 
 @pytest.mark.parametrize('written,reason', [
@@ -92,9 +92,9 @@ def test_public_title_operator_terms_are_opt_in(tmp_path, declaration, expected)
     ('["."]', 'item 1'),
     ('["Mara\\nVale"]', 'item 1'),
 ])
-def test_invalid_public_title_operator_terms_name_the_setting_and_item(tmp_path, written, reason):
-    (tmp_path / 'ship.toml').write_text(f'[ship]\npublic_title_operator_terms = {written}\n')
-    with pytest.raises(ShipError, match=rf'ship\.public_title_operator_terms {reason}'):
+def test_invalid_public_title_withheld_terms_name_the_setting_and_item(tmp_path, written, reason):
+    (tmp_path / 'ship.toml').write_text(f'[ship]\npublic_title_withheld_terms = {written}\n')
+    with pytest.raises(ShipError, match=rf'ship\.public_title_withheld_terms {reason}'):
         shipmod.load(tmp_path)
 
 

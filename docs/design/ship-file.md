@@ -58,20 +58,19 @@ carried record of that check beside it, the declaration written last. `tended_pi
 rollout read the evidence for a ship's active pin. The pin declaration above
 continues to accept a direct child of `runtime/programs`.
 
-### Public order titles
+### Public order titles and grade reasons
 
 ```toml
 [ship]
-public_title_operator_terms = ["Coordinator", "Mara Vale"]
+public_title_withheld_terms = ["Coordinator", "Mara Vale"]
 ```
 
-This optional list names words or names for the operator. Each entry is printable
-and occupies one line. A public order title is withheld if its subject matches
-one of these entries as a whole word or phrase, ignoring case and repeated
-spaces. For example, `Mara Vale's review` is withheld and `Coordinate the review`
-is shown. The public view uses its usual working or waiting label for a withheld
-title. The private post keeps its subject. An omitted or empty list adds no
-terms to the existing title screen.
+This optional list accepts printable words or phrases on a single line. Write
+an entry of several words as one string. An omitted or empty list adds no terms
+to the existing screens.
+
+An order's subject is not shown in the public status if it contains one of these entries as a whole word or phrase, whatever the case and the spacing. The seat's line then says only that the seat is working or waiting, and the order keeps its subject inside the ship.
+A grade's public reason is also withheld if it contains one of these entries as a whole word or phrase.
 
 ### Example ship
 

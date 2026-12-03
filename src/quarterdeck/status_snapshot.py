@@ -311,10 +311,10 @@ def _title_lists(ship, messages):
     if not all(_order_origin(order) is not None for order in orders):
         return None
     withheld = {order for order in orders if roots[order] in blocked}
-    if ship.public_title_operator_terms:
-        terms = '|'.join(re.escape(term.casefold()) for term in ship.public_title_operator_terms)
-        operator_name = re.compile(rf'(?<!\w)(?:{terms})(?!\w)')
-        withheld.update(order for order in orders if operator_name.search(
+    if ship.public_title_withheld_terms:
+        terms = '|'.join(re.escape(term.casefold()) for term in ship.public_title_withheld_terms)
+        withheld_term = re.compile(rf'(?<!\w)(?:{terms})(?!\w)')
+        withheld.update(order for order in orders if withheld_term.search(
             ' '.join((by_id[order].subject or '').casefold().split())))
     return sorted(withheld), sorted({_order_hash(order) for order in orders})
 

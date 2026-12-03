@@ -38,15 +38,15 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.setattr(watch, 'activity', lambda seat: watch.Activity('off', ACTIVITY_DETAIL))
     monkeypatch.setattr(cli, 'handoff', lambda *args: None)
     with ExitStack() as stack:
-        def make(folder_name, declared_name, *, security=None, operator_terms=None):
+        def make(folder_name, declared_name, *, security=None, withheld_terms=None):
             folder = tmp_path / 'ships' / folder_name
             folder.mkdir(parents=True)
             declaration = f'''[ship]
 name = "{declared_name}"
 code = "checkout"
 '''
-            if operator_terms is not None:
-                declaration += f'public_title_operator_terms = {json.dumps(operator_terms)}\n'
+            if withheld_terms is not None:
+                declaration += f'public_title_withheld_terms = {json.dumps(withheld_terms)}\n'
             declaration += f'''
 [pools.fake]
 provider = "synthetic"
@@ -114,11 +114,11 @@ def admits_title(reading, order):
             and sha256(order.id.encode('utf-8')).hexdigest() in proof['order_hashes'])
 
 
-@pytest.mark.parametrize('operator_terms', [None, [], ['Coordinator', 'Mara Vale', 'Ryn Faß', 'A. Reed']],
+@pytest.mark.parametrize('withheld_terms', [None, [], ['Coordinator', 'Mara Vale', 'Ryn Faß', 'A. Reed']],
                          ids=['absent', 'empty', 'declared'])
-def test_service_withholds_only_titles_naming_declared_operator_terms(fleet, capsys, operator_terms):
+def test_service_withholds_only_titles_matching_declared_terms(fleet, capsys, withheld_terms):
     make, policy = fleet
-    ship, actor, _, orders = make('sample-crew', 'Sample Crew', operator_terms=operator_terms)
+    ship, actor, _, orders = make('sample-crew', 'Sample Crew', withheld_terms=withheld_terms)
     subjects = [
         ('Prepare the COORDINATOR’s notes', True),
         ('Check “mara   VALE” in the archive', True),
@@ -139,8 +139,11 @@ def test_service_withholds_only_titles_naming_declared_operator_terms(fleet, cap
 
     assert actor.publish_status()
     assert public(ship, policy) == 0
-    reading = json.loads(capsys.readouterr().out)
-    expected = sorted(order.id for order, (_, named) in zip(additions, subjects) if operator_terms and named)
+    published = capsys.readouterr().out
+    assert 'public_title_withheld_terms' not in published
+    assert all(term not in published for term in withheld_terms or [])
+    reading = json.loads(published)
+    expected = sorted(order.id for order, (_, named) in zip(additions, subjects) if withheld_terms and named)
     assert reading['withheld_titles'] == expected
     assert reading['title_coverage'] == coverage(reading['observed_at'], all_orders)
     for order in additions:

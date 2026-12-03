@@ -280,7 +280,7 @@ class Ship:
     resting_subscription_hold_unit: str | None = None  # [ship], optional user service or timer
     release_sources: tuple[str, ...] = ()  # [ship], opt-in publisher staging
     tended_by: str | None = None  # [ship], a canonical address in this project
-    public_title_operator_terms: tuple[str, ...] = ()
+    public_title_withheld_terms: tuple[str, ...] = ()
 
     @property
     def file(self) -> Path:
@@ -586,18 +586,18 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         release_sources=_release_sources(head.get("release_sources", [])),
         resting_subscription_hold_unit=_resting_subscription_hold_unit(head.get("resting_subscription_hold_unit")),
         tended_by=_tender_name(head.get("tended_by"), folder),
-        public_title_operator_terms=_public_title_operator_terms(head.get("public_title_operator_terms", [])),
+        public_title_withheld_terms=_public_title_withheld_terms(head.get("public_title_withheld_terms", [])),
     )
 
 
-def _public_title_operator_terms(value: object) -> tuple[str, ...]:
-    key = "ship.public_title_operator_terms"
+def _public_title_withheld_terms(value: object) -> tuple[str, ...]:
+    key = "ship.public_title_withheld_terms"
     if not isinstance(value, list):
-        raise ShipError(f"{key} must be a list of words or names")
+        raise ShipError(f"{key} must be a list of words or phrases")
     for number, term in enumerate(value, 1):
         if (not isinstance(term, str) or not term.isprintable()
                 or not any(char.isalnum() for char in term)):
-            raise ShipError(f"{key} item {number} must be a printable single-line word or name")
+            raise ShipError(f"{key} item {number} must be a printable single-line word or phrase")
     return tuple(" ".join(term.split()) for term in value)
 
 
