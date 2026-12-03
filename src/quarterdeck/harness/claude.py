@@ -694,7 +694,7 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
         complete = snapshot.ends_newline or line != snapshot.line_count
         if (not complete
                 and (bash_relaunch.pending or bash_relaunch.after_link is not None or remote_input.pending
-                     or watch_completion.pending is not None or task_queue.callback is not None)):
+                     or watch_completion.waiting or task_queue.callback is not None)):
             continue  # a partially appended row cannot finish a join
         kind = row.get('type')
         at = when(row.get('timestamp'))
@@ -818,7 +818,7 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
     if remote_input.pending:
         found.skip(remote_line, 'data-flow-records', 'unknown native data-flow metadata')
     other = (bash_relaunch.pending or bash_relaunch.unknown
-             or watch_completion.pending is not None or watch_completion.unknown)
+             or watch_completion.waiting or watch_completion.unknown)
     owner_failed = task_queue.monitor_owner_failed()
     if not other and not owner_failed and task_queue.monitor_only():
         # Settled by the launch evidence beside the record, which this cached reading does not hold: see inputs().
@@ -1283,11 +1283,11 @@ class _Reader(JsonLinesReader):
         other_notice = (self.task_queue.causes - {'stopped'} or self.task_queue.pending is not None
                         or self.task_queue.callback is not None or monitor_held or owner_failed)
         other_queue = (other_notice or self.bash_relaunch.pending or bash_unknown
-                       or self.watch_completion.pending is not None or self.watch_completion.unknown)
+                       or self.watch_completion.waiting or self.watch_completion.unknown)
         if stopped or other_queue:
             named = stopped and not other_queue
             monitor = (not stopped and not self.bash_relaunch.pending and not bash_unknown
-                       and self.watch_completion.pending is None and not self.watch_completion.unknown
+                       and not self.watch_completion.waiting and not self.watch_completion.unknown
                        and not owner_failed and self.task_queue.monitor_launch_unproved(monitor_held))
             reason = STOPPED_RESUME if named else (UNPROVED_MONITOR_LAUNCH if monitor else
                                                  'task notification queue unresolved')
@@ -1339,7 +1339,7 @@ class _Reader(JsonLinesReader):
         task_callback = self.open is not None and self.open.get('task_callback')
         if (entry is self.unterminated
                 and (self.bash_relaunch.pending or self.bash_relaunch.after_link is not None
-                     or self.remote_input.pending or self.watch_completion.pending is not None
+                     or self.remote_input.pending or self.watch_completion.waiting
                      or watch_turn is not None or task_callback)):
             self.tools_known = False
             return

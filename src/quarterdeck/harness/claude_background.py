@@ -2671,6 +2671,7 @@ def absorbed_attachment(row, text, removal):
 
 
 # Bookkeeping rows the watch reader already reads as ordinary while an absorbed watch finishes its turn.
+ABSORBABLE = ('dequeue', 'foreground', 'remove')  # phases before any end-of-turn dequeue
 DEFERRED_TOOLS_KEYS = frozenset({'entries', 'toolInputCopies', 'type'})
 
 
@@ -3002,6 +3003,7 @@ class WatchCompletion:
     delivery: str | None = None
     parent: str | None = None
     parent_at: datetime | None = None
+    earlier: tuple | None = None  # (call, row): a call of the turn dated before the enqueue, written after it
 
 
 @dataclass(frozen=True)
@@ -3014,8 +3016,36 @@ class AbsorbedWatch:
     cwd: str | None
 
 
+ABSORBED_KEYS = QUEUE_KEYS | {'content', 'reason', 'commandUuid', 'deliveryId'}
+QUEUED_COMMAND_KEYS = frozenset({'type', 'prompt', 'source_uuid', 'delivery_id', 'commandMode', 'origin', 'rowSource',
+                                 'runId', 'timestamp'})
+ABSORBED_LEAD = timedelta(milliseconds=1)  # 2.1.331 dates the queued attachment at the enqueue or 1 ms before it
+
+
+def mid_turn_removal(row, text) -> bool:
+    """2.1.331's removal of a queued notice into the running turn: its exact text and its two distinct ids."""
+    return (row.get('type') == 'queue-operation' and row.get('operation') == 'remove' and row.keys() == ABSORBED_KEYS
+            and row['reason'] == 'absorbed_mid_turn' and row['content'] == text
+            and native_task_id(row['commandUuid']) and native_task_id(row['deliveryId'])
+            and row['commandUuid'] != row['deliveryId'])
+
+
+def absorbed_record(row, text, command, delivery, enqueued_at, at) -> bool:
+    """2.1.331's record of an absorbed notice in its turn: the same prompt and ids, its own time the row's, at the
+    enqueue or up to 1 ms before it."""
+    value = row.get('attachment')
+    return (row.get('type') == 'attachment' and isinstance(value, dict) and native_task_id(row.get('uuid'))
+            and row.get('dataFlowOn') is True and 'rowSource' not in row and value.keys() == QUEUED_COMMAND_KEYS
+            and value['type'] == 'queued_command' and value['commandMode'] == 'task-notification'
+            and value['origin'] == {'kind': 'task-notification', 'producer': 'session-task'}
+            and value['rowSource'] == 'recorded' and isinstance(value['runId'], str) and bool(value['runId'])
+            and value['prompt'] == text and value['source_uuid'] == command and value['delivery_id'] == delivery
+            and when(value['timestamp']) == at and enqueued_at - ABSORBED_LEAD <= at <= enqueued_at)
+
+
 class WatchCompletionQueue:
-    """Only the two measured dispositions for a completed root inbox watch."""
+    """The measured dispositions for a completed root inbox watch: dequeued at its turn's end, or absorbed into the
+    running turn, settled by its own three rows (absorb)."""
 
     def __init__(self, background):
         self.background = background
@@ -3027,11 +3057,19 @@ class WatchCompletionQueue:
         self.unknown = False
         self.causes = set()
         self.absorbed = None
+        self.absorbing = []  # completions absorbed mid-turn, each waiting for its own removal and queued attachment
+
+    @property
+    def waiting(self):
+        """A completion this queue holds: pending, or absorbed into the running turn and waiting for its proof."""
+        return self.pending is not None or bool(self.absorbing)
 
     def hold_details(self):
         causes = set(self.causes)
         if self.pending is not None:
             causes.add(f'{self.pending.phase} pending')
+        if self.absorbing:
+            causes.add('absorbed pending')
         return sorted(causes)
 
     def absorbed_watch(self):
@@ -3045,14 +3083,28 @@ class WatchCompletionQueue:
 
     def take(self, row, at, *, queue_empty, task_queue_empty):
         """Return ordinary, private, or the start of a native callback turn."""
+        if self.absorbing and (settled := self.absorb(row, at)) is not None:
+            return settled
         if self.pending is not None:
             disposition = self.advance(self.pending, row, at)
             if disposition is not None:
                 if disposition == 'turn':
                     self.turn = self.foreground = None
                 return disposition
-            self.causes.add(f'{self.pending.phase} unproved')
-            self.pending, self.unknown = None, True
+            if self.pending.phase in ABSORBABLE and self.pending.disposed_at is None or self.pending.phase in (
+                    'result', 'attachment'):
+                # Not dequeued at its turn's end: the turn works on, and the completion can only be absorbed into it.
+                self.absorbing.append(self.pending)
+                self.pending = None
+                if (settled := self.absorb(row, at)) is not None:
+                    return settled
+            else:
+                self.causes.add(f'{self.pending.phase} unproved')
+                self.pending, self.unknown = None, True
+        if self.absorbing and self.leaves_turn(row):
+            # The turn ended, or another began, before a completion absorbed into it was proved.
+            self.causes.add('absorbed unproved')
+            self.absorbing, self.unknown = [], True
         self.track_turn(row, at)
         if not row.get('isSidechain') and 'version' in row:
             self.version = row['version']
@@ -3087,6 +3139,38 @@ class WatchCompletionQueue:
     def root(self, row):
         return (row.get('version') == LINKED_VERSION and linked_root(row, self.session)
                 and row.get('session_id', self.session) == self.session)
+
+    def absorb(self, row, at):
+        """The three-row proof of a completion absorbed mid-turn (measured on 2.1.331): its enqueue, already read; the
+        absorbed_mid_turn removal with its exact text and ids; then the queued_command attachment with the same prompt
+        and ids, at the enqueue or 1 ms before it, root and in the same root turn. The completion is settled at that
+        attachment; whether the turn has ended stays its turn reader's alone. Two may be absorbed together, and a
+        second may be enqueued before the first is removed."""
+        if row.get('sessionId') != self.session or at is None:
+            return None
+        for entry in list(self.absorbing):
+            if entry.task.invalid or entry.task.phase != 'pending' or entry.task.call in self.background.unknown_calls:
+                continue
+            if entry.command is None:
+                if mid_turn_removal(row, entry.text) and at > entry.enqueued_at:
+                    entry.command, entry.delivery, entry.disposed_at = row['commandUuid'], row['deliveryId'], at
+                    return 'private'
+            elif self.root(row) and absorbed_record(row, entry.text, entry.command, entry.delivery,
+                                                   entry.enqueued_at, at):
+                self.absorbing.remove(entry)
+                self.settle_absorbed(entry)
+                return 'private'
+        return None
+
+    def leaves_turn(self, row):
+        """A row that ends the root turn the absorbed completions belong to, or begins another."""
+        if row.get('isSidechain'):
+            return False
+        if row.get('type') == 'system' and row.get('subtype') in ('turn_duration', 'compact_boundary'):
+            return True
+        prompts = {entry.turn.prompt for entry in self.absorbing}
+        return (row.get('type') == 'user' and isinstance(row.get('promptId'), str) and row['promptId'] not in prompts
+                and row.get('promptSource') == 'typed')
 
     def track_turn(self, row, at):
         """Retain only the typed root prompt and foreground Bash relevant to a watch enqueue."""
@@ -3125,8 +3209,7 @@ class WatchCompletionQueue:
             return self.queue_disposition(pending, row, at)
         if row.get('sessionId') != self.session:
             return None
-        if (phase == 'dequeue' and kind == 'data-flow-records' and 'version' not in row
-                or phase == 'finish' and kind in WATCH_METADATA and row.get('version') in (None, LINKED_VERSION)):
+        if phase in ('dequeue', 'last-answer') and kind == 'data-flow-records' and 'version' not in row:
             return 'ordinary'
         if not self.root(row) or at is None:
             return None
@@ -3137,13 +3220,31 @@ class WatchCompletionQueue:
             if foreground is not None:
                 pending.phase, pending.foreground = 'remove', foreground
                 return 'ordinary'
+            if thinking_only(row, 'tool_use') and native_task_id(row.get('uuid')):
+                return 'ordinary'  # the turn's earlier thinking, written after the enqueue (measured on 2.1.331)
+            call = earlier_call(row)
+            if call is not None and pending.earlier is None:
+                pending.earlier = call  # another earlier call of the turn: its result must be earlier too
+                return 'ordinary'
+            result = root_tool_result(row)
+            if (pending.earlier is not None and result is not None and result.get('tool_use_id') == pending.earlier[0]
+                    and row.get('promptId') == pending.turn.prompt and native_task_id(row.get('uuid'))
+                    and row.get('sourceToolAssistantUUID') == row.get('parentUuid') == pending.earlier[1]):
+                pending.earlier = None
+                return 'ordinary'
+        if (phase == 'remove' and pending.disposed_at is None and at < pending.enqueued_at
+                and self.earlier_result(pending, row)):
+            # That call ended before the enqueue: it was not running then, and the notice waits for its turn's end.
+            pending.phase, pending.foreground = 'foreground', None
+            return 'ordinary'
         if phase == 'result' and self.first_result(pending, row, at):
             pending.phase, pending.parent = 'attachment', row['uuid']
             return 'ordinary'
         if phase == 'attachment' and self.queued_attachment(pending, row, at):
-            pending.phase = 'finish'
+            self.settle_absorbed(pending)  # settled at its own proof; its turn's end is the turn reader's
+            self.pending = None
             return 'private'
-        if phase in ('last-answer', 'finish') and kind == 'assistant':
+        if phase == 'last-answer' and kind == 'assistant':
             if not native_task_id(row.get('uuid')) or at <= pending.enqueued_at:
                 return None
             if phase == 'last-answer' and thinking_only(row, 'end_turn') and at <= pending.disposed_at:
@@ -3159,22 +3260,16 @@ class WatchCompletionQueue:
                     if at > pending.disposed_at:
                         return None
                     pending.phase = 'duration'
-            elif phase == 'last-answer':
-                return None
             else:
-                pending.parent, pending.parent_at = None, None
+                return None
             return 'ordinary'
-        if phase in ('duration', 'finish') and kind == 'system' and row.get('subtype') == 'turn_duration':
+        if phase == 'duration' and kind == 'system' and row.get('subtype') == 'turn_duration':
             if (pending.parent is None or row.get('parentUuid') != pending.parent or at < pending.parent_at
                     or not native_task_id(row.get('uuid')) or type(row.get('durationMs')) is not int
                     or row['durationMs'] <= 0):
                 return None
-            if phase == 'duration' and at <= pending.disposed_at:
+            if at <= pending.disposed_at:
                 pending.phase, pending.parent = 'callback', row['uuid']
-                return 'ordinary'
-            if phase == 'finish' and at > pending.disposed_at:
-                self.end(pending)
-                self.turn = self.foreground = None
                 return 'ordinary'
             return None
         if (phase == 'callback' and kind == 'user' and at > pending.disposed_at
@@ -3183,11 +3278,6 @@ class WatchCompletionQueue:
                 and row['message']['content'] == pending.text and 'queueTranscriptOnly' not in row):
             self.end(pending)
             return 'turn'
-        if phase == 'finish':
-            if kind == 'user' and row.get('promptId') == pending.turn.prompt and root_tool_result(row):
-                return 'ordinary'
-            if total_tokens_attachment(row):
-                return 'ordinary'
         return None
 
     def queue_disposition(self, pending, row, at):
@@ -3196,7 +3286,7 @@ class WatchCompletionQueue:
         # A watch armed in an earlier turn that completes as a later typed turn ends is dequeued there, as one armed
         # in that turn is (measured on 2.1.331): the 'foreground' phase found no foreground call before it.
         if (pending.phase in ('dequeue', 'foreground') and row.get('operation') == 'dequeue'
-                and row.keys() == QUEUE_KEYS):
+                and row.keys() == QUEUE_KEYS and pending.earlier is None):
             pending.phase, pending.disposed_at = 'last-answer', at
             return 'private'
         if (pending.phase == 'remove' and row.get('operation') == 'remove'
@@ -3208,6 +3298,14 @@ class WatchCompletionQueue:
             pending.command, pending.delivery = row['commandUuid'], row['deliveryId']
             return 'private'
         return None
+
+    @staticmethod
+    def earlier_result(pending, row):
+        result = root_tool_result(row)
+        foreground = pending.foreground
+        return (result is not None and foreground is not None and result.get('tool_use_id') == foreground.call
+                and row.get('promptId') == pending.turn.prompt and native_task_id(row.get('uuid'))
+                and row.get('sourceToolAssistantUUID') == row.get('parentUuid') == foreground.row)
 
     @staticmethod
     def first_result(pending, row, at):
@@ -3236,9 +3334,28 @@ class WatchCompletionQueue:
 
     def end(self, pending):
         self.background.end(pending.task, 'completed', pending.enqueued_at)
-        if pending.phase == 'finish':
-            self.absorbed = pending.task, pending.enqueued_at
         self.pending = None
+
+    def settle_absorbed(self, entry):
+        """An absorbed completion, proved by its own rows: its task ends, and its absorption is recorded."""
+        self.background.end(entry.task, 'completed', entry.enqueued_at)
+        self.absorbed = entry.task, entry.enqueued_at
+
+
+def earlier_call(row):
+    """(call id, row uuid) of a root assistant row making one foreground tool call other than Bash, or None."""
+    message = row.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    if (row.get('type') != 'assistant' or not isinstance(message, dict) or message.get('stop_reason') != 'tool_use'
+            or not native_task_id(row.get('uuid')) or not isinstance(content, list) or len(content) != 1
+            or not isinstance(content[0], dict)):
+        return None
+    block = content[0]
+    arguments = block.get('input')
+    if (block.get('type') == 'tool_use' and native_task_id(block.get('id')) and block.get('name') != 'Bash'
+            and isinstance(arguments, dict) and not arguments.get('run_in_background')):
+        return block['id'], row['uuid']
+    return None
 
 
 def foreground_bash(row, at):

@@ -776,7 +776,10 @@ def test_incomplete_watch_absorption_evidence_is_unasserted(absorbed_batch, faul
 
 
 @pytest.mark.parametrize('enqueue_written_first', [False, True])
-def test_a_busy_watch_outlives_the_remove_until_the_same_turn_has_a_timed_end(tmp_path, enqueue_written_first):
+def test_an_absorbed_watch_is_settled_at_its_queued_attachment_while_its_turn_stays_busy(tmp_path, enqueue_written_first):
+    """The rule since the measured mid-turn absorptions (2.1.331): an absorbed completion is settled by its own three
+    rows, its enqueue, its absorbed_mid_turn removal and its queued attachment, and no longer outlives the removal until
+    the turn ends. The turn's own end stays its turn reader's: the seat reads busy until the turn has a timed end."""
     busy = absorbed()
     if enqueue_written_first:
         busy[1], busy[2] = busy[2], busy[1]
@@ -786,10 +789,12 @@ def test_a_busy_watch_outlives_the_remove_until_the_same_turn_has_a_timed_end(tm
     path = record(tmp_path, rows[:-1])
     harness = claude.ClaudeHarness()
     unfinished = harness.state(path)
-    assert unfinished.turn_open is True and idle.check(unfinished).dimension == 'turn-open'
-    assert harness.inputs(path).skipped
+    assert [(task.phase, task.terminal) for task in claude._Reader(path).background.task_states()] == [
+        ('ended', 'completed')], 'settled at its queued attachment'
+    assert unfinished.queue_error is None
+    assert unfinished.turn_open is True and idle.check(unfinished).dimension == 'turn-open', 'its turn is still busy'
     with path.open('a') as stream:
-        stream.write(json.dumps(rows[-1]) + '\n')  # a duration alone must refresh cached input diagnostics
+        stream.write(json.dumps(rows[-1]) + '\n')
     reader = claude._Reader(path)
     state = harness.state(path)
     assert [(task.phase, task.terminal) for task in reader.background.task_states()] == [('ended', 'completed')]
@@ -804,11 +809,42 @@ def test_a_busy_watch_outlives_the_remove_until_the_same_turn_has_a_timed_end(tm
     assert idle.check(state) is None
 
 
+@pytest.mark.parametrize('fault', ['untimed-end', 'unrelated-end', 'unrelated-user', 'compaction'])
+def test_after_its_attachment_the_turns_end_is_its_turn_readers_alone(tmp_path, fault):
+    """Faults after the queued attachment no longer bear on the settled completion: they are the turn's own."""
+    rows = absorbed()
+    if fault == 'untimed-end':
+        rows[-1]['timestamp'] = 'unknown'
+    elif fault == 'unrelated-end':
+        rows[-1]['parentUuid'] = 'unrelated-assistant'
+    elif fault == 'unrelated-user':
+        rows.insert(6, typed(13, 'unrelated-prompt', 'A new prompt.'))
+    else:
+        rows.insert(6, row('system', 13, NEW, subtype='compact_boundary', compactMetadata=dict(trigger='manual')))
+    reader = claude._Reader(record(tmp_path, started_watch() + rows))
+    assert [(task.phase, task.terminal) for task in reader.background.task_states()] == [('ended', 'completed')]
+
+
+@pytest.mark.parametrize('fault', ['other-result-call', 'other-prompt', 'later-foreground'])
+def test_the_foreground_call_is_not_part_of_the_absorption_proof(tmp_path, fault):
+    """The three rows prove it; which call's result precedes the removal does not."""
+    rows = absorbed()
+    removal, result, attachment = rows[3:6]
+    if fault == 'other-result-call':
+        result['message']['content'][0]['tool_use_id'] = 'toolu_Other'
+    elif fault == 'other-prompt':
+        result['promptId'] = 'prompt-other'
+    else:
+        rows[1]['timestamp'] = stamp(6.1)
+        rows[1], rows[2] = rows[2], rows[1]
+    reader = claude._Reader(record(tmp_path, started_watch() + rows))
+    assert [(task.phase, task.terminal) for task in reader.background.task_states()] == [('ended', 'completed')]
+
+
 @pytest.mark.parametrize('fault', [
     'other-task', 'foreign-queue', 'wrong-remove-text', 'textless-dequeue', 'other-reason', 'stale-delivery',
-    'other-result-call', 'other-prompt', 'other-source', 'other-attachment-time', 'other-attachment-text',
-    'other-origin', 'redacted-attachment-text', 'no-data-flow', 'top-level-row-source', 'later-foreground',
-    'unrelated-user', 'compaction', 'untimed-end', 'unrelated-end',
+    'other-source', 'other-attachment-time', 'other-attachment-text', 'other-origin', 'redacted-attachment-text',
+    'no-data-flow', 'top-level-row-source', 'user-between', 'compaction-between', 'end-between', 'sidechain-attachment',
 ])
 def test_an_unqualified_busy_completion_never_releases_the_hold(tmp_path, fault):
     rows = absorbed()
@@ -825,10 +861,6 @@ def test_an_unqualified_busy_completion_never_releases_the_hold(tmp_path, fault)
         removal['reason'] = 'delivered_to_agent'
     elif fault == 'stale-delivery':
         attachment['attachment']['delivery_id'] = 'different-delivery'
-    elif fault == 'other-result-call':
-        result['message']['content'][0]['tool_use_id'] = 'toolu_Other'
-    elif fault == 'other-prompt':
-        result['promptId'] = 'prompt-other'
     elif fault == 'other-source':
         attachment['attachment']['source_uuid'] = 'different-source'
     elif fault == 'other-attachment-time':
@@ -843,17 +875,14 @@ def test_an_unqualified_busy_completion_never_releases_the_hold(tmp_path, fault)
         del attachment['dataFlowOn']
     elif fault == 'top-level-row-source':
         attachment['rowSource'] = 'recorded'
-    elif fault == 'later-foreground':
-        rows[1]['timestamp'] = stamp(6.1)
-        rows[1], rows[2] = rows[2], rows[1]
-    elif fault == 'unrelated-user':
-        rows.insert(6, typed(13, 'unrelated-prompt', 'A new prompt.'))
-    elif fault == 'compaction':
-        rows.insert(6, row('system', 13, NEW, subtype='compact_boundary', compactMetadata=dict(trigger='manual')))
-    elif fault == 'untimed-end':
-        rows[-1]['timestamp'] = 'unknown'
+    elif fault == 'user-between':  # a turn change between the removal and its attachment
+        rows.insert(5, typed(12.5, 'unrelated-prompt', 'A new prompt.'))
+    elif fault == 'compaction-between':
+        rows.insert(5, row('system', 12.5, NEW, subtype='compact_boundary', compactMetadata=dict(trigger='manual')))
+    elif fault == 'end-between':
+        rows.insert(5, duration(12.5, 'foreground-result', 'synthetic-early-end'))
     else:
-        rows[-1]['parentUuid'] = 'unrelated-assistant'
+        attachment['isSidechain'] = True
 
     path = record(tmp_path, started_watch() + rows)
     reader = claude._Reader(path)

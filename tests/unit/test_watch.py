@@ -199,7 +199,7 @@ def test_check_probe_handles_unknown_turns_without_crashing(tmp_path: Path, monk
     ('ordinary', ('task queue: enqueue-disposition-pending',)),
     ('stopped', ('stopped notice: carrier-unsettled (2)',)),
     ('mixed', ('stopped notice: carrier-unsettled (2)', 'task queue: recorded-carrier-unmatched')),
-    ('completion', ('watch completion: dequeue unproved',)),
+    ('completion', ('watch completion: absorbed pending',)),  # it waits for its own three rows (absorbed mid-turn)
     ('relaunch', ('Bash relaunch: kill-dequeue unproved (task phase pending, launch-boundary-unproved)',)),
 ])
 def test_detailed_readings_name_the_queue_hold(tmp_path, monkeypatch, form, holds):
