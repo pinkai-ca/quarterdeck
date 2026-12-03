@@ -129,7 +129,7 @@ qd init                  # bring your office's desk up again
 qd --ship office attach  # open your office
 ```
 
-Use `qd --ship NAME status` or `QD_SHIP=NAME qd status` with the ship's exact declared name. Use `qd --ship ./folder status` for a folder where you stand. Run `qd ls` to see ship names and folders.
+To act on one ship, name it: `qd --ship NAME status`, or `QD_SHIP=NAME qd status`. NAME is the ship's name exactly as `qd ls` shows it, upper and lower case included. To name a ship by its folder, write a path: `qd --ship ./folder status` for a folder where you stand.
 
 From the same folder, run `qd --ship office down` to stop the office. This discards any unsent draft in the desk's input box. Running the block above again brings it back to the same conversation.
 

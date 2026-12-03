@@ -31,7 +31,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `machine.py` | a seat's process tree, sampled for the Ledger |
 | `inventory_processes.py` | the machine inventory’s same-user process identity, Quarterdeck scope and command grammar, exact seat markers and kernel socket ownership |
 | `ship_inventory.py` | `qd ls`: running ships and positively identified orphans, lifetime timers, project declarations and retired-seat names |
-| `ship_selection.py` | exact command-line ship names, bounded declaration lookup, and absolute selectors for installed-copy handoff |
+| `ship_selection.py` | which ship a name on the command line means. A bare word must match exactly one declared name in the invoking copy's own ship or its project's direct non-template ships and declared office, with a refusal if lookup is incomplete. A path stays a folder. When a person names none, ordinary ship-specific commands can use the installed copy's own ship. A handoff to an installed copy carries the selected folder's full path. |
 | `output.py` | one shape for every reading, rendered for a person or serialized as JSON |
 | `closed_pipe.py` | a completed command keeps its own status when a standard output pipe closes; only the broken stream is retired |
 | `paste_refusal.py` | proved owned-unsubmitted paste cleanup, and refusal evidence scoped by payload, version and geometry |

@@ -4,7 +4,7 @@ A ship is a group of AI agents, with the group's orders and records: a folder un
 
 ## List ships on this machine
 
-`qd ls` lists this user's running Quarterdeck ships, then down declarations under the selected project's `ships/`. It also shows identifiable orphans and disposable lifetime timers. `--ship NAME` or `--ship /path/to/folder` selects a row and its project. A seat selects its own ship, and a plain shell selects the project default when available. The other running ships stay visible. An explicit folder that is unreadable or missing gets a broken row.
+`qd ls` lists this user's running Quarterdeck ships, then down declarations under the selected project's `ships/`. It also shows identifiable orphans and disposable lifetime timers. `--ship NAME` or `--ship /path/to/folder` selects a row and its project. A seat selects its own ship, and a plain shell selects the project default when available. The other running ships stay visible. A folder named with `--ship` that is missing or cannot be read gets a broken row if the inventory finds no running ship there.
 
 The inventory reads process identity, Quarterdeck scopes, the exact service and timer command forms, private socket ownership, declared names and the `QD_SHIP` and `QD_SEAT` process markers. Its pane reading is limited to identity metadata from the proved socket. Seat records and terminal contents stay outside the reading. A process with no Quarterdeck scope, arguments, socket or pair of seat markers is outside the inventory. Running rows show service and server state, named down seats and sessions, and any detached process counts. An up seat needs a matching declaration and proved live pane. A down declaration shows its folder, seat count and any retired-seat names. Bound disposable ships also show their lease status, age and expiry. The lease is visible even when its timer cannot be read.
 
@@ -12,9 +12,13 @@ A usable declaration with a tender shows `tended by NAME` in text and the fleet 
 
 ## Select a ship
 
-Use `qd --ship NAME status` or `QD_SHIP=NAME qd status`. The name is exactly `[ship].name` in `ship.toml`, or the folder's name when the file omits it. In a fleet address such as `seat@ship`, the ship part is the folder's name.
+Name the ship a command acts on with `qd --ship NAME status`, or with `QD_SHIP=NAME qd status`. NAME is the `name` under `[ship]` in the ship's `ship.toml`, or the folder's own name when the file gives none. It must match exactly, upper and lower case included, and it must match one ship only.
 
-Use `qd --ship ./NAME status` when you mean a folder where you stand. An absolute or home-relative path also works. Run `qd ls` to see names and folders. The project's `office` name works from any folder when the invoking `qd` is anchored to that project.
+A value that has a slash in it, that is `.` or `..`, or that starts with `~` is a folder and not a name. Write `qd --ship ./NAME status` for a folder where you stand, or give the folder's full path. `qd ls` shows the names and known folders of the ships it lists.
+
+An address such as `seat@ship` is different: its ship part is the folder's own name. The two are the same unless a ship file gives its ship another name.
+
+The name `office` reaches the project's office from any folder, as long as the `qd` you run belongs to that project.
 
 ## Ships to start from
 
