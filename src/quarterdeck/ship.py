@@ -270,6 +270,7 @@ class Ship:
     forward: dict[str, str] = field(default_factory=dict)
     push_reminder: str | None = None  # the seat ordered to read the hosted runs after pushes of main; [ship] push_reminder
     pr_screen: PullRequestScreen | None = None  # [pr_screen]; with none, the ship has no pull-request screen
+    post_lookup: bool = False  # optional ordinary post lookup holder
     status_refresh: float = STATUS_REFRESH  # [ship] status_refresh; file changes still request collection
     stalled_turn: float = STALLED_TURN  # [ship] stalled_turn: seconds an open turn of a person's seat goes without a step
     # The workspace as the declaration writes it, joined to the ship folder but never resolved: ``workspace`` is
@@ -557,6 +558,9 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
     }
     seats = {name: _seat(name, table, folder, path_at=path_at) for name, table in data.get("seats", {}).items()}
     groups = {name: _group(name, table) for name, table in data.get('groups', {}).items()}
+    post_lookup = head.get("post_lookup", False)
+    if type(post_lookup) is not bool:
+        raise ShipError("ship.post_lookup must be true or false")
     return Ship(
         folder=folder,
         name=head.get("name", folder.name),
@@ -568,6 +572,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         seats=seats,
         groups=groups,
         tick=_tick(head.get("tick", TICK)),
+        post_lookup=post_lookup,
         status_refresh=_status_refresh(head.get("status_refresh", STATUS_REFRESH)),
         stalled_turn=_stalled_turn(head.get("stalled_turn", STALLED_TURN)),
         code=code,

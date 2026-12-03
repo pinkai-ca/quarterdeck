@@ -156,8 +156,11 @@ def whole(store: post.Store, reference: str, reader: str) -> Thread:
     ancestor it was never party to is not there: the thread is then printed from the messages under the nearest
     ancestor the view lacks, and that ancestor is named as not shown, by its id alone. Outside a view a missing
     ancestor is still refused."""
-    requested = store.get(reference)
-    messages = store.all()
+    return from_messages(store, store.get(reference), store.all(), reader)
+
+
+def from_messages(store, requested, messages, reader, *, settled=None) -> Thread:
+    """Present a complete thread and any proved settlement supplied by the reader."""
     by_id = {message.id: message for message in messages}
     root = requested
     visited: set[str] = set()
@@ -203,7 +206,8 @@ def whole(store: post.Store, reference: str, reader: str) -> Thread:
             forwards.append(f"{message.short}: {route['from']} forwarded to {route['to']}")
     readable = tuple(message.id for message in visible
                      if message.to == reader and not message.obligation and message.kind != 'ack')
-    settled = store.settled_notices(reader)
+    if settled is None:
+        settled = store.settled_notices(reader)
     return Thread(unshown[0] if unshown else root.id, requested.id, shown, others,
                   delivered_continuations(store, reader, visible), tuple(forwards), readable,
                   tuple((message.id, settled[message.id]) for message in mine if message.id in settled), unshown)

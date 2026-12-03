@@ -1,0 +1,213 @@
+"""Ordinary indexed candidates and their canonical command fallback."""
+
+from dataclasses import replace
+import json
+import sqlite3
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import cli, post, post_lookup, post_reads, post_threads, ship as shipmod
+from .test_post_repeat import operator  # noqa: F401
+
+
+@pytest.fixture
+def ordinary_store(drydock):
+    ship = shipmod.load(drydock)
+    store = post.Store(ship.runtime)
+    root = store.new('order', 'captain', 'operator', 'Root')
+    first = store.new('answer', 'operator', 'captain', 'First', re=root.id)
+    return ship, store, root, first
+
+
+@pytest.fixture
+def holder(ordinary_store, monkeypatch, tmp_path):
+    _, store, _, _ = ordinary_store
+    clock = SimpleNamespace(monotonic=time.monotonic, monotonic_ns=time.monotonic_ns,
+                            time_ns=lambda: time.time_ns() + 2 * post.POST_TIMESTAMP_TICK_NS)
+    monkeypatch.setattr(post_lookup, 'time', clock)
+    with sqlite3.connect(tmp_path / 'lookup.db', timeout=0) as db:
+        index = post_lookup.Holder(store, db)
+        try:
+            index.refresh()
+            assert index.certified is not None
+            yield index
+        finally:
+            index.close()
+
+
+def deadline():
+    # Exercise the holder proof without tying the test result to process scheduling.
+    return time.monotonic_ns() + 30_000_000_000
+
+
+def test_reference_and_thread_use_the_canonical_bytes(ordinary_store, holder):
+    _, store, root, first = ordinary_store
+    for ref in (root.id, root.short):
+        assert post.Message.from_json(holder.answer(ref, None, deadline()).decode()) == root
+    result = holder.answer(first.short, 'operator', deadline())
+    assert post_lookup._thread_from_wire(json.loads(result)) == post_threads.whole(store, first.short, 'operator')
+
+
+def test_exact_legacy_and_current_shorts_and_missing(ordinary_store, holder):
+    _, store, root, _ = ordinary_store
+    legacy = replace(root, id='ord-20261130-0000-captain-a1b2')
+    other = replace(legacy, id='ord-20261130-0001-captain-a1b2')
+    store.write(legacy)
+    holder.refresh()
+    assert post.Message.from_json(holder.answer(legacy.short, None, deadline()).decode()) == legacy
+    store.write(other)
+    holder.refresh()
+    assert holder.answer(legacy.short, None, deadline()) is None
+    assert holder.answer('ord-a1b', None, deadline()) is None
+    assert post.Message.from_json(holder.answer(other.id, None, deadline()).decode()) == other
+    assert post.Message.from_json(holder.answer(root.short, None, deadline()).decode()) == root
+
+
+def test_reply_to_an_old_ancestor_during_the_read_invalidates_the_candidate(ordinary_store, holder, monkeypatch):
+    _, store, root, first = ordinary_store
+    response = store.new('answer', 'operator', 'captain', 'Nested', re=first.id)
+    holder.refresh()
+    original = holder._message
+    published = []
+
+    def publish(*args):
+        candidate = original(*args)
+        if not published:
+            published.append(store.new('answer', 'operator', 'captain', 'Late reply', re=root.id))
+        return candidate
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(holder, '_message', publish)
+        assert holder.answer(response.short, 'operator', deadline()) is None
+    assert len(published) == 1
+    holder.refresh()
+    result = post_lookup._thread_from_wire(json.loads(holder.answer(response.short, 'operator', deadline())))
+    assert result == post_threads.whole(store, response.short, 'operator')
+    assert published[0] in result.messages
+
+
+def test_lost_watch_needs_a_complete_new_inventory(ordinary_store, holder):
+    _, store, root, _ = ordinary_store
+    holder.watch.close()
+    late = store.new('answer', 'operator', 'captain', 'After watch loss', re=root.id)
+    assert holder.answer(late.id, None, deadline()) is None
+    holder.refresh()
+    assert post.Message.from_json(holder.answer(late.id, None, deadline()).decode()) == late
+
+
+def test_interrupted_inventory_cannot_age_into_a_proof(ordinary_store, holder, monkeypatch):
+    _, store, root, _ = ordinary_store
+    holder.close()
+    read = holder._entry
+    published = []
+
+    def publish(*args):
+        if not published:
+            published.append(store.new('answer', 'operator', 'captain', 'During inventory', re=root.id))
+        return read(*args)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(holder, '_entry', publish)
+        holder.refresh()
+    assert published and holder.certified is None
+    assert holder.answer(root.id, None, deadline()) is None
+    holder.retry_at = 0
+    holder.refresh()
+    assert post.Message.from_json(holder.answer(published[0].id, None, deadline()).decode()) == published[0]
+
+
+def test_busy_database_uses_no_candidate(ordinary_store, holder, tmp_path):
+    _, _, root, _ = ordinary_store
+    with sqlite3.connect(tmp_path / 'lookup.db', timeout=0) as busy:
+        busy.execute('BEGIN EXCLUSIVE')
+        assert holder.answer(root.id, None, deadline()) is None
+    assert holder.answer(root.id, None, deadline()) is not None
+
+
+def test_client_abandons_a_late_attempt_once(ordinary_store, monkeypatch):
+    _, store, root, _ = ordinary_store
+    called, release = threading.Event(), threading.Event()
+    exchanges = []
+
+    def wait_for_release(store, request, deadline):
+        exchanges.append(json.loads(request))
+        called.set()
+        release.wait()
+        return root.to_json().encode()
+
+    monkeypatch.setattr(post_lookup, '_connect', wait_for_release)
+    try:
+        assert post_lookup.try_read(store, root.short) is None
+        assert called.wait(10) and len(exchanges) == 1
+        assert exchanges[0][1:] == [root.short, None]
+    finally:
+        release.set()
+
+
+def test_ordinary_command_attempts_once_and_falls_back_to_one_read(
+        ordinary_store, capsys, operator, monkeypatch):
+    ship, _, root, _ = ordinary_store
+    argv = ['--ship', str(ship.folder), 'thread', root.short, '--whole']
+    assert cli.main(argv) == 0
+    off = capsys.readouterr()
+    toml = ship.folder / 'ship.toml'
+    toml.write_text(toml.read_text().replace('[ship]', '[ship]\npost_lookup = true', 1))
+    loads, attempts = [], []
+    load = post.Store._load_current
+
+    def canonical(store):
+        loads.append(store.dir)
+        return load(store)
+
+    def unavailable(store, ref, *, reader=None):
+        attempts.append((ref, reader))
+        return None
+
+    monkeypatch.setattr(post.Store, '_load_current', canonical)
+    monkeypatch.setattr(post_lookup, 'try_read', unavailable)
+    assert cli.main(argv) == 0
+    assert capsys.readouterr() == off
+    assert loads == [ship.runtime / 'post/store'] and attempts == [(root.short, 'operator')]
+
+    for ref, to in ((root.short, []), (root.id, ['--to', 'captain'])):
+        args = ['--ship', str(ship.folder), 'post', 'answer', *to, '--re', ref, f'Reply to {ref}']
+        assert cli.main(args) == 0
+        assert capsys.readouterr().out.startswith('Posted ')
+    assert attempts[1:] == [(root.short, None), (root.id, None)]
+
+
+def test_candidate_whole_and_numbered_output_keep_the_same_receipts(
+        ordinary_store, holder, monkeypatch, capsys):
+    ship, store, root, _ = ordinary_store
+    root = store.new('order', 'operator', 'captain', 'Long text ' * 15000)
+    reply = store.new('answer', 'operator', 'captain', 'Receipt', re=root.id)
+    holder.refresh()
+    payload = post_threads.whole(store, root.short, 'captain')
+    assert reply.id in payload.readable
+    toml = ship.folder / 'ship.toml'
+    original = toml.read_text()
+    monkeypatch.setenv('QD_SEAT', 'captain')
+    calls, receipts = [], []
+    monkeypatch.setattr(post_reads, 'record_part', lambda *args: receipts.append(args[1:]))
+    monkeypatch.setattr(post_reads, 'record', lambda *args: receipts.append(args[1:]))
+
+    def read(store, reference, *, reader=None):
+        calls.append((reference, reader))
+        return payload
+
+    monkeypatch.setattr(post_lookup, 'try_read', read)
+    argv = ['--ship', str(ship.folder), 'thread', root.short]
+    commands = (['--whole'], ['--part', '1'], ['--json'])
+    for options in commands:
+        toml.write_text(original)
+        assert cli.main([*argv, *options]) == 0
+        off = capsys.readouterr()
+        receipt = receipts[-1]
+        toml.write_text(original.replace('[ship]', '[ship]\npost_lookup = true', 1))
+        assert cli.main([*argv, *options]) == 0
+        assert capsys.readouterr() == off
+        assert receipts[-1] == receipt
+    assert calls == [(root.short, 'captain')] * len(commands)

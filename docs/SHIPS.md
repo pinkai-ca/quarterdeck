@@ -262,6 +262,14 @@ After that, [How to use it](../README.md#how-to-use-it) has the everyday command
 .venv/bin/qd default mine
 ```
 
+## Optional message lookup index
+
+The optional lookup index can speed up ordinary `qd thread` and `qd post --re`. Set `post_lookup = true` under `[ship]`, then run `qd post-index` for that ship in a separate terminal. Keep that terminal open while you use the index. The setting defaults to `false`.
+
+Quarterdeck checks the original posts before using an index result. If the holder is stopped, busy, or cannot confirm a result within 25 milliseconds, the command reads the original posts as usual. Threads that need additional notice history or forwarding records can use that same fallback.
+
+To return to the ordinary reader, set `post_lookup = false` and stop the holder with Ctrl-C. The holder can rebuild its files in `runtime/post/lookup-stage1/` from the original posts.
+
 ## Status refresh
 
 `status_refresh`, under `[ship]` in `ship.toml`, sets how many seconds the service waits after a status collection finishes before refreshing unchanged inputs. It defaults to thirty seconds and accepts numbers from five through three hundred seconds inclusive. Recorded input changes still request a reading at the next cheap check. The status line reads plain through the interval plus ten seconds from publication, then stale through three times the interval; beyond that it collects current facts itself. At the default these bounds are forty and ninety seconds.

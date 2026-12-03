@@ -183,6 +183,7 @@ The modules that the framework table does not list, the module of each part amon
 | `stalled_turn.py` | a person's seat whose open turn has had no new step for `[ship] stalled_turn` with its inbox watch off: the service's kept fact of turn progress, the status line's words and the one alarm report, which starts nothing |
 | `post.py` | Post: orders, reports, questions, answers and acknowledgments as immutable files; the store, the inbox, the attempts and the watch |
 | `post_index.py` | disposable metadata index for exact post references and recipient inboxes |
+| `post_lookup.py` | optional bounded candidate reads for ordinary reply references and threads |
 | `post_dir.py` | every path under `runtime/post` opened folder by folder, so that a link is refused by name and never followed |
 | `post_message.py` | a message's immutable identity, its JSON and the envelope the message is typed in |
 | `post_output.py` | byte and line bounds for post tool output and UTF-8 partitioning at line boundaries |
