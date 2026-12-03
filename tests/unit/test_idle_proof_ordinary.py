@@ -40,6 +40,15 @@ def test_idle_dimensions(changes, dimension):
     assert (hold.dimension if hold else None) == dimension
 
 
+def test_release_reports_the_queue_hold_found_by_the_second_check():
+    state = replace(completed(), pending_tools=None, queue_error='synthetic queue ambiguity')
+    hold = idle.check(state, explicit=True)
+    assert hold == idle.Hold('tools-unknown', 'tool state unknown')
+
+    assert idle.release(None, state, hold, AT) == idle.Hold(
+        'queue-unknown', 'queue unknown: synthetic queue ambiguity')
+
+
 @pytest.mark.parametrize('changes', [
     {'timed': False}, {'started': None}, {'ended': None},
     {'started': AT + timedelta(seconds=8)},

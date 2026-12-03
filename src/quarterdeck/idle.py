@@ -242,8 +242,9 @@ def release(seat, state: State | None, hold: Hold | None, asked) -> Hold | None:
     if (hold is None or hold.dimension not in ('tools-unknown', 'tools-pending') or state is None
             or asked is None or asked.tzinfo is None):
         return hold
-    if check(replace(state, pending_tools=(), active_tools=())) is not None:
-        return hold  # the turn, the queue (an unresolved one too) and the completion are never the seat's to release
+    remaining = check(replace(state, pending_tools=(), active_tools=()))
+    if remaining is not None:
+        return remaining
     ending = state.completed_turns[-1] if state.completed_turns else None
     if (ending is None or not ending.timed or ending.started is None or ending.ended is None
             or not ending.started <= asked <= ending.ended
