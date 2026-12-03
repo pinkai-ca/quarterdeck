@@ -150,3 +150,51 @@ def test_a_counsel_that_is_not_a_set_of_names_is_refused_before_anything_is_copi
     with pytest.raises(SystemExit, match='nothing was copied'):
         replay.copy(source, target, counsel=counsel)
     assert not target.exists()
+
+
+def archive(runtime: Path, name: str, index: int):
+    """A marker of the seat that the sweep has archived, under its own name and with its original bytes."""
+    return write(runtime / 'post' / 'retired' / 'watch-markers' / f'.watch-{generation(index)}-offered',
+                 json.dumps({'seat': name, 'generation': generation(index)}))
+
+
+def test_an_archived_counsel_marker_is_left_out_and_an_ordinary_one_kept(ship, tmp_path):
+    """The sweep's archive gets the same rule as the attempts folder: the counsel's archived marker, by its role
+    under another name, is not copied; the ordinary seat's archived marker is, byte for byte. The shared evidence and
+    offers named for the counsel's messages are the ship's post and are copied, as copy() says."""
+    folder, _ = ship
+    source, target = folder / 'runtime', tmp_path / 'copy' / 'runtime'
+    private = archive(source, 'privy', 11)
+    kept = archive(source, 'plain', 12)
+    write(source / 'post' / 'retired' / 'watch-markers' / 'not-a-marker', 'stray\n')
+    evidence = write(source / 'post' / 'watch-evidence' / f'{generation(1)}.json', json.dumps({'seat': 'privy'}))
+    offer = write(source / 'post' / 'watch-offers' / 'privy' / f'{generation(1)}.json', json.dumps({'seat': 'privy'}))
+
+    replay.copy(source, target, counsel=replay.counsel_seats(folder))
+
+    archived = target / 'post' / 'retired' / 'watch-markers'
+    assert sorted(os.listdir(archived)) == [kept.name]
+    assert (archived / kept.name).read_bytes() == kept.read_bytes()
+    assert not (archived / private.name).exists()
+    assert (target / evidence.relative_to(source)).read_bytes() == evidence.read_bytes()
+    assert (target / offer.relative_to(source)).read_bytes() == offer.read_bytes()
+
+
+def test_without_the_exclusion_the_archived_counsel_marker_would_be_copied(ship, tmp_path):
+    """The control for the test above: with no counsel named, the same copy takes the archived marker."""
+    folder, _ = ship
+    source, target = folder / 'runtime', tmp_path / 'copy' / 'runtime'
+    private = archive(source, 'privy', 11)
+    replay.copy(source, target, counsel=frozenset())
+    assert (target / 'post' / 'retired' / 'watch-markers' / private.name).read_bytes() == private.read_bytes()
+
+
+def test_an_archive_that_is_a_link_is_refused(ship, tmp_path):
+    folder, _ = ship
+    source, target = folder / 'runtime', tmp_path / 'copy' / 'runtime'
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    (source / 'post' / 'retired').mkdir(parents=True)
+    os.symlink(elsewhere, source / 'post' / 'retired' / 'watch-markers')
+    with pytest.raises(SystemExit, match='non-directory'):
+        replay.copy(source, target, counsel=replay.counsel_seats(folder))

@@ -5,8 +5,9 @@ Run from a checkout of the change, with its source on the path, never against a 
     PYTHONPATH=src python3 -B -m tests.measure_watch_marker_replay --source <ship>/runtime --copy <new empty folder> \
         --evidence <file.json> [--base <checkout of the base>]
 
-The source is only read. The copy holds what the sweep and the record reader read: every marker, the watch
-evidence and offer folders, every seat's watch-generation and retirement warning, every seat's trusted folder
+The source is only read. The copy holds what the sweep and the record reader read: every marker, in the attempts
+folder and in the sweep's archive, the watch evidence and offer folders, every seat's watch-generation and retirement
+warning, every seat's trusted folder
 (its saved launch, record pin, launch history and watch bindings), and every Claude record the trusted folders name:
 the pinned record of each seat whose launch is Claude's, and each record a binding folder is named after. The copy's
 record pins and launch history are rewritten from the source's path to the copy's, so the reader joins exactly as it
@@ -14,7 +15,9 @@ does at the source; nothing else in the copy changes before the sweep.
 
 The counsel's work is never copied. Every seat that the ship file, or its retired-seats file, declares in the counsel
 role, whatever its name, is left out whole: its seat folder (home, watch generation, retirement warning), its trusted
-folder (saved launch, record pin, launch history, watch bindings) and its watch markers. No record of another seat
+folder (saved launch, record pin, launch history, watch bindings) and its watch markers, both those in the attempts
+folder and those the sweep has archived. The watch evidence and offer folders are the ship's shared post, not a
+seat's: they are copied whole, including what is named for the counsel's messages. No record of another seat
 is copied either when its path, or the real path behind it, lies under a counsel seat's folder, so a pin, a binding
 or a link that leads there copies nothing; another seat's record pin or launch history that names a path there is not
 copied either, so no copied file names one. A ship file that cannot be read stops the replay before anything is copied.
@@ -119,8 +122,28 @@ def _marker_seat(path: Path):
     return value.get('seat') if isinstance(value, dict) else None
 
 
+def _copy_markers(folder: Path, destination: Path, counsel):
+    """Every watch marker of a folder whose bytes do not name a seat in ``counsel``; nothing else of the folder."""
+    for entry in os.scandir(folder):
+        if entry.name.startswith('.watch-') and _marker_seat(Path(entry.path)) not in counsel:
+            _copy_file(Path(entry.path), destination / entry.name)
+    destination.mkdir(parents=True, exist_ok=True)
+
+
 def copy(source: Path, target: Path, *, counsel: frozenset[str]):
-    """The copy, and the Claude records in it. Nothing of a seat in ``counsel`` is copied.
+    """The copy, and the Claude records in it.
+
+    Copied: the ship's shared post that the sweep and the reader read, namely the watch evidence
+    (``post/watch-evidence``) and the watch offers (``post/watch-offers``), whole, including the evidence and offers
+    named for a counsel seat's messages, since they are the ship's post and not the seat's; every watch marker
+    (``.watch-*``) in ``post/attempts`` and in the sweep's archive ``post/retired/watch-markers`` whose bytes do not
+    name a seat in ``counsel``; and, for every other seat, its watch generation, retirement warning, trusted files,
+    watch bindings and the Claude records those name, as the module docstring says.
+
+    Not copied, for every seat in ``counsel``: its seat folder (home, records, watch generation, retirement warning),
+    its trusted folder (saved launch, record pin, launch history, watch bindings), and its markers in the attempts
+    folder and in the archive. Nor is any other seat's record, pin or launch history that names or leads into a
+    counsel seat's folder. Nothing else of either marker folder is copied.
 
     ``counsel`` has no default: every caller names the set itself, the ship's own from counsel_seats() or a test's
     own fixture set, so no caller copies the counsel's records by leaving it out. A value that is not a set of seat
@@ -131,12 +154,13 @@ def copy(source: Path, target: Path, *, counsel: frozenset[str]):
     if target.exists() and any(target.iterdir()):
         raise SystemExit('the copy folder must be new or empty')
     private = _counsel_folders(source, counsel)
-    attempts = source / 'post' / 'attempts'
-    for entry in os.scandir(attempts):
-        if entry.name.startswith('.watch-') and _marker_seat(Path(entry.path)) not in counsel:
-            _copy_file(Path(entry.path), target / 'post' / 'attempts' / entry.name)
-    (target / 'post' / 'attempts').mkdir(parents=True, exist_ok=True)
-    for name in ('watch-evidence', 'watch-offers', 'retired/watch-markers'):
+    _copy_markers(source / 'post' / 'attempts', target / 'post' / 'attempts', counsel)
+    archive = source / 'post' / 'retired' / 'watch-markers'
+    if archive.exists():
+        if archive.is_symlink() or not archive.is_dir():
+            raise SystemExit(f'replay refuses a non-directory at {archive.name}')
+        _copy_markers(archive, target / 'post' / 'retired' / 'watch-markers', counsel)
+    for name in ('watch-evidence', 'watch-offers'):
         if (source / 'post' / name).exists():
             _copy_tree(source / 'post' / name, target / 'post' / name)
     for seat in sorted(os.listdir(source / 'seats')):
