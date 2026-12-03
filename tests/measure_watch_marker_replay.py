@@ -12,6 +12,14 @@ the pinned record of each seat whose launch is Claude's, and each record a bindi
 record pins and launch history are rewritten from the source's path to the copy's, so the reader joins exactly as it
 does at the source; nothing else in the copy changes before the sweep.
 
+The counsel's work is never copied. Every seat that the ship file, or its retired-seats file, declares in the counsel
+role, whatever its name, is left out whole: its seat folder (home, watch generation, retirement warning), its trusted
+folder (saved launch, record pin, launch history, watch bindings) and its watch markers. No record of another seat
+is copied either when its path, or the real path behind it, lies under a counsel seat's folder, so a pin, a binding
+or a link that leads there copies nothing; another seat's record pin or launch history that names a path there is not
+copied either, so no copied file names one. A ship file that cannot be read stops the replay before anything is copied.
+Sign-ins and key files are never copied: the copy holds only the files named above.
+
 Readings, for each copied Claude record, through the reader's own code, each read afresh: claude.state's stopped-watch
 outcome (queue error, pending tools, consumed tools) and, for every binding of the record, claude_watch._no_offer, the
 absence ruling that reads the unoffered marker and asks for the offered name. They are taken twice before the sweep
@@ -29,6 +37,7 @@ from pathlib import Path
 import shutil
 import sys
 import time
+import tomllib
 from types import SimpleNamespace
 
 
@@ -43,20 +52,90 @@ def _copy_tree(source, destination):
     shutil.copytree(source, destination, symlinks=True)
 
 
-def copy(source: Path, target: Path):
-    """The copy, and the Claude records in it."""
+COUNSEL = 'counsel'
+DECLARATIONS = ('ship.toml', 'retired-seats.toml')
+
+
+def counsel_seats(ship_folder: Path) -> frozenset[str]:
+    """Every seat declared in the counsel role, by its role and never its name. A seat with no role is its own
+    name's role, as the ship file reads it. The ship file must be readable; a retired-seats file is read if present."""
+    found = set()
+    for name in DECLARATIONS:
+        path = ship_folder / name
+        if name != DECLARATIONS[0] and not path.exists():
+            continue
+        try:
+            seats = tomllib.loads(path.read_text()).get('seats', {})
+        except (OSError, ValueError) as error:
+            raise SystemExit(f'replay refuses: {name} cannot be read ({type(error).__name__}), so the counsel '
+                             'cannot be left out; nothing was copied')
+        if not isinstance(seats, dict):
+            raise SystemExit(f'replay refuses: {name} has no seats table; nothing was copied')
+        for seat, table in seats.items():
+            role = table.get('role', seat) if isinstance(table, dict) else None
+            if role is None or not isinstance(role, str):
+                raise SystemExit(f'replay refuses: a seat of {name} has no readable role; nothing was copied')
+            if role == COUNSEL:
+                found.add(seat)
+    return frozenset(found)
+
+
+def _counsel_folders(source: Path, counsel) -> tuple[Path, ...]:
+    folders = []
+    for seat in counsel:
+        for folder in (source / 'seats' / seat, source / 'trusted' / seat):
+            folders.append(folder)
+            if folder.exists():
+                folders.append(folder.resolve())
+    return tuple(folders)
+
+
+def _under(path: Path, folders) -> bool:
+    """Whether a path, as written or by the real path behind it, lies in one of the folders."""
+    candidates = [path]
+    try:
+        candidates.append(path.resolve())
+    except OSError:
+        return True
+    return any(folder == p or folder in p.parents for p in candidates for folder in folders)
+
+
+def _names(path: Path, folders) -> bool:
+    """Whether a trusted file names a path in one of the folders. One that cannot be read counts as naming one."""
+    try:
+        text = path.read_text()
+    except (OSError, ValueError):
+        return True
+    return any(str(folder) + '/' in text for folder in folders)
+
+
+def _marker_seat(path: Path):
+    """The seat a marker's bytes name, or None when they cannot be read as a marker."""
+    try:
+        with open(path, 'rb') as handle:
+            value = json.loads(handle.read(4097))
+    except (OSError, ValueError):
+        return None
+    return value.get('seat') if isinstance(value, dict) else None
+
+
+def copy(source: Path, target: Path, counsel=frozenset()):
+    """The copy, and the Claude records in it. Nothing of a seat in ``counsel`` is copied."""
     from quarterdeck import trusted_files
     if target.exists() and any(target.iterdir()):
         raise SystemExit('the copy folder must be new or empty')
+    private = _counsel_folders(source, counsel)
     attempts = source / 'post' / 'attempts'
     for entry in os.scandir(attempts):
-        if entry.name.startswith('.watch-'):
+        if entry.name.startswith('.watch-') and _marker_seat(Path(entry.path)) not in counsel:
             _copy_file(Path(entry.path), target / 'post' / 'attempts' / entry.name)
     (target / 'post' / 'attempts').mkdir(parents=True, exist_ok=True)
     for name in ('watch-evidence', 'watch-offers', 'retired/watch-markers'):
         if (source / 'post' / name).exists():
             _copy_tree(source / 'post' / name, target / 'post' / name)
     for seat in sorted(os.listdir(source / 'seats')):
+        if seat in counsel:
+            continue
         for name in ('watch-generation', 'watch-retirement.json'):
             path = source / 'seats' / seat / name
             if path.is_file() and not path.is_symlink():
@@ -64,11 +143,11 @@ def copy(source: Path, target: Path):
     records = set()
     for seat in sorted(os.listdir(source / 'trusted')):
         folder = source / 'trusted' / seat
-        if folder.is_symlink() or not folder.is_dir():
+        if seat in counsel or folder.is_symlink() or not folder.is_dir():
             continue
         claude = False
         for name in (trusted_files.LAUNCH, trusted_files.RECORD, trusted_files.LAUNCHES):
-            if (folder / name).is_file():
+            if (folder / name).is_file() and not _names(folder / name, private):
                 _copy_file(folder / name, target / 'trusted' / seat / name)
         try:
             claude = json.loads((folder / trusted_files.LAUNCH).read_text()).get('harness') == 'claude'
@@ -78,7 +157,7 @@ def copy(source: Path, target: Path):
             _copy_tree(folder / 'watch-bindings', target / 'trusted' / seat / 'watch-bindings')
         home = source / 'seats' / seat / 'home'
         wanted = set()
-        if claude and (folder / trusted_files.RECORD).is_file():
+        if claude and (target / 'trusted' / seat / trusted_files.RECORD).is_file():
             wanted.add(Path((folder / trusted_files.RECORD).read_text().strip()))
         if (folder / 'watch-bindings').is_dir() and home.is_dir():
             stems = set(os.listdir(folder / 'watch-bindings'))
@@ -86,12 +165,14 @@ def copy(source: Path, target: Path):
                 if path.stem in stems:
                     wanted.add(path)
         for path in wanted:
-            if not path.is_file() or source not in path.parents:
+            if source not in path.parents or _under(path, private) or not path.is_file():
                 continue
             relative = path.relative_to(source)
+            if target / relative in records:
+                continue  # already copied for another seat that pins or binds the same record
             _copy_file(path, target / relative)
             sibling = path.with_suffix('')
-            if sibling.is_dir() and not sibling.is_symlink():
+            if sibling.is_dir() and not sibling.is_symlink() and not _under(sibling, private):
                 _copy_tree(sibling, target / relative.with_suffix(''))
             records.add(target / relative)
         for name in (trusted_files.RECORD, trusted_files.LAUNCHES):
@@ -143,7 +224,8 @@ def main():
     from quarterdeck import post, watch_marker_retirement as sweep
     started = time.monotonic()
     target.mkdir(parents=True, exist_ok=True)
-    records = copy(source, target)
+    counsel = counsel_seats(source.parent)
+    records = copy(source, target, counsel)
     copied = time.monotonic()
     first = {str(r.relative_to(target)): readings(r) for r in records}
     second = {str(r.relative_to(target)): readings(r) for r in records}
@@ -175,7 +257,7 @@ def main():
     for decision in plan.values():
         decisions[decision] = decisions.get(decision, 0) + 1
     evidence = dict(
-        format=1, records=len(records), markers=len(plan), planned_decisions=decisions,
+        format=1, counsel_seats_left_out=len(counsel), records=len(records), markers=len(plan), planned_decisions=decisions,
         moved=moved, passes=len(passes), final_held=held,
         pass_figures=[dict(moved=r['moved'], examined=r['examined'], paused=r['paused'], seconds=r['seconds'])
                       for r in passes],
@@ -192,7 +274,7 @@ def main():
     options.evidence.write_text(json.dumps(evidence, indent=2, sort_keys=True, default=repr) + '\n')
     ok = (evidence['readings_stable_before'] and evidence['readings_equal_after'] and evidence['archived'] == moved
           and bytes_equal and evidence['archived_generations_equal_plan'])
-    print(json.dumps({key: evidence[key] for key in ('records', 'markers', 'planned_decisions', 'moved', 'passes',
+    print(json.dumps({key: evidence[key] for key in ('counsel_seats_left_out', 'records', 'markers', 'planned_decisions', 'moved', 'passes',
                                                      'archived', 'archived_bytes_equal_source', 'markers_left',
                                                      'archived_generations_equal_plan',
                                                      'readings_stable_before', 'readings_equal_after',
