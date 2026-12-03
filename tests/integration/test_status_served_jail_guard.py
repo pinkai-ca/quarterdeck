@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from quarterdeck import presentation, sandbox, servicectl, ship as shipmod, status_snapshot
+from quarterdeck import watch, presentation, sandbox, servicectl, ship as shipmod, status_snapshot
 
 from .test_jail_runtime_claude_gates import jailed_qd, namespaces_allowed
 
@@ -93,6 +93,7 @@ def test_a_jail_cannot_plant_a_reading_where_status_would_serve_it(drydock: Path
     value = {key: item for key, item in shape.items() if key != 'reading'}
     value['service'] = 'ok'
     value['facts']['service'] = 'ok'
+    value['facts']['accounting'] = watch.accounting_reading(ship.runtime, 'ok')  # agrees with the evidence on file
     value['marker'] = MARKER
     assert status_snapshot._complete(value), 'the planted reading is complete: only the service checks can refuse it'
     beat = servicectl.heartbeat_path(ship.runtime)
@@ -129,6 +130,7 @@ def test_a_jail_cannot_plant_a_reading_where_status_would_serve_it(drydock: Path
     held = servicectl.acquire_lock(ship.runtime)
     try:
         beat.write_text(f'{os.getpid()} {datetime.now(timezone.utc).isoformat()}\n')
+        servicectl.write_pass(ship.runtime, 'pass')  # its main loop seen too: the service reads ok
         data = json.loads(forged.read_text())
         data.update(wall=time.time_ns(), monotonic=time.monotonic_ns())
         served.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -237,7 +237,7 @@ def test_usage_rollbacks_leave_fresh_record_accounting_unchecked(tmp_path, monke
         with servicectl.acquire_lock(svc.runtime):
             svc.first_beat()
             svc.publish_accounting_health(force=True)
-            assert accounting_health.reading(svc.runtime) == accounting_health.UNKNOWN
+            assert accounting_health.reading(svc.runtime) == accounting_health.PENDING  # checked never, failed never
 
             for _ in range(rollbacks):
                 with held_reader(svc), pytest.raises(UsageCommitRolledBack):
