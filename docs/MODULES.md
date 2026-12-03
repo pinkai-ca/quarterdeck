@@ -99,7 +99,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `pi_responses.ts` | Pi's packaged launch hook that caps OpenAI Responses requests for the selected endpoint pool |
 | `resume_target.py` | launch-only conversation identity from an already joined record, including bounded identity reads of oversized records |
 | `session_markers.py` | what each program sets on every command it runs, measured names only: the markers of the program, its home variables and its process marker, for `post_sender.py`; in no reader's stamp set |
-| `setup_programs.py` | the ordered roster for guided setup and labels drawn from registered adapters |
+| `setup_programs.py` | the six programs that guided setup offers, in order, with their display names taken from the program adapters |
 | `simulator.py` | the fake program the drill runs |
 | `sqlite_snapshot.py` | a SQLite record read from a snapshot of its bytes and its log, shared by the Antigravity and OpenCode readers |
 | `synthetic_control.py` | the rendezvous a test holds the fake program at |
