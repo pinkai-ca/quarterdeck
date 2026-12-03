@@ -288,6 +288,17 @@ To stop using it, set `post_index = false` and stop `qd post-index` with Ctrl-C.
 
 A fresh start gives an agent a new conversation. The agent receives its brief and an index of its open messages, one line for each message, by thread. The index includes messages it still has to answer and messages it sent that still wait for an answer. Before acting on a message, run `qd thread <id>` and follow each `qd > next` command until the last part. In a shell outside a seat, `qd thread <id>` still prints the whole thread at once. Use `qd thread <id> --whole` for one complete text result inside a seat. `qd --json thread <id>` keeps the complete structured reading. A handoff is a note the agent addresses to itself before a fresh start. The newest open handoff comes in full ahead of the index. Earlier open handoffs are listed in the index and can still be read and reported on by message ID.
 
+For an ordinary manual fresh start, the agent posts its handoff from its own
+seat and leaves the order open.
+
+```sh
+qd post order --handoff --to "$QD_SEAT" --body-file handoff.md
+```
+
+The handoff stays in the post for the fresh start. The agent follows the
+request's own instructions when the ship asks for a handoff on a specific
+order.
+
 `stalled_turn`, under `[ship]` in `ship.toml`, is how many seconds the open turn of a seat in a person's session may go without a new step, with its inbox watch off, before the status line names the seat and the systems seats are told once. It defaults to 900 (fifteen minutes, past the longest measured model response and the shell's 600-second bound) and accepts numbers from 300 through 86400 inclusive. The line is a fact for judgment only; nothing restarts or types because of it.
 
 `carry_bytes`, under `[ship]` in `ship.toml`, bounds the first message and each index page after a restart or a fresh start. Index pages also fit the tool output limit. When the first message names an index file, read it and follow its page paths in order. A handoff too long for the first message is handed over as a file that the agent reads first.

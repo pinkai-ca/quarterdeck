@@ -2,15 +2,17 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import fleet_post, fresh_handoff, hand_door, human_wake, post, post_threads, watch_broker
+from quarterdeck import cli, fleet_post, fresh_handoff, hand_door, human_wake, post, post_threads, watch_broker
 from quarterdeck import ship as shipmod
 from quarterdeck.seat import Seat
 from quarterdeck.service import Service
@@ -23,6 +25,7 @@ from .test_refresh_handoff_held import opening, ship, up  # noqa: F401  (ship is
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 BASE = 'bbaec0a96b6c715649df6130b27ea3b8c975b45c'
+SUPPORTED_READER = '130409b434a5ace6a21c6c401afeccdf3dd0a76b'
 
 
 def marked(store, name, body='Synthetic handoff.\nExact second line with café.', **fields):
@@ -39,11 +42,35 @@ def file_marked(ship, store, message):
     return original
 
 
-def test_filing_preserves_bytes_readable_with_the_pre_support_decoder(ship, tmp_path):
+def post_args(ship, *args):
+    return ['--ship', str(ship.folder), 'post', *args]
+
+
+def test_filing_preserves_bytes_readable_with_the_pre_support_decoder(ship, tmp_path, monkeypatch, capsys):
     store = post.Store(ship.runtime)
     request = store.new('order', 'operator', 'worker-1', 'Synthetic task')
-    handoff = marked(store, 'worker-1', re=request.id, subject='Conversation handoff')
-    original = file_marked(ship, store, handoff)
+    monkeypatch.setenv('QD_SEAT', 'worker-1')
+    body = 'Synthetic handoff.\nExact second line with café.'
+    source = tmp_path / 'handoff.md'
+    source.write_text(body, encoding='utf-8')
+    assert cli.main(post_args(ship, 'order', '--to', 'worker-1', '--handoff', '--re', request.short,
+                              '--subject', 'Conversation handoff', '--body-file', str(source))) == 0
+    drop, = post.drop_dir(ship.runtime, 'worker-1').glob('*.json')
+    original = drop.read_bytes()
+    assert not post.file_drops(store, ship)
+    assert not drop.exists()
+    handoff = store.get(drop.stem)
+    assert post.marked_handoff(ship.runtime, handoff)
+    assert handoff.body == body and handoff.re == request.id
+    assert (store.dir / drop.name).read_bytes() == original
+    receipt = capsys.readouterr().out
+    assert receipt.startswith(f'Posted {handoff.short} to worker-1. Nothing more to do: the ship files it.')
+    assert 'conversation handoff · held for a fresh start' in receipt
+    assert body in post_threads.render(post_threads.whole(store, request.id, 'worker-1'))
+    assert store.is_open(handoff)
+    assert cli.main(post_args(ship, 'report', '--to', post.SHIP, '--re', handoff.short, 'Synthetic done')) == 0
+    assert not post.file_drops(store, ship)
+    assert not store.is_open(handoff)
     decoder = tmp_path / 'post_message.py'
     decoder.write_bytes(subprocess.check_output(['git', 'show', f'{BASE}:src/quarterdeck/post_message.py'],
                                                 cwd=Path(__file__).parents[2]))
@@ -64,6 +91,117 @@ assert message.to_json().encode('utf-8') == raw
                     handoff.at.isoformat(), handoff.subject, handoff.speed], cwd=tmp_path, input=original, check=True)
     with pytest.raises(ShipError, match='no speed'):
         store.prepare('order', 'worker-1', 'worker-1', 'Synthetic task', speed='fresh')
+
+
+
+def test_writer_filing_and_carriage_use_the_supported_rollback_reader(ship, tmp_path, monkeypatch):
+    monkeypatch.setenv('QD_SEAT', 'worker-1')
+    assert cli.main(post_args(ship, 'order', '--handoff', '--to', 'worker-1', 'Marked synthetic note.')) == 0
+    assert cli.main(post_args(ship, 'order', '--to', 'worker-1', 'Ordinary synthetic self-order.')) == 0
+    rollback = tmp_path / 'rollback'
+    archive = subprocess.check_output(['git', 'archive', SUPPORTED_READER, 'src/quarterdeck'],
+                                      cwd=Path(__file__).parents[2])
+    with tarfile.open(fileobj=io.BytesIO(archive)) as saved:
+        saved.extractall(rollback, filter='data')
+    proof = """
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from quarterdeck import post, ship as shipmod
+from quarterdeck.seat import Seat
+
+ship = shipmod.load(Path(sys.argv[2]))
+name = 'worker-1'
+store = post.Store(ship.runtime)
+drops = {path.name: path.read_bytes() for path in post.drop_dir(ship.runtime, name).glob('*.json')}
+assert len(drops) == 2 and not post.file_drops(store, ship)
+for filename, original in drops.items():
+    assert (store.dir / filename).read_bytes() == original
+
+marked, = [m for m in store.all() if post.marked_handoff(ship.runtime, m)]
+ordinary, = [m for m in store.all() if m.speed is None]
+attempts = post.Attempts(ship.runtime)
+assert attempts.undelivered(store, name) == [ordinary]
+assert set(attempts.undelivered(store, name, for_launch=True)) == {ordinary, marked}
+text, opened = post.wait(ship.runtime, name)
+assert ordinary.body in text and marked.body not in text
+assert [attempt.message for attempt in opened] == [ordinary.id]
+seat = Seat(ship, ship.seat(name), None)
+fresh, _ = seat.first_message()
+resumed, _ = seat.first_message(resume_id='synthetic')
+assert fresh.count(marked.body) == 1 and ordinary.body not in fresh
+assert marked.id in resumed and marked.body not in resumed
+"""
+    subprocess.run([sys.executable, '-IB', '-c', proof, str(rollback / 'src'), str(ship.folder)],
+                   cwd=tmp_path, check=True)
+
+
+@pytest.mark.parametrize('speed', ['--now', '--interrupt'])
+def test_writer_rejects_a_second_speed(ship, monkeypatch, capsys, speed):
+    monkeypatch.setenv('QD_SEAT', 'worker-1')
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(post_args(ship, 'order', '--handoff', speed, '--to', 'worker-1', 'Synthetic note'))
+    assert stopped.value.code == 2
+    assert 'not allowed with argument --handoff' in capsys.readouterr().err
+    assert not list(post.drop_dir(ship.runtime, 'worker-1').glob('*.json'))
+
+
+@pytest.mark.parametrize('kind', ['question', 'answer', 'report', 'ack', 'resend'])
+def test_writer_rejects_other_post_kinds(ship, monkeypatch, capsys, kind):
+    monkeypatch.setenv('QD_SEAT', 'worker-1')
+    assert cli.main(post_args(ship, kind, '--handoff', '--to', 'worker-1', 'Synthetic note')) == 2
+    assert '--handoff requires post order' in capsys.readouterr().err
+    assert not list(post.drop_dir(ship.runtime, 'worker-1').glob('*.json'))
+
+
+@pytest.mark.parametrize('sender', [None, 'undeclared', 'worker-1'])
+def test_writer_requires_a_declared_non_hand_sender(ship, monkeypatch, capsys, sender):
+    if sender is not None:
+        monkeypatch.setenv('QD_SEAT', sender)
+    if sender == 'worker-1':
+        ship.file.write_text(ship.file.read_text().replace('role = "worker"', 'role = "hand"', 1))
+    flags = () if sender is not None else ('--from', 'worker-1')
+    assert cli.main(post_args(ship, 'order', '--handoff', '--to', 'worker-1', *flags, 'Synthetic note')) == 2
+    assert '--handoff requires a declared non-hand seat' in capsys.readouterr().err
+    assert not list(post.drop_dir(ship.runtime, 'worker-1').glob('*.json'))
+
+
+@pytest.mark.parametrize('target', ['desk', 'operator', 'ship', 'workers'])
+def test_writer_requires_a_local_self_recipient(ship, monkeypatch, capsys, target):
+    if target == 'workers':
+        with ship.file.open('a') as declaration:
+            declaration.write('\n[groups.workers]\nmembers = ["worker-1"]\nlead = "captain"\n')
+    monkeypatch.setenv('QD_SEAT', 'worker-1')
+    assert cli.main(post_args(ship, 'order', '--handoff', '--to', target, 'Synthetic note')) == 2
+    assert '--handoff requires a local order addressed to the posting seat' in capsys.readouterr().err
+    assert not list(post.drop_dir(ship.runtime, 'worker-1').glob('*.json'))
+
+
+def test_writer_keeps_a_marked_post_on_the_callers_ship(ship, monkeypatch, capsys):
+    def generated_peer(name):
+        folder = ship.folder.with_name(name)
+        folder.mkdir()
+        (folder / 'ship.toml').write_text(ship.file.read_text().replace('name = "drydock"', f'name = "{name}"', 1))
+        return shipmod.load(folder)
+
+    source, peer = generated_peer('alpha'), generated_peer('peer')
+    monkeypatch.setenv('QD_SEAT', 'worker-1')
+    monkeypatch.setenv('QD_SHIP', str(source.folder))
+    cmd = ('order', '--handoff', '--to')
+    assert cli.main(post_args(source, *cmd, 'worker-1@peer', 'Synthetic note')) == 2
+    assert 'requires a local order addressed to the posting seat' in capsys.readouterr().err
+    assert cli.main(post_args(peer, *cmd, 'worker-1', 'Synthetic note')) == 2
+    assert 'must be posted on the seat' in capsys.readouterr().err
+    assert not list(post.drop_dir(source.runtime, 'worker-1').glob('*.json'))
+    assert not list(post.drop_dir(peer.runtime, 'worker-1').glob('*.json'))
+
+    assert cli.main(post_args(source, *cmd, 'worker-1@alpha', 'Synthetic local note')) == 0
+    store = post.Store(source.runtime)
+    assert not post.file_drops(store, source)
+    handoff, = store.all()
+    assert post.marked_handoff(source.runtime, handoff)
+    assert handoff.to == handoff.sender == 'worker-1'
 
 
 @pytest.mark.parametrize('kind, target', [('order', 'desk'), ('question', 'worker-1'), ('order', 'worker-1@another')])

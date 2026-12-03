@@ -151,6 +151,9 @@ def seat_section(ship: Ship, seat: SeatSpec, human_session: bool) -> str:
         f"Say you have started one with `{qd} post ack --re <id>`; an ack claims, it never closes.",
         f"- To give an order, ask or answer: `{qd} post order --to <seat> \"...\"`, `{qd} post question --to <seat> \"...\"`, "
         f"`{qd} post answer --re <id> \"...\"`. Long bodies may come from a file: `{qd} post order --to <seat> --body-file notes.md`.",
+        f"- For a manual fresh start, leave your handoff open with "
+        f"`{qd} post order --handoff --to {seat.name} --body-file handoff.md`. "
+        "If the ship asks for a handoff on a specific order, follow that order's instructions.",
         f"- Read a seat with `{qd} watch <seat>`, the ship with `{qd} status`; your own brief is `{qd} brief " + seat.name + "`.",
         "- A message that reaches you twice with the same id is one message: read it once and act on it once.",
     ]

@@ -429,6 +429,8 @@ def build_parser() -> argparse.ArgumentParser:
     speed = p.add_mutually_exclusive_group()
     speed.add_argument("--now", action="store_const", const="now", dest="speed", help="deliver mid-turn, read at the next step")
     speed.add_argument("--interrupt", action="store_const", const="interrupt", dest="speed", help="interrupt the turn, then deliver")
+    speed.add_argument("--handoff", action="store_const", const=post.HANDOFF_SPEED, dest="speed",
+                       help="file an order to yourself for an ordinary fresh start")
     verb("post-index", cmd_post_index, "keep the optional post index running, in the foreground")
     p = verb("thread", cmd_thread, "print a thread in order, as far as this seat sent or received it")
     p.add_argument("message", help="a full or short message id")
@@ -1565,6 +1567,17 @@ def cmd_post_index(args: argparse.Namespace) -> None:
 
 def cmd_post(args: argparse.Namespace) -> str:
     ship = load_ship(args)
+    handoff = args.speed == post.HANDOFF_SPEED
+    seat_here = os.environ.get("QD_SEAT")
+    if handoff:
+        if args.kind != 'order':
+            raise ShipError('--handoff requires post order')
+        spec = ship.seats.get(seat_here)
+        if spec is None or spec.role == 'hand':
+            raise ShipError('--handoff requires a declared non-hand seat posting as itself')
+        home_ship = os.environ.get('QD_SHIP')
+        if home_ship and Path(home_ship).expanduser().resolve() != ship.folder:
+            raise ShipError("--handoff must be posted on the seat's own ship")
     shipmod.fence(ship)  # the first file written into a runtime finds the fence already there
     store = post.Store(ship.runtime)
     if args.to in ship.groups and args.kind != 'order':
@@ -1574,7 +1587,6 @@ def cmd_post(args: argparse.Namespace) -> str:
             raise ShipError("resend takes one message id")
         return service.request(ship.runtime, "resend", message=store.get(args.body[0]).id)
     body = read_body(args, preserve=args.to in ship.groups)
-    seat_here = os.environ.get("QD_SEAT")
     if seat_here and args.sender and args.sender != seat_here:
         raise ShipError(f"this shell is seat {seat_here}, which posts as itself; --from names a sender only from a shell that is no seat")
     if not seat_here:
@@ -1599,13 +1611,18 @@ def cmd_post(args: argparse.Namespace) -> str:
         to = post_target(ship, to, explain=office_seat)
         remote = '@' in to
         group = not remote and to in ship.groups
+        if handoff and (remote or group or to != seat_here):
+            raise ShipError('--handoff requires a local order addressed to the posting seat')
         if group and args.kind != 'order':
             raise ShipError(f'group {to}: {args.kind} is unsupported; groups accept orders only for now')
         if lookup and reference is None and not group:
             reference = lookup(store, args.re)
         message = (None if group else
                    store.prepare(args.kind, sender, to, body, re=reference or args.re, subject=args.subject,
-                                 due=args.due, speed=args.speed))
+                                 due=args.due, speed=None if handoff else args.speed))
+        if handoff:
+            # Reserve a normal order and id. The service files the marked drop under its existing checks.
+            message = replace(message, speed=post.HANDOFF_SPEED)
     if remote:
         if found := post.already_posted(store, message, seat=sender):
             return not_posted_again(found)
@@ -1624,6 +1641,8 @@ def cmd_post(args: argparse.Namespace) -> str:
     post.write_drop(ship.runtime, message)  # law: can-post
     if message.kind == "ack":
         return posted(message, to, f"claims {post.short_of(message.re) if message.re else 'nothing'} for the ledger; an ack wakes nobody")
+    if handoff:
+        return posted(message, to, "conversation handoff · held for a fresh start")
     return posted(message, to, delivery_note(ship, to))
 
 
@@ -1633,7 +1652,7 @@ def posted(message: post.Message, to: str, note: str) -> str:
     The same words in and out of a jail, for every kind: a small model reading the answer must not
     take it for a failure and post again.
     """
-    how = "files it" if message.kind == "ack" else "delivers it"
+    how = "files it" if message.kind == "ack" or message.speed == post.HANDOFF_SPEED else "delivers it"
     return (f"Posted {message.short} to {to}. Nothing more to do: the ship {how}. "
             f"Details: {message.id} · filed by the service · {note}")
 
