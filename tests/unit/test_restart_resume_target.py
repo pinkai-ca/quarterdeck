@@ -7,7 +7,7 @@ import hashlib
 import json
 from threading import Event
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -254,6 +254,35 @@ def on_the_open_program(r):
     r.svc.failover()
     assert r.seat.pool.name == 'second' and r.seat.harness.name == 'claude'
     usage(r.svc, 'second', 1.0)
+
+
+def test_walled_restart_resumes_an_oversized_bound_claude_record(running, monkeypatch):
+    r = running
+    seat = r.seat
+    on_the_open_program(r)
+    fresh, = r.launches
+    identity = fresh[fresh.index('--session-id') + 1]
+    record = seat.record()
+    assert record == r.created[0].path and record.stem == identity
+    assert seat.harness.session_id(record) == identity
+    scratch_path = seat.folder / scratch.ROOT / UUID(identity).hex
+    assert r.scratch_paths == [str(scratch_path)] and scratch_path.is_dir()
+
+    # Keep the joined native filename and remove any session ID from the file contents.
+    record.write_text('{"type":"file-history-snapshot"}\n')
+    cross_read_bound(record, 'claude', monkeypatch)
+    with pytest.raises(record_file.PastBound):
+        seat.harness.session_id(record)
+    assert resume_target.identify(seat.harness, record) == identity
+    assert quota.current_walled(seat, r.svc.ledger)
+
+    proof = seat.restart()
+    assert 'relaunched on third' in proof and 'resumed ' in proof
+    assert seat.pool.name == 'third' and seat.launched().resume == identity
+    _, resumed = r.launches
+    assert resumed[resumed.index('--resume') + 1] == identity and '--session-id' not in resumed
+    assert seat.record() == record
+    assert r.scratch_paths == [str(scratch_path)] * 2 and scratch_path.is_dir()
 
 
 def damage_record(seat, case):
