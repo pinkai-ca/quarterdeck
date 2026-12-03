@@ -518,6 +518,8 @@ def compactions(record: Path):
             self.history, self.seen, self.native_turn = History(), {}, None
             self.metadata_session = None
             self.version = None
+            self.bridge = None  # the leading Remote Control status row's id, where the conversation began with one
+            self.bridge_session = None
 
         def work(self, row, *, turn=False):
             self.history.work(row, turn=turn)
@@ -557,7 +559,14 @@ def compactions(record: Path):
                     if parent is not None and parent not in self.seen:
                         raise ValueError('missing native parent history')
                     if self.history.conversation is None:
-                        if kind != 'user' or prompt_text(row) is None or 'parentUuid' not in row or row['parentUuid'] is not None:
+                        if self.bridge is None and kind == 'system' and bridge_status(row, None):
+                            # 2.1.331 with Remote Control on can write its bridge status before the first prompt, with
+                            # no parent; the prompt is then parented to it. Bookkeeping: one, leading, measured.
+                            self.bridge, self.bridge_session, self.seen[key] = key, row['sessionId'], None
+                            continue
+                        if (kind != 'user' or prompt_text(row) is None or 'parentUuid' not in row
+                                or row['parentUuid'] != self.bridge
+                                or self.bridge is not None and row.get('sessionId') != self.bridge_session):
                             raise ValueError('native origin missing')
                         self.history.conversation = row['sessionId']
                         self.history.origin = when(row.get('timestamp'))
