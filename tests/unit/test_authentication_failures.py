@@ -216,9 +216,7 @@ def test_failed_turn_after_attempt_names_failed_cure_and_alarms_systems_once(tmp
     alarm.store = SimpleNamespace(new=Mock())
     alarm.needs_human(seat)
     alarm.needs_human(seat)
-    alarm.store.new.assert_any_call('report', 'ship', systems.name, f'{seat.name} obstructed, {expected}')
-    alarm.store.new.assert_any_call('report', 'ship', desk.name, f'{seat.name} obstructed, {expected}')
-    assert alarm.store.new.call_count == 2
+    alarm.store.new.assert_called_once_with('report', 'ship', systems.name, f'{seat.name} obstructed, {expected}')
 
 
 @pytest.mark.parametrize('seconds', [60, 899, 900])

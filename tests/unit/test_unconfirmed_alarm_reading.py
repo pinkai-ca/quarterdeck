@@ -19,6 +19,7 @@ OLD = unconfirmed_alert.PREFIX + '; synthetic old submission (worker)'
 OTHER = unconfirmed_alert.PREFIX + '; synthetic other submission (worker)'
 UNKNOWN = 'pending delivery journal unreadable; never resent (worker)'
 MENDABLE = 'synthetic mendable obstruction'
+UNCERTAIN = 'paste/submit outcome uncertain; synthetic pending delivery'
 
 
 @pytest.fixture
@@ -62,18 +63,17 @@ def alarm(tmp_path, monkeypatch):
 
 def notice(alarm):
     alarm.actor.needs_human(alarm.seat)
-    marker = MENDABLE if getattr(alarm, 'mendable', False) else unconfirmed_alert.PREFIX
+    marker = getattr(alarm, 'door_marker', unconfirmed_alert.PREFIX)
     return [message for message in alarm.actor.store.all() if marker in message.body and message.sender == post.SHIP]
 
 
-def mendable(alarm):
-    alarm.mendable = True
-    alarm.door = MENDABLE
+def mendable(alarm, reason=MENDABLE):
+    alarm.door_marker = alarm.door = reason
     alarm.detached = []
 
 
 def reading_state(alarm):
-    channel = 'human' if getattr(alarm, 'mendable', False) else 'detached'
+    channel = 'human' if hasattr(alarm, 'door_marker') else 'detached'
     return alarms.load(alarm.ship.runtime, 'worker', channel)
 
 
@@ -146,7 +146,7 @@ def test_initial_door_obstruction_keeps_existing_alarm_ownership(alarm, monkeypa
     monkeypatch.setattr(service.pending_delivery, 'detached', lambda seat: pytest.fail(
         'the existing door alarm must not read detached journals'))
     assert notice(alarm) == []
-    assert {message.to for message in alarm.actor.store.all()} == {'systems', 'desk'}
+    assert {message.to for message in alarm.actor.store.all()} == {'systems'}
     assert not unconfirmed_alert.path(alarm.ship.runtime, 'worker').exists()
 
 
@@ -325,8 +325,9 @@ def reply(alarm, sender='systems', kind='ack', parent=None):
     return alarm.actor.store.new(kind, sender, post.SHIP, 'synthetic alarm reply', re=parent or root.id)
 
 
-def test_untaken_alarm_escalates_at_ten_minutes_once_across_restart(alarm):
-    mendable(alarm)
+@pytest.mark.parametrize('reason', [MENDABLE, UNCERTAIN])
+def test_untaken_alarm_escalates_at_ten_minutes_once_across_restart(alarm, reason):
+    mendable(alarm, reason)
     assert [message.to for message in notice(alarm)] == ['systems']
     first_at = reading_state(alarm)['first_at']
     alarm.when += timedelta(seconds=599)
@@ -339,8 +340,9 @@ def test_untaken_alarm_escalates_at_ten_minutes_once_across_restart(alarm):
     assert reading_state(alarm)['first_at'] == first_at
 
 
-def test_systems_ack_takes_alarm_without_closing_a_human_order(alarm):
-    mendable(alarm)
+@pytest.mark.parametrize('reason', [MENDABLE, UNCERTAIN])
+def test_systems_ack_takes_alarm_without_closing_a_human_order(alarm, reason):
+    mendable(alarm, reason)
     order = alarm.actor.store.new('order', 'captain', 'worker', 'synthetic open work')
     notice(alarm)
     acknowledgment = reply(alarm)
@@ -394,7 +396,7 @@ def test_clear_before_deadline_never_escalates_and_next_reading_gets_new_clock(a
 
 
 def test_no_systems_routes_desk_immediately_even_after_taking(alarm):
-    mendable(alarm)
+    mendable(alarm, UNCERTAIN)
     notice(alarm)
     reply(alarm)
     notice(alarm)
@@ -405,11 +407,53 @@ def test_no_systems_routes_desk_immediately_even_after_taking(alarm):
 
 
 def test_human_owned_alarm_goes_to_desk_immediately(alarm):
+    mendable(alarm, UNCERTAIN)
     alarm.seat.session.human = True
     assert {message.to for message in notice(alarm)} == {'systems', 'desk'}
     alarm.when += timedelta(minutes=30)
     alarm.actor = alarm.restart()
     assert len(notice(alarm)) == 2
+
+
+@pytest.mark.parametrize('disposition', ['untaken', 'taken', 'fallback', 'filed'])
+def test_restart_applies_current_crew_door_timing_to_a_saved_desk_report(alarm, monkeypatch, disposition):
+    mendable(alarm, UNCERTAIN)
+    publish = compaction_alert.publish
+
+    def interrupted(runtime, intent):
+        if post.Message.from_json(intent).to != 'desk':
+            return publish(runtime, intent)
+        if disposition == 'filed':
+            publish(runtime, intent)
+        raise OSError('synthetic initial notification interruption')
+
+    with monkeypatch.context() as interruption:
+        interruption.setattr(compaction_alert, 'publish', interrupted)
+        with pytest.raises(OSError, match='synthetic initial notification interruption'):
+            alarms.notify(alarm.actor, 'worker', False, UNCERTAIN, f'worker obstructed, {UNCERTAIN}',
+                          initial=['systems', 'desk'], desk_now=True)
+    saved = reading_state(alarm)
+    reports = [post.Message.from_json(intent) for intent in saved['reports']]
+    desk = next(message for message in reports if message.to == 'desk')
+    assert desk.id not in saved['published'] and not saved['escalations']
+    report_path = alarm.actor.store.dir / f'{desk.id}.json'
+    before = report_path.read_bytes() if disposition == 'filed' else None
+    alarm.actor = alarm.restart()
+    alarm.when += timedelta(seconds=599)
+    if disposition == 'taken':
+        reply(alarm)
+    if disposition == 'fallback':
+        alarm.up.clear()
+    assert [m.id for m in notice(alarm) if m.to == 'desk'] == (
+        [desk.id] if disposition in ('fallback', 'filed') else [])
+    if before is not None:
+        assert report_path.read_bytes() == before
+    alarm.when += timedelta(seconds=1)
+    expected = [] if disposition == 'taken' else [desk.id]
+    assert [m.id for m in notice(alarm) if m.to == 'desk'] == expected
+    alarm.actor = alarm.restart()
+    assert [m.id for m in notice(alarm) if m.to == 'desk'] == expected
+    assert reading_state(alarm)['first_at'] == saved['first_at']
 
 
 def test_desk_subject_is_excluded_from_its_own_alarm_recipients(alarm):
@@ -573,7 +617,7 @@ def test_waiting_signin_raises_no_alarm_and_clears_the_old_human_reason(alarm, m
 
     authentication[0] = expired
     alarm.actor.needs_human(alarm.seat)
-    assert {message.to for message in alarm.actor.store.all()} == {'systems', 'desk'}
+    assert {message.to for message in alarm.actor.store.all()} == {'systems'}
     prior = alarm.actor.store.all()
     authentication[0] = waiting
     alarm.actor.needs_human(alarm.seat)
@@ -583,30 +627,30 @@ def test_waiting_signin_raises_no_alarm_and_clears_the_old_human_reason(alarm, m
 
     authentication[0] = expired
     alarm.actor.needs_human(alarm.seat)
-    assert len(alarm.actor.store.all()) == 4
+    assert len(alarm.actor.store.all()) == 2
 
 
-def test_expired_signin_notifies_systems_and_desk_immediately_once(alarm, monkeypatch):
+def test_expired_signin_notifies_systems_immediately_once(alarm, monkeypatch):
     expired = f'{auth_failure.AUTHENTICATION}; login needed; pool sign-in expired'
     alarm.detached = []
     alarm.door = expired
     monkeypatch.setattr(auth_failure, 'status', lambda seat: expired)
     alarm.actor.needs_human(alarm.seat)
     reports = alarm.actor.store.all()
-    assert {message.to for message in reports} == {'systems', 'desk'}
+    assert {message.to for message in reports} == {'systems'}
     assert all(expired in message.body for message in reports)
     alarm.actor.needs_human(alarm.seat)
     assert alarm.actor.store.all() == reports
 
 
-def test_unknown_signin_notifies_systems_and_desk_immediately_once(alarm, monkeypatch):
+def test_unknown_signin_notifies_systems_immediately_once(alarm, monkeypatch):
     unknown = f'{auth_failure.AUTHENTICATION}; pool sign-in validity unknown; needs attention'
     alarm.detached = []
     alarm.door = unknown
     monkeypatch.setattr(auth_failure, 'status', lambda seat: unknown)
     alarm.actor.needs_human(alarm.seat)
     reports = alarm.actor.store.all()
-    assert {message.to for message in reports} == {'systems', 'desk'}
+    assert {message.to for message in reports} == {'systems'}
     assert all(unknown in message.body for message in reports)
     alarm.actor.needs_human(alarm.seat)
     assert alarm.actor.store.all() == reports

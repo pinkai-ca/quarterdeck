@@ -1,4 +1,4 @@
-"""Door alarms go to the systems seat when one is up; what only a person can clear goes to the desk too."""
+"""Crew door alarms go to Systems first when a Systems seat is up."""
 
 import ast
 from dataclasses import replace
@@ -73,7 +73,7 @@ def alarms(drydock):
 
 EXPECTED = {
     ('up', 'unknown'): ['sentry'],
-    ('up', 'login'): ['desk', 'sentry'],
+    ('up', 'login'): ['sentry'],
     ('down', 'unknown'): ['desk'],
     ('down', 'login'): ['desk'],
     ('absent', 'unknown'): ['desk'],

@@ -234,8 +234,8 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
     relays = tender_systems(ship)
     systems_names = {spec.name for spec in declared.values() if spec.role == 'systems' and spec.name != name}
     systems_names.update(relays)
-    allowed = {recipient for recipient in initial or () if '@' not in recipient} | systems_names | {
-        spec.name for spec in declared.values() if spec.role == 'desk' and spec.name != name}
+    desks = [spec.name for spec in declared.values() if spec.role == 'desk' and spec.name != name]
+    allowed = {recipient for recipient in initial or () if '@' not in recipient} | systems_names | set(desks)
     # Recover initial reports through the existing sink while their reading stands: across a changed or cleared
     # reading the old words are only in the file, which its seat's jail can write, so they are not published.
     # Timed desk escalation is deliberately excluded from this recovery.
@@ -247,8 +247,14 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
         for recipient in sorted(names & (allowed | {name})):
             held.enter_context(post.admission(runtime, recipient))
         for intent in list(prior['reports']):
-            identity = compaction.decode(intent).id
+            message = compaction.decode(intent)
+            identity = message.id
             if recover_initial and identity not in prior['published'] and identity not in prior['escalations']:
+                # A crew door notice saved for the desk follows today's audience even if it was
+                # prepared as an immediate report. Recover a filed notice without changing its bytes.
+                if (channel == 'human' and human is False and message.to in desks
+                        and not post_dir.exists(store.dir / f'{identity}.json')):
+                    continue
                 if (rebuilt := _rebuilt(service, runtime, name, channel, prior, intent, standing, allowed, accepts)):
                     publish(service, runtime, name, channel, prior, rebuilt)
     if key is UNKNOWN:
@@ -279,8 +285,7 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
         # their supplied audience stays authoritative, with no invented roles.
         up = [recipient for recipient in initial if recipient in systems_names]
         if up and elapsed >= ESCALATE_SECONDS and not prior['taken']:
-            eligible += [spec.name for spec in declared.values()
-                         if spec.role == 'desk' and spec.name != name and spec.name not in eligible]
+            eligible += [desk for desk in desks if desk not in eligible]
     else:
         eligible = (list(up) if human is None and up is not None else
                     recipients(service, name, human, elapsed=elapsed, taken=prior['taken'] is not None,
@@ -300,7 +305,7 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
                 planned.add(message.short)
                 prior['reports'].append(message.to_json())
                 if (not human and not desk_now and elapsed >= ESCALATE_SECONDS
-                        and recipient in {spec.name for spec in ship.seats.values() if spec.role == 'desk'}
+                        and recipient in desks
                         and (up if up is not None else systems(service, name, ship=ship))):
                     prior['escalations'].append(message.id)
         save(runtime, name, channel, prior)

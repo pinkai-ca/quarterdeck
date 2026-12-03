@@ -188,7 +188,7 @@ def test_the_alarm_reaches_the_systems_seat_once_and_starts_nothing(desk, monkey
     calls = [(args, kwargs) for args, kwargs in calls if kwargs.get('channel', 'human') == 'human']
     keys = {args[3] for args, _ in calls}
     assert keys == {stalled_turn.alarm(desk.seat)}, 'one stable key: one report while it stands'
-    assert calls[0][1]['initial'] == ['sentry'] and calls[0][1]['desk_now'] is False
+    assert calls[0][1]['initial'] == ['sentry'] and calls[0][0][2] is True
     assert calls[0][0][4] == f'desk: {stalled_turn.alarm(desk.seat)}', 'operational words, no diagnosis'
     assert acted == [] and desk.tmux.typed() == [], 'no restart, no wake, no input'
 

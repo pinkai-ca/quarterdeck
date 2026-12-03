@@ -1208,17 +1208,16 @@ class Service:
                 door_reason = f'{door_reason}; {stalled}' if door_reason else stalled
                 body = f'{body}; {stalled}' if body else f'{seat.name}: {stalled}'
         alarms.notify(self, seat.name, seat.session.human, door_reason, body,
-                      desk_now=person_only(door_reason) if door_reason else False,
                       initial=self.alarm_recipients(seat, door_reason) if door_reason else [],
                       recover_initial=not renewing, ship=seat.ship)
 
     def alarm_recipients(self, seat: Seat, reason: str) -> list[str]:
-        """Immediate recipients; a standing untaken alarm may reach the desk later."""
-        from . import alarms
+        """Immediate recipients for a door or detached delivery alarm."""
+        from . import alarms, unconfirmed_alert
         systems = getattr(self, 'systems_recipients', None)
         up = systems(seat) if systems is not None else Service.systems_recipients(self, seat)
-        return alarms.recipients(self, seat.name, seat.session.human, desk_now=person_only(reason),
-                                 up=up)
+        return alarms.recipients(self, seat.name, seat.session.human, up=up,
+                                 desk_now=reason.startswith(unconfirmed_alert.PREFIX))
 
     def write_bound_floor(self) -> None:
         """A seat stopped by its disk's free-space floor is told to the desk and the systems seats at once, by the
