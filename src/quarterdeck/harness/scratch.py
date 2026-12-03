@@ -52,6 +52,8 @@ class Binding:
     def prepare(self, name):
         try:
             seat_home.owner_only(self.folder.parent)
+            if self.fresh:
+                self.folder.mkdir(mode=seat_home.MODE)
             seat_home.owner_only(self.folder)
             if self.fresh:
                 seat_home.owner_only(self.registry)
@@ -92,20 +94,34 @@ def choose(seat, resume_id):
 class Reading:
     bytes: int | None
     issue: str | None = None
+    folders: int | None = None
+    managed: int | None = None
+    retired: int | None = None
+    permanent: int | None = None
+    holds: dict[str, int] | None = None
 
     def issue_text(self) -> str | None:
         return f'Claude scratch: {self.issue}' if self.issue else None
 
     def text(self):
         size = 'size unknown' if self.bytes is None else f'{self.bytes} bytes'
-        return f'Claude scratch: {size}' + (f' · {self.issue}' if self.issue else '')
+        parts = [f'Claude scratch: {size}']
+        if self.folders is not None:
+            parts.append(f'{self.folders} conversation folders')
+        if self.retired is not None:
+            parts.append(f'{self.retired} retired ({self.permanent} kept indefinitely)')
+        if self.holds:
+            parts.extend(f'{n} held: {reason}' for reason, n in self.holds.items())
+        if self.issue:
+            parts.append(self.issue)
+        return ' · '.join(parts)
 
 
 class Incomplete(Exception):
     """The bounded size reading could not finish."""
 
 
-def _allocated(fd, root_device, seen, entries, depth):
+def _allocated(fd, root_device, seen, entries, depth, folders):
     with os.scandir(fd) as children:
         total = 0
         for entry in children:
@@ -120,6 +136,8 @@ def _allocated(fd, root_device, seen, entries, depth):
             seen.add(key)
             total += info.st_blocks * 512
             if stat.S_ISDIR(info.st_mode):
+                if depth == 0:
+                    folders[0] += 1
                 if depth >= MAX_DEPTH:
                     raise Incomplete
                 child = os.open(entry.name, OPEN_DIR, dir_fd=fd)
@@ -127,13 +145,13 @@ def _allocated(fd, root_device, seen, entries, depth):
                     opened = os.fstat(child)
                     if (opened.st_dev, opened.st_ino) != key:
                         raise Incomplete
-                    total += _allocated(child, root_device, seen, entries, depth + 1)
+                    total += _allocated(child, root_device, seen, entries, depth + 1, folders)
                 finally:
                     os.close(child)
     return total
 
 
-def reading(seat_folder):
+def reading(seat_folder, trusted=None):
     """Read allocated bytes and current filesystem exhaustion without opening spill contents."""
     try:
         fd = os.open(seat_folder / ROOT, OPEN_DIR)
@@ -152,9 +170,14 @@ def reading(seat_folder):
         except OSError:
             issue = 'scratch filesystem availability unknown'
         try:
-            size = root.st_blocks * 512 + _allocated(fd, root.st_dev, {(root.st_dev, root.st_ino)}, count(), 0)
+            folders = [0]
+            size = root.st_blocks * 512 + _allocated(fd, root.st_dev, {(root.st_dev, root.st_ino)}, count(), 0, folders)
         except (OSError, Incomplete):
-            return Reading(None, issue or 'scratch size unavailable')
-        return Reading(size, issue)
+            size, folders = None, None
+            issue = issue or 'scratch size unavailable'
+        from .scratch_retention import counts
+
+        managed, retired, permanent, holds = counts(trusted) if trusted is not None else (None, None, None, None)
+        return Reading(size, issue, folders[0] if folders is not None else None, managed, retired, permanent, holds)
     finally:
         os.close(fd)

@@ -136,6 +136,23 @@ def test_behind_an_earlier_request_for_its_seat_a_refresh_waits_then_is_refused_
     assert outcome(stop) == 'answered stop' and outcome(refresh) == EARLIER
 
 
+def test_a_scratch_tick_failure_yields_without_a_service_error(world, monkeypatch):
+    from quarterdeck.harness.scratch_retention import Sweep
+
+    svc, _ = world
+    svc.ship = SimpleNamespace(seats={})
+    calls = []
+
+    def fail(_, owner):
+        calls.append(owner)
+        raise RuntimeError('synthetic scratch tick fault')
+
+    monkeypatch.setattr(Sweep, 'tick', fail)
+    svc._tick_steps()
+    assert calls == [svc]
+    assert not [event for event in svc.events if event[0] == 'error'], svc.events
+
+
 def test_a_refresh_passed_over_at_a_pause_is_refused_at_the_next(world):
     svc, clock = world
     stop = file_request(svc, clock, 'stop', 'synthetic-stop')

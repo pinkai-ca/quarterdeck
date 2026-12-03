@@ -265,7 +265,7 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None) -> Sea
                        selection_warning=observed.get('selection_warning'),
                        model_screen_effort=observed.get('model_screen_effort'),
                        person_quiet=person_quiet(seat) if seat.session.human else None,
-                       scratch=scratchmod.reading(seat.folder))
+                       scratch=scratchmod.reading(seat.folder, seat.trusted))
 
 
 def tokens_today(seat: Seat | UnresolvedSeat) -> ledger.Count:

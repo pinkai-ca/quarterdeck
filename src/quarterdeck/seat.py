@@ -1705,7 +1705,11 @@ class Seat:
         if self._check_opening is not None and (resume_id or carriage.rows or carriage.carried):
             raise ShipError('task-only check needs a fresh empty carriage; no launch')
         carried = carriage.carried
+        from .harness import scratch_retention
+        previous_scratch = None
         if not resume_id:
+            if os.path.lexists(self.trusted / scratch_retention.JOURNAL):
+                previous_scratch = scratch_retention.predecessor(self)
             (self.trusted / trusted_files.RECORD).unlink(missing_ok=True)
         path = self._path()
         jailed = self.ship.jailed(self.spec, pool)
@@ -1794,6 +1798,7 @@ class Seat:
                 raise ShipError(f'{self.name}: bounded carriage could not be published ({error}); nothing was started') from None
         if scratch is not None:
             scratch.prepare(self.name)
+            scratch_retention.prepared(self, scratch)
         at = datetime.now(timezone.utc).isoformat()  # before the program can write a record (law: one-record)
         route = provenance.provider_route(pool)
         # One certain start (start_attempt, start_gate): the window runs only the gate, which waits; the launch record
@@ -1840,6 +1845,8 @@ class Seat:
             attempt = attempts.open(message, self.name, pane.id, pane.pid, launched.at)
             attempts.close(attempt, "launch", IN_HAND_LAUNCH_DETAIL if carriage.in_hand
                            else post_threads.INDEXED_LAUNCH_DETAIL)
+        if previous_scratch is not None:
+            scratch_retention.started(self, previous_scratch, launched)
         how = f"resumed {resume_id[:8]}" if resume_id else "fresh"
         carried_note = (f" · its order typed whole" if carriage.in_hand and carried else
                         f" · {len(carriage.rows)} thread{'s' if len(carriage.rows) != 1 else ''} indexed")
@@ -2413,8 +2420,10 @@ class Seat:
         launched = self.launched()
         pane = self._lifecycle_pane(launched)
         if launched is not None:
+            from .harness import scratch_retention
             from .pending_lifecycle import link_launch_record
             link_launch_record(self, launched)
+            scratch_retention.observe_successor(self, launched)
             if self.withdrawn_pool is not None:
                 self._save_pool(self.withdrawn_pool, False)  # retain the source evidence through retirement
             elif self.spec.pool_choices:
@@ -2475,6 +2484,8 @@ class Seat:
             if relaunch:
                 raise ShipError(proof)
             return proof
+        from .harness import scratch_retention
+        scratch_retention.stopped(self, launched, program, tree)
         if pane is None:
             return f"{self.name} was not up" + (f" · pane {launched.pane} is gone" if launched else "")
         return f"{self.name} down · pane {pane.id} closed · process ended" + waited

@@ -1,5 +1,6 @@
 """Claude launch and scratch status using a local stand-in with generated records."""
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
@@ -8,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import cli, ship as shipmod
-from quarterdeck.harness import scratch as claude_scratch
+from quarterdeck.harness import scratch as claude_scratch, scratch_retention
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.seat import Seat
 from quarterdeck.ship import ShipError
@@ -42,10 +43,20 @@ project = home / 'projects' / 'synthetic'
 project.mkdir(parents=True, exist_ok=True)
 record = project / (identity + '.jsonl')
 with record.open('a') as stream:
-    stamp = datetime.now(timezone.utc).isoformat()
-    for row in (dict(type='user', message=dict(role='user', content='synthetic prompt')),
-                dict(type='system', subtype='turn_duration')):
-        stream.write(json.dumps(dict(row, sessionId=identity, timestamp=stamp, version='2.1.331')) + '\\n')
+    prefix = uuid4().hex
+    common = dict(sessionId=identity, version='2.1.331', isSidechain=False)
+    rows = (
+        dict(type='user', uuid=prefix + '-input', parentUuid=None,
+             message=dict(role='user', content='synthetic prompt')),
+        dict(type='assistant', uuid=prefix + '-reply', parentUuid=prefix + '-input',
+             message=dict(id=prefix, role='assistant', model='synthetic', type='message',
+                          stop_reason='end_turn', content=[dict(type='text', text='synthetic reply')])),
+        dict(type='system', subtype='turn_duration', uuid=prefix + '-end',
+             parentUuid=prefix + '-reply', durationMs=1),
+    )
+    for row in rows:
+        stamp = datetime.now(timezone.utc).isoformat()
+        stream.write(json.dumps(dict(row, timestamp=stamp, **common)) + '\\n')
 scratch = os.environ.get('CLAUDE_CODE_TMPDIR')
 payload = Path(scratch) / 'stand-in-spill' if scratch else None
 previous = payload is not None and payload.exists()
@@ -212,3 +223,86 @@ def test_retry_uses_only_the_conversation_that_actually_launches(synthetic_claud
     resumed = sample()
     assert resumed['id'] == resumed['resume'] == fresh['id']
     assert resumed['scratch'] == fresh['scratch'] and resumed['previous']
+
+
+def test_retirement_needs_an_ended_owned_launch_and_a_joined_fresh_successor(synthetic_claude, monkeypatch):
+    seat, sample, _, _ = synthetic_claude
+    sweep = scratch_retention.Sweep()
+    seat().up(resume=False)
+    first = sample()
+    root = Path(first['scratch'])
+    assert wait_for(lambda: seat().record())
+
+    seat().restart()
+    assert sample()['id'] == first['id']
+    assert wait_for(lambda: seat().record())
+    sweep.visit(seat(), 100)
+    assert scratch_retention.counts(seat().trusted)[:2] == (1, 0)
+
+    seat().fresh()
+    successor = sample()
+    assert successor['id'] != first['id']
+    assert scratch_retention.counts(seat().trusted)[:2] == (2, 0)
+    assert wait_for(lambda: seat().record())
+    sweep.visit(seat(), 101)
+    assert scratch_retention.counts(seat().trusted) == (2, 1, 0, {})
+    assert (root / 'stand-in-spill').is_file()
+
+    # A fresh attempt which never opens leaves the predecessor in place.
+    def interrupted(*args, **kwargs):
+        raise ShipError('synthetic startup interruption')
+
+    monkeypatch.setattr(Seat, '_open_window', interrupted)
+    with pytest.raises(ShipError, match='synthetic startup interruption'):
+        seat().fresh()
+    sweep.visit(seat(), 102)
+    assert scratch_retention.counts(seat().trusted)[:2] == (3, 1)
+    assert (Path(successor['scratch']) / 'stand-in-spill').is_file()
+
+
+def test_interrupted_old_work_keeps_managed_scratch(synthetic_claude):
+    seat, sample, _, _ = synthetic_claude
+    seat().up(resume=False)
+    first = sample()
+    record = wait_for(lambda: seat().record())
+    with record.open('a') as stream:
+        stream.write(json.dumps(dict(type='user', sessionId=first['id'], version='2.1.331',
+                                     uuid='unfinished', timestamp=datetime.now(timezone.utc).isoformat(),
+                                     message=dict(role='user', content='synthetic unfinished input'))) + '\n')
+    seat().fresh()
+    sample()
+    assert wait_for(lambda: seat().record())
+    scratch_retention.Sweep().visit(seat(), 103)
+    assert scratch_retention.counts(seat().trusted) == (2, 0, 0, {'old work unproved': 1})
+    assert Path(first['scratch']).is_dir()
+
+
+
+def test_fresh_successor_can_join_and_stop_between_ticks(synthetic_claude):
+    seat, sample, _, _ = synthetic_claude
+    seat().up(resume=False)
+    sample()
+    seat().fresh()
+    sample()
+    assert scratch_retention.counts(seat().trusted)[:2] == (2, 0)
+    seat().fresh()
+    sample()
+    assert scratch_retention.counts(seat().trusted)[:2] == (3, 1)
+
+
+
+def test_fresh_successor_does_not_retire_scratch_on_stale_stop_record(synthetic_claude):
+    seat, sample, _, _ = synthetic_claude
+    seat().up(resume=False)
+    first = sample()
+    record = wait_for(lambda: seat().record())
+
+    seat().fresh()
+    sample()
+    assert wait_for(lambda: seat().record())
+    with record.open('a') as stream:
+        stream.write('new generated evidence after the old stop\n')
+
+    scratch_retention.Sweep().visit(seat(), 103)
+    assert scratch_retention.counts(seat().trusted) == (2, 0, 0, {scratch_retention.RECORD_HOLD: 1})
+    assert (Path(first['scratch']) / 'stand-in-spill').is_file()
