@@ -3,7 +3,6 @@
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
-import math
 import re
 
 from .json_record import when
@@ -13,6 +12,7 @@ PERIODS = {"five_hour": "5h", "seven_day": "7d"}
 FAMILIES = {"fable": "fable", "sonnet": "sonnet", "opus": "opus", "haiku": "haiku"}
 WARNING_SEVERITIES = {"critical", "exceeded", "error"}  # Near or at a limit: warning evidence, never a wall.
 NATIVE_PERIODS = {"weekly_scoped": "7d"}
+WEEKLY_ALL = "all models / 7d"
 RENDER_GROUPS = {"session", "weekly"}  # Display group examples, never a period classifier.
 RESET_TOLERANCE = 2.0
 DIAGNOSTIC_WORD_MAX = 32
@@ -42,7 +42,21 @@ def shape(value, depth=0):
 
 
 def fraction(value):
-    return value / 100 if type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 100 else None
+    return value / 100 if type(value) in (int, float) and 0 <= value <= 100 else None
+
+
+def _weekly_all_window(row, now):
+    displayed = fraction(row.get("percent"))
+    # A rounded full display can still have room.
+    used = fraction(row["percent_precise"]) if "percent_precise" in row else (
+        displayed if displayed != 1.0 else None)
+    reset = when(row.get("resets_at"))
+    severity, active = row.get("severity"), row.get("is_active")
+    valid = (displayed is not None and used is not None and reset is not None and reset > now
+             and isinstance(severity, str) and type(active) is bool)
+    return Window(WEEKLY_ALL, used if valid else None, reset, blocks=active is not False,
+                  error=None if valid else "all-model weekly allowance fields unavailable",
+                  warning=isinstance(severity, str) and severity.lower() in WARNING_SEVERITIES)
 
 
 def period_for(row, reset, general):
@@ -127,7 +141,7 @@ def snapshot(data: dict, now) -> Usage:
             keep(model_window(canonical, name, used, reset,
                         error=None if used is not None and reset else "model allowance fraction or reset unavailable"))
 
-    unmapped, observations, container_notes = [], [], []
+    unmapped, observations, container_notes, all_model_rows = [], [], [], []
     limits = data.get("limits", [])
     if not isinstance(limits, list):
         container_notes.append("limits container unavailable; key/type shape: " + json.dumps(shape(limits), sort_keys=True))
@@ -136,6 +150,12 @@ def snapshot(data: dict, now) -> Usage:
         limits = []
     for row in limits:
         scope = row.get("scope") if isinstance(row, dict) else None
+        if isinstance(row, dict) and row.get("kind") == "weekly_all":
+            if "scope" in row and scope is None and row.get("group") == "weekly":
+                all_model_rows.append(row)
+            else:
+                unmapped.append(shape(row))
+            continue
         if isinstance(row, dict) and "scope" in row and scope is None:
             unmapped.append(shape(row))  # Confirmed non-model scope; no invented model window.
             continue
@@ -156,6 +176,13 @@ def snapshot(data: dict, now) -> Usage:
         keep(model_window(canonical or "unknown", period, used, reset,
                     error=error, warning=isinstance(severity, str) and severity.lower() in WARNING_SEVERITIES,
                     uncertainty=uncertainty))
+    if len(all_model_rows) == 1:
+        all_models = _weekly_all_window(all_model_rows[0], now)
+        if all_models.error:
+            observations.append(shape(all_model_rows[0]))
+        windows.append(all_models)
+    elif all_model_rows:
+        windows.append(Window(WEEKLY_ALL, None, None, error="ambiguous duplicate all-model weekly allowance"))
     windows.extend(scoped.values())
     diagnostics = list(container_notes)
     for name in dict.fromkeys(conflicts):

@@ -99,7 +99,7 @@ def test_unknown_kind_is_observed_without_becoming_a_period_enum(at):
 
 def test_mapped_uncertainty_does_not_inflate_unmapped_entry_count(at):
     doc = document(at, 10)
-    doc["limits"].insert(0, {"scope": None, "kind": "weekly_all", "group": "weekly"})
+    doc["limits"].insert(0, {"scope": None, "kind": "unknown_weekly", "group": "weekly"})
     measured = snapshot(doc, at)
     text = " ".join(measured.diagnostics)
     assert "unmapped limits: 1;" in text and "unmapped limits: 2;" not in text
@@ -176,7 +176,7 @@ def test_unknown_identity_is_preserved_without_a_justified_replacement(tmp_path,
 def test_diagnostic_count_tracks_window_creation_including_explicit_unknown_windows(at):
     doc = document(at, 10)
     doc["limits"][0]["percent"] = None
-    doc["limits"].insert(0, {"scope": None, "kind": "weekly_all", "group": "weekly"})
+    doc["limits"].insert(0, {"scope": None, "kind": "unknown_weekly", "group": "weekly"})
     measured = snapshot(doc, at)
     assert model_window(measured).error
     text = " ".join(measured.diagnostics)

@@ -7,6 +7,7 @@ import json
 import pytest
 
 from quarterdeck import cli, harness, output, post, quota, watch
+from quarterdeck.harness.claude_limits import WEEKLY_ALL, snapshot
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.ledger import Ledger
 from .test_claude_usage_reads import Endpoint, ok, subscription
@@ -28,11 +29,13 @@ def body(**extra):
 
 def test_provider_model_allowances_are_kept_from_one_fetched_body(tmp_path, monkeypatch):
     from quarterdeck.harness import claude
-    endpoint = Endpoint(monkeypatch, ok(body(seven_day_fable=100, seven_day_opus=20)))
+    response = {**body(seven_day_fable=100, seven_day_opus=20), "limits": [weekly_all_row()]}
+    endpoint = Endpoint(monkeypatch, ok(response))
     measured = claude.usage(subscription(tmp_path))
     assert endpoint.calls == 1
     assert {(w.name, w.group, w.used) for w in measured.windows} == {
-        ("7d", None, .8), ("fable / 7d", "fable", 1), ("opus / 7d", "opus", .2)}
+        ("7d", None, .8), ("fable / 7d", "fable", 1), ("opus / 7d", "opus", .2),
+        (WEEKLY_ALL, None, .733)}
 
 
 @pytest.fixture
@@ -243,6 +246,108 @@ def native_row(percent=35, severity="normal", reset=None, **extra):
     return {"scope": {"model": {"display_name": "Fable"}}, "percent": percent,
             "severity": severity, "is_active": False,
             "resets_at": reset or body()["seven_day"]["resets_at"], **extra}
+
+
+def weekly_all_row(**changes):
+    return {"kind": "weekly_all", "group": "weekly", "scope": None, "percent": 74,
+            "percent_precise": 73.3, "is_active": True, "severity": "normal",
+            "resets_at": (post.now() + timedelta(days=5)).isoformat(), **changes}
+
+
+@pytest.mark.parametrize("precise,displayed,active", [(73.3, 74, True), (100, 100, False)])
+def test_all_model_week_renders_beside_the_existing_windows(scoped, monkeypatch, capsys, precise, displayed, active):
+    r = scoped
+    row = weekly_all_row(percent=displayed, percent_precise=precise, is_active=active)
+    measured = snapshot({**body(seven_day_fable=20), "limits": [row]}, post.now())
+    used = precise / 100
+    assert {(w.name, w.group, w.used) for w in measured.windows} == {
+        ("7d", None, .8), ("fable / 7d", "fable", .2), (WEEKLY_ALL, None, used)}
+    r.svc.ledger.record_usage("second", measured)
+    monkeypatch.setattr(watch, "seats", lambda *args: [r.seat])
+    args = ["--ship", str(r.seat.ship.folder)]
+    for command, key in (("status", "usage"), ("ledger", "windows")):
+        assert cli.main([*args, "--json", command]) == 0
+        rows = json.loads(capsys.readouterr().out)[key]
+        windows_by_name = {row["reading"]["window"]: row["reading"] for row in rows
+                           if row["pool"] == "second" and row.get("reading")}
+        assert {"7d", "fable / 7d", WEEKLY_ALL} <= windows_by_name.keys()
+        reading = windows_by_name[WEEKLY_ALL]
+        assert reading["used"] == used and reading["group"] is None and reading["blocks"] == active
+        assert reading["resets_at"] == row["resets_at"]
+        assert cli.main([*args, command]) == 0
+        assert f"second {WEEKLY_ALL} {used:.0%}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("precise,active,wall", [(99.8, True, False), (100, True, True), (100, False, False)])
+def test_all_model_week_needs_an_active_precisely_spent_meter_before_reset(tmp_path, precise, active, wall):
+    at = post.now()
+    row = weekly_all_row(percent=100, percent_precise=precise, is_active=active, severity="exceeded")
+    measured = snapshot({**body(), "limits": [row]}, at)
+    weekly = next(w for w in measured.windows if w.name == WEEKLY_ALL)
+    assert weekly.used == precise / 100 and weekly.blocks == active and weekly.warning
+    with Ledger(tmp_path / "ledger.sqlite") as book:
+        book.record_usage("synthetic", measured)
+        reading = next(r for r in book.usage.rows("synthetic") if r.window == WEEKLY_ALL)
+        assert reading.warning and reading.blocks == active and reading.used == precise / 100
+        reader = harness.get("claude")
+        for current in ("claude-fable-5-2", "claude-opus-5-5", None):
+            scope = lambda group: reader.usage_scope(group, current)
+            assert bool(book.walls(now=at, scope=scope)) is wall
+            assert not book.walls(now=weekly.resets_at, scope=scope)
+
+
+@pytest.mark.parametrize("changes", [
+    {"kind": "weekly-all"}, {"group": "session"}, {"scope": {}},
+    {"scope": {"model": {"display_name": "Fable"}}},
+    {"scope": {"workspace": {"display_name": "synthetic"}}},
+    {"percent_precise": "100"}, {"percent_precise": float("inf")}, {"percent_precise": True},
+    {"percent_precise": 10**1000}, {"percent": None}, {"is_active": "true"},
+    {"severity": []}, {"resets_at": "unknown"}, {"resets_at": "2000-01-01T00:00:00+00:00"},
+])
+def test_all_model_week_near_misses_create_no_wall(tmp_path, changes):
+    at = post.now()
+    values = {"percent": 100, "percent_precise": 100, **changes}
+    measured = snapshot({**body(), "limits": [weekly_all_row(**values)]}, at)
+    assert all(w.name == "7d" or (w.name == WEEKLY_ALL and w.error and w.used is None)
+               for w in measured.windows)
+    with Ledger(tmp_path / "ledger.sqlite") as book:
+        book.record_usage("synthetic", measured)
+        assert not book.walls(now=at)
+
+
+@pytest.mark.parametrize("case", ["scope absent", "active absent", "precision absent", "conflicting duplicates"])
+def test_all_model_week_unproven_spend_cannot_create_a_wall(tmp_path, case):
+    at = post.now()
+    row = weekly_all_row(percent=100, percent_precise=100)
+    rows = [row]
+    if case == "scope absent":
+        del row["scope"]
+    elif case == "active absent":
+        del row["is_active"]
+    elif case == "precision absent":
+        del row["percent_precise"]
+    else:
+        rows.append(weekly_all_row())
+    measured = snapshot({**body(), "limits": rows}, at)
+    with Ledger(tmp_path / "ledger.sqlite") as book:
+        book.record_usage("synthetic", measured)
+        assert not book.walls(now=at)
+
+
+def test_rounded_all_model_week_does_not_move_a_seat_until_it_is_spent(scoped):
+    r = scoped
+    model(r, "claude-opus-5-5")
+    windows(r, "third")
+    at = post.now()
+    row = weekly_all_row(percent=100, percent_precise=99.8, severity="critical")
+    r.svc.ledger.record_usage("second", snapshot({**body(), "limits": [row]}, at))
+    r.svc.failover()
+    assert r.seat.pool.name == "second"
+
+    actual = {**row, "percent_precise": 100, "severity": "normal"}
+    r.svc.ledger.record_usage("second", snapshot({**body(), "limits": [actual]}, at + timedelta(seconds=1)))
+    r.svc.failover()
+    assert r.seat.pool.name == "third"
 
 
 @pytest.mark.parametrize("severity,warned", [("normal", False), ("warning", False), ("critical", True),

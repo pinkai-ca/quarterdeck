@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import claude_record, claude_watch, json_record, record_file
-from .claude_limits import REFUSED_WINDOWS
+from .claude_limits import REFUSED_WINDOWS, WEEKLY_ALL
 from .json_record import JsonLinesReader, _held, input_reader, records_matching
 from .claude_record import entries as entries
 from .claude_record import input_rows, inspect_entries
@@ -2537,7 +2537,7 @@ class ClaudeHarness(Harness):
         return group == known if known and group in FAMILIES.values() else None
 
     def is_headline(self, group: str | None, window: str) -> bool:
-        return group is not None or super().is_headline(group, window)
+        return group is not None or window == WEEKLY_ALL or super().is_headline(group, window)
 
     def attribution_inputs(self, record: Path) -> list[Input]:
         from .claude_watch import inputs as watch_inputs
