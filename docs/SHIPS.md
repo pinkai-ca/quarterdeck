@@ -250,7 +250,7 @@ Or give an order by hand:
 - An agent is addressed by seat name: in the default ship, `desk`, `captain` and `engineering`.
 - The order stays open, and shows in `qd --ship ships/mine status`, until the captain reports on the order.
 
-To reach a seat on another ship in the same project, use `seat@ship` with the seat's declared name and the ship's folder name. This sends a question from `ships/mine` to the declared `desk` in the project's `office/`.
+To reach a seat on another ship in the same project, write `seat@ship` using the seat's declared name and the ship folder's own name, even when the folder is outside `ships/`. For example, this sends a question from the ship in `ships/mine` to the seat declared `desk` in the project's `office/` folder.
 
 ```sh
 qd --ship ships/mine post question --to desk@office "Is the demo ready?"
