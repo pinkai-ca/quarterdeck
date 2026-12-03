@@ -119,9 +119,15 @@ def _marker_seat(path: Path):
     return value.get('seat') if isinstance(value, dict) else None
 
 
-def copy(source: Path, target: Path, counsel=frozenset()):
-    """The copy, and the Claude records in it. Nothing of a seat in ``counsel`` is copied."""
+def copy(source: Path, target: Path, *, counsel: frozenset[str]):
+    """The copy, and the Claude records in it. Nothing of a seat in ``counsel`` is copied.
+
+    ``counsel`` has no default: every caller names the set itself, the ship's own from counsel_seats() or a test's
+    own fixture set, so no caller copies the counsel's records by leaving it out. A value that is not a set of seat
+    names is refused before anything is copied."""
     from quarterdeck import trusted_files
+    if not isinstance(counsel, (set, frozenset)) or not all(isinstance(seat, str) and seat for seat in counsel):
+        raise SystemExit('replay refuses: the counsel seats must be given as a set of seat names; nothing was copied')
     if target.exists() and any(target.iterdir()):
         raise SystemExit('the copy folder must be new or empty')
     private = _counsel_folders(source, counsel)
@@ -225,7 +231,7 @@ def main():
     started = time.monotonic()
     target.mkdir(parents=True, exist_ok=True)
     counsel = counsel_seats(source.parent)
-    records = copy(source, target, counsel)
+    records = copy(source, target, counsel=counsel)
     copied = time.monotonic()
     first = {str(r.relative_to(target)): readings(r) for r in records}
     second = {str(r.relative_to(target)): readings(r) for r in records}

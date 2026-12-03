@@ -80,7 +80,7 @@ def test_a_retired_counsel_is_left_out_too(ship):
 def test_the_copy_holds_nothing_of_the_counsel_and_all_of_the_control(ship, tmp_path):
     folder, records = ship
     source, target = folder / 'runtime', tmp_path / 'copy' / 'runtime'
-    copied = replay.copy(source, target, replay.counsel_seats(folder))
+    copied = replay.copy(source, target, counsel=replay.counsel_seats(folder))
     names = everything(target)
 
     assert not any(n.startswith(('seats/privy', 'trusted/privy')) for n in names)
@@ -103,7 +103,7 @@ def test_a_shared_reference_copies_no_counsel_record(ship, tmp_path):
     """A pin of another seat that names the counsel's record, and a link from another seat's home into it."""
     folder, records = ship
     source, target = folder / 'runtime', tmp_path / 'copy' / 'runtime'
-    copied = replay.copy(source, target, replay.counsel_seats(folder))
+    copied = replay.copy(source, target, counsel=replay.counsel_seats(folder))
     assert all('privy' not in str(r) for r in copied)
     assert not (target / 'seats' / 'linked' / 'home').exists()
     assert not any(records['privy'].stem in n and n.endswith('.jsonl') for n in everything(target))
@@ -116,7 +116,7 @@ def test_without_the_exclusion_the_counsel_would_be_copied(ship, tmp_path):
     """The control for the test itself: with no counsel named, the same copy does take its record."""
     folder, records = ship
     source, target = folder / 'runtime', tmp_path / 'copy' / 'runtime'
-    replay.copy(source, target, frozenset())
+    replay.copy(source, target, counsel=frozenset())
     assert (target / records['privy'].relative_to(source)).is_file()
 
 
@@ -130,3 +130,23 @@ def test_a_ship_file_that_cannot_be_read_stops_before_any_copy(tmp_path, text):
 def test_a_missing_ship_file_stops(tmp_path):
     with pytest.raises(SystemExit, match='nothing was copied'):
         replay.counsel_seats(tmp_path)
+
+
+def test_a_copy_that_does_not_name_the_counsel_is_refused_before_anything_is_copied(ship, tmp_path):
+    """Leaving the argument out, or passing it by position, copies nothing: the counsel set has no default."""
+    folder, _ = ship
+    source, target = folder / 'runtime', tmp_path / 'copy' / 'runtime'
+    with pytest.raises(TypeError, match='counsel'):
+        replay.copy(source, target)
+    with pytest.raises(TypeError):
+        replay.copy(source, target, replay.counsel_seats(folder))
+    assert not target.exists()
+
+
+@pytest.mark.parametrize('counsel', [None, 'privy', ['privy'], {'privy': 1}, frozenset({''}), frozenset({7})])
+def test_a_counsel_that_is_not_a_set_of_names_is_refused_before_anything_is_copied(ship, tmp_path, counsel):
+    folder, _ = ship
+    source, target = folder / 'runtime', tmp_path / 'copy' / 'runtime'
+    with pytest.raises(SystemExit, match='nothing was copied'):
+        replay.copy(source, target, counsel=counsel)
+    assert not target.exists()
