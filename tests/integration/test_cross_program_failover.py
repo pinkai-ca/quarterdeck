@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import timedelta
 import json
+import sys
 
 import pytest
 
@@ -24,11 +25,15 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 def test_private_process_moves_fresh_with_full_messages_and_destination_program(tmp_path, tmux, monkeypatch, capsys):
     ship = declaration(tmp_path, '["first", {pool="second",harness="claude",model="synthetic-target",settings={step_seconds="0.05"}}]')
+    program = tmp_path / 'launch-simulator'
+    program.write_text(f'#!{sys.executable}\nfrom quarterdeck.harness.simulator import main\nraise SystemExit(main())\n')
+    program.chmod(0o700)
     # Program execution/configuration are synthetic; record and ownership adapters
     # remain the real ones. No provider credentials, programs or model calls.
     def launch(self, spec, pool, home, brief, resume, first):
         shaped = replace(spec, settings={**spec.settings, 'as': self.name, 'step_seconds': '0.05'})
-        return FakeHarness().launch(shaped, pool, home, brief, resume, first)
+        command = FakeHarness().launch(shaped, pool, home, brief, resume, first)
+        return replace(command, argv=(str(program), *command.argv[3:]))
 
     for adapter in (CodexHarness, ClaudeHarness):
         monkeypatch.setattr(adapter, 'launch', launch)
@@ -81,6 +86,8 @@ def test_private_process_moves_fresh_with_full_messages_and_destination_program(
         assert '# Program: Claude Code' in brief and '# Program: Codex' not in brief
         wait_for(lambda: current.record() is not None)
         target = current.record()
+        argv = current.launched().argv
+        assert target.stem == argv[argv.index('--session-id') + 1]
         inputs = current.harness.inputs(target)
         assert any(first in entry.text for entry in inputs)
         assert source.read_bytes() == before and target != source

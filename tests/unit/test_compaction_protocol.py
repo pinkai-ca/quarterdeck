@@ -877,13 +877,22 @@ def test_measured_fake_program_uses_real_lifecycle_and_carries_open_handoff(worl
         live[0] = None
     monkeypatch.setattr(w.seat.tmux, 'kill_window', kill, raising=False)
     fake = tmp_path/'synthetic-program.py'
-    fake.write_text('''from datetime import datetime, timezone
+    fake.write_text(f'#!{sys.executable}\n' + '''from datetime import datetime, timezone
+import argparse
 import hashlib, json, sys
 from pathlib import Path
-template, target, prompt, brief = map(Path, sys.argv[1:])
-text = prompt.read_text()
-rows = [json.loads(line) for line in template.read_text().splitlines()]
+from uuid import UUID
+parser = argparse.ArgumentParser()
+parser.add_argument('--session-id', type=UUID)
+for name in ('template', 'target', 'prompt', 'brief'):
+    parser.add_argument(name, type=Path)
+args = parser.parse_args()
+text = args.prompt.read_text()
+rows = [json.loads(line) for line in args.template.read_text().splitlines()]
+target = args.target if args.session_id is None else args.target.with_name(f'{args.session_id}.jsonl')
 for row in rows:
+    if args.session_id is not None:
+        row['sessionId'] = str(args.session_id)
     row['timestamp'] = datetime.now(timezone.utc).isoformat()
     if row['type'] == 'user':
         row['message']['content'] = text
@@ -891,9 +900,10 @@ for row in rows:
         row['payload']['content'] = [dict(type='input_text', text=text)]
 target.parent.mkdir(parents=True, exist_ok=True)
 target.write_text(''.join(json.dumps(row)+'\\n' for row in rows))
-print(json.dumps(dict(first_sha256=hashlib.sha256(text.encode()).hexdigest(), brief=bool(brief.read_text()))), flush=True)
+print(json.dumps(dict(first_sha256=hashlib.sha256(text.encode()).hexdigest(), brief=bool(args.brief.read_text()))), flush=True)
 sys.stdin.read(1)
 ''')
+    fake.chmod(0o700)
     template = Native(tmp_path/'prepared-native.jsonl', w.program, 'synthetic-fresh-successor')
     target = (w.seat.home/'projects/synthetic/synthetic-successor.jsonl' if w.program == 'claude'
               else w.seat.home/'sessions/2030/01/01/rollout-synthetic-successor.jsonl')
@@ -902,7 +912,7 @@ sys.stdin.read(1)
         first_messages.append(first)
         prompt = tmp_path/'synthetic-first.txt'
         prompt.write_text(first)
-        return Launch((sys.executable, str(fake), str(template.path), str(target), str(prompt), str(brief)), {})
+        return Launch((str(fake), str(template.path), str(target), str(prompt), str(brief)), {})
     monkeypatch.setattr(w.seat.harness, 'launch', launch)
     def open_window(argv, env, path, attempt=None):
         assert not old_alive(old.pid, old.start)
@@ -946,6 +956,11 @@ sys.stdin.read(1)
         assert tenths == linger * 10
         assert up_attempts == [False]
         assert len(launches) == len(retired) == 1 and launches[0].poll() is None
+        if w.program == 'claude':
+            argv = w.seat.launched().argv
+            session = argv[argv.index('--session-id') + 1]
+            target = target.with_name(f'{session}.jsonl')
+            assert {json.loads(row)['sessionId'] for row in target.read_text().splitlines()} == {session}
         assert w.seat.record() == target
         assert w.svc.attempts.latest()[hand.id] == 'launch' and w.svc.store.is_open(hand)
         restarted = Service(w.seat.ship, w.seat.tmux)

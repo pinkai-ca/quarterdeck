@@ -7,7 +7,8 @@ run as tool calls, so a drill can ask it to do something and check that it did; 
 ``{this}`` is the id of the order or question being worked, read from its header as an
 agent would.
 
-    qd-fakeharness --as claude|codex|pi [--model M] [--effort E] [--brief FILE] [--resume ID] [--first TEXT]
+    qd-fakeharness --as claude|codex|pi [--model M] [--effort E] [--brief FILE]
+                   [--resume ID | --session-id UUID] [--first TEXT]
 
 Its home is ``QD_FAKE_HOME``; its own keys arrive as ``QD_FAKE_<KEY>``: QUEUES (1 or 0),
 DIALOG (daybreak, unknown), STEPS, STEP_SECONDS, and ACCEPT_SECONDS, the time it takes to
@@ -69,7 +70,8 @@ class Program:
         self.dialog = DIALOGS.get(os.environ.get("QD_FAKE_DIALOG", ""))
         self.model, self.effort = args.model, args.effort
         shape = {"claude": ClaudeShape, "codex": CodexShape, "pi": PiShape}[args.shape]
-        self.record = shape(self.home, Path.cwd(), args.resume or str(uuid.uuid4()), self.model)
+        session = args.resume or str(getattr(args, "session_id", None) or uuid.uuid4())
+        self.record = shape(self.home, Path.cwd(), session, self.model)
         if args.shape == 'pi':
             reason = os.environ.get('QD_FAKE_END_REASON', 'stop')
             if reason not in ('stop', 'length'):
@@ -387,7 +389,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default="fake-1")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--brief")
-    parser.add_argument("--resume")
+    conversation = parser.add_mutually_exclusive_group()
+    conversation.add_argument("--resume")
+    conversation.add_argument("--session-id", type=uuid.UUID)
     parser.add_argument("--first")
     args = parser.parse_args(argv)
     if "QD_FAKE_HOME" not in os.environ:
