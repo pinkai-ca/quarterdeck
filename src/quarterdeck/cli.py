@@ -409,7 +409,7 @@ def build_parser() -> argparse.ArgumentParser:
     speed = p.add_mutually_exclusive_group()
     speed.add_argument("--now", action="store_const", const="now", dest="speed", help="deliver mid-turn, read at the next step")
     speed.add_argument("--interrupt", action="store_const", const="interrupt", dest="speed", help="interrupt the turn, then deliver")
-    verb("post-index", cmd_post_index, "hold the optional ordinary post lookup index in the foreground")
+    verb("post-index", cmd_post_index, "keep the optional post index running, in the foreground")
     p = verb("thread", cmd_thread, "print a thread in order, as far as this seat sent or received it")
     p.add_argument("message", help="a full or short message id")
     thread_output = p.add_mutually_exclusive_group()
@@ -1522,10 +1522,10 @@ def cmd_post_index(args: argparse.Namespace) -> None:
 
     ship = load_ship(args)
     store = post.Store(ship.runtime)
-    if not ship.post_lookup:
-        raise ShipError('post lookup is disabled; set post_lookup = true under [ship] to use the holder')
+    if not ship.post_index:
+        raise ShipError('the post index is off: set post_index = true under [ship] to use it')
     if not post_lookup.ordinary(store):
-        raise ShipError('post lookup requires the ordinary message store')
+        raise ShipError('the post index works only with the standard post store')
     post_lookup.hold(store)
 
 
@@ -1550,7 +1550,7 @@ def cmd_post(args: argparse.Namespace) -> str:
     sender = seat_here or args.sender or ship.operator.lower()  # a seat's identity is the one its launch set, never a flag
     office_seat = ship.kind == 'office' and seat_here in ship.seats
     lookup = None
-    if ship.post_lookup and args.re and args.to not in ship.groups:
+    if ship.post_index and args.re and args.to not in ship.groups:
         from .post_lookup import try_read
         lookup = try_read
     # Resolve the reply and reserve its id from one read-only post view. The
@@ -1706,14 +1706,13 @@ def cmd_thread(args: argparse.Namespace) -> Reading:
         raise ShipError('--part is for text output and --snapshot requires --part')
     store = post.Store(ship.runtime)
     thread = None
-    if ship.post_lookup:
-        from . import post_lookup
-        if post_lookup.ordinary(store):
-            thread = post_lookup.try_read(store, args.message, reader=reader)
-            if thread is None:
-                with post.reading_pass(store=store):
-                    thread = post_threads.whole(store, args.message, reader)
-    if thread is None:
+    if ship.post_index:
+        from .post_lookup import try_read
+        thread = try_read(store, args.message, reader=reader)
+        if thread is None:
+            with post.reading_pass(store=store):
+                thread = post_threads.whole(store, args.message, reader)
+    else:
         thread = post_threads.whole(store, args.message, reader)
     part = None
     if not args.json and not args.whole and (local_reader or args.part is not None):

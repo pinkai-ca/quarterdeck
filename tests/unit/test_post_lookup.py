@@ -1,5 +1,6 @@
 """Ordinary indexed candidates and their canonical command fallback."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import sqlite3
@@ -41,6 +42,17 @@ def holder(ordinary_store, monkeypatch, tmp_path):
 def deadline():
     # Exercise the holder proof without tying the test result to process scheduling.
     return time.monotonic_ns() + 30_000_000_000
+
+
+def test_post_index_setting_defaults_off_and_requires_a_boolean(drydock, capsys, operator):
+    args = ['--ship', str(drydock), 'post-index']
+    assert shipmod.load(drydock).post_index is False
+    assert cli.main(args) == 2
+    assert capsys.readouterr().err == 'qd: the post index is off: set post_index = true under [ship] to use it\n'
+    toml = drydock / 'ship.toml'
+    toml.write_text(toml.read_text().replace('[ship]', '[ship]\npost_index = "true"', 1))
+    assert cli.main(args) == 2
+    assert capsys.readouterr().err == 'qd: ship.post_index must be true or false\n'
 
 
 def test_reference_and_thread_use_the_canonical_bytes(ordinary_store, holder):
@@ -154,7 +166,7 @@ def test_ordinary_command_attempts_once_and_falls_back_to_one_read(
     assert cli.main(argv) == 0
     off = capsys.readouterr()
     toml = ship.folder / 'ship.toml'
-    toml.write_text(toml.read_text().replace('[ship]', '[ship]\npost_lookup = true', 1))
+    toml.write_text(toml.read_text().replace('[ship]', '[ship]\npost_index = true', 1))
     loads, attempts = [], []
     load = post.Store._load_current
 
@@ -177,6 +189,42 @@ def test_ordinary_command_attempts_once_and_falls_back_to_one_read(
         assert cli.main(args) == 0
         assert capsys.readouterr().out.startswith('Posted ')
     assert attempts[1:] == [(root.short, None), (root.id, None)]
+
+
+def test_thread_command_falls_back_while_index_discovery_is_blocked(
+        ordinary_store, capsys, operator, monkeypatch):
+    ship, _, root, _ = ordinary_store
+    argv = ['--ship', str(ship.folder), 'thread', root.short, '--whole']
+    assert cli.main(argv) == 0
+    off = capsys.readouterr()
+    toml = ship.folder / 'ship.toml'
+    toml.write_text(toml.read_text().replace('[ship]', '[ship]\npost_index = true', 1))
+
+    entered, release = threading.Event(), threading.Event()
+    discoveries, loads = [], []
+    ordinary, load = post_lookup.ordinary, post.Store._load_current
+
+    def blocked(store):
+        discoveries.append(store.dir)
+        entered.set()
+        release.wait()
+        return ordinary(store)
+
+    def canonical(store):
+        loads.append(store.dir)
+        return load(store)
+
+    monkeypatch.setattr(post_lookup, 'ordinary', blocked)
+    monkeypatch.setattr(post.Store, '_load_current', canonical)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(cli.main, argv)
+        try:
+            assert entered.wait(10)
+            assert result.result(timeout=10) == 0
+            assert capsys.readouterr() == off
+            assert loads == discoveries == [ship.runtime / 'post/store']
+        finally:
+            release.set()
 
 
 def test_candidate_whole_and_numbered_output_keep_the_same_receipts(
@@ -206,7 +254,7 @@ def test_candidate_whole_and_numbered_output_keep_the_same_receipts(
         assert cli.main([*argv, *options]) == 0
         off = capsys.readouterr()
         receipt = receipts[-1]
-        toml.write_text(original.replace('[ship]', '[ship]\npost_lookup = true', 1))
+        toml.write_text(original.replace('[ship]', '[ship]\npost_index = true', 1))
         assert cli.main([*argv, *options]) == 0
         assert capsys.readouterr() == off
         assert receipts[-1] == receipt

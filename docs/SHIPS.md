@@ -262,13 +262,13 @@ After that, [How to use it](../README.md#how-to-use-it) has the everyday command
 .venv/bin/qd default mine
 ```
 
-## Optional message lookup index
+## Optional post index
 
-The optional lookup index can speed up ordinary `qd thread` and `qd post --re`. Set `post_lookup = true` under `[ship]`, then run `qd post-index` for that ship in a separate terminal. Keep that terminal open while you use the index. The setting defaults to `false`.
+An optional index can speed up `qd thread` and `qd post --re`, which otherwise read every post. Set `post_index = true` under `[ship]`, then run `qd post-index` for that ship in a separate terminal, and keep that terminal open while you use it. The setting defaults to `false`.
 
-Quarterdeck checks the original posts before using an index result. If the holder is stopped, busy, or cannot confirm a result within 25 milliseconds, the command reads the original posts as usual. Threads that need additional notice history or forwarding records can use that same fallback.
+Quarterdeck checks every index answer against the posts themselves. If `qd post-index` is not running, is busy, or cannot confirm an answer within 25 milliseconds, the command reads the posts the usual way. Threads that need notice history or forwarding records are always read the usual way.
 
-To return to the ordinary reader, set `post_lookup = false` and stop the holder with Ctrl-C. The holder can rebuild its files in `runtime/post/lookup-stage1/` from the original posts.
+To stop using it, set `post_index = false` and stop `qd post-index` with Ctrl-C. After stopping `qd post-index`, you can delete `runtime/post/post-index/`. The index rebuilds from the original posts each time it starts.
 
 ## Status refresh
 

@@ -21,7 +21,7 @@ from .post_view import REFUSED, SHORTS
 from .ship import ShipError
 
 
-NAMESPACE = 'lookup-stage1'
+NAMESPACE = 'post-index'
 SOCKET = 'reader.sock'
 BUDGET_NS = 25_000_000
 RETURN_NS = 1_000_000
@@ -81,7 +81,7 @@ def try_read(store, reference, *, reader=None):
     def exchange():
         nonlocal result
         try:
-            if not ordinary(store):
+            if not ordinary(store) or not _remaining(deadline):
                 return
             request = json.dumps([deadline, reference, reader]).encode()
             if len(request) > REQUEST:
@@ -376,17 +376,18 @@ def _answer_peer(connection, holder):
 
 def hold(store):
     """Run one foreground holder; files in its namespace can be rebuilt from the store."""
-    directory = post_dir.open_directory(store.dir.parent / NAMESPACE, create=True)
+    lock_path = store.dir.parent / NAMESPACE / 'holder.lock'
+    directory = post_dir.open_directory(lock_path.parent, create=True)
     try:
         os.fchmod(directory, 0o700)
-        with os.fdopen(os.open('holder.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+        with os.fdopen(os.open(lock_path.name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
                                0o600, dir_fd=directory), 'rb') as lock:
             if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-                raise ShipError('post lookup holder lock is not a regular file')
+                raise ShipError(f'the post index lock is not a regular file: {lock_path}')
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise ShipError('a post lookup holder already owns this store') from None
+                raise ShipError('qd post-index is already running for this ship') from None
             _serve(store, directory)
     finally:
         os.close(directory)
