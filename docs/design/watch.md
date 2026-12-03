@@ -185,8 +185,10 @@ all feed fields, its collection start time, the declaration and code identities,
 and the owning service's process identity. `qd --json status` can serve it for less
 than 60 seconds, while the same service holds its lock and has a fresh heartbeat.
 Missing, partial, unreadable or older publications, uncertain ownership, changed
-code/declaration or a stopped service use the ordinary cold reading. JSON adds a
-`reading` object naming the mode, time and the served/cold label. This publication
+code/declaration, a stopped service or changed accounting evidence use the cold
+reading. JSON adds a `reading` object naming the mode, time and label. On a
+cold reading, `reading.fallback_reason` gives a fixed code for the first
+served check that failed. This publication
 is presentation only and supplies no delivery or lifecycle evidence.
 
 Each JSON call atomically updates `runtime/status/status-demand.json`. A command

@@ -66,11 +66,19 @@ def _read(runtime, name, limit=MAX_BYTES):
     return None if raw is None else json.loads(raw, object_pairs_hook=_unique_object if name == PUBLIC else None)
 
 
-def _fresh(data, bound):
+def _clock_refusal(data, bound):
     if not isinstance(data, dict) or type(data.get('wall')) is not int or type(data.get('monotonic')) is not int:
-        return False
+        return 'time-invalid'
     age, elapsed = time.time_ns() - data['wall'], time.monotonic_ns() - data['monotonic']
-    return 0 <= age < bound and 0 <= elapsed < bound and abs(age - elapsed) <= 50_000_000
+    if age >= bound or elapsed >= bound:
+        return 'aged'
+    if age < 0 or elapsed < 0 or abs(age - elapsed) > 50_000_000:
+        return 'time-invalid'
+    return None
+
+
+def _fresh(data, bound):
+    return _clock_refusal(data, bound) is None
 
 
 def request(ship):
@@ -199,39 +207,83 @@ def labelled(reading, mode, wall):
     return {**output.value(reading), 'reading': dict(mode=mode, at=at, label=label)}
 
 
-def _served_document(ship, name, *, stamp=None):
+def _document_result(ship, name, *, stamp=None):
     from . import presentation, stop_barrier
 
     if stop_barrier.status(ship.runtime):
-        return None
-    data = _read(ship.runtime, name)
+        return None, 'stop-barrier'
+    try:
+        data = _read(ship.runtime, name)
+    except FileNotFoundError:
+        return None, 'snapshot-missing'
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return None, 'snapshot-unreadable'
+    if not isinstance(data, dict) or type(data.get('format')) is not int or data['format'] != 1:
+        return None, 'snapshot-invalid'
     bound = PUBLIC_MAX_AGE_NS if name == PUBLIC else MAX_AGE_NS
-    if (not isinstance(data, dict) or type(data.get('format')) is not int or data['format'] != 1
-            or not _fresh(data, bound) or (stamp is not None and data.get('ship') != stamp)):
-        return None
+    if reason := _clock_refusal(data, bound):
+        return None, f'snapshot-{reason}'
+    if stamp is not None and data.get('ship') != stamp:
+        return None, 'declaration-changed'
+
     beat = servicectl.read_heartbeat(ship.runtime)
-    if (beat is None or type(data.get('pid')) is not int or data['pid'] <= 0 or beat[0] != data['pid']
-            or not 0 <= beat[1] <= servicectl.STALE_SECONDS or not servicectl.alive(ship.runtime)
-            or lock_holders.reading(servicectl.lock_path(ship.runtime)) != (True, data['pid'])
-            or data.get('process_start') is None or servicectl.process_start(data['pid']) != data['process_start']
-            or data.get('ship') != presentation.fingerprint(ship.file)
-            or data.get('framework') != presentation.framework_stamp()):
-        return None
-    return data
+    if beat is None:
+        return None, 'heartbeat-unavailable'
+    if type(data.get('pid')) is not int or data['pid'] <= 0 or beat[0] != data['pid']:
+        return None, 'heartbeat-owner-mismatch'
+    if not 0 <= beat[1] <= servicectl.STALE_SECONDS:
+        return None, 'heartbeat-time-invalid'
+    if not servicectl.alive(ship.runtime):
+        return None, 'service-not-live'
+    if lock_holders.reading(servicectl.lock_path(ship.runtime)) != (True, data['pid']):
+        return None, 'lock-owner-mismatch'
+    if data.get('process_start') is None or servicectl.process_start(data['pid']) != data['process_start']:
+        return None, 'process-identity-mismatch'
+    try:
+        if data.get('ship') != presentation.fingerprint(ship.file):
+            return None, 'declaration-changed'
+    except OSError:
+        return None, 'declaration-unavailable'
+    try:
+        if data.get('framework') != presentation.framework_stamp():
+            return None, 'framework-changed'
+    except OSError:
+        return None, 'framework-unavailable'
+    return data, None
+
+
+def _served_document(ship, name, *, stamp=None):
+    return _document_result(ship, name, stamp=stamp)[0]
+
+
+def served_result(ship):
+    """Return the ordinary reading or the fixed label of its first refusal."""
+    from . import accounting_health, watch
+
+    try:
+        data, reason = _document_result(ship, NAME)
+        if data is None:
+            return None, reason
+        reading = data.get('reading')
+        if not _complete(reading):
+            return None, 'reading-incomplete'
+        if reading['service'] != 'ok' or reading['facts']['service'] != 'ok':
+            return None, 'snapshot-service-unhealthy'
+        state = watch.service_state(ship.runtime)
+        if state != 'ok':
+            return None, 'pass-busy' if state.startswith('busy ') else 'service-state-changed'
+        accounting = watch.accounting_reading(ship.runtime, 'ok')
+        if reading['facts']['accounting'] != accounting:
+            return None, 'accounting-unknown' if accounting == accounting_health.UNKNOWN else 'accounting-changed'
+        if reason := _clock_refusal(data, MAX_AGE_NS):
+            return None, f'snapshot-{reason}-after-checks'
+        return labelled(reading, 'served', data['wall']), None
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError, OverflowError):
+        return None, 'served-evidence-unavailable'
 
 
 def served(ship):
-    from . import watch
-
-    try:
-        data = _served_document(ship, NAME)
-        if (data is not None and _complete(reading := data.get('reading')) and reading['service'] == 'ok'
-                and reading['facts']['service'] == 'ok' and watch.service_state(ship.runtime) == 'ok'
-                and reading['facts']['accounting'] == watch.accounting_reading(ship.runtime, 'ok')
-                and _fresh(data, MAX_AGE_NS)):
-            return labelled(reading, 'served', data['wall'])
-    except (OSError, ValueError, TypeError, KeyError, UnicodeError, OverflowError):
-        return None
+    return served_result(ship)[0]
 
 
 def _projection(full, wall, titles, coverage):

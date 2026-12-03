@@ -49,6 +49,7 @@ def test_fresh_json_status_preserves_every_feed_field(published, monkeypatch):
     label = result.pop('reading')
     assert result == output.value(cold)
     assert label['mode'] == 'served' and label['label'] == 'served: service reading at ' + label['at']
+    assert set(label) == {'mode', 'at', 'label'}
     assert status_snapshot.path(ship.runtime).read_bytes() == before
     assert status_snapshot.requested(ship)
 
@@ -115,6 +116,10 @@ def test_pending_and_changed_accounting_evidence_agree_across_views(published, m
 
     reading = status()
     assert reading['reading']['mode'] == ('served' if change == 'none' else 'cold')
+    if change == 'busy-loop':
+        assert reading['reading']['fallback_reason'] == 'pass-busy'
+    if change == 'committed':
+        assert reading['reading']['fallback_reason'] == 'accounting-changed'
     assert reading['service'] == state and reading['facts']['accounting'] == accounting
     expected_detail = [accounting] if accounting else []
     for verb in ('status', 'watch'):
@@ -148,18 +153,33 @@ def test_fresh_json_status_accepts_a_publication_without_the_waiting_seat(publis
     assert 'oldest_waiting_seat' not in result['facts']
 
 
-@pytest.mark.parametrize('change', ['missing', 'stale', 'partial', 'incomplete', 'unreadable', 'down'])
-def test_unavailable_service_reading_falls_back_cold(published, monkeypatch, change):
+@pytest.mark.parametrize(('change', 'reason'), [
+    ('missing', 'snapshot-missing'),
+    ('stale', 'snapshot-aged'),
+    ('clock-skew', 'snapshot-time-invalid'),
+    ('partial', 'snapshot-unreadable'),
+    ('incomplete', 'reading-incomplete'),
+    ('bad-envelope', 'snapshot-invalid'),
+    ('unreadable', 'snapshot-unreadable'),
+    ('down', 'service-not-live'),
+])
+def test_unavailable_service_reading_falls_back_cold(published, monkeypatch, change, reason):
     ship, lock, clock, original = published
     path = status_snapshot.path(ship.runtime)
     if change == 'missing':
         path.unlink()
     elif change == 'stale':
         clock[:] = [value + status_snapshot.MAX_AGE_NS for value in clock]
+    elif change == 'clock-skew':
+        clock[0] += 50_000_001
     elif change == 'partial':
         path.write_text('{')
     elif change == 'incomplete':
-        path.write_text(json.dumps(dict(format=1)))
+        publication = json.loads(path.read_text())
+        del publication['reading']['facts']
+        path.write_text(json.dumps(publication))
+    elif change == 'bad-envelope':
+        path.write_text(json.dumps(dict(format=2)))
     elif change == 'unreadable':
         read = status_snapshot._read
         def unavailable(runtime, name, *args):
@@ -179,6 +199,7 @@ def test_unavailable_service_reading_falls_back_cold(published, monkeypatch, cha
     label = result.pop('reading')
     assert calls == [True] and label['mode'] == 'cold'
     assert label['label'] == 'cold: independent reading at ' + label['at']
+    assert label['fallback_reason'] == reason
     assert result == output.value(original if change != 'down' else cold(ship, SimpleNamespace()))
 
 
@@ -186,10 +207,70 @@ def test_failed_demand_write_keeps_cold_reader_even_with_a_fresh_publication(pub
     _, _, _, original = published
     def unavailable(*args, **kwargs):
         raise PermissionError('ordinary unwritable destination')
+    def unused(*args, **kwargs):
+        raise AssertionError('a failed demand write must not read the publication')
+
     monkeypatch.setattr(status_snapshot, '_write', unavailable)
+    monkeypatch.setattr(status_snapshot, '_read', unused)
     result = status()
-    assert result.pop('reading')['mode'] == 'cold'
+    label = result.pop('reading')
+    assert label['mode'] == 'cold' and label['fallback_reason'] == 'demand-write-failed'
     assert result == output.value(original)
+
+
+def test_accounting_evidence_expires_before_the_served_reading(published, monkeypatch):
+    ship, _, clock, _ = published
+    observed = time.time()
+    accounting_now = [observed]
+    monkeypatch.setattr(accounting_health, 'time', SimpleNamespace(time=lambda: accounting_now[0]))
+    health = accounting_health.Health()
+    accounting_health.publish(ship.runtime, health)
+    assert presentation.publish(ship, SimpleNamespace(), presentation.framework_stamp(), None, None)
+    clock[:] = [time.time_ns(), time.monotonic_ns()]
+    pid = servicectl.read_heartbeat(ship.runtime)[0]
+    monkeypatch.setattr(servicectl, 'read_heartbeat', lambda *args, **kwargs: (pid, 0.1))
+    monkeypatch.setattr(servicectl, 'read_pass', lambda *args, **kwargs: (pid, 10.01, 'status'))
+
+    accounting_now[0] = observed + servicectl.STALE_SECONDS - 0.01
+    first = status()
+    assert first['reading']['mode'] == 'served'
+    assert first['facts']['accounting'] == accounting_health.PENDING
+
+    clock[:] = [stamp + 10_010_000_000 for stamp in clock]
+    accounting_now[0] = observed + servicectl.STALE_SECONDS + 0.01
+    result = status()
+    assert result['reading']['mode'] == 'cold'
+    assert result['reading']['fallback_reason'] == 'accounting-unknown'
+    assert result['service'] == 'ok'
+    assert result['facts']['accounting'] == accounting_health.UNKNOWN
+
+
+@pytest.mark.parametrize('expired_clock', [0, 1], ids=['wall', 'monotonic'])
+def test_either_clock_aging_to_its_bound_stops_before_live_checks(published, monkeypatch, expired_clock):
+    ship, _, clock, _ = published
+    clock[:] = [value + status_snapshot.MAX_AGE_NS - 1 for value in clock]
+    clock[expired_clock] += 1
+    def unused(*args, **kwargs):
+        raise AssertionError('a stale publication must stop before reading live service state')
+
+    monkeypatch.setattr(watch, 'service_state', unused)
+    assert status_snapshot.served_result(ship) == (None, 'snapshot-aged')
+
+
+@pytest.mark.parametrize(('elapsed', 'reason'), [
+    (status_snapshot.MAX_AGE_NS, 'snapshot-aged-after-checks'),
+    (50_000_001, 'snapshot-time-invalid-after-checks'),
+])
+def test_freshness_failure_during_validation_reports_the_last_check(published, monkeypatch, elapsed, reason):
+    ship, _, clock, _ = published
+    accounting_reading = watch.accounting_reading
+
+    def expire_snapshot(*args):
+        clock[0] += elapsed
+        return accounting_reading(*args)
+
+    monkeypatch.setattr(watch, 'accounting_reading', expire_snapshot)
+    assert status_snapshot.served_result(ship) == (None, reason)
 
 
 def test_demand_never_renews_the_readings_time(published):

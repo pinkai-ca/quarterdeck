@@ -1357,11 +1357,16 @@ def cmd_status(args: argparse.Namespace) -> Reading:
         import time
         # A jail cannot reach the real status folder; its served reading is absent.
         # An unwritable demand destination also keeps the independent reader.
-        if status_snapshot.request(ship) and (served := status_snapshot.served(ship)) is not None:
-            return Reading({**served, **fleet}, watch.render_table)
+        if status_snapshot.request(ship):
+            served, reason = status_snapshot.served_result(ship)
+            if served is not None:
+                return Reading({**served, **fleet}, watch.render_table)
+        else:
+            reason = 'demand-write-failed'
         wall = time.time_ns()
-        reading = watch.status_reading(ship, Tmux.for_ship(ship))
-        return Reading({**status_snapshot.labelled(reading, 'cold', wall), **fleet}, watch.render_table)
+        reading = status_snapshot.labelled(watch.status_reading(ship, Tmux.for_ship(ship)), 'cold', wall)
+        reading['reading']['fallback_reason'] = reason
+        return Reading({**reading, **fleet}, watch.render_table)
     from . import program_holds
 
     with program_holds.status_pass():
