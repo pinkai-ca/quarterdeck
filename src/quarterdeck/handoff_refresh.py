@@ -265,6 +265,20 @@ def _identity(record):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+UNPROVED_END = 'its end is not proved by its record'
+
+
+def unproved(state, turns) -> str | None:
+    """Why the last turn the reading closed is not its last proved complete turn, or None. Its reason is the reading's
+    own fixed queue reason where it gives one, else UNPROVED_END. Refused as before, but never called stale: a later
+    turn the reading proved, or input after the handoff, is still a stale handoff (stale())."""
+    last = state.completed_turns[-1] if state.completed_turns else None
+    if not turns or last is not None and (turns[-1].index, turns[-1].started, turns[-1].ended) == (
+            last.index, last.started, last.ended):
+        return None
+    return state.queue_error or UNPROVED_END
+
+
 def stale(state, turns, handoff_at, report_at) -> bool:
     """Whether the handoff and report are not both in the record's last turn, after its input, with no input after
     them: started <= input <= handoff <= report <= ended, with no allowance. ``turns`` are every turn the same reading
@@ -334,6 +348,8 @@ def check(service, seat, order_id, store, *, own=None):
         before, state, turns = None, None, []
     if state is None or state.turn_open is not False or not state.completed_turns:
         return None, 'its turn is open or its record cannot be read'
+    if (why := unproved(state, turns)) is not None:
+        return None, f'its last turn is not proved complete: {why}'
     if stale(state, turns, handoff.at, report.at):
         return None, ('its handoff is stale: its handoff and report are not both in its last turn, after that '
                       "turn's input, with no turn or input after them")

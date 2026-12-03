@@ -22,7 +22,7 @@ import shlex
 import sys
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
@@ -34,6 +34,7 @@ from .claude_record import entries as entries
 from .claude_record import input_rows, inspect_entries
 from .types import AUTHENTICATION, Inputs, State, TurnFailure, ControlAnswer, ControlContext, ControlInterruption
 from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejected_limit_info
+from .claude_background import deferred_tools_record
 from .claude_background import (notification as background_notification, BackgroundBash, BRIDGE_EVENT_ID, LINKED_VERSION,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
                                 AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
@@ -1097,6 +1098,11 @@ class _ClaudeState(State):
     input_hold: str | None = None  # an input the record holds by name, of unknown time; no screen lifts it
 
 
+# 2.1.331 sometimes stamps its deferred-tools record (claude_background.deferred_tools_record) after the assistant
+# row parented to it: measured as always exactly 1 ms, never more.
+DEFERRED_TOOLS_SKEW = timedelta(milliseconds=1)
+
+
 @dataclass
 class _WatchTurn:
     """The root lineage from a proved recorded watch callback to its own timed end.
@@ -1113,13 +1119,15 @@ class _WatchTurn:
     latest: datetime
     answered: bool = False
     pending: dict = field(default_factory=dict)  # a calling row's uuid -> [its message id, its calls not answered]
+    early: datetime | None = None  # after a deferred-tools record: the earliest its assistant child may be stamped
 
     def linked(self, row, at, session, *, parent=None):
         parent = self.parent if parent is None else parent
         return (self.parent is not None and row.get('version') == TYPED_PASTE_VERSION
                 and linked_root(row, session) and row.get('session_id', session) == session
                 and row.get('parentUuid') == parent and native_task_id(row.get('uuid'))
-                and row['uuid'] != parent and dated_row(at, row) is not None and at >= self.latest)
+                and row['uuid'] != parent and dated_row(at, row) is not None
+                and at >= (self.early if self.early is not None and row.get('type') == 'assistant' else self.latest))
 
     def advance(self, row, at, session):
         kind = row.get('type')
@@ -1136,7 +1144,7 @@ class _WatchTurn:
             self.pending[call][1] -= 1
             if not self.pending[call][1]:
                 del self.pending[call]
-            self.parent, self.latest = row['uuid'], at
+            self.parent, self.latest, self.early = row['uuid'], at, None
             return
         message = row.get('message') if isinstance(row.get('message'), dict) else {}
         if (not self.linked(row, at, session)
@@ -1145,7 +1153,9 @@ class _WatchTurn:
                 or kind == 'assistant' and any(owner != message.get('id') for owner, _ in self.pending.values())):
             self.parent = None
             return
-        self.parent, self.latest = row['uuid'], at
+        self.parent = row['uuid']
+        self.latest = at
+        self.early = at - DEFERRED_TOOLS_SKEW if deferred_tools_record(row) else None
         self.answered |= kind == 'assistant'
         content = message.get('content') if kind == 'assistant' else None
         calls = sum(1 for block in content if isinstance(block, dict) and block.get('type') == 'tool_use') \

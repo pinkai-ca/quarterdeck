@@ -707,3 +707,31 @@ def test_a_refused_handoff_given_by_its_short_id_is_still_caught(ship, tmux, mon
     said = case.act()
     assert said.startswith('refused: ') and case.handoff.id in said, said
     assert case.now().launched().pid == case.pid and case.uses() == []
+
+
+@pytest.mark.parametrize('queue_error, reason', [(None, handoff_refresh.UNPROVED_END),
+                                                 ('task notification queue unresolved',
+                                                  'task notification queue unresolved')])
+def test_an_unproved_last_turn_is_refused_as_not_proved_complete_never_as_stale(ship, tmux, monkeypatch,
+                                                                                 queue_error, reason):
+    """The reading closed a later turn it could not prove complete: still refused, but named for what it is."""
+    case = Case(ship, tmux, monkeypatch)
+    last = case.state.completed_turns[-1]
+    unproved = replace(last, index=last.index + 1, started=case.report.at + timedelta(seconds=5),
+                       ended=case.report.at + timedelta(seconds=9))
+    case.state = replace(case.state, queue_error=queue_error)
+    monkeypatch.setattr(FakeHarness, 'read', lambda harness, record: (case.state, [last, unproved]))
+    said = case.act()
+    refused(case, said, f'its last turn is not proved complete: {reason}')
+    assert 'stale' not in said
+
+
+def test_a_proved_later_turn_is_still_a_stale_handoff(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    last = case.state.completed_turns[-1]
+    later = replace(last, index=last.index + 1, started=case.report.at + timedelta(seconds=5),
+                    ended=case.report.at + timedelta(seconds=9))
+    case.state = replace(case.state, completed_turns=(last, later))
+    said = case.act()
+    refused(case, said, 'its handoff is stale')
+    assert 'not proved complete' not in said

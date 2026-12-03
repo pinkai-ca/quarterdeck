@@ -2671,6 +2671,26 @@ def absorbed_attachment(row, text, removal):
 
 
 # Bookkeeping rows the watch reader already reads as ordinary while an absorbed watch finishes its turn.
+DEFERRED_TOOLS_KEYS = frozenset({'entries', 'toolInputCopies', 'type'})
+
+
+def deferred_tools_record(row) -> bool:
+    """2.1.331's root deferred-tools bookkeeping: an attachment filed just before the assistant row parented to it."""
+    value = row.get('attachment')
+    return (row.get('type') == 'attachment' and row.get('version') == LINKED_VERSION and not row.get('isSidechain')
+            and isinstance(value, dict) and value.keys() == DEFERRED_TOOLS_KEYS
+            and value['type'] == 'deferred_tools_record')
+
+
+def thinking_only(row, stop) -> bool:
+    """An assistant row of one thinking block alone, ending with ``stop``."""
+    message = row.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    return (row.get('type') == 'assistant' and isinstance(message, dict) and message.get('role') == 'assistant'
+            and message.get('stop_reason') == stop and isinstance(content, list) and len(content) == 1
+            and isinstance(content[0], dict) and content[0].get('type') == 'thinking')
+
+
 WATCH_METADATA = ('api-request', 'api-request-blob', 'api-request-shape', 'data-flow-records', 'last-prompt',
                   'tools-used', 'custom-title', 'agent-name', 'mode', 'permission-mode', 'session-owner', 'atis-latch')
 
@@ -3126,6 +3146,8 @@ class WatchCompletionQueue:
         if phase in ('last-answer', 'finish') and kind == 'assistant':
             if not native_task_id(row.get('uuid')) or at <= pending.enqueued_at:
                 return None
+            if phase == 'last-answer' and thinking_only(row, 'end_turn') and at <= pending.disposed_at:
+                return 'ordinary'  # the final answer's thinking row, before its text (measured on 2.1.331)
             message = row.get('message')
             if not isinstance(message, dict) or message.get('role') != 'assistant':
                 return None
@@ -3171,7 +3193,10 @@ class WatchCompletionQueue:
     def queue_disposition(self, pending, row, at):
         if row.get('sessionId') != self.session or at is None or at <= pending.enqueued_at:
             return None
-        if (pending.phase == 'dequeue' and row.get('operation') == 'dequeue' and row.keys() == QUEUE_KEYS):
+        # A watch armed in an earlier turn that completes as a later typed turn ends is dequeued there, as one armed
+        # in that turn is (measured on 2.1.331): the 'foreground' phase found no foreground call before it.
+        if (pending.phase in ('dequeue', 'foreground') and row.get('operation') == 'dequeue'
+                and row.keys() == QUEUE_KEYS):
             pending.phase, pending.disposed_at = 'last-answer', at
             return 'private'
         if (pending.phase == 'remove' and row.get('operation') == 'remove'
