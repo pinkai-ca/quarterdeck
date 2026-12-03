@@ -151,7 +151,7 @@ qd fresh engineering                  # a new conversation, with its brief and o
 `qd restart <seat>` handles a missing or unconfirmed conversation differently depending on the seat.
 
 - For a seat in a session you own, it refuses and prints the reason. If you choose to start a new conversation that carries the seat's handoff, use `qd fresh <seat>`.
-- For a crew seat whose old program can still run, it prints the reason and the handoff order ID. The ship waits for the seat's report and an idle break before starting a new conversation. If the old program can no longer run, it tries to start a new conversation at once without waiting for a handoff, and reports the reason or says that the launch changed, a previous handoff or another hold blocked the start, or the start could not be confirmed.
+- For a crew seat whose old program can still run, it prints the reason and the handoff order ID. The ship waits for the seat's report and an idle break before starting a new conversation. If the old program can no longer run, it tries to start a new conversation at once, without waiting for a handoff. It then prints one of three things: the reason it started one; that a changed launch, a previous handoff or another hold blocked the start; or that the start could not be confirmed.
 
 See what it cost, and that all is well:
 
