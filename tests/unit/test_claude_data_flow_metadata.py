@@ -658,3 +658,27 @@ def test_every_label_the_line_may_carry_is_a_known_reason():
     assert len(claude.UNKNOWN_ROW_REASONS) == 6
     assert all(person_quiet._known(seat, reason) for reason in claude.UNKNOWN_ROW_REASONS)
     assert not person_quiet._known(seat, claude.UNKNOWN_ROW + ' [anything else]')
+
+
+@pytest.mark.parametrize('tool_name', [['RemoteControlInput'], {'name': 'RemoteControlInput'}, 7, None],
+                         ids=['list', 'dict', 'number', 'null'])
+def test_an_odd_tool_name_in_an_unmeasured_row_gives_the_kind_alone_and_never_raises(tmp_path, tool_name):
+    """A reader never fails on a record's odd field: an unhashable or other non-string tool_name in an unmeasured row
+    gives the row's kind alone, and the quiet time reads unknown in its fixed words."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from quarterdeck import person_quiet
+
+    native = Native(tmp_path / 'record.jsonl', 'claude')
+    native.finish()
+    native.rows.append(metadata(native, 'data-flow-records', records=[
+        dict(event_id=EVENT.format(5), tool_name=tool_name), REMOTE_INPUT]))
+    native.flush()
+    harness = claude.ClaudeHarness()
+    with pytest.raises(ValueError) as raised:
+        harness.person_inputs(native.path, ())
+    assert str(raised.value) == f'{claude.UNKNOWN_ROW} [data-flow-records]'
+    launched = SimpleNamespace(pane='%1', pid=1, at='2032-01-01T00:00:00+00:00', harness='claude')
+    seat = SimpleNamespace(harness=harness, launched=lambda: launched, record=lambda: native.path)
+    fact = person_quiet.read(seat, datetime.now(timezone.utc))  # the caller: unknown, with the fixed words
+    assert fact['at'] is None and fact['reason'] == f'{claude.UNKNOWN_ROW} [data-flow-records]'

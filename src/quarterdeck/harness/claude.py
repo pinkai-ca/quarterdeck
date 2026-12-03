@@ -152,8 +152,10 @@ def _unknown_row_label(row) -> str | None:
     if kind not in DATA_FLOW_ROWS:
         return None
     records = row.get('records') if kind == 'data-flow-records' else None
-    names = {item.get('tool_name') for item in records if isinstance(item, dict)} if isinstance(records, list) else set()
-    named = [name for name in REMOTE_CONTROL_EVENTS if names == {name}]
+    names = [item.get('tool_name') for item in records if isinstance(item, dict)] if isinstance(records, list) else []
+    if not all(isinstance(name, str) for name in names):
+        return kind  # only string names are read: an odd field gives the kind alone, and never raises
+    named = [name for name in REMOTE_CONTROL_EVENTS if set(names) == {name}]
     return f'{kind}: {named[0]}' if named else kind
 
 
