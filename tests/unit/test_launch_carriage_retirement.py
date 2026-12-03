@@ -346,7 +346,12 @@ def test_new_positive_evidence_wakes_a_certified_pass_without_attempt_or_store_c
     else:
         source = post_reads.receipts_path(s.runtime, 'builder')
         source.parent.mkdir(parents=True)
-    before = (row.path.stat(), s.store.dir.stat())
+
+    def stamp(path):
+        stat = path.stat()
+        return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+
+    before = stamp(row.path), stamp(s.store.dir)
     retirement.due(s)
     retirement.due(s)  # the first native scan adds the relevant record to the gate's inputs
     assert s.post_retirement_gate.certificate is not None
@@ -355,7 +360,7 @@ def test_new_positive_evidence_wakes_a_certified_pass_without_attempt_or_store_c
         native_input(source, post.typed([message]))
     else:
         post_reads._write(source, 'builder', {message.id: '2000-01-01T00:00:09.100000+00:00'})
-    assert (row.path.stat(), s.store.dir.stat()) == before
+    assert (stamp(row.path), stamp(s.store.dir)) == before
     retirement.due(s)
     assert s.post_retirement_counts['attempts'] == 1
     assert not row.path.exists()
