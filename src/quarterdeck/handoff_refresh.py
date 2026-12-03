@@ -309,6 +309,7 @@ def check(service, seat, order_id, store, *, own=None):
         handoff = store.get(handoff_id)
     except ShipError:
         return None, f'handoff {handoff_id} does not exist'
+    handoff_id = handoff.id  # a short id, as qd post prints it first, is compared and recorded by its full id
     if ((handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', seat.name, seat.name, order.id)
             or not (order.at <= handoff.at <= report.at) or not store.is_open(handoff)):
         return None, f'{handoff_id} is not its open handoff posted in answer to {order_id}'

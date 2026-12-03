@@ -39,7 +39,8 @@ def ship(drydock, tmux, monkeypatch):
 class Case:
     """One seat with its request, handoff and report, and a stand-in record whose last turn covers the report."""
 
-    def __init__(self, ship, tmux, monkeypatch, name='worker-1', statement=None, why='compactions', **state):
+    def __init__(self, ship, tmux, monkeypatch, name='worker-1', statement=None, why='compactions', written=None,
+                 **state):
         self.ship, self.name, self.why = ship, name, why
         self.seat = seatmod.Seat(ship, ship.seat(name), tmux)
         self.seat.up()
@@ -51,7 +52,8 @@ class Case:
                                     subject=handoff_refresh.SUBJECT)
         self.handoff = self.store.new('order', name, name, 'synthetic handoff: next steps', re=self.order.id)
         statement = statement if statement is not None else (OFFICE if person else CREW)
-        self.report = self.store.new('report', name, post.SHIP, f'Handoff: {self.handoff.id}\n{statement}',
+        written = written(self) if written is not None else self.handoff.id  # the id as the seat wrote it
+        self.report = self.store.new('report', name, post.SHIP, f'Handoff: {written}\n{statement}',
                                      re=self.order.id)
         turn = Turn(index=1, started=self.order.at, ended=self.report.at + timedelta(milliseconds=50),
                     input='synthetic', reply='', model=None, tokens=None, timed=True)
@@ -662,3 +664,46 @@ def test_a_refusal_a_failure_and_an_unsettled_start_each_say_the_reason_given(sh
     failed = [line for line in handoff_refresh.status(ship, case_seat(ship, tmux)) if 'failed' in line]
     assert failed and all(words in line for line in failed), failed
     claims_no_fact('\n'.join(notices + failed))
+
+
+@pytest.mark.parametrize('written', ['short', 'full'])
+def test_a_handoff_given_by_its_short_or_full_id_starts_the_seat_fresh_on_its_full_id(ship, tmux, monkeypatch, written):
+    """qd post prints the short id first: it names the same handoff, compared and recorded by its full id."""
+    form = (lambda case: post.short_of(case.handoff.id)) if written == 'short' else None
+    case = Case(ship, tmux, monkeypatch, written=form)
+    if written == 'short':
+        assert post.short_of(case.handoff.id) in case.report.body and case.handoff.id not in case.report.body
+    said = case.act()
+    assert 'refused' not in said, said
+    [use] = case.uses()
+    assert (use['phase'], use['handoff']) == ('done', case.handoff.id)
+
+
+def test_a_foreign_order_given_by_its_short_id_still_refuses(ship, tmux, monkeypatch):
+    foreign = []
+
+    def written(case):
+        foreign.append(case.store.new('order', 'captain', 'worker-1', 'an order from another seat', re=case.order.id))
+        return post.short_of(foreign[0].id)
+    case = Case(ship, tmux, monkeypatch, written=written)
+    refused(case, case.act(), 'not its open handoff')
+
+
+def test_a_used_handoff_given_by_its_short_id_is_still_caught(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch, written=lambda case: post.short_of(case.handoff.id))
+    earlier = case.store.new('order', 'operator', 'captain', 'an earlier request', subject=handoff_refresh.SUBJECT)
+    used = dict(version=1, seat='captain', order=earlier.id, handoff=case.handoff.id, phase='done')
+    monkeypatch.setattr(handoff_refresh, 'records', lambda runtime: [used])
+    said = case.act()
+    assert said.startswith('refused: ') and f'handoff {case.handoff.id} was already used' in said, said
+    assert case.now().launched().pid == case.pid
+
+
+def test_a_refused_handoff_given_by_its_short_id_is_still_caught(ship, tmux, monkeypatch):
+    from quarterdeck import refusal
+    case = Case(ship, tmux, monkeypatch, written=lambda case: post.short_of(case.handoff.id))
+    real = refusal.excluded
+    monkeypatch.setattr(refusal, 'excluded', lambda runtime, seat: real(runtime, seat) | {case.handoff.id})
+    said = case.act()
+    assert said.startswith('refused: ') and case.handoff.id in said, said
+    assert case.now().launched().pid == case.pid and case.uses() == []
