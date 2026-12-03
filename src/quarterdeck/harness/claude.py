@@ -454,11 +454,23 @@ def _reactive_auto_boundary(row: dict, metadata: dict) -> bool:
         return False
     fields = metadata.keys() - {cover_start}
     discovered_tools = {'preCompactDiscoveredTools'}
+    artifact_versions = 'preCompactArtifactReadVersions'
     if fields == metadata_fields:
         if cover_start not in metadata:
             return False
     elif 'isMeta' in row:
-        if fields != metadata_fields | discovered_tools:
+        if fields - {artifact_versions} != metadata_fields | discovered_tools:
+            return False
+        # Measured: this form may also carry a list of the artifact read versions, of dictionaries; their values
+        # are never read here.
+        if artifact_versions in fields:
+            versions = metadata[artifact_versions]
+            if (not isinstance(versions, list) or not versions
+                    or not all(isinstance(version, dict) for version in versions)):
+                return False
+    elif fields == metadata_fields | {'precomputed'}:
+        # Measured: a precomputed form with no discovered tools, its organisations' cover start set.
+        if metadata['precomputed'] is not True or metadata.get(cover_start) is not True:
             return False
     elif fields != metadata_fields | discovered_tools | {'precomputed'} or metadata['precomputed'] is not True:
         return False

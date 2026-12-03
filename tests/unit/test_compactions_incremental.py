@@ -103,14 +103,18 @@ def candidate_boundary(native, trigger, anchor='synthetic-summary', *, form='wit
                    'preCompactOrganizations': ['synthetic-org'],
                    'preCompactOrganizationsCoverStart': True,
                })
-    if form in ('is-meta', 'is-meta-cover-only'):
+    if form in ('is-meta', 'is-meta-cover-only', 'is-meta-artifacts'):
         row['isMeta'] = False
-    if form in ('precomputed', 'is-meta'):
+    if form in ('precomputed', 'is-meta', 'is-meta-artifacts'):
         metadata = row['compactMetadata']
         del metadata['preCompactOrganizationsCoverStart']
         metadata['preCompactDiscoveredTools'] = ['SyntheticTool']
         if form == 'precomputed':
             metadata['precomputed'] = True
+    if form == 'is-meta-artifacts':  # measured: a list of dictionaries, whose values the reader never reads
+        row['compactMetadata']['preCompactArtifactReadVersions'] = [{'synthetic': 1}, {'synthetic': 2}, {}]
+    if form == 'precomputed-cover':  # measured: precomputed, no discovered tools, the cover start set
+        row['compactMetadata']['precomputed'] = True
     return row
 
 
@@ -122,6 +126,9 @@ def candidate_boundary(native, trigger, anchor='synthetic-summary', *, form='wit
     ('auto', 'is-meta', False),
     ('auto', 'is-meta', True),
     ('auto', 'is-meta-cover-only', True),
+    ('auto', 'precomputed-cover', True),
+    ('auto', 'is-meta-artifacts', False),
+    ('auto', 'is-meta-artifacts', True),
 ])
 @pytest.mark.parametrize('compatibility', [False, True], ids=['streaming', 'full'])
 def test_interactive_candidate_boundary_counts_once_and_preserves_the_turn(
@@ -147,7 +154,7 @@ def test_interactive_candidate_boundary_counts_once_and_preserves_the_turn(
     assert [item.text for item in claude.inputs(native.path)] == ['Synthetic task']
 
 
-@pytest.mark.parametrize('variant', ['full', 'precomputed', 'replacement', 'headless', 'missing-cover',
+@pytest.mark.parametrize('variant', ['full', 'replacement', 'headless', 'missing-cover',
                                     'wrong-anchor', 'wrong-token-type', 'wrong-parent', 'missing-version'])
 def test_distinct_or_malformed_candidate_auto_boundary_leaves_the_count_unknown(tmp_path, variant):
     native = history(tmp_path, 'claude')
@@ -158,8 +165,6 @@ def test_distinct_or_malformed_candidate_auto_boundary_leaves_the_count_unknown(
     metadata = row['compactMetadata']
     if variant in ('full', 'replacement'):
         del metadata['preservedSegment'], metadata['preservedMessages']
-    if variant == 'precomputed':
-        metadata['precomputed'] = True
     if variant == 'headless':
         metadata['runningTurnPrompt'] = {}
     if variant == 'missing-cover':
@@ -196,6 +201,25 @@ def test_distinct_or_malformed_candidate_auto_boundary_leaves_the_count_unknown(
     ('is-meta', dict(unmeasured=True), {}),
     ('is-meta', {}, dict(preCompactOrganizations=[])),
     ('is-meta', {}, dict(preCompactDiscoveredTools=[None])),
+    # The precomputed form with no discovered tools (measured with its cover start set).
+    ('precomputed-cover', {}, dict(precomputed=False)),
+    ('precomputed-cover', {}, dict(precomputed=1)),
+    ('precomputed-cover', {}, dict(preCompactOrganizationsCoverStart=None)),
+    ('precomputed-cover', dict(isMeta=False), {}),
+    ('precomputed-cover', dict(isMeta=True), {}),
+    ('precomputed-cover', {}, dict(unmeasured=True)),
+    ('precomputed-cover', {}, dict(postTokens=True)),
+    ('precomputed-cover', {}, dict(cumulativeDroppedTokens=0)),
+    ('precomputed-cover', {}, dict(preservedSegment=dict(headUuid='x', anchorUuid='other', tailUuid='y'))),
+    # The isMeta form with the artifact read versions: a list of dictionaries only.
+    ('is-meta-artifacts', {}, dict(preCompactArtifactReadVersions={'synthetic': 1})),
+    ('is-meta-artifacts', {}, dict(preCompactArtifactReadVersions=[])),
+    ('is-meta-artifacts', {}, dict(preCompactArtifactReadVersions=[{}, 'synthetic'])),
+    ('is-meta-artifacts', {}, dict(preCompactArtifactReadVersions=None)),
+    ('is-meta-artifacts', {}, dict(unmeasured=True)),
+    ('is-meta-artifacts', dict(isMeta=True), {}),
+    ('is-meta-artifacts', {}, dict(preCompactDiscoveredTools=None)),
+    ('witnessed', {}, dict(preCompactArtifactReadVersions=[{}])),  # only the isMeta form carries them
 ])
 def test_unmeasured_variants_of_the_new_auto_boundaries_leave_the_count_unknown(
         tmp_path, form, row_changes, metadata_changes):
@@ -236,3 +260,12 @@ def test_legacy_automatic_boundaries_keep_the_existing_metadata_contract(tmp_pat
         native.flush()
     reading = claude.compactions(native.path)
     assert reading.reason is None and reading.count == 1
+
+
+def test_the_precomputed_form_without_discovered_tools_needs_its_cover_start(tmp_path):
+    native = history(tmp_path, 'claude')
+    row = candidate_boundary(native, 'auto', form='precomputed-cover')
+    del row['compactMetadata']['preCompactOrganizationsCoverStart']
+    native.flush()
+    reading = claude.compactions(native.path)
+    assert reading.count is None and reading.reason is not None
