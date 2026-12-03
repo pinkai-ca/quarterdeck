@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import harness, keyfile, providers, standing
+from .harness import setup_programs
 from .harness.capabilities import SuggestedValue, new_effort, setup_effort_waits_for_model
 from .ship import Ship, ShipError, loopback_endpoint
 from .setup_answers import MISSING, ROLES, put
@@ -180,7 +181,8 @@ def build(conversation, operations, text: str, orders: str, defaults: dict, avai
     programs = MISSING if desk_only else c.supplied("programs")
     restricted = programs is not MISSING
     candidates = (setup.program_list(c.ask("programs", "Programs"), available) if restricted
-                  else sorted(name for name in setup.STANDARD_PROGRAMS if name in available and available[name][0].passed))
+                  else sorted(name for name in setup_programs.STANDARD_PROGRAMS
+                              if name in available and available[name][0].passed))
     if restricted and len(candidates) == 1:
         hints = harness.get(candidates[0]).setup_metadata()
         if hints.seat_limit is not None and hints.seat_limit < len(roles):

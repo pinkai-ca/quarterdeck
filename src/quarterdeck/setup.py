@@ -16,12 +16,10 @@ from pathlib import Path
 
 from . import doctor, harness, keyfile, providers, ship as ships, standing
 from .drill import Check
+from .harness import setup_programs
 from .ship import Ship, ShipError
 from .setup_answers import Conversation, MAPS, SCALARS, ROLES, MISSING, read_answers
 from . import setup_answers, setup_proposal
-
-
-STANDARD_PROGRAMS = ("claude", "codex", "grok", "antigravity", "opencode", "pi")
 
 
 def _git_marker(folder: Path) -> bool | None:
@@ -500,24 +498,19 @@ def first_step(args: argparse.Namespace, *, operations: Operations | None = None
                        life=answers.get("life"))
 
 
-def program_label(name: str) -> str:
-    reader = harness.get(name)
-    return f"{reader.display_name or name.capitalize()} ({name})"
-
-
 def show_programs(conversation: Conversation, available: dict) -> None:
     conversation.say("Programs")
-    for name in STANDARD_PROGRAMS:
+    for name in setup_programs.STANDARD_PROGRAMS:
         found = name in available and available[name][0].passed
         presence = "found on PATH" if found else "not found on PATH"
-        conversation.say(f"{program_label(name)}: {presence}")
+        conversation.say(f"{setup_programs.label(name)}: {presence}")
 
 
 def require_program(name: str, available: dict) -> None:
     if name not in available:
         raise ShipError(f"program {name!r} is not registered; choose {', '.join(available)}")
     if not available[name][0].passed:
-        raise ShipError(f"{program_label(name)} is not on PATH. "
+        raise ShipError(f"{setup_programs.label(name)} is not on PATH. "
                         "Install it or add it to PATH, or choose a program that was found.")
 
 
