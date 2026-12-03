@@ -162,7 +162,14 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
             if stopped and not restart and not immediate:
                 return FreshHandoffResult('held', f'{name}: the observed launch is no longer running.')
             if not stopped and not immediate and (pane is None or pane.dead):
-                return FreshHandoffResult('held', f'{name}: its program or pane could not be identified. The restart waits.')
+                return FreshHandoffResult(
+                    'held',
+                    f'{name}: its program or pane could not be identified. The restart waits.\n'
+                    f'Check the seat with `qd watch {name}`. Run `qd restart {name}` again once the ship sees '
+                    "the seat's original pane, or once the old program has exited and the ship can confirm it. "
+                    "`qd stop` does not settle this, and no command can force it. If neither happens, "
+                    "the operator has to look at the seat's pane and program.",
+                )
             with post.admission(runtime, name):
                 data = load(runtime, name)
                 current = data is not None and data.get('launch') == launch
