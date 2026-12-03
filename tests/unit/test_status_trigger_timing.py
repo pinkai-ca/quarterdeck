@@ -135,15 +135,17 @@ def summary(actor):
     return row
 
 
-def counts(*, steps=1, calls=1, line=0, same_line=0, sources=None):
+def counts(*, steps=1, calls=1, line=0, same_line=0, sources=None, families=None):
     row = dict(calls=calls, wall=steps * .25, cpu=steps * .125, line_compared=line, line_equal=same_line)
     if sources is not None:
         row['metadata_sources'] = sources
+    if families is not None:
+        row['metadata_unknown_families'] = families
     return row
 
 
-def unchanged(*, calls=1, sources=None):
-    return counts(steps=calls, calls=calls, line=calls, same_line=calls, sources=sources)
+def unchanged(*, calls=1, sources=None, families=None):
+    return counts(steps=calls, calls=calls, line=calls, same_line=calls, sources=sources, families=families)
 
 
 def test_trigger_rows_follow_precedence_and_only_due_checks_read(actor, monkeypatch):
@@ -299,58 +301,95 @@ def test_line_baseline_crosses_rows_and_windows_while_the_whole_reading_is_publi
         assert sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() not in raw
 
 
-@pytest.mark.parametrize('path, source', [
-    ('ship.toml', 'declaration'),
-    (f'runtime/trusted/{SEAT}/launch.json', 'launch_or_pin'),
-    (f'runtime/trusted/{SEAT}/record', 'launch_or_pin'),
-    (f'runtime/seats/{SEAT}/watch-broker.json', 'hint'),
-    ('runtime/proven/check-outcomes', 'hint'),
-    ('runtime/seat-holds.json', 'service_owned'),
-    (f'runtime/trusted/{SEAT}/person-quiet.json', 'service_owned'),
-    (f'runtime/trusted/{SEAT}/{MESSAGE}', 'unknown'),
-    (f'runtime/seats/{SEAT}/person-quiet.json', 'unknown'),
+@pytest.mark.parametrize('path, source, family', [
+    ('ship.toml', 'declaration', None),
+    (f'runtime/trusted/{SEAT}/launch.json', 'launch_or_pin', None),
+    (f'runtime/trusted/{SEAT}/record', 'launch_or_pin', None),
+    (f'runtime/seats/{SEAT}/watch-broker.json', 'hint', None),
+    ('runtime/proven/check-outcomes', 'hint', None),
+    ('runtime/seat-holds.json', 'service_owned', None),
+    (f'runtime/trusted/{SEAT}/person-quiet.json', 'service_owned', None),
+    (f'runtime/seats/{SEAT}/watch-generation', 'unknown', 'seat_watch'),
+    (f'runtime/seats/{SEAT}/person-quiet.json', 'unknown', 'seat_local'),
+    (f'runtime/trusted/{SEAT}/human-wake-status.json', 'unknown', 'trusted_wake'),
+    (f'runtime/trusted/{SEAT}/model-mismatch.json', 'unknown', 'trusted_alarm_or_hold'),
+    (f'runtime/trusted/{SEAT}/{MESSAGE}', 'unknown', 'trusted_other'),
+    ('runtime/hwa', 'unknown', 'runtime_wake'),
+    ('runtime/server-recovery.json', 'unknown', 'server_recovery'),
+    (f'runtime/{MESSAGE}', 'unknown', 'unmatched'),
+    (f'runtime/seats/{SEAT}/home/{MESSAGE}', 'unknown', 'unmatched'),
 ])
-def test_each_metadata_source_uses_the_existing_scheduling_stamp(actor, path, source):
+def test_each_metadata_source_uses_the_existing_scheduling_stamp(actor, path, source, family):
     path = actor.service.ship.folder / path
     # The same path and file identity with a changed timestamp is sufficient to schedule a reading.
     actor.metadata[path] = (1, 2, 0o100600, 3, 4, 5)
     check(actor, 10)
     actor.metadata[path] = (1, 2, 0o100600, 3, 6, 5)
     check(actor, 16)
-    assert summary(actor)['status_requests']['metadata_change'] == {'full': {'ok': unchanged(sources={source: 1})}}
+    families = {family: 1} if family else None
+    assert summary(actor)['status_requests']['metadata_change'] == {
+        'full': {'ok': unchanged(sources={source: 1}, families=families)},
+    }
     assert actor.probes['hints'] == actor.probes['full'] == 2
 
 
 def test_concurrent_sources_count_once_each_per_request_even_when_publication_fails(actor):
     ship = actor.service.ship
     pin = ship.runtime / 'trusted' / SEAT / 'record'
-    actor.metadata[pin] = 1
+    local = ship.runtime / 'seats' / SEAT
+    actor.metadata.update({pin: 1, local / 'watch': 1})
     check(actor, 10)
     del actor.metadata[pin]
     actor.metadata.update({ship.file: 1, ship.runtime / 'seat-holds.json': 1,
-                           ship.runtime / 'retirement-status.json': 1, ship.runtime / SEAT: 1})
+                           ship.runtime / 'retirement-status.json': 1, ship.runtime / SEAT: 1,
+                           local / 'watch-generation': 1, local / 'watch-proof.json': 1,
+                           local / 'carried': 1})
+    del actor.metadata[local / 'watch']
     actor.other, actor.post = 2, 2
     actor.full_result = 'refuse'
     check(actor, 16)
     actor.full_result = 'ok'
     check(actor, 17)
     sources = dict(declaration=1, launch_or_pin=1, hint=1, service_owned=1, unknown=1)
+    families = dict(seat_watch=1, seat_local=1, unmatched=1)
     logged = summary(actor)
     assert logged['status_requests']['metadata_change'] == {
-        'full': {'failed': counts(sources=sources), 'ok': unchanged(sources=sources)}
+        'full': {'failed': counts(sources=sources, families=families),
+                 'ok': unchanged(sources=sources, families=families)},
     }
     assert actor.probes['hints'] == actor.probes['full'] == 3
     assert actor.probes['post'] == 0
     assert 'PRIVATE-SYNTHETIC' not in json.dumps(logged)
 
 
-def test_a_readable_observation_after_unavailable_metadata_is_unknown(actor):
+def test_a_readable_observation_after_unavailable_metadata_has_its_own_family(actor):
     actor.readable = False
     check(actor, 10)
     actor.readable = True
     check(actor, 16)
     assert summary(actor)['status_requests'] == {
         'first_collection': {'full': {'ok': counts()}},
-        'metadata_change': {'full': {'ok': unchanged(sources={'unknown': 1})}},
+        'metadata_change': {'full': {'ok': unchanged(sources={'unknown': 1}, families={'snapshot_unavailable': 1})}},
     }
     assert actor.probes['hints'] == actor.probes['full'] == 2
+
+
+def test_reordered_observation_has_no_changed_path(actor):
+    ship = actor.service.ship
+    path = ship.runtime / 'seats' / SEAT / MESSAGE
+    actor.metadata.update({path: None, ship.file: 1})
+    check(actor, 10)
+    actor.metadata = {ship.file: 1, path: None}
+    check(actor, 16)
+    assert summary(actor)['status_requests']['metadata_change'] == {
+        'full': {'ok': unchanged(sources={'unknown': 1}, families={'no_changed_path': 1})},
+    }
+
+
+def test_adding_a_path_stamped_absent_is_a_changed_path(actor):
+    check(actor, 10)
+    actor.metadata[actor.service.ship.runtime / 'hwa'] = None
+    check(actor, 16)
+    assert summary(actor)['status_requests']['metadata_change'] == {
+        'full': {'ok': unchanged(sources={'unknown': 1}, families={'runtime_wake': 1})},
+    }

@@ -7,7 +7,7 @@ No Facts, record state or screen is reused by this scheduler.
 
 from . import trusted_files
 from .move_hold import WALL_MOVE
-from .service_timing import StatusMetadataSource
+from .service_timing import StatusMetadataFamily, StatusMetadataSource
 
 
 def fingerprint(path):
@@ -42,6 +42,15 @@ LAUNCH_INPUTS = frozenset({
     trusted_files.RECORD, trusted_files.READERS, trusted_files.LAUNCHES, trusted_files.LAUNCH_SCRIPT,
 })
 SERVICE_OBSERVATIONS = frozenset({trusted_files.PERSON_QUIET, trusted_files.TURN_FAILURE})
+TRUSTED_WAKE_INPUTS = frozenset({
+    trusted_files.PERSON_QUIET_WAKE, trusted_files.HUMAN_WAKE, trusted_files.HUMAN_WAKE_STATUS,
+    trusted_files.HUMAN_WAKE_HISTORY,
+})
+TRUSTED_ALARM_OR_HOLD_INPUTS = frozenset({
+    *trusted_files.ALARMS, trusted_files.REFUSAL, trusted_files.REFUSED_RELAUNCH, trusted_files.RETIRING,
+    trusted_files.JAIL_HELD, trusted_files.JAIL_STOPPING, trusted_files.JAIL_SWEPT, trusted_files.MODEL_MISMATCH,
+})
+SEAT_WATCH_INPUTS = frozenset({'watch', 'watch-generation', 'watch-proof.json', 'watch-retirement.json', 'watch-lease'})
 
 
 def runtime_hints():
@@ -124,17 +133,48 @@ def _metadata_source(ship, path):
     return StatusMetadataSource.UNKNOWN
 
 
-def metadata_sources(ship, before, after):
-    """Attribute a metadata-triggered reading using the same non-post inputs as the scheduler."""
-    unknown = frozenset({StatusMetadataSource.UNKNOWN})
+def _unknown_family(ship, path):
+    family = StatusMetadataFamily
+    prefix = str(ship.runtime) + '/'
+    if path.startswith(prefix):
+        relative = path[len(prefix):]
+        if relative == 'hwa':
+            return family.RUNTIME_WAKE
+        if relative == 'server-recovery.json':
+            return family.SERVER_RECOVERY
+        parts = relative.split('/')
+        if len(parts) == 3:
+            folder, _, name = parts
+            if folder == trusted_files.TRUSTED:
+                if name in TRUSTED_WAKE_INPUTS:
+                    return family.TRUSTED_WAKE
+                if name in TRUSTED_ALARM_OR_HOLD_INPUTS:
+                    return family.TRUSTED_ALARM_OR_HOLD
+                return family.TRUSTED_OTHER
+            if folder == 'seats':
+                return family.SEAT_WATCH if name in SEAT_WATCH_INPUTS else family.SEAT_LOCAL
+    return family.UNMATCHED
+
+
+def metadata_attribution(ship, before, after):
+    """Return the legacy sources and the families of unknown inputs from the scheduler's snapshots."""
+    unknown = StatusMetadataSource.UNKNOWN
+    family = StatusMetadataFamily
     if not isinstance(before, tuple) or not isinstance(after, tuple):
-        return unknown
+        return frozenset({unknown}), frozenset({family.SNAPSHOT_UNAVAILABLE})
     old, new = dict(before), dict(after)
     missing = object()  # an omitted path differs from a stamped path whose lstat found it absent
-    return frozenset(
-        _metadata_source(ship, path) for path in old.keys() | new.keys()
-        if old.get(path, missing) != new.get(path, missing)
-    ) or unknown
+    sources, families = set(), set()
+    for path in old.keys() | new.keys():
+        if old.get(path, missing) == new.get(path, missing):
+            continue
+        source = _metadata_source(ship, path)
+        sources.add(source)
+        if source is unknown:
+            families.add(_unknown_family(ship, path))
+    if not sources:
+        return frozenset({unknown}), frozenset({family.NO_CHANGED_PATH})
+    return frozenset(sources), frozenset(families)
 
 
 def door_seats(ship, before, after):

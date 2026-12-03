@@ -39,6 +39,19 @@ class StatusMetadataSource(Enum):
     UNKNOWN = 'unknown'
 
 
+class StatusMetadataFamily(Enum):
+    SEAT_WATCH = 'seat_watch'
+    SEAT_LOCAL = 'seat_local'
+    TRUSTED_WAKE = 'trusted_wake'
+    TRUSTED_ALARM_OR_HOLD = 'trusted_alarm_or_hold'
+    TRUSTED_OTHER = 'trusted_other'
+    RUNTIME_WAKE = 'runtime_wake'
+    SERVER_RECOVERY = 'server_recovery'
+    SNAPSHOT_UNAVAILABLE = 'snapshot_unavailable'
+    NO_CHANGED_PATH = 'no_changed_path'
+    UNMATCHED = 'unmatched'
+
+
 @dataclass
 class StatusSample:
     trigger: StatusTrigger
@@ -46,6 +59,7 @@ class StatusSample:
     failed: bool = True  # remains true if the request raises
     line: str | None = None
     metadata_sources: frozenset[StatusMetadataSource] = frozenset()
+    metadata_unknown_families: frozenset[StatusMetadataFamily] = frozenset()
 
 
 def duty_name(name):
@@ -113,6 +127,10 @@ class Timings:
             sources = row.setdefault('metadata_sources', {})
             for source in sample.metadata_sources:
                 sources[source.value] = sources.get(source.value, 0) + 1
+        if sample.metadata_unknown_families:
+            families = row.setdefault('metadata_unknown_families', {})
+            for family in sample.metadata_unknown_families:
+                families[family.value] = families.get(family.value, 0) + 1
         if sample.line is not None:
             # The renderer supplies only successfully published lines, outside their publication envelope.
             digest = sha256(json.dumps(sample.line).encode()).digest()
