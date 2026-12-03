@@ -93,6 +93,9 @@ class Reading:
     bytes: int | None
     issue: str | None = None
 
+    def issue_text(self) -> str | None:
+        return f'Claude scratch: {self.issue}' if self.issue else None
+
     def text(self):
         size = 'size unknown' if self.bytes is None else f'{self.bytes} bytes'
         return f'Claude scratch: {size}' + (f' · {self.issue}' if self.issue else '')

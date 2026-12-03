@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -162,6 +163,34 @@ def test_legacy_and_fresh_resumes_keep_their_disposition(synthetic_claude, monke
     assert latest['id'] != fresh['id'] and latest['resume'] is None
     assert latest['scratch'] != fresh['scratch'] and not latest['previous']
     assert (root / 'stand-in-spill').read_text() == 'synthetic spill'
+
+
+def test_scratch_size_is_detail_and_an_issue_shows_in_the_table(synthetic_claude, monkeypatch, capsys):
+    seat, sample, _, _ = synthetic_claude
+    seat().up(resume=False)
+    sample()
+    args = ['--ship', str(seat().ship.folder)]
+
+    assert cli.main([*args, 'status']) == 0
+    table = capsys.readouterr().out
+    assert 'worker' in table
+    assert 'Claude scratch:' not in table
+
+    assert cli.main([*args, '--json', 'status']) == 0
+    status, = json.loads(capsys.readouterr().out)['seats']
+    size = status['scratch']['bytes']
+    assert isinstance(size, int) and size > 0
+    assert status['scratch']['issue'] is None
+
+    assert cli.main([*args, 'watch', 'worker']) == 0
+    assert f'Claude scratch: {size} bytes' in capsys.readouterr().out
+
+    def full(_):
+        return SimpleNamespace(f_bavail=0, f_files=100, f_favail=20)
+
+    monkeypatch.setattr(claude_scratch.os, 'fstatvfs', full)
+    assert cli.main([*args, 'status']) == 0
+    assert 'Claude scratch: scratch filesystem exhausted' in capsys.readouterr().out
 
 
 def test_retry_uses_only_the_conversation_that_actually_launches(synthetic_claude, monkeypatch):

@@ -495,8 +495,8 @@ def render_table(data: dict) -> list[str]:
         rows.append(f"{r.name:<10} {str(r.activity):<24} {str(r.door):<40} {r.order_text:<10} {str(r.today):>12}  {r.harness_text} · {r.provider_name or 'unknown'} · {r.pool} · {r.model_text} · {r.effort_text}")
         if warning := getattr(r, 'selection_text', None):
             rows.append(f"  {warning}")
-        if scratch := getattr(r, 'scratch', None):
-            rows.append(f"  {scratch.text()}")
+        if (scratch := getattr(r, 'scratch', None)) and (issue := scratch.issue_text()):
+            rows.append(f"  {issue}")
         if r.compaction:
             rows.append(f"  {r.compaction}")
         if r.wake:

@@ -43,6 +43,7 @@ uses the independent reading and says `cold: independent reading at <time>`.
 All existing feed fields keep their names and values. Plain text status and watch
 continue to collect independently.
 
+The ordinary status table shows a scratch line only when there is an issue.
 Detailed seat rows show `scratch` for managed Claude scratch and
 null otherwise. Its `bytes` is the allocated size of the seat's scratch tree, or null
 if the bounded reading could not finish. Its `issue` reports filesystem
