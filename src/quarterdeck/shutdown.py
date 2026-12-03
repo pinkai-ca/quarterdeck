@@ -34,6 +34,7 @@ _clock = time.monotonic_ns  # the stop observations' one clock; a test injects i
 LONG_DEFERRAL_NS = int(DELIVERY_GRACE * 1e9)  # a held stop past the grace would be killed: said when its section ends
 # The stop observations: fixed event names and labels, numbers otherwise. No seat, message or path is written.
 SIGNALLED, RELEASED, UNWOUND, LONG_DEFERRAL = 'stop-signal', 'stop-released', 'stop-unwound', 'stop-deferral-long'
+OWNER_STILL_LIVE = 'stop-owner-still-live'
 
 
 CHANNEL_ROWS = 64  # rows waiting for the writer; past this a row is dropped and counted, never waited for
@@ -89,6 +90,24 @@ class _Observations:
                 _append(self.path, (json.dumps({'at': at, **row}) + '\n').encode())
             except Exception:
                 pass  # this row is lost; the next is tried
+
+
+def released_owner_row(pid, start, members):
+    from .service_processes import released_owner_observation
+
+    wall_ns = time.time_ns()
+    return dict(event=OWNER_STILL_LIVE, pid=pid, start=start, wall_ns=wall_ns,
+                **released_owner_observation(pid, start, members))
+
+
+def log_released_owner(runtime, row):
+    """Write the stopper's observation after the stop has finished, through the usual bounded sink."""
+    try:
+        observations = _Observations(runtime / 'log' / 'service.jsonl')
+        observations.put(row)
+        observations.flush(FLUSH_SECONDS, close=True)
+    except Exception:
+        pass  # observation failure cannot change the stop result
 
 
 def _deferral(delivering: bool, relaunching: bool) -> str:

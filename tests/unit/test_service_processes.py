@@ -20,6 +20,35 @@ def proc(root, pid, *, session=301, group=301, start="700", state="S", unit=None
         (folder / "cgroup").write_text(f"0::/user.slice/{unit}\n")
 
 
+def test_surviving_child_kinds_count_only_matching_live_identities(tmp_path, monkeypatch):
+    monkeypatch.setattr(scopes, 'PROC', tmp_path)
+    monkeypatch.setattr(scopes, 'monotonic', lambda: 0)
+    commands = {
+        302: [b'/private/agy', b'PRIVATE-ARGUMENT'],
+        303: [b'/private/python3.14', b'-I', b'/private/tests/testrun.py'],
+        304: [b'python3', b'-m', b'quarterdeck.accounting_slices', b'--worker', b'301'],
+        305: [b'/private/unknown', b'PRIVATE-ARGUMENT'],
+        306: [b'pytest'],  # a recycled pid with a different start
+    }
+    for pid, argv in commands.items():
+        proc(tmp_path, pid, start='701' if pid == 306 else '700')
+        (tmp_path / str(pid) / 'cmdline').write_bytes(b'\0'.join(argv) + b'\0')
+    proc(tmp_path, 307)  # an unreadable command is counted, with an unknown kind
+    members = dict.fromkeys((301, *commands, 307), '700')
+    classify = scopes._child_kind
+
+    def read_command(pid):
+        assert pid != 306, 'a reused identity is excluded before sampling its command'
+        return classify(pid)
+
+    monkeypatch.setattr(scopes, '_child_kind', read_command)
+    assert scopes._observed_children(301, members, 1) == ({
+        'program': 1, 'test_tool': 1, 'reader_job': 1, 'unknown': 2,
+    }, True)
+    monkeypatch.setattr(scopes, 'OBSERVATION_LIMIT', 2)
+    assert scopes._observed_children(301, members, 1) == ({'program': 1}, False)
+
+
 def test_cgroup_reread_finds_a_member_born_after_the_owner_ended(tmp_path, monkeypatch):
     root, groups = tmp_path / "proc", tmp_path / "groups"
     unit = "qd-service-synthetic-00000001.scope"

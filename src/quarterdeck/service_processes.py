@@ -4,7 +4,10 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
+from time import monotonic
 
+from .harness import NAMES
+from .harness.antigravity_quota import PROGRAM as ALTERNATE_PROGRAM
 from .procstat import EXITED
 
 PROC = Path('/proc')
@@ -16,6 +19,16 @@ SERVER = 'tmux: server'  # the name tmux gives its server process
 # A process gone since it was listed: absent when its /proc file is opened (ENOENT), or reaped between the open
 # and the read (ESRCH, which Path.read_text meets when a member ends in that window). Either way it has ended.
 VANISHED = (FileNotFoundError, ProcessLookupError)
+OBSERVATION_SECONDS = 0.05
+OBSERVATION_LIMIT = 64  # for each of the two lists
+COMMAND_BYTES = 1024  # only the first few complete words are used
+THREAD_KINDS = {name.encode()[:15]: name for name in (
+    'service-heartbeat', 'service-credentials', 'service-stop-observations', 'service-write-bound',
+    'program-release-discovery', 'post-lookup',
+)}
+PROGRAM_COMMANDS = frozenset(name.encode() for name in (*NAMES, ALTERNATE_PROGRAM))
+PYTHON_COMMAND = re.compile(rb'python(?:3(?:\.\d+)?)?')
+UNKNOWN = 'unknown'
 
 
 class Uncertain(OSError):
@@ -25,6 +38,104 @@ class Uncertain(OSError):
 def process(pid):
     fields = (PROC / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
     return fields[0], fields[19], int(fields[2]), int(fields[3])
+
+
+def _observed_threads(pid, deadline):
+    counts = {}
+    complete = True
+    try:
+        with os.scandir(PROC / str(pid) / 'task') as tasks:
+            for index, task in enumerate(tasks):
+                if index >= OBSERVATION_LIMIT or monotonic() >= deadline:
+                    return counts, False
+                try:
+                    with (Path(task.path) / 'stat').open('rb') as stream:
+                        prefix, tail = stream.read(1024).rsplit(b')', 1)
+                    state = tail.split()[0].decode('ascii')
+                    if state in EXITED:
+                        continue
+                    name = prefix.split(b'(', 1)[1]
+                except VANISHED:
+                    continue
+                except (OSError, ValueError, IndexError):
+                    complete = False
+                    continue
+                kind = 'main' if task.name == str(pid) else THREAD_KINDS.get(name, UNKNOWN)
+                counts[kind] = counts.get(kind, 0) + 1
+    except OSError:
+        complete = False
+    return counts, complete
+
+
+def _child_kind(pid):
+    try:
+        with (PROC / str(pid) / 'cmdline').open('rb') as stream:
+            words = stream.read(COMMAND_BYTES).split(b'\0')[:-1]
+    except OSError:
+        return UNKNOWN
+    if not words:
+        return UNKNOWN
+    command = os.path.basename(words[0])
+    if command in PROGRAM_COMMANDS:
+        return 'program'
+    if command in (b'pytest', b'py.test', b'testrun.py'):
+        return 'test_tool'
+    if PYTHON_COMMAND.fullmatch(command):
+        args = words[1:]
+        if args[:3] == [b'-m', b'quarterdeck.accounting_slices', b'--worker']:
+            return 'reader_job'
+        if args and args[0] == b'-I':
+            args = args[1:]
+        if args[:2] == [b'-m', b'pytest'] or (args and os.path.basename(args[0]) == b'testrun.py'):
+            return 'test_tool'
+    return UNKNOWN
+
+
+def _observed_children(owner, members, deadline):
+    counts = {}
+    complete = True
+    for index, (pid, start) in enumerate(members.items()):
+        if index >= OBSERVATION_LIMIT or monotonic() >= deadline:
+            return counts, False
+        if pid == owner:
+            continue
+        try:
+            state, actual, *_ = process(pid)
+            if actual != start or state in EXITED:
+                continue
+            kind = _child_kind(pid)
+            state, actual, *_ = process(pid)
+        except VANISHED:
+            continue
+        except (OSError, ValueError, IndexError):
+            complete = False
+            continue
+        if actual == start and state not in EXITED:
+            counts[kind] = counts.get(kind, 0) + 1
+    return counts, complete
+
+
+def released_owner_observation(pid, start, members):
+    """One bounded description from procfs and already-proved scope members, for logging only."""
+    from .shutdown import process_start
+
+    threads, children = {}, {}
+    threads_complete = children_complete = False
+    try:
+        deadline = monotonic() + OBSERVATION_SECONDS
+        verified = start is not None and process_start(pid) == start
+        if verified:
+            threads, threads_complete = _observed_threads(pid, deadline)
+            children, children_complete = _observed_children(pid, members, deadline)
+            verified = process_start(pid) == start
+    except Exception:
+        verified = False  # observations must not prevent the existing kill
+    if not verified:
+        threads, children = {}, {}
+        threads_complete = children_complete = False
+    return dict(owner_verified=verified,
+                threads=dict(count=sum(threads.values()), complete=threads_complete, kinds=threads),
+                children=dict(count=sum(children.values()), complete=children_complete, kinds=children))
 
 
 def cgroup(pid):

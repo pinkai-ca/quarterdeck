@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import signal
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import lock_holders, servicectl, shutdown
+from quarterdeck import lock_holders, service_processes, servicectl, shutdown
 from quarterdeck.ship import ShipError
 
 
@@ -21,7 +22,7 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 
 HOLDER = r'''
-import fcntl, os, signal, subprocess, sys
+import fcntl, os, signal, subprocess, sys, threading
 from contextlib import nullcontext
 from pathlib import Path
 from quarterdeck import servicectl, shutdown
@@ -38,7 +39,7 @@ with scope:
     def term(*_):
         if response == 'exit':
             raise SystemExit(0)
-        if response == 'release-tree':
+        if response in ('release-tree', 'release-observe'):
             descendant = subprocess.Popen([sys.executable, '-c',
                 "import signal; print('ready', flush=True); signal.pause()"], stdout=subprocess.PIPE, text=True)
             assert descendant.stdout.readline().strip() == 'ready'
@@ -53,6 +54,16 @@ with scope:
     detached = [subprocess.run([sys.executable, '-c', sys.argv[5], kind], stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
                 for kind in sys.argv[6:]]
+    if response == 'release-observe':
+        def stay(name, ready):
+            with open('/proc/thread-self/comm', 'w') as stream:
+                stream.write(name)
+            ready.set()
+            threading.Event().wait()
+        for name in ('service-heartbeat', 'PRIVATE-THREAD'):
+            ready = threading.Event()
+            threading.Thread(target=stay, args=(name, ready), name=name).start()
+            ready.wait()
     print('held', flush=True)
     for line in detached:
         print(line, flush=True)
@@ -256,6 +267,32 @@ def test_a_normal_exit_after_release_is_not_killed(tmp_path, monkeypatch):
         assert "killed" not in result
         assert signals == [signal.SIGTERM]
         assert child.poll() == 0 and not servicectl.locked(runtime)
+
+
+def test_stop_records_surviving_threads_and_scoped_children_before_kill(tmp_path, monkeypatch):
+    monkeypatch.setattr(service_processes, 'monotonic', lambda: 0)
+    monkeypatch.setattr(shutdown, 'FLUSH_SECONDS', 30)
+    with stand_in(tmp_path, response='release-observe') as (runtime, child):
+        log = runtime / 'log' / 'service.jsonl'
+        log.parent.mkdir()
+        start = shutdown.process_start(child.pid)
+        signals = stopping_clock(monkeypatch, child, response='release-observe')
+
+        result = servicectl.stop(runtime)
+
+        assert 'released its lock but did not exit; killed with its tree' in result
+        assert signals[0] == signal.SIGTERM and signal.SIGKILL in signals
+        assert child.returncode == -signal.SIGKILL and not servicectl.locked(runtime)
+        assert child.descendants
+        assert all(shutdown.process_gone(dict(pid=pid, start=began)) for pid, began in child.descendants.items())
+        (row,) = map(json.loads, log.read_text().splitlines())
+        assert row.pop('at')
+        assert row == {
+            'event': 'stop-owner-still-live', 'pid': child.pid, 'start': start, 'dropped_before': 0,
+            'owner_verified': True,
+            'threads': {'count': 3, 'complete': True, 'kinds': {'main': 1, 'service-heartbeat': 1, 'unknown': 1}},
+            'children': {'count': 1, 'complete': True, 'kinds': {'unknown': 1}},
+        }
 
 
 def test_an_unconfirmed_exit_refuses_by_process_name(tmp_path, monkeypatch):

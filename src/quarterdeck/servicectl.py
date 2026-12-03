@@ -551,14 +551,21 @@ def recorded_owner(runtime: Path, left: dict[int, str]) -> tuple[int, str] | Non
 
 def stop(runtime: Path) -> str:
     """Signal the lock's owner; confirm its exit, ending its tree if it outlives the grace."""
+    from . import shutdown
+
     previous = stop_barrier.read(runtime)
     told: set[int] = set()  # the tmux servers the line already names
-    line = _stop(runtime, previous, told)
+    observations = []
+    try:
+        line = _stop(runtime, previous, told, observations)
+    finally:
+        if observations:
+            shutdown.log_released_owner(runtime, observations[0])
     words = stop_barrier.spared_words({pid: start for pid, start in (previous or {}).items() if pid not in told})
     return line + (f" · {words}" if words else "")
 
 
-def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int]) -> str:
+def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int], observations: list[dict]) -> str:
     from . import service_processes, shutdown, write_bound
 
     def end_tree(known):
@@ -654,6 +661,7 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int]) -> str
                             'exit cannot be confirmed') from None
         known.update(found)
         stop_barrier.retain(runtime, known)
+        return found
 
     reread_processes()  # before the first signal, while the owner still proves its scope
     from . import relaunch_intent
@@ -690,11 +698,13 @@ def _stop(runtime: Path, previous: dict[int, str] | None, told: set[int]) -> str
             gone_by = time.monotonic() + EXIT_SETTLE
             while time.monotonic() < gone_by and not shutdown.process_gone(identity):
                 time.sleep(0.05)
-            reread_processes()  # includes children born during SIGTERM even after their parent ended
+            members = reread_processes()  # includes children born during SIGTERM even after their parent ended
             released_alive = how == "stopped" and not shutdown.process_gone(identity)
             remaining = any(not shutdown.process_gone(dict(pid=child, start=began))
                             for child, began in known.items())
             if remaining or released_alive:
+                if released_alive:
+                    observations.append(shutdown.released_owner_row(pid, start, members))
                 try:
                     end_tree(known)
                 except OSError as error:
