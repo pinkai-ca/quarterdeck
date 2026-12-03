@@ -148,6 +148,11 @@ qd restart engineering                # relaunch it in the same conversation
 qd fresh engineering                  # a new conversation, with its brief and open messages
 ```
 
+`qd restart <seat>` handles a missing or unconfirmed conversation differently depending on the seat.
+
+- For a seat in a session you own, it refuses, prints the reason and tells you to use `qd fresh <seat>` if you choose to start a new conversation carrying its handoff.
+- For a crew seat whose old program can still run, it prints the reason and the handoff order ID. The ship waits for the seat's report and an idle break before starting a new conversation. If the old program can no longer run, the command may start a new conversation right away and print the reason.
+
 See what it cost, and that all is well:
 
 ```sh
