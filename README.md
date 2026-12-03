@@ -129,13 +129,15 @@ qd init                  # bring your office's desk up again
 qd --ship office attach  # open your office
 ```
 
+From the same folder, run `qd --ship office down` to stop the office. This discards any unsent draft in the desk's input box. Running the block above again brings it back to the same conversation.
+
 Give orders, and follow them:
 
 ```sh
 qd post order --to captain "Build the thing. Report when its tests pass."
 qd inbox --wait   # wait for the crew's next message to you, and print it
 qd status         # every agent on one screen, then the open orders
-qd watch captain  # one agent in full
+qd watch captain  # one agent's activity, model, conversation record and input box
 ```
 
 Change a seat, such as the engineer, which the ship file calls `engineering`. This is also where you change its model and effort:
