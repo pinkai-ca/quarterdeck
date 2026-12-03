@@ -52,6 +52,26 @@ class StatusMetadataFamily(Enum):
     UNMATCHED = 'unmatched'
 
 
+class StatusTrustedInputKind(Enum):
+    ACTS = 'acts'
+    ACT_NOTICES = 'act_notices'
+    LAUNCH_ATTEMPTS = 'launch_attempts'
+    LAUNCH_ROUTES = 'launch_routes'
+    LAUNCH_UNCONFIRMED = 'launch_unconfirmed'
+    MIGRATION_MARK = 'migration_mark'
+    PANE_DEATH = 'pane_death'
+    RECORD_GROWTH = 'record_growth'
+    REQUEST_NOTICES = 'request_notices'
+    ROUTE_RESUME_HOLD = 'route_resume_hold'
+    SCRATCH_BINDINGS = 'scratch_bindings'
+    STALLED_TURN = 'stalled_turn'
+    TEMPORARY_SEAT = 'temporary_seat'
+    THREAD_READS = 'thread_reads'
+    THREAD_READ_REFUSAL = 'thread_read_refusal'
+    WATCH_BINDINGS = 'watch_bindings'
+    UNMATCHED = 'unmatched'
+
+
 @dataclass
 class StatusSample:
     trigger: StatusTrigger
@@ -60,6 +80,7 @@ class StatusSample:
     line: str | None = None
     metadata_sources: frozenset[StatusMetadataSource] = frozenset()
     metadata_unknown_families: frozenset[StatusMetadataFamily] = frozenset()
+    metadata_trusted_other_kinds: frozenset[StatusTrustedInputKind] = frozenset()
 
 
 def duty_name(name):
@@ -131,6 +152,10 @@ class Timings:
             families = row.setdefault('metadata_unknown_families', {})
             for family in sample.metadata_unknown_families:
                 families[family.value] = families.get(family.value, 0) + 1
+        if sample.metadata_trusted_other_kinds:
+            kinds = row.setdefault('metadata_trusted_other_kinds', {})
+            for kind in sample.metadata_trusted_other_kinds:
+                kinds[kind.value] = kinds.get(kind.value, 0) + 1
         if sample.line is not None:
             # The renderer supplies only successfully published lines, outside their publication envelope.
             digest = sha256(json.dumps(sample.line).encode()).digest()

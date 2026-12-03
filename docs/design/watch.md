@@ -175,6 +175,8 @@ The optional `metadata_unknown_families` field breaks down the calls counted und
 - `runtime_wake` and `server_recovery` cover their fixed runtime hints.
 - `unmatched` covers changed paths in the observations that fit no family. `snapshot_unavailable` means at least one of the two observations was unavailable. `no_changed_path` means both observations were available but their per-path stamps agree, as with a reordered listing.
 
+The optional `metadata_trusted_other_kinds` field breaks down `metadata_unknown_families.trusted_other` within each outcome. Fixed labels cover acts and their notices (`acts`, `act_notices`), launch metadata (`launch_attempts`, `launch_routes`, `launch_unconfirmed`, `route_resume_hold`, `temporary_seat`), thread reads and receipts (`thread_reads`, `thread_read_refusal`, `request_notices`), and `migration_mark`, `pane_death`, `record_growth`, `scratch_bindings`, `stalled_turn` and `watch_bindings`. Its `unmatched` label counts observed shallow trusted entries outside that list. A call counts once per kind across all seats. It can include several kinds, so their counts can sum to more than `trusted_other`. The stamp of a directory describes the directory entry itself.
+
 The summary carries only counts under fixed labels. Attribution uses the scheduler's existing non-post stamps and reads no files. Post traffic keeps its separate trigger. These counts describe changed inputs and leave scheduling and publication as before.
 
 ### JSON status served by the service

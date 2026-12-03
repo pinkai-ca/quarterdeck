@@ -6,8 +6,9 @@ No Facts, record state or screen is reused by this scheduler.
 """
 
 from . import trusted_files
+from .harness.scratch import BINDINGS as SCRATCH_BINDINGS
 from .move_hold import WALL_MOVE
-from .service_timing import StatusMetadataFamily, StatusMetadataSource
+from .service_timing import StatusMetadataFamily, StatusMetadataSource, StatusTrustedInputKind
 
 
 def fingerprint(path):
@@ -51,6 +52,25 @@ TRUSTED_ALARM_OR_HOLD_INPUTS = frozenset({
     trusted_files.JAIL_HELD, trusted_files.JAIL_STOPPING, trusted_files.JAIL_SWEPT, trusted_files.MODEL_MISMATCH,
 })
 SEAT_WATCH_INPUTS = frozenset({'watch', 'watch-generation', 'watch-proof.json', 'watch-retirement.json', 'watch-lease'})
+# Exact basenames of code-defined shallow entries. A directory's stamp says nothing about individual children.
+TRUSTED_OTHER_KINDS = {
+    trusted_files.ACTS: StatusTrustedInputKind.ACTS,
+    trusted_files.ACTS_NOTICES: StatusTrustedInputKind.ACT_NOTICES,
+    'attempts': StatusTrustedInputKind.LAUNCH_ATTEMPTS,
+    'launch-routes': StatusTrustedInputKind.LAUNCH_ROUTES,
+    'launch-unconfirmed.json': StatusTrustedInputKind.LAUNCH_UNCONFIRMED,
+    '.moved': StatusTrustedInputKind.MIGRATION_MARK,
+    'pane-death.json': StatusTrustedInputKind.PANE_DEATH,
+    'record-growth': StatusTrustedInputKind.RECORD_GROWTH,
+    'request-notices.json': StatusTrustedInputKind.REQUEST_NOTICES,
+    'route-resume-held': StatusTrustedInputKind.ROUTE_RESUME_HOLD,
+    SCRATCH_BINDINGS: StatusTrustedInputKind.SCRATCH_BINDINGS,
+    'stalled-turn.json': StatusTrustedInputKind.STALLED_TURN,
+    'temporary.json': StatusTrustedInputKind.TEMPORARY_SEAT,
+    'thread-reads.json': StatusTrustedInputKind.THREAD_READS,
+    'thread-reads-refused.txt': StatusTrustedInputKind.THREAD_READ_REFUSAL,
+    'watch-bindings': StatusTrustedInputKind.WATCH_BINDINGS,
+}
 
 
 def runtime_hints():
@@ -157,24 +177,28 @@ def _unknown_family(ship, path):
 
 
 def metadata_attribution(ship, before, after):
-    """Return the legacy sources and the families of unknown inputs from the scheduler's snapshots."""
+    """Return sources, unknown families and trusted-other kinds from the scheduler's snapshots."""
     unknown = StatusMetadataSource.UNKNOWN
     family = StatusMetadataFamily
     if not isinstance(before, tuple) or not isinstance(after, tuple):
-        return frozenset({unknown}), frozenset({family.SNAPSHOT_UNAVAILABLE})
+        return frozenset({unknown}), frozenset({family.SNAPSHOT_UNAVAILABLE}), frozenset()
     old, new = dict(before), dict(after)
     missing = object()  # an omitted path differs from a stamped path whose lstat found it absent
-    sources, families = set(), set()
+    sources, families, kinds = set(), set(), set()
     for path in old.keys() | new.keys():
         if old.get(path, missing) == new.get(path, missing):
             continue
         source = _metadata_source(ship, path)
         sources.add(source)
         if source is unknown:
-            families.add(_unknown_family(ship, path))
+            changed_family = _unknown_family(ship, path)
+            families.add(changed_family)
+            if changed_family is family.TRUSTED_OTHER:
+                name = path.rsplit('/', 1)[1]
+                kinds.add(TRUSTED_OTHER_KINDS.get(name, StatusTrustedInputKind.UNMATCHED))
     if not sources:
-        return frozenset({unknown}), frozenset({family.NO_CHANGED_PATH})
-    return frozenset(sources), frozenset(families)
+        return frozenset({unknown}), frozenset({family.NO_CHANGED_PATH}), frozenset()
+    return frozenset(sources), frozenset(families), frozenset(kinds)
 
 
 def door_seats(ship, before, after):

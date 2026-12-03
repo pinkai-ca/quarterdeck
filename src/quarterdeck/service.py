@@ -610,7 +610,8 @@ class Service:
             self.status_line_only = line_only
             sample = self.status_sample = service_timing.StatusSample(trigger, mode)
             if trigger is service_timing.StatusTrigger.METADATA:
-                sample.metadata_sources, sample.metadata_unknown_families = service_status.metadata_attribution(
+                (sample.metadata_sources, sample.metadata_unknown_families,
+                 sample.metadata_trusted_other_kinds) = service_status.metadata_attribution(
                     self.ship, last[1], other_now)
             with self.timings().measure('status' if request[0] == 'full' else 'status_post', status=sample):
                 if profile is not None and request[0] == 'full':
