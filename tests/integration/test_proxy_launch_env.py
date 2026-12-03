@@ -190,3 +190,64 @@ def test_a_failing_launch_keeps_the_address_out_of_what_it_reports(seat, tmux, m
         assert SECRET not in tmux.capture(row, history=50), 'nothing the failing program or exec printed'
     assert files_holding_secret(seat.ship.folder) == []
     assert_tmux_never_saw_it(seat, tmux)
+
+
+def go_after_its_gate_ended(seat, tmux, monkeypatch):
+    """A start whose 'go' is made after its gate has ended without taking its command: the window is killed first.
+    The 'go' and the launch record stand, and the command, address and all, is left on file."""
+    real_go = seatmod.Seat._go
+
+    def go(self, attempt, pane, launched):
+        tmux.kill_window(pane.id, expected_pid=pane.pid)
+        wait_for(lambda: not seatmod.process_alive(launched.pid, launched.start))
+        real_go(self, attempt, pane, launched)
+    monkeypatch.setattr(seatmod.Seat, '_go', go)
+    try:
+        seat.up(resume=False)
+    except ShipError:
+        pass  # what follows the 'go' may find no window: the decision and the record are what matter here
+    monkeypatch.setattr(seatmod.Seat, '_go', real_go)
+    newest = sa.latest(seat.trusted)
+    assert newest.decision()['word'] == sa.GO and sa.ended(newest.decision())
+    assert SECRET.encode() in (newest.path / sa.COMMAND).read_bytes(), 'the residue this test is about'
+    return newest
+
+
+def test_a_retired_start_whose_gate_never_took_its_command_leaves_no_address(seat, tmux, monkeypatch):
+    monkeypatch.setenv('HTTPS_PROXY', ADDRESS)
+    newest = go_after_its_gate_ended(seat, tmux, monkeypatch)
+    seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux).down()  # retired by proof, its record removed
+    assert newest.retired() is not None and not (newest.path / sa.COMMAND).exists()
+    assert files_holding_secret(seat.ship.folder) == []
+
+
+def test_settling_an_ended_go_whose_record_is_gone_removes_its_command(seat, tmux, monkeypatch):
+    monkeypatch.setenv('HTTPS_PROXY', ADDRESS)
+    newest = go_after_its_gate_ended(seat, tmux, monkeypatch)
+    (seat.trusted / 'launch.json').unlink()  # removed without its mark, as older code retires
+    assert sa.settle(seat.trusted) == []
+    assert newest.retired() is not None and not (newest.path / sa.COMMAND).exists()
+    assert files_holding_secret(seat.ship.folder) == []
+
+
+@pytest.mark.parametrize('retry', ['settle', 'retirement'])
+def test_a_retirement_already_recorded_removes_its_command_on_retry(seat, tmux, monkeypatch, retry):
+    monkeypatch.setenv('HTTPS_PROXY', ADDRESS)
+    newest = go_after_its_gate_ended(seat, tmux, monkeypatch)
+    made = newest.decision()
+    newest.mark_retired(made['launch'], sa.identity_of(made))  # marked, the command left: a cut, or older code
+    if retry == 'settle':
+        (seat.trusted / 'launch.json').unlink()
+        assert sa.settle(seat.trusted) == []
+    else:
+        seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux)._mark_launch_retired()
+    assert not (newest.path / sa.COMMAND).exists()
+    assert files_holding_secret(seat.ship.folder) == []
+
+
+def test_a_live_gate_keeps_its_command(seat, tmux, monkeypatch):
+    """Nothing here removes a command its gate can still take: an undecided start's gate is alive and waits."""
+    monkeypatch.setenv('HTTPS_PROXY', ADDRESS)
+    first = start_cut_short(seat, monkeypatch)
+    seatmod.Seat(seat.ship, seat.ship.seat('worker-1'), tmux)._mark_launch_retired()
+    assert first.decision() is None and SECRET.encode() in (first.path / sa.COMMAND).read_bytes()

@@ -171,3 +171,15 @@ def test_an_exec_that_fails_prints_nothing_of_the_address(attempt, environ, monk
     assert start_gate.main([str(attempt.path)]) == 127
     out, err = capfd.readouterr()
     assert SECRET not in out + err and not (attempt.path / sa.COMMAND).exists()
+
+
+def test_a_retired_go_whose_process_still_runs_keeps_its_command(attempt):
+    """drop_ended_command removes a command only where the 'go''s own process is proved ended: here it names this test's
+    own running process, so a gate could still take it, and the command stays."""
+    with_environment(attempt, {'HTTP_PROXY': ADDRESS})
+    made = go(attempt)
+    attempt.mark_retired('a digest', sa.identity_of(made))
+    sa.drop_ended_command(attempt, made)
+    assert SECRET.encode() in (attempt.path / sa.COMMAND).read_bytes()
+    sa.drop_ended_command(attempt, dict(made, pid=2 ** 22 + 1))  # a pid no process holds: proved ended
+    assert not (attempt.path / sa.COMMAND).exists()

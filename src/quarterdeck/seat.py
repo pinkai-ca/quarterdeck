@@ -2493,6 +2493,7 @@ class Seat:
                     continue
                 if attempt.retired() is None:
                     attempt.mark_retired(start_attempt.launch_digest(self.trusted), own)
+                start_attempt.drop_ended_command(attempt, made)  # a gate that ended before it took its command
                 return
             except start_attempt.Damaged:
                 continue  # it holds by itself (G3); it is not this launch's proof

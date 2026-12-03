@@ -144,6 +144,13 @@ def ended(made: dict) -> bool:
         return False  # not proven
 
 
+def drop_ended_command(attempt: 'Attempt', made: dict) -> None:
+    """A 'go' retired by proof whose process has ended: its gate can never take its command now, and the file may
+    hold a launcher's values (an unjailed seat's proxy settings), so it goes. A process not proved ended keeps it."""
+    if ended(made):
+        attempt.drop_command()
+
+
 def identity_of(data) -> tuple | None:
     if not isinstance(data, dict):
         return None
@@ -297,7 +304,8 @@ def settle(trusted: Path) -> list[str]:
 
     An undecided attempt gets 'cancel'; when 'cancel' wins, its program can never start. A 'go' is settled by its
     launch: retired by proof (its ``retired`` mark), or the very launch on file (its digest). An attempt of an earlier
-    boot, both boot ids readable, is settled whatever it decided: no program outlives a restart. Nothing else settles
+    boot, both boot ids readable, is settled whatever it decided: no program outlives a restart. A 'go' settled as retired whose
+    process is proved ended loses its command file, which no gate can take any more. Nothing else settles
     one: a closed pane, a missing pid, another server, a name, a newer launch or time. An attempt folder whose
     attempt.json is missing was never named in ``latest`` (which is written only after it is synced), so no window of
     it opened: it gets 'cancel' too."""
@@ -326,6 +334,7 @@ def settle(trusted: Path) -> list[str]:
                 attempt.drop_command()
                 continue
             if attempt.retired() is not None:
+                drop_ended_command(attempt, made)  # a retirement recorded before its command went
                 continue
             if on_file == identity_of(made):
                 continue  # its launch is the one on file: the recorded launch, read as ever
@@ -333,6 +342,7 @@ def settle(trusted: Path) -> list[str]:
                 # Its record is gone (or another stands in its place) and its program has ended: retired, by the same
                 # proof a retirement rests on (after a rollback, older code retires without the mark).
                 attempt.mark_retired(made['launch'], identity_of(made))
+                attempt.drop_command()  # ended, as just proved: no gate is left to take it
                 continue
             holds.append(f'{MISMATCHED} ({short}: its launch record is '
                          + ('missing without its retirement)' if on_file is None else 'no longer the one on file)'))
