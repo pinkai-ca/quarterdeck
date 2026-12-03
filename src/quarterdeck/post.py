@@ -30,7 +30,7 @@ from .ship import ShipError
 from .post_message import KINDS, REPLY_VERB, SECOND, Message, delivered_forms, line_ends, short_of, typed
 
 SPEEDS = ("now", "interrupt")
-HANDOFF_SPEED = 'fresh'  # reserved in stored messages; ordinary posting does not offer it
+HANDOFF_SPEED = 'fresh'  # stored marker for an explicit handoff, filed with post order --handoff
 SHIP = "ship"  # the sender of the ship's own notices, and an inbox a seat may answer to
 POST_TIMESTAMP_TICK_NS = 2_000_000_000  # conservative filesystem tick; see docs/design/post.md
 _FIXED_REPORT = ContextVar('quarterdeck_fixed_report', default=None)
