@@ -266,7 +266,7 @@ def _order_hash(order):
 
 
 def _title_lists(ship, messages):
-    """Find covered orders and those involving local Security in the same graph."""
+    """Find covered orders and the titles withheld by this ship's publication rules."""
     from .fleet_post import address
     from .ship import ShipError
 
@@ -310,8 +310,13 @@ def _title_lists(ship, messages):
     orders = [message.id for message in messages if message.kind == 'order']
     if not all(_order_origin(order) is not None for order in orders):
         return None
-    return (sorted(order for order in orders if roots[order] in blocked),
-            sorted({_order_hash(order) for order in orders}))
+    withheld = {order for order in orders if roots[order] in blocked}
+    if ship.public_title_operator_terms:
+        terms = '|'.join(re.escape(term.casefold()) for term in ship.public_title_operator_terms)
+        operator_name = re.compile(rf'(?<!\w)(?:{terms})(?!\w)')
+        withheld.update(order for order in orders if operator_name.search(
+            ' '.join((by_id[order].subject or '').casefold().split())))
+    return sorted(withheld), sorted({_order_hash(order) for order in orders})
 
 
 def _public_titles(titles, coverage, clock, snapshot):

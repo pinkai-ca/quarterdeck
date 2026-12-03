@@ -38,12 +38,16 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.setattr(watch, 'activity', lambda seat: watch.Activity('off', ACTIVITY_DETAIL))
     monkeypatch.setattr(cli, 'handoff', lambda *args: None)
     with ExitStack() as stack:
-        def make(folder_name, declared_name, *, security=None):
+        def make(folder_name, declared_name, *, security=None, operator_terms=None):
             folder = tmp_path / 'ships' / folder_name
             folder.mkdir(parents=True)
             declaration = f'''[ship]
 name = "{declared_name}"
 code = "checkout"
+'''
+            if operator_terms is not None:
+                declaration += f'public_title_operator_terms = {json.dumps(operator_terms)}\n'
+            declaration += f'''
 [pools.fake]
 provider = "synthetic"
 [sessions.crew]
@@ -108,6 +112,40 @@ def admits_title(reading, order):
     proof = reading['title_coverage']
     return (proof is not None and order.id not in reading['withheld_titles']
             and sha256(order.id.encode('utf-8')).hexdigest() in proof['order_hashes'])
+
+
+@pytest.mark.parametrize('operator_terms', [None, [], ['Coordinator', 'Mara Vale', 'Ryn Faß', 'A. Reed']],
+                         ids=['absent', 'empty', 'declared'])
+def test_service_withholds_only_titles_naming_declared_operator_terms(fleet, capsys, operator_terms):
+    make, policy = fleet
+    ship, actor, _, orders = make('sample-crew', 'Sample Crew', operator_terms=operator_terms)
+    subjects = [
+        ('Prepare the COORDINATOR’s notes', True),
+        ('Check “mara   VALE” in the archive', True),
+        ('Review Ryn FASS’s index', True),
+        ('Review A. Reed’s index', True),
+        ('Collect the coordinators for a review', False),
+        ('Measure Mara Valewood samples', False),
+        ('Review Ax Reed’s index', False),
+        ('Update an operator guide', False),
+        ('Update the weekly review', False),
+        (None, False),
+    ]
+    root = actor.store.new('order', 'pike', 'crew', TEXT, subject=subjects[0][0])
+    additions = [root] + [actor.store.new('order', 'pike', 'crew', TEXT, subject=subject, re=root.id)
+                          for subject, _ in subjects[1:]]
+    all_orders = [*orders.values(), *additions]
+    private = {order.id: (actor.store.dir / f'{order.id}.json').read_bytes() for order in additions}
+
+    assert actor.publish_status()
+    assert public(ship, policy) == 0
+    reading = json.loads(capsys.readouterr().out)
+    expected = sorted(order.id for order, (_, named) in zip(additions, subjects) if operator_terms and named)
+    assert reading['withheld_titles'] == expected
+    assert reading['title_coverage'] == coverage(reading['observed_at'], all_orders)
+    for order in additions:
+        assert admits_title(reading, order) == (order.id not in expected)
+        assert (actor.store.dir / f'{order.id}.json').read_bytes() == private[order.id]
 
 
 def test_dashboard_schema_and_privacy_using_one_policy(fleet, monkeypatch, capsys):

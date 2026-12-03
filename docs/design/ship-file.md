@@ -58,6 +58,21 @@ carried record of that check beside it, the declaration written last. `tended_pi
 rollout read the evidence for a ship's active pin. The pin declaration above
 continues to accept a direct child of `runtime/programs`.
 
+### Public order titles
+
+```toml
+[ship]
+public_title_operator_terms = ["Coordinator", "Mara Vale"]
+```
+
+This optional list names words or names for the operator. Each entry is printable
+and occupies one line. A public order title is withheld if its subject matches
+one of these entries as a whole word or phrase, ignoring case and repeated
+spaces. For example, `Mara Vale's review` is withheld and `Coordinate the review`
+is shown. The public view uses its usual working or waiting label for a withheld
+title. The private post keeps its subject. An omitted or empty list adds no
+terms to the existing title screen.
+
 ### Example ship
 
 The example declares a captain, an engineer and Maeve as desk:
