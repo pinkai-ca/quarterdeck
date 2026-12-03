@@ -67,7 +67,7 @@ def screen_evidence(screen: Screen | None, *, composer_only: bool = False) -> di
     """
     if screen is None:
         return {"reading": "no pane captured", "rows": [], "cut": 0}
-    text = screen.box if composer_only else screen.text
+    text = screen.box if composer_only and screen.box is not None else screen.text
     fallback = "no box"
     if composer_only and screen.box is not None:
         fallback = "box visible" if screen.box else "box empty"

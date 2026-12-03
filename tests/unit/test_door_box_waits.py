@@ -103,33 +103,41 @@ def test_an_empty_box_that_never_fills_is_blind_at_the_safety_stop(drawn):
     assert wait["outcome"] == "safety stop" and wait["seconds"] >= doormod.PASTE_SHOWN_SECONDS
 
 
-@pytest.mark.parametrize('available', [True, False])
-def test_timeout_evidence_uses_its_last_composer_and_same_capture_dimensions(drawn, monkeypatch, available):
+@pytest.mark.parametrize('final_frame', ['composer', 'unreadable box', 'missing'])
+def test_timeout_evidence_uses_its_last_capture_and_same_capture_dimensions(drawn, monkeypatch, final_frame):
     svc, seat, live, state, clock = drawn
     sample = 'm' * 24
     line = f'partial token={sample}'
     state['draw'] = lambda text, since: text.split('\n' + line, 1)[0] + '\n' + line if since >= 4 else ''
     read_pane = seat.read_pane
+    clipped_row = 'x' * pending.SCREEN_COLUMNS
+    unreadable_rows = ['earlier screen row'] + ['synthetic redraw'] * pending.SCREEN_ROWS
+    unreadable_rows += [line, clipped_row + 'cut at the column limit']
 
     def capture():
         found = read_pane()
         if clock.now < (state['pasted_at'] or clock.now) + doormod.PASTE_SHOWN_SECONDS:
             return found
-        if not available:
+        if final_frame == 'missing':
             return None
         pane, text = found
-        return replace(pane, width=91, height=27), 'an unrelated transcript row\n' + text
+        text = '\n'.join(unreadable_rows) if final_frame == 'unreadable box' else 'an unrelated transcript row\n' + text
+        return replace(pane, width=91, height=27), text
 
     monkeypatch.setattr(seat, 'read_pane', capture)
     message = svc.store.new('order', 'desk', seat.name, f'{line}\nmore input\nlast line')
     svc.deliver(seat, [message])
     evidence = pending.active(seat)[0].data['paste_screen']
     assert evidence['timed_out']
-    if available:
+    if final_frame == 'composer':
         assert evidence['geometry'] == [91, 27]
         assert evidence['reading'] == 'box visible'
         assert evidence['rows'][-1] == 'partial [masked]'
         assert all(sample not in row and 'unrelated' not in row for row in evidence['rows'])
+    elif final_frame == 'unreadable box':
+        assert evidence == {'timed_out': True, 'geometry': [91, 27], 'reading': 'no box',
+                            'rows': ['synthetic redraw'] * (pending.SCREEN_ROWS - 2) + ['partial [masked]', clipped_row],
+                            'cut': 3}
     else:
         assert evidence == {'timed_out': True, 'geometry': None, 'reading': 'no pane captured',
                             'rows': [], 'cut': 0}
