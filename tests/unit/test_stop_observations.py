@@ -193,6 +193,11 @@ STAND_IN = textwrap.dedent('''
     runtime, log, mode, folder = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
     if 'stalled' in mode:
         shutdown._append = lambda path, data: threading.Event().wait()  # a sink that never returns
+        real_wait = shutdown._wait
+        def recorded(event, seconds):
+            (folder / 'drain').write_text(repr(seconds))  # the bound the final drain was given
+            return real_wait(event, seconds)
+        shutdown._wait = recorded
     elif 'failing' in mode:
         def failing(path, data):
             raise OSError('synthetic: the sink refuses')
@@ -260,6 +265,7 @@ def test_a_stalled_sink_never_holds_an_ordinary_stop(tmp_path):
     child.send_signal(signal.SIGTERM)
     assert child.wait(timeout=60) == 0, 'the process ended on SIGTERM with its writer stuck'
     assert (tmp_path / 'cleaned').exists() and read(log) == []
+    assert (tmp_path / 'drain').read_text() == '0.1', 'its final drain was bounded at 0.1 s, the sink still blocked'
 
 
 def test_a_stalled_sink_keeps_a_held_stop_held_and_then_ends_it(tmp_path):
@@ -375,3 +381,19 @@ def test_the_service_starts_and_stops_with_its_normal_cleanup_when_the_writer_ca
     assert cleanup == ['arrivals'], 'the normal cleanup ran'
     assert shutdown._controller is None, 'the stop was installed and removed as ever'
     assert not service.log_path.exists(), 'no writer, so no rows'
+
+
+def test_the_final_drain_waits_at_most_its_bound_for_a_stalled_sink(tmp_path, clock, monkeypatch):
+    """The drain's wait, injected: one wait of FLUSH_SECONDS (0.1 s) after the unwinding row, never more, and it
+    returns with the sink still blocked. No real-time assertion: the bound is the value the wait is given."""
+    blocked = threading.Event()
+    monkeypatch.setattr(shutdown, '_append', lambda path, data: blocked.wait())  # never returns in this test
+    waits = []
+    monkeypatch.setattr(shutdown, '_wait', lambda event, seconds: (waits.append(seconds), False)[1])
+    stop = shutdown.Stop(tmp_path, log_path=tmp_path / 'service.log')
+    with pytest.raises(SystemExit):
+        stop.signal(signal.SIGTERM, None)
+    stop.unwound()  # returns: the writer is left behind
+    assert shutdown.FLUSH_SECONDS == 0.1 and waits == [0.1]
+    assert stop.observations.thread.is_alive(), 'the sink is still blocked'
+    blocked.set()  # let the stuck writer go, so the test leaves no thread waiting

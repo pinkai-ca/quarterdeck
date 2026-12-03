@@ -39,6 +39,7 @@ SIGNALLED, RELEASED, UNWOUND, LONG_DEFERRAL = 'stop-signal', 'stop-released', 's
 CHANNEL_ROWS = 64  # rows waiting for the writer; past this a row is dropped and counted, never waited for
 FLUSH_SECONDS = 0.1  # the most the end of unwinding gives the writer; a stalled sink is left behind
 _FLUSH, _CLOSE = 'flush', 'close'
+_wait = threading.Event.wait  # the drain's one wait, bounded by its caller; a test injects its own
 
 
 def _append(path: Path, data: bytes) -> None:
@@ -72,7 +73,7 @@ class _Observations:
         """Whether the writer reached every row put before this within ``seconds``; it is never waited for longer."""
         reached = threading.Event()
         self.rows.put_nowait((_CLOSE if close else _FLUSH, reached))
-        return reached.wait(seconds)
+        return _wait(reached, seconds)
 
     def _write(self) -> None:
         while True:
