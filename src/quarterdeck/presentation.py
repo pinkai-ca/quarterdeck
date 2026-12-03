@@ -328,7 +328,7 @@ def publish_collected(ship, tmux, framework, store, attempts, *, kept=None, door
                       observed=None):
     """As publish. Without ``kept``, a full collection: returns (written, the collection a post refresh reuses).
     With ``kept``, a post refresh over it (watch.refresh_post); (None, kept) when it declines and a full collection
-    is owed, which leaves the rendering as it was. An optional service timing sample receives the published content."""
+    is owed, which leaves the rendering as it was. An optional service timing sample receives the published line."""
     written = False
     try:
         written, collection = _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only, observed)
@@ -389,7 +389,7 @@ def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only
     os.replace(temporary, path)
     if whole_reading is not None:
         status_snapshot.publish(current, whole_reading, wall=wall, monotonic=monotonic,
-                                framework=framework, stamp=stamp, post_observation=post_observation, observed=observed)
+                                framework=framework, stamp=stamp, post_observation=post_observation)
     if observed is not None:
         observed.line = line
     return True, collection

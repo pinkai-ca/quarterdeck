@@ -158,7 +158,17 @@ When a request runs, the same summary adds its `calls`, `wall` and `cpu` to `sta
 
 A post request uses `post_or_accounting_change`. The mode is `full`, `post`, `fallback_no_kept` or `fallback_declined`. A false result or exception yields `failed`, and successful requests yield `ok`. The counts and durations across these rows sum to the existing `status` and `status_post` totals.
 
-Each row also gives `line_compared`, `line_equal`, `whole_compared` and `whole_equal`. The first successful publication of each kind provides its baseline. Later publications compare against the previous successful publication of that kind, including across trigger rows and summary windows. The line comparison uses the rendered text. The whole comparison uses the ordinary JSON reading with its observation times, outside its publication envelope. A line-only refresh or a refused whole publication leaves the whole baseline in place. Only the comparison counts reach the log.
+Each row also gives `line_compared` and `line_equal`. The first published line provides the baseline. Later published lines compare their rendered text against the previous published line, including across trigger rows and summary windows. The full JSON reading is still published on a successful whole collection.
+
+Rows for `metadata_change` add `metadata_sources` using the before and after observations of the scheduler's non-post inputs. A request counts once under each changed category. The category counts can therefore sum to more than `calls`.
+
+- `declaration` covers the ship file.
+- `launch_or_pin` covers trusted launch metadata, saved pool selections and native record pins and registries. Program pin declarations are covered by the ship file.
+- `hint` covers known inputs such as requests, program and pool state, check outcomes and watch broker markers. The label describes the input.
+- `service_owned` covers inputs with a known service publisher, such as the seat holds, retirement and pool forecast summaries and the service's trusted person-quiet and turn-failure observations. File stamps cannot identify who made a specific change.
+- `unknown` covers changes in other inputs and requests whose available observations cannot identify a changed input. It can appear alongside known categories.
+
+The summary carries only counts under these fixed labels. Attribution reads no files and does not affect scheduling or publication.
 
 ### JSON status served by the service
 

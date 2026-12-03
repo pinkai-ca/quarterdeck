@@ -27,7 +27,7 @@ def actor(tmp_path, monkeypatch):
     ship = replace(shipmod.load(tmp_path), tended_by='synthetic-tender')
     probes, logs = Counter(), []
     state = SimpleNamespace(wall=0.0, cpu=0.0, attached=True, demanded=False, readable=True, post=1, other=1,
-                            line=SEAT, seen_at=OBSERVED_AT, reverse=False, refuse_whole=False,
+                            line=SEAT, seen_at=OBSERVED_AT, refuse_whole=False, metadata={},
                             post_result='ok', full_result='ok', probes=probes, logs=logs)
     clock = SimpleNamespace(monotonic=lambda: state.wall, process_time=lambda: state.cpu,
                             time_ns=lambda: 1_770_000_000_000_000_000 + round(state.wall * 1e9),
@@ -51,7 +51,8 @@ def actor(tmp_path, monkeypatch):
         probes['hints'] += 1
         if state.readable:
             return ((str(ship.runtime / 'post' / 'store'), state.post),
-                    (str(ship.runtime / 'requests'), state.other))
+                    (str(ship.runtime / 'requests'), state.other),
+                    *((str(path), stamp) for path, stamp in state.metadata.items()))
         return None
 
     def demand(ship):
@@ -92,8 +93,6 @@ def actor(tmp_path, monkeypatch):
         assert store is svc.store
         probes['whole'] += 1
         detail = {'subject': MESSAGE, 'observed_at': state.seen_at}
-        if state.reverse:
-            detail = dict(reversed(tuple(detail.items())))
         value = dict.fromkeys(sorted(status_snapshot.TOP), [])
         value.update(service='ok', programs_error=None, facts=collected, synthetic_detail=detail)
         if state.refuse_whole:
@@ -136,13 +135,15 @@ def summary(actor):
     return row
 
 
-def counts(*, steps=1, calls=1, line=0, same_line=0, whole=0, same_whole=0):
-    return dict(calls=calls, wall=steps * .25, cpu=steps * .125,
-                line_compared=line, line_equal=same_line, whole_compared=whole, whole_equal=same_whole)
+def counts(*, steps=1, calls=1, line=0, same_line=0, sources=None):
+    row = dict(calls=calls, wall=steps * .25, cpu=steps * .125, line_compared=line, line_equal=same_line)
+    if sources is not None:
+        row['metadata_sources'] = sources
+    return row
 
 
-def unchanged(*, whole=1, calls=1):
-    return counts(steps=calls, calls=calls, line=calls, same_line=calls, whole=whole, same_whole=whole)
+def unchanged(*, calls=1, sources=None):
+    return counts(steps=calls, calls=calls, line=calls, same_line=calls, sources=sources)
 
 
 def test_trigger_rows_follow_precedence_and_only_due_checks_read(actor, monkeypatch):
@@ -198,9 +199,9 @@ def test_trigger_rows_follow_precedence_and_only_due_checks_read(actor, monkeypa
         'unreadable_hints': {'full': {'ok': unchanged()}},
         'line_to_whole': {'full': {'ok': unchanged()}},
         'periodic_deadline': {'full': {'ok': unchanged()}},
-        'metadata_change': {'full': {'ok': unchanged()}},
+        'metadata_change': {'full': {'ok': unchanged(sources={'hint': 1})}},
         'profile': {'full': {'ok': unchanged()}},
-        POST_TRIGGER: {'post': {'ok': unchanged(whole=0, calls=2)}},
+        POST_TRIGGER: {'post': {'ok': unchanged(calls=2)}},
     }
     assert actor.probes == dict(attachments=10, hints=10, heartbeat=9, demand=1, ship=7, full=7, whole=7,
                                 store_observation=7, beat_check=16, post=2)
@@ -240,15 +241,19 @@ def test_actual_mode_and_failure_keep_the_legacy_requested_mode(actor, kept, pos
     logged = summary(actor)
     assert logged['status_requests'] == {
         'first_collection': {'full': {'ok': counts()}},
-        POST_TRIGGER: {mode: {outcome: counts(steps=steps, line=success, same_line=success,
-                                            whole=whole, same_whole=whole)}},
+        POST_TRIGGER: {mode: {outcome: counts(steps=steps, line=success, same_line=success)}},
     }
     assert logged['duties']['status']['calls'] == 1
     assert logged['duties']['status_post']['calls'] == 1
     assert logged['duties']['status_post']['wall'] == steps * .25
 
 
-def test_line_and_whole_baselines_are_independent_across_rows_and_windows(actor):
+def test_line_baseline_crosses_rows_and_windows_while_the_whole_reading_is_published(actor, monkeypatch):
+    def dump_line(value):
+        assert isinstance(value, str)
+        return json.dumps(value)
+
+    monkeypatch.setattr(service_timing, 'json', SimpleNamespace(dumps=dump_line))
     check(actor, 10)
     runtime = actor.service.ship.runtime
     snapshot = status_snapshot.path(runtime)
@@ -257,16 +262,16 @@ def test_line_and_whole_baselines_are_independent_across_rows_and_windows(actor)
     assert MESSAGE in json.dumps(first_whole) and SEAT in first_line['line']
     assert summary(actor)['status_requests'] == {'first_collection': {'full': {'ok': counts()}}}
 
-    actor.reverse = True
-    check(actor, 70)  # equal content in a new envelope and with reordered object keys
+    actor.seen_at = '2026-01-01T10:30:00+00:00'
+    check(actor, 70)
     second_whole, second_line = json.loads(snapshot.read_text()), json.loads(line.read_text())
     assert first_whole['wall'] != second_whole['wall'] and first_line['written'] != second_line['written']
-    assert first_whole['reading'] == second_whole['reading']
+    assert second_whole['reading']['synthetic_detail']['observed_at'] == actor.seen_at
     actor.line, actor.post = 'PRIVATE-SYNTHETIC-NEW-LINE', 2
     check(actor, 71)  # post observes only the changed line
     assert json.loads(snapshot.read_text()) == second_whole
     actor.other, actor.refuse_whole, actor.seen_at = 2, True, '2026-01-01T11:00:00+00:00'
-    check(actor, 76)  # a refused whole cannot replace the last whole baseline
+    check(actor, 76)  # a refused whole still publishes a successful line
     assert not snapshot.exists()
     actor.attached, actor.refuse_whole = False, False
     check(actor, 106.25)  # a tended headless service publishes only its line
@@ -275,19 +280,77 @@ def test_line_and_whole_baselines_are_independent_across_rows_and_windows(actor)
     check(actor, 107.25)
     assert actor.probes['hints'] == hints  # headless checks wait out the refresh without reading hints
     actor.demanded, actor.seen_at, actor.line = True, OBSERVED_AT, SEAT
-    check(actor, 108)  # compare the new whole to the success at 70
+    check(actor, 108)  # the renewed demand collects before the periodic deadline
     assert snapshot.exists()
     actor.seen_at = '2026-01-01T12:00:00+00:00'
     check(actor, 139)  # an observed timestamp belongs to the reading
+    assert json.loads(snapshot.read_text())['reading']['synthetic_detail']['observed_at'] == actor.seen_at
 
     logged = summary(actor)
     assert logged['status_requests'] == {
-        'periodic_deadline': {'full': {'ok': counts(steps=3, calls=3, line=3, same_line=3, whole=2, same_whole=1)}},
+        'periodic_deadline': {'full': {'ok': counts(steps=3, calls=3, line=3, same_line=3)}},
         POST_TRIGGER: {'post': {'ok': counts(line=1)}},
-        'metadata_change': {'full': {'ok': unchanged(whole=0)}},
-        'line_to_whole': {'full': {'ok': counts(line=1, whole=1, same_whole=1)}},
+        'metadata_change': {'full': {'ok': unchanged(sources={'hint': 1})}},
+        'line_to_whole': {'full': {'ok': counts(line=1)}},
     }
     raw = json.dumps(logged)
     assert 'PRIVATE-SYNTHETIC' not in raw and str(runtime) not in raw
     for value in (first_line['line'], first_whole['reading']):
         assert sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() not in raw
+
+
+@pytest.mark.parametrize('path, source', [
+    ('ship.toml', 'declaration'),
+    (f'runtime/trusted/{SEAT}/launch.json', 'launch_or_pin'),
+    (f'runtime/trusted/{SEAT}/record', 'launch_or_pin'),
+    (f'runtime/seats/{SEAT}/watch-broker.json', 'hint'),
+    ('runtime/proven/check-outcomes', 'hint'),
+    ('runtime/seat-holds.json', 'service_owned'),
+    (f'runtime/trusted/{SEAT}/person-quiet.json', 'service_owned'),
+    (f'runtime/trusted/{SEAT}/{MESSAGE}', 'unknown'),
+    (f'runtime/seats/{SEAT}/person-quiet.json', 'unknown'),
+])
+def test_each_metadata_source_uses_the_existing_scheduling_stamp(actor, path, source):
+    path = actor.service.ship.folder / path
+    # The same path and file identity with a changed timestamp is sufficient to schedule a reading.
+    actor.metadata[path] = (1, 2, 0o100600, 3, 4, 5)
+    check(actor, 10)
+    actor.metadata[path] = (1, 2, 0o100600, 3, 6, 5)
+    check(actor, 16)
+    assert summary(actor)['status_requests']['metadata_change'] == {'full': {'ok': unchanged(sources={source: 1})}}
+    assert actor.probes['hints'] == actor.probes['full'] == 2
+
+
+def test_concurrent_sources_count_once_each_per_request_even_when_publication_fails(actor):
+    ship = actor.service.ship
+    pin = ship.runtime / 'trusted' / SEAT / 'record'
+    actor.metadata[pin] = 1
+    check(actor, 10)
+    del actor.metadata[pin]
+    actor.metadata.update({ship.file: 1, ship.runtime / 'seat-holds.json': 1,
+                           ship.runtime / 'retirement-status.json': 1, ship.runtime / SEAT: 1})
+    actor.other, actor.post = 2, 2
+    actor.full_result = 'refuse'
+    check(actor, 16)
+    actor.full_result = 'ok'
+    check(actor, 17)
+    sources = dict(declaration=1, launch_or_pin=1, hint=1, service_owned=1, unknown=1)
+    logged = summary(actor)
+    assert logged['status_requests']['metadata_change'] == {
+        'full': {'failed': counts(sources=sources), 'ok': unchanged(sources=sources)}
+    }
+    assert actor.probes['hints'] == actor.probes['full'] == 3
+    assert actor.probes['post'] == 0
+    assert 'PRIVATE-SYNTHETIC' not in json.dumps(logged)
+
+
+def test_a_readable_observation_after_unavailable_metadata_is_unknown(actor):
+    actor.readable = False
+    check(actor, 10)
+    actor.readable = True
+    check(actor, 16)
+    assert summary(actor)['status_requests'] == {
+        'first_collection': {'full': {'ok': counts()}},
+        'metadata_change': {'full': {'ok': unchanged(sources={'unknown': 1})}},
+    }
+    assert actor.probes['hints'] == actor.probes['full'] == 2

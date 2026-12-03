@@ -31,13 +31,21 @@ class StatusMode(Enum):
     DECLINED = 'fallback_declined'
 
 
+class StatusMetadataSource(Enum):
+    DECLARATION = 'declaration'
+    LAUNCH_OR_PIN = 'launch_or_pin'
+    HINT = 'hint'
+    SERVICE_OWNED = 'service_owned'
+    UNKNOWN = 'unknown'
+
+
 @dataclass
 class StatusSample:
     trigger: StatusTrigger
     mode: StatusMode
     failed: bool = True  # remains true if the request raises
     line: str | None = None
-    whole: dict | None = None
+    metadata_sources: frozenset[StatusMetadataSource] = frozenset()
 
 
 def duty_name(name):
@@ -59,7 +67,7 @@ class Timings:
         self.rows = {}
         self.status_checks = 0
         self.status_requests = {}
-        self.previous_status = {}  # at most one digest each for the line and whole reading, across summaries
+        self.previous_line = None  # digest of the last published line, across summaries
         self.accounting_waits = 0
         self.parse_cache = None  # the record cache, read each pass: {records, record_bytes, max_record_bytes, max_records}
 
@@ -97,26 +105,21 @@ class Timings:
         modes = self.status_requests.setdefault(sample.trigger.value, {})
         outcomes = modes.setdefault(sample.mode.value, {})
         row = outcomes.setdefault('failed' if sample.failed else 'ok',
-                                  dict(calls=0, wall=0.0, cpu=0.0, line_compared=0, line_equal=0,
-                                       whole_compared=0, whole_equal=0))
+                                  dict(calls=0, wall=0.0, cpu=0.0, line_compared=0, line_equal=0))
         row['calls'] += 1
         row['wall'] += wall
         row['cpu'] += cpu
-        for kind, value, compared, equal in (('line', sample.line, 'line_compared', 'line_equal'),
-                                             ('whole', sample.whole, 'whole_compared', 'whole_equal')):
-            if value is None:
-                continue
-            # The renderer supplies only successfully published content, already stripped of its envelope.
-            # Sort object keys so a different insertion order still compares equal.
-            try:
-                digest = sha256(json.dumps(value, sort_keys=True).encode()).digest()
-            except (TypeError, ValueError, RecursionError):
-                continue  # a reading the comparison cannot encode leaves the previous baseline in place
-            previous = self.previous_status.get(kind)
-            if previous is not None:
-                row[compared] += 1
-                row[equal] += int(previous == digest)
-            self.previous_status[kind] = digest
+        if sample.metadata_sources:
+            sources = row.setdefault('metadata_sources', {})
+            for source in sample.metadata_sources:
+                sources[source.value] = sources.get(source.value, 0) + 1
+        if sample.line is not None:
+            # The renderer supplies only successfully published lines, outside their publication envelope.
+            digest = sha256(json.dumps(sample.line).encode()).digest()
+            if self.previous_line is not None:
+                row['line_compared'] += 1
+                row['line_equal'] += int(self.previous_line == digest)
+            self.previous_line = digest
 
     def written(self):
         if self.changes is None:
