@@ -6,10 +6,12 @@ waits.
 """
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from quarterdeck import door as doormod
+from quarterdeck import pending
 from quarterdeck.door import cannot_become, fold_head
 from quarterdeck.harness.types import Box
 from .test_pending_delivery import setup  # noqa: F401
@@ -99,6 +101,38 @@ def test_an_empty_box_that_never_fills_is_blind_at_the_safety_stop(drawn):
     assert live["pasted"] == 1 and live["submitted"] == 0, "nothing typed again, nothing submitted"
     [wait] = box_waits(seat)
     assert wait["outcome"] == "safety stop" and wait["seconds"] >= doormod.PASTE_SHOWN_SECONDS
+
+
+@pytest.mark.parametrize('available', [True, False])
+def test_timeout_evidence_uses_its_last_composer_and_same_capture_dimensions(drawn, monkeypatch, available):
+    svc, seat, live, state, clock = drawn
+    sample = 'm' * 24
+    line = f'partial token={sample}'
+    state['draw'] = lambda text, since: text.split('\n' + line, 1)[0] + '\n' + line if since >= 4 else ''
+    read_pane = seat.read_pane
+
+    def capture():
+        found = read_pane()
+        if clock.now < (state['pasted_at'] or clock.now) + doormod.PASTE_SHOWN_SECONDS:
+            return found
+        if not available:
+            return None
+        pane, text = found
+        return replace(pane, width=91, height=27), 'an unrelated transcript row\n' + text
+
+    monkeypatch.setattr(seat, 'read_pane', capture)
+    message = svc.store.new('order', 'desk', seat.name, f'{line}\nmore input\nlast line')
+    svc.deliver(seat, [message])
+    evidence = pending.active(seat)[0].data['paste_screen']
+    assert evidence['timed_out']
+    if available:
+        assert evidence['geometry'] == [91, 27]
+        assert evidence['reading'] == 'box visible'
+        assert evidence['rows'][-1] == 'partial [masked]'
+        assert all(sample not in row and 'unrelated' not in row for row in evidence['rows'])
+    else:
+        assert evidence == {'timed_out': True, 'geometry': None, 'reading': 'no pane captured',
+                            'rows': [], 'cut': 0}
 
 
 def test_a_box_still_drawing_its_start_keeps_the_wait(drawn):

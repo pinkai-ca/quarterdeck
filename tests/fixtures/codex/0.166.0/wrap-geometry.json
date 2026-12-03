@@ -1,0 +1,2014 @@
+{
+  "version": "codex-cli 0.166.0",
+  "sha256": "b8a11fedf24b2dfb59a70c9e52b030f9a508dcd49cd2dd0d41956f4c785156b8",
+  "cases": [
+    {
+      "name": "right-single-before-space",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed’ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed’\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 61,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-inside-next-word",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi red’s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi    \nred’s sentinel          ",
+      "rows": [
+        {
+          "filled": 57,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-before-short-edge",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed’ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed’  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 59,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-before-space",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed‘ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed‘\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 61,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-inside-next-word",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi red‘s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi    \nred‘s sentinel          ",
+      "rows": [
+        {
+          "filled": 57,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-before-short-edge",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed‘ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed‘  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 59,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-before-space",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed” willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed”\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 61,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-inside-next-word",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi red”s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi    \nred”s sentinel          ",
+      "rows": [
+        {
+          "filled": 57,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-before-short-edge",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed” willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed”  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 59,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-before-space",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed“ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed“\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 61,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-inside-next-word",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi red“s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi    \nred“s sentinel          ",
+      "rows": [
+        {
+          "filled": 57,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-before-short-edge",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed“ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed“  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 59,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-before-space",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed' willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reed'\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 61,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-inside-next-word",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi red's sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi    \nred's sentinel          ",
+      "rows": [
+        {
+          "filled": 57,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-before-short-edge",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed' willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed'  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 59,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "quote-word-fits",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmild red’s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmild red’s \nsentinel                ",
+      "rows": [
+        {
+          "filled": 60,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 8,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ordinary",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi reeds sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi    \nreeds sentinel          ",
+      "rows": [
+        {
+          "filled": 57,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-next-word",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi 山川水 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi 山 \n川水 sentinel           ",
+      "rows": [
+        {
+          "filled": 60,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 13,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-edge",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx山川 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx \n山川 sentinel           ",
+      "rows": [
+        {
+          "filled": 60,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 13,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-at-edge",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwind山川 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwind山\n川 sentinel             ",
+      "rows": [
+        {
+          "filled": 61,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 11,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "exact-hard-line",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxo\n\nNext line sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxo\n\n                                                             \nNext line sentinel      ",
+      "rows": [
+        {
+          "filled": 61,
+          "painted": 61,
+          "boundary": "hard",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 0,
+          "painted": 0,
+          "boundary": "editor-blank",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 0,
+          "painted": 61,
+          "boundary": "hard",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 18,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "unpainted-soft",
+      "pane_width": 64,
+      "pane_height": 37,
+      "composer_columns": 61,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwind longword mildxwindxoverxthexreedsxmildxwindxoverxthexreeds tallgrass sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwind\nlongword mildxwindxoverxthexreedsxmildxwindxoverxthexreeds   \ntallgrass sentinel      ",
+      "rows": [
+        {
+          "filled": 59,
+          "painted": 59,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 58,
+          "painted": 61,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 18,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-before-space",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed’ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed’\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 77,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-inside-next-word",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed red’s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed    \nred’s sentinel          ",
+      "rows": [
+        {
+          "filled": 73,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-before-short-edge",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed’ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed’  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 75,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-before-space",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed‘ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed‘\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 77,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-inside-next-word",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed red‘s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed    \nred‘s sentinel          ",
+      "rows": [
+        {
+          "filled": 73,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-before-short-edge",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed‘ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed‘  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 75,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-before-space",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed” willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed”\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 77,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-inside-next-word",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed red”s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed    \nred”s sentinel          ",
+      "rows": [
+        {
+          "filled": 73,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-before-short-edge",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed” willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed”  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 75,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-before-space",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed“ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed“\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 77,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-inside-next-word",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed red“s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed    \nred“s sentinel          ",
+      "rows": [
+        {
+          "filled": 73,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-before-short-edge",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed“ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed“  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 75,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-before-space",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed' willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexre reed'\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 77,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-inside-next-word",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed red's sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed    \nred's sentinel          ",
+      "rows": [
+        {
+          "filled": 73,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-before-short-edge",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed' willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthex reed'  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 75,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "quote-word-fits",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexr red’s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexr red’s \nsentinel                ",
+      "rows": [
+        {
+          "filled": 76,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 8,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ordinary",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed reeds sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed    \nreeds sentinel          ",
+      "rows": [
+        {
+          "filled": 73,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-next-word",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed 山川水 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreed 山 \n川水 sentinel           ",
+      "rows": [
+        {
+          "filled": 76,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 13,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-edge",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm山川 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm \n山川 sentinel           ",
+      "rows": [
+        {
+          "filled": 76,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 13,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-at-edge",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsx山川 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsx山\n川 sentinel             ",
+      "rows": [
+        {
+          "filled": 77,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 11,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "exact-hard-line",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmi\n\nNext line sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmi\n\n                                                                             \nNext line sentinel      ",
+      "rows": [
+        {
+          "filled": 77,
+          "painted": 77,
+          "boundary": "hard",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 0,
+          "painted": 0,
+          "boundary": "editor-blank",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 0,
+          "painted": 77,
+          "boundary": "hard",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 18,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "unpainted-soft",
+      "pane_width": 80,
+      "pane_height": 37,
+      "composer_columns": 77,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsx longword mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverx tallgrass sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsx\nlongword mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverx   \ntallgrass sentinel      ",
+      "rows": [
+        {
+          "filled": 75,
+          "painted": 75,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 74,
+          "painted": 77,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 18,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-before-space",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed’ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed’\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 109,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-inside-next-word",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx red’s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx    \nred’s sentinel          ",
+      "rows": [
+        {
+          "filled": 105,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-before-short-edge",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed’ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed’  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 107,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-before-space",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed‘ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed‘\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 109,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-inside-next-word",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx red‘s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx    \nred‘s sentinel          ",
+      "rows": [
+        {
+          "filled": 105,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-before-short-edge",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed‘ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed‘  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 107,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-before-space",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed” willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed”\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 109,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-inside-next-word",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx red”s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx    \nred”s sentinel          ",
+      "rows": [
+        {
+          "filled": 105,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-before-short-edge",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed” willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed”  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 107,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-before-space",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed“ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed“\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 109,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-inside-next-word",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx red“s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx    \nred“s sentinel          ",
+      "rows": [
+        {
+          "filled": 105,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-before-short-edge",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed“ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed“  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 107,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-before-space",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed' willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmil reed'\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 109,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-inside-next-word",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx red's sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx    \nred's sentinel          ",
+      "rows": [
+        {
+          "filled": 105,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-before-short-edge",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed' willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxm reed'  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 107,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "quote-word-fits",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmi red’s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmi red’s \nsentinel                ",
+      "rows": [
+        {
+          "filled": 108,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 8,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ordinary",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx reeds sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx    \nreeds sentinel          ",
+      "rows": [
+        {
+          "filled": 105,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-next-word",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx 山川水 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildx 山 \n川水 sentinel           ",
+      "rows": [
+        {
+          "filled": 108,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 13,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-edge",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin山川 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin \n山川 sentinel           ",
+      "rows": [
+        {
+          "filled": 108,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 13,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-at-edge",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi山川 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi山\n川 sentinel             ",
+      "rows": [
+        {
+          "filled": 109,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 11,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "exact-hard-line",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwind\n\nNext line sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwind\n\n                                                                                                             \nNext line sentinel      ",
+      "rows": [
+        {
+          "filled": 109,
+          "painted": 109,
+          "boundary": "hard",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 0,
+          "painted": 0,
+          "boundary": "editor-blank",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 0,
+          "painted": 109,
+          "boundary": "hard",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 18,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "unpainted-soft",
+      "pane_width": 112,
+      "pane_height": 37,
+      "composer_columns": 109,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi longword mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexree tallgrass sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwi\nlongword mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexree   \ntallgrass sentinel      ",
+      "rows": [
+        {
+          "filled": 107,
+          "painted": 107,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 106,
+          "painted": 109,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 18,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-before-space",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed’ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed’\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 316,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-inside-next-word",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov red’s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov    \nred’s sentinel          ",
+      "rows": [
+        {
+          "filled": 312,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-single-before-short-edge",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed’ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed’  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 314,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-before-space",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed‘ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed‘\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 316,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-inside-next-word",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov red‘s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov    \nred‘s sentinel          ",
+      "rows": [
+        {
+          "filled": 312,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-single-before-short-edge",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed‘ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed‘  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 314,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-before-space",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed” willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed”\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 316,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-inside-next-word",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov red”s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov    \nred”s sentinel          ",
+      "rows": [
+        {
+          "filled": 312,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "right-double-before-short-edge",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed” willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed”  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 314,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-before-space",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed“ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed“\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 316,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-inside-next-word",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov red“s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov    \nred“s sentinel          ",
+      "rows": [
+        {
+          "filled": 312,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "left-double-before-short-edge",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed“ willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed“  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 314,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-before-space",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed' willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindx reed'\nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 316,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-inside-next-word",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov red's sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov    \nred's sentinel          ",
+      "rows": [
+        {
+          "filled": 312,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ascii-quote-before-short-edge",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed' willow sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwin reed'  \nwillow sentinel         ",
+      "rows": [
+        {
+          "filled": 314,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 15,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "quote-word-fits",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwind red’s sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwind red’s \nsentinel                ",
+      "rows": [
+        {
+          "filled": 315,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 8,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "ordinary",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov reeds sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov    \nreeds sentinel          ",
+      "rows": [
+        {
+          "filled": 312,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 14,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-next-word",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov 山川水 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxov 山 \n川水 sentinel           ",
+      "rows": [
+        {
+          "filled": 315,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 13,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-edge",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverx山川 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverx \n山川 sentinel           ",
+      "rows": [
+        {
+          "filled": 315,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 13,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "wide-at-edge",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxover山川 sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxover山\n川 sentinel             ",
+      "rows": [
+        {
+          "filled": 316,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 11,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "exact-hard-line",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxt\n\nNext line sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxt\n\n                                                                                                                                                                                                                                                                                                                            \nNext line sentinel      ",
+      "rows": [
+        {
+          "filled": 316,
+          "painted": 316,
+          "boundary": "hard",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 0,
+          "painted": 0,
+          "boundary": "editor-blank",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 0,
+          "painted": 316,
+          "boundary": "hard",
+          "hanging_spaces": 0
+        },
+        {
+          "filled": 18,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    },
+    {
+      "name": "unpainted-soft",
+      "pane_width": 319,
+      "pane_height": 37,
+      "composer_columns": 316,
+      "payload": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxover longword mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmild tallgrass sentinel",
+      "box": "mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxover\nlongword mildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmildxwindxoverxthexreedsxmild   \ntallgrass sentinel      ",
+      "rows": [
+        {
+          "filled": 314,
+          "painted": 314,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 313,
+          "painted": 316,
+          "boundary": "soft",
+          "hanging_spaces": 1
+        },
+        {
+          "filled": 18,
+          "painted": 24,
+          "boundary": "end",
+          "hanging_spaces": 0
+        }
+      ]
+    }
+  ]
+}

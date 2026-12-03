@@ -273,6 +273,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `claude_record.py` | guarded streaming Claude JSON lines, bounded retained native evidence and raw prefix proof |
 | `claude_watch.py` | recorded watch output for attribution and the exact native task artifact for passive status |
 | `closed_record.py` | whether a payload is absent from a closed launch's record |
+| `codex_editor.py` | Codex's measured curly quote wraps in the whole composer, for the door |
 | `codex_usage.py` | Codex usage windows, from one snapshot dated by its record event |
 | `compactions.py` | a complete snapshot of the current record and its work frontier, for fresh readiness |
 | `grok_models.py` | Grok's model selection diagnostics and its cached model list, read only |

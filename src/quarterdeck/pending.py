@@ -59,15 +59,19 @@ SECRET_SHAPES = re.compile(
     r"|(?i:\b(?:bearer|authorization|api[_-]?key|token|password|secret)\b\s*[:=]?\s*)[^\s'\"]{12,}")
 
 
-def screen_evidence(screen: Screen | None) -> dict[str, Any]:
-    """The screen a paste's box was read from when the reader found no box, for diagnosis alone.
+def screen_evidence(screen: Screen | None, *, composer_only: bool = False) -> dict[str, Any]:
+    """A bounded paste reading for diagnosis alone.
 
     Bounded to its last rows, where the composer is drawn, each cut to a width and all to a total, with
     anything shaped like a credential masked. Nothing reads it back to decide, clear or resend.
     """
     if screen is None:
         return {"reading": "no pane captured", "rows": [], "cut": 0}
-    rows = screen.text.split("\n")
+    text = screen.box if composer_only else screen.text
+    fallback = "no box"
+    if composer_only and screen.box is not None:
+        fallback = "box visible" if screen.box else "box empty"
+    rows = text.split("\n") if text else []
     while rows and not rows[-1].strip():
         rows.pop()
     kept, total = [], 0
@@ -79,7 +83,7 @@ def screen_evidence(screen: Screen | None) -> dict[str, Any]:
         total += len(row)
     kept.reverse()
     reading = (screen.unknown or (screen.interruption.name if screen.interruption else None)
-               or ("starting" if screen.starting else "no box"))
+               or ("starting" if screen.starting else fallback))
     return {"reading": reading, "rows": kept, "cut": len(rows) - len(kept)}
 
 

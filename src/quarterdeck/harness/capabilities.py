@@ -25,6 +25,14 @@ def complete_box_wrap_slack(harness: str, default: int) -> int:
     return default
 
 
+def complete_box_wrap_rule(harness: str):
+    """An optional whole-composer rule and the exact release that establishes it."""
+    if harness == 'codex':
+        from .codex_editor import matches
+        return '0.166.0', matches
+    return None
+
+
 def held_box_wrap_rule(harness: str):
     """Optional rule for a program's measured held composer wraps."""
     if harness == "claude":

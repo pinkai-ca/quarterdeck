@@ -19,7 +19,8 @@ from pathlib import Path
 
 from . import ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
-from .harness.capabilities import complete_box_wrap_slack, held_box_wrap_rule, persistent_screen_queue, screen_forms
+from .harness.capabilities import (complete_box_wrap_rule, complete_box_wrap_slack, held_box_wrap_rule,
+                                   persistent_screen_queue, screen_forms)
 from .harness.types import _cells, held_box_matches
 from .quota import reset_text, stamp
 from .seat import Seat
@@ -134,6 +135,7 @@ class Door:
         self.submit_frame = None
         self.captured_pane = None
         self.captured_text: str | None = None
+        self._box_wait_timed_out = False
         self.human_wake = False
         self.opening_owner = None
         self.observation_seconds: float | None = None
@@ -807,12 +809,19 @@ class Door:
         if proof:
             proof.save(phase="pasting")
         self.tmux.paste(pane.id, text)
+        self._box_wait_timed_out = False
         shown = self.box_shows(self.harness.box(text))  # its event, not a guess at draw speed
         self.after_paste = shown
         unread = shown is None or shown.box is None
-        if unread and proof and not self.seat.session.human:
-            try:  # optional unread-screen evidence never grants an input action
-                proof.save(paste_screen=pending.screen_evidence(shown))
+        if (unread or self._box_wait_timed_out) and proof and not self.seat.session.human:
+            try:  # optional screen evidence never grants an input action
+                timed_out = self._box_wait_timed_out
+                evidence = pending.screen_evidence(shown, composer_only=timed_out)
+                if timed_out:
+                    captured = self.captured_pane
+                    evidence.update(timed_out=True, geometry=[captured.width, captured.height]
+                                    if shown is not None and captured is not None else None)
+                proof.save(paste_screen=evidence)
             except (OSError, ValueError, TypeError):
                 pass
         activity_unknown = shown is None or shown.working is None
@@ -973,6 +982,16 @@ class Door:
         slack = complete_box_wrap_slack(self.harness.name, self.harness.wrap_slack)
         if box.matches(shown, columns, slack):
             return True
+        if (pane is not None and pane == self.captured_pane and columns is not None
+                and (extra := complete_box_wrap_rule(self.harness.name)) is not None):
+            version, compare = extra
+            if compare(box.text, shown, columns):
+                try:
+                    launch = getattr(self.seat, 'launched', lambda: None)()
+                except (OSError, ValueError, ShipError):
+                    launch = None
+                if launch is not None and (launch.version, launch.pane, launch.pid) == (version, pane.id, pane.pid):
+                    return True
         scroll = getattr(self.harness, 'box_scroll', None)
         height = getattr(pane, 'height', None)
         return bool(scroll and self.harness.box_geometry_known and type(height) is int
@@ -1041,6 +1060,7 @@ class Door:
                 break
             foreign = drawn
             if _clock() >= deadline:
+                self._box_wait_timed_out = True
                 outcome = "safety stop"
                 break
             _sleep(SETTLE_SECONDS)
