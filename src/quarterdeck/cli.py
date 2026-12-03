@@ -115,14 +115,16 @@ HANDED = copy_state.DEFAULT_SHIP_ENV
 
 def ship_folder(args: argparse.Namespace) -> Path:
     """The named ship's folder, resolved once for the command: the handoff, the lease check and the verb share it.
-    A refusal is kept too, so the verb raises the same error the first resolution met."""
+    A refusal is kept too, so the verb raises the same error the first resolution met.
+    Direct callers without a command keep folder selection."""
     resolved = getattr(args, 'ship_folder', None)
     if resolved is None:
         try:
             selector = args.ship or os.environ.get('QD_SHIP')
-            if takes_named_ship(args) and ship_selection.is_name(selector):
+            run = getattr(args, 'run', None)
+            if run is not None and takes_named_ship(args) and ship_selection.is_name(selector):
                 seat = getattr(args, 'seat', None)
-                plain_fresh = (args.run is cmd_fresh and seat and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', seat)
+                plain_fresh = (run is cmd_fresh and seat and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', seat)
                                and args.cancel is None and not args.release)
                 words = ('fresh', seat) if plain_fresh else ('status',)
                 resolved = ship_selection.by_name(selector, verb=words)
