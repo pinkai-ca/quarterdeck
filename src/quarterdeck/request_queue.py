@@ -27,6 +27,22 @@ SUPERSEDING_KINDS = frozenset({'relaunch', 'select'})
 # Taken between duties as well as by the full step. A refresh is among them: it is refused unless taken at the first
 # pause between duties after its filing (handoff_refresh), and the full step comes round only once a pass.
 QUICK_KINDS = frozenset({'submit', 'resend', 'refresh'})
+# A seat's own relaunch request, filed with the proof enqueue records, is taken between duties too, so a message
+# that opens a turn just after the asking turn ends cannot supersede it: it is decided at that turn's proved end, by
+# every check of the full step (service.relaunch_request). Any other relaunch waits for the full step, as before.
+QUICK_SCAN = QUICK_KINDS | {'relaunch'}
+
+
+def quick(data, meta) -> bool:
+    """Whether the quick lane between duties takes this request: a quick kind, or a seat's own relaunch request,
+    claimed so by the metadata enqueue wrote (its caller is the seat, with an own proof), and no program pin. Whether
+    that proof holds for the launch the seat still runs is decided at dispatch, as in the full step."""
+    kind = data.get('kind') if isinstance(data, dict) else None
+    if kind in QUICK_KINDS:
+        return True
+    return (kind == 'relaunch' and isinstance(meta, dict) and isinstance(data.get('seat'), str)
+            and meta.get('caller') == data['seat'] and isinstance(meta.get('own'), dict)
+            and data.get('program_pin') is None)
 NOTICE_RECEIPTS = 'request-notices.json'  # canonical trusted file; service alone writes it
 RESTART_SETTLEMENT = 'settled without applying: the service that claimed it restarted'
 CANCEL_ID = re.compile(r'[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*')

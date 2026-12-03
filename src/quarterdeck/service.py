@@ -484,10 +484,12 @@ class Service:
         Lifecycle requests never run here, save a refresh: it is refused unless
         taken within its few seconds, every check of its act made as in the full
         step. It waits for that step while an earlier request for its seat waits.
+        A seat's own relaunch request runs here too (request_queue.quick), by every
+        check of the full step, and likewise waits while an earlier one waits.
         """
         from . import request_queue
         if self.quick_request_scan is None:
-            self.quick_request_scan = request_queue.arrival_paths(self.runtime, kinds=request_queue.QUICK_KINDS)
+            self.quick_request_scan = request_queue.arrival_paths(self.runtime, kinds=request_queue.QUICK_SCAN)
         deadline = time.monotonic() + QUICK_REQUEST_SECONDS
         try:
             for _ in range(QUICK_REQUEST_OPERATIONS):
@@ -495,7 +497,7 @@ class Service:
                 self.quick_request_retry = None
                 if path is None:
                     path = next(self.quick_request_scan)
-                if path is not None and not self._requests((path,), kinds=request_queue.QUICK_KINDS):
+                if path is not None and not self._requests((path,), kinds=request_queue.QUICK_SCAN):
                     self.quick_request_retry = path
                     break  # a busy owner cannot let a later arrival overtake this one
                 if time.monotonic() >= deadline:
@@ -1608,6 +1610,8 @@ class Service:
                         continue
                     claim = path.with_suffix(".claimed")
                     meta = request_queue.metadata(path)
+                    if kinds is not None and not request_queue.quick(request_queue.load(path), meta):
+                        continue  # between duties only a quick kind or a seat's own relaunch request
                     if 'terminal' in meta:
                         data = request_queue.load(path)
                         if kinds is not None and data.get('kind') not in kinds:
@@ -1622,11 +1626,13 @@ class Service:
                     data = request_queue.load(path)
                     if kinds is not None and data.get('kind') not in kinds:
                         continue
-                    if (kinds is not None and data.get('kind') == 'refresh'
+                    if (kinds is not None and data.get('kind') in ('refresh', 'relaunch')
                             and (ahead := request_queue.earlier_waiting(self.runtime, path, data))):
-                        # This pause saw it and left it: refused when next reached (handoff_refresh.act), never
-                        # applied later. The full step keeps this seat's requests in their arrival order.
-                        self.__dict__.setdefault('refresh_passed_over', {}).setdefault(path.name, ahead)
+                        # This pause saw it and left it. A refresh is refused when next reached (handoff_refresh.act),
+                        # never applied later; an own relaunch waits for the full step, as before this lane took it.
+                        # The full step keeps this seat's requests in their arrival order.
+                        if data['kind'] == 'refresh':
+                            self.__dict__.setdefault('refresh_passed_over', {}).setdefault(path.name, ahead)
                         continue
                     try:
                         continuation = request_queue.control_continuation(path, data, meta)
