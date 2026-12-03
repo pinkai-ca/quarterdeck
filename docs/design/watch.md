@@ -60,7 +60,7 @@ A valid pool may wait up to fifteen minutes for renewal, displaying `sign-in: wa
 
 ### Claude record metadata
 
-The Claude reader recognizes the measured version-one root forms of `data-flow-records`, `data-flow-incomplete` and `derived-from` as bookkeeping. They supply no input, tool result, turn end or ownership evidence. A mixed-version resume still needs the original root and parent links to prove its compaction history. Unrecognized forms leave execution and compaction evidence unknown, and the same record-size limits and raw prefix proof apply.
+The Claude reader recognizes the measured version-one root forms of `data-flow-records`, `data-flow-incomplete` and `derived-from` as bookkeeping. They supply no input, tool result, turn end or ownership evidence. A mixed-version resume still needs the original root and parent links to prove its compaction history. Two forms measured on 2 December 2026 are bookkeeping too: the Remote Control bridge linking again (`RemoteControlLinked`) outside its startup, at most one in a plain row beside response references, or restated in a compaction snapshot; and one native tool's own data-flow event alone in a plain row. A `RemoteControlInput` is never either: it keeps its own join, or stays unknown. Unrecognized forms leave execution and compaction evidence unknown, and the same record-size limits and raw prefix proof apply.
 
 The witnessed manual compaction adds a same-session `compact` provenance link and a data-flow snapshot with tool references for Bash, Agent and TaskStop. These references are bookkeeping. The tool and child readers still need their own native lifetime evidence.
 

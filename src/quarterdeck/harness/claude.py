@@ -108,6 +108,59 @@ def _data_flow_event(entry, names=None) -> bool:
             and isinstance(entry['event_id'], str) and BRIDGE_EVENT_ID.fullmatch(entry['event_id']) is not None)
 
 
+# A native tool's name as a data-flow event names it: Read, Bash, WebFetch and the like. Never a Remote Control event.
+NATIVE_TOOL_NAME = re.compile(r'[A-Z][A-Za-z0-9]{0,63}')
+
+
+def _data_flow_link(entry) -> bool:
+    """The Remote Control bridge linking (again), measured on 2.1.331: bookkeeping, with no input in it."""
+    return _data_flow_event(entry, ('RemoteControlLinked',))
+
+
+def _data_flow_tool_event(entry) -> bool:
+    """A native tool's own data-flow event, measured on 2.1.331 alone in its row: bookkeeping, never input."""
+    return (_data_flow_event(entry) and entry['tool_name'] not in REMOTE_CONTROL_EVENTS
+            and NATIVE_TOOL_NAME.fullmatch(entry['tool_name']) is not None)
+
+
+def _data_flow_bookkeeping(items) -> bool:
+    """A plain row of the two measured bookkeeping shapes: at most one bridge link, beside response references only;
+    or one native tool event alone. RemoteControlInput is never either: it keeps its own join or stays unknown."""
+    links = sum(1 for item in items if _data_flow_link(item))
+    if links == 1:
+        return all(_data_flow_link(item) or _data_flow_response(item) for item in items)
+    return links == 0 and len(items) == 1 and _data_flow_tool_event(items[0])
+
+
+UNKNOWN_DATA_FLOW = 'unknown native data-flow metadata'  # a data-flow row of a shape not yet measured
+# The quiet-time line for such a row, in the desk's words, with a label only from the fixed lists below.
+UNKNOWN_ROW = 'its record has a row of a kind the ship does not know yet'
+
+
+class UnknownDataFlow(ValueError):
+    """A data-flow row of a shape not yet measured; ``label`` names it from fixed lists alone, or is None."""
+
+    def __init__(self, label):
+        super().__init__(UNKNOWN_DATA_FLOW)
+        self.label = label
+
+
+def _unknown_row_label(row) -> str | None:
+    """The row's kind, one of DATA_FLOW_ROWS; for a records row whose events all name one Remote Control event,
+    that event's name too. Nothing a record wrote reaches the label but a name from these fixed lists."""
+    kind = row.get('type') if isinstance(row, dict) else None
+    if kind not in DATA_FLOW_ROWS:
+        return None
+    records = row.get('records') if kind == 'data-flow-records' else None
+    names = {item.get('tool_name') for item in records if isinstance(item, dict)} if isinstance(records, list) else set()
+    named = [name for name in REMOTE_CONTROL_EVENTS if names == {name}]
+    return f'{kind}: {named[0]}' if named else kind
+
+
+UNKNOWN_ROW_REASONS = (UNKNOWN_ROW, *(f'{UNKNOWN_ROW} [{label}]' for label in (
+    *DATA_FLOW_ROWS, *(f'data-flow-records: {name}' for name in REMOTE_CONTROL_EVENTS))))
+
+
 def _data_flow_memory_write(entry, *, id_pattern=MEMORY_WRITE_ID) -> bool:
     """The program's own memory write, measured on 2.1.331: an event naming what it touched, never input."""
     touched = entry.get('touched') if isinstance(entry, dict) else None
@@ -159,10 +212,11 @@ def data_flow_metadata(row) -> bool:
         if not ((fields == {'records'} or snapshot) and isinstance(items, list)):
             return False
         if snapshot:
-            # A compaction snapshot restates what the conversation already carried; it is not new input.
-            return all(_data_flow_snapshot_item(item) for item in items)
+            # A compaction snapshot restates what the conversation already carried; it is not new input. A bridge
+            # link it restates is bookkeeping too; a Remote Control input never is.
+            return all(_data_flow_snapshot_item(item) or _data_flow_link(item) for item in items)
         return (all(_data_flow_response(item) or _data_flow_memory_write(item) for item in items)
-                or _data_flow_update(items))
+                or _data_flow_update(items) or _data_flow_bookkeeping(items))
     if kind == 'data-flow-incomplete':
         codes = row.get('codes')
         return (fields == {'codes'} and isinstance(codes, list) and bool(codes)
@@ -859,7 +913,9 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
                 # Use the receipt reader's exact same row and task joins on this observation.
                 remote_events = recorded_inputs.__wrapped__(record, snapshot).remote_events
             if line not in remote_events:
-                raise ValueError(MIXED_REMOTE_INPUT if mixed_remote_input(row) else 'unknown native data-flow metadata')
+                if mixed_remote_input(row):
+                    raise ValueError(MIXED_REMOTE_INPUT)
+                raise UnknownDataFlow(_unknown_row_label(row))
             undated_remote |= remote_events[line]
             continue
         if 'isSidechain' in row and type(row['isSidechain']) is not bool:
@@ -2444,10 +2500,13 @@ class ClaudeHarness(Harness):
     human_tools = ('AskUserQuestion',)
     human_tool_policy = "AskUserQuestion is denied by the native permissions policy."
 
-    person_quiet_reasons = (MIXED_REMOTE_INPUT,)  # held by name in the quiet-time reading
+    person_quiet_reasons = (MIXED_REMOTE_INPUT, *UNKNOWN_ROW_REASONS)  # held by name in the quiet-time reading
 
     def person_inputs(self, record: Path, excluded: tuple[str, ...]) -> list[datetime]:
-        return person_inputs(record, excluded)
+        try:
+            return person_inputs(record, excluded)
+        except UnknownDataFlow as error:  # the desk's words, with the row's fixed label where it has one
+            raise ValueError(UNKNOWN_ROW if error.label is None else f'{UNKNOWN_ROW} [{error.label}]') from None
 
     def usage_scope(self, group: str | None, model: str | None) -> bool | None:
         from .claude_limits import FAMILIES, family

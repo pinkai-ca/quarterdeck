@@ -247,15 +247,17 @@ def test_remote_control_checkpoint_uses_ordinary_metadata_and_continuation_stays
 
 
 @pytest.mark.parametrize(('index', 'changes', 'unknown_line'), [
-    (5, {'lastSequenceNum': 1}, 8),
-    (6, {'version': '2.1.317'}, 8),
-    (6, {'entrypoint': 'sdk'}, 8),
-    (6, {'parentUuid': 'prior-turn'}, 8),
-    (6, {'isSidechain': True}, 8),
-    (6, {'sessionId': 'other-session'}, 8),
+    # Since 2 December (2 December 2026) the bridge link is bookkeeping wherever it stands: a startup whose other rows do
+    # not match leaves the link row read as no input (None); a row that is not the measured link stays unknown.
+    (5, {'lastSequenceNum': 1}, None),
+    (6, {'version': '2.1.317'}, None),
+    (6, {'entrypoint': 'sdk'}, None),
+    (6, {'parentUuid': 'prior-turn'}, None),
+    (6, {'isSidechain': True}, None),
+    (6, {'sessionId': 'other-session'}, None),
     (7, {'snapshot': False}, 8),
     (7, {'agentId': 'child'}, 8),
-    (7, {'sessionId': 'other-session'}, 8),
+    (7, {'sessionId': 'other-session'}, None),
     (7, {'records': [{'tool_name': 'RemoteControlInput', 'event_id':
                       'event_00000000-0000-4000-8000-000000000001'}]}, 8),
     (7, {'records': [{'tool_name': 'RemoteControlLinked', 'event_id': 'event_other'}]}, 8),
@@ -265,6 +267,10 @@ def test_unmatched_remote_control_startup_keeps_metadata_unknown(tmp_path, index
     rows = remote_control_startup(record.stem)
     rows[index].update(changes)
     record.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    if unknown_line is None:  # the link alone: bookkeeping, no input, the quiet time reads
+        assert not claude.inputs(record).skipped
+        claude.person_inputs(record, ())
+        return
     assert claude.state(record).pending_tools is None
     assert claude.inputs(record).skipped[0] == dict(line=unknown_line, kind='data-flow-records',
                                                    reason='unknown native data-flow metadata')
@@ -283,10 +289,9 @@ def test_remote_control_startup_requires_the_current_root_prefix(tmp_path, other
         native.finish()
         rows = [*native.rows, *rows]
     record.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-    assert claude.state(record).pending_tools is None
-    assert claude.inputs(record).skipped
-    with pytest.raises(ValueError, match='unknown native data-flow metadata'):
-        claude.person_inputs(record, ())
+    # Since 2 December (2 December 2026) the bridge link outside its startup is bookkeeping too: no input, no skip.
+    assert not claude.inputs(record).skipped
+    claude.person_inputs(record, ())
 
 
 EVENT = 'event_00000000-0000-4000-8000-0000000000{:02d}'
@@ -329,6 +334,7 @@ SESSION_EVENT = dict(event_id=EVENT.format(6), source=SOURCE_SESSION)
 UNKNOWN_EVENT = dict(event_id=EVENT.format(7), source=dict(type='unknown', id=None))
 LISTED_RESPONSE = dict(listed=['msg_SyntheticOld'], response_id='msg_SyntheticNew')
 READ_EVENT = dict(event_id=EVENT.format(4), tool_name='Read')
+LINK = {'event_id': EVENT.format(1), 'tool_name': 'RemoteControlLinked'}
 
 
 MEASURED_RECORDS = [
@@ -481,12 +487,21 @@ def test_damaged_or_unknown_append_leaves_cold_and_carried_counts_unknown(tmp_pa
     ([REMOTE_INPUT, SHORT_MEMORY], False),
     ([REMOTE_INPUT, RESPONSE, {'tool_name': 'Write', 'tool_use_id': 'toolu_Synthetic'}], True),
     ([{'event_id': EVENT.format(1), 'tool_name': 'RemoteControlLinked', 'no_message': True}], False),
-    ([{'event_id': EVENT.format(1), 'tool_name': 'RemoteControlLinked'}], False),
-    ([{'event_id': EVENT.format(1), 'tool_name': 'RemoteControlLinked'}], True),
+    # The bridge link's near misses (the link alone, beside responses, and in a snapshot are bookkeeping, below).
+    ([LINK, LINK], False),  # two links in one row
+    ([LINK, SHORT_MEMORY], False),  # a link beside a memory write
+    ([LINK, READ_EVENT], False),  # a link beside a tool event
+    ([LINK, REMOTE_INPUT], False),  # a link beside a Remote Control input
+    ([dict(LINK, extra=True)], False),
+    ([dict(LINK, event_id='event_other')], False),
+    ([dict(LINK, extra=True)], True),
     ([REMOTE_INPUT, REMOTE_INPUT, RESPONSE], False),  # not the measured mixed form: two inputs
     ([REMOTE_INPUT, RESPONSE, {'tool_name': 'Write', 'tool_use_id': 'toolu_Synthetic'}], False),
-    ([READ_EVENT], False),
-    ([READ_EVENT, RESPONSE], False),
+    ([READ_EVENT, RESPONSE], False),  # a tool event is bookkeeping only alone in its row
+    ([READ_EVENT, READ_EVENT], False),
+    ([dict(READ_EVENT, tool_name='RemoteControlInput')], False),
+    ([dict(READ_EVENT, tool_name='mcp__synthetic__tool')], False),  # not a native tool's name
+    ([dict(READ_EVENT, tool_name='read')], False),
     ([READ_EVENT, dict(LISTED_RESPONSE, listed=[None])], False),
     ([READ_EVENT, dict(LISTED_RESPONSE, response_id='invalid')], False),
     ([READ_EVENT, dict(LISTED_RESPONSE, mark_sent_by='synthetic-session')], False),
@@ -571,3 +586,75 @@ def test_the_mixed_remote_input_is_a_named_move_hold_in_the_record_reading(tmp_p
     native.rows[-1] = metadata(native, 'data-flow-records', records=[REMOTE_INPUT, REMOTE_INPUT, RESPONSE])
     native.flush()
     assert getattr(claude.state(native.path), 'input_hold', None) is None  # other unknown rows: the generic reason
+
+
+@pytest.mark.parametrize(('records', 'snapshot'), [
+    ([LINK], False),  # the bridge linking again, mid-conversation
+    ([LINK, RESPONSE], False),
+    ([RESPONSE, LINK, RESPONSE], False),
+    ([LINK], True),  # a compaction snapshot restating the link
+    ([LINK, RESPONSE, {'tool_name': 'Write', 'tool_use_id': 'toolu_Synthetic'}], True),
+    ([READ_EVENT], False),  # one native tool event alone in its row
+    ([dict(READ_EVENT, tool_name='WebFetch')], False),
+])
+def test_the_measured_bookkeeping_rows_read_as_metadata_never_as_input(tmp_path, records, snapshot):
+    """The two shapes of 2 December's diagnosis: no input in them, so nothing is skipped, the quiet time reads, the tool
+    state and the count stay known. The person's own typed input is still dated."""
+    native = Native(tmp_path / 'record.jsonl', 'claude')
+    native.finish()
+    before = claude.person_inputs(native.path, ())
+    fields = dict(records=records, snapshot=True) if snapshot else dict(records=records)
+    native.rows.append(metadata(native, 'data-flow-records', **fields))
+    native.flush()
+    assert not claude.inputs(native.path).skipped
+    assert claude.person_inputs(native.path, ()) == before, 'bookkeeping, never an input of the person'
+    assert claude.state(native.path).pending_tools is not None
+    assert claude.compactions(native.path).count is not None
+
+
+def test_a_remote_control_input_beside_a_link_still_stays_unknown(tmp_path):
+    """The phone's input is never taken for bookkeeping, whatever stands beside it."""
+    native = Native(tmp_path / 'record.jsonl', 'claude')
+    native.finish()
+    native.rows.append(metadata(native, 'data-flow-records', records=[LINK, REMOTE_INPUT]))
+    native.flush()
+    with pytest.raises(ValueError):
+        claude.person_inputs(native.path, ())
+
+
+@pytest.mark.parametrize(('records', 'label'), [
+    ([dict(READ_EVENT, extra=True)], 'data-flow-records'),
+    ([REMOTE_INPUT], 'data-flow-records: RemoteControlInput'),
+    ([dict(LINK, extra=True)], 'data-flow-records: RemoteControlLinked'),
+    ([dict(READ_EVENT, tool_name='Synthetic <name> a record wrote', extra=True)], 'data-flow-records'),
+    ([LINK, REMOTE_INPUT], 'data-flow-records'),  # two event names: the kind alone
+])
+def test_the_quiet_time_says_the_desks_line_with_a_fixed_label(tmp_path, records, label):
+    """The desk's words, and in brackets the row's kind, or its one Remote Control event: never a name a record wrote."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from quarterdeck import person_quiet
+
+    native = Native(tmp_path / 'record.jsonl', 'claude')
+    native.finish()
+    native.rows.append(metadata(native, 'data-flow-records', records=records))
+    native.flush()
+    harness = claude.ClaudeHarness()
+    with pytest.raises(ValueError) as raised:
+        harness.person_inputs(native.path, ())
+    reason = str(raised.value)
+    assert reason == f'its record has a row of a kind the ship does not know yet [{label}]'
+    assert person_quiet._known(SimpleNamespace(harness=harness), reason)
+    line = person_quiet.describe(dict(at=None, reason=reason), datetime.now(timezone.utc))
+    assert line == f"person's quiet time unknown: its record has a row of a kind the ship does not know yet [{label}]"
+    with pytest.raises(ValueError, match='unknown native data-flow metadata'):  # the reader's own reason is unchanged
+        claude.person_inputs(native.path, ())
+
+
+def test_every_label_the_line_may_carry_is_a_known_reason():
+    from types import SimpleNamespace
+    from quarterdeck import person_quiet
+    seat = SimpleNamespace(harness=claude.ClaudeHarness())
+    assert len(claude.UNKNOWN_ROW_REASONS) == 6
+    assert all(person_quiet._known(seat, reason) for reason in claude.UNKNOWN_ROW_REASONS)
+    assert not person_quiet._known(seat, claude.UNKNOWN_ROW + ' [anything else]')
