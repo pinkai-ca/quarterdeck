@@ -300,7 +300,8 @@ def test_non_native_row_projects_only_verified_message_image(tmp_path, monkeypat
 def test_non_native_work_rows_keep_the_exact_compaction_frontier(tmp_path, monkeypatch, row_type):
     native = Native(tmp_path / 'synthetic.jsonl', 'claude')
     native.finish()
-    fields = (dict(subtype='compact_boundary', compactMetadata={'trigger': 'auto'}) if row_type == 'system'
+    fields = (dict(subtype='compact_boundary', compactMetadata={'trigger': 'auto'}, version=Native.BOUNDARY_VERSION)
+              if row_type == 'system'
               else dict(operation='enqueue', content='Exact queued input'))
     row = native.add(row_type, message=dict(role='user', content=[image(PAYLOAD_BYTES)]), **fields)
     with monkeypatch.context() as full:

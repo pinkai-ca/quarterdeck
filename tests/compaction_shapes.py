@@ -7,6 +7,7 @@ AT = datetime(2030, 1, 1, tzinfo=timezone.utc)
 
 
 class Native:
+    BOUNDARY_VERSION = '2.1.317'  # an automatic boundary's own version: one before 2.1.331, counted as ever
     def __init__(self, path, program, conversation='synthetic-conversation'):
         self.path, self.program, self.conversation = path, program, conversation
         self.rows, self.previous, self.serial = [], None, 0
@@ -40,7 +41,12 @@ class Native:
     def compact(self):
         if self.program == 'claude':
             parent = self.previous
-            row = self.add('system', subtype='compact_boundary', compactMetadata=dict(trigger='auto', preTokens=100, postTokens=10))
+            # An automatic boundary counts only on a known measured version: where no earlier row names one, the
+            # stand-in names an early one; otherwise it takes the history's, as a boundary with no field does.
+            known = any(isinstance(earlier.get('version'), str) for earlier in self.rows)
+            row = self.add('system', subtype='compact_boundary',
+                           compactMetadata=dict(trigger='auto', preTokens=100, postTokens=10),
+                           **({} if known else dict(version=self.BOUNDARY_VERSION)))
             row.update(parentUuid=None, logicalParentUuid=parent)
             self.flush()
         else:

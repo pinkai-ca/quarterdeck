@@ -57,6 +57,9 @@ MONITOR_VERSIONS = frozenset({VERSION})
 # this fixed reason, and never reads as input.
 MONITOR_MEASURED = MONITOR_VERSIONS | {LINKED_VERSION}
 UNMEASURED_MONITOR = 'monitor-version-unmeasured'
+# The take of a recorded unmeasured Monitor notice row: held and no input, but the turn it wakes is opened, so that its
+# usage is accounted (attributed where proved, else unattributed), as every turn is.
+UNMEASURED_WAKE = object()
 # Claude Code's own note on a killed task when it stopped the command itself, under memory pressure while the
 # session was idle: measured byte for byte the same on every instance, it says the command ended, so the kill ends
 # the task. Measured on Claude Code 2.1.317 only, on two carriers: the queue enqueue and the user task-notification
@@ -1155,6 +1158,8 @@ class TaskNoticeQueue:
             self._note_calls(entry)
         if self.unmeasured_monitor(entry):
             self.hold(UNMEASURED_MONITOR)
+            if kind == 'user':
+                return True, UNMEASURED_WAKE  # no input and no receipt; the turn it wakes is opened and accounted
             return kind != 'assistant', None  # a notice is no input and no receipt; a call's row stays its turn's
         # On a release measured again, only an own Bash notice already pending here, on the same version, is read.
         remeasured = (pending is not None and pending.version != LINKED_VERSION and pending.notice.kind == 'bash'

@@ -37,6 +37,7 @@ from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejec
 from .claude_background import deferred_tools_record
 from .claude_background import (notification as background_notification, BackgroundBash, BRIDGE_EVENT_ID, LINKED_VERSION,
                                 BRIDGE_VERSIONS, DEQUEUE_VERSIONS, MANUAL_COMPACT_VERSIONS, TYPED_PROMPT_VERSIONS,
+                                UNMEASURED_WAKE,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
                                 AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
                                 bridge_link_event, bridge_pointer, bridge_status, dated_row, linked_notice_origin,
@@ -575,6 +576,19 @@ def _accepted_input(row: dict, text: str, stamp: datetime | None) -> Input:
     return Input(text, stamp)
 
 
+def _auto_boundary_measured(version) -> bool:
+    """Whether an automatic boundary counts on this version without its own form check: up to the release whose
+    form is checked (2.1.331, _auto_boundary_check) and before it, as ever. A later or unreadable version was never
+    measured, and so is none at all: no version known, nothing is counted."""
+    if version is None:
+        return False
+    try:
+        parts = tuple(int(part) for part in version.split('.'))
+    except (AttributeError, ValueError):
+        return False
+    return len(parts) == 3 and parts <= (2, 1, 331)
+
+
 def _auto_boundary_check(row: dict, metadata: dict) -> str | None:
     """The measured automatic boundary forms saved by the interactive 2.1.331 writer: the first check that ROW fails,
     in fixed words
@@ -937,9 +951,18 @@ def compactions(record: Path):
                 metadata = row.get('compactMetadata')
                 if not isinstance(metadata, dict) or metadata.get('trigger') not in ('auto', 'manual'):
                     raise ValueError('unknown compaction boundary')
-                if self.version == '2.1.331' and metadata['trigger'] == 'auto':
-                    if (check := _auto_boundary_check(row, metadata)) is not None:
-                        raise ValueError(f'unknown automatic compaction boundary ({check})')
+                if metadata['trigger'] == 'auto':
+                    # Judged by the boundary's own version where it carries one: an unreadable one is never read as an
+                    # earlier row's. Only a boundary with no version field at all takes the history's.
+                    own = row['version'] if 'version' in row else self.version
+                    if 'version' in row and not (isinstance(own, str) and own):
+                        raise ValueError('unknown automatic compaction boundary (program version)')
+                    if own == '2.1.331':
+                        if (check := _auto_boundary_check(row, metadata)) is not None:
+                            raise ValueError(f'unknown automatic compaction boundary ({check})')
+                    elif not _auto_boundary_measured(own):
+                        # A later release's automatic boundary was never measured: the count is not guessed.
+                        raise ValueError('unknown automatic compaction boundary (program version)')
                 self.history.count += 1
                 self.work(row)
             elif kind == 'system' and row.get('subtype') == 'turn_duration':
@@ -947,7 +970,8 @@ def compactions(record: Path):
                 while ancestor is not None and ancestor != self.native_turn:
                     ancestor = self.seen.get(ancestor)
                 self.history.complete = self.native_turn is not None and ancestor == self.native_turn
-            elif kind == 'user' and prompt_text(row) is not None:
+            elif (kind == 'user' and prompt_text(row) is not None
+                  and not linked_notice_origin(row, DEQUEUE_VERSIONS)):  # a notice's callback is no typed turn
                 self.work(row, turn=True)
                 self.native_turn = key
             elif kind == 'queue-operation' and row.get('operation') == 'enqueue':
@@ -1876,6 +1900,9 @@ class _Reader(JsonLinesReader):
         private, evidence = self.task_queue.take(entry, at, complete=entry is not self.unterminated,
                                                  queue_empty=not self.queued)
         if private:
+            if evidence is UNMEASURED_WAKE:
+                self.start_notice_turn(at, refresh_input=entry)  # law: every-turn-accounted; no input, no receipt
+                return
             if evidence is not None:
                 notice, enqueued_at = evidence.notice, evidence.at
                 if notice.kind == 'bash':
