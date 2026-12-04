@@ -103,7 +103,16 @@ def launch_event(record: Path, launched) -> dict:
 
 
 def retained_release(folder: Path, record: Path, program: str):
-    """The most recent joined launch of this owned record, if it named an artifact."""
+    """The artifact of the most recent joined launch of this owned record."""
+    latest = _retained_release(folder, record, program)
+    return latest[1] if latest is not None else None
+
+
+def retained_release_matches(folder: Path, record: Path, program: str, at: str, artifact: dict) -> bool:
+    return _retained_release(folder, record, program) == (at, artifact)
+
+
+def _retained_release(folder: Path, record: Path, program: str):
     text = seat_files.read_text(folder / trusted_files.LAUNCHES)
     if not text:
         return None
@@ -118,7 +127,7 @@ def retained_release(folder: Path, record: Path, program: str):
             break  # an older launch cannot identify the latest one
         latest = event['at']
         if (artifact := event.get('release_artifact')) is not None:
-            return artifact
+            return latest, artifact
     return None
 
 

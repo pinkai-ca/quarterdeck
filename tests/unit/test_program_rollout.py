@@ -180,7 +180,8 @@ sandbox = false
             launch = seats.Launched(f'%{pid}', pid, clock[0].isoformat(), self.pool.name, resume,
                                     [str(pin.path), '--model', f'{self.pool.name}/{self.spec.model}',
                                      *(['--session', resume] if resume else [])],
-                                    version, PROGRAM, start=str(pid), release_artifact=rollout._binding(pin))
+                                    version, PROGRAM, start=str(pid), release_artifact=rollout._binding(pin),
+                                    provider_route=provenance.provider_route(self.pool))
             current[self.name] = launch
             by_pid[pid] = pin.path
 
@@ -748,6 +749,18 @@ def test_release_review_cli_uses_the_service_and_reports_refusal(world, monkeypa
         request.assert_called_once_with(world.ship.runtime, kind, proof='fixture', reason='Reviewed', **fields)
 
 
+def test_catch_up_cli_requests_the_exact_completed_pair(world, monkeypatch):
+    from quarterdeck import cli, tended_access
+
+    request = Mock(return_value='refused: an exact completed release wave was not found')
+    monkeypatch.setattr(cli.service, 'request', request)
+    monkeypatch.setattr(tended_access, 'caller', lambda: None)
+    assert cli.main(['--ship', str(world.ship.folder), 'release-catch-up', 'other', 'fixture']) == 2
+    request.assert_called_once_with(world.ship.runtime, 'release-catch-up', seat='other', side='candidate',
+                                    proof='fixture', canary=False, after=None)
+
+
+
 def second_pair(world, *, stable):
     folder = world.ship.runtime / 'programs/second'
     folder.mkdir(mode=0o700)
@@ -999,10 +1012,12 @@ def reload_declaration(world):
 def mark_down(world, name):
     from quarterdeck import provenance
 
-    launch = world.current.pop(name)
+    launch = world.current[name]
     worker = world.workers[name]
     provenance.remember_launch(worker.trusted, worker.path, launch)
     world.by_pid.pop(launch.pid)
+    rollout.remember_retired(worker, launch)
+    world.current.pop(name)
 
 
 def promote_candidate(world):
@@ -1166,9 +1181,11 @@ def test_reviewed_departure_survives_a_return(world):
     other._begin(world.pins['stable'], '1.19.5', 'root')
     rollout.recover(world.service)
     state = rollout._state(world.ship, PROGRAM)
-    assert state['participants']['other'] == 'departed' and state['ready_to_close']
+    assert state['participants']['other'] is None and not state.get('ready_to_close')
     assert state['departures']['other']['reason'] == 'Reviewed generated evidence'
-    assert promote_candidate(world)['closed']['outcome'] == 'complete'
+    assert not promote_candidate(world).get('closed')
+    world.request('other', canary=False)
+    assert rollout._state(world.ship, PROGRAM)['closed']['outcome'] == 'complete'
 
 
 def test_down_participant_cannot_resume_on_the_promoted_artifact(world, monkeypatch):
@@ -1193,6 +1210,256 @@ def test_down_participant_cannot_resume_on_the_promoted_artifact(world, monkeypa
     with pytest.raises(rollout.Held, match='other:.*different release'):
         ordinary._up()
     assert ordinary.launched() is None
+
+
+def catch_up(world, name='other', proof='fixture', *, command='generated-catch-up'):
+    world.service.request_path = Path(command + '.json')
+    return Service.answer(world.service, dict(kind='release-catch-up', seat=name, side='candidate',
+                                             canary=False, after=None, proof=proof))
+
+
+def before_wave_start(world):
+    mark_down(world, 'other')
+    complete_canary(world)
+    assert 'other' not in rollout._state(world.ship, PROGRAM)['participants']
+    return world.workers['other']
+
+
+def test_mid_wave_starter_blocks_promotion_until_its_move(world):
+    other = before_wave_start(world)
+    pin = other._adapter_for(other.spec).program_pin
+    assert pin == world.pins['stable']
+    rollout.require_resume(other, other._require_resume())
+    other._begin(pin, '1.19.5', 'root')
+    world.request('person', canary=False)
+    still_open = promote_candidate(world)
+    assert still_open['participants']['other'] is None
+    assert not still_open.get('ready_to_close') and not still_open.get('closed')
+    assert 'candidate' in world.request('other', canary=False)
+    assert rollout._state(world.ship, PROGRAM)['closed']['outcome'] == 'complete'
+
+
+@pytest.mark.parametrize('departed', [False, True])
+@pytest.mark.parametrize('starts', ['down', 'live'])
+def test_closed_catch_up_uses_the_exact_former_launch_once(world, departed, starts):
+    if departed:
+        complete_canary(world)
+        mark_down(world, 'other')
+        assert 'departure recorded' in wave_review(world, 'release-depart', program=PROGRAM, seat='other')
+        other = world.workers['other']
+    else:
+        other = before_wave_start(world)
+    world.request('person', canary=False)
+    state = promote_candidate(world)
+    assert state['closed']['outcome'] == 'complete'
+    if starts == 'live':
+        # A retained old live launch from a wave that closed before the readiness fix.
+        other._begin(world.pins['stable'], '1.19.5', 'root')
+    before = list(world.events)
+    original = opencode_rollout.history(other._require_resume())
+    with pytest.raises(rollout.Held, match='qd release-catch-up other fixture'):
+        rollout.require_resume(other, other._require_resume())
+    assert 'promoted release' in catch_up(world)
+    finished = rollout._state(world.ship, PROGRAM)
+    assert finished['closed'] == state['closed'] and finished['canary'] == state['canary']
+    assert finished['selected'] == state['selected']
+    saved = finished['catchups']['other']
+    assert saved['destination'] == rollout._identity(other.launched())
+    assert bool(saved.get('source_down')) is (starts == 'down')
+    assert other.launched().resume == 'root'
+    assert opencode_rollout.history(other._require_resume()) == original
+    assert [event[0] for event in world.events[len(before):]] == (['up'] if starts == 'down' else ['down', 'up'])
+    assert world.events[-1] == ('up', 'other', world.pins['candidate'].sha256)
+    exact = list(world.events)
+    assert 'already completed release catch-up generated-catch-up' in catch_up(world)
+    assert 'already completed release catch-up generated-catch-up' in catch_up(world, command='another-request')
+    assert world.events == exact and rollout._state(world.ship, PROGRAM) == finished
+
+
+@pytest.mark.parametrize('defect', ['unproved native pair', 'missing retired proof', 'changed history',
+                                    'changed declaration', 'lifecycle hold'])
+def test_closed_catch_up_refuses_unproved_source_or_pair_without_starting(world, monkeypatch, defect):
+    other = before_wave_start(world)
+    world.request('person', canary=False)
+    closed = promote_candidate(world)
+    assert closed['closed']['outcome'] == 'complete'
+    if defect == 'unproved native pair':
+        monkeypatch.setattr(opencode_rollout, 'verify_native_witness', world.native_verifier)
+        reason = 'native move-and-return verifier is pending'
+    elif defect == 'missing retired proof':
+        (other.trusted / rollout.RETIRED_RELEASE).unlink()
+        reason = 'retired launch does not prove'
+    elif defect == 'changed history':
+        with database_connection(other.path) as conn:
+            user(conn, 'unexpected', 'root', 35, 'Generated changed retired history')
+        reason = 'history changed'
+    elif defect == 'changed declaration':
+        update_declaration(world, world.ship.file.read_text().split('[programs.opencode.candidate]')[0])
+        reason = 'exact promoted pair'
+    else:
+        monkeypatch.setattr(relaunch_intent, 'held', lambda seat: 'generated lifecycle hold')
+        reason = 'generated lifecycle hold'
+    before = list(world.events)
+    with pytest.raises(rollout.Held, match=reason):
+        catch_up(world)
+    assert other.launched() is None and world.events == before
+    assert rollout._state(world.ship, PROGRAM) == closed
+
+
+def test_retired_catch_up_rechecks_history_before_attempting_start(world, monkeypatch):
+    other = before_wave_start(world)
+    world.request('person', canary=False)
+    closed = promote_candidate(world)
+    original = rollout._preflight
+    called = 0
+
+    def change_history(seat, pin, version, target):
+        nonlocal called
+        result = original(seat, pin, version, target)
+        called += 1
+        if called == 2:
+            with database_connection(other.path) as conn:
+                user(conn, 'changed-after-preflight', 'root', 35, 'Generated late history change')
+        return result
+
+    monkeypatch.setattr(rollout, '_preflight', change_history)
+    before = list(world.events)
+    with pytest.raises(rollout.Held, match='history changed'):
+        catch_up(world)
+    assert world.events == before and rollout._state(world.ship, PROGRAM) == closed
+
+
+def test_recovery_observes_an_interrupted_catch_up_without_another_launch(world):
+    other = before_wave_start(world)
+    world.request('person', canary=False)
+    promote_candidate(world)
+    other.interruption = 'after launch'
+    with pytest.raises(KeyboardInterrupt):
+        catch_up(world)
+    before = list(world.events)
+    state = rollout._state(world.ship, PROGRAM)
+    assert state['pending']['catch_up'] and state['pending']['source_down']
+    other.interruption = None
+    rollout.recover(world.service)
+    rollout.recover(world.service)
+    assert world.events == before
+    assert 'already completed' in catch_up(world)
+
+
+def test_retired_catch_up_recovery_starts_once_after_the_saved_stop(world, monkeypatch):
+    other = before_wave_start(world)
+    world.request('person', canary=False)
+    promote_candidate(world)
+    original = rollout._save
+
+    def interrupt_after_stop(ship, program, state):
+        original(ship, program, state)
+        if (intent := state.get('pending')) and intent['stage'] == 'stopped' and intent.get('catch_up'):
+            raise KeyboardInterrupt
+
+    before = list(world.events)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(rollout, '_save', interrupt_after_stop)
+        with pytest.raises(KeyboardInterrupt):
+            catch_up(world)
+    assert other.launched() is None and world.events == before
+    rollout.recover(world.service)
+    rollout.recover(world.service)
+    assert world.events[len(before):] == [('up', 'other', world.pins['candidate'].sha256)]
+    assert 'already completed' in catch_up(world)
+
+
+def test_normal_retirement_retains_the_exact_artifact_and_native_history(world, monkeypatch):
+    from quarterdeck import credential, trusted_files
+
+    other = world.workers['other']
+    ordinary = seats.Seat(world.ship, other.spec, None)
+    launch = other.launched()
+    previous = ordinary.trusted / trusted_files.LAUNCH
+    launch.write(previous)
+    monkeypatch.setattr(ordinary, 'path', other.path, raising=False)
+    monkeypatch.setattr(ordinary, 'lookup_record', other.record)
+    monkeypatch.setattr(ordinary, 'record', other.record)
+    monkeypatch.setattr(credential, 'reseed', lambda *args, **kwargs: [])
+    loaded = ordinary.launched()
+    provenance.remember_launch(ordinary.trusted, other.path, loaded)
+    world.by_pid.pop(launch.pid)
+    assert ordinary._finish_retirement(loaded)
+    assert ordinary.launched() is None
+    saved = json.loads((ordinary.trusted / rollout.RETIRED_RELEASE).read_text())
+    assert saved['artifact'] == rollout._binding(world.pins['stable'])
+    assert saved['origin'] == rollout._identity(launch)
+    assert saved['target'] == dict(id='root', record=str(other.path))
+    assert saved['history'] == opencode_rollout.history(other._require_resume())
+
+
+
+def test_explicit_catch_up_retry_only_reads_back_a_proved_launch(world, monkeypatch):
+    other = before_wave_start(world)
+    world.request('person', canary=False)
+    promote_candidate(world)
+    other.interruption = 'after launch'
+    with pytest.raises(KeyboardInterrupt):
+        catch_up(world)
+    before = list(world.events)
+    with monkeypatch.context() as refused:
+        refused.setattr(opencode_rollout, 'joined', lambda launch, target: False)
+        rollout.recover(world.service)
+        with pytest.raises(rollout.Held, match='did not prove'):
+            catch_up(world, command='read-unproved')
+    state = rollout._state(world.ship, PROGRAM)
+    assert state['pending'] and state['frozen'] and world.events == before
+    assert 'already completed release catch-up generated-catch-up' in catch_up(world, command='read-proved')
+    state = rollout._state(world.ship, PROGRAM)
+    assert state['pending'] is None and state['frozen'] is None and world.events == before
+
+
+
+def test_start_waits_for_the_release_recovery_step(world, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    world.request('worker')
+    other = world.workers['other']
+    entered, contended, release = Event(), Event(), Event()
+    original = rollout._close_if_complete
+    original_sleep = rollout.ship_locks.time.sleep
+
+    def recovery_step(*args):
+        entered.set()
+        assert release.wait(10)
+        return original(*args)
+
+    def waiting(delay):
+        contended.set()
+        original_sleep(delay)
+
+    monkeypatch.setattr(rollout, '_close_if_complete', recovery_step)
+    monkeypatch.setattr(rollout.ship_locks.time, 'sleep', waiting)
+
+    ordinary = seats.Seat(world.ship, other.spec, None)
+    monkeypatch.setattr(ordinary, '_start', lambda *args, **kwargs: ordinary.harness.program_pin)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        recovering = pool.submit(rollout.recover, world.service)
+        try:
+            assert entered.wait(10)
+            starting = pool.submit(ordinary._up)
+            assert contended.wait(10)
+            assert not starting.done()
+        finally:
+            release.set()
+        recovering.result(timeout=10)
+        assert starting.result(timeout=10) == world.pins['stable']
+
+
+def test_expired_start_wait_names_the_exact_move(world, monkeypatch):
+    other = world.workers['other']
+    monkeypatch.setattr(rollout.ship_locks, 'WAIT', 0)
+    with rollout._claim(world.ship, PROGRAM, activity='opencode release move generated-promotion for worker'):
+        with pytest.raises(rollout.Held, match='other: waited 0s for opencode release move generated-promotion for worker'):
+            with rollout.launch_scope(other):
+                pytest.fail('held release lock was acquired')
+
 
 
 def test_managed_launch_retains_release_without_changing_legacy_launch_shape(world):

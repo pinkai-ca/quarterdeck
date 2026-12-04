@@ -178,11 +178,11 @@ On the candidate side the next request needs a new order before the return.
 On the stable side the sequence starts with the move to the candidate.
 
 A wave snapshots the seats proved up on the program when it starts. It is
-ready to close once its canary is proved and each of those seats has selected
-the candidate, is down, or is off the program. If a seat returns before
-closure, it participates again and can withdraw readiness. A reviewed
-departure, recorded with `qd release-depart PROGRAM SEAT PROOF REASON` while
-the participant is down or off the program, persists when it returns.
+ready to close once its canary is proved and every live seat on the program
+has moved to the candidate. Seats that start or return before closure count
+too. A reviewed departure, recorded with
+`qd release-depart PROGRAM SEAT PROOF REASON` while the participant is down
+or off the program, stays in the record when it returns.
 Status asks for a declaration edit when the wave is ready. Set the proved candidate as
 stable and put the former stable in the candidate entry, retaining both exact
 paths and digests in one edit. The service observes the promotion and records
@@ -196,8 +196,12 @@ settled and all saved selections agree with the wave's common release. The
 wave stays open for returns while selections differ. A closed wave is evidence
 only. Starts use the loaded declaration. A seat with a conversation on the
 other managed artifact cannot resume it across the change without a proved
-move, including a seat that stayed down through promotion. The resume hold
-names the seat. An explicit fresh start still uses the declaration. Wait for
+move, including a seat that stayed down through promotion. While both exact
+artifacts are still declared after promotion, `qd release-catch-up SEAT PROOF`
+can continue that conversation on the promoted release once. For a down seat
+the service verifies its retained launch, owned conversation and final history
+before starting it directly on the promoted artifact. A repeat reads back the
+completed catch-up. An explicit fresh start still uses the declaration. Wait for
 the recorded closure before editing the declaration again for a rollback or a new candidate. A new
 wave starts from the declared stable release and archives the preceding wave
 and its proof references. The same pair may start again after a supersession.

@@ -1972,12 +1972,12 @@ class Service:
             # declaration and through the service's own seat, its kept continuation included (law: ship-file).
             self.refresh_ship()
             return self.control(self.seat(data["seat"]), data["name"], str(data["value"]))
-        if kind == "release-move":
+        if kind in ("release-move", "release-catch-up"):
             from . import program_rollout
             self.refresh_ship()
             return program_rollout.move(self, self.seat(data['seat']), side=data.get('side'), proof=data.get('proof'),
                                         canary=data.get('canary'), after=data.get('after'),
-                                        command=self.request_path.stem)
+                                        command=self.request_path.stem, catch_up=kind == 'release-catch-up')
         if kind in ('release-unfreeze', 'release-supersede', 'release-settle',
                     'release-depart', 'release-restart-canary'):
             from . import program_rollout

@@ -2574,6 +2574,8 @@ class Seat:
                 credential.hold_home(self.ship, self, reseed_skipped=True)
         (self.trusted / RETIRING).unlink(missing_ok=True)
         if launched is not None:
+            from . import program_rollout
+            program_rollout.remember_retired(self, launched)
             self._mark_launch_retired()  # before the record goes: its start's 'go' is settled by proof
             (self.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
             provenance.launch_route_path(self.trusted, launched).unlink(missing_ok=True)

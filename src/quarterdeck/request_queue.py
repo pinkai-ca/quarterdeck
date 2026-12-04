@@ -20,7 +20,7 @@ from .ship import ShipError
 
 
 SEAT_KINDS = frozenset({'relaunch', 'control', 'select', 'stop', 'submit', 'press', 'type', 'set-aside', 'refresh',
-                        'hold-program', 'release-move', 'release-settle', 'release-depart', 'release-restart-canary'})
+                        'hold-program', 'release-move', 'release-catch-up', 'release-settle', 'release-depart', 'release-restart-canary'})
 # A refresh is never applied after its window and its row offers no cancel: no command cancels it, by any way.
 UNCANCELLABLE = frozenset({'refresh'})
 SUPERSEDING_KINDS = frozenset({'relaunch', 'select'})

@@ -334,6 +334,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('proof', help='the native release-pair proof name')
     p.add_argument('--canary', action='store_true', help='this is a leg of the crew canary')
     p.add_argument('--after', metavar='ORDER', help='prove the delivered and answered turn on the last canary leg')
+    p = verb('release-catch-up', cmd_release_move, 'continue a seat on the exact promoted release after closure')
+    p.add_argument('seat')
+    p.add_argument('proof', help='the completed wave’s native release-pair proof name')
+    p.set_defaults(catch_up=True, side='candidate', canary=False, after=None)
     p = verb('release-unfreeze', cmd_release_review, 'release a frozen wave after operator review')
     p.set_defaults(review_verb='release-unfreeze')
     p.add_argument('program')
@@ -791,7 +795,8 @@ def cmd_release_move(args: argparse.Namespace) -> str:
     if tended_access.caller() is not None:
         raise ShipError('release moves are requested from an operator shell')
     ship.seat(args.seat)
-    result = service.request(ship.runtime, 'release-move', seat=args.seat, side=args.side, proof=args.proof,
+    verb = 'release-catch-up' if getattr(args, 'catch_up', False) else 'release-move'
+    result = service.request(ship.runtime, verb, seat=args.seat, side=args.side, proof=args.proof,
                              canary=args.canary, after=args.after)
     if result.startswith(('pending:', 'qd stopped waiting')):
         args.exit_code = 3
