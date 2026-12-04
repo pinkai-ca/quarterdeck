@@ -1,14 +1,16 @@
 """Generated scratch trees and ordinary retirement decisions."""
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
-from quarterdeck import lifecycle, service as servicemod, trusted_files
+from quarterdeck import handoff_refresh, idle, lifecycle, pending, service as servicemod, trusted_files
 from quarterdeck.harness import scratch_retention as retention
-from quarterdeck.harness import scratch
+from quarterdeck.harness import after_turn, claude, scratch
 
 
 NOW = 3 * retention.KEEP_SECONDS
@@ -51,6 +53,86 @@ def folder(seat, retired=None, *, managed=True):
             db.execute('UPDATE conversations SET retired=?, record=?, record_stamp=?, pid=?, start=? WHERE session=?',
                        (retired, str(record), retention._record_stamp(record), 1, '123', binding.session.hex))
     return binding
+
+
+def claude_closing_rows(end, block_size):
+    session = end['sessionId']
+    block = [
+        dict(type='last-prompt', lastPrompt='generated prompt', leafUuid=end['uuid']),
+        dict(type='custom-title', customTitle='generated title'),
+        dict(type='agent-name', agentName='generated agent'),
+        dict(type='mode', mode='generated mode'),
+        dict(type='permission-mode', permissionMode='generated permission mode'),
+        dict(type='session-owner', accountUuid='generated account', organizationUuid='generated organization'),
+        dict(type='atis-latch', atis='generated latch'),
+    ]
+    checkpoint = dict(type='cost-state', sessionId=session, totalCostUSD=0, totalAPIDuration=0,
+                      totalAPIDurationWithoutRetries=0, totalToolDuration=0, totalLinesAdded=0,
+                      totalLinesRemoved=0, totalDuration=0, startTime=0, modelUsage={},
+                      hasUnknownModelCost=False)
+    return [dict(row, sessionId=session) for row in block[:block_size]] + [checkpoint]
+
+
+@pytest.mark.parametrize('block_size', [6, 7])
+def test_exact_claude_closing_rows_are_accepted_only_for_scratch(tmp_path, block_size):
+    ended = datetime.now(timezone.utc)
+    session = str(uuid4())
+    end = dict(type='system', subtype='turn_duration', sessionId=session, uuid=str(uuid4()),
+               version='2.1.331', timestamp=ended.isoformat())
+    record = tmp_path / 'generated.jsonl'
+    rows = claude_closing_rows(end, block_size)
+
+    record.write_text(''.join(json.dumps(row) + '\n' for row in [end, *rows]))
+    assert after_turn.stopped_claude_work(record, ended, session) is None
+    assert after_turn.later_work('claude', record, ended) is not None
+
+    record.write_text(''.join(json.dumps(row) + '\n' for row in [end, *rows[:-1]]))
+    assert (after_turn.stopped_claude_work(record, ended, session) is None) == (block_size == 7)
+    assert (after_turn.later_work('claude', record, ended) is None) == (block_size == 7)
+
+
+@pytest.mark.parametrize('change', [
+    'two checkpoints', 'checkpoint session', 'another whole session', 'checkpoint before block',
+    'row after checkpoint', 'wrong leaf', 'missing end uuid', 'other version', 'missing version',
+    'malformed checkpoint', 'malformed prefix', 'shorter prefix',
+])
+@pytest.mark.parametrize('block_size', [6, 7])
+def test_claude_closing_near_misses_stay_unproved(tmp_path, block_size, change):
+    ended = datetime.now(timezone.utc)
+    session = str(uuid4())
+    end = dict(type='system', subtype='turn_duration', sessionId=session, uuid=str(uuid4()),
+               version='2.1.331', timestamp=ended.isoformat())
+    rows = claude_closing_rows(end, block_size)
+    match change:
+        case 'two checkpoints':
+            rows.append(rows[-1])
+        case 'checkpoint session':
+            rows[-1]['sessionId'] = str(uuid4())
+        case 'another whole session':
+            end['sessionId'] = str(uuid4())
+            rows = claude_closing_rows(end, block_size)
+        case 'checkpoint before block':
+            rows.insert(0, rows.pop())
+        case 'row after checkpoint':
+            rows.append(dict(type='user'))
+        case 'wrong leaf':
+            rows[0]['leafUuid'] = str(uuid4())
+        case 'missing end uuid':
+            del end['uuid']
+        case 'other version':
+            end['version'] = '2.1.332'
+        case 'missing version':
+            del end['version']
+        case 'malformed checkpoint':
+            rows[-1]['hasUnknownModelCost'] = 0
+        case 'malformed prefix':
+            rows[2]['extra'] = 'generated unexpected field'
+        case 'shorter prefix':
+            rows = [*rows[:5], rows[-1]]
+
+    record = tmp_path / 'generated.jsonl'
+    record.write_text(''.join(json.dumps(row) + '\n' for row in [end, *rows]))
+    assert after_turn.stopped_claude_work(record, ended, session) is not None
 
 
 def test_both_keeps_and_an_incomplete_binding(setup):
@@ -234,6 +316,106 @@ def test_stop_requires_every_observed_process_identity_to_be_positively_gone(set
     assert retention.counts(seat.trusted) == (1, 0, 0, {retention.PROCESS_HOLD: 1})
     with retention._db(seat.trusted) as db:
         assert db.execute('SELECT record FROM conversations').fetchone()['record'] is None
+
+
+@pytest.mark.parametrize(('program', 'tree', 'reason'), [
+    (None, {}, 'old process identity unproved'),
+    ((101, '11'), {101: '22'}, 'old process tree identity unproved'),
+])
+def test_stop_reports_missing_process_proof_before_reading_a_record(setup, program, tree, reason):
+    create, _ = setup
+    seat = create()
+    binding = folder(seat)
+    launch = SimpleNamespace(harness='claude', resume=None, argv=['synthetic', '--session-id', str(binding.session)])
+
+    def unexpected_record_lookup():
+        pytest.fail('process proof must precede the record lookup')
+
+    seat.lookup_record = unexpected_record_lookup
+    retention.stopped(seat, launch, program, tree)
+    assert retention.counts(seat.trusted) == (1, 0, 0, {reason: 1})
+
+
+@pytest.mark.parametrize(('failed', 'result', 'reason'), [
+    ('lookup', None, 'old record join unproved'),
+    ('stamp', OSError('generated path'), 'old record stamp unavailable'),
+    ('session', 'generated other session', 'old record session unproved'),
+    ('pending', [object()], 'old delivery pending'),
+    ('pending', OSError('generated journal text'), 'old pending delivery unknown'),
+    ('reader', (None, ()), 'old record reading unavailable'),
+    ('reader', OSError('generated record text'), 'old record reading unavailable'),
+    ('idle', idle.Hold('tools-pending', 'generated tool names'), 'old tools pending'),
+    ('failure', object(), 'old record reports failure'),
+    ('completed', (), 'old completed turn missing'),
+    ('end', 'generated record diagnostic', 'old turn end unproved'),
+    ('tail', 'generated row diagnostic', 'old record tail unproved'),
+    ('final stamp', 'changed', 'old record changed while settling work'),
+    ('final stamp', OSError('generated path'), 'old final record stamp unavailable'),
+])
+def test_stop_saves_the_first_failed_proof_without_its_details(setup, monkeypatch, failed, result, reason):
+    create, _ = setup
+    seat = create()
+    binding = folder(seat)
+    launch = SimpleNamespace(harness='claude', resume=None, argv=['synthetic', '--session-id', str(binding.session)])
+    record = binding.folder.with_suffix('.jsonl')
+    seen = []
+
+    def prove(step, success):
+        seen.append(step)
+        if step == failed:
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return success
+
+    class Reading:
+        @property
+        def failure(self):
+            return prove('failure', None)
+
+        @property
+        def completed_turns(self):
+            if 'completed' not in seen:
+                return prove('completed', (SimpleNamespace(ended=None),))
+            return (SimpleNamespace(ended=None),)
+
+    def stamp(_):
+        return prove('final stamp' if 'stamp' in seen else 'stamp', 'unchanged')
+
+    seat.lookup_record = lambda: prove('lookup', record)
+    seat.harness.read = lambda _: prove('reader', (Reading(), ()))
+    monkeypatch.setattr(retention, '_record_stamp', stamp)
+    monkeypatch.setattr(claude, 'session_id', lambda _: prove('session', str(binding.session)))
+    monkeypatch.setattr(pending, 'active', lambda _: prove('pending', []))
+    monkeypatch.setattr(idle, 'check', lambda _: prove('idle', None))
+    monkeypatch.setattr(handoff_refresh, 'unproved', lambda *_: prove('end', None))
+    monkeypatch.setattr(after_turn, 'stopped_claude_work', lambda *_: prove('tail', None))
+
+    retention.stopped(seat, launch, (101, '11'), {101: '11'})
+    steps = ['lookup', 'stamp', 'session', 'pending', 'reader', 'idle', 'failure', 'completed', 'end', 'tail', 'final stamp']
+    assert seen == steps[:steps.index(failed) + 1]
+    assert retention.counts(seat.trusted) == (1, 0, 0, {reason: 1})
+    with retention._db(seat.trusted) as db:
+        assert tuple(db.execute('SELECT record, record_stamp, successor FROM conversations').fetchone()) == (None,) * 3
+
+
+def test_prune_reports_the_first_failed_proof(setup, monkeypatch):
+    create, service = setup
+    seat = create()
+    oldest = folder(seat, OLD - 3)
+    for delta in (2, 1):
+        folder(seat, OLD - delta)
+    oldest.folder.with_suffix('.jsonl').unlink()
+    monkeypatch.setattr(retention.shutdown, 'process_gone', lambda _: False)
+    seat.scratch_hold = 'generated lifecycle hold'
+
+    for reason in ('seat lifecycle held', retention.PROCESS_HOLD, retention.RECORD_HOLD):
+        retention.Sweep().tick(service, now=NOW)
+        assert retention.counts(seat.trusted)[-1] == {reason: 1}
+        assert oldest.folder.is_dir()
+        seat.scratch_hold = None
+        if reason == retention.PROCESS_HOLD:
+            monkeypatch.setattr(retention.shutdown, 'process_gone', lambda _: True)
 
 
 def test_prune_requires_the_old_program_identity_to_be_positively_gone(setup, monkeypatch):

@@ -13,6 +13,7 @@ from quarterdeck.harness import scratch as claude_scratch, scratch_retention
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.seat import Seat
 from quarterdeck.ship import ShipError
+from tests.unit.test_scratch_retention import claude_closing_rows
 
 from .waiting import wait_for
 
@@ -251,7 +252,16 @@ def test_retry_uses_only_the_conversation_that_actually_launches(synthetic_claud
     assert resumed['scratch'] == fresh['scratch'] and resumed['previous']
 
 
-def test_retirement_needs_an_ended_owned_launch_and_a_joined_fresh_successor(synthetic_claude, monkeypatch):
+def append_closing_rows(record, block_size):
+    end = json.loads(record.read_text().splitlines()[-1])
+    with record.open('a') as stream:
+        for row in claude_closing_rows(end, block_size):
+            stream.write(json.dumps(row) + '\n')
+
+
+@pytest.mark.parametrize('block_size', [None, 6, 7])
+def test_retirement_needs_an_ended_owned_launch_and_a_joined_fresh_successor(
+        synthetic_claude, monkeypatch, block_size):
     seat, sample, _, _ = synthetic_claude
     sweep = scratch_retention.Sweep()
     seat().up(resume=False)
@@ -261,7 +271,9 @@ def test_retirement_needs_an_ended_owned_launch_and_a_joined_fresh_successor(syn
 
     seat().restart()
     assert sample()['id'] == first['id']
-    assert wait_for(lambda: seat().record())
+    record = wait_for(lambda: seat().record())
+    if block_size is not None:
+        append_closing_rows(record, block_size)
     sweep.visit(seat(), 100)
     assert scratch_retention.counts(seat().trusted)[:2] == (1, 0)
 
@@ -299,7 +311,7 @@ def test_interrupted_old_work_keeps_managed_scratch(synthetic_claude):
     sample()
     assert wait_for(lambda: seat().record())
     scratch_retention.Sweep().visit(seat(), 103)
-    assert scratch_retention.counts(seat().trusted) == (2, 0, 0, {'old work unproved': 1})
+    assert scratch_retention.counts(seat().trusted) == (2, 0, 0, {'old turn open': 1})
     assert Path(first['scratch']).is_dir()
 
 
@@ -322,6 +334,7 @@ def test_fresh_successor_does_not_retire_scratch_on_stale_stop_record(synthetic_
     seat().up(resume=False)
     first = sample()
     record = wait_for(lambda: seat().record())
+    append_closing_rows(record, 6)
 
     seat().fresh()
     sample()

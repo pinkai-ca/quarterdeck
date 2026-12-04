@@ -51,8 +51,14 @@ device and inode. The original session marker still provides resume binding.
 A settled stop records the joined Claude session only when the stop observed
 the exact process, positively confirmed that every recorded process in its
 tree has ended, and read a stable final record proving a completed turn with
-no pending input or tools and settled delivery. A successful fresh launch
-supersedes that stop once its own record is joined and the old record still
+no pending input or tools and settled delivery. Once the process tree is gone,
+scratch retirement also accepts two Claude Code 2.1.331 closing forms. The
+final record can end with the first six rows or all seven rows of the measured
+session block followed by one well-formed cost checkpoint. The rows and the
+checkpoint must belong to the stopped session, and the block's last-prompt
+leaf must name the exact turn-duration row that ended the completed turn.
+Handoff refresh still uses its ordinary after-turn check. A successful fresh
+launch supersedes that stop once its own record is joined and the old record still
 matches its saved identity and stamp. Scratch retires in
 place at that confirmation. Resume clears the earlier stop proof. Earlier
 bindings without a saved directory identity and legacy scratch outside the
@@ -70,7 +76,9 @@ binding and the directory identities through open parent descriptors and
 stays on the original mount.
 The next visit to that seat resumes a partial deletion after checking the same evidence again.
 Detailed status reports allocated bytes, folder and retirement counts, and
-recorded holds, with unknown readings shown as such.
+recorded holds, with unknown readings shown as such. A new proof hold gives a
+fixed reason for the first failed check. It carries no record text or raw
+diagnostics.
 
 The service log reports exceptions caught by the per-seat sweep guard or
 the enclosing scratch duty. A typed lock Busy is a `skipped` event, and

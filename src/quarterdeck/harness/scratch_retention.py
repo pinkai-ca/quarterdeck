@@ -23,6 +23,16 @@ ENTRIES_PER_SEAT = 128
 DEPTH_LIMIT = 32
 PROCESS_HOLD = 'old process end unproved'
 RECORD_HOLD = 'old record changed or unreadable'
+IDLE_HOLDS = {
+    'turn-open': 'old turn open',
+    'turn-unknown': 'old turn state unknown',
+    'queue-unknown': 'old input queue unknown',
+    'queue-pending': 'old input queue pending',
+    'input-unknown': 'old input state unknown',
+    'tools-unknown': 'old tool state unknown',
+    'tools-pending': 'old tools pending',
+    'completion': 'old input completion unproved',
+}
 ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, ShipError, sqlite3.Error)
 
 
@@ -185,18 +195,29 @@ def stopped(seat, launch, program, tree):
         with _db(seat.trusted) as db:
             if db is None or db.execute('SELECT 1 FROM conversations WHERE session=?', (session,)).fetchone() is None:
                 return
-            if (program is None or tree.get(program[0]) != program[1]
-                    or not all(_process_gone(pid, start) for pid, start in tree.items())):
+            if program is None:
+                _save_hold(db, session, 'old process identity unproved')
+                return
+            if tree.get(program[0]) != program[1]:
+                _save_hold(db, session, 'old process tree identity unproved')
+                return
+            try:
+                gone = all(_process_gone(pid, start) for pid, start in tree.items())
+            except ERRORS:
+                gone = False
+            if not gone:
                 _save_hold(db, session, PROCESS_HOLD)
                 return
             try:
                 record = seat.lookup_record()  # the stop already linked the launch's final record
-                stamp = _settled(seat, record, session) if record is not None else None
             except ERRORS:
-                _save_hold(db, session, RECORD_HOLD)
+                record = None
+            if record is None:
+                _save_hold(db, session, 'old record join unproved')
                 return
-            if stamp is None:
-                _save_hold(db, session, RECORD_HOLD if record is None else 'old work unproved')
+            stamp, why = _settled(seat, record, session)
+            if why is not None:
+                _save_hold(db, session, why)
                 return
             db.execute('''UPDATE conversations SET record=?, record_stamp=?, pid=?, start=?,
                           permanent=max(permanent, ?), hold=NULL WHERE session=? AND retired IS NULL''',
@@ -209,17 +230,41 @@ def _settled(seat, record, session):
     from .. import handoff_refresh, idle, pending
     from . import after_turn, claude
 
-    before = _record_stamp(record)
-    if _uuid(claude.session_id(record)) != session or pending.active(seat):
-        return None
-    state, turns = seat.harness.read(record)
-    if (state is None or idle.check(state) is not None or state.failure is not None
-            or not state.completed_turns or handoff_refresh.unproved(state, turns) is not None
-            or after_turn.later_work('claude', record, state.completed_turns[-1].ended) is not None):
-        return None
-    if _record_stamp(record) != before:
-        raise Unproved('old record changed while settling work')
-    return before
+    reason = 'old record stamp unavailable'
+    try:
+        before = _record_stamp(record)
+        reason = 'old record session unproved'
+        native_session = claude.session_id(record)
+        if _uuid(native_session) != session:
+            return None, reason
+        reason = 'old pending delivery unknown'
+        if pending.active(seat):
+            return None, 'old delivery pending'
+        reason = 'old record reading unavailable'
+        state, turns = seat.harness.read(record)
+        if state is None:
+            return None, reason
+        reason = 'old record idle unproved'
+        if hold := idle.check(state):
+            return None, IDLE_HOLDS.get(hold.dimension, reason)
+        reason = 'old failure state unknown'
+        if state.failure is not None:
+            return None, 'old record reports failure'
+        reason = 'old completed turn unproved'
+        if not state.completed_turns:
+            return None, 'old completed turn missing'
+        reason = 'old turn end unproved'
+        if handoff_refresh.unproved(state, turns) is not None:
+            return None, reason
+        reason = 'old record tail unproved'
+        if after_turn.stopped_claude_work(record, state.completed_turns[-1].ended, native_session) is not None:
+            return None, reason
+        reason = 'old final record stamp unavailable'
+        if _record_stamp(record) != before:
+            return None, 'old record changed while settling work'
+    except ERRORS:
+        return None, reason
+    return before, None
 
 
 def predecessor(seat):
@@ -410,15 +455,17 @@ class Sweep:
             if row['permanent']:
                 self.cursors[seat.name] = (row['retired'], session)
                 return
-            why = 'seat lifecycle held' if _hold(seat) else None
-            if (record is None or str(record) == row['record'] or _uuid(record.stem) == session
-                    or (launch is not None and launch.harness == 'claude' and _launch_session(launch) in (None, session))):
+            if _hold(seat):
+                why = 'seat lifecycle held'
+            elif (record is None or str(record) == row['record'] or _uuid(record.stem) == session
+                  or (launch is not None and launch.harness == 'claude' and _launch_session(launch) in (None, session))):
                 why = 'active or resumable conversation cannot be ruled out'
-            if not _process_gone(row['pid'], row['start']):
+            elif not _process_gone(row['pid'], row['start']):
                 why = PROCESS_HOLD
-            if not _same_record(row):
+            elif not _same_record(row):
                 why = RECORD_HOLD
-            if not why:
+            else:
+                why = None
                 try:
                     _prune(seat, row)
                 except SliceEnded:
