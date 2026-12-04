@@ -88,7 +88,6 @@ REFUSED = [
     pytest.param([LISTED_RESPONSE, SHORT_MEMORY, SESSION_EVENT], id='two-updates-session-source'),
     pytest.param([LISTED_RESPONSE, SHORT_MEMORY, SHORT_MEMORY], id='two-memory-writes'),
     pytest.param([LISTED_RESPONSE, UNKNOWN_EVENT, UNKNOWN_EVENT], id='two-unknown-sources'),
-    pytest.param([LISTED_RESPONSE, READ_EVENT, UNKNOWN_EVENT], id='read-event-for-memory'),
     pytest.param([RESPONSE, SHORT_MEMORY, UNKNOWN_EVENT], id='two-updates-response-sent-by'),
     pytest.param([LISTED_RESPONSE, LISTED_RESPONSE, SHORT_MEMORY, UNKNOWN_EVENT], id='two-updates-two-responses'),
     pytest.param([SHORT_MEMORY, UNKNOWN_EVENT], id='two-updates-no-response'),

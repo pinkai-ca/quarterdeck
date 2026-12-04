@@ -151,7 +151,7 @@ def test_only_watch_detail_asks_for_the_kinds(desk, monkeypatch):
 def test_the_detail_line_reaches_watch_and_not_the_status_table(desk):
     w = desk()
     w.native.finish()
-    w.native.rows.append(metadata(w.native, 'data-flow-records', records=[LISTED_RESPONSE, READ_EVENT, UNKNOWN_EVENT]))
+    w.native.rows.append(metadata(w.native, 'data-flow-records', records=[LISTED_RESPONSE, READ_EVENT, SESSION_EVENT]))
     w.native.flush()
     person_quiet.observe(w.seat, latest(w.native))
     now = AT + timedelta(hours=1)
@@ -164,7 +164,7 @@ def test_the_detail_line_reaches_watch_and_not_the_status_table(desk):
     full = watch.render_full(dict(seat=detail, record=None, state=None, record_absent=None, record_limits=None,
                                   receipt_error=None, receipt_skips=None, screen=None, usage=[]))
     assert (f"  person's quiet time unknown: {UNKNOWN_ROW} "
-            '(plain row: 1 listed response, 1 unknown-source event, 1 Read event)') in full
+            '(plain row: 1 listed response, 1 session-source event, 1 Read event)') in full
     table = watch.render_table(dict(service='ok', seats=[row(person_quiet.summary(w.seat, now=now))],
                                     open_orders=[], usage=[]))
     assert not any('row:' in line or 'quiet' in line for line in table)
@@ -237,7 +237,7 @@ def test_the_compaction_refusal_names_the_kinds_in_detail_and_status_says_the_ch
 
 
 def test_other_refusals_say_what_they_said_before(tmp_path):
-    native = refused(tmp_path, [LISTED_RESPONSE, READ_EVENT, UNKNOWN_EVENT])
+    native = refused(tmp_path, [LISTED_RESPONSE, READ_EVENT, SESSION_EVENT])
     row = native.rows[-1]
     words = 'native compaction history refused at '
     for check, status in (('mixed native conversation', None),

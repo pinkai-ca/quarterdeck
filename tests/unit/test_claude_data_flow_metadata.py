@@ -362,6 +362,7 @@ MEASURED_RECORDS = [
     pytest.param([LISTED_RESPONSE, SHORT_MEMORY, UNKNOWN_EVENT], False, id='response-and-two-updates'),
     pytest.param([memory(id=MEMORY[:49]), dict(event_id=EVENT.format(11), server=dict(type='unknown'))], True,
                  id='snapshot-memory-49-and-server'),
+    pytest.param([UNKNOWN_EVENT, READ_EVENT, LISTED_RESPONSE], False, id='unknown-source-read-and-response'),
 ]
 
 

@@ -367,7 +367,8 @@ def data_flow_metadata(row) -> bool:
             # link it restates is bookkeeping too; a Remote Control input never is.
             return all(_data_flow_snapshot_item(item) or _data_flow_link(item) for item in items)
         return (all(_data_flow_response(item) or _data_flow_memory_write(item) for item in items)
-                or _data_flow_update(items) or _data_flow_update_pair(items) or _data_flow_server(items)
+                or _data_flow_update(items) or _data_flow_update_pair(items) or _data_flow_read_update(items)
+                or _data_flow_server(items)
                 or _data_flow_bookkeeping(items) or _data_flow_tool_records(items)
                 or any(map(_data_flow_web_search, items)) and any(map(_data_flow_response, items))
                 and all(_data_flow_web_search(item) or _data_flow_response(item) for item in items))
@@ -796,6 +797,14 @@ def _data_flow_update_pair(items) -> bool:
     42 or 49, and an event of unknown source. Exactly these three items, in any order; bookkeeping only."""
     return (len(items) == 3 and sum(map(_listed_response, items)) == 1
             and sum(_data_flow_memory_write(item, id_pattern=_PAIRED_MEMORY_WRITE_ID) for item in items) == 1
+            and sum(map(_data_flow_unknown_source, items)) == 1)
+
+
+def _data_flow_read_update(items) -> bool:
+    """One response reference beside a Read event and an event of unknown source, measured on 2.1.331 in a plain
+    row: exactly these three items, in any order; bookkeeping only. Any other tool, source or count stays unknown."""
+    return (len(items) == 3 and sum(map(_listed_response, items)) == 1
+            and sum(_data_flow_event(item, ('Read',)) for item in items) == 1
             and sum(map(_data_flow_unknown_source, items)) == 1)
 
 
