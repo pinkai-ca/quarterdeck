@@ -1543,6 +1543,10 @@ def _refresh_bookkeeping(row, session, leaf) -> bool:
             return row['noHistoryBackfill'] is True and bridge_pointer({
                 key: value for key, value in row.items() if key != 'noHistoryBackfill'})
         return bridge_pointer(row)
+    if kind == HISTORY_SUPPRESSION:
+        # The program's note that it held back history, in _history_suppression's two measured forms alone: it carries
+        # no turn, call or compaction (measured on 2.1.331, the one version a requested refresh's close is read on).
+        return _history_suppression(row)
     if kind == 'data-flow-records':
         records = row.get('records')
         return (row.keys() == {'type', 'sessionId', 'v', 'records'} and type(row['v']) is int and row['v'] == 1

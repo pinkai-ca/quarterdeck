@@ -441,7 +441,7 @@ def test_the_prompt_checkpoint_requires_its_own_leaf_and_exact_shape(tmp_path, m
     metadata('data-flow-records', v=1, records=[
         dict(tool_name='RemoteControlInput', event_id='event_00000000-0000-4000-8000-000000000031')]),
     metadata('data-flow-records', v=1, records=[dict(tool_name='Bash', tool_use_id='toolu_Synthetic')]),
-    metadata('history-suppression', cause='migration', ts=stamp(58)),
+    metadata('history-suppression', cause='unmeasured', ts=stamp(58)),  # the measured causes follow (below)
     metadata('cost-state', startTime=1),
     metadata('derived-from', v=1, sessions=[dict(id=SESSION, type='claude_code_session', via='resume')]),
     metadata('queue-operation', timestamp=stamp(58), operation='enqueue', content='Synthetic input'),
@@ -572,3 +572,56 @@ def test_the_same_seat_is_refused_when_the_person_typed_after_its_handoff(tmp_pa
     rows[-2]['parentUuid'] = 'absorbed'
     state, _ = assert_check(tmp_path, monkeypatch, rows, 'the record shows the person typed after it')
     carries_the_marks(state)
+
+
+# -- the program's history note after a refresh's last turn (the measured forms of claude._history_suppression) -------
+
+HISTORY_NOTE = metadata('history-suppression', ts=stamp(58), cause='migration')
+ACCOUNT = '-'.join(('00000000', '0000', '4000', '8000', '0' * 10 + '42'))  # a synthetic account id, composed
+OWNER_NOTE = metadata('history-suppression', ts=stamp(58), cause='restored_owner_mismatch',
+                      vetoedAgainstAccountUuid=ACCOUNT)
+# As a requested refresh's record ended, read for kinds and keys alone: the session block, the program's history note,
+# then a bridge pointer with noHistoryBackfill.
+OBSERVED_TAIL = [*MEASURED_SUFFIX[:7], HISTORY_NOTE, MEASURED_SUFFIX[8]]
+
+
+def closed_turn():
+    return [prompt(50, 'current', None, 'current-prompt'), answer(55, 'handoff', 'current'),
+            duration(56, 'handoff', 'handoff-answer')]
+
+
+def test_the_observed_tail_with_its_history_note_passes_the_requested_refresh(tmp_path, monkeypatch):
+    assert [row['type'] for row in OBSERVED_TAIL] == [
+        'last-prompt', 'custom-title', 'agent-name', 'mode', 'permission-mode', 'session-owner', 'atis-latch',
+        'history-suppression', 'bridge-session']
+    assert OBSERVED_TAIL[-1]['noHistoryBackfill'] is True
+    assert HISTORY_NOTE.keys() == {'type', 'sessionId', 'ts', 'cause'}
+    state, _ = assert_check(tmp_path, monkeypatch, closed_turn() + OBSERVED_TAIL)
+    assert refresh_close(state).tail_clear
+
+
+def test_both_measured_history_notes_follow_the_duration(tmp_path, monkeypatch):
+    for note in (HISTORY_NOTE, OWNER_NOTE):
+        state, _ = assert_check(tmp_path, monkeypatch, closed_turn() + [note])
+        assert refresh_close(state).tail_clear
+
+
+@pytest.mark.parametrize('change', [
+    dict(cause='restored'), dict(cause='migration-other'), dict(cause=None), dict(extra='synthetic'),
+    dict(uuid='synthetic'), dict(timestamp=stamp(58)), dict(ts='not a time'), dict(sessionId='another-session'),
+    dict(vetoedAgainstAccountUuid=ACCOUNT),
+], ids=['cause-prefix', 'cause-longer', 'cause-missing', 'added-key', 'uuid', 'timestamp', 'bad-ts', 'other-session',
+        'migration-with-account'])
+def test_an_unmeasured_history_note_still_refuses(tmp_path, monkeypatch, change):
+    note = dict(HISTORY_NOTE, **change)
+    tail = [*MEASURED_SUFFIX[:7], note, MEASURED_SUFFIX[8]]
+    assert_check(tmp_path, monkeypatch, closed_turn() + tail, 'later record row is not proved')
+
+
+def test_a_history_note_before_the_turns_end_changes_nothing(tmp_path, monkeypatch):
+    plain, _ = assert_check(tmp_path, monkeypatch, closed_turn())
+    rows = closed_turn()
+    rows.insert(2, dict(HISTORY_NOTE))  # between the answer and the duration
+    noted, _ = assert_check(tmp_path, monkeypatch, rows)
+    assert (refresh_close(noted).turn, refresh_close(noted).input_at, refresh_close(noted).tail_clear) == (
+        refresh_close(plain).turn, refresh_close(plain).input_at, refresh_close(plain).tail_clear)
