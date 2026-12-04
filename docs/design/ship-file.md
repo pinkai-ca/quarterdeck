@@ -170,17 +170,22 @@ reviewed launch. Each additional attempt requires a distinct review. If a
 settlement replaces a canary launch, the next leg requires a proved turn on
 the recorded replacement launch.
 
-A wave snapshots the seats proved up on the program when it starts. It closes
-once its canary is proved and each of those seats has selected the candidate,
-gone down, or left the program. The wave records departures by name. An
-independent start during an open wave uses the seat's saved selection or the
-wave's stable side. If either artifact leaves the declaration, the open wave
-and its seats stay held until the exact declaration is restored.
+A wave snapshots the seats proved up on the program when it starts. It is
+ready to close once its canary is proved and each of those seats has selected
+the candidate, gone down, or left the program. The wave records departures by
+name. Status then asks for a declaration edit. Set the proved candidate as
+stable and put the former stable in the candidate entry, retaining both exact
+paths and digests in one edit. The service observes the promotion and records
+closure. An independent start while the wave is open uses the seat's saved
+selection or the wave's original stable side. If either artifact leaves the
+declaration before closure, the open wave and its seats stay held until both
+exact artifacts are declared again.
 The operator can also record a supersession with
 `qd release-supersede PROGRAM PROOF REASON` once its outstanding move is
 settled and all saved selections agree with the wave's common release. The
 wave stays open for returns while selections differ. A closed wave is evidence
-only. Starts use the current declaration, including a later rollback. A new
+only. Starts use the current declaration. Wait for the recorded closure before
+editing the declaration again for a rollback or a new candidate. A new
 wave starts from the declared stable release and archives the preceding wave
 and its proof references. The same pair may start again after a supersession.
 When the preceding wave completed that pair, its recorded closure identifies

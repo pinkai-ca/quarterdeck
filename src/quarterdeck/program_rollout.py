@@ -122,6 +122,10 @@ def _state(ship, program):
     if 'participants' in data and (not isinstance(participants, dict)
             or any(outcome not in (None, 'down', 'left program') for outcome in participants.values())):
         raise Held('release wave participants are unreadable')
+    ready = data.get('ready_to_close')
+    if ready is not None and (not isinstance(ready, dict) or not isinstance(ready.get('command'), str)
+                              or not isinstance(ready.get('at'), str)):
+        raise Held('release wave completion evidence is unreadable')
     return data
 
 
@@ -159,8 +163,11 @@ def selected_pin(ship, program, seat):
     if program not in _programs(ship, (program,)):
         return ship.program_pins.get(program)
     state = _state(ship, program)
-    if state is None or state.get('closed'):
+    if state is None:
         return ship.program_pins.get(program)
+    if state.get('closed'):
+        # A caller may have loaded its declaration before the promotion and read the closure after it.
+        return shipmod.load(ship.folder).program_pins.get(program)
     _require_pair_declaration(ship, state)
     reference = state['selected'].get(seat)
     if reference is None:
@@ -535,8 +542,24 @@ def _close_if_complete(service, state, command):
     candidate = state['pair']['artifacts']['candidate']
     if all(outcome is not None or state['selected'].get(name) == candidate
            for name, outcome in state['participants'].items()):
+        ready = state.setdefault('ready_to_close', dict(command=command, at=post.now().isoformat()))
+        program = state['program']
+        stable = state['pair']['artifacts']['stable']
+        # Hand selection back to the declaration only after it names the proved candidate as stable.
+        # Both artifacts remain declared through the boundary so the open wave can still resolve its seats.
+        declared = shipmod.load(service.ship.folder)
+        promoted = declared.program_pins.get(program)
+        retained = declared.program_candidates.get(program)
+        if (promoted is None or _binding(promoted) != candidate
+                or retained is None or _binding(retained) != stable):
+            return
         state['default'] = candidate
-        state['closed'] = dict(outcome='complete', command=command, at=post.now().isoformat())
+        state['closed'] = dict(outcome='complete', command=ready['command'], at=post.now().isoformat())
+
+
+def _promotion_words(program):
+    return (f'{program} release wave ready to close: promote its candidate to stable in ship.toml '
+            'and retain the former stable as candidate until closure')
 
 
 def _archive(ship, state):
@@ -556,9 +579,12 @@ def _next_wave(service, seat, state, proof, pair, command):
     program = state['program']
     if state.get('closed') is None:
         _close_if_complete(service, state, command)  # a wave completed before closures were recorded
+        if state.get('ready_to_close'):
+            _save(seat.ship, program, state)
         if state.get('closed') is None:
+            if state.get('ready_to_close'):
+                raise Held(_promotion_words(program))
             raise Held('the current release wave must be completed or reviewed before another pair')
-        _save(seat.ship, program, state)
     if state['closed']['outcome'] == 'complete' and state['pair']['artifacts'] == pair['artifacts']:
         raise Held(f'the completed wave {state["closed"]["command"]} already covers these artifacts')
     return {**_new_state(service, program, proof, pair, seat),
@@ -687,6 +713,8 @@ def move(service, seat, *, side, proof, canary, after, command):
                 return f'{seat.name} already proved the final release canary turn'
             if state['last'] is not None and state['last']['command'] == command:
                 return f'{seat.name} already completed this release move'
+        if state is not None and state.get('ready_to_close') and not state.get('closed'):
+            raise Held(_promotion_words(program))
         if state is None or state.get('closed') or state['proof'] != proof or state['pair'] != pair:
             if not canary or side != 'candidate' or seat.session.human:
                 raise Held('start with the crew canary on the candidate')
@@ -793,6 +821,8 @@ def supersede(service, *, program, proof, reason, command):
             return f'{program} release wave closure was already recorded'
         if state.get('closed') or _held_move(state) or state.get('frozen') is not None:
             raise Held('the wave is already closed or has an unresolved move')
+        if state.get('ready_to_close'):
+            raise Held(_promotion_words(program))
         common = state.get('default') or state['pair']['artifacts']['stable']
         _observe_departures(service, state)
         for name in sorted(state['selected']):
@@ -1027,11 +1057,12 @@ def recover(service):
                 intent = state.get('preparing') or state.get('pending')
                 participants = dict(state.get('participants', {}))
                 if intent is None:
+                    ready = state.get('ready_to_close')
                     if state.get('frozen') is None:
                         _close_if_complete(service, state, 'observed-participant-departure')
                     else:
                         _observe_departures(service, state)
-                    if state.get('closed') or participants != state['participants']:
+                    if state.get('closed') or state.get('ready_to_close') != ready or participants != state['participants']:
                         _save(service.ship, program, state)
                     continue
                 _observe_departures(service, state)
@@ -1122,6 +1153,8 @@ def status(ship, *, seat_holds=None, details=None, seat_programs=None):
                 rows.append(f'{name}: {words}')
         elif state and state.get('frozen'):
             rows.append(f'{program} release wave held ({state["frozen"]})')
+        elif state.get('ready_to_close'):
+            rows.append(_promotion_words(program))
         elif state and not state.get('closed') and len(state['canary']['legs']) == len(_LEGS) > len(state['canary']['orders']):
             rows.append(f'{program} release canary awaiting its final delivered and answered order')
     return rows

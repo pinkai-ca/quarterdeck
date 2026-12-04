@@ -782,7 +782,7 @@ def test_completed_wave_records_closure_and_keeps_first_evidence_on_second_wave(
     complete_canary(world)
     world.request('person', canary=False)
     world.request('other', canary=False)
-    closed = rollout._state(world.ship, PROGRAM)
+    closed = promote_candidate(world)
     assert closed['closed']['outcome'] == 'complete'
     assert closed['default'] == rollout._binding(world.pins['candidate'])
     old_proof = world.proof.read_bytes()
@@ -947,9 +947,11 @@ def test_settled_canary_preserves_leg_order_and_uses_the_new_launch(world, origi
         world.request('worker', after=final)
         world.request('other', canary=False)
         world.request('person', canary=False)
-        closed = rollout._state(world.ship, PROGRAM)
+        original = world.ship.file.read_text()
+        closed = promote_candidate(world)
         assert closed['closed']['outcome'] == 'complete'
         assert closed['canary']['orders'] == [order, returned, final]
+        update_declaration(world, original)
         with pytest.raises(rollout.Held, match=closed['closed']['command']):
             world.request('worker')
 
@@ -979,6 +981,10 @@ def test_settlement_reanchors_a_canary_that_already_returned_to_stable(world):
 
 def update_declaration(world, text):
     world.ship.file.write_text(text)
+    reload_declaration(world)
+
+
+def reload_declaration(world):
     world.ship = world.service.ship = ship.load(world.ship.folder)
     for worker in world.workers.values():
         worker.ship = world.ship
@@ -989,8 +995,21 @@ def mark_down(world, name):
     world.by_pid.pop(launch.pid)
 
 
+def promote_candidate(world):
+    candidate, stable = world.pins['candidate'], world.pins['stable']
+    ship.set_values(world.ship, [
+        (table, key, value)
+        for table, pin in (('programs.opencode', candidate), ('programs.opencode.candidate', stable))
+        for key, value in (('path', f'runtime/programs/{pin.program_path}'), ('sha256', pin.sha256))
+    ])
+    reload_declaration(world)
+    rollout.recover(world.service)
+    return rollout._state(world.ship, PROGRAM)
+
+
 def test_wave_records_departures_and_closed_selection_follows_declaration(world):
     declaration = world.ship.file.read_text()
+    before_promotion = world.ship
     complete_canary(world)
     world.request('other', canary=False)
     state = rollout._state(world.ship, PROGRAM)
@@ -1000,22 +1019,42 @@ def test_wave_records_departures_and_closed_selection_follows_declaration(world)
     state = rollout._state(world.ship, PROGRAM)
     assert state['participants']['other'] == 'down' and not state.get('closed')
     other = world.workers['other']
-    # The stand-in's independent start uses the same seat adapter selection as up.
-    selected = other._adapter_for(other.spec)
-    other._begin(selected.program_pin, selected.version(), 'root')
-    assert selected.program_pin == world.pins['candidate']
+    assert other._adapter_for(other.spec).program_pin == world.pins['candidate']
     person = world.workers['person']
     person.spec = seats.replace(person.spec, harness='fake')
     rollout.recover(world.service)
-    closed = rollout._state(world.ship, PROGRAM)
-    assert closed['participants'] == {'other': 'down', 'person': 'left program', 'worker': None}
-    assert closed['closed']['outcome'] == 'complete'
-    promoted = declaration.split('[programs.opencode]')[0] + '[programs.opencode]' + declaration.split(
-        '[programs.opencode.candidate]')[1]
-    update_declaration(world, promoted)
-    assert rollout.selected_pin(world.ship, PROGRAM, 'other') == world.pins['candidate']
+    ready = rollout._state(world.ship, PROGRAM)
+    assert ready['participants'] == {'other': 'down', 'person': 'left program', 'worker': None}
+    assert ready['ready_to_close']['command'] == 'observed-participant-departure'
+    assert not ready.get('closed') and other.launched() is None
+    assert world.ship.file.read_text() == declaration
+    assert any('promote its candidate to stable' in reason for reason in rollout.status(world.ship))
+    with pytest.raises(rollout.Held, match='ready to close'):
+        wave_review(world, 'release-supersede', program=PROGRAM)
+    rollout.recover(world.service)
+    assert rollout._state(world.ship, PROGRAM) == ready
+
+    closed = promote_candidate(world)
+    assert closed['closed']['outcome'] == 'complete' and not rollout.status(world.ship)
+    for key in ('participants', 'selected', 'canary', 'ready_to_close'):
+        assert closed[key] == ready[key]
+    assert rollout.selected_pin(before_promotion, PROGRAM, 'other') == world.pins['candidate']
+
+    # Start the down seat only after closure, using the normal seat adapter selector.
+    rollout.require_launch(other)
+    selected = other._adapter_for(other.spec)
+    other._begin(selected.program_pin, selected.version(), 'root')
+    assert other.launched().argv[0] == str(world.pins['candidate'].path)
+    assert other.launched().version == '1.19.6'
+
+    mark_down(world, 'other')
     update_declaration(world, declaration.split('[programs.opencode.candidate]')[0])
-    assert rollout.selected_pin(world.ship, PROGRAM, 'other') == world.pins['stable']
+    rollout.require_launch(other)
+    selected = other._adapter_for(other.spec)
+    other._begin(selected.program_pin, selected.version(), 'root')
+    assert other.launched().argv[0] == str(world.pins['stable'].path)
+    assert other.launched().version == '1.19.5'
+    rollout.recover(world.service)
     assert rollout._state(world.ship, PROGRAM) == closed and not rollout.status(world.ship)
 
 
@@ -1025,7 +1064,9 @@ def test_snapshot_excludes_seats_already_down_or_on_another_program(world):
     complete_canary(world)
     state = rollout._state(world.ship, PROGRAM)
     assert state['participants'] == {'worker': None}
-    assert state['closed']['outcome'] == 'complete'
+    assert state['ready_to_close']['command'] == state['canary']['confirmed_by']
+    assert not state.get('closed')
+    assert promote_candidate(world)['closed']['outcome'] == 'complete'
 
 
 @pytest.mark.parametrize('missing', ['stable', 'candidate'])
