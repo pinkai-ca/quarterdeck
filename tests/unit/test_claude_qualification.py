@@ -82,7 +82,7 @@ OPERATOR = ['/synthetic/bin/claude', '/synthetic/claude-2.1.317', '2.1.317']
 DIRECT = {
     'baseline-pin', 'baseline-ready', 'baseline-turn', 'candidate-pin', 'candidate-ready', 'mixed-resume',
     'wrapped-paste', 'root-turn', 'working-queue', 'queue-settlement', 'bash-timed', 'manual-compact',
-    'remote-resume', 'remote-cleanup', 'operator-program',
+    'remote-resume', 'remote-cleanup', 'operator-program', 'effort', 'model', 'allowance', 'composer',
 }
 
 
@@ -122,7 +122,8 @@ def jsonl(rows):
 
 
 def old_rows():
-    return [root(1, 'old', native.BASELINE), response(2, 'old-reply', 'old'), end(3, 'old-end', 'old-reply')]
+    return [root(1, 'old', native.BASELINE), response(2, 'old-reply', 'old') | {'effort': 'high'},
+            end(3, 'old-end', 'old-reply')]
 
 
 # The measured first write of a reserved baseline input: 194404 bytes at its first sighting, 196507, then 306675.
@@ -204,6 +205,34 @@ def bridge_registration(seen, rows):
     return dict(sessionId=SESSION, pid=seen['pid'], bridgeSessionId=rows[-3]['bridgeSessionId'])
 
 
+def control_rows(name, value, second, display=None):
+    """The measured local command group of /NAME VALUE, as the candidate writes it at SECOND."""
+    prompt = f'{name}-command-prompt'
+    caveat = row('user', second, f'{name}-caveat', 'old-end', isMeta=True, promptId=prompt,
+                 message={'role': 'user', 'content': '<local-command-caveat>Synthetic caveat.</local-command-caveat>'})
+    command = row('user', second, f'{name}-command', f'{name}-caveat', promptId=prompt, message={
+        'role': 'user', 'content': f'<command-name>/{name}</command-name>{native.CONTROL_INDENT}'
+                                   f'<command-message>{name}</command-message>{native.CONTROL_INDENT}'
+                                   f'<command-args>{value}</command-args>'})
+    if name == 'model':
+        result = f'Set model to {display or value} and saved as your default for new sessions'
+    else:
+        result = f'Set effort level to {value} (this session only): Synthetic effort note'
+    stdout = row('user', second, f'{name}-stdout', f'{name}-command', promptId=prompt,
+                 message={'role': 'user', 'content': f'<local-command-stdout>{result}</local-command-stdout>'})
+    return [caveat, command, stdout]
+
+
+def composer_text(shown):
+    return f'────────────\n❯ {shown}\n────────────\n'
+
+
+FOLDED = f"[Pasted text #1 +{native.WRAPPED.count(chr(10))} lines]"
+
+
+ALLOWANCE = [dict(window='5h', used=0.24, resets_at='2031-03-01T05:00:00+00:00', complete=True, current=True)]
+
+
 def fields(world, case):
     baseline = case.step in forms.BASELINE_STEPS
     seen = launch(world, baseline)
@@ -219,6 +248,17 @@ def fields(world, case):
                                   at=moment(0.5))
     if name == 'operator-program':
         return dict(operator=[OPERATOR, OPERATOR])
+    if name == 'allowance':
+        return dict(launch=seen, pool='subscription', readings=ALLOWANCE)
+    if name == 'composer':
+        def frame(text):
+            return dict(pane=seen['pane'], pid=seen['pid'], width=120, height=50, text=text)
+        return dict(launch=seen, frames=dict(empty=frame(READY), held=frame(composer_text(native.QUEUE)),
+                                             folded=frame(composer_text(FOLDED))))
+    if name in ('effort', 'model'):
+        value = 'high' if name == 'effort' else 'synthetic-model'
+        data['record'] = jsonl(old_rows() + control_rows(name, value, 10.5) + candidate_rows())
+        data['selection'] = value
     if name.endswith('-pin'):
         return dict(launch=seen)
     if name in ('remote-resume', 'remote-cleanup'):
@@ -238,8 +278,9 @@ def fields(world, case):
     if name == 'mixed-resume':
         prefix = jsonl(old_rows()).encode()
         data['prefix'] = dict(length=len(prefix), sha256=sha256(prefix).hexdigest(), version='2.1.317')
-    if name in native.WRAPPED_CASES:
-        prefix = jsonl(old_rows()).encode()
+    if name in native.WRAPPED_CASES or name == 'model':
+        chosen = control_rows('model', 'synthetic-model', 10.5) if name == 'model' else []
+        prefix = jsonl(old_rows() + chosen).encode()
         data['submission'] = dict(length=len(prefix), sha256=sha256(prefix).hexdigest())
     return data
 
@@ -949,7 +990,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     assert not origin.release_sources
     assert qualification.run_pending(replace(origin, release_qualification=None)) is None
 
-    state = SimpleNamespace(due=299, active='inactive', submits=[], cleaned=0, already_released=False,
+    state = SimpleNamespace(due=299, active='inactive', submits=[], local_commands=[], cleaned=0,
+                            already_released=False,
                             elapsed=0, pending_append=None, baseline_append=None, fresh_appended=False, resumed=False,
                             replaced_pid=False, baseline_keys=0, baseline_pastes=0, shape_bytes=None,
                             baseline_boundary=None, post_reads=0, baseline_turn_bytes=None, measured_sizes=None)
@@ -977,6 +1019,12 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     monkeypatch.setattr(collector.Tmux, 'private', private_server)
     monkeypatch.setattr(collector, 'operator_program', lambda: OPERATOR)
     monkeypatch.setattr(collector, 'process_alive', lambda *_: not private._closed and not state.replaced_pid)
+    from quarterdeck import usage_cache
+    reading = usage_cache.Reading('subscription', '5h', 0.24, '2031-03-01T05:00:00+00:00', moment(9), False, None,
+                                  None, None, None, None)
+    # The origin's ledger reading for the pool, as status reads it (the private seat shares that pool).
+    monkeypatch.setattr(watch, 'headline_readings', lambda ship, *, pools=None: [
+        dict(pool='subscription', reading=reading, complete=True, current=True)] if pools == {'subscription'} else [])
     monkeypatch.setattr(unit_hold, '_show', lambda name, *_:
                         {'ActiveState': 'active', 'SubState': 'waiting', 'Unit': 'harness-sweep.service', 'WakeSystem': 'no'}
                         if name.endswith('.timer') else {'ActiveState': state.active})
@@ -1369,7 +1417,14 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                     rows[0]['sessionId'] = 'foreign-native-session'
                 self.seat.append(rows)
 
-        def deliver(self, payload, *, confirm=True, verify, before_enter=None):
+        def deliver(self, payload, *, confirm=True, verify=None, before_enter=None):
+            if payload.startswith(('/effort ', '/model ')):
+                # The screen step's local command: unpaid, never confirmed by a turn; its measured group follows.
+                assert not confirm and verify is None and before_enter is None
+                name, value = payload[1:].split(' ', 1)
+                state.local_commands.append(payload)
+                self.seat.append(control_rows(name, value, 10.5))
+                return Delivery('typed', 'synthetic transport')
             step = next(step for step, expected in native.ACTION.items() if payload == expected)
             ticket = world.folder / f'{list(forms.Step).index(step):02d}.json'
             assert (world.folder / 'started.json').is_file() and json.loads(ticket.read_bytes())['stage'] == step
@@ -1383,6 +1438,10 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                 self.seat.append([dict(wrapped_root(), uuid='earlier-wrapped', timestamp=moment(10))])
             assert verify()
             self.before_submit = self.screen()
+            shown = {native.WRAPPED: FOLDED, native.QUEUE: native.QUEUE}.get(payload)
+            if shown is not None:  # the measured box just before Enter: the paste folded, the short draft held
+                self.captured_text = composer_text(shown)
+                self.before_submit = self.seat.harness.screen(self.captured_text)
             state.submits.append(payload)
             if payload == native.WRAPPED:
                 if missing != 'wrapped-paste':
@@ -1505,7 +1564,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                                       'record-advances-during-poll', 'partial-first-row',
                                       'dated-tail-without-newline', 'startup-measured-undated',
                                       'startup-measured-dated', 'startup-attachments-early')
-    assert (state.cleaned, state.result.state) == (1, 'held' if held else EVIDENCE_STATE)
+    assert (state.cleaned, state.result.state) == (1, 'held' if held else EVIDENCE_STATE), state.result.details
     first_result = state.result
     Service.stage_program_releases(service)
     assert state.cleaned == 1
@@ -1757,7 +1816,7 @@ def test_a_record_read_is_bounded_apart_from_the_saved_evidence():
 RECORD_EVIDENCE = {
     'baseline-turn', 'candidate-ready', 'remote-resume', 'mixed-resume', 'wrapped-paste', 'root-turn', 'working-queue',
     'queue-settlement', 'bash-timed', 'background-stop', 'child', 'manual-compact', 'reactive-compact',
-    'terminal-overload', 'usage-refusal', 'remote-cleanup',
+    'terminal-overload', 'usage-refusal', 'remote-cleanup', 'effort', 'model',
 }
 
 
@@ -1942,3 +2001,159 @@ def test_an_observed_form_stands_as_itself_and_is_never_replaced_by_its_exclusio
     admission = forms.read(world.origin.runtime, world.candidate.sha256, result.admission)
     assert {item.name: item.source for item in admission.observations if item.name in forms.EXCLUSIONS} == {
         name: forms.WITNESS for name in forms.EXCLUSIONS}
+
+
+
+# -- the unpaid screen step: effort and model re-selected, the pool's allowance (contract 4) -----------------------
+
+def selected(world, name, change):
+    return broken(world, name, change)
+
+
+@pytest.mark.parametrize(('name', 'change', 'predicate'), [
+    ('effort', lambda data, rows: rows.__setitem__(slice(None), [r for r in rows if r.get('uuid') != 'effort-stdout']),
+     'effort selection'),
+    ('effort', lambda data, rows: data.__setitem__('selection', 'low'), 'effort selection'),
+    ('model', lambda data, rows: next(r for r in rows if r.get('uuid') == 'foreground')['message'].__setitem__(
+        'model', 'another-model'), 'next native model identity'),
+    ('model', lambda data, rows: next(r for r in rows if r.get('uuid') == 'model-stdout')['message'].__setitem__(
+        'content', '<local-command-stdout>Set model to nothing</local-command-stdout>'), 'model result'),
+    ('allowance', lambda data, rows: data.__setitem__('readings', [dict(ALLOWANCE[0], current=False)]),
+     'current allowance'),
+    ('allowance', lambda data, rows: data.__setitem__('readings', [dict(ALLOWANCE[0], extra=1)]), 'allowance fields'),
+], ids=['effort-no-result', 'effort-other-value', 'model-other-answer', 'model-bad-result', 'allowance-stale',
+        'allowance-extra-field'])
+def test_the_screen_step_cases_name_what_fails(world, name, change, predicate):
+    case, artifact, raw = selected(world, name, change)
+    assert not native.matches(case, artifact, raw)
+    assert native.explain(case, artifact, raw)[0] == predicate
+
+
+def test_a_second_selection_makes_the_command_ambiguous(world):
+    def twice(data, rows):
+        index = next(i for i, r in enumerate(rows) if r.get('uuid') == 'effort-stdout')
+        rows[index + 1:index + 1] = [dict(r, uuid=r['uuid'] + '-2', promptId='effort-command-prompt-2',
+                                          parentUuid=(r['parentUuid'] + '-2' if r['uuid'] != 'effort-caveat'
+                                                      else r['parentUuid']))
+                                     for r in control_rows('effort', 'high', 10.6)]
+    case, artifact, raw = selected(world, 'effort', twice)
+    assert native.explain(case, artifact, raw)[0] == 'effort selection'
+
+
+def test_model_is_observed_with_the_wrapped_input_and_the_screen_step_types_no_paid_input():
+    assert forms.BY_NAME['model'].step == forms.Step.CANDIDATE_INPUT
+    assert qualification.COSTS.get(forms.Step.CANDIDATE_SCREEN, qualification.ZERO) == qualification.ZERO
+
+
+
+def replace_frame(name, text):
+    def change(data, rows):
+        data['frames'][name] = dict(data['frames'][name], text=text)
+    return change
+
+
+@pytest.mark.parametrize(('change', 'predicate'), [
+    (replace_frame('empty', WORKING), 'empty box'),
+    (replace_frame('held', composer_text('[Pasted text #1]')), 'held box'),
+    (replace_frame('held', composer_text('Another draft')), 'held box'),
+    (replace_frame('folded', composer_text(native.QUEUE)), 'folded box'),
+    (lambda data, rows: data['frames'].pop('held'), 'evidence fields'),
+], ids=['not-ready', 'held-folded', 'held-other', 'folded-literal', 'frame-missing'])
+def test_the_composer_names_the_box_that_fails(world, change, predicate):
+    case, artifact, raw = broken(world, 'composer', change)
+    assert not native.matches(case, artifact, raw)
+    assert native.explain(case, artifact, raw)[0] == predicate
+
+
+def test_the_composer_contract_marks_expanded_not_yet_measured():
+    case = forms.BY_NAME['composer']
+    assert case.step == forms.Step.CANDIDATE_QUEUE and 'expanded boxes not yet measured' in case.form
+    assert set(forms.EXCLUSIONS) == {'remote-wake', 'reactive-compact', 'terminal-overload', 'usage-refusal'}
+
+
+# -- the status line: the throwaway's wrapper around the ordinary footer renderer ----------------------------------
+
+CALLBACK = dict(callbacks=1, fields=dict(model='synthetic-model', effort='high', context_used=12),
+                renderer_status=0, rendered='\x1b[2mSynthetic footer line\x1b[0m\n')
+STDIN = json.dumps(dict(model=dict(id='synthetic-model', display_name='Synthetic'), effort=dict(level='high'),
+                        context_window=dict(used_percentage=12), session_id='synthetic')).encode()
+
+
+def status_fields(world, frame_text=READY + 'Synthetic footer line\n', **callback):
+    seen = launch(world, False)
+    return dict(launch=seen, callback=dict(CALLBACK, **callback),
+                frame=dict(pane=seen['pane'], pid=seen['pid'], width=120, height=50, text=frame_text))
+
+
+def status_case(world, data):
+    case = forms.BY_NAME['status-line']
+    seen = launch(world, False)
+    return case, forms.Artifact(seen['version'], seen['sha256']), forms.canonical(data)
+
+
+def test_a_status_line_with_its_callback_fields_and_drawn_footer_matches(world):
+    case, artifact, raw = status_case(world, status_fields(world))
+    assert native.matches(case, artifact, raw) and native.explain(case, artifact, raw)[0] is None
+
+
+@pytest.mark.parametrize(('change', 'predicate'), [
+    (dict(fields=dict(model='', effort='high', context_used=12)), 'callback fields'),
+    (dict(fields=dict(model='synthetic-model', effort='high', context_used=140)), 'callback fields'),
+    (dict(renderer_status=3), 'renderer status'),
+    (dict(rendered='Another footer\n'), 'idle footer'),
+], ids=['no-model', 'context-out-of-range', 'renderer-failed', 'footer-not-drawn'])
+def test_the_status_line_names_what_fails(world, change, predicate):
+    case, artifact, raw = status_case(world, status_fields(world, **change))
+    assert native.explain(case, artifact, raw)[0] == predicate
+
+
+def test_the_wrapper_runs_the_ordinary_footer_command_every_seat_gets(tmp_path):
+    from quarterdeck.ship import Pool, SeatSpec
+    home = tmp_path / 'home'
+    pool = Pool('subscription', 'claude', config_dir=tmp_path / 'conf')
+    ClaudeHarness().build_home(home, SeatSpec('synthetic', 'crew', 'worker', 'claude', ('subscription',)), pool, None)
+    settings = json.loads((home / 'settings.json').read_text())
+    import shlex
+    assert shlex.split(settings['statusLine']['command']) == qualification.ordinary_statusline('subscription')
+
+
+def wrapped(workspace, command, stdin, env=None):
+    import subprocess
+    import sys
+    hook = Path(tool_hook.__file__)
+    return subprocess.run([sys.executable, '-I', str(hook), tool_hook.STATUSLINE, str(workspace), '--', *command],
+                          input=stdin, capture_output=True, timeout=30, env=env)
+
+
+def test_the_wrapper_draws_byte_for_byte_what_the_ordinary_renderer_draws(tmp_path):
+    import subprocess
+    env = {key: value for key, value in os.environ.items() if not key.startswith(('QD_', 'TMUX'))}
+    env.update(QD_SHIP=str(tmp_path / 'no-ship'), COLUMNS='120')
+    command = qualification.ordinary_statusline('subscription')
+    ordinary = subprocess.run(command, input=STDIN, capture_output=True, timeout=30, env=env)
+    through = wrapped(tmp_path, command, STDIN, env)
+    assert (through.stdout, through.returncode) == (ordinary.stdout, ordinary.returncode)
+    kept = json.loads((tmp_path / tool_hook.STATUSLINE_RECORD).read_text())
+    assert kept['fields'] == dict(model='synthetic-model', effort='high', context_used=12)
+    assert kept['callbacks'] == 1 and kept['renderer_status'] == ordinary.returncode
+    assert kept['rendered'] == ordinary.stdout.decode(errors='replace')
+
+
+def test_a_failing_renderer_is_carried_through_and_kept_as_failed(tmp_path):
+    import sys
+    command = [sys.executable, '-I', '-c', 'import sys; sys.stdout.write("partial"); sys.exit(3)']
+    through = wrapped(tmp_path, command, STDIN)
+    assert (through.stdout, through.returncode) == (b'partial', 3)
+    kept = json.loads((tmp_path / tool_hook.STATUSLINE_RECORD).read_text())
+    assert kept['renderer_status'] == 3
+
+
+def test_a_failed_renderer_holds_the_status_line_case_by_name_and_no_other(world):
+    attempt = SimpleNamespace(observed={}, errors={}, holds={}, **ARTIFACTS)
+    ticket = SimpleNamespace(step=forms.Step.CANDIDATE_SCREEN)
+    qualification.Attempt.observe(attempt, qualification.CaseHold('status-line', qualification.STATUSLINE_FAILED),
+                                  ticket)
+    assert attempt.holds == {'status-line': qualification.STATUSLINE_FAILED}
+    with pytest.raises(qualification.Stop):
+        qualification.Attempt.observe(attempt, qualification.CaseHold('composer', qualification.STATUSLINE_FAILED),
+                                      SimpleNamespace(step=forms.Step.CANDIDATE_QUEUE))

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 FOREGROUND = 'for i in $(seq 1 120); do test -f .qualification-release && exit 0; sleep 1; done; exit 1'
@@ -40,7 +41,61 @@ def allowed(workspace, event):
     return False
 
 
+STATUSLINE = '--statusline'
+STATUSLINE_RECORD = '.qualification-statusline.json'
+STDIN_LIMIT = 64 * 1024
+RENDER_SECONDS = 10
+
+
+def callback_fields(raw):
+    """The callback's own model id, effort and context used, read from its stdin; None for one that is not a
+    callback object. Nothing else of the stdin is kept."""
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    model = data.get('model')
+    effort = data.get('effort')
+    window = data.get('context_window')
+    return dict(model=model.get('id') if isinstance(model, dict) else None,
+                effort=effort.get('level') if isinstance(effort, dict) else effort,
+                context_used=window.get('used_percentage') if isinstance(window, dict) else None)
+
+
+def statusline(workspace, command):
+    """The throwaway seat's status line: the callback's stdin goes unchanged to the ordinary renderer, whose output
+    and exit status pass through byte for byte; its fields and the rendered output are kept in the private
+    workspace for the status-line case. A renderer that fails is carried through and kept as failed."""
+    raw = sys.stdin.buffer.read(STDIN_LIMIT + 1)
+    try:
+        done = subprocess.run(command, input=raw, capture_output=True, timeout=RENDER_SECONDS, check=False)
+        output, errors, status = done.stdout, done.stderr, done.returncode
+    except (OSError, ValueError, subprocess.SubprocessError):
+        output, errors, status = b'', b'', 1
+    fields = callback_fields(raw) if len(raw) <= STDIN_LIMIT else None
+    record = workspace / STATUSLINE_RECORD
+    try:
+        previous = json.loads(record.read_bytes()) if record.is_file() else {}
+        count = previous.get('callbacks', 0) if isinstance(previous, dict) else 0
+        kept = dict(callbacks=count + 1, fields=fields, renderer_status=status,
+                    rendered=output.decode(errors='replace')[:STDIN_LIMIT])
+        temporary = record.with_name(record.name + f'.{os.getpid()}')
+        temporary.write_text(json.dumps(kept))
+        os.replace(temporary, record)
+    except (OSError, ValueError, TypeError):
+        pass  # keeping the fields never changes what the renderer drew
+    sys.stdout.buffer.write(output)
+    sys.stdout.flush()
+    sys.stderr.buffer.write(errors)
+    sys.stderr.flush()
+    return status
+
+
 def main():
+    if len(sys.argv) > 4 and sys.argv[1] == STATUSLINE and sys.argv[3] == '--':
+        return statusline(Path(sys.argv[2]), sys.argv[4:])
     try:
         raw = sys.stdin.buffer.read(64 * 1024 + 1)
         if len(raw) <= 64 * 1024 and allowed(Path(sys.argv[1]), json.loads(raw)):

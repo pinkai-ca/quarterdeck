@@ -70,16 +70,20 @@ CASES = (
     Case(Step.CANDIDATE_RESUME, 'remote-resume', 'observed remote connections on both launches of the same conversation',
          (NATIVE,)),
     Case(Step.CANDIDATE_RESUME, 'bash-restart', 'acknowledged foreground Bash followed by the same-version stop join'),
-    Case(Step.CANDIDATE_SCREEN, 'composer', 'empty, held, folded and expanded boxes with measured geometry'),
-    Case(Step.CANDIDATE_SCREEN, 'model', 'measured selection, dated local result and next native model identity'),
     Case(Step.CANDIDATE_SCREEN, 'effort', 'measured selection and matching dated native result'),
     Case(Step.CANDIDATE_SCREEN, 'status-line', 'native model, effort and context callback plus measured idle footer'),
     Case(Step.CANDIDATE_SCREEN, 'allowance', 'measured status and allowance fields from the same pool',
          (NATIVE, WITNESS, FIXTURE)),
     Case(Step.CANDIDATE_INPUT, 'wrapped-paste', 'idle root wrapper IDs, leading tab, U+200B and opening line receipt'),
+    # Selected in the unpaid screen step; the wrapped input's native answer names the model that ran (contract 4).
+    Case(Step.CANDIDATE_INPUT, 'model', 'measured selection, dated local result and next native model identity'),
     Case(Step.CANDIDATE_QUEUE, 'root-turn', 'dated root input, native usage and explicit close'),
     Case(Step.CANDIDATE_QUEUE, 'working-queue', 'working composer, exact literal enqueue and measured queue screen'),
     Case(Step.CANDIDATE_QUEUE, 'queue-settlement', 'explicit joined removal and materialization with turn disposition'),
+    # Read from the frames the inputs already show (no typing): empty from the ready frame, held from the queue
+    # input and folded from the wrapped input, each before Enter (contract 4). Expanded has no measured form yet.
+    Case(Step.CANDIDATE_QUEUE, 'composer',
+         'empty, held and folded boxes with measured geometry; expanded boxes not yet measured'),
     Case(Step.CANDIDATE_QUEUE, 'busy-watch', 'bound absorbed_mid_turn removal, attachment and timed root close'),
     Case(Step.CANDIDATE_QUEUE, 'own-watch', 'bound watch completion, resume or compact restoration, and re-arm'),
     Case(Step.CANDIDATE_QUEUE, 'remote-wake', 'observed remote wake and measured person quiet interval', (WITNESS,)),

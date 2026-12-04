@@ -25,7 +25,7 @@ from . import claude_release as releases
 from .base import program_version
 from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, PRIVATE_PATH_TOO_LONG,
                                    PRIVATE_RENEWAL_HELD, RECORD_SHAPES, REMOTE_CONTRADICTORY, REMOTE_DISCONNECTED,
-                                   CANDIDATE_COMPOSER_UNPROVED,
+                                   CANDIDATE_COMPOSER_UNPROVED, STATUSLINE_FAILED,
                                    REMOTE_TEARDOWN, REMOTE_UNREADABLE, SAFE_STOPS, Stop, WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, capture_bound, private_seat
 from .claude_qualification_hook import FOREGROUND
@@ -206,7 +206,7 @@ def open_collector(origin, candidate, executable):
         pin = origin.program_pins[forms.PROGRAM]
         baseline = forms.Artifact(releases._active_version(pin), pin.sha256)
         collector = Collector(host, finish.close, baseline, forms.Artifact(candidate.version, candidate.sha256),
-                              operator_program)
+                              operator_program, origin=origin)
         try:
             yield collector
         finally:
@@ -265,7 +265,7 @@ def _judged(collector, context, screen, frame, proved):
 
 
 class Collector:
-    def __init__(self, host, close, baseline, candidate, operator):
+    def __init__(self, host, close, baseline, candidate, operator=None, *, origin=None):
         self.host = host
         self.close = close
         self.baseline = baseline
@@ -281,6 +281,9 @@ class Collector:
         self.failures = {}  # case name -> why its last attempt failed and the rows its checks read (shapes.failure)
         self.frames = {}  # reading context -> every frame judged there, as screen fields alone (shapes.frame)
         self.remote = {}  # 'baseline' or 'candidate' -> its last remote observation's branch and triple positions
+        self.origin = origin  # the ship whose pool the private seat shares: its ledger is the allowance status reads
+        self.model_selection = None  # the current model the screen step re-selected, proved at the wrapped input
+        self.composer_frames = {}  # 'empty', 'held', 'folded': the frames the inputs already showed (composer)
 
     def wait(self, ticket, observe, *, deadline=None):
         next_guard = time.monotonic()
@@ -407,7 +410,7 @@ class Collector:
     def record_capture(self, name, **extra):
         self.inspect()  # explicit stop on a new question before any later action
         if found := self.record():
-            if name in evidence.WRAPPED_CASES:
+            if name in evidence.WRAPPED_CASES or name == 'model':
                 found = self.wrapped_record(found)
             return self.capture(name, found[1] | extra)
         return None
@@ -499,12 +502,22 @@ class Collector:
             result = ticket.input(lambda: self.door.deliver(payload, confirm=False, verify=verify))
             if result.result != 'typed' or self.door.before_submit is None or self.wrapped_before is None:
                 raise Stop(WRAPPED_UNCONFIRMED)
+            self.keep_submit_frame('folded')
             return
         result = ticket.input(lambda: self.door.deliver(payload, verify=verify))
+        if ticket.step == forms.Step.CANDIDATE_QUEUE:
+            self.keep_submit_frame('held')
         if result.result not in ('delivered', 'queued', 'pending'):
             # A local command can have its own record proof after the normal Door confirmation window.
             if ticket.step != forms.Step.CANDIDATE_COMPACT or self.door.before_submit is None:
                 raise Stop('exact submission unconfirmed')
+
+    def keep_submit_frame(self, name):
+        """The frame the door saw just before Enter, kept for the composer case: its pane and the screen's text."""
+        screen, pane = self.door.before_submit, self.door.captured_pane
+        if screen is not None and pane is not None and self.owned_pane(pane):
+            self.composer_frames[name] = dict(pane=pane.id, pid=pane.pid, width=pane.width, height=pane.height,
+                                              text=screen.text)
 
     def start(self, ticket):
         self.operator_before = self.operator()
@@ -760,6 +773,8 @@ class Collector:
 
         def candidate_ready():
             frame = self.ready('candidate ready')
+            if frame:
+                self.composer_frames['empty'] = frame
             return self.record_capture('candidate-ready', frame=frame) if frame else None
 
         if proof := self.wait(ticket, candidate_ready):
@@ -853,10 +868,92 @@ class Collector:
         if proof is None:
             raise Stop(WRAPPED_UNCONFIRMED)
         yield proof
+        if self.model_selection is not None:
+            if proof := self.wait(ticket, lambda: self.record_capture('model', selection=self.model_selection)):
+                yield proof
         raw = self.prefix[3]
         prefix = dict(length=len(raw), sha256=hashlib.sha256(raw).hexdigest(), version=self.baseline.version)
         if proof := self.record_capture('mixed-resume', prefix=prefix):
             yield proof
+
+    def screen_controls(self, ticket):
+        """The unpaid screen step: the current effort and model re-selected by their local commands, through the one
+        door and with no paid turn, and the pool's allowance read as status reads it."""
+        if not self.wait(ticket, lambda: self.ready('candidate ready')):
+            raise Stop(CANDIDATE_COMPOSER_UNPROVED)
+        effort, model = self.current_controls()
+        if effort is not None and self.local_command(ticket, f'/effort {effort}'):
+            if proof := self.wait(ticket, lambda: self.record_capture('effort', selection=effort)):
+                yield proof
+        if model is not None and self.local_command(ticket, f'/model {model}'):
+            self.model_selection = model
+        if found := self.wait(ticket, self.status_line):
+            yield found
+        if proof := self.allowance():
+            yield proof
+
+    def status_line(self):
+        """The footer callback the throwaway's wrapper kept, with an idle frame drawn after it; a renderer that
+        failed holds the case by name."""
+        from .claude_qualification_hook import STATUSLINE_RECORD
+        try:
+            raw, _ = read_bytes(self.seat.ship.workspace / STATUSLINE_RECORD, 128 * 1024)
+            callback = json.loads(raw)
+        except (OSError, ValueError, PastBound):
+            return None
+        if not isinstance(callback, dict):
+            return None
+        if callback.get('renderer_status') not in (0, None):
+            return CaseHold('status-line', STATUSLINE_FAILED)
+        frame = self.ready('idle footer')
+        if not frame:
+            return None
+        return self.capture('status-line', {'launch': self.launch, 'callback': callback, 'frame': frame})
+
+    def current_controls(self):
+        """(effort, model) as the record names them now: the latest native answer's model id and effort, the effort
+        else as the idle footer shows it. None for one the seat cannot read."""
+        effort = model = None
+        if found := self.record():
+            for row in evidence.decode_record(found[1]['record']):
+                message = row.get('message')
+                if row.get('type') == 'assistant' and isinstance(message, dict) and not row.get('isSidechain'):
+                    if isinstance(message.get('model'), str) and message['model'] not in ('', '<synthetic>'):
+                        model = message['model']
+                    if isinstance(row.get('effort'), str) and row['effort']:
+                        effort = row['effort']
+        if effort is None and (seen := self.inspect()) is not None:
+            shown = seen[0].shows.get('effort')
+            effort = shown if isinstance(shown, str) and shown else None
+        return effort, model
+
+    def local_command(self, ticket, text):
+        """Type one local command through the door once the composer is ready; never a paid input."""
+        if not self.wait(ticket, lambda: self.ready('idle before input')):
+            return False
+        delivery = self.door.deliver(text, confirm=False)
+        return delivery.result in ('typed', 'delivered')
+
+    def allowance(self):
+        """The private seat's pool's allowance from its origin's ledger, the reading status shows for that pool."""
+        if self.origin is None:
+            return None
+        from .. import watch
+        pool = self.seat.spec.pools[0]
+        try:
+            found = watch.headline_readings(self.origin, pools={pool})
+        except Exception:
+            return None
+        readings = []
+        for item in found:
+            reading = item.get('reading')
+            if item.get('pool') != pool or reading is None:
+                continue
+            readings.append(dict(window=reading.window, used=reading.used, resets_at=reading.resets_at,
+                                 complete=item.get('complete'), current=item.get('current')))
+        if not readings:
+            return None
+        return self.capture('allowance', {'launch': self.launch, 'pool': pool, 'readings': readings})
 
     def working_tool(self):
         inspected = self.inspect()
@@ -888,6 +985,9 @@ class Collector:
             yield proof
         if proof := self.record_capture('queue-settlement'):
             yield proof
+        if self.composer_frames.keys() == evidence.COMPOSER_FRAMES:
+            if proof := self.capture('composer', {'launch': self.launch, 'frames': dict(self.composer_frames)}):
+                yield proof
 
     def queue_frame(self):
         if found := self.inspect():
@@ -963,6 +1063,7 @@ class Collector:
             forms.Step.BASELINE_START: self.start,
             forms.Step.BASELINE_INPUT: self.baseline_input,
             forms.Step.CANDIDATE_RESUME: self.resume,
+            forms.Step.CANDIDATE_SCREEN: self.screen_controls,
             forms.Step.CANDIDATE_INPUT: self.wrapped_input,
             forms.Step.CANDIDATE_QUEUE: self.queue_input,
             forms.Step.CANDIDATE_TASK: self.task_input,

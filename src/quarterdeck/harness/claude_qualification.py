@@ -50,6 +50,7 @@ REMOTE_UNREADABLE = 'remote control evidence unreadable'
 REMOTE_CONTRADICTORY = 'remote control evidence contradictory'
 REMOTE_TEARDOWN = 'remote control teardown unconfirmed'
 REMOTE_HOLDS = (REMOTE_DISCONNECTED, REMOTE_UNREADABLE, REMOTE_CONTRADICTORY, REMOTE_TEARDOWN)
+STATUSLINE_FAILED = 'status line renderer failed'  # the ordinary footer renderer failed under the throwaway's wrapper
 GUARD_STOPS = ('sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
                'service stopping')
 BASELINE_RECORD_STOPS = ('baseline record file still missing', 'baseline record still undated',
@@ -76,7 +77,7 @@ RECORD_CAPTURE = 4 * 1024 * 1024
 RECORD_EVIDENCE = frozenset((
     'baseline-turn', 'candidate-ready', 'remote-resume', 'mixed-resume', 'wrapped-paste', 'root-turn',
     'working-queue', 'queue-settlement', 'bash-timed', 'background-stop', 'child', 'manual-compact',
-    'reactive-compact', 'terminal-overload', 'usage-refusal', 'remote-cleanup',
+    'reactive-compact', 'terminal-overload', 'usage-refusal', 'remote-cleanup', 'effort', 'model',
 ))
 
 
@@ -239,8 +240,10 @@ class Attempt:
         step = ticket.step
         if isinstance(capture, CaseHold):
             case = forms.BY_NAME.get(capture.name)
-            if (case is None or case.step != step or case.name not in ('remote-resume', 'remote-cleanup')
-                    or capture.reason not in REMOTE_HOLDS or case.name in self.observed or case.name in self.holds):
+            named = ((case.name in ('remote-resume', 'remote-cleanup') and capture.reason in REMOTE_HOLDS)
+                     or (case.name == 'status-line' and capture.reason == STATUSLINE_FAILED)) if case else False
+            if (case is None or case.step != step or not named or case.name in self.observed
+                    or case.name in self.holds):
                 raise Stop('malformed observation')
             self.holds[case.name] = capture.reason
             return
@@ -449,6 +452,13 @@ def qualify(origin, *, digest: str, sweep, clock, transport, prior=None) -> Resu
         return Result('held', 'storage', ('verified artifact or qualification storage unavailable',))
 
 
+def ordinary_statusline(pool_name: str) -> list[str]:
+    """The ordinary footer command, as the Claude adapter gives every seat (ClaudeHarness.build_home)."""
+    from . import claude_statusline
+    return [sys.executable, '-I', '-S', str(Path(claude_statusline.__file__).resolve()),
+            f'{claude_statusline.LAUNCH_POOL}{pool_name}']
+
+
 @contextmanager
 def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=None):
     """Prepare the seat for a separately authorized collector.
@@ -504,8 +514,14 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
     selected.verified()
     token = secrets.token_hex(4)
     hook = Path(__file__).with_name('claude_qualification_hook.py')
+    from .claude_qualification_hook import STATUSLINE
     settings = {'hooks': {'PreToolUse': [{'hooks': [{'type': 'command', 'timeout': 5,
-                  'command': shlex.join([sys.executable, '-I', str(hook), str(workspace)])}]}]}}
+                  'command': shlex.join([sys.executable, '-I', str(hook), str(workspace)])}]}]},
+                # This throwaway's settings alone: its footer runs the ordinary renderer through the wrapper, which
+                # keeps the callback's fields for the status-line case and changes nothing it draws.
+                'statusLine': {'type': 'command', 'refreshInterval': 30, 'command': shlex.join(
+                    [sys.executable, '-I', str(hook), STATUSLINE, str(workspace), '--',
+                     *ordinary_statusline(pool.name)])}}
     spec = shipmod.SeatSpec(f'release-check-{token}', f'qd-release-check-{token}', 'worker',
                             forms.PROGRAM, (pool.name,), persona=f'qd-release-check-{token}', cwd=workspace,
                             remote_control=True, settings=settings)

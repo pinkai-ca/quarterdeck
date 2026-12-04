@@ -6,7 +6,8 @@ import re
 
 from . import claude_admission as forms
 from .base import when
-from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refusal, prompt_text,
+from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refusal, candidate_control_output,
+                     prompt_text,
                      reactive_auto_boundary_shape, terminal_api_error_shape, typed_paste_shape, unwrap,
                      usage_refusal_attachment_shape, usage_tokens)
 from .claude_qualification_hook import BACKGROUND, FOREGROUND
@@ -36,6 +37,9 @@ LAUNCH_FIELDS = {'pane', 'pid', 'start', 'at', 'version', 'sha256', 'remote', 'r
 FRAME_FIELDS = {'pane', 'pid', 'width', 'height', 'text'}
 GEOMETRY = (120, 50)
 WRAPPED_CASES = {'wrapped-paste', 'root-turn', 'bash-timed'}
+SELECTED_CASES = {'model', 'effort'}  # a local control command the screen step typed, its value carried as 'selection'
+CONTROL_INDENT = '\n            '  # the measured local command row's fixed layout (claude.command_result)
+ALLOWANCE_READING = {'window', 'used', 'resets_at', 'complete', 'current'}
 
 
 class _Failed(Exception):
@@ -544,6 +548,126 @@ def _operator(reading):
             and isinstance(version, str) and forms.VERSION.fullmatch(version) is not None)
 
 
+def _control_group(rows, launch, session, name, value, j=PLAIN):
+    """The one fresh local /NAME VALUE command of this launch, in claude.command_result's measured form apart from its
+    writer's version: its caveat, command and result rows in one prompt, linked by native parents. None unless there
+    is exactly one, since a second makes its ownership ambiguous."""
+    tag = f'<command-name>/{name}</command-name>'
+    command = (f'{tag}{CONTROL_INDENT}<command-message>{name}</command-message>'
+               f'{CONTROL_INDENT}<command-args>{value}</command-args>')
+    found = []
+    for index, row in enumerate(rows):
+        content = row.get('message', {}).get('content') if isinstance(row.get('message'), dict) else None
+        if row.get('type') != 'user' or not isinstance(content, str) or tag not in content:
+            continue
+        if index == 0 or index + 1 >= len(rows):
+            return None
+        group = (rows[index - 1], row, rows[index + 1])
+        j.saw(group)
+        caveat, _, stdout = group
+        prompt, identities = row.get('promptId'), [item.get('uuid') for item in group]
+        introduction = caveat.get('message', {}).get('content') if isinstance(caveat.get('message'), dict) else None
+        output = stdout.get('message', {}).get('content') if isinstance(stdout.get('message'), dict) else None
+        if not (content == command and native_task_id(prompt) and all(map(native_task_id, identities))
+                and len(set(identities)) == 3
+                and all(item.get('type') == 'user' and item.get('promptId') == prompt and _fresh(item, launch, session)
+                        and not item.get('isCompactSummary') and item.get('message', {}).get('role') == 'user'
+                        for item in group)
+                and row.get('parentUuid') == identities[0] and stdout.get('parentUuid') == identities[1]
+                and caveat.get('isMeta') is True and isinstance(introduction, str)
+                and introduction.startswith('<local-command-caveat>')
+                and introduction.endswith('</local-command-caveat>')
+                and isinstance(output, str) and output.startswith('<local-command-stdout>')):
+            return None
+        found.append(group)
+    return found[0] if len(found) == 1 else None
+
+
+MODEL_RESULT = re.compile(r'<local-command-stdout>Set model to `?(.+?)`?'
+                          r'(?: and saved as your default for new sessions| for this session only)'
+                          r'</local-command-stdout>')
+
+
+def _selected_model(rows, data, launch, j=PLAIN):
+    """The screen step's /model selection of the current model, measured, then the wrapped input's native answer
+    naming that very model: the next native model identity."""
+    value = data['selection']
+    group = _control_group(rows, launch, data['session'], 'model', value, j)
+    if not j.need('model selection', group is not None):
+        return False
+    output = group[2]['message']['content']
+    label = MODEL_RESULT.fullmatch(output)
+    if not j.need('model result', label is not None and candidate_control_output(output, 'model', label[1])):
+        return False
+    chain = wrapped_chain(rows, data, launch)
+    j.saw(chain)
+    if not j.need('wrapped chain', bool(chain) and rows.index(chain[0]) > rows.index(group[2])):
+        return False
+    answers = [row for row in chain if row.get('type') == 'assistant'
+               and isinstance(row.get('message', {}).get('model'), str)]
+    return j.need('next native model identity', bool(answers) and answers[0]['message']['model'] == value)
+
+
+def _allowance(data, j=PLAIN):
+    """The pool's own allowance as status reads it (watch.headline_readings): fields alone, every reading of the one
+    pool, a current complete one among them."""
+    readings = data['readings']
+    if not j.need('allowance fields', isinstance(data['pool'], str) and bool(data['pool'])
+                  and isinstance(readings, list) and bool(readings)
+                  and all(isinstance(item, dict) and item.keys() == ALLOWANCE_READING for item in readings)):
+        return False
+    return j.need('current allowance', any(
+        item['complete'] is True and item['current'] is True and isinstance(item['window'], str)
+        and type(item['used']) in (int, float) and 0 <= item['used'] <= 1
+        and (item['resets_at'] is None or when(item['resets_at']) is not None) for item in readings))
+
+
+COMPOSER_FRAMES = {'empty', 'held', 'folded'}
+
+
+def _composer(launch, frames, j=PLAIN):
+    """The composer as the inputs showed it, by the adapter's own box forms at the measured geometry: empty when
+    ready; the queue input held as its literal single-line draft before Enter; the wrapped input folded to its
+    paste placeholder before Enter."""
+    if not j.need('evidence fields', isinstance(frames, dict) and frames.keys() == COMPOSER_FRAMES):
+        return False
+    harness = ClaudeHarness()
+    columns = harness.box_columns(GEOMETRY[0])
+    if not j.need('empty box', _ready(launch, frames['empty'])):
+        return False
+    held = _screen(launch, frames['held'])
+    draft = harness.box(QUEUE)
+    if not j.need('held box', held is not None and isinstance(held.box, str) and held.box.strip() != ''
+                  and not re.fullmatch(draft.folded, held.box.strip()) and draft.matches(held.box, columns)):
+        return False
+    folded = _screen(launch, frames['folded'])
+    paste = harness.box(WRAPPED)
+    return j.need('folded box', folded is not None and isinstance(folded.box, str)
+                  and re.fullmatch(paste.folded, folded.box.strip()) is not None)
+
+
+STATUS_CALLBACK = {'callbacks', 'fields', 'renderer_status', 'rendered'}
+STYLE = re.compile(r'\x1b\[[0-9;]*m')
+
+
+def _status_line(launch, callback, frame, j=PLAIN):
+    """The footer callback's own model id, effort and context used, its ordinary renderer's success, and that very
+    rendered line drawn on an idle frame."""
+    fields = callback.get('fields') if isinstance(callback, dict) else None
+    if not j.need('callback fields', isinstance(callback, dict) and callback.keys() == STATUS_CALLBACK
+                  and type(callback['callbacks']) is int and callback['callbacks'] > 0 and isinstance(fields, dict)
+                  and fields.keys() == {'model', 'effort', 'context_used'}
+                  and isinstance(fields['model'], str) and bool(fields['model'])
+                  and isinstance(fields['effort'], str) and bool(fields['effort'])
+                  and type(fields['context_used']) in (int, float) and 0 <= fields['context_used'] <= 100):
+        return False
+    if not j.need('renderer status', callback['renderer_status'] == 0 and isinstance(callback['rendered'], str)):
+        return False
+    lines = [STYLE.sub('', line).strip() for line in callback['rendered'].splitlines()]
+    drawn = [line for line in lines if line]
+    return j.need('idle footer', bool(drawn) and _ready(launch, frame) and drawn[0] in frame['text'])
+
+
 def _matches(name, artifact, data, baseline, j=PLAIN):
     if name == 'operator-program':
         return j.need('operator reading', data.keys() == {'operator'} and _operator(data['operator']))
@@ -556,7 +680,18 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
     if name == 'baseline-ready':
         return (j.need('evidence fields', data.keys() == {'launch', 'frame'} and launch['resume'] is None)
                 and j.need('ready screen', _ready(launch, data['frame'])))
+    if name == 'allowance':
+        return j.need('evidence fields', data.keys() == {'launch', 'pool', 'readings'}) and _allowance(data, j)
+    if name == 'status-line':
+        return (j.need('evidence fields', data.keys() == {'launch', 'callback', 'frame'})
+                and _status_line(launch, data['callback'], data['frame'], j))
+    if name == 'composer':
+        return j.need('evidence fields', data.keys() == {'launch', 'frames'}) and _composer(launch, data['frames'], j)
     expected = {'launch', 'session', 'record'}
+    if name in SELECTED_CASES:
+        expected.add('selection')
+        if name == 'model':
+            expected.add('submission')
     if name in ('candidate-ready', 'working-queue'):
         expected.add('frame')
     elif name == 'mixed-resume':
@@ -586,6 +721,13 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
     if name == 'baseline-turn':
         return (j.need('baseline join', baseline_joined(data))
                 and j.need('baseline turn', _baseline_turn(data, launch, rows)))
+    if name == 'model':
+        return _selected_model(rows, data, launch, j)
+    if name == 'effort':
+        group = _control_group(rows, launch, data['session'], 'effort', data['selection'], j)
+        return (j.need('effort selection', group is not None)
+                and j.need('effort result', candidate_control_output(group[2]['message']['content'], 'effort',
+                                                                     data['selection'])))
     if name in WRAPPED_CASES:
         chain = wrapped_chain(rows, data, launch)
         j.saw(chain)
