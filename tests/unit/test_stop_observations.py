@@ -51,7 +51,7 @@ def stop(tmp_path):
     return shutdown.Stop(tmp_path / 'runtime', log_path=tmp_path / 'service.log')
 
 
-def lines(stop, *, closed=False):
+def lines(stop, *, closed=False, measured_close=False):
     if stop.observations is not None and closed:
         stop.observations.thread.join(timeout=30)  # closed by the unwinding: its writer ends after its last row
         assert not stop.observations.thread.is_alive()
@@ -62,11 +62,14 @@ def lines(stop, *, closed=False):
     except FileNotFoundError:
         return []
     for row in rows:
-        assert set(row) == KEYS | FIELDS[row['event']], 'numbers and fixed labels only'
+        fields = FIELDS[row['event']]
+        if measured_close and row['event'] == shutdown.UNWOUND:
+            fields = fields | {'ledger_close_ms'}
+        assert set(row) == KEYS | fields, 'numbers and fixed labels only'
         assert row['pid'] == os.getpid() or isinstance(row['pid'], int)
         if 'deferral' in row:
             assert row['deferral'] in DEFERRALS
-        for key in ('stop_ns', 'signal_ns', 'duty_ms', 'held_ms', 'since_signal_ms'):
+        for key in ('stop_ns', 'signal_ns', 'duty_ms', 'held_ms', 'since_signal_ms', 'ledger_close_ms'):
             assert row.get(key) is None or type(row[key]) is int
     return rows
 
@@ -361,6 +364,7 @@ def test_the_service_starts_and_stops_with_its_normal_cleanup_when_the_writer_ca
     service.status_due = lambda: None
     service.log_path = tmp_path / 'service.log'
     cleanup = []
+    service.ledger = SimpleNamespace(close=lambda: cleanup.append('ledger'))
 
     def tick():
         shutdown._controller.signal(signal.SIGTERM, None)  # a stop in a pass: no deferral, it ends at once
@@ -378,9 +382,87 @@ def test_the_service_starts_and_stops_with_its_normal_cleanup_when_the_writer_ca
             service.run()
     finally:
         service.lock.close()
-    assert cleanup == ['arrivals'], 'the normal cleanup ran'
+    assert cleanup == ['arrivals', 'ledger'], 'the normal cleanup ran'
     assert shutdown._controller is None, 'the stop was installed and removed as ever'
     assert not service.log_path.exists(), 'no writer, so no rows'
+
+
+@pytest.mark.parametrize('fail_close', [False, True])
+def test_the_service_closes_its_ledger_once_under_lock_and_records_the_duration(
+        tmp_path, clock, monkeypatch, fail_close):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from quarterdeck import servicectl
+    from tests.unit.test_ship_tick import load
+
+    ship = load(tmp_path, 'tick = 0.25')
+    service = servicemod.Service(ship, SimpleNamespace())
+    original_close = service.ledger.close
+    original_observe = shutdown.Stop.observe
+    original_unwind = shutdown.Stop.unwound
+    original_log = service.log
+    cleanup = []
+    stops = []
+
+    def tick():
+        stop = shutdown._controller
+        stops.append(stop)
+        stop.signal(signal.SIGTERM, None)
+
+    def close_driver():
+        cleanup.append('driver')
+        clock.advance(0.1)
+
+    def close_ledger():
+        assert servicectl.locked(ship.runtime)
+        cleanup.append('ledger')
+        clock.advance(0.037)
+        if fail_close:
+            raise sqlite3.OperationalError('generated private error')
+        original_close()
+
+    def unwind(stop, **kwargs):
+        assert servicectl.locked(ship.runtime)
+        cleanup.append('unwind')
+        original_unwind(stop, **kwargs)
+
+    def observe(stop, _):
+        original_observe(stop, tmp_path / 'stop-observations.jsonl')
+
+    def log(event, **kwargs):
+        if kwargs.get('step') == 'ledger_close':
+            clock.advance(0.05)
+        original_log(event, **kwargs)
+
+    service.tick = tick
+    service.account_driver = SimpleNamespace(close=close_driver)
+    monkeypatch.setattr(service, 'log', log)
+    monkeypatch.setattr(service.ledger, 'close', close_ledger)
+    monkeypatch.setattr(shutdown.Stop, 'observe', observe)
+    monkeypatch.setattr(shutdown.Stop, 'unwound', unwind)
+    monkeypatch.setattr(servicemod.time, 'monotonic_ns', clock)
+
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            service.run()
+        assert stopped.value.code == 0
+        assert cleanup == ['driver', 'ledger', 'unwind']
+        stop, = stops
+        observations = [row for row in lines(stop, closed=True, measured_close=True)
+                        if row['event'] == shutdown.UNWOUND]
+        row, = observations
+        assert row['ledger_close_ms'] == 37
+        assert row['since_signal_ms'] == (187 if fail_close else 137)
+        errors = [json.loads(line) for line in service.log_path.read_text().splitlines()
+                  if '"ledger_close"' in line]
+        for error in errors:
+            del error['at']
+        assert errors == ([dict(event='error', step='ledger_close', error='OperationalError')] if fail_close else [])
+    finally:
+        service.lock.close()
+        if fail_close:
+            original_close()
 
 
 def test_the_final_drain_waits_at_most_its_bound_for_a_stalled_sink(tmp_path, clock, monkeypatch):

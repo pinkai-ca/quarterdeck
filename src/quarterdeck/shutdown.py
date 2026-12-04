@@ -533,11 +533,14 @@ class Stop:
         if deferral == 'none':
             raise SystemExit(0)
 
-    def unwound(self) -> None:
+    def unwound(self, *, ledger_close_ms: int | None = None) -> None:
         """The end of the service's unwinding (Service.run, last): a received stop's row, then the writer is given at
         most FLUSH_SECONDS for what is left; past that the rows are left behind, and so may be lost."""
         if self.stop_ns is not None:
-            self._observe(UNWOUND, since_signal_ms=self._since_stop(_clock()))
+            fields = dict(since_signal_ms=self._since_stop(_clock()))
+            if ledger_close_ms is not None:
+                fields['ledger_close_ms'] = ledger_close_ms
+            self._observe(UNWOUND, **fields)
         if self.observations is not None:
             try:
                 self.observations.flush(FLUSH_SECONDS, close=True)

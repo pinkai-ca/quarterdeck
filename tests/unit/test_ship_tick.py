@@ -77,6 +77,7 @@ def scheduled(monkeypatch, ship, passes, reload=None):
     service.next_status = 0.0
     service.log = lambda *args, **kwargs: None
     service.status_due = lambda: None
+    service.ledger = SimpleNamespace(close=lambda: None)
 
     def tick():
         starts.append(clock.now)

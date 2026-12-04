@@ -92,6 +92,11 @@ At a box-read timeout the same evidence holds the composer rows if readable, or 
 
 If the lock is free and its owner is still alive after the exit wait, the stopper samples the owner's live threads and the other verified members of its process scope just before ending the tree. It writes one `stop-owner-still-live` row through the bounded observation writer after the stop. The row carries the old PID and start, a count for each fixed thread or child kind, and whether each reading completed within the sample limits. Child kinds include `program`, `test_tool` and `reader_job`. `unknown` counts live entries whose kind could not be identified, including threads whose names are unavailable from the operating system. A partial count describes only the entries seen. If the owner's identity cannot be confirmed, both readings are marked incomplete. The row gives no raw names, paths or command line text and is used only for diagnosis.
 
+The service closes its writable ledger after the accounting driver, while it
+still owns the service lock. The `stop-unwound` row includes `ledger_close_ms`,
+the elapsed whole milliseconds of that close attempt, including a failed
+attempt. A close failure logs its exception class before the unwind row.
+
 The same boundary recognizes the waking line's `human-wake.json` reservation. A stop before paste keeps that prepared reservation unchanged and unsent. The `paste_boundary = "prepared-before-paste-v1"` marker proves that no payload paste began, so the next service may cancel that reservation and deliver the open message once through the ordinary door. Ambiguous paste and submission keep their holds.
 
 A message the door typed into a turn that ended in an error is not settled as received. Where the record proves no model output, the attempt and its journal read `unacted`: no tick types it again, and the next start carries it as unread. Where output is unknown they read `uncertain` and wait for a hand. Where the record shows output, its receipt stands. How a turn's error is classified, and what a provider refusal does to the seat, is [Seats](seats.md#6-seats). What the attempt file stores, and when a delivery counts, is [Post](post.md#7-post).

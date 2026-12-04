@@ -259,15 +259,31 @@ class Service:
                         arrivals.wait(self.ship.tick)  # arrival or one tick; no full status work in this rest
                     self.timings().publish(self.log)
         finally:
-            arrivals.close()
-            beat_stop.set()
-            beat.join(timeout=0.2)
-            watch.join(timeout=0.2)
-            bound.close()
-            if driver := getattr(self, 'account_driver', None):
-                driver.close()
+            try:
+                arrivals.close()
+                beat_stop.set()
+                beat.join(timeout=0.2)
+                watch.join(timeout=0.2)
+                bound.close()
+                if driver := getattr(self, 'account_driver', None):
+                    driver.close()
+            finally:
+                ledger_close_ms = self._close_writable_ledger()
             if (unwound := getattr(stop, 'unwound', None)) is not None:
-                unwound()  # last: a received stop's unwinding is done (a stop that observes nothing has none)
+                unwound(ledger_close_ms=ledger_close_ms)
+
+    def _close_writable_ledger(self) -> int:
+        started = time.monotonic_ns()
+        failure = None
+        try:
+            self.ledger.close()
+        except Exception as error:
+            failure = type(error).__name__
+        elapsed = (time.monotonic_ns() - started) // 10**6
+        if failure is not None:
+            with contextlib.suppress(Exception):
+                self.log('error', step='ledger_close', error=failure)
+        return elapsed
 
     def rebind(self) -> None:
         """A service that found its ship on tmux's default server follows it to its own once it has moved.
