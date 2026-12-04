@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from quarterdeck import check, post, sandbox, servicectl, watch_broker
+from quarterdeck import check, post, sandbox, servicectl, start_attempt, watch_broker
 from quarterdeck.seat import temporary_seat
 from quarterdeck.ship import SeatSpec
 
@@ -34,6 +34,25 @@ pytestmark = pytest.mark.skipif(not namespaces_allowed(), reason="bubblewrap is 
 
 NAME = 'check-wake-fake-5e1d'
 TOKEN = re.compile(r'wake-answer-[0-9a-f]{8}')
+GO_BOUND = 60.0  # the seat's start is given its go within this, however busy the machine
+
+
+def decided(seat) -> str | None:
+    """The word of the seat's newest start, once one is recorded and decided: 'go' or 'cancel'."""
+    newest = start_attempt.latest(seat.trusted)
+    made = newest.decision() if newest is not None else None
+    return made['word'] if made is not None else None
+
+
+def given_its_go(seat) -> str | None:
+    """Wait for the seat's start to be given its recorded go. Before it, a read of the seat's launch is refused as a
+    start not yet given its go, which is a wait and never a reading: so the agent reads nothing of the launch until
+    then. None once it is given its go; else why the agent cannot go on."""
+    try:
+        word = wait_for(lambda: decided(seat), seconds=GO_BOUND)
+    except AssertionError:
+        return f'the seat\'s start was not given its go within {GO_BOUND:.0f} s'
+    return None if word == start_attempt.GO else f'the seat\'s start was decided {word!r}, not given its go'
 
 
 def in_jail(seat, argv: list[str], timeout: float) -> subprocess.CompletedProcess:
@@ -53,8 +72,12 @@ def test_a_jailed_check_seat_is_woken_served_and_answers_with_no_service_up(ship
     seen: dict = {}
 
     def agent(seat):
-        """What the waking line asks: run the wait, read the order, report on it with the body it names."""
+        """What the waking line asks: run the wait, read the order, report on it with the body it names. It reads
+        the seat only once the seat's start has its go: it runs beside the launch, not after it."""
         try:
+            if (refused := given_its_go(seat)) is not None:
+                seen['error'] = refused
+                return
             if not wait_for(lambda: EXACT in inputs(seat), seconds=60):
                 seen['error'] = 'the waking line never reached the seat'
                 return
