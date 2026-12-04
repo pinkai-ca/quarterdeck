@@ -22,10 +22,6 @@ class Held(ShipError):
     """Qualification cannot establish the required evidence."""
 
 
-class CaseNotStarted(Held):
-    """The adapter could not start this case and reserved no action of its own."""
-
-
 class StartupOversized(Held):
     def __init__(self):
         super().__init__('baseline record oversized')
@@ -92,7 +88,7 @@ def _read(folder, release, cases):
             or not isinstance(state.cases, dict) or not state.cases.keys() <= set(cases)
             or state.reserved is not None and state.reserved not in cases
             or state.used_date is not None and discovery.used_day(state.used_date) is None
-            or state.reason not in (None, 'baseline record oversized')
+            or state.reason not in (None, 'baseline record oversized', 'case outcome unknown')
             or type(state.teardown_pending) is not bool
             or type(state.failures) is not int or not 0 <= state.failures <= 6
             or state.result not in ('', 'deferred', 'attempting', 'held', 'passed')):
@@ -158,13 +154,13 @@ def _cases(cases):
     return names
 
 
-def qualify(origin, scratch, release, campaign, cases, measure, *, now=None, qd=None):
+def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None, now=None, qd=None):
     """Run adapter cases on a staged disposable after reserving the day and each case.
 
     A case returns its bounded evidence projection only after it has proved its
     facts. Cases can resume on a fresh disposable, carrying completed evidence.
-    An adapter can decline before any action with CaseNotStarted. A reserved
-    case with an interrupted outcome holds the campaign for a person.
+    Adapter preflight can decline before a case is reserved. A reserved case
+    with an interrupted outcome holds the campaign for a person.
     """
     names = _cases(cases)
     now = (now or datetime.now(UTC)).astimezone(UTC)
@@ -191,21 +187,24 @@ def qualify(origin, scratch, release, campaign, cases, measure, *, now=None, qd=
                 for name in names:
                     if name in state.cases:
                         continue
+                    if prepare is not None:
+                        prepare(name, copied, tmux, executable, env)
                     save(replace(state, reserved=name))
                     try:
                         observed = _evidence(measure(name, copied, tmux, executable, env))
-                    except CaseNotStarted:
-                        save(replace(state, reserved=None))
-                        raise
-                    except StartupOversized:
-                        save(replace(state, reason='baseline record oversized'))
+                    except BaseException as error:
+                        reason = 'baseline record oversized' if isinstance(error, StartupOversized) else 'case outcome unknown'
+                        save(replace(state, result='held', reason=reason))
                         raise
                     save(replace(state, reserved=None, cases={**state.cases, name: observed}))
+
+            def teardown(removed):
+                save(replace(state, result='held', teardown_pending=not removed))
 
             try:
                 _check_pin(origin, release)
                 save(replace(state, teardown_pending=True))
-                run = daily_live.invoke(origin, release.program, scratch, qd, exercise=exercise)
+                run = daily_live.invoke(origin, release.program, scratch, qd, exercise=exercise, after_teardown=teardown)
             except (OSError, ShipError):
                 save(replace(state, result='held'))
                 return 'held'

@@ -61,9 +61,13 @@ that is the latest known version. Equality produces no notice.
 
 OpenCode records the publisher release and platform, archive manifest digest,
 bundle digest, and verified entry path in its own private discovery state.
+The manifest digest binds the release tag and the asset's name, URL, publisher
+digest and size. Discovery reuses the same fully verified bundle across days.
+A failed look still leaves the previous candidate available after full
+verification. Interrupted discovery cleans only its recorded staging tree.
 The OpenCode 1 adapter qualifies a declared candidate on a keyless loopback
-route using the private disposable preparation path. It records the day and
-each case before acting, and issues eligibility only after all required results
+route using the private disposable preparation path. It records the day,
+runs adapter preflight, then reserves each case before execution. It issues eligibility only after all required results
 match the exact candidate, reader contract, and route and the copy is cleaned
 up. An interrupted case remains reserved for review. A startup record can be
 read up to 4 MiB. Each case can supply at most 256 KiB of evidence, of which

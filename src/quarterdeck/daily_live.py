@@ -425,7 +425,8 @@ def week_used(program: str, runtime: Path) -> str | None:
             f"the turn, {round(after * 100)}% after; whole percents as the program reports them)")
 
 
-def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *, exercise=None) -> CheckRun:
+def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
+           exercise=None, after_teardown=None) -> CheckRun:
     """``qd check PROGRAM --minimal`` with every copied seat's workspace inside the throwaway.
 
     The workspace sits beside the copied ship, outside its folder and away from the originating project.
@@ -493,8 +494,12 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *, exe
             code = completed.returncode
             output = _bounded(completed.stdout + completed.stderr)
         else:
-            exercise(copied, tmux, qd, env)
-            code = 0
+            try:
+                exercise(copied, tmux, qd, env)
+            except Exception as error:
+                output = f'qualification exercise did not finish ({type(error).__name__})'
+            else:
+                code = 0
     except (OSError, TmuxError, ShipError) as error:
         code = None
         output = _bounded(f"check did not finish: {error}")
@@ -508,6 +513,8 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *, exe
             retained = _release(tmux, owned)
         except OSError as error:
             retained = f"throwaway retained at {parent}: {error}"
+        if after_teardown is not None:
+            after_teardown(retained is None)
     return CheckRun(program, code, output, place=str(parent), socket=socket, retained=retained, week=week,
                     not_tested=not_tested, not_tested_tonight=not_tested is not None)
 

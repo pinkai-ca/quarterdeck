@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 from io import BytesIO
 import json
+import subprocess
 import tarfile
 from types import SimpleNamespace
 
@@ -121,12 +122,14 @@ sha256 = "{pin.sha256}"
     monkeypatch.setattr(daily_live, 'start_private', start)
     monkeypatch.setattr(disposable_lease, 'ensure_timer', lambda root: None)
     monkeypatch.setattr(disposable_lease, 'pin_server', lambda *args: None)
-    return SimpleNamespace(origin=origin, release=release, paths=paths, scratch=tmp_path / 'disposables', pin=pin)
+    state = runtime / 'program-releases/opencode/qualification-generated/state.json'
+    return SimpleNamespace(origin=origin, release=release, paths=paths, scratch=tmp_path / 'disposables', pin=pin,
+                           state=state)
 
 
-def qualify(candidate, day, measure):
+def qualify(candidate, day, measure, **options):
     return opencode.qualify(candidate.origin, candidate.scratch, candidate.release, 'generated',
-                            measure, qd='/synthetic/qd', now=day)
+                            measure, qd='/synthetic/qd', now=day, **options)
 
 
 def test_local_disposable_reserves_each_case_and_publishes_only_complete_receipt(candidate):
@@ -170,17 +173,30 @@ def test_local_disposable_reserves_each_case_and_publishes_only_complete_receipt
     assert observed == list(opencode.CASES)
 
 
-def test_interrupted_case_holds_and_does_not_replay(candidate):
+@pytest.mark.parametrize('failure', [
+    InterruptedError('generated interruption'),
+    ValueError('generated invalid value'),
+    subprocess.TimeoutExpired('generated case', 1),
+    KeyboardInterrupt(),
+])
+def test_interrupted_case_holds_and_does_not_replay(candidate, failure):
     calls = []
 
     def measure(name, *args):
         calls.append(name)
         if name == 'launch':
-            raise InterruptedError('fixture: uncertain input')
+            raise failure
         return name.encode()
 
     assert qualify(candidate, TODAY, measure) == 'deferred'
-    assert qualify(candidate, TOMORROW, measure) == 'held'
+    if isinstance(failure, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            qualify(candidate, TOMORROW, measure)
+    else:
+        assert qualify(candidate, TOMORROW, measure) == 'held'
+    saved = json.loads(candidate.state.read_text())
+    assert saved['result'] == 'held' and saved['reserved'] == 'launch'
+    assert saved['reason'] == 'case outcome unknown' and saved['teardown_pending'] is False
     assert qualify(candidate, TOMORROW + timedelta(days=1), measure) == 'held'
     assert calls == ['launch']
     assert opencode.admitted(candidate.origin, candidate.release, 'generated') is None
@@ -213,20 +229,111 @@ def test_startup_read_and_saved_projection_have_independent_limits(tmp_path, mon
 
 
 def test_qualification_resumes_at_the_first_case_it_could_not_start(candidate):
-    seen = []
+    preflight_calls, case_calls = [], []
+
+    def prepare(name, *args):
+        assert json.loads(candidate.state.read_text())['reserved'] is None
+        preflight_calls.append(name)
+        if name == 'startup-record' and preflight_calls.count(name) == 1:
+            raise qualification.Held('stand-in was unavailable before input')
 
     def measure(name, *args):
-        seen.append(name)
-        if name == 'startup-record' and seen.count(name) == 1:
-            raise qualification.CaseNotStarted('stand-in was unavailable before input')
+        case_calls.append(name)
         return name.encode()
+
+    assert qualify(candidate, TODAY, measure, prepare=prepare) == 'deferred'
+    assert qualify(candidate, TOMORROW, measure, prepare=prepare) == 'held'
+    assert preflight_calls == ['launch', 'startup-record']
+    assert case_calls == ['launch']
+    saved = json.loads(candidate.state.read_text())
+    assert saved['result'] == 'held' and saved['reserved'] is None and saved['teardown_pending'] is False
+    assert opencode.admitted(candidate.origin, candidate.release, 'generated') is None
+    assert qualify(candidate, TOMORROW + timedelta(days=1), measure, prepare=prepare) == 'passed'
+    assert case_calls == list(opencode.CASES)
+    assert len(candidate.paths) == 2 and not any(path.exists() for path in candidate.paths)
+
+
+def test_wrong_adapter_version_is_refused_before_reservation(candidate, monkeypatch):
+    monkeypatch.setattr(opencode, 'program_adapter', lambda *args: SimpleNamespace(version=lambda: '1.19.5'))
+
+    def measure(*args):
+        pytest.fail('a refused artifact cannot run a case')
 
     assert qualify(candidate, TODAY, measure) == 'deferred'
     assert qualify(candidate, TOMORROW, measure) == 'held'
-    assert opencode.admitted(candidate.origin, candidate.release, 'generated') is None
-    assert qualify(candidate, TOMORROW + timedelta(days=1), measure) == 'passed'
-    assert seen == ['launch', *opencode.CASES[1:2], *opencode.CASES[1:]]
-    assert len(candidate.paths) == 2 and not any(path.exists() for path in candidate.paths)
+    saved = json.loads(candidate.state.read_text())
+    assert saved['reserved'] is None and saved['teardown_pending'] is False
+    assert not candidate.paths[0].exists()
+
+
+def test_failed_teardown_is_retained_with_the_uncertain_case(candidate, monkeypatch):
+    monkeypatch.setattr(daily_live, '_release', lambda server, parent: 'generated teardown did not complete')
+
+    def measure(*args):
+        raise ValueError('generated failure')
+
+    assert qualify(candidate, TODAY, measure) == 'deferred'
+    assert qualify(candidate, TOMORROW, measure) == 'held'
+    saved = json.loads(candidate.state.read_text())
+    assert saved['reserved'] == 'launch' and saved['teardown_pending'] is True
+    assert candidate.paths[0].exists()
+    assert qualify(candidate, TOMORROW + timedelta(days=1), measure) == 'held'
+    assert len(candidate.paths) == 1
+
+
+@pytest.mark.parametrize('later_discovery', ['asset count changed', 'publisher unavailable'])
+def test_deferred_campaign_uses_the_same_verified_candidate_on_its_next_day(candidate, publisher, later_discovery):
+    day = TOMORROW + timedelta(days=1)
+    measure = lambda case, *args: case.encode()
+    assert qualify(candidate, TOMORROW, measure) == 'deferred'
+    assert not candidate.paths
+    before = candidate.pin.path.stat()
+    publisher.manifest['assets'][0]['download_count'] = 17
+
+    def later_fetch(url, timeout):
+        assert url == opencode.MANIFEST
+        if later_discovery == 'publisher unavailable':
+            raise OSError('generated publisher unavailable')
+        return publisher.fetch(url, timeout)
+
+    opencode.poll(candidate.origin.runtime, fetch=later_fetch, now=day)
+    pin, release = opencode.staged(candidate.origin.runtime)
+    assert pin == candidate.pin and release == candidate.release
+    assert pin.path.stat().st_ino == before.st_ino
+    assert publisher.seen.count(publisher.asset) == 1
+    assert qualify(candidate, day, measure) == 'passed'
+    assert opencode.admitted(candidate.origin, release, 'generated')['release'] == release.__dict__
+
+
+@pytest.mark.parametrize('same_identity', [True, False])
+def test_discovery_recovers_only_its_recorded_staging_tree(candidate, same_identity):
+    runtime = candidate.origin.runtime
+    programs = candidate.pin.path.parent.parent
+    expired = programs / '.opencode-source-aaaaaaaa'
+    other = programs / '.opencode-source-bbbbbbbb'
+    unrelated = programs / '.bundle-other'
+    for folder in (expired, other, unrelated):
+        folder.mkdir(mode=0o700)
+        (folder / 'generated-stage').write_text('temporary output')
+    (expired / '.bundle-owned').mkdir()
+    info = expired.stat()
+    with opencode._discovery_folder(runtime) as directory:
+        state = replace(opencode._discovery_state(directory), result='attempting',
+                        staging={'name': expired.name, 'device': info.st_dev,
+                                 'inode': info.st_ino if same_identity else info.st_ino + 1})
+        release_discovery.write_state(directory.fd, directory.path, state)
+
+    def no_fetch(*args):
+        pytest.fail('the interrupted day was already claimed')
+
+    opencode.poll(runtime, fetch=no_fetch, now=TOMORROW)
+    assert expired.exists() is not same_identity
+    assert (other / 'generated-stage').exists() and (unrelated / 'generated-stage').exists()
+    assert opencode.staged(runtime) == (candidate.pin, candidate.release)
+    with opencode._discovery_folder(runtime) as directory:
+        final = opencode._discovery_state(directory)
+    assert final.result == 'held'
+    assert (final.staging is None) is same_identity
 
 
 def test_discovery_copy_observes_elapsed_and_byte_bounds():
