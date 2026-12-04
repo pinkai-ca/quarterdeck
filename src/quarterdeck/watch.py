@@ -1263,6 +1263,10 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
                 else:
                     if state.queue_error:
                         ops.append(('queue_unknown', f"{name}: queue unknown: {state.queue_error}", 'append'))
+                    if held := getattr(state, 'error_hold', None):
+                        # An unmeasured provider error form holds the seat by name: a human decides it.
+                        ops.append(('needs_human', name, 'once'))
+                        ops.append(('seat_holds', f"{name}: {held}", 'append'))  # law: nothing-waits-silently
                     if holds := getattr(state, 'queue_holds', ()):
                         ops.append(('queue_diagnostics', dict(seat=name, holds=holds), 'append'))
         elif step == 'door':

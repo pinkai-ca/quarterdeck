@@ -114,6 +114,9 @@ def check(state: State | None, seat=None, *, explicit=False) -> Hold | None:
         return None if seat is not None and never_started(seat) else Hold('record', 'it has no joined record')
     if seat is not None:
         state = execution(seat, state)
+    if held := getattr(state, 'error_hold', None):
+        # An adapter's named hold for an unmeasured provider error form: it names the turn it leaves open.
+        return Hold('error-unmeasured', held)
     if state.turn_open is not False:
         key = 'turn-open' if state.turn_open is True else 'turn-unknown'
         return Hold(key, REASONS[key])

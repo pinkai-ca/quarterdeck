@@ -1439,6 +1439,9 @@ QUEUE_COMPLETION_VERSIONS = frozenset({'2.1.317'})  # crew enqueue/receipt/turn_
 
 # The 2.1.331 interactive finalizer omits turn_duration on simple terminal API failures.
 TERMINAL_ERROR_VERSION = '2.1.331'
+# A root API error row in the native terminal shape on a version whose terminal forms were never measured: the seat
+# is held by this one name until a later turn begins, never guessed ended (change C).
+API_ERROR_UNMEASURED = 'api error form unmeasured'
 # The refusal witness links the assistant back to the root through these context attachments.
 USAGE_REFUSAL_ATTACHMENTS = (
     'environment', 'model', 'deferred_tools_delta', 'agent_listing_delta', 'skill_listing',
@@ -1615,6 +1618,7 @@ class _ClaudeState(State):
     absorbed_watch: AbsorbedWatch | None = None
     queue_holds: tuple[str, ...] = ()  # presentation details for the fixed queue reason
     input_hold: str | None = None  # an input the record holds by name, of unknown time; no screen lifts it
+    error_hold: str | None = None  # API_ERROR_UNMEASURED while an unmeasured terminal error form holds the seat
 
 
 # 2.1.331 sometimes stamps its deferred-tools record (claude_background.deferred_tools_record) after the assistant
@@ -1757,6 +1761,7 @@ class _Reader(JsonLinesReader):
         self.remote_control_startup = _RemoteControlStartup(record.stem)
         self.remote_input = _RemoteTypedInput(record.stem)
         self.mixed_remote = False  # the measured mixed Remote Control input row: a named hold for the record's life
+        self.error_hold = None  # API_ERROR_UNMEASURED, from an unmeasured root error row until a later turn begins
         self.walls = []
         self.extra_usage = []
         self.notice_input = None  # accounting candidate only: a notice cannot open a turn
@@ -1846,9 +1851,9 @@ class _Reader(JsonLinesReader):
                                           stopped=unsettled_stops, boundary=boundary, settled_calls=settled_calls,
                                           launch_checked=True, also=proof_causes)
                        if stopped or other_queue else ())
-        if self.extra_usage or absorbed is not None or held is not None or queue_holds:
+        if self.extra_usage or absorbed is not None or held is not None or queue_holds or self.error_hold:
             return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
-                                input_hold=held, queue_holds=queue_holds)
+                                input_hold=held, queue_holds=queue_holds, error_hold=self.error_hold)
         return state
 
     def retire_consumed(self, state):
@@ -2202,6 +2207,7 @@ class _Reader(JsonLinesReader):
             self.consume_queued(text)
             if self.open is not None:
                 self.end(self.last_input_at, completed=False)  # a later prompt bounds accounting, not terminal evidence
+            self.error_hold = None  # a later turn begins: the unmeasured error no longer holds the seat
             self.start_turn({"started": self.last_input_at, "input": text, "usage": {}, "tools": [],
                          "reply": "", "model": None, "subagents": self.subagent_turns})
             self.refresh_input(entry, self.last_input_at)
@@ -2290,6 +2296,10 @@ class _Reader(JsonLinesReader):
                     and any(block.get('type') == 'text' and block.get('text', '').strip() for block in content)):
                 self.open['refresh_answer'] = entry['uuid'], stamp
         terminal_at = self._terminal_error_end(entry, message)
+        if (terminal_at is None and entry.get('version') != TERMINAL_ERROR_VERSION
+                and entry.get('sessionId') == self.record.stem and terminal_api_error_shape(entry, message)):
+            # The native terminal error envelope on a version without a measured terminal form: held by name.
+            self.error_hold = API_ERROR_UNMEASURED
         self.open["model"] = self.model
         key = message.get("id") or entry.get("requestId") or entry.get("uuid") or len(self.open["usage"])
         measured = usage_tokens(message.get("usage"))
