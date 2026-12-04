@@ -1251,7 +1251,9 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                 # Missing at Enter, then the measured first write: undated as ordered, or dated as the program's
                 # startup attachments and the typed root are, with the turn still open.
                 rows = startup_rows()
-                head = rows[:6] if missing != 'startup-measured-dated' else [*rows, old_rows()[0]]
+                # Undated, the padding precedes the bridge pointer: the pointer, its status and its link event stay
+                # one run, as the program writes them.
+                head = rows[:5] if missing != 'startup-measured-dated' else [*rows, old_rows()[0]]
                 sizes = list(MEASURED_SIZES if missing != 'oversized-record' else [collector.RECORD_BYTES + 1])
                 state.measured_sizes = []
 
@@ -1263,7 +1265,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                     state.baseline_append = grow if sizes else finish if missing != 'oversized-record' else None
 
                 def finish():
-                    rest = rows[6:] + old_rows() if missing == 'startup-measured-undated' else old_rows()[1:]
+                    rest = rows[5:] + old_rows() if missing == 'startup-measured-undated' else old_rows()[1:]
                     self.seat.append(rest)
                     self.seat.register_bridge(rows)
 
@@ -1396,10 +1398,10 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     state.active = 'inactive'
     service = SimpleNamespace(ship=origin)
     Service.stage_program_releases(service)
-    # The measured baseline joins under its own evidence bound; the candidate's resumed record is past MAX_CAPTURE,
-    # which every other capture keeps, so the first candidate capture holds.
+    # The measured first write joins, and every record case's evidence, past MAX_CAPTURE, keeps the record bound:
+    # the run passes every stage to the evidence-only end, as the ordinary run does.
     measured = missing in ('startup-measured-undated', 'startup-measured-dated')
-    wrapped_hold = missing in ('wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode') or measured
+    wrapped_hold = missing in ('wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode')
     expected = list(native.ACTION.values())
     if missing in START_HOLDS:
         assert state.submits == []
@@ -1466,9 +1468,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                     True] * 3
                 pending = 'undated' if missing == 'startup-measured-undated' else 'turn pending'
                 assert [poll['outcome'] for poll in attempt['polls']] == ['missing file', *[pending] * 3, 'accepted']
-                assert qualification.MAX_CAPTURE < state.baseline_turn_bytes <= qualification.BASELINE_TURN_CAPTURE
-                assert state.result.stage == 'candidate wrapped input'
-                assert 'wrapped-paste: exact submission unconfirmed' in state.result.details
+                assert qualification.MAX_CAPTURE < state.baseline_turn_bytes <= qualification.RECORD_CAPTURE
+                assert (state.result.stage, state.result.details) == ('complete', (EVIDENCE_DETAIL,))
             assert attempt['stage'] == 'accepted' and attempt['hold'] is None
             assert attempt['polls'][-1]['outcome'] == 'accepted'
             first = {'startup-appends': 'undated', 'absent-then-startup': 'missing file',
@@ -1486,7 +1487,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     held = missing and missing not in ('no-record', 'startup-appends', 'absent-then-startup', 'dated-during-join',
                                       'tail-completes', 'undated-record', 'tail-before-enter',
                                       'record-advances-during-poll', 'partial-first-row',
-                                      'dated-tail-without-newline')
+                                      'dated-tail-without-newline', 'startup-measured-undated',
+                                      'startup-measured-dated')
     assert (state.cleaned, state.result.state) == (1, 'held' if held else EVIDENCE_STATE)
     first_result = state.result
     Service.stage_program_releases(service)
@@ -1710,21 +1712,54 @@ def test_a_record_read_is_bounded_apart_from_the_saved_evidence():
     assert collector.OVERSIZED == 'baseline record oversized'
     assert collector.OVERSIZED in qualification.BASELINE_RECORD_STOPS
     assert collector.OVERSIZED in qualification.SAFE_STOPS
-    assert qualification.BASELINE_TURN_CAPTURE == collector.RECORD_BYTES
+    assert qualification.RECORD_CAPTURE == collector.RECORD_BYTES
+
+
+# The cases whose saved evidence is the native record; every other declared case keeps MAX_CAPTURE.
+RECORD_EVIDENCE = {
+    'baseline-turn', 'candidate-ready', 'remote-resume', 'mixed-resume', 'wrapped-paste', 'root-turn', 'working-queue',
+    'queue-settlement', 'bash-timed', 'background-stop', 'child', 'manual-compact', 'reactive-compact',
+    'terminal-overload', 'usage-refusal', 'remote-cleanup',
+}
+
+
+def test_the_record_cases_are_a_fixed_list():
+    assert qualification.RECORD_EVIDENCE == RECORD_EVIDENCE and RECORD_EVIDENCE <= forms.BY_NAME.keys()
+    # The four natively captured cases that save no record: a launch, a screen frame or the operator's reading.
+    native_only = {name for name, case in forms.BY_NAME.items() if case.sources == (forms.NATIVE,)}
+    assert native_only - RECORD_EVIDENCE == {'baseline-pin', 'baseline-ready', 'candidate-pin', 'operator-program'}
     assert {name: qualification.capture_bound(name) for name in forms.BY_NAME} == {
-        name: qualification.BASELINE_TURN_CAPTURE if name == 'baseline-turn' else qualification.MAX_CAPTURE
+        name: qualification.RECORD_CAPTURE if name in RECORD_EVIDENCE else qualification.MAX_CAPTURE
         for name in forms.BY_NAME}
 
 
-@pytest.mark.parametrize('name', ['baseline-turn', 'baseline-ready', 'wrapped-paste', 'manual-compact', 'child'])
-def test_only_the_baseline_turn_saves_evidence_past_max_capture(monkeypatch, name):
+ARTIFACTS = dict(baseline=SimpleNamespace(version='2.1.331', sha256='0' * 64),
+                 candidate=SimpleNamespace(version='2.1.333', sha256='1' * 64))
+
+
+@pytest.mark.parametrize('name', sorted(forms.BY_NAME))
+def test_only_a_record_case_captures_evidence_past_max_capture(monkeypatch, name):
     # The size gate comes before the contract check: with the contract stubbed to pass, only size decides.
     monkeypatch.setattr(collector.evidence, 'matches', lambda *args, **kwargs: True)
-    instance = SimpleNamespace(baseline=SimpleNamespace(version='2.1.331', sha256='0' * 64),
-                               candidate=SimpleNamespace(version='2.1.333', sha256='1' * 64))
+    instance = SimpleNamespace(**ARTIFACTS)
     fields = {'record': 'x' * qualification.MAX_CAPTURE}
     assert len(forms.canonical(fields)) > qualification.MAX_CAPTURE
-    proof = collector.Collector.capture(instance, name, fields)
-    assert (proof is not None) == (name == 'baseline-turn')
-    over = {'record': 'x' * qualification.BASELINE_TURN_CAPTURE}
-    assert collector.Collector.capture(instance, name, over) is None
+    assert (collector.Collector.capture(instance, name, fields) is not None) == (name in RECORD_EVIDENCE)
+    assert collector.Collector.capture(instance, name, {'record': 'x' * qualification.RECORD_CAPTURE}) is None
+
+
+@pytest.mark.parametrize('name', sorted(name for name, case in forms.BY_NAME.items() if forms.NATIVE in case.sources))
+def test_only_a_record_case_is_accepted_past_max_capture(name):
+    # The same list holds where the attempt accepts an observation: a record case past MAX_CAPTURE reaches the
+    # contract check, every other case is refused at the size gate, and past the record bound every case is.
+    case = forms.BY_NAME[name]
+    artifact = ARTIFACTS['baseline' if case.step in forms.BASELINE_STEPS else 'candidate']
+    for size, reaches in ((qualification.MAX_CAPTURE + 1, name in RECORD_EVIDENCE), (qualification.RECORD_CAPTURE + 1,
+                                                                                     False)):
+        raw = b'x' * size
+        item = forms.Observation(name, artifact.version, artifact.sha256, forms.NATIVE, case.form,
+                                 sha256(raw).hexdigest())
+        attempt = SimpleNamespace(observed={}, errors={}, holds={}, **ARTIFACTS)
+        qualification.Attempt.observe(attempt, qualification.Capture(item, raw), SimpleNamespace(step=case.step))
+        assert attempt.errors == {name: 'native evidence differs from the contract' if reaches
+                                  else 'evidence bytes do not match the reported digest'}

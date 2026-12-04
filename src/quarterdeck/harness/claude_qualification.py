@@ -67,15 +67,21 @@ SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'operator executable changed', 'qualification interrupted', WRAPPED_UNCONFIRMED,
               PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD)
 MAX_CAPTURE = 256 * 1024
-# The reserved baseline turn's evidence alone keeps the whole joined record: its checks replay only on every row (one
-# reserved input in the record, one session on every row, unique chain rows) and on the exact bytes before Enter.
-# A first turn's record is measured at 0.2 to 0.9 MB, so this one case takes the record read's own bound.
-BASELINE_TURN_CAPTURE = 4 * 1024 * 1024
+# The cases whose saved evidence is the native record itself. Each replays on every row: one session on every row
+# for all of them, and per case the reserved input, the prefix digest, the turn's chain or the resumed prefix. A
+# record already holds the baseline's 0.2 to 0.9 MB, so these take the record read's own bound. Every other case
+# saves a launch, a screen frame or the operator's reading and keeps MAX_CAPTURE.
+RECORD_CAPTURE = 4 * 1024 * 1024
+RECORD_EVIDENCE = frozenset((
+    'baseline-turn', 'candidate-ready', 'remote-resume', 'mixed-resume', 'wrapped-paste', 'root-turn',
+    'working-queue', 'queue-settlement', 'bash-timed', 'background-stop', 'child', 'manual-compact',
+    'reactive-compact', 'terminal-overload', 'usage-refusal', 'remote-cleanup',
+))
 
 
 def capture_bound(name):
-    """The largest evidence one observation case may save: MAX_CAPTURE for every case but the baseline turn."""
-    return BASELINE_TURN_CAPTURE if name == 'baseline-turn' else MAX_CAPTURE
+    """The largest evidence one observation case may save: the record bound for a record case, else MAX_CAPTURE."""
+    return RECORD_CAPTURE if name in RECORD_EVIDENCE else MAX_CAPTURE
 
 
 @dataclass(frozen=True)

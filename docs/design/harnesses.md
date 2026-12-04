@@ -241,11 +241,13 @@ timed close must belong to that turn. An ambiguous file, changed file or
 prefix, or unreadable, malformed or contradictory evidence holds the step.
 Each read of the record is bounded at 4 MiB, apart from the saved evidence:
 a first turn's record is measured at 0.2 to 0.9 MB, and a record past the
-read bound holds as `baseline record oversized`, never as unreadable. Every
-saved capture keeps its 256 KiB cap except the baseline turn's, which keeps
-the whole joined record within the read's 4 MiB: its checks replay only on
-every row (one reserved input, one session, unique turn rows) and on the
-exact bytes before Enter.
+read bound holds as `baseline record oversized`, never as unreadable. A
+case whose saved evidence is the native record, from the baseline turn to
+the remote cleanup, keeps the whole record within the read's 4 MiB: its
+checks replay only on every row (one session on every row, and per case the
+reserved input, the bytes before Enter, the turn's chain or the resumed
+prefix). A fixed list names those cases. Every other capture, a launch, a
+screen frame or the operator's reading, keeps its 256 KiB cap.
 Only an accepted turn supplies the prefix saved for resume. A missing
 resumed record, a changed path, device/inode or session, and a changed byte
 prefix have separate hold reasons. Complete rows appended to the same
