@@ -461,3 +461,48 @@ def test_an_answer_beside_its_open_request_is_kept(world):
     request_queue.retire(path)
     auto_refresh.retire_answers(world.seat, world.data)
     assert not path.with_suffix('.done').exists()
+
+
+# A successful start's answer after its successor replaces the journal
+
+def successor(world, monkeypatch):
+    """compaction.observe on a proved fresh successor: a new launch and conversation replace the journal."""
+    launched = SimpleNamespace(pane='%2', pid=2, at='launch-2', resume=None, records_before=(), when=T0)
+    monkeypatch.setattr(compaction, 'key_for', lambda launched: dict(pid=launched.pid, at=launched.at))
+    world.seat.launched = lambda: launched
+    world.seat.spec.harness = 'claude'
+    reading = SimpleNamespace(conversation='conversation-2', origin=T0 + timedelta(seconds=1), count=0, extent=0,
+                              digest=None)
+    compaction.observe(world.seat, world.data, world.runtime / 'successor.jsonl', reading, launched)
+    assert world.data['reason'] == 'proved fresh successor' and 'auto' not in world.data, 'the journal was replaced'
+    compaction.save(world.runtime, NAME, world.data)
+    world.data = compaction.load(world.runtime, NAME)  # as the next tick loads it
+
+
+@pytest.mark.parametrize('settled', ['before', 'after'])
+def test_a_successful_starts_answer_is_retired_after_its_successor_replaces_the_journal(world, monkeypatch, settled):
+    step(world)
+    reply(world, 'Handoff: ord-synthetic-handoff')
+    order = answered_act(world, 1, f'{NAME} started fresh on request x.')
+    done = world.runtime / 'requests' / f'{auto_refresh.act_name(world.data, order)}.done'
+    foreign = world.runtime / 'requests' / '070809-refresh-other.done'  # another act's answer: never this one's
+    foreign.write_text('refused: other-seat: synthetic\n')
+    world.reading.uses = [dict(order=order, phase='done' if settled == 'before' else 'starting')]
+    successor(world, monkeypatch)
+    auto_refresh.retire_answers(world.seat, world.data)
+    if settled == 'after':  # the successor was proved before the act saved its outcome
+        assert done.exists(), 'a start under way is not an outcome'
+        world.reading.uses = [dict(order=order, phase='done')]
+        auto_refresh.retire_answers(world.seat, world.data)
+    assert not done.exists() and foreign.exists(), 'its own answer alone'
+    assert not any(done.stem in line for line in answer_listed(world))
+
+
+def test_an_answer_whose_outcome_only_it_keeps_survives_the_successor(world, monkeypatch):
+    step(world)
+    reply(world, 'Handoff: ord-synthetic-handoff')
+    order = answered_act(world, 1, f'refused: {NAME}: its handoff is stale: synthetic')
+    done = world.runtime / 'requests' / f'{auto_refresh.act_name(world.data, order)}.done'
+    successor(world, monkeypatch)
+    auto_refresh.retire_answers(world.seat, world.data)
+    assert done.exists(), 'no use record keeps its outcome: the answer is the only place it is kept'

@@ -177,30 +177,64 @@ def tell(seat, text) -> None:
         handoff_refresh._tell(post.Store(seat.ship.runtime), desks[0], text)
 
 
+SETTLED = ('done', 'refused', 'failed', 'unknown')  # the phases of a use record that keep an act's outcome
+
+
 def retire_answers(seat, data) -> None:
     """Each filed act's answer, once its outcome is kept where a restart reads it again: in the receipt as saved
     (a refusal by the act's checks, which saved no use), or in the act's own use record (a start, a refusal, a failure
     or an unknown outcome). The ship is the act's only client, so it retires the answer through the request queue
     (request_queue.retire_answer), only once the act's own request is no longer open: no 'an answer file remains'
-    line then stands for it. Called after the journal is saved; never raises."""
+    line then stands for it. The acts a proved successor's journal carried (carried) have no receipt any more: each
+    is retired, by the name it was filed under, only once its own use record keeps its outcome. Called after the
+    journal is saved; never raises."""
     from . import handoff_refresh, request_queue
     auto = data.get('auto')
-    if not isinstance(auto, dict) or not isinstance(auto.get('requests'), list):
+    requests = auto['requests'] if isinstance(auto, dict) and isinstance(auto.get('requests'), list) else []
+    acts = data.get('auto_acts') if isinstance(data.get('auto_acts'), list) else []
+    if not requests and not acts:
         return
     try:
         runtime = seat.ship.runtime
         folder = runtime / 'requests'
         kept = {use.get('order'): use.get('phase') for use in handoff_refresh.records(runtime)}
-        for request in auto['requests']:
+        for request in requests:
             name = request.get('act') if isinstance(request, dict) else None
             if not isinstance(name, str) or not name:
                 continue
-            if (request.get('outcome') in (None, 'answered')
-                    and kept.get(request.get('id')) not in ('done', 'refused', 'failed', 'unknown')):
+            if request.get('outcome') in (None, 'answered') and kept.get(request.get('id')) not in SETTLED:
                 continue  # its outcome is in neither: the answer is still the only place it is kept
             request_queue.retire_answer(folder / f'{name}.json')  # kept while the act's own request is open
+        for act in acts:
+            name = act.get('act') if isinstance(act, dict) else None
+            if isinstance(name, str) and name and kept.get(act.get('id')) in SETTLED:
+                request_queue.retire_answer(folder / f'{name}.json')
     except Exception:
         return  # kept, and listed by qd status while it is recent
+
+
+def carried(runtime, data) -> list[dict]:
+    """The filed acts of a journal that a proved fresh successor replaces (compaction.observe), each by its request
+    id and the name it was filed under, so that retire_answers still retires each answer once the act's use record
+    keeps its outcome: the successful start that proved the successor among them. Only those whose request or answer
+    still lies in the queue are carried. Never raises."""
+    auto = data.get('auto')
+    requests = auto['requests'] if isinstance(auto, dict) and isinstance(auto.get('requests'), list) else []
+    earlier = data.get('auto_acts') if isinstance(data.get('auto_acts'), list) else []
+    folder = runtime / 'requests'
+    acts = []
+    for item in [*earlier, *requests]:
+        name = item.get('act') if isinstance(item, dict) else None
+        order = item.get('id') if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name or not isinstance(order, str) or '/' in name:
+            continue
+        try:
+            waiting = any(os.path.lexists(folder / f'{name}{suffix}') for suffix in ('.json', '.claimed', '.done'))
+        except (OSError, ValueError):
+            waiting = True
+        if waiting and dict(id=order, act=name) not in acts:
+            acts.append(dict(id=order, act=name))
+    return acts
 
 
 def act_name(data, order_id) -> str | None:

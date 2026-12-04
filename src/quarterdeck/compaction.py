@@ -397,6 +397,9 @@ def observe(seat, data, record, reading, launched):
         if manual and manual['launch'] == key:
             replacement['manual_attestation'] = manual
         replacement['reason'] = 'proved fresh successor'
+        from . import auto_refresh  # the old receipt's filed acts, whose answers go once their outcome is kept
+        if acts := auto_refresh.carried(seat.ship.runtime, data):
+            replacement['auto_acts'] = acts
         data.clear()
         data.update(replacement)
     elif prior:
