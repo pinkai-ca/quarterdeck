@@ -596,9 +596,10 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
         """Record the refusal; the words that say so when it could not be recorded, or ''."""
         try:
             _save(service.runtime, {**use, 'phase': 'refused', 'state': why})
-            return ''
         except Exception as error:
             return f'Its refusal could not be recorded ({error}), so its record still reads as starting.'
+        use.update(phase='refused', state=why)  # so a notice the use record keeps saves this phase, never 'starting'
+        return ''
 
     def not_started(why, *, earlier=False):
         extra = ' '.join(filter(None, [earlier_steps if earlier else '', settled(why)]))
