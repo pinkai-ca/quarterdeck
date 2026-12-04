@@ -202,6 +202,7 @@ The modules that the framework table does not list, the module of each part amon
 | `presentation.py` | published operational text, independent service liveness, stale age and bounded fallback to current facts; never lifecycle, receipt or usage evidence |
 | `procstat.py` | the states `/proc` gives a process that has exited, each read as ended |
 | `program_holds.py` | timed program holds, which keep a seat's automatic moves on its current program until a set time: their runtime records and their lines |
+| `program_rollout.py` | verified release selection, same-conversation moves and returns, canary evidence, and interrupted transition recovery |
 | `program_use.py` | each program's current activity, and its last use bound to saved launch evidence |
 | `push_reminder.py` | after a push of `main`, seen on the local tracking ref alone, one order twenty quiet minutes later to the seat that `push_reminder` under `[ship]` names, where one is declared, to read the hosted runs of the pushed tips |
 | `raise_ship.py` | a template ship, declared after the person approves its exact proposal |
@@ -210,6 +211,8 @@ The modules that the framework table does not list, the module of each part amon
 | `raise_notice.py` | every raise seen: the order that told the office's desk of a crew qd raise started, kept beside the raise's records; the status line names the raise while that order is open, and the desk's report on it clears it |
 | `receipt_refresh.py` | the service's progress through one closed-record receipt pass per framework revision |
 | `recovery.py` | one native continuation after a proved thinking exhaustion, through the door's journal |
+| `release_discovery.py` | shared publisher polling schedule, daily claims, bounded downloads and release state files |
+| `release_qualification.py` | disposable qualification runs, bounded case evidence and exact eligibility receipts |
 | `relaunch_intent.py` | a relaunch the service makes as one section a stop waits out: its intent written and a line logged before the down, a line after the up, and an intent a killed service left finished once by the next service, or said on the status line |
 | `request_answers.py` | a request's answer file: read whole by its own waiting client, removed only while its name still holds the file that was read, and listed by `qd status` for the last hour without its text |
 | `request_queue.py` | one owner for queued seat requests, their visible waits and their answers |
@@ -279,7 +282,10 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `claude_watch.py` | recorded watch output for attribution and the exact native task artifact for passive status |
 | `closed_record.py` | whether a payload is absent from a closed launch's record |
 | `codex_editor.py` | Codex's measured curly quote wraps in the whole composer, for the door |
+| `opencode_cases.py` | fixed ordinary OpenCode qualification cases and the input limits bound to their contract |
 | `opencode_program.py` | OpenCode 1 launch and version probes using a verified executable or bundle |
+| `opencode_release.py` | OpenCode publisher verification, candidate staging and local-route qualification |
+| `opencode_rollout.py` | OpenCode launch and record continuity checks and native witness requirements |
 | `pi_editor.py` | pi's measured curly punctuation wraps in the whole composer, for the door |
 | `codex_usage.py` | Codex usage windows, from one snapshot dated by its record event |
 | `compactions.py` | a complete snapshot of the current record and its work frontier, for fresh readiness |
@@ -291,6 +297,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `grok_workspace.py` | Grok's native folder trust for the whole repository |
 | `reader_stamp.py` | reader identities derived from files, independent of where Quarterdeck is installed |
 | `reading_scope.py` | one reading's own cache: a program's record that has not changed is read once within that reading, and nothing is kept beyond it |
+| `release_sources.py` | registry of adapters for release discovery, qualification and rollout |
 | `thinking.py`, `opencode_thinking.py`, `pi_thinking.py` | the proved controls that turn a model's thinking off and back on in OpenCode and pi, and the values and checks the controls share |
 
 ### Under `ships/`
