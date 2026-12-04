@@ -150,9 +150,9 @@ class Transaction:
 
     def run(self, argv, doing, **kwargs):
         live = self.ship.runtime / 'venv'
+        backup = self.ship.runtime / 'venv.backup'
         if argv[0] == 'cp':
             self.calls.append(('copy',))
-            backup = self.ship.runtime / 'venv.backup'
             assert argv == ['cp', '-a', '--', str(live), str(backup)]
             assert not backup.exists()
             if self.failure == 'copy':
@@ -162,14 +162,15 @@ class Transaction:
             shutil.copytree(live, backup)
         elif argv[1:3] == ['-m', 'venv']:
             self.calls.append(('environment',))
-            assert Path(argv[-1]) == live
-            inert_copy(live, 'incomplete')
+            assert Path(argv[-1]) == backup
+            inert_copy(backup, 'incomplete')
             if self.failure == 'environment':
                 raise ShipError('synthetic environment failed')
         elif argv[1:3] == ['-m', 'pip']:
             self.calls.append(('install',))
+            assert Path(argv[0]) == backup / 'bin/python'
             assert '--no-index' in argv
-            (live / 'content.txt').write_text('new candidate')
+            (backup / 'content.txt').write_text('new candidate')
             if self.failure == 'install':
                 raise ShipError('synthetic install failed')
         else:

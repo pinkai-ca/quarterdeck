@@ -149,21 +149,24 @@ def test_force_same_commit_reinstalls_and_replaces_only_backup(transaction):
     assert tx.running is True
 
 
-def test_back_swaps_three_names_proves_live_and_needs_no_source(transaction, monkeypatch):
+def test_back_exchanges_contents_proves_live_and_needs_no_source(transaction, monkeypatch):
     tx = transaction
     tx.seed(previous=True)
     moves = []
-    rename = install._rename
+    exchange = install._exchange
 
-    def record(ship, data, source, destination, **kwargs):
-        moves.append((source, destination))
-        return rename(ship, data, source, destination, **kwargs)
+    def record(source, destination):
+        moves.append(destination.name)
+        assert source.parent == destination.parent == tx.ship.runtime / 'venv'
+        exchange(source, destination)
 
-    monkeypatch.setattr(install, '_rename', record)
+    live = copy_state.root_id(tx.ship.runtime / 'venv')
+    monkeypatch.setattr(install, '_exchange', record)
     monkeypatch.setattr(install, 'source_repo', unexpected)
     monkeypatch.setattr(install, 'git', unexpected)
     proofs = install.upgrade(tx.ship, back=True)
-    assert moves == [('venv', 'venv.swap'), ('venv.prev', 'venv'), ('venv.swap', 'venv.prev')]
+    assert moves == ['content.txt', 'share', 'bin']
+    assert copy_state.root_id(tx.ship.runtime / 'venv') == live
     assert tx.named('proof') == [('proof', 'venv', OLDER, 'previous')]
     assert tx.named('archive') == tx.named('install') == tx.named('copy') == []
     assert any(f'returned {OLDER[:7]} at runtime/venv' in line and f'was {OLD[:7]}' in line
@@ -171,6 +174,42 @@ def test_back_swaps_three_names_proves_live_and_needs_no_source(transaction, mon
     assert tx.read()['current']['commit'] == OLDER
     assert tx.read()['previous_copy']['commit'] == OLD
     assert not (tx.ship.runtime / 'venv.swap').exists()
+
+
+@pytest.mark.parametrize('back', [False, True])
+@pytest.mark.parametrize('cut_at', ['before_exchange', 'after_exchange', 'after_proof'])
+def test_interrupted_publication_restores_both_roles_without_moving_live(transaction, monkeypatch, back, cut_at):
+    tx = transaction
+    tx.seed(previous=True)
+    runtime = tx.ship.runtime
+    live = runtime / 'venv'
+    original = snapshot(live)
+    identity = copy_state.root_id(live)
+    exchange, activate = install._exchange, install._activate
+
+    def cut_exchange(source, destination):
+        if destination != live / 'bin' or cut_at == 'after_proof':
+            return exchange(source, destination)
+        if cut_at == 'after_exchange':
+            exchange(source, destination)
+        raise KeyboardInterrupt
+
+    def cut_activation(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(install, '_exchange', cut_exchange)
+        if cut_at == 'after_proof':
+            patch.setattr(install, '_activate', cut_activation)
+        with pytest.raises(KeyboardInterrupt):
+            install.upgrade(tx.ship, back=back)
+    assert tx.read()['pending']['mutable']
+    assert (live / 'bin/qd').is_file() and copy_state.root_id(live) == identity
+    assert install.recover(tx.ship) == ['interrupted copy operation undone; earlier copy restored']
+    assert snapshot(live) == original and copy_state.root_id(live) == identity
+    assert (runtime / 'venv.prev').exists() is not back
+    assert not (runtime / 'venv.backup').exists()
+    assert tx.read()['pending'] is None
 
 
 def test_second_back_returns_to_other_copy_without_rebuilding(transaction):
@@ -300,27 +339,51 @@ def test_backup_becomes_the_previous_copy_only_after_activation_and_a_cut_cleanu
     assert (data['current']['commit'], data['previous_copy']['commit'], data['pending']) == (NEW, OLD, None)
 
 
-def test_a_journal_from_before_the_backup_role_still_recovers_from_its_backup_at_prev(transaction):
-    """An interrupted sync by the earlier code kept its backup at venv.prev and had consumed the older copy."""
+@pytest.mark.parametrize('backup', ['venv.prev', 'venv.backup'])
+def test_a_saved_in_place_journal_recovers_its_backup(transaction, backup):
+    """An interrupted older sync can have used either backup role."""
     tx = transaction
-    tx.seed()
+    keeps_previous = backup == 'venv.backup'
+    tx.seed(previous=keeps_previous)
     runtime = tx.ship.runtime
-    shutil.copytree(runtime / 'venv', runtime / 'venv.prev')  # the earlier code's complete backup
+    shutil.copytree(runtime / 'venv', runtime / backup)
     (runtime / 'venv/content.txt').write_text('new candidate')  # its interrupted install
     data = tx.read()
     data['pending'] = dict(kind='sync', token='a' * 32, phase='installing', target=fact(NEW),
                            old_current=fact(), old_previous=fact(OLDER),
                            old_live_identity=copy_state.root_id(runtime / 'venv'),
-                           old_previous_identity=None, was_running=False, mutable=True,
+                           old_previous_identity=copy_state.root_id(runtime / 'venv.prev') if keeps_previous else None,
+                           was_running=False, mutable=True,
                            backup_started=True, backup_ready=True,
-                           backup_identity=copy_state.root_id(runtime / 'venv.prev'),
+                           backup_identity=copy_state.root_id(runtime / backup),
                            moves=[], rename=None, activated=False, restored=False)
+    if keeps_previous:
+        data['pending']['backup'] = backup
     (runtime / 'installed.json').write_text(json.dumps(data) + '\n')
     assert install.recover(tx.ship)[0] == 'interrupted copy operation undone; earlier copy restored'
     assert (runtime / 'venv/content.txt').read_text() == 'original'
-    assert not (runtime / 'venv.prev').exists()
+    assert (runtime / 'venv.prev').exists() is keeps_previous
     data = tx.read()
-    assert (data['current'], data['previous_copy'], data['pending']) == (fact(), None, None)
+    assert (data['current'], data['previous_copy'], data['pending']) == (
+        fact(), fact(OLDER) if keeps_previous else None, None)
+
+
+@pytest.mark.parametrize('moves', [1, 2, 3])
+def test_a_saved_three_rename_back_journal_still_recovers(transaction, moves):
+    tx = transaction
+    tx.seed(previous=True)
+    live = tx.ship.runtime / 'venv'
+    original = snapshot(live)
+    data = tx.read()
+    install._snapshot_operation(tx.ship, data, 'back', fact(OLDER))
+    install._phase(tx.ship, data, 'swapping', mutable=True)
+    for source, destination in [('venv', 'venv.swap'), ('venv.prev', 'venv'), ('venv.swap', 'venv.prev')][:moves]:
+        install._rename(tx.ship, data, source, destination)
+    assert install.recover(tx.ship) == ['interrupted copy operation undone; earlier copy restored']
+    assert snapshot(live) == original
+    assert not (tx.ship.runtime / 'venv.swap').exists()
+    assert not (tx.ship.runtime / 'venv.prev').exists()
+    assert tx.read()['pending'] is None
 
 
 def test_a_stray_backup_without_a_journal_refuses_before_any_change(transaction):
@@ -331,3 +394,27 @@ def test_a_stray_backup_without_a_journal_refuses_before_any_change(transaction)
     with pytest.raises(ShipError, match='venv.backup exists without a pending operation'):
         install.upgrade(tx.ship)
     assert tx.read() == record
+
+
+@pytest.mark.parametrize('back', [False, True])
+def test_missing_staged_launcher_holds_live_bin_in_place(transaction, monkeypatch, back):
+    tx = transaction
+    tx.seed(previous=True)
+    live = tx.ship.runtime / 'venv'
+    (live / 'bin/qd-fakeharness').write_text('inert fake entry point')
+    (live / 'bin/qd-fakeharness').chmod(0o700)
+    before = snapshot(live)
+    if not back:
+        current = install._rebase_launchers
+
+        def lose_launcher(candidate, live):
+            current(candidate, live)
+            (candidate / 'bin/qd-fakeharness').unlink()
+
+        monkeypatch.setattr(install, '_rebase_launchers', lose_launcher)
+    monkeypatch.setattr(install, '_exchange', unexpected)
+    with pytest.raises(ShipError, match='recovery completed'):
+        install.upgrade(tx.ship, back=back)
+    assert snapshot(live) == before
+    assert (tx.ship.runtime / 'venv.prev').exists()
+    assert tx.read()['pending'] is None

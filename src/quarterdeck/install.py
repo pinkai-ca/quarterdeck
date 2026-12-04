@@ -6,13 +6,17 @@ install lock; a backup is never executed until restored to the canonical live pa
 
 from __future__ import annotations
 
-import io
 import ast
+import base64
 from collections.abc import Callable
 from contextlib import contextmanager
+import csv
+import ctypes
 from dataclasses import dataclass
+import errno
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -53,10 +57,11 @@ PHASE_CAUSES = {
 FAILURE_STEPS = frozenset(PHASE_CAUSES) | {'preparing', 'installing', 'origin', '--version', 'laws', '--help'}
 LOADED_COPY = copy_state.loaded_identity(__file__, sys.prefix)
 STARTING_ROUTE_ENROLLMENT = None
-# The directory roles under runtime/: the live copy, the copy before it, back's swap, and sync's backup of
-# the live copy, which becomes the copy before it only once the new copy is active.
+# The live copy, its previous copy, the older journal's swap, and the forward
+# staging role that receives the displaced live contents at publication.
 ROLES = ('venv', 'venv.prev', 'venv.swap', 'venv.backup')
 BACKUP = 'venv.backup'
+RENAME_EXCHANGE = 2
 
 
 def launch_stamp(path: Path) -> str | None:
@@ -395,6 +400,104 @@ def _rename(ship: Ship, data: dict, source: str, destination: str, *, undo: bool
     _settle_rename(ship, data)
 
 
+def _entry_id(path: Path) -> list[int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return [info.st_dev, info.st_ino]
+
+
+def _exchange(first: Path, second: Path) -> None:
+    """Atomically publish a prepared sibling even when both names hold nonempty directories."""
+    rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, 'atomic directory exchange is unavailable')
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    at_cwd = -100
+    if rename(at_cwd, os.fsencode(first), at_cwd, os.fsencode(second), RENAME_EXCHANGE):
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+def _settle_entry(live: Path, peer: Path, temporary: Path, wanted: list[int] | None,
+                  displaced: list[int] | None) -> None:
+    """Either inode can still be beside its live name after an interruption."""
+    at_live, at_peer, at_temporary = map(_entry_id, (live, peer, temporary))
+    present = sorted(identity for identity in (at_live, at_peer, at_temporary) if identity is not None)
+    if (present != sorted(identity for identity in (wanted, displaced) if identity is not None)
+            or at_live is None and at_peer is not None and at_temporary is not None):
+        raise ShipError('copy publication entry identity mismatch; recovery remains pending')
+    if at_live != wanted:
+        if wanted is None:
+            live.rename(temporary)
+        else:
+            if at_peer == wanted:
+                peer.rename(temporary)
+            if at_live is None:
+                temporary.rename(live)
+            else:
+                _exchange(temporary, live)
+    if os.path.lexists(temporary):
+        temporary.rename(peer)
+
+
+def _settle_publication(ship: Ship, pending: dict, *, restore: bool = False) -> None:
+    live = ship.runtime / 'venv'
+    back = pending['kind'] == 'back'
+    peer = ship.runtime / ('venv.prev' if back else BACKUP)
+    peer_identity = pending['old_previous_identity'] if back else pending['backup_identity']
+    if copy_state.root_id(live) != pending['old_live_identity'] or copy_state.root_id(peer) != peer_identity:
+        raise ShipError('copy publication directory identity mismatch; recovery remains pending')
+    entries = pending['publication']
+    if not isinstance(entries, dict) or any(
+            not name or name in ('.', '..') or '/' in name or '\x00' in name or name.startswith('.qd-install-')
+            or not isinstance(pair, list) or len(pair) != 2
+            or any(identity is not None and (
+                not isinstance(identity, list) or len(identity) != 2
+                or any(type(number) is not int for number in identity)) for identity in pair)
+            for name, pair in entries.items()):
+        raise ShipError('unknown copy publication journal; recovery remains pending')
+    order = list(enumerate(entries.items()))
+    for index, (name, (original, incoming)) in (reversed(order) if restore else order):
+        temporary = live / f'.qd-install-{pending["token"]}-{index}'
+        wanted, displaced = (original, incoming) if restore else (incoming, original)
+        _settle_entry(live / name, peer / name, temporary, wanted, displaced)
+
+
+def _publish(ship: Ship, data: dict, peer: Path) -> None:
+    live = ship.runtime / 'venv'
+    pending = data['pending']
+    _phase(ship, data, 'swapping')
+    _check_launchers(live, peer)
+    # A reader of the older journal format must refuse to recover these moves.
+    if pending['old_live_identity'] is None:
+        _phase(ship, data, 'swapping', mutable=True, backup_ready=None, publication=None)
+        _rename(ship, data, BACKUP, 'venv')
+        return
+    # Keep the live root inode: running seats may already have it mounted. All
+    # executable names (including their interpreter aliases) travel in one bin.
+    names = sorted({path.name for root in (live, peer) for path in root.iterdir()},
+                   key=lambda name: (name == 'bin', name))
+    entries = {name: [_entry_id(live / name), _entry_id(peer / name)] for name in names}
+    if pending['kind'] == 'sync':
+        pending['backup_identity'] = copy_state.root_id(peer)
+    _phase(ship, data, 'swapping', mutable=True, backup_ready=None, publication=entries)
+    _settle_publication(ship, pending)
+
+
+def _check_launchers(live: Path, candidate: Path) -> None:
+    current_bin, staged_bin = live / 'bin', candidate / 'bin'
+    # The canonical commands and any versioned aliases supplied by this environment.
+    names = {'qd', 'python'}
+    names.update(path.name for pattern in ('python3*', 'pip*') for path in staged_bin.glob(pattern))
+    names.update(name for name in ('qd-fakeharness', 'python3', 'pip', 'pip3')
+                 if any(os.path.lexists(folder / name) for folder in (current_bin, staged_bin)))
+    if not all((staged_bin / name).is_file() and os.access(staged_bin / name, os.X_OK) for name in names):
+        raise ShipError('staged copy executable is missing or not executable; live copy left in place')
+
+
 def _failure(data: dict, phase: str, *, cause: str | None = None) -> None:
     # Fixed vocabulary only: no native output, environment, raw exception or state-file text.
     pending = data.get('pending')
@@ -469,7 +572,9 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
             or not isinstance(pending.get('moves'), list)
             or pending.get('backup') not in (None, BACKUP)
             or any(type(pending.get(key)) is not bool for key in
-                   ('was_running', 'mutable', 'backup_started', 'backup_ready', 'activated', 'restored'))):
+                   ('was_running', 'mutable', 'backup_started', 'activated', 'restored'))
+            or (pending.get('backup_ready') is not None if 'publication' in pending
+                else type(pending.get('backup_ready')) is not bool)):
         raise ShipError('unknown copy journal; recovery cannot infer directory roles; inspect qd doctor')
     if pending.get('activated'):
         _cleanup(ship, data)
@@ -484,7 +589,15 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
     if mutable and not pending.get('restored') and servicectl.alive(ship.runtime):
         servicectl.stop(ship.runtime)
     _settle_rename(ship, data)
-    if pending['kind'] == 'back' and mutable:
+    if 'publication' in pending:
+        if not pending['restored']:
+            if pending['old_live_identity'] is None:
+                _remove(ship.runtime / 'venv')  # a failed first install has no earlier live paths
+            else:
+                _settle_publication(ship, pending, restore=True)
+        data['current'] = pending['old_current']
+        data['previous_copy'] = None if pending['kind'] == 'back' else _kept_previous(ship, pending)
+    elif pending['kind'] == 'back' and mutable:
         # Undo progress is itself journaled. Completed inverse moves count durably.
         forward = [m for m in pending['moves'] if not m.get('undo')]
         undone = len([m for m in pending['moves'] if m.get('undo')])
@@ -529,6 +642,8 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
         data['current'] = pending['old_current']
     _phase(ship, data, 'restored', restored=True,
            restored_identity=copy_state.root_id(ship.runtime / 'venv'))
+    if 'publication' in pending and pending['kind'] == 'sync':
+        _remove(ship.runtime / BACKUP)
     proofs = _restart_old(ship, data, bootstrap=bootstrap)
     if pending['kind'] == 'back' and mutable:
         # Keep the candidate until the original has been restored/restarted where possible.
@@ -648,6 +763,46 @@ def _proof(ship: Ship, fact: dict) -> tuple[str, list[str]]:
     if not have_laws:
         warnings.append(resources.NO_LAWS)
     return version, warnings
+
+
+def _rebase_launchers(candidate: Path, live: Path) -> None:
+    """Give staged scripts their final interpreter path, including pip's long-path shell header."""
+    old, new = os.fsencode(candidate), os.fsencode(live)
+    rewritten = {}
+    for script in (candidate / 'bin').iterdir():
+        if script.is_symlink() or not script.is_file():
+            continue
+        activation = script.name in ('activate', 'activate.csh', 'activate.fish', 'Activate.ps1')
+        with script.open('rb') as stream:
+            if activation:
+                header = stream.read()
+            else:
+                header = stream.readline(4096)
+                if header == b'#!/bin/sh\n':
+                    header += stream.readline(4096)
+            if not activation and (not header.startswith(b'#!') or old + b'/' not in header):
+                continue
+            corrected = header.replace(old, new)
+            if corrected == header:
+                continue
+            content = corrected + stream.read()
+        script.write_bytes(content)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b'=').decode()
+        rewritten[script.resolve()] = (f'sha256={digest}', str(len(content)))
+    if not rewritten:
+        return
+    # pip records hashes against paths relative to site-packages, including bin scripts.
+    for record in candidate.glob('lib/python*/site-packages/*.dist-info/RECORD'):
+        with record.open(newline='', encoding='utf-8') as stream:
+            rows = list(csv.reader(stream))
+        changed = False
+        for row in rows:
+            if len(row) == 3 and (update := rewritten.get((record.parent.parent / row[0]).resolve())):
+                row[1:] = update
+                changed = True
+        if changed:
+            with record.open('w', newline='', encoding='utf-8') as stream:
+                csv.writer(stream).writerows(rows)
 
 
 def stage_disposable_copy(origin: Ship, disposable: Ship) -> Path:
@@ -838,7 +993,7 @@ def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
         preflight_route_sync(ship, commit, mode=mode)
     if mode and not guarded:
         raise archive_problem or ShipError('target does not implement provider route enrollment')
-    # Preload controller dependencies before in-place pip can replace their source files.
+    # Preload controller dependencies before the live package changes.
     from .seat import prepare_program_path  # noqa: F401
     with install_lock(ship):
         data = _state(ship.runtime)
@@ -882,38 +1037,38 @@ def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
                     pending['route_cutover_mode'] = mode
             proofs += _stop_and_snapshot(ship, data)
             if back:
-                _phase(ship, data, 'swapping', mutable=True)
-                _rename(ship, data, 'venv', 'venv.swap')
-                _rename(ship, data, 'venv.prev', 'venv')
-                _rename(ship, data, 'venv.swap', 'venv.prev')
+                _publish(ship, data, ship.runtime / 'venv.prev')
                 fact.setdefault('have_laws', (ship.runtime / 'venv/share/quarterdeck/standing-orders/laws.md').is_file())
             else:
-                # The live copy is backed up beside the copy before it, which stays untouched until the new
-                # copy is active: a failure at any phase leaves both copies and their record as they were.
+                # Build in the spare role. After publication it holds the displaced live contents;
+                # the earlier backup stays available until successful activation.
                 _phase(ship, data, 'backing_up', backup_started=True)
                 live, backup = ship.runtime / 'venv', ship.runtime / BACKUP
                 if copy_state.root_id(live) != pending['old_live_identity']:
                     raise ShipError('current directory changed before backup; no live install attempted')
                 if _plain(live):
                     _run(['cp', '-a', '--', str(live), str(backup)], 'copying current environment')
-                    _phase(ship, data, 'backup_ready', backup_ready=True,
-                           backup_identity=copy_state.root_id(backup))
+                for name in ('bin', 'lib', 'share'):
+                    _plain(backup / name)  # pip must build inside the staged environment
                 cause = 'environment could not be made'
-                _phase(ship, data, 'installing', mutable=True)
-                if not (live / 'bin/python').exists():
-                    _run([sys.executable, '-m', 'venv', '--system-site-packages', str(live)], 'making ship environment')
+                _phase(ship, data, 'installing')
+                if not (backup / 'bin/python').exists():
+                    _run([sys.executable, '-m', 'venv', '--system-site-packages', '--prompt', 'venv', str(backup)],
+                         'making ship environment')
                 cause = 'package build failed'
-                _run([str(live / 'bin/python'), '-m', 'pip', 'install', '--quiet', '--no-index', '--no-deps',
+                _run([str(backup / 'bin/python'), '-m', 'pip', 'install', '--quiet', '--no-index', '--no-deps',
                       '--no-build-isolation', str(staging)], 'installing archived commit')
+                _rebase_launchers(backup, live)
                 _phase(ship, data, 'resources')
-                share = live / 'share/quarterdeck'
+                share = backup / 'share/quarterdeck'
                 if resource_files is not None:
                     resources.synchronize(staging, share, resource_files)
                     fact.update(have_laws=True, fallback=False)
                 else:
                     fact.update(have_laws=resources.fallback(staging, share), fallback=True)
-                durable.replace_file(live / copy_state.MARKER,
+                durable.replace_file(backup / copy_state.MARKER,
                                      json.dumps(dict(commit=commit, instance=fact['instance'])) + '\n')
+                _publish(ship, data, backup)
             # A previous copy's last proof does not establish a command in this attempt.
             fact.pop('proof_command', None)
             _phase(ship, data, 'proving')
