@@ -156,10 +156,19 @@ def test_settlement_expiry_keeps_the_drills_earlier_evidence(
         def submit(_pane):
             raise TmuxError(secret)
 
+        save = proof.save
+
+        def save_until_outcome(**fields):
+            if 'submit_raise' in fields:
+                raise OSError('generated outcome write interruption')
+            return save(**fields)
+
         door = SimpleNamespace(submit=submit)
-        with pytest.raises(TmuxError, match=secret):
-            pending._submit_from_box(door, proof, SimpleNamespace(id='%1'), SimpleNamespace(box=secret),
-                                     at=post.now().isoformat(), saw=secret, runtime=runtime)
+        with monkeypatch.context() as patch:
+            patch.setattr(proof, 'save', save_until_outcome)
+            with pytest.raises(OSError, match='generated outcome write interruption'):
+                pending._submit_from_box(door, proof, SimpleNamespace(id='%1'), SimpleNamespace(box=secret),
+                                         at=post.now().isoformat(), saw=secret, runtime=runtime)
         append_log(runtime, 'error', step='looks', seat=worker.name, error=secret, trace=secret)
         append_log(runtime, 'error', step='reconcile', seat=worker.name, message=blocker.id,
                    error=f'ValueError({secret})')
@@ -251,8 +260,10 @@ def test_settlement_expiry_keeps_the_drills_earlier_evidence(
     assert evidence['record']['rows'][0]['message_keys'] == ['role', 'content']
     assert evidence['simulator']['status'] == 'partial' and evidence['simulator']['events']['submitted'] == 'unknown'
     assert [(row['stage'], row['outcome']) for row in evidence['service']['submit_steps']] == [
-        ('reserve', 'started'), ('reserve', 'returned'), ('submit', 'started'), ('submit', 'raised')]
-    raised = evidence['service']['submit_steps'][-1]
+        ('reserve', 'started'), ('reserve', 'returned'), ('submit', 'started'), ('submit', 'raised'),
+        ('publish-outcome', 'started'), ('publish-outcome', 'raised')]
+    raised = evidence['service']['submit_steps'][3]
     assert raised['error_class'] == 'TmuxError' and raised['elapsed_ms'] >= 0
+    assert evidence['service']['submit_steps'][-1]['error_class'] == 'OSError'
     assert [(row['stage'], row['scope'], row['error_class']) for row in evidence['service']['errors']] == [
         ('looks', 'seat', 'unknown'), ('reconcile', 'delivery', 'ValueError')]
