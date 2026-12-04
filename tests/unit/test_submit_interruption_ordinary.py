@@ -185,3 +185,34 @@ def test_drill_can_finish_its_fresh_transition_after_an_interrupted_submit(trans
         'worker · fresh · 1 thread indexed', 'delivered first')
     trial.seat.fresh.assert_called_once_with()
     trial.tmux.keys.assert_called_once()
+
+
+@pytest.mark.parametrize('claim', [
+    {'recovery': {'mode': 'off'}},
+    {'receipt_refresh': {'outcome': 'pending'}},
+    {'paste_clear': {'stage': 'claimed'}},
+    {'screen_queue': True},
+    {'generation': None},
+])
+def test_raised_submit_retains_existing_claim(transport, monkeypatch, claim):
+    trial = transport
+    at = post.now().isoformat()
+    look = dict(at=at, outcome='submitting', saw='generated prior decision')
+    trial.proof.save(phase='submitting', look=look, **claim)
+
+    assert not pending.record_submit_raise(trial.proof, TmuxError('generated diagnostic'), at=at)
+    state = saved(trial)
+    assert state['phase'] == 'submitting'
+    assert state['look'] == look
+    assert state['submit_raise'] == dict(at=at, cause='TmuxError')
+    assert {key: state[key] for key in claim} == claim
+
+    # These claim-specific metadata shapes stand in for the outputs of their own readers.
+    monkeypatch.setattr(pending, '_named', lambda *args: [pending.Proof(trial.proof.path, saved(trial))])
+    trial.calls.clear()
+    for _ in range(2):
+        assert pending.one_look(trial.service, trial.seat) == []
+    assert trial.calls == []
+    assert saved(trial) == state
+    trial.tmux.keys.assert_not_called()
+    trial.service._deliver_claimed.assert_not_called()

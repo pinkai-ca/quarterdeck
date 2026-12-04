@@ -1030,6 +1030,7 @@ def detached(seat: Seat) -> list[str]:
 RETYPED = "retyped by the door's one look"
 RETYPING, NOT_TYPED = "retyping", "retype not typed"
 SUBMIT_RAISED = 'submit raised'
+SUBMIT_CLAIM_HELD = 'submit outcome uncertain; retained claim remains held'
 # The latest results of a delivery the door could not confirm: unfinished, typed and waiting for the record,
 # blind, or queued and not yet read. Every other result is settled, and its journal is never opened by the look.
 UNCONFIRMED = (None, "pending", "typed", "blind", "queued")
@@ -1129,15 +1130,24 @@ def _save_automatic_look(proof, *, look, **fields) -> None:
     _keep_look_outcome(proof, 'automatic_look', look['at'], look['outcome'])
 
 
-def record_submit_raise(proof, error, *, at=None, settling=False, runtime=None):
-    """Publish uncertainty without retaining exception text or leaving an in-flight submit."""
+def _has_submit_claim(data) -> bool:
+    # A generation identifies the separate human-wake reservation.
+    return (any(key in data for key in ('recovery', 'receipt_refresh', 'paste_clear', 'generation'))
+            or bool(data.get('screen_queue')))
+
+
+def record_submit_raise(proof, error, *, at=None, settling=False, runtime=None) -> bool:
+    """Record a fixed cause and return whether ordinary settlement owns the outcome."""
     from . import drill_settlement
 
     at = at or post.now().isoformat()
-    outcome = 'held' if settling else SUBMIT_RAISED
-    drill_settlement.step(runtime, proof, 'publish-outcome', proof.save, phase='pasting',
-                          submit_raise=dict(at=at, cause=drill_settlement.error_class(error)),
-                          look=dict(at=at, outcome=outcome, saw=SUBMIT_RAISED))
+    fields = dict(submit_raise=dict(at=at, cause=drill_settlement.error_class(error)))
+    ordinary = not _has_submit_claim(proof.data)
+    if ordinary:
+        outcome = 'held' if settling else SUBMIT_RAISED
+        fields.update(phase='pasting', look=dict(at=at, outcome=outcome, saw=SUBMIT_RAISED))
+    drill_settlement.step(runtime, proof, 'publish-outcome', proof.save, **fields)
+    return ordinary
 
 
 def _submit_from_box(door, proof, pane, screen, *, at, saw, runtime=None, observation=None):
@@ -1155,12 +1165,12 @@ def _submit_from_box(door, proof, pane, screen, *, at, saw, runtime=None, observ
     try:
         reason = drill_settlement.step(runtime, proof, 'submit', door.submit, pane.id)
     except BaseException as error:
-        record_submit_raise(proof, error, at=at, settling=settling, runtime=runtime)
-        if observation is not None:
+        ordinary = record_submit_raise(proof, error, at=at, settling=settling, runtime=runtime)
+        if observation is not None and ordinary:
             _keep_look_outcome(proof, observation, at, proof.data['look']['outcome'])
         if not isinstance(error, Exception):
             raise
-        return SUBMIT_RAISED
+        return SUBMIT_RAISED if ordinary else SUBMIT_CLAIM_HELD
     if reason:
         drill_settlement.step(runtime, proof, 'publish-outcome', proof.save, phase=previous,
                               look=dict(at=at, outcome="not submitted", saw=saw, reason=reason))
@@ -1187,7 +1197,8 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
         return []  # a human's session takes only its waking line
     known = {a.path.name: a for a in attempts}
     done = []
-    proofs = _named(seat, [a.path.name for a in mine], known)
+    proofs = [proof for proof in _named(seat, [a.path.name for a in mine], known)
+              if not ('submit_raise' in proof.data and _has_submit_claim(proof.data))]
     from .delivery_boundary import held_path
     for proof in proofs:  # a retype a dead service left half done is settled before anything else is looked at
         if held_path(service.runtime, proof.path):
@@ -1366,6 +1377,8 @@ def _submit_claimed(service: Service, seat: Seat) -> str:
                                   observation='explicit_submit'):
         if reason == SUBMIT_RAISED:
             return f'{seat.name}: submit outcome uncertain; the delivery needs a record-first look'
+        if reason == SUBMIT_CLAIM_HELD:
+            return f'{seat.name}: {reason}'
         return f"{seat.name}: not submitted · {reason}"
     delivery = door.confirm(proof.data["payload"])
     proof.finish(delivery.result)

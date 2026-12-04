@@ -96,6 +96,7 @@ def settlement_of(stamp: tuple, reason: str | None) -> str:
 PERSON_ONLY = (
     "login",
     "paste/submit outcome uncertain",
+    "submit outcome uncertain",
     "pending delivery",
     "pending box changed",
     "pending folded box",

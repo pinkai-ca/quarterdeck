@@ -264,6 +264,11 @@ def _advance(service, seat, proof, new=False):
             return
         delivery = current[3].deliver(proof.data['payload'], proof=proof,
                     verify=lambda: _source(seat, proof, 'off') is not None)
+        if 'submit_raise' in proof.data:
+            # Keep the claim in its reserved phase. Only its existing native
+            # receipt proof can authorize restoration without replaying input.
+            _restore(seat, proof)
+            return
         proof.finish(delivery.result)
         attempt = next(a for a in service.attempts.all() if a.path.name == proof.data['attempts'][0])
         service.attempts.close(attempt, delivery.result, delivery.detail)

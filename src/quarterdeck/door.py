@@ -884,10 +884,12 @@ class Door:
         except BaseException as error:
             if proof is None:
                 raise
-            pending.record_submit_raise(proof, error)
+            ordinary = pending.record_submit_raise(proof, error)
             if not isinstance(error, Exception):
                 raise
-            return Delivery('blind', 'submit outcome uncertain; the delivery needs a record-first look')
+            detail = ('submit outcome uncertain; the delivery needs a record-first look'
+                      if ordinary else pending.SUBMIT_CLAIM_HELD)
+            return Delivery('blind', detail)
         if reason:
             return Delivery("blind", f"{reason}; draft not submitted or cleared; needs a human")
         if proof:
