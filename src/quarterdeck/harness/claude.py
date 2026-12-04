@@ -575,10 +575,10 @@ def _remote_input_enqueue(row, session: str) -> datetime | None:
     return None
 
 
-def _remote_input_restated(row, counted: set[str]) -> bool:
+def _remote_input_restated(row, session: str, counted: set[str]) -> bool:
     """A compaction snapshot in _compaction_remote_input's measured form whose every Remote Control input restates
-    one the quiet reader has already counted at its time in this record: no new input."""
-    return ('snapshot' in row and _compaction_remote_input(row)
+    one the quiet reader has already counted at its time in the same session: no new input."""
+    return ('snapshot' in row and row.get('sessionId') == session and _compaction_remote_input(row)
             and all(item['event_id'] in counted for item in row['records']
                     if _data_flow_event(item, ('RemoteControlInput',))))
 
@@ -1081,6 +1081,7 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
         raise ValueError('record has unreadable rows')
     found = []
     session = Path(record).stem
+    version = None  # the versionless data-flow rows inherit the record's last explicit root version
     startup = _RemoteControlStartup(session)
     remote_events = None
     undated_remote = False
@@ -1105,6 +1106,8 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
             found.append(stamp)
             counted.add(phone[1])
             phone = None
+        if linked_root(row, session) and isinstance(row.get('version'), str) and row['version']:
+            version = row['version']
         if startup.take(row):
             continue
         kind = row.get('type')
@@ -1113,12 +1116,13 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
                 # Use the receipt reader's exact same row and task joins on this observation.
                 remote_events = recorded_inputs.__wrapped__(record, snapshot).remote_events
             if line not in remote_events:
-                event = _remote_input_event(row, session)
-                if event is not None:
-                    phone, flow_row = (line, event), row
-                    continue
-                if _remote_input_restated(row, counted):
-                    continue
+                if version == LINKED_VERSION:
+                    event = _remote_input_event(row, session)
+                    if event is not None:
+                        phone, flow_row = (line, event), row
+                        continue
+                    if _remote_input_restated(row, session, counted):
+                        continue
                 if mixed_remote_input(row):
                     raise ValueError(MIXED_REMOTE_INPUT)
                 raise UnknownDataFlow(_unknown_row_label(row))

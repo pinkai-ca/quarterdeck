@@ -18,6 +18,7 @@ from quarterdeck.harness import claude, json_record
 from quarterdeck.harness.claude import ClaudeHarness
 from tests.compaction_shapes import AT, Native
 
+from .test_claude_data_flow_metadata import remote_control_startup
 from .test_person_quiet import desk  # noqa: F401 (fixture)
 
 SESSION = 'synthetic-conversation'
@@ -60,12 +61,13 @@ def dequeue(seconds):
 
 
 def phone(native, seconds, n=1, content='Synthetic phone input'):
-    """The measured order: the event alone in its row, the queued input with its time, its dequeue, the queued
-    turn written as the person's own."""
+    """The measured order from the plain event through the queued turn written as the person's own."""
     native.rows.extend([flow([event(n)]), enqueue(seconds, content), dequeue(seconds)])
     native.serial = max(native.serial, seconds)
-    native.add('user', message=dict(role='user', content=content), promptSource='queued', turnOrigin='human',
-               origin=dict(kind='human'), version=VERSION)
+    turn = native.add('user', message=dict(role='user', content=content), promptSource='queued', turnOrigin='human',
+                      origin=dict(kind='human'), version=VERSION)
+    native.rows.insert(-1, dict(type='file-history-snapshot', messageId=turn['uuid'], snapshot={},
+                               isSnapshotUpdate=False))
     native.rows[-1]['timestamp'] = at(seconds).isoformat()
     native.finish()
 
@@ -76,9 +78,15 @@ def typed(native, seconds, text='Synthetic typed input'):
     native.finish()
 
 
-def record(tmp_path):
-    """A record whose name is its session, as the program writes it, with one typed turn at AT + 1 s."""
+def record(tmp_path, *, remote_only=False):
+    """A record named for its session, starting with a typed turn or only the Remote Control startup."""
     native = Native(tmp_path / f'{SESSION}.jsonl', 'claude', conversation=SESSION)
+    if remote_only:
+        native.rows = remote_control_startup(SESSION)
+        native.rows[-1]['records'][0]['event_id'] = EVENT.format(90)
+        native.previous = native.rows[-2]['uuid']  # the bridge status is the parent of the first prompt
+        return native
+    native.rows[0]['version'] = VERSION
     native.finish()
     return native
 
@@ -96,15 +104,13 @@ def snapshot(*remote):
 
 
 def test_a_remote_input_alone_sets_the_quiet_time_to_its_own_time(tmp_path):
-    native = record(tmp_path)
-    native.rows = []  # nothing typed: the phone's input is the only one
+    native = record(tmp_path, remote_only=True)
     phone(native, 60)
     assert max(read(native)) == at(60)
 
 
 def test_the_event_alone_dates_the_input_whatever_its_text(tmp_path):
-    native = record(tmp_path)
-    native.rows = []
+    native = record(tmp_path, remote_only=True)
     phone(native, 60, content=LINE)  # every row with the text is left out; the event still counts
     assert read(native, (LINE,)) == [at(60)]
 
@@ -143,6 +149,42 @@ def test_a_later_remote_input_after_a_compaction_still_counts(tmp_path):
     native.rows.append(snapshot(event(1)))
     phone(native, 1200, n=2)
     assert max(read(native)) == at(1200)
+
+
+def test_startup_phone_turn_and_compaction_snapshot_count_the_phone_time(tmp_path):
+    native = record(tmp_path, remote_only=True)
+    typed(native, 30)
+    phone(native, 600)
+    before = read(native)
+    native.compact()
+    native.rows[-1]['version'] = VERSION
+    native.rows.append(snapshot(event(1), dict(response_id='msg_Synthetic1')))
+    assert read(native) == before
+    assert max(before) == at(600)
+
+
+@pytest.mark.parametrize('version', ['2.1.330', None])
+def test_a_plain_phone_event_requires_prior_linked_version(tmp_path, version):
+    native = record(tmp_path)
+    del native.rows[0]['version']
+    if version is not None:
+        native.rows[-1]['version'] = version
+    phone(native, 60)  # the measured version on the later queued user row cannot establish provenance retroactively
+    with pytest.raises(ValueError) as raised:
+        read(native)
+    assert str(raised.value) == ROW_WORDS
+
+
+@pytest.mark.parametrize('version, session', [('2.1.330', SESSION), (VERSION, 'other-session')])
+def test_a_restating_snapshot_requires_linked_version_and_own_session(tmp_path, version, session):
+    native = record(tmp_path)
+    phone(native, 60)
+    native.compact()
+    native.rows[-1]['version'] = version
+    native.rows.append(dict(snapshot(event(1)), sessionId=session))
+    with pytest.raises(ValueError) as raised:
+        read(native)
+    assert str(raised.value) == claude.UNKNOWN_ROW + ' [data-flow-records]'
 
 
 def unjoined(native):
@@ -188,7 +230,7 @@ def two_events(native):
     native.rows.extend([flow([event(1), event(2)]), enqueue(60)])
 
 
-def another_version(native):
+def another_data_flow_version(native):
     native.rows.extend([dict(flow([event()]), v=2), enqueue(60)])
 
 
@@ -203,7 +245,7 @@ UNKNOWN = {
     'event-with-another-field': (event_with_more, ROW_WORDS),
     'row-with-another-field': (event_row_with_more, ROW_WORDS),
     'two-events': (two_events, ROW_WORDS),
-    'another-version': (another_version, ROW_WORDS),
+    'another-data-flow-version': (another_data_flow_version, ROW_WORDS),
 }
 
 
