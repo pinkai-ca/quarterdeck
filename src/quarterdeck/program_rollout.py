@@ -200,12 +200,14 @@ def _wave_pin(ship, program, seat, state, *, fresh_route=None):
                 or _binding(declared) != state['pair']['artifacts']['candidate']):
             return declared
         spec, pool = fresh_route
-        if _fresh_route_hold(ship, state, spec, pool) is None:
+        why = _fresh_route_hold(ship, state, spec, pool)
+        if why is None:
             return declared
         try:
             return _declared(ship, program, state['pair']['artifacts']['stable'])
         except MissingDeclaration:
-            raise Held(f'{seat}: the promoted release is unproved on pool {pool.name}; the former release is absent') from None
+            raise Held(f'{seat}: the promoted release is unproved on pool {pool.name}; '
+                       f'the former release is absent ({why})') from None
     _require_pair_declaration(ship, state)
     if fresh_route is not None:
         spec, pool = fresh_route
@@ -483,26 +485,31 @@ def _witness(seat, source, pair, releases, *, returning=None):
         raise Held('adapter could not prove the retained native witness')
 
 
-def _pair(seat, proof, *, returning=None, wave=None):
+def _pair(seat, proof, *, returning=None, wave=None, retired_stable=False):
     if not isinstance(proof, str) or not LABEL.fullmatch(proof):
         raise Held('release pair proof name is invalid')
     program = seat.spec.harness
     data = _read(seat.ship.runtime, program, f'{proof}.json', 'pairs')
     if data is None or data.get('program') != program:
         raise Held('native move and return proof is missing')
+    if retired_stable and (wave is None or (wave.get('closed') or {}).get('outcome') != 'complete'
+                           or data != wave['pair']):
+        raise Held('the retained wave proof changed')
     try:
-        stable = seat.ship.program_pins[program]
-        candidate = seat.ship.program_candidates[program]
         if wave is not None and data == wave['pair']:
-            stable = _declared(seat.ship, program, data['artifacts']['stable'])
+            stable = None if retired_stable else _declared(seat.ship, program, data['artifacts']['stable'])
             candidate = _declared(seat.ship, program, data['artifacts']['candidate'])
+        else:
+            stable = seat.ship.program_pins[program]
+            candidate = seat.ship.program_candidates[program]
         cases = data['cases']
         receipts = data['qualification']
         releases = {side: Release(**receipts[side]['release']) for side in ('stable', 'candidate')}
+        former = data['artifacts']['stable'] if retired_stable else _binding(stable)
     except (KeyError, TypeError, ValueError) as error:
         raise Held('release pair proof is unreadable or its declarations are missing') from error
     if (not _digests(cases, _DIRECTIONS.keys())
-            or data.get('artifacts') != {'stable': _binding(stable), 'candidate': _binding(candidate)}):
+            or data.get('artifacts') != {'stable': former, 'candidate': _binding(candidate)}):
         raise Held('native move and return proof differs from the declared pair')
     a, b = releases['stable'], releases['candidate']
     if (a.program, a.publisher, a.platform, a.route, a.contract) != (b.program, b.publisher, b.platform, b.route, b.contract):
@@ -510,7 +517,12 @@ def _pair(seat, proof, *, returning=None, wave=None):
     source = adapter(program)
     for side, pin in (('stable', stable), ('candidate', candidate)):
         release = releases[side]
-        if release.bundle_digest != pin.sha256 or not source.admitted(seat, pin, release, receipts[side].get('campaign')):
+        if release.bundle_digest != data['artifacts'][side].get('sha256'):
+            raise Held(f'{side} ordinary qualification differs from its release artifact')
+        campaign = receipts[side].get('campaign')
+        receipt = (source.retained_qualification(seat, release, campaign) if pin is None
+                   else source.admitted(seat, pin, release, campaign))
+        if not receipt:
             raise Held(f'{side} ordinary qualification is unproved for this route')
     _witness(seat, source, data, releases, returning=returning)
     return data, stable, candidate, releases
@@ -865,15 +877,14 @@ def _fresh_idle(seat, launch, store, attempts):
 
 def _fresh_route_hold(ship, state, spec, pool):
     """Use the same fixed receipts and exact native route witness as an ordinary move."""
-    if (state.get('closed') or {}).get('outcome') == 'complete':
-        try:
-            _declared(ship, state['program'], state['pair']['artifacts']['stable'])
-        except MissingDeclaration:
-            covered = state.get('fresh_routes', {}).get(spec.name, {}).get(pool.name)
-            return None if covered == _fresh_route_key(pool) else 'the former release is absent and the route is unproved'
     scope = SimpleNamespace(ship=ship, name=spec.name, spec=spec, pool=pool)
     try:
-        pair, _, _, _ = _pair(scope, state['proof'], wave=state)
+        former = state['pair']['artifacts']['stable']
+        retired = ((state.get('closed') or {}).get('outcome') == 'complete'
+                   and ship.artifact(state['program'], former['sha256']) is None)
+        if retired and state.get('fresh_routes', {}).get(spec.name, {}).get(pool.name) != _fresh_route_key(pool):
+            return 'the former release is absent and the route is unproved'
+        pair, _, _, _ = _pair(scope, state['proof'], wave=state, retired_stable=retired)
         if pair != state['pair']:
             raise Held('the retained wave proof changed')
     except (OSError, ValueError, KeyError, TypeError, shipmod.ShipError) as error:

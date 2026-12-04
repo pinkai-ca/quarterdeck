@@ -184,6 +184,9 @@ Hands and seats with a retained screening record start fresh. They take
 the candidate at their next eligible fresh start after the canary only when
 their pool is covered by the pair's fixed qualification and native witness.
 An uncovered route stays on the former release and prevents closure.
+After the former artifact is removed, a route recorded at closure still
+requires the saved pair, fixed qualification and native witness to pass
+current checks. The promoted artifact must still verify.
 Readiness accepts a proved candidate launch or an idle old launch whose
 next start will use the candidate. An old hand finishes its current order
 and receives the next order in a fresh candidate context. Detailed status

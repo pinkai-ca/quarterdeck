@@ -18,6 +18,11 @@ def admitted(seat, pin, release, campaign):
     return opencode_release.admitted(view, release, campaign)
 
 
+def retained_qualification(seat, release, campaign):
+    view = replace(seat.ship, pools={seat.pool.name: seat.pool})
+    return opencode_release.retained_qualification(view, release, campaign)
+
+
 def required_positive_cases(route):
     if route == opencode_release.ROUTE:
         return ('queued-input', 'limit', 'refusal')

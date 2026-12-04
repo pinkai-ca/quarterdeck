@@ -264,8 +264,8 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
             return state.result
 
 
-def admitted(ship, release, campaign):
-    """Return only exact receipts from the currently registered fixed case driver."""
+def retained_receipt(ship, release, campaign):
+    """Read the exact saved qualification against the current fixed case driver."""
     from .harness.release_sources import qualification_suite
 
     suite = qualification_suite(release.program)
@@ -293,7 +293,18 @@ def admitted(ship, release, campaign):
                     or not isinstance(evidence['sha256'], str) or not SHA256.fullmatch(evidence['sha256'])
                     or type(evidence['bytes']) is not int or not 0 <= evidence['bytes'] <= SAVED_EVIDENCE_BYTES):
                 return None
-        _check_pin(ship, release)
     except (OSError, ValueError, TypeError, KeyError, ShipError):
         return None
     return {'release': state.release, 'cases': state.cases}
+
+
+def admitted(ship, release, campaign):
+    """Require a currently verified artifact as well as its qualification receipt."""
+    receipt = retained_receipt(ship, release, campaign)
+    if receipt is None:
+        return None
+    try:
+        _check_pin(ship, release)
+    except (OSError, ValueError, TypeError, KeyError, ShipError):
+        return None
+    return receipt

@@ -1744,6 +1744,7 @@ def test_closed_fresh_route_proof_keeps_its_scope_after_the_old_pin_is_removed(w
     world.request('person', canary=False)
     promote_candidate(world)
     update_declaration(world, world.ship.file.read_text().split('[programs.opencode.candidate]')[0])
+    world.pins['stable'].path.unlink()
     assert hand._adapter_for(hand.spec).program_pin == world.pins['candidate']
     # The same address with a key added changes the route that was approved.
     hand.pool = seats.replace(hand.pool, api_key='generated-route-label')
@@ -1751,6 +1752,50 @@ def test_closed_fresh_route_proof_keeps_its_scope_after_the_old_pin_is_removed(w
     with pytest.raises(rollout.Held, match='promoted release is unproved on pool local'):
         hand._adapter_for(hand.spec)
     assert any(line.startswith('other: ') and 'pool local' in line and 'former release is absent' in line
+               for line in detailed_release_reasons(world))
+
+
+@pytest.mark.parametrize(('defect', 'reason'), [
+    ('fixed contract', 'stable ordinary qualification is unproved'),
+    ('fixed receipt', 'stable ordinary qualification is unproved'),
+    ('native contract', 'retained native evidence differs'),
+    ('native verdict', 'adapter could not prove the retained native witness'),
+    ('native receipt', 'retained release record changed or its digest differs'),
+    ('pair proof', 'the retained wave proof changed'),
+])
+def test_first_fresh_start_rechecks_retained_route_proofs_after_retirement(world, monkeypatch, defect, reason):
+    hand = make_hand(world)
+    complete_canary(world)
+    world.request('person', canary=False)
+    state = promote_candidate(world)
+    update_declaration(world, world.ship.file.read_text().split('[programs.opencode.candidate]')[0])
+    assert state['fresh_routes'][hand.name][hand.pool.name] == rollout._fresh_route_key(hand.pool)
+    world.pins['stable'].path.unlink()
+    assert hand._adapter_for(hand.spec).program_pin == world.pins['candidate']
+    if defect == 'fixed contract':
+        from quarterdeck.harness import opencode_cases
+
+        monkeypatch.setattr(opencode_cases, 'contract', lambda: '0' * 64)
+    elif defect == 'fixed receipt':
+        release = Release(**state['pair']['qualification']['stable']['release'])
+        with _campaign(world.ship.runtime, release, 'stable', fixed=True) as folder:
+            (folder.path / 'state.json').unlink()
+    elif defect == 'native contract':
+        monkeypatch.setattr(opencode_rollout, 'witness_contract', lambda: '0' * 64)
+    elif defect == 'native verdict':
+        monkeypatch.setattr(opencode_rollout, 'verify_native_witness', lambda *a, **kw: False)
+    elif defect == 'native receipt':
+        receipt = world.witness / 'receipt.json'
+        write_proof(receipt, {**json.loads(receipt.read_text()), 'result': 'incomplete'})
+    else:
+        write_proof(world.proof, {**state['pair'], 'witness': {'id': 'different', 'receipt': '0' * 64}})
+
+    monkeypatch.setattr(hand, 'migrate', lambda: None, raising=False)
+    launch, events = hand.launched(), list(world.events)
+    with pytest.raises(rollout.Held, match=reason):
+        seats.Seat._start(hand, False, observation=None, target=None)
+    assert hand.launched() == launch and world.events == events
+    assert any(line.startswith('other: ') and 'pool local' in line and reason in line
                for line in detailed_release_reasons(world))
 
 

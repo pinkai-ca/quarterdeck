@@ -407,8 +407,16 @@ def qualify(origin, scratch, release, campaign, measure, *, prepare=None, **opti
 
 
 def admitted(ship, release, campaign):
+    return _qualification(ship, release, campaign, qualification.admitted)
+
+
+def retained_qualification(ship, release, campaign):
+    return _qualification(ship, release, campaign, qualification.retained_receipt)
+
+
+def _qualification(ship, release, campaign, read):
     try:
         _local_contract(ship, release)
     except qualification.Held:
         return None
-    return qualification.admitted(ship, release, campaign)
+    return read(ship, release, campaign)
