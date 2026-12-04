@@ -6,11 +6,10 @@ from pathlib import Path, PurePosixPath
 import re
 
 from . import gitops
-from .layout import RESULTS, Refused, Root, read_json, run_name
+from .layout import RESULTS, Refused, Root, git_environment, read_json, run_name
 
 
-def read_receipt(run: str) -> dict:
-    project = gitops.resolve(Path.cwd()).project
+def read_receipt(project: Path, run: str) -> dict:
     root = Root(project, create=False)
     where = root.path / RESULTS / run / 'result.json'
     try:
@@ -69,6 +68,28 @@ def recorded_selectors(result: dict) -> tuple[set[PurePosixPath], set[PurePosixP
     return full, nodes
 
 
+def tested_files(project: Path, head: str, paths: list[PurePosixPath]) -> set[PurePosixPath]:
+    env = git_environment() | {'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': ''}
+    config = ('--no-replace-objects',)
+    commit = gitops.git(project, 'rev-parse', '--verify', '-q', f'{head}^{{commit}}',
+                        check=False, env=env, config=config).strip()
+    if commit != head:
+        raise Refused('the exact tested commit is unavailable in this repository')
+
+    tree = gitops.git(project, 'cat-file', '-t', f'{head}^{{tree}}',
+                      check=False, env=env, config=config).strip()
+    if tree != 'tree':
+        raise Refused('the tested commit\'s tree is unavailable in this repository')
+
+    files = set()
+    for path in dict.fromkeys(paths):
+        kind = gitops.git(project, 'cat-file', '-t', f'{head}:{path}',
+                          check=False, env=env, config=config).strip()
+        if kind == 'blob':
+            files.add(path)
+    return files
+
+
 def check(run: str, files: list[str]) -> int:
     run = run_name(run)
     paths = []
@@ -79,7 +100,8 @@ def check(run: str, files: list[str]) -> int:
         paths.append(path)
 
     try:
-        result = read_receipt(run)
+        project = gitops.resolve(Path.cwd()).project
+        result = read_receipt(project, run)
     except OSError as error:
         raise Refused(f'run {run}: cannot read the saved result ({error.strerror})') from None
     target = result.get('target')
@@ -88,17 +110,20 @@ def check(run: str, files: list[str]) -> int:
         raise Refused(f'run {run}: the receipt has no exact target commit')
     try:
         full, nodes = recorded_selectors(result)
+        existing = tested_files(project, head, paths)
     except Refused as error:
         raise Refused(f'run {run}, target {head}: {error}') from None
 
-    missing, partial = [], []
+    absent, missing, partial = [], [], []
     for name, path in zip(files, paths):
-        if path in full or any(parent in full for parent in path.parents):
-            continue
-        (partial if path in nodes else missing).append(name)
+        if path not in existing:
+            absent.append(name)
+        elif path not in full and not any(parent in full for parent in path.parents):
+            (partial if path in nodes else missing).append(name)
     print(f'Run {run}\nTarget commit {head}\nSelector coverage only. See the run report for execution and outcome.')
-    for heading, names in (('Missing files', missing), ('Node-only files', partial)):
+    for heading, names in (('Missing files', missing), ('Node-only files', partial),
+                           ('Not in the tested commit', absent)):
         print(f'{heading} ({len(names)})')
         for name in names:
             print(f'  {name!r}')
-    return 1 if missing or partial else 0
+    return 1 if missing or partial or absent else 0

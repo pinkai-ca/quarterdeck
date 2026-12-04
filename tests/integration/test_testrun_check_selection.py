@@ -32,20 +32,27 @@ def test_named_selection_reports_partial_and_missing_and_full_selection_can_fail
     run = generated_run(project, worktree, './tests/test_whole.py', 'tests/test_whole.py::test_ok',
                         'tests/test_node.py::test_ok', 'tests/sub', expected=1)
     assert result(project, run)['outcome']['status'] == 'failed'
+    (directory / 'test_added.py').write_text(PASS)
     assert commit(worktree, 'advance the checking worktree') != head
 
     root = project / '.testruns'
     before = {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in root.rglob('*')}
-    full = tool('check-selection', run.name, 'tests/test_whole.py', 'tests/sub/test_inside.py', cwd=worktree)
+    full = tool('check-selection', run.name, 'tests/test_whole.py', './tests//sub/test_inside.py', cwd=worktree)
     assert full.returncode == 0, full.stdout + full.stderr
     assert full.stdout.splitlines() == [f'Run {run.name}', f'Target commit {head}',
                                         'Selector coverage only. See the run report for execution and outcome.',
-                                        'Missing files (0)', 'Node-only files (0)']
+                                        'Missing files (0)', 'Node-only files (0)',
+                                        'Not in the tested commit (0)']
+    late = tool('check-selection', run.name, 'tests/sub/test_added.py', cwd=worktree)
+    assert late.returncode == 1, late.stdout + late.stderr
+    assert late.stdout.splitlines()[3:] == ['Missing files (0)', 'Node-only files (0)',
+                                            'Not in the tested commit (1)', "  'tests/sub/test_added.py'"]
     mixed = tool('check-selection', run.name, 'tests/test_whole.py', 'tests/test_node.py',
-                 'tests/sub/test_inside.py', 'tests/sub_extra/test_inside.py', cwd=worktree)
+                 'tests/sub/test_inside.py', 'tests/sub_extra/test_inside.py', 'tests/sub', cwd=worktree)
     assert mixed.returncode == 1, mixed.stdout + mixed.stderr
     assert mixed.stdout.splitlines()[3:] == ['Missing files (1)', "  'tests/sub_extra/test_inside.py'",
-                                             'Node-only files (1)', "  'tests/test_node.py'"]
+                                             'Node-only files (1)', "  'tests/test_node.py'",
+                                             'Not in the tested commit (1)', "  'tests/sub'"]
     assert {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in root.rglob('*')} == before
     assert git(worktree, 'status', '--porcelain', '--ignored') == ''
 
@@ -63,18 +70,26 @@ def test_fast_checks_the_directories_actually_recorded(tmp_path, flag):
     done = tool('check-selection', run.name, 'tests/unit/test_inside.py', 'tests/contract/test_example.py',
                 'tests/test_base.py', cwd=project)
     assert done.returncode == 1, done.stdout + done.stderr
-    assert done.stdout.splitlines()[3:] == ['Missing files (2)', "  'tests/contract/test_example.py'",
-                                            "  'tests/test_base.py'", 'Node-only files (0)']
+    assert done.stdout.splitlines()[3:] == ['Missing files (1)', "  'tests/test_base.py'", 'Node-only files (0)',
+                                            'Not in the tested commit (1)', "  'tests/contract/test_example.py'"]
 
 
 def test_explicit_whole_covers_tests_but_implicit_discovery_leaves_coverage_unknown(tmp_path):
     project, worktree = make(tmp_path, {})
+    other = worktree / 'tests_other'
+    other.mkdir()
+    (other / 'test_base.py').write_text(PASS)
+    commit(worktree, 'keep an existing test outside the whole selector')
     whole = generated_run(project, worktree, '--whole')
     done = tool('check-selection', whole.name, 'tests/test_base.py', cwd=project)
     assert done.returncode == 0, done.stdout + done.stderr
     done = tool('check-selection', whole.name, 'tests_other/test_base.py', cwd=project)
     assert done.returncode == 1, done.stdout + done.stderr
     assert 'Missing files (1)' in done.stdout
+    done = tool('check-selection', whole.name, 'tests/test_baes.py', cwd=project)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert done.stdout.splitlines()[3:] == ['Missing files (0)', 'Node-only files (0)',
+                                            'Not in the tested commit (1)', "  'tests/test_baes.py'"]
 
     default = generated_run(project, worktree)
     saved = result(project, default)
@@ -83,6 +98,20 @@ def test_explicit_whole_covers_tests_but_implicit_discovery_leaves_coverage_unkn
     assert done.returncode == 2 and done.stdout == ''
     assert default.name in done.stderr and saved['target']['head'] in done.stderr
     assert 'default pytest discovery with no explicit file or directory selectors' in done.stderr
+
+
+def test_unavailable_target_refuses_without_classifying_files(tmp_path):
+    project, worktree = make(tmp_path, {})
+    run = generated_run(project, worktree, '--whole')
+    saved = result(project, run)
+    head = '1' * len(saved['target']['head'])
+    saved['target']['head'] = head
+    (run / 'result.json').write_text(json.dumps(saved))
+
+    done = tool('check-selection', run.name, 'tests/test_base.py', cwd=project)
+    assert done.returncode == 2 and done.stdout == ''
+    assert run.name in done.stderr and head in done.stderr
+    assert 'the exact tested commit is unavailable in this repository' in done.stderr
 
 
 def test_unusable_receipts_refuse_with_the_reason(tmp_path):

@@ -41,8 +41,8 @@ def parser() -> argparse.ArgumentParser:
                    help='run the target\'s code inside bubblewrap, built by this copy of the tool: for a change '
                         'from outside the crew')
     p = verbs.add_parser('check-selection', help='compare test files with one saved run\'s selectors',
-                        description='Check selector coverage for files you supply. See the run report for execution '
-                                    'and outcome. Exit 0 for full selection, 1 for missing or partial files, '
+                        description='Check selector coverage for files in the tested commit. See the run report for '
+                                    'execution and outcome. Exit 0 for full selection, 1 for absent, missing or partial files, '
                                     'and 2 for unusable input.',
                         epilog='Example: python3 -I tests/testrun.py check-selection 20261101-120000-abcd '
                                'tests/unit/test_repository.py')
