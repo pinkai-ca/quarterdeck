@@ -318,6 +318,7 @@ def test_received_is_said_once_only_when_the_successors_record_holds_the_handoff
     monkeypatch.setattr(handoff_refresh, 'records', lambda runtime: [use])
     monkeypatch.setattr(handoff_refresh, '_save', lambda runtime, data: saved.append(dict(data)))
     monkeypatch.setattr(handoff_refresh, '_tell', lambda store, desk, text: told.append((desk, text)))
+    monkeypatch.setattr(post, 'now', lambda: T0 + timedelta(minutes=1))  # confirmed a minute after its start
     launched = SimpleNamespace(at=(T0 + timedelta(seconds=5)).isoformat())
     seat = SimpleNamespace(name=NAME, ship=SimpleNamespace(runtime=runtime, seats=dict(
         desk=SimpleNamespace(role='desk'), office_larch=SimpleNamespace(role='media'))),
@@ -327,8 +328,10 @@ def test_received_is_said_once_only_when_the_successors_record_holds_the_handoff
     assert saved == [] and told == [], 'not yet confirmed'
     record.write_text('{"synthetic": "the opening carries ord-synthetic-handoff"}\n')
     auto_refresh.confirm(seat)
-    assert saved[-1]['confirmed'] is True and saved[-1]['notices'][-1] == handoff_refresh.started_received(NAME)
-    assert told == [('desk', f'{handoff_refresh.started_received(NAME)} (request ord-synthetic)')]
+    line = handoff_refresh.started_received(NAME, T0)
+    assert line == f'{NAME} started fresh (its fresh start began at {handoff_refresh.shown(T0)}) and received its handoff.', 'timely: no label'
+    assert saved[-1]['confirmed'] is True and saved[-1]['notices'][-1] == line
+    assert told == [('desk', f'{line} (request ord-synthetic)')]
     use['confirmed'] = True
     auto_refresh.confirm(seat)
     assert len(told) == 1, 'once'

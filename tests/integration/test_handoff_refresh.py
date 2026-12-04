@@ -105,7 +105,7 @@ def test_a_counting_handoff_starts_the_seat_fresh_once_with_that_handoff(ship, t
         assert 'starts fresh now' in carried and 'not yet confirmed' in carried
     else:
         assert any('starts fresh now' in body and case.handoff.id in body and 'may be lost' in body for body in desk)
-        assert any('started fresh; its handoff is not yet confirmed' in body for body in desk)
+        assert any('started fresh (its fresh start began at ' in body and '; its handoff is not yet confirmed' in body for body in desk)
     assert all('synthetic handoff' not in body for body in desk), 'no handoff content in a notice'
     assert 'refused' in case.act() and len(case.uses()) == 1, 'one use: the same request never starts it again'
 
@@ -523,7 +523,8 @@ def test_a_failure_whose_result_cannot_be_saved_is_unknown(ship, tmux, monkeypat
     said = case.act()
     assert said.startswith('unknown: worker-1: ') and 'its result is unknown' in said
     assert case.uses()[0]['phase'] == 'starting', 'kept unsettled'
-    assert any("fresh start is unknown; check its state" in m.body for m in case.store.all() if m.to == 'desk')
+    assert any("The outcome of worker-1's fresh start, begun at " in m.body and 'is unknown; check its state' in m.body
+               for m in case.store.all() if m.to == 'desk')
 
 
 def test_an_error_that_leaves_the_old_launch_running_ended_nothing(ship, tmux, monkeypatch):
@@ -595,8 +596,8 @@ def test_each_reason_goes_from_the_cli_to_the_start_as_given(ship, tmux, monkeyp
     assert case.uses()[0]['why'] == why
     notices = [m.body for m in post.Store(ship.runtime).all() if m.to == 'desk' and m.sender == post.SHIP]
     # The one 'before' line names the asker alone (the approved short form); the reason given stands in the after line.
-    assert any(body.startswith('worker-1 starts fresh now, on request ') for body in notices), notices
-    assert any(words in body and 'started fresh;' in body for body in notices), notices
+    assert any(body.startswith('worker-1 starts fresh now, at ') and ', on request ' in body for body in notices), notices
+    assert any(words in body and 'started fresh (its fresh start began at ' in body and '; its handoff' in body for body in notices), notices
     assert any(words in body and 'started fresh' in body for body in notices), notices
     assert any(words in line and 'starting fresh' in line for line in lines), lines
     for text in [*notices, *lines, capsys.readouterr().out]:

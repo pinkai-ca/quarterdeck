@@ -61,6 +61,7 @@ SETTLED = ('delivered', 'watch', 'launch', 'withheld', 'queued')
 PHASES = ('starting', 'failed', 'refused', 'done')
 UNSETTLED_AFTER = timedelta(minutes=10)  # longer than any stop and start: the act is over
 OWN_NOTICE_SHOWN = timedelta(minutes=30)  # how long the status line shows the desk's own start's latest line
+LATE_AFTER = timedelta(minutes=10)  # a notice sent more than this after the start it reports says it is late
 
 
 def folder(runtime):
@@ -429,20 +430,55 @@ def check(service, seat, order_id, store, *, own=None):
     return handoff, None
 
 
-def before_line(name, handoff_id, *, order_id=None, count=None) -> str:
+def start_of(use) -> datetime | None:
+    """When a refresh's fresh start began: its use record's 'at', saved before its first notice and before the stop.
+    None where it is missing, unreadable or names no offset: then no notice claims a time for it."""
+    try:
+        at = datetime.fromisoformat(use['at'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return at if at.utcoffset() is not None else None
+
+
+def shown(at: datetime) -> str:
+    """A moment in the operator's local time, as the ship shows times elsewhere (MM-DD HH:MM)."""
+    return at.astimezone().strftime('%m-%d %H:%M')
+
+
+def _at(start) -> str:
+    return f'at {shown(start)}' if start is not None else 'at a time that cannot be read'
+
+
+def _began(start) -> str:
+    """When the act began, said as that: the use record's time precedes the successor's own launch by the act's
+    checks, the stop and the start (seconds, at most about two minutes), so it is never said to be the new
+    conversation's start."""
+    return f'its fresh start began {_at(start)}'
+
+
+def _late(start, sent) -> str:
+    """' This notice is late: sent at T.' for a notice sent more than LATE_AFTER after the start it reports, else ''.
+    Where either time is unknown nothing is claimed either way."""
+    if start is None or sent is None or sent - start <= LATE_AFTER:
+        return ''
+    return f' This notice is late: sent at {shown(sent)}.'
+
+
+def before_line(name, handoff_id, *, at, order_id=None, count=None) -> str:
     """The one notice before any refresh, whoever asked: only the asker differs (the ship after N compactions, or a
-    request)."""
+    request). AT is the start it reports, the use record's own time."""
     asker = f'after {compactions(count)}' if count is not None else f'on request {order_id}'
-    return (f'{name} starts fresh now, {asker}, on its handoff {handoff_id}. {LOSS_LINE} '
+    return (f'{name} starts fresh now, {_at(at)}, {asker}, on its handoff {handoff_id}. {LOSS_LINE} '
             'The old conversation stays in its record.')
 
 
-def started_unconfirmed(name) -> str:
-    return f'{name} started fresh; its handoff is not yet confirmed in its new conversation.'
+def started_unconfirmed(name, at, sent=None) -> str:
+    return (f'{name} started fresh ({_began(at)}); its handoff is not yet confirmed in its new conversation.'
+            + _late(at, sent))
 
 
-def started_received(name) -> str:
-    return f'{name} started fresh and received its handoff.'
+def started_received(name, at, sent=None) -> str:
+    return f'{name} started fresh ({_began(at)}) and received its handoff.' + _late(at, sent)
 
 
 def stayed_line(name, why, *, automatic=False, final=False) -> str:
@@ -457,12 +493,15 @@ def stayed_line(name, why, *, automatic=False, final=False) -> str:
     return f'{name} stayed on its current conversation: {why}. {nxt}'
 
 
-def failed_line(name, state) -> str:
-    return f"{name}'s fresh start failed: {state} It is not tried again by itself."
+def failed_line(name, state, at, sent=None) -> str:
+    return (f"{name}'s fresh start, begun {_at(at)}, failed: {state} It is not tried again by itself."
+            + _late(at, sent))
 
 
-def unknown_line(name) -> str:
-    return f"The outcome of {name}'s fresh start is unknown; check its state before it is started again."
+def unknown_line(name, at, sent=None) -> str:
+    return (f"The outcome of {name}'s fresh start, begun {_at(at)}, is unknown; check its state before it is started "
+            "again."
+            + _late(at, sent))
 
 
 def started_line(name, order_id) -> str:
@@ -577,9 +616,10 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
         return f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended'
     try:
         launch = compaction.key_for(seat.launched())
+        start = post.now()  # the start every notice of this refresh reports
         use = dict(version=1, seat=name, order=order_id, handoff=handoff.id, phase='starting',
-                   at=post.now().isoformat(), launch=launch, why=reason, count=count,
-                   notices=[before_line(name, handoff.id, order_id=order_id, count=count)])
+                   at=start.isoformat(), launch=launch, why=reason, count=count,
+                   notices=[before_line(name, handoff.id, at=start, order_id=order_id, count=count)])
         _save(service.runtime, use)  # one use, saved before the notice and the stop
     except Exception as error:
         return (f'refused: {name}: not started fresh on request {order_id}: the record of this fresh start could not '
@@ -632,7 +672,7 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
         return not_started(why)
     seat.bound_handoff = handoff.id
     if own:  # the fresh desk finds both lines in its opening; the second is true wherever that opening is read
-        seat.staged_notices = (use['notices'][0], started_unconfirmed(name))
+        seat.staged_notices = (use['notices'][0], started_unconfirmed(name, start))
     try:
         if held := _disarm_unless_held(seat):  # every check has passed: a prepared compaction no longer starts it
             return not_started(f'it is held: {held}')
@@ -657,24 +697,25 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
             use.update(phase='failed', state=state)  # so a notice the use record keeps saves this phase, never 'starting'
         except Exception:
             with post.shared_limit(POST_LIMIT):
-                tell(f'{unknown_line(name)} (request {order_id}, {words})')
+                tell(f'{unknown_line(name, start, post.now())} (request {order_id}, {words})')
             return (f'unknown: {name}: its fresh start on request {order_id} failed after it began ({error}), and '
                     f'that could not be saved, so its result is unknown. {state}')
         with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
-            tell(f'{failed_line(name, f"{error}. {state}")} (request {order_id}, {words})')
+            tell(f'{failed_line(name, f"{error}. {state}", start, post.now())} (request {order_id}, {words})')
         return f'failed: {name}: its fresh start on request {order_id} failed after it began: {error}. {state}'
     finally:
         seat.bound_handoff = None
         seat.staged_notices = ()
     first = (proof or '').splitlines()[0] if (proof or '').strip() else 'the start gave no proof line'
-    use['notices'] = [*use['notices'], started_unconfirmed(name)]
+    after = started_unconfirmed(name, start, post.now())
+    use['notices'] = [*use['notices'], after]
     try:
         _save(service.runtime, {**use, 'phase': 'done'})
     except Exception:
         pass  # a later launch, now up, settles the use by the records
     if not own:
         with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
-            _tell(store, desk, f'{started_unconfirmed(name)} (request {order_id}, {words}) {first}')
+            _tell(store, desk, f'{after} (request {order_id}, {words}) {first}')
     return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip()
 
 

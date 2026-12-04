@@ -2,7 +2,7 @@
 and nowhere else. The real act on the fake program, on a private tmux server; no service process is started."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -219,11 +219,18 @@ def test_the_notices_of_a_start_say_what_may_be_lost_and_where_the_old_conversat
     monkeypatch.setattr(seatmod.Seat, '_fresh', lambda self: '')  # a start that gives no proof line
     case.act()
     before, after = desk_notices(case)[-2:]
-    assert before == (f'worker-1 starts fresh now, on request {case.order.id}, on its handoff {case.handoff.id}. '
-                      'Input waiting in its window, a draft in its box and its unfinished background work may be '
-                      'lost. The old conversation stays in its record.')
-    assert after == (f'worker-1 started fresh; its handoff is not yet confirmed in its new conversation. '
+    at = started_at(case)
+    assert before == (f'worker-1 starts fresh now, at {at}, on request {case.order.id}, on its handoff '
+                      f'{case.handoff.id}. Input waiting in its window, a draft in its box and its unfinished '
+                      'background work may be lost. The old conversation stays in its record.')
+    assert after == (f'worker-1 started fresh (its fresh start began at {at}); its handoff is not yet confirmed in its new conversation. '
                      f'(request {case.order.id}, {GIVEN}) the start gave no proof line')
+
+
+def started_at(case):
+    """The start every notice of the case's refresh reports, as the notices show it: its use record's own time."""
+    [use] = case.uses()
+    return handoff_refresh.shown(datetime.fromisoformat(use['at']))
 
 
 def failed_after_the_stop(case, monkeypatch, *, pinned):
@@ -245,8 +252,8 @@ def test_the_down_state_is_said_only_where_the_records_prove_it(ship, tmux, monk
     state = f'{DOWN} Its handoff is still open.' if pinned else UNKNOWN
     assert said == (f'failed: worker-1: its fresh start on request {case.order.id} failed after it began: synthetic. '
                     f'{state}')
-    assert desk_notices(case)[-1] == (f"worker-1's fresh start failed: synthetic. {state} It is not tried again by "
-                                      f'itself. (request {case.order.id}, {GIVEN})')
+    assert desk_notices(case)[-1] == (f"worker-1's fresh start, begun at {started_at(case)}, failed: synthetic. "
+                                      f'{state} It is not tried again by itself. (request {case.order.id}, {GIVEN})')
     lines = handoff_refresh.status(ship, case_seat(ship, tmux))
     assert f'worker-1 fresh start on request {case.order.id} ({GIVEN}) failed: {state}' in lines
 
@@ -337,7 +344,8 @@ def test_the_ships_own_start_says_its_real_count(ship, tmux, monkeypatch, count,
                                               'asker': post.SHIP, 'count': count})
     assert said.startswith('worker-1 started fresh'), said
     before, after = desk_notices(case)[-2:]
-    assert before.startswith(f'worker-1 starts fresh now, after {words}, on its handoff {case.handoff.id}. ')
+    assert before.startswith(f'worker-1 starts fresh now, at {started_at(case)}, after {words}, on its handoff '
+                             f'{case.handoff.id}. ')
     assert f'(request {case.order.id}, reason given: {words})' in after
     assert 'two or more' not in before + after and case.uses()[0]['count'] == count
 
@@ -351,14 +359,15 @@ def starting(ship, monkeypatch, **fields):
 
 
 def test_the_ships_own_start_under_way_shows_its_before_line_as_its_one_line(ship, tmux, monkeypatch):
-    before = handoff_refresh.before_line('worker-1', 'ord-b', count=1)
+    before = handoff_refresh.before_line('worker-1', 'ord-b', at=post.now(), count=1)
     starting(ship, monkeypatch, count=1, notices=[before])
     lines = [line for line in handoff_refresh.status(ship, case_seat(ship, tmux)) if 'worker-1' in line]
     assert lines == [before], 'the desk\'s own words, and one line for the start'
 
 
 def test_a_requested_start_under_way_keeps_its_own_line(ship, tmux, monkeypatch):
-    starting(ship, monkeypatch, notices=[handoff_refresh.before_line('worker-1', 'ord-b', order_id='ord-a')])
+    starting(ship, monkeypatch, notices=[handoff_refresh.before_line('worker-1', 'ord-b', at=post.now(),
+                                                                     order_id='ord-a')])
     lines = [line for line in handoff_refresh.status(ship, case_seat(ship, tmux)) if 'worker-1' in line]
     assert lines == [f'worker-1 starting fresh on handoff ord-b ({GIVEN}); may lose {handoff_refresh.LOSSES}']
 

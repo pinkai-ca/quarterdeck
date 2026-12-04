@@ -390,7 +390,7 @@ def confirm(seat) -> None:
         for use in uses:
             if datetime.fromisoformat(launched.at) < datetime.fromisoformat(use['at']) or use['handoff'] not in text:
                 continue
-            line = handoff_refresh.started_received(seat.name)
+            line = handoff_refresh.started_received(seat.name, handoff_refresh.start_of(use), post.now())
             use['confirmed'] = True
             use['notices'] = [*(use.get('notices') or []), line]
             handoff_refresh._save(runtime, use)
