@@ -325,20 +325,27 @@ def _completed_extension(item):
                     and result['type'] == 'text_result' for result in item['results']))
 
 
-def _completed_item(payload):
+def _completed_item(payload, version=None):
     """Measured native completion metadata; never a result for a response-item call.
 
     In particular, this cannot establish completion of an opaque exec wrapper or
     its detached children. Unknown and progress variants remain unknown.
     """
-    if not _shape(payload, {'type': str, 'thread_id': str, 'turn_id': str, 'item': dict,
-                            'started_at_ms': int, 'completed_at_ms': int}):
+    fields = {'type': str, 'thread_id': str, 'turn_id': str, 'item': dict,
+              'started_at_ms': int, 'completed_at_ms': int}
+    counted = version == '0.172.0' and isinstance(payload, dict) and 'content_token_count' in payload
+    if counted:
+        fields['content_token_count'] = int
+    if not _shape(payload, fields):
         return False
     if (not payload['thread_id'] or not payload['turn_id']
             or not 0 <= payload['started_at_ms'] <= payload['completed_at_ms']):
         return False
     item = payload['item']
     kind = item.get('type')
+    if counted and (kind != 'AgentMessage' or payload['content_token_count'] < 0
+                    or item.get('phase') not in ('commentary', 'final_answer')):
+        return False
     if kind == 'Extension':
         return bool(item.get('id')) and _completed_extension(item)
     if kind == 'ContextCompaction':
@@ -396,6 +403,7 @@ class _Reader(JsonLinesReader):
         self.orphan_failure = None  # an error ending no turn this record opened
         self.unbound_inputs = []
         self.synthetic_record = False
+        self.record_version = None
         super().__init__(record, snapshot)
 
     def state(self):
@@ -424,6 +432,7 @@ class _Reader(JsonLinesReader):
             return
         kind, sub, at = entry.get("type"), payload.get("type"), when(entry.get("timestamp"))
         if kind == "session_meta":
+            self.record_version = payload.get('cli_version')
             self.synthetic_record = (payload.get("originator") == "qd-fakeharness"
                                      and payload.get("cli_version") == "fake")
         elif kind == "turn_context":
@@ -436,7 +445,7 @@ class _Reader(JsonLinesReader):
 
     def event(self, sub: str | None, payload: dict, at: datetime | None) -> None:
         if sub == 'item_completed':
-            if at is None or not _completed_item(payload):
+            if at is None or not _completed_item(payload, self.record_version):
                 self.tools_known = False
         elif sub == "task_started":
             self.orphan_failure = None
@@ -852,7 +861,8 @@ class CodexHarness(Harness):
         return Screen(text, box=box, working=working, interruption=self.recognize(text) if box is None else None,
                       shows=shows, echoes=self.echoes(lines) if working else ())
 
-    background_versions = frozenset({'0.166.0'})
+    background_rest_versions = frozenset({'0.166.0'})
+    background_versions = background_rest_versions | {'0.172.0'}
 
     def background(self, screen: Screen, version: str | None) -> tuple[tuple[str, int], ...] | None:
         """0.166.0 names live terminals above the resting composer, not in the transcript.
@@ -864,6 +874,8 @@ class CodexHarness(Harness):
         if version not in self.background_versions or screen.box != '' or screen.working is not False:
             return None
         lines = [line.rstrip() for line in screen.text.rstrip().split('\n')]
+        if version == '0.172.0':
+            return self._background_172(lines)
         if (len(lines) < 7 or lines[-4] != '› ' + PLACEHOLDER or lines[-3] != ''
                 or not re.fullmatch(r'  \S+ (?:low|medium|high|xhigh|max) · \S.*', lines[-2])
                 or lines[-1] != '  ? for shortcuts' or lines[-6:-4] != ['', '']):
@@ -880,6 +892,26 @@ class CodexHarness(Harness):
         if found is None or found[2] != ('terminal' if found[1] == '1' else 'terminals'):
             return None
         return (('terminal', int(found[1])),)
+
+    @staticmethod
+    def _background_172(lines: list[str]) -> tuple[tuple[str, int], ...] | None:
+        """The empty native footer, with a one- or two-line model and directory status."""
+        if lines[-1:] != ['  ← for agents · ? for shortcuts']:
+            return None
+        if any(re.match(r'^\s*\d+\s+background\b', line) for line in lines):
+            return None
+        for status_rows in (1, 2):
+            status = len(lines) - 1 - status_rows
+            if status < 4 or lines[status - 4:status] != ['', '', '› ' + PLACEHOLDER, '']:
+                continue
+            if not re.fullmatch(r'  \S+ (?:low|medium|high|xhigh|max) · (?:/|~/)\S.*', lines[status]):
+                continue
+            if status_rows == 2 and not re.fullmatch(r'  \S.*', lines[status + 1]):
+                continue
+            if status > 4 and 'background' in lines[status - 5].casefold():
+                return None
+            return ()
+        return None
 
     @staticmethod
     def echoes(lines: list[str]) -> tuple[str, ...]:

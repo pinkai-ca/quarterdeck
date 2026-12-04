@@ -19,6 +19,33 @@ def frame(name):
     return (FIXTURES / (name + '.txt')).read_text()
 
 
+def footer_172(continuation=''):
+    return ('• Synthetic reply.\n\n  Worked for 3s • 10:10\n\n\n'
+            '› Ask Codex to do anything\n\n  GPT-6.2-Sol high · /generated/workspace\n'
+            + continuation + '  ← for agents · ? for shortcuts\n')
+
+
+@pytest.mark.parametrize('continuation', ['', '  workspace\n', '  Synthetic order context…\n'])
+def test_172_background_footer_is_version_bound(continuation):
+    screen = NATIVE.screen(footer_172(continuation))
+    assert NATIVE.background(screen, '0.172.0') == ()
+    assert NATIVE.background(screen, VERSION) is None
+    assert NATIVE.background(screen, '0.172.1') is None
+    assert NATIVE.background(NATIVE.screen(frame('background-none')), '0.172.0') is None
+
+
+@pytest.mark.parametrize(('old', 'new'), [
+    ('← for agents', '→ for agents'),
+    ('? for shortcuts', '? for help'),
+    ('› Ask Codex to do anything', '› synthetic unfinished input'),
+    ('\n\n\n› Ask', '\n  1 background terminal running\n\n› Ask'),
+    ('  Synthetic order context…\n', '  unexpected\n  extra status line\n'),
+])
+def test_172_unmeasured_composer_and_footer_forms_stay_unknown(old, new):
+    screen = NATIVE.screen(footer_172('  Synthetic order context…\n').replace(old, new))
+    assert NATIVE.background(screen, '0.172.0') is None
+
+
 @pytest.mark.parametrize(('name', 'expected'), [
     ('background-none', ()), ('background-ended', ()),
     ('background-one', (('terminal', 1),)), ('background-two', (('terminal', 2),)),
@@ -65,6 +92,14 @@ def unread():
     at = datetime(2032, 4, 5, tzinfo=timezone.utc)
     turn = Turn(0, at, at + timedelta(seconds=3), 'synthetic input', 'synthetic reply', None, Tokens())
     return State(turn_open=False, pending_tools=None, last_input_at=at, completed_turns=(turn,))
+
+
+def test_172_footer_leaves_unknown_record_tool_state_held():
+    seat = SimpleNamespace(harness=NATIVE, launched=lambda: SimpleNamespace(version='0.172.0'))
+    state = unread()
+    hold = idle.Hold('tools-unknown', 'tool state unknown')
+    assert idle.second(seat, state, hold, screen=NATIVE.screen(footer_172())) == (
+        state, hold, 'nothing in the background')
 
 
 @pytest.mark.parametrize(('name', 'count'), [('background-one', 1), ('background-two', 2)])

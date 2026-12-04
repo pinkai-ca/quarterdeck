@@ -60,6 +60,46 @@ def test_failed_command_with_exit_code_is_terminal_metadata(tmp_path):
     assert codex.state(write(tmp_path, history(completed(item)))).pending_tools == ()
 
 
+def counted_message(*, phase='commentary', count=13):
+    entry = completed(dict(ITEMS[1], phase=phase))
+    entry['payload']['content_token_count'] = count
+    return entry
+
+
+@pytest.mark.parametrize(('phase', 'count'), [('commentary', 13), ('final_answer', 4)])
+def test_172_agent_completion_count_is_metadata(tmp_path, phase, count):
+    rows = history(counted_message(phase=phase, count=count))
+    rows[0]['payload']['cli_version'] = '0.172.0'
+    state = codex.state(write(tmp_path, rows))
+    assert state.pending_tools == () and state.turn_open is False
+
+
+@pytest.mark.parametrize('version', [None, '0.166.0', '0.172.1'])
+def test_agent_completion_count_requires_the_measured_record_version(tmp_path, version):
+    rows = history(counted_message())
+    rows[0]['payload']['cli_version'] = version
+    assert codex.state(write(tmp_path, rows)).pending_tools is None
+
+
+@pytest.mark.parametrize('count', [True, None, -1, '13'])
+def test_172_agent_completion_count_must_be_a_nonnegative_integer(tmp_path, count):
+    rows = history(counted_message(count=count))
+    rows[0]['payload']['cli_version'] = '0.172.0'
+    assert codex.state(write(tmp_path, rows)).pending_tools is None
+
+
+def test_172_count_admits_neither_other_items_nor_extra_fields(tmp_path):
+    unknown_phase = counted_message(phase='future')
+    command = completed(ITEMS[3])
+    command['payload']['content_token_count'] = 1
+    extra = counted_message()
+    extra['payload']['other_count'] = 1
+    for entry in (unknown_phase, command, extra):
+        rows = history(entry)
+        rows[0]['payload']['cli_version'] = '0.172.0'
+        assert codex.state(write(tmp_path, rows)).pending_tools is None
+
+
 @pytest.mark.parametrize('item', ITEMS, ids=lambda item: item['type'])
 def test_native_completion_never_closes_response_call(tmp_path, item):
     call = row('response_item', {'type': 'function_call', 'call_id': 'call-example',
@@ -119,12 +159,17 @@ def test_known_completion_does_not_repair_unknown_history(tmp_path):
     assert state.pending_tools is None
 
 
-def test_paired_opaque_wrapper_and_native_completion_still_unknown(tmp_path):
+@pytest.mark.parametrize('version', ['0.166.0', '0.172.0'])
+def test_paired_opaque_wrapper_and_native_completion_still_unknown(tmp_path, version):
     call = row('response_item', {'type': 'custom_tool_call', 'call_id': 'wrapper-example',
                                  'name': 'functions.exec', 'input': 'void 0'})
     output = row('response_item', {'type': 'custom_tool_call_output', 'call_id': 'wrapper-example',
                                   'output': [{'type': 'text', 'text': 'Script completed'}]})
-    state = codex.state(write(tmp_path, history(call, completed(ITEMS[3]), output)))
+    rows = history(call, completed(ITEMS[3]), output)
+    rows[0]['payload']['cli_version'] = version
+    if version == '0.172.0':
+        rows.insert(-1, counted_message())
+    state = codex.state(write(tmp_path, rows))
     assert state.pending_tools is None
     assert idle.check(state).dimension == 'tools-unknown'
 
