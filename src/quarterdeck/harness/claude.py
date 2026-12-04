@@ -434,66 +434,147 @@ def _accepted_input(row: dict, text: str, stamp: datetime | None) -> Input:
     return Input(text, stamp)
 
 
-def _reactive_auto_boundary(row: dict, metadata: dict) -> bool:
-    """The measured automatic boundary forms saved by the interactive 2.1.331 writer."""
+def _auto_boundary_check(row: dict, metadata: dict) -> str | None:
+    """The measured automatic boundary forms saved by the interactive 2.1.331 writer: the first check that ROW fails,
+    in fixed words
+    (AUTO_BOUNDARY_CHECKS), or None for a measured form. It names a check, never a value."""
     row_fields = {'type', 'subtype', 'content', 'level', 'parentUuid', 'logicalParentUuid', 'isSidechain',
                   'uuid', 'timestamp', 'userType', 'entrypoint', 'cwd', 'sessionId', 'version',
                   'gitBranch', 'slug', 'dataFlowOn', 'compactMetadata'}
-    if ((row.keys() != row_fields and (row.keys() != row_fields | {'isMeta'} or row['isMeta'] is not False))
-            or row['version'] != '2.1.331' or row['content'] != 'Conversation compacted' or row['level'] != 'info'
-            or row['parentUuid'] is not None or row['isSidechain'] is not False or row['dataFlowOn'] is not True
-            or row['userType'] != 'external' or row['entrypoint'] != 'cli' or when(row['timestamp']) is None
-            or not all(isinstance(row[field], str) and row[field]
-                       for field in ('uuid', 'logicalParentUuid', 'cwd', 'gitBranch', 'slug'))):
-        return False
+    if row.keys() != row_fields and (row.keys() != row_fields | {'isMeta'} or row['isMeta'] is not False):
+        return 'row fields'
+    if row['version'] != '2.1.331':
+        return 'program version'
+    if (row['content'] != 'Conversation compacted' or row['level'] != 'info' or row['parentUuid'] is not None
+            or row['isSidechain'] is not False or row['dataFlowOn'] is not True or row['userType'] != 'external'
+            or row['entrypoint'] != 'cli'):
+        return 'fixed row values'
+    if when(row['timestamp']) is None:
+        return 'row time'
+    if not all(isinstance(row[field], str) and row[field]
+               for field in ('uuid', 'logicalParentUuid', 'cwd', 'gitBranch', 'slug')):
+        return 'row identity fields'
 
     metadata_fields = {'trigger', 'preTokens', 'postTokens', 'cumulativeDroppedTokens', 'durationMs',
                        'preservedSegment', 'preservedMessages', 'preCompactOrganizations'}
     cover_start = 'preCompactOrganizationsCoverStart'
     if cover_start in metadata and metadata[cover_start] is not True:
-        return False
+        return 'organisations cover start'
     fields = metadata.keys() - {cover_start}
     discovered_tools = {'preCompactDiscoveredTools'}
     artifact_versions = 'preCompactArtifactReadVersions'
     if fields == metadata_fields:
         if cover_start not in metadata:
-            return False
+            return 'organisations cover start'
     elif 'isMeta' in row:
         if fields - {artifact_versions} != metadata_fields | discovered_tools:
-            return False
+            return 'metadata fields'
         # Measured: this form may also carry a list of the artifact read versions, of dictionaries; their values
         # are never read here.
         if artifact_versions in fields:
             versions = metadata[artifact_versions]
             if (not isinstance(versions, list) or not versions
                     or not all(isinstance(version, dict) for version in versions)):
-                return False
+                return 'artifact read versions'
     elif fields == metadata_fields | {'precomputed'}:
         # Measured: a precomputed form with no discovered tools, its organisations' cover start set.
         if metadata['precomputed'] is not True or metadata.get(cover_start) is not True:
-            return False
-    elif fields != metadata_fields | discovered_tools | {'precomputed'} or metadata['precomputed'] is not True:
-        return False
+            return 'precomputed form'
+    elif fields != metadata_fields | discovered_tools | {'precomputed'}:
+        return 'metadata fields'
+    elif metadata['precomputed'] is not True:
+        return 'precomputed form'
 
     if 'preCompactDiscoveredTools' in metadata:
         tools = metadata['preCompactDiscoveredTools']
         if not isinstance(tools, list) or not tools or not all(isinstance(tool, str) for tool in tools):
-            return False
+            return 'discovered tools'
     if (not all(type(metadata[field]) is int and metadata[field] >= 0
-                       for field in ('preTokens', 'postTokens', 'cumulativeDroppedTokens', 'durationMs'))
-            or metadata['cumulativeDroppedTokens'] < max(0, metadata['preTokens'] - metadata['postTokens'])
-            or not _compaction_ids(metadata['preCompactOrganizations'])):
-        return False
+                for field in ('preTokens', 'postTokens', 'cumulativeDroppedTokens', 'durationMs'))
+            or metadata['cumulativeDroppedTokens'] < max(0, metadata['preTokens'] - metadata['postTokens'])):
+        return 'token counts'
+    if not _compaction_ids(metadata['preCompactOrganizations']):
+        return 'organisations'
     segment, messages = metadata['preservedSegment'], metadata['preservedMessages']
     if (not isinstance(segment, dict) or segment.keys() != {'headUuid', 'anchorUuid', 'tailUuid'}
             or not isinstance(messages, dict) or messages.keys() != {'anchorUuid', 'uuids', 'allUuids'}
             or not _compaction_ids(messages['uuids']) or not _compaction_ids(messages['allUuids'])):
-        return False
+        return 'preserved messages shape'
     anchor, kept = messages['anchorUuid'], messages['uuids']
-    return (isinstance(anchor, str) and bool(anchor) and anchor == segment['anchorUuid']
+    if not (isinstance(anchor, str) and bool(anchor) and anchor == segment['anchorUuid']
             and anchor != row['uuid'] and anchor not in messages['allUuids']
             and segment['headUuid'] == kept[0] and segment['tailUuid'] == kept[-1]
-            and set(kept) <= set(messages['allUuids']))
+            and set(kept) <= set(messages['allUuids'])):
+        return 'preserved messages links'
+    return None
+
+
+AUTO_BOUNDARY_CHECKS = ('row fields', 'program version', 'fixed row values', 'row time', 'row identity fields',
+                        'organisations cover start', 'metadata fields', 'artifact read versions', 'precomputed form',
+                        'discovered tools', 'token counts', 'organisations', 'preserved messages shape',
+                        'preserved messages links')
+# The interpreter's own fixed checks (compactions' Interpret.take), said as they are; any other failure is 'row shape'.
+HISTORY_CHECKS = frozenset({
+    'unknown native data-flow metadata', 'native metadata identity missing', 'mixed native conversation',
+    'unknown root history identity', 'unknown title bookkeeping', 'unknown native history',
+    'duplicate native history identity', 'missing native parent history', 'native origin missing',
+    'native identity missing', 'unknown compaction boundary', 'unknown history suppression',
+    *(f'unknown automatic compaction boundary ({check})' for check in AUTO_BOUNDARY_CHECKS)})
+HISTORY_SUBTYPES = ('compact_boundary', 'turn_duration')  # a system row's subtype said beside its type
+HISTORY_REFUSED = 'native compaction history refused at '
+
+
+def _history_refusal(row, error) -> str:
+    """The refused history's reason: the row's type, where it is one of the reader's own, and the check, in fixed
+    words. No row text and no field value enters it."""
+    kind = row.get('type') if isinstance(row, dict) else None
+    known = (*DATA_FLOW_ROWS, *_Reader.kinds, *INPUT_IGNORED, HISTORY_SUPPRESSION)
+    named = kind if isinstance(kind, str) and kind in known else 'unknown'
+    if named == 'system' and row.get('subtype') in HISTORY_SUBTYPES:
+        named = f"system {row['subtype']}"
+    words = error.args[0] if type(error) is ValueError and len(error.args) == 1 else None
+    check = words if isinstance(words, str) and words in HISTORY_CHECKS else 'row shape'
+    return f'{HISTORY_REFUSED}{named} row: {check}'
+
+
+def _compaction_remote_input(row) -> bool:
+    """For counting compactions alone, on 2.1.331: a data-flow row that carries a Remote Control input event, measured
+    alone in a plain row and restated in a compaction snapshot beside its measured bookkeeping. The input stands in
+    the typed root row that the input readers join; its event is no compaction, turn or call, so the count reads past
+    it. The input readers keep it as before (data_flow_metadata never takes it as bookkeeping). Any other row with
+    such an event, beside response entries (mixed_remote_input) or of another shape, still refuses the history."""
+    items = row.get('records')
+    if (row.get('type') != 'data-flow-records' or type(row.get('v')) is not int or row['v'] != 1
+            or not isinstance(row.get('sessionId'), str) or not row['sessionId'] or not isinstance(items, list)):
+        return False
+    remote = sum(_data_flow_event(item, ('RemoteControlInput',)) for item in items)
+    if row.keys() == {'type', 'v', 'sessionId', 'records'}:
+        return len(items) == 1 and remote == 1
+    if row.keys() == {'type', 'v', 'sessionId', 'records', 'snapshot'} and row['snapshot'] is True:
+        return remote >= 1 and all(_data_flow_snapshot_item(item) or _data_flow_link(item)
+                                   or _data_flow_event(item, ('RemoteControlInput',)) for item in items)
+    return False
+
+
+HISTORY_SUPPRESSION = 'history-suppression'
+
+
+def _history_suppression(row) -> bool:
+    """For counting compactions alone, on 2.1.331: the program's note that it held back history, in its two measured
+    forms, written at a launch between its startup rows: cause 'migration' alone, and cause 'restored_owner_mismatch'
+    naming the account it was held back from. It carries no turn, call or compaction; any other form refuses."""
+    if not isinstance(row, dict) or row.get('type') != HISTORY_SUPPRESSION:
+        return False
+    if row.keys() == {'type', 'sessionId', 'ts', 'cause'}:
+        measured = row['cause'] == 'migration'
+    elif row.keys() == {'type', 'sessionId', 'ts', 'cause', 'vetoedAgainstAccountUuid'}:
+        account = row['vetoedAgainstAccountUuid']
+        measured = (row['cause'] == 'restored_owner_mismatch' and isinstance(account, str)
+                    and _DATA_FLOW_SOURCE_ID.fullmatch(account) is not None)
+    else:
+        return False
+    return (measured and isinstance(row['sessionId'], str) and bool(row['sessionId'])
+            and isinstance(row['ts'], str) and when(row['ts']) is not None)
 
 
 def _compaction_ids(values) -> bool:
@@ -541,6 +622,7 @@ def compactions(record: Path):
 
         def __init__(self):
             self.history, self.seen, self.native_turn = History(), {}, None
+            self.refusal = None  # the refused row's type and check, in fixed words (_history_refusal)
             self.metadata_session = None
             self.version = None
             self.bridge = None  # the leading Remote Control status row's id, where the conversation began with one
@@ -556,81 +638,119 @@ def compactions(record: Path):
 
         def feed(self, rows):
             for row in rows:
-                kind = row.get('type')
-                if kind in DATA_FLOW_ROWS:
-                    if not data_flow_metadata(row):
-                        raise ValueError('unknown native data-flow metadata')
-                    session = row['sessionId']
-                    if not isinstance(session, str) or not session:
-                        raise ValueError('native metadata identity missing')
-                    if (self.history.conversation or self.metadata_session) not in (None, session):
-                        raise ValueError('mixed native conversation')
-                    self.metadata_session = session
-                    continue
-                if 'isSidechain' in row and type(row['isSidechain']) is not bool:
-                    raise ValueError('unknown root history identity')
-                if row.get('isSidechain'):
-                    continue
-                if kind == 'ai-title' and not ai_title(row):
-                    raise ValueError('unknown title bookkeeping')
-                if kind not in (*_Reader.kinds, *INPUT_IGNORED):
-                    raise ValueError('unknown native history')
-                key = row.get('uuid')
-                version = row.get('version')
-                if key is not None:
-                    if not isinstance(key, str) or key in self.seen:
-                        raise ValueError('duplicate native history identity')
-                    parent = row.get('logicalParentUuid') or row.get('parentUuid')
-                    if parent is not None and parent not in self.seen:
-                        raise ValueError('missing native parent history')
-                    if self.history.conversation is None:
-                        if self.bridge is None and kind == 'system' and bridge_status(row, None):
-                            # 2.1.331 with Remote Control on can write its bridge status before the first prompt, with
-                            # no parent; the prompt is then parented to it. Bookkeeping: one, leading, measured.
-                            self.bridge, self.bridge_session, self.seen[key] = key, row['sessionId'], None
-                            continue
-                        if (kind != 'user' or prompt_text(row) is None or 'parentUuid' not in row
-                                or row['parentUuid'] != self.bridge
-                                or self.bridge is not None and row.get('sessionId') != self.bridge_session):
-                            raise ValueError('native origin missing')
-                        self.history.conversation = row['sessionId']
-                        self.history.origin = when(row.get('timestamp'))
-                        if not isinstance(self.history.conversation, str) or not self.history.conversation:
-                            raise ValueError('native identity missing')
-                        if self.metadata_session not in (None, self.history.conversation):
-                            raise ValueError('mixed native conversation')
-                    if row.get('sessionId') != self.history.conversation:
-                        raise ValueError('mixed native conversation')
-                    self.seen[key] = parent
-                    if isinstance(version, str) and version:
-                        self.version = version
-                elif kind in ('user', 'assistant') or row.get('subtype') == 'compact_boundary':
-                    raise ValueError('native identity missing')
-                if kind == 'system' and row.get('subtype') == 'compact_boundary':
-                    metadata = row.get('compactMetadata')
-                    if not isinstance(metadata, dict) or metadata.get('trigger') not in ('auto', 'manual'):
-                        raise ValueError('unknown compaction boundary')
-                    if (self.version == '2.1.331' and metadata['trigger'] == 'auto'
-                            and not _reactive_auto_boundary(row, metadata)):
-                        raise ValueError('unknown automatic compaction boundary')
-                    self.history.count += 1
-                    self.work(row)
-                elif kind == 'system' and row.get('subtype') == 'turn_duration':
-                    ancestor = key
-                    while ancestor is not None and ancestor != self.native_turn:
-                        ancestor = self.seen.get(ancestor)
-                    self.history.complete = self.native_turn is not None and ancestor == self.native_turn
-                elif kind == 'user' and prompt_text(row) is not None:
-                    self.work(row, turn=True)
-                    self.native_turn = key
-                elif kind == 'queue-operation' and row.get('operation') == 'enqueue':
-                    self.work(row)
-                elif kind == 'assistant':
-                    for block in row.get('message', {}).get('content', []):
-                        if block.get('type') == 'tool_use':
-                            self.history.work(dict(row=key, call=block), call=block.get('id'))
+                try:
+                    self.take(row)
+                except (ValueError, TypeError, KeyError, AttributeError) as error:
+                    # Fixed words only: the row's type from the reader's own list and the check that failed. The
+                    # shared reader keeps this interpreter with the record, refused, and says its own fixed words;
+                    # compactions() below reads these from the same observation.
+                    self.refusal = _history_refusal(row, error)
+                    raise ValueError(self.refusal) from None
 
-    return read(record, Interpret, _Reader, parse=claude_record.parse, bound=record_file.bound_of(record, 'claude'))
+        def take(self, row):
+            kind = row.get('type')
+            if kind in DATA_FLOW_ROWS:
+                if not (data_flow_metadata(row)
+                        or self.version == LINKED_VERSION and _compaction_remote_input(row)):
+                    raise ValueError('unknown native data-flow metadata')
+                session = row['sessionId']
+                if not isinstance(session, str) or not session:
+                    raise ValueError('native metadata identity missing')
+                if (self.history.conversation or self.metadata_session) not in (None, session):
+                    raise ValueError('mixed native conversation')
+                self.metadata_session = session
+                return
+            if kind == HISTORY_SUPPRESSION:
+                if self.version != LINKED_VERSION or not _history_suppression(row):
+                    raise ValueError('unknown history suppression')
+                if (self.history.conversation or self.metadata_session) not in (None, row['sessionId']):
+                    raise ValueError('mixed native conversation')
+                return
+            if 'isSidechain' in row and type(row['isSidechain']) is not bool:
+                raise ValueError('unknown root history identity')
+            if row.get('isSidechain'):
+                return
+            if kind == 'ai-title' and not ai_title(row):
+                raise ValueError('unknown title bookkeeping')
+            if kind not in (*_Reader.kinds, *INPUT_IGNORED):
+                raise ValueError('unknown native history')
+            key = row.get('uuid')
+            version = row.get('version')
+            if key is not None:
+                if not isinstance(key, str) or key in self.seen:
+                    raise ValueError('duplicate native history identity')
+                parent = row.get('logicalParentUuid') or row.get('parentUuid')
+                if parent is not None and parent not in self.seen:
+                    raise ValueError('missing native parent history')
+                if self.history.conversation is None:
+                    if self.bridge is None and kind == 'system' and bridge_status(row, None):
+                        # 2.1.331 with Remote Control on can write its bridge status before the first prompt, with
+                        # no parent; the prompt is then parented to it. Bookkeeping: one, leading, measured.
+                        self.bridge, self.bridge_session, self.seen[key] = key, row['sessionId'], None
+                        return
+                    if (kind != 'user' or prompt_text(row) is None or 'parentUuid' not in row
+                            or row['parentUuid'] != self.bridge
+                            or self.bridge is not None and row.get('sessionId') != self.bridge_session):
+                        raise ValueError('native origin missing')
+                    self.history.conversation = row['sessionId']
+                    self.history.origin = when(row.get('timestamp'))
+                    if not isinstance(self.history.conversation, str) or not self.history.conversation:
+                        raise ValueError('native identity missing')
+                    if self.metadata_session not in (None, self.history.conversation):
+                        raise ValueError('mixed native conversation')
+                if row.get('sessionId') != self.history.conversation:
+                    raise ValueError('mixed native conversation')
+                self.seen[key] = parent
+                if isinstance(version, str) and version:
+                    self.version = version
+            elif kind in ('user', 'assistant') or row.get('subtype') == 'compact_boundary':
+                raise ValueError('native identity missing')
+            if kind == 'system' and row.get('subtype') == 'compact_boundary':
+                metadata = row.get('compactMetadata')
+                if not isinstance(metadata, dict) or metadata.get('trigger') not in ('auto', 'manual'):
+                    raise ValueError('unknown compaction boundary')
+                if self.version == '2.1.331' and metadata['trigger'] == 'auto':
+                    if (check := _auto_boundary_check(row, metadata)) is not None:
+                        raise ValueError(f'unknown automatic compaction boundary ({check})')
+                self.history.count += 1
+                self.work(row)
+            elif kind == 'system' and row.get('subtype') == 'turn_duration':
+                ancestor = key
+                while ancestor is not None and ancestor != self.native_turn:
+                    ancestor = self.seen.get(ancestor)
+                self.history.complete = self.native_turn is not None and ancestor == self.native_turn
+            elif kind == 'user' and prompt_text(row) is not None:
+                self.work(row, turn=True)
+                self.native_turn = key
+            elif kind == 'queue-operation' and row.get('operation') == 'enqueue':
+                self.work(row)
+            elif kind == 'assistant':
+                for block in row.get('message', {}).get('content', []):
+                    if block.get('type') == 'tool_use':
+                        self.history.work(dict(row=key, call=block), call=block.get('id'))
+
+    snapshot = created = None
+
+    def parse(path):
+        nonlocal snapshot
+        snapshot = claude_record.parse(path)
+        return snapshot
+
+    def interpreter():
+        nonlocal created
+        created = Interpret()
+        return created
+
+    # The shared reader keeps the refused interpreter with the record (and an append carries it), and says only its
+    # own fixed words. Under the same lock, the refusal's row type and check are read from that same observation.
+    with json_record._read_lock:
+        reading = read(record, interpreter, _Reader, parse=parse, bound=record_file.bound_of(record, 'claude'))
+        if reading.reason and snapshot is not None and snapshot.ends_newline and not snapshot.skipped:
+            kept = snapshot.interpreters.get(_Reader)
+            refusal = getattr(kept[0] if kept is not None else created, 'refusal', None)
+            if isinstance(refusal, str) and refusal.startswith(HISTORY_REFUSED):
+                return replace(reading, reason=refusal)
+        return reading
 
 
 class _TextlessDequeue:

@@ -248,7 +248,9 @@ def test_unmeasured_coverage_metadata_leaves_the_count_unknown(tmp_path, form, m
     native.flush()
 
     reading = claude.compactions(native.path)
-    assert reading.count is None and reading.reason == 'native compaction history unreadable or incomplete'
+    assert reading.count is None and reading.reason == (
+        'native compaction history refused at system compact_boundary row: unknown automatic compaction boundary '
+        f"({'organisations cover start' if 'unmeasured' not in metadata_changes else 'metadata fields'})")
 
 
 @pytest.mark.parametrize('version', [None, '2.1.317', '2.1.325'])

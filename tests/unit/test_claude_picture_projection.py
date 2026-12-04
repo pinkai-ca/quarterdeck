@@ -283,7 +283,7 @@ def test_non_native_row_projects_only_verified_message_image(tmp_path, monkeypat
     monkeypatch.setattr(claude_record, 'COMPATIBILITY_BOUND', 1)
     assert observations() == expected
     assert any(item.kind == 'watch' and item.text == watch.strip() for item in expected[2]) == (role == 'user')
-    assert expected[4].reason == 'native compaction history unreadable or incomplete'
+    assert expected[4].reason == 'native compaction history refused at unknown row: unknown native history'
     assert expected[5] == 'delivered'
     snapshot = claude_record.parse(path)
     kept = snapshot.rows[2][1]
