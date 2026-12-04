@@ -916,11 +916,16 @@ _ROW_LABELS = frozenset({
 })
 
 
+_DATA_FLOW_ITEMS = 'unknown native data-flow metadata ('
+
+
 def _summary_reason(reason: str) -> str:
     """Project the journal's fixed history reason for status and alerts."""
     prefix = 'native compaction history refused at '
     if reason.startswith(prefix):
         label, _, check = reason[len(prefix):].partition(' row: ')
+        if check.startswith(_DATA_FLOW_ITEMS):
+            check = check.partition(' (')[0]  # a refused data-flow row's item kinds stay in qd watch's detail
         if check in _ROW_SHAPE_CHECKS:
             words = 'its record has a row of a kind the ship does not know yet'
             return f'{words} [{label}]' if label in _ROW_LABELS else words

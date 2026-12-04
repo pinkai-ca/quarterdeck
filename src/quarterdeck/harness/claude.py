@@ -140,11 +140,85 @@ UNKNOWN_ROW = 'its record has a row of a kind the ship does not know yet'
 
 
 class UnknownDataFlow(ValueError):
-    """A data-flow row of a shape not yet measured; ``label`` names it from fixed lists alone, or is None."""
+    """A data-flow row of a shape not yet measured; ``label`` names it from fixed lists alone, or is None, and
+    ``items`` gives its shape and item kinds (data_flow_items), or is None."""
 
-    def __init__(self, label):
+    def __init__(self, label, items=None):
         super().__init__(UNKNOWN_DATA_FLOW)
         self.label = label
+        self.items = items
+
+    @classmethod
+    def of(cls, row):
+        return cls(_unknown_row_label(row), data_flow_items(row))
+
+
+UNMEASURED_ITEM = 'unmeasured item'
+# The kinds a refused data-flow-records row's items are named by in qd watch's detail, in this fixed order. Each is
+# one of the reader's own recognizers in this module; anything else is an unmeasured item. Only these words and a
+# count ever leave the row: never a value, an id, a tool name outside this list, a length outside it, or text.
+DATA_FLOW_ITEM_KINDS = (
+    'listed response', 'response', 'memory write 55', 'memory write 49', 'memory write 42',
+    'session-source event', 'unknown-source event', 'server event', 'Remote Control link', 'Remote Control input',
+    'Read event', 'tool event', 'tool record', 'web search', 'tool reference', UNMEASURED_ITEM)
+DATA_FLOW_ROW_SHAPES = ('plain', 'snapshot')
+_MEMORY_WRITE_LENGTHS = tuple((length, re.compile(f'[-0-9_a-z]{{{length}}}')) for length in (55, 49, 42))
+
+
+def _data_flow_item_kind(item) -> str:
+    """One item's kind, by the first of the reader's recognizers that takes it, else an unmeasured item."""
+    try:
+        if _listed_response(item):
+            return 'listed response'
+        if _data_flow_response(item):
+            return 'response'
+        for length, pattern in _MEMORY_WRITE_LENGTHS:
+            if _data_flow_memory_write(item, id_pattern=pattern):
+                return f'memory write {length}'
+        if _data_flow_update_event(item):  # the 42 write is taken above, so a source event alone is left
+            return 'session-source event' if item['source']['type'] == 'claude_code_session' else 'unknown-source event'
+        if _data_flow_server_event(item):
+            return 'server event'
+        if _data_flow_link(item):
+            return 'Remote Control link'
+        if _data_flow_event(item, ('RemoteControlInput',)):
+            return 'Remote Control input'
+        if _data_flow_tool_event(item):
+            return 'Read event' if item['tool_name'] == 'Read' else 'tool event'
+        if _data_flow_tool_record(item):
+            return 'tool record'
+        if _data_flow_web_search(item):
+            return 'web search'
+        if _data_flow_snapshot_tool(item):
+            return 'tool reference'
+    except (TypeError, ValueError, KeyError, AttributeError):
+        pass  # an odd field is an unmeasured item, and never raises
+    return UNMEASURED_ITEM
+
+
+def data_flow_items(row) -> tuple[str, tuple[tuple[str, int], ...]] | None:
+    """A data-flow-records row's shape, plain or snapshot, and how many of its items are of each kind in
+    DATA_FLOW_ITEM_KINDS, in that order. None for any other row or an odd row shape, whose kind alone is said."""
+    if not isinstance(row, dict) or row.get('type') != 'data-flow-records' or not isinstance(row.get('records'), list):
+        return None
+    keys = row.keys()
+    if keys == {'type', 'v', 'sessionId', 'records'}:
+        shape = 'plain'
+    elif keys == {'type', 'v', 'sessionId', 'records', 'snapshot'} and row['snapshot'] is True:
+        shape = 'snapshot'
+    else:
+        return None
+    counts = {}
+    for item in row['records']:
+        kind = _data_flow_item_kind(item)
+        counts[kind] = counts.get(kind, 0) + 1
+    return shape, tuple((kind, counts[kind]) for kind in DATA_FLOW_ITEM_KINDS if kind in counts)
+
+
+def data_flow_items_text(items) -> str:
+    """'plain row: 1 listed response, 1 Read event', in fixed words and counts alone."""
+    shape, counts = items
+    return f"{shape} row: {', '.join(f'{count} {kind}' for kind, count in counts) or 'no items'}"
 
 
 def _unknown_row_label(row) -> str | None:
@@ -598,6 +672,8 @@ def _history_refusal(row, error) -> str:
         named = f"system {row['subtype']}"
     words = error.args[0] if type(error) is ValueError and len(error.args) == 1 else None
     check = words if isinstance(words, str) and words in HISTORY_CHECKS else 'row shape'
+    if check == UNKNOWN_DATA_FLOW and (items := data_flow_items(row)) is not None:
+        check = f'{check} ({data_flow_items_text(items)})'  # fixed kinds and counts; status says the check alone
     return f'{HISTORY_REFUSED}{named} row: {check}'
 
 
@@ -1198,7 +1274,7 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
             # whatever its text: it is never a notice or the ship's waking line.
             stamp = _remote_input_enqueue(row, session) if line == phone[0] + 1 else None
             if stamp is None:
-                raise UnknownDataFlow(_unknown_row_label(flow_row))
+                raise UnknownDataFlow.of(flow_row)
             found.append(stamp)
             counted.add(phone[1])
             phone = None
@@ -1221,7 +1297,7 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
                         continue
                 if mixed_remote_input(row):
                     raise ValueError(MIXED_REMOTE_INPUT)
-                raise UnknownDataFlow(_unknown_row_label(row))
+                raise UnknownDataFlow.of(row)
             undated_remote |= remote_events[line]
             continue
         if 'isSidechain' in row and type(row['isSidechain']) is not bool:
@@ -1272,7 +1348,7 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
                 raise ValueError('an input row has no time')
             found.append(stamp)
     if phone is not None:
-        raise UnknownDataFlow(_unknown_row_label(flow_row))  # its queued row is not written yet: unknown as before
+        raise UnknownDataFlow.of(flow_row)  # its queued row is not written yet: unknown as before
     if undated_remote:
         # The bridge status supplies only a lower bound. Later row position supplies no upper bound.
         raise ValueError('an input row has no time')
@@ -2943,12 +3019,15 @@ class ClaudeHarness(Harness):
     human_tool_policy = "AskUserQuestion is denied by the native permissions policy."
 
     person_quiet_reasons = (MIXED_REMOTE_INPUT, *UNKNOWN_ROW_REASONS)  # held by name in the quiet-time reading
+    person_quiet_item_kinds = DATA_FLOW_ITEM_KINDS  # a refused row's item kinds, in watch's detail alone
 
     def person_inputs(self, record: Path, excluded: tuple[str, ...]) -> list[datetime]:
         try:
             return person_inputs(record, excluded)
         except UnknownDataFlow as error:  # the desk's words, with the row's fixed label where it has one
-            raise ValueError(UNKNOWN_ROW if error.label is None else f'{UNKNOWN_ROW} [{error.label}]') from None
+            failure = ValueError(UNKNOWN_ROW if error.label is None else f'{UNKNOWN_ROW} [{error.label}]')
+            failure.items = error.items  # its shape and item kinds, for qd watch's detail alone (person_quiet)
+            raise failure from None
 
     def usage_scope(self, group: str | None, model: str | None) -> bool | None:
         from .claude_limits import FAMILIES, family

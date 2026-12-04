@@ -72,6 +72,39 @@ def _unknown(launch, reason: str) -> dict:
     return dict(version=VERSION, launch=launch, at=None, reason=reason)
 
 
+SHAPES = ('plain', 'snapshot')
+
+
+def _items(seat, items) -> dict | None:
+    """A refused row's shape and item counts, as the adapter may give them beside its reason (a ValueError's
+    ``items``): kept only in its fixed form, each kind one the adapter declares (person_quiet_item_kinds), in that
+    order and once, with a positive count. Anything else is None, so nothing a record wrote reaches the fact."""
+    kinds = getattr(seat.harness, 'person_quiet_item_kinds', ())
+    if not isinstance(items, (list, tuple)) or len(items) != 2:
+        return None
+    shape, counts = items
+    if not (isinstance(shape, str) and shape in SHAPES and isinstance(counts, (list, tuple))):
+        return None
+    kept, last = [], -1
+    for pair in counts:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return None
+        kind, count = pair
+        if not (isinstance(kind, str) and kind in kinds and type(count) is int and count >= 1):
+            return None
+        if (index := kinds.index(kind)) <= last:
+            return None
+        kept.append([kind, count])
+        last = index
+    return dict(shape=shape, counts=kept)
+
+
+def items_text(items: dict) -> str:
+    """'plain row: 1 listed response, 1 Read event': fixed words and counts alone."""
+    counts = ', '.join(f'{count} {kind}' for kind, count in items['counts'])
+    return f"{items['shape']} row: {counts or 'no items'}"
+
+
 def read(seat, now: datetime, excluded: tuple[str, ...] | None = None) -> dict:
     """The fact as the record shows it now. This reads the conversation; only the service calls it."""
     try:
@@ -88,7 +121,12 @@ def read(seat, now: datetime, excluded: tuple[str, ...] | None = None) -> dict:
         times = seat.harness.person_inputs(record, waking_lines() if excluded is None else excluded)
     except ValueError as error:
         reason = str(error)
-        return _unknown(launch, reason if _known(seat, reason) else 'record could not be classified')
+        if not _known(seat, reason):
+            return _unknown(launch, 'record could not be classified')
+        fact = _unknown(launch, reason)
+        if (items := _items(seat, getattr(error, 'items', None))) is not None:
+            fact['items'] = items  # for qd watch's detail alone; the reason and status are unchanged
+        return fact
     except OSError:
         return _unknown(launch, 'record unreadable')
     if times is None:
@@ -145,6 +183,11 @@ def fact(seat) -> dict:
     elif not _known(seat, data['reason']) and not (isinstance(data['reason'], str)
                                                    and data['reason'] == UNDECLARED.format(seat.harness.name)):
         return _unknown(launch, 'reading unreadable')
+    if 'items' in data:
+        items = data['items']
+        if (data['at'] is not None or not isinstance(items, dict) or items.keys() != {'shape', 'counts'}
+                or _items(seat, (items['shape'], items['counts'])) != items):
+            return _unknown(launch, 'reading unreadable')
     return data
 
 
@@ -162,21 +205,27 @@ def _span(quiet: timedelta) -> str:
     return f'{hours}h{minutes:02d}m' if hours else f'{minutes}m'
 
 
-def describe(data: dict, now: datetime) -> str:
+def describe(data: dict, now: datetime, *, detail: bool = False) -> str:
+    """The reading in plain words; with ``detail`` (qd watch on one seat), a refused row's item kinds too."""
     quiet = quiet_for(data, now)
     if quiet is None:
-        return f"person's quiet time unknown: {data['reason']}"
+        line = f"person's quiet time unknown: {data['reason']}"
+        return f"{line} ({items_text(data['items'])})" if detail and data.get('items') else line
     return f'person quiet for {_span(quiet)}'
 
 
-def summary(seat, now: datetime | None = None) -> dict:
-    """What qd watch and qd status show: plain words and the figures behind them, from the fact."""
+def summary(seat, now: datetime | None = None, *, detail: bool = False) -> dict:
+    """What qd watch and qd status show: plain words and the figures behind them, from the fact. Only qd watch's
+    detail (``detail``) carries a refused row's item kinds; status and the status line never do."""
     now = now or datetime.now(timezone.utc)
     data = fact(seat)
     quiet = quiet_for(data, now)
-    return dict(text=describe(data, now), last_input_at=data.get('at'),
-                quiet_seconds=int(quiet.total_seconds()) if quiet is not None else None,
-                reason=data.get('reason'))
+    reading = dict(text=describe(data, now, detail=detail), last_input_at=data.get('at'),
+                   quiet_seconds=int(quiet.total_seconds()) if quiet is not None else None,
+                   reason=data.get('reason'))
+    if detail and data.get('items'):
+        reading['items'] = data['items']
+    return reading
 
 
 # -- one wake per readiness ---------------------------------------------------------------------

@@ -122,19 +122,27 @@ def suppressed(row):
 
 
 DATA_FLOW = 'native compaction history refused at data-flow-records row: unknown native data-flow metadata'
+
+
+def items(words):
+    """The refused data-flow row's shape and item kinds, in fixed words, as qd watch's detail says them."""
+    return f'{DATA_FLOW} ({words})'
 SUPPRESSION = 'native compaction history refused at history-suppression row: unknown history suppression'
 
 NEAR_MISSES = {
     # A remote input beside response entries is the mixed form: still held, never read past.
     'remote input beside a response': (plain, lambda row: row['records'].append(
-        dict(response_id='msg_synthetic1', listed=True)), DATA_FLOW),
-    'two remote inputs in a plain row': (plain, lambda row: row['records'].append(remote_input(3)), DATA_FLOW),
-    'a remote input with an extra field': (plain, lambda row: row['records'][0].update(no_message=True), DATA_FLOW),
+        dict(response_id='msg_synthetic1', listed=True)),
+        items('plain row: 1 Remote Control input, 1 unmeasured item')),
+    'two remote inputs in a plain row': (plain, lambda row: row['records'].append(remote_input(3)),
+                                         items('plain row: 2 Remote Control input')),
+    'a remote input with an extra field': (plain, lambda row: row['records'][0].update(no_message=True),
+                                           items('plain row: 1 unmeasured item')),
     'a remote input whose event id is not an event id': (plain, lambda row: row['records'][0].update(
-        event_id=SECRET), DATA_FLOW),
+        event_id=SECRET), items('plain row: 1 unmeasured item')),
     'a plain row with an extra key': (plain, lambda row: row.update(extra=SECRET), DATA_FLOW),
-    'a snapshot with an unmeasured item': (snapshot, lambda row: row['records'].append(dict(tool_name=SECRET)),
-                                           DATA_FLOW),
+    'a snapshot with an unmeasured item': (snapshot, lambda row: row['records'].append(dict(tool_name=SECRET)), items(
+        'snapshot row: 1 Remote Control link, 1 Remote Control input, 2 tool reference, 1 unmeasured item')),
     'a snapshot not set true': (snapshot, lambda row: row.update(snapshot=1), DATA_FLOW),
     'another suppression cause': (suppressed, lambda row: row.update(cause=SECRET), SUPPRESSION),
     'an account beside a migration': (lambda row: suppressed(row) and row['cause'] == 'migration',
@@ -272,6 +280,8 @@ def test_the_reason_reaches_status_and_the_detailed_watch(ship_view, monkeypatch
 
     detail = f'compaction count unknown: native compaction history refused at {kind} row: {check}'
     summary = detail
+    if kind == 'data-flow-records':
+        detail += ' (plain row: 1 unmeasured item)'  # qd watch's detail alone; status says the check alone
     if label is not None:
         summary = 'compaction count unknown: its record has a row of a kind the ship does not know yet'
         if label:
