@@ -1073,7 +1073,9 @@ def test_a_screen_killed_just_after_its_piece_leaves_the_record_listed_and_the_w
         trusted_launch(w, 4)
         w.svc.account_records(process_table={})
         assert w.svc.ledger.ingested(named) == 1, 'its cut turn is accounted'
-        assert hand_transcripts.run(w.svc, now=w.now, limit=0) == 1 and not named.exists(), 'retired by the walk'
+        declined = []
+        assert hand_transcripts.run(w.svc, now=w.now, limit=0, declined=declined) == 1 and not named.exists(), \
+            f"retired by the walk; declined: {[guard for *_, guard in declined]}"
         assert holds(home, strings) == [], 'nothing under the hand\'s home holds the case\'s text'
         assert record_location.resolve(named).is_relative_to(runtime / 'retired' / 'hand-transcripts')
         assert not pr_screen.screening_left(runtime, 'hand')
