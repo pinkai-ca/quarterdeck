@@ -805,6 +805,17 @@ def _rebase_launchers(candidate: Path, live: Path) -> None:
                 csv.writer(stream).writerows(rows)
 
 
+def _compile_staged_bytecode(candidate: Path, live: Path) -> None:
+    library = candidate / 'lib'
+    # A copied cache directory must not redirect compilation out of staging.
+    if any(path.is_symlink() for path in library.rglob('__pycache__')):
+        raise ShipError('staged environment has a linked bytecode cache')
+    # A copied cache can still be current for its source but name a different path.
+    _run([str(candidate / 'bin/python'), '-I', '-m', 'compileall', '-q', '-f',
+          '-s', str(candidate), '-p', str(live), '-e', str(candidate),
+          '-o', '0', '-o', '1', '-o', '2', str(library)], 'compiling archived bytecode')
+
+
 def stage_disposable_copy(origin: Ship, disposable: Ship) -> Path:
     """Install the origin's proved commit in an empty runtime without touching its live copy."""
     from tempfile import TemporaryDirectory
@@ -1057,7 +1068,8 @@ def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
                          'making ship environment')
                 cause = 'package build failed'
                 _run([str(backup / 'bin/python'), '-m', 'pip', 'install', '--quiet', '--no-index', '--no-deps',
-                      '--no-build-isolation', str(staging)], 'installing archived commit')
+                      '--no-build-isolation', '--no-compile', str(staging)], 'installing archived commit')
+                _compile_staged_bytecode(backup, live)
                 _rebase_launchers(backup, live)
                 _phase(ship, data, 'resources')
                 share = backup / 'share/quarterdeck'

@@ -169,10 +169,14 @@ class Transaction:
         elif argv[1:3] == ['-m', 'pip']:
             self.calls.append(('install',))
             assert Path(argv[0]) == backup / 'bin/python'
-            assert '--no-index' in argv
+            assert '--no-index' in argv and '--no-compile' in argv
             (backup / 'content.txt').write_text('new candidate')
             if self.failure == 'install':
                 raise ShipError('synthetic install failed')
+        elif argv[1:4] == ['-I', '-m', 'compileall']:
+            assert Path(argv[0]) == backup / 'bin/python'
+            assert argv[-1] == str(backup / 'lib')
+            assert argv[argv.index('-p') + 1] == str(live)
         else:
             pytest.fail(f'unexpected command at synthetic seam: {doing}')
         return SimpleNamespace(returncode=0, stdout='synthetic')

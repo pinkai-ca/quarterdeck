@@ -1,8 +1,11 @@
 """A separate reader watches real installed paths through forward sync and back."""
 
+import importlib.util
 import json
+import marshal
 import os
 from pathlib import Path
+import py_compile
 import select
 import subprocess
 import sys
@@ -57,6 +60,19 @@ def test_installed_paths_survive_forward_and_back(tmp_path, monkeypatch):
                    if path.is_file() and os.access(path, os.X_OK))
     assert {live_bin / name for name in ('qd', 'qd-fakeharness', 'python', 'python3')} <= set(paths)
     assert {fixed / name for name in ('qd', 'qd-fakeharness')} <= set(paths)
+    live = live_bin.parent
+    relative_package = next(live.glob('lib/python*/site-packages/quarterdeck')).relative_to(live)
+    samples = (relative_package / '__init__.py', relative_package / 'cli.py',
+               relative_package.parent / 'pip/__init__.py')
+
+    def stored_filename(source, optimization):
+        cache = Path(importlib.util.cache_from_source(source, optimization=optimization))
+        return marshal.loads(cache.read_bytes()[16:]).co_filename
+
+    def bytecode_boundary(root):
+        for relative in samples:
+            for optimization in ('', 1, 2):
+                assert stored_filename(root / relative, optimization) == str(live / relative)
 
     def boundary(commit_id, version):
         fact = copy_state.current(copy_state.read(runtime))
@@ -64,6 +80,7 @@ def test_installed_paths_survive_forward_and_back(tmp_path, monkeypatch):
         assert fact['proof'] == 'good' and fact['proof_command'] == 'laws'
         assert copy_state.usable(live_bin.parent, fact) is None
         assert copy_state.root_id(live_bin.parent) == live_root
+        bytecode_boundary(live)
         package, digest = install.package_origin(live_bin.parent, True)
         assert package.is_relative_to(live_bin.parent) and digest == fact['package_digest']
         for qd in (live_bin / 'qd', fixed / 'qd'):
@@ -94,12 +111,25 @@ def test_installed_paths_survive_forward_and_back(tmp_path, monkeypatch):
         run, rename, exchange = install._run, Path.rename, install._exchange
 
         def watched_run(argv, doing, **kwargs):
-            if doing != 'installing archived commit':
-                return run(argv, doing, **kwargs)
-            witness('before pip')
-            result = run(argv, doing, **kwargs)
-            witness('after pip')
-            return result
+            staged = runtime / 'venv.backup'
+            if doing == 'installing archived commit':
+                # Pip won't reinstall itself. Give the copied dependency a valid cache
+                # with a stale filename so the compile step must overwrite it.
+                copied = staged / samples[-1]
+                py_compile.compile(str(copied), optimize=1, doraise=True)
+                assert stored_filename(copied, 1) == str(copied)
+                witness('before pip')
+                result = run(argv, doing, **kwargs)
+                witness('after pip')
+                return result
+            if doing == 'compiling archived bytecode':
+                witness('before bytecode')
+                result = run(argv, doing, **kwargs)
+                bytecode_boundary(staged)
+                bytecode_boundary(live)
+                witness('after bytecode')
+                return result
+            return run(argv, doing, **kwargs)
 
         def watched_rename(source, destination):
             result = rename(source, destination)
@@ -133,8 +163,9 @@ def test_installed_paths_survive_forward_and_back(tmp_path, monkeypatch):
     assert [event for event, _ in events].count('after exchange bin') == 2
     rounds = dict(events)
     assert rounds['after pip'] > rounds['before pip']
+    assert rounds['after bytecode'] > rounds['before bytecode']
     assert rounds['back complete'] > rounds['forward complete']
     print(f'{ship.name}: {len(paths)} executable paths, {len(events)} synchronized observations, '
           f'{rounds["forward complete"]} forward and {rounds["back complete"] - rounds["forward complete"]} '
-          'rollback sweeps, zero unavailable paths. '
+          f'rollback sweeps, zero unavailable paths, {len(samples) * 3} bytecode paths per copy. '
           + ', '.join(str(path.relative_to(runtime)) for path in paths))
