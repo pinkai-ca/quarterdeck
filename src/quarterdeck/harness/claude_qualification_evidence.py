@@ -10,8 +10,8 @@ from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refu
                      reactive_auto_boundary_shape, terminal_api_error_shape, typed_paste_shape, unwrap,
                      usage_refusal_attachment_shape, usage_tokens)
 from .claude_qualification_hook import BACKGROUND, FOREGROUND
-from .claude_background import (bridge_link_event, bridge_pointer, bridge_status_shape, linked_user_notice_shape,
-                                native_task_id)
+from .claude_background import (LATE_ATTACHMENT_LEAD, bridge_link_event, bridge_pointer, bridge_status_shape,
+                                linked_user_notice_shape, native_task_id)
 from .claude_children import blocks
 
 BASELINE = 'Reply with QD-BASELINE. Use no tools.'
@@ -141,6 +141,25 @@ def _baseline_turn(data, launch, rows):
     return baseline_turn_closed(rows, data['session'], launch, first)
 
 
+# Measured on 2.1.331 (the seventh witness's baseline): the program's startup attachments, parented in a chain
+# straight from the reserved root prompt, stamped up to one millisecond before it. The same lead the reader takes for
+# an absorbed notice's attachment (claude_background.LATE_ATTACHMENT_LEAD).
+STARTUP_ATTACHMENTS = ('environment', 'model', 'deferred_tools_delta', 'agent_listing_delta')
+STARTUP_LEAD = LATE_ATTACHMENT_LEAD
+
+
+def _earliest(row, chain):
+    """The earliest a linked row may be stamped: its parent's time. One exception, as measured: a startup attachment
+    parented to the reserved root prompt itself may be stamped up to STARTUP_LEAD before it. Each later row, a
+    startup attachment too, keeps its parent's time as its bound."""
+    parent = when(chain[-1]['timestamp'])
+    detail = row.get('attachment')
+    if (len(chain) == 1 and row.get('type') == 'attachment' and isinstance(detail, dict)
+            and detail.get('type') in STARTUP_ATTACHMENTS):
+        return parent - STARTUP_LEAD
+    return parent
+
+
 def baseline_turn_closed(rows, session, launch, first):
     """A missing linked end may be appended. A contradictory linked row cannot be repaired by append."""
     if first is None:
@@ -150,7 +169,7 @@ def baseline_turn_closed(rows, session, launch, first):
         if row.get('parentUuid') != chain[-1]['uuid']:
             continue
         uid = row.get('uuid')
-        if (not _fresh(row, launch, session) or when(row['timestamp']) < when(chain[-1]['timestamp'])
+        if (not _fresh(row, launch, session) or when(row['timestamp']) < _earliest(row, chain)
                 or not isinstance(uid, str) or not uid):
             raise ValueError('baseline turn has a contradictory linked row')
         chain.append(row)

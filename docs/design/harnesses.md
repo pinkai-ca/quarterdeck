@@ -233,7 +233,13 @@ idle pane and exact draft before Enter.
 After the key-send command returns, a separate 25-second window observes
 the ordinary seat join. A verified empty inventory, undated rows, or a tail
 whose observed bytes only grow can wait within that window. Only a complete,
-dated record joined by the seat can establish the turn. Its path, device,
+dated record joined by the seat can establish the turn. The turn's rows follow their parents in time, with one
+measured exception: the program's startup attachments (environment, model,
+deferred_tools_delta, agent_listing_delta), the first one parented to the
+reserved root prompt, may be stamped up to 1 ms before that prompt, the
+same lead the reader takes for an absorbed attachment. Any other kind, a
+longer lead or an attachment after another row of the turn still holds as
+contradictory. Its path, device,
 inode, native session and bytes must agree with the boundary. The first
 ordinary input must match the reserved payload, session and version, be
 unique, and be dated at or after the submit boundary. Native usage and the

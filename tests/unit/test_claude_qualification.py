@@ -895,6 +895,7 @@ TURN_HOLDS = {
     'wrong-input': 'baseline record contradictory',
     'wrong-version': 'baseline record contradictory',
     'wrong-session': 'baseline record contradictory',
+    'startup-attachments-2ms': 'baseline record contradictory',
     'oversized-record': 'baseline record oversized',
 }
 NO_BASELINE_SUBMIT = {
@@ -920,6 +921,7 @@ RESUME_HOLDS = {
                                      'manual-compact', 'late-append', 'no-record', 'startup-appends', 'absent-then-startup',
                                      'tail-completes', 'undated-record', 'tail-before-enter', 'dated-during-join',
                                      'record-advances-during-poll', 'partial-first-row', 'dated-tail-without-newline',
+                                     'startup-attachments-early',
                                      'startup-measured-undated', 'startup-measured-dated',
                                      *START_HOLDS, *TURN_HOLDS, *RESUME_HOLDS, *REMOTE_CASES])
 def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_posts_one_hold(
@@ -1319,6 +1321,18 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                     stream.write('{private-malformed-row-marker}\n')
             elif missing not in ('no-new-record', 'record-advances-during-poll'):
                 rows = old_rows()
+                if missing in ('startup-attachments-early', 'startup-attachments-2ms'):
+                    # As the seventh witness measured: the root's startup attachments, the first two stamped early.
+                    lead = 0.001 if missing == 'startup-attachments-early' else 0.002
+                    chain, parent = [], rows[0]['uuid']
+                    kinds = ('environment', 'model', 'deferred_tools_delta', 'agent_listing_delta')
+                    for index, kind in enumerate(kinds):
+                        uid = f'old-startup-{index}'
+                        chain.append(row('attachment', 1 - lead if index < 2 else 1, uid, parent,
+                                         attachment={'type': kind}))
+                        parent = uid
+                    rows[1]['parentUuid'] = parent
+                    rows = [rows[0], *chain, *rows[1:]]
                 if missing == 'undated-record':
                     self.seat.append(startup_rows()[1:])
                     self.seat.register_bridge(startup_rows())
@@ -1488,7 +1502,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                                       'tail-completes', 'undated-record', 'tail-before-enter',
                                       'record-advances-during-poll', 'partial-first-row',
                                       'dated-tail-without-newline', 'startup-measured-undated',
-                                      'startup-measured-dated')
+                                      'startup-measured-dated', 'startup-attachments-early')
     assert (state.cleaned, state.result.state) == (1, 'held' if held else EVIDENCE_STATE)
     first_result = state.result
     Service.stage_program_releases(service)
