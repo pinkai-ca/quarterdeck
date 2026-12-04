@@ -9,7 +9,7 @@ from quarterdeck import handoff_refresh, person_quiet, post, recovery, write_bou
 from quarterdeck.door import Door
 from quarterdeck.harness import claude, claude_background
 from quarterdeck.harness.fake import FakeHarness
-from tests.contract.test_claude_2331_background import stopped_notice
+from tests.contract import test_claude_2331_background as background_rows
 from tests.contract import test_claude_own_watch as watch_rows
 from tests.unit.test_claude_task_notice_consumption import AT, HELD, NOTICE, SESSION, VERSION, prompt, root, stamp, write_rows
 
@@ -145,7 +145,7 @@ def test_refresh_accepts_a_native_close_with_an_unresolved_carrier(tmp_path, mon
     rows = closed_typed_turn()
     if old:
         # The resume stop has no native queue slot. Its task belongs to a prior process.
-        stop = stopped_notice(8)[-1]
+        stop = background_rows.stopped_notice(8)[-1]
         rows += [dict(stop, sessionId=SESSION, parentUuid='typed-end', uuid='synthetic-stopped')]
         for index in range(4):
             rows += carrier_turn(10 + index * 10, f'old-{index}', rows[-1]['uuid'])
@@ -162,7 +162,8 @@ def test_refresh_accepts_a_native_close_with_an_unresolved_carrier(tmp_path, mon
 def test_handoff_turn_followed_by_three_carriers_is_stale(tmp_path, monkeypatch):
     rows = closed_typed_turn()
     rows[1:1] = old_task_holds()
-    rows.append(dict(stopped_notice(8)[-1], sessionId=SESSION, parentUuid='typed-end', uuid='synthetic-stopped'))
+    rows.append(dict(background_rows.stopped_notice(8)[-1], sessionId=SESSION,
+                     parentUuid='typed-end', uuid='synthetic-stopped'))
     for index in range(4):
         tool = 'ordinary' if index == 0 else 'watch'
         rows += carrier_turn(10 + index * 10, f'old-{index}', rows[-1]['uuid'], tool=tool)
@@ -175,6 +176,33 @@ def test_handoff_turn_followed_by_three_carriers_is_stale(tmp_path, monkeypatch)
     assert refresh_close(state).turn == turns[-1] and refresh_close(state).tail_clear
     assert state.queue_holds == ('stopped notice: carrier-unsettled (1)',
                                  'task queue: early-watch-binding-unproved, intervening-turn, recorded-carrier-unmatched')
+
+
+@pytest.mark.parametrize('kind', ['interim', 'finished'])
+@pytest.mark.parametrize('later', [False, True], ids=['closed', 'later-row'])
+def test_a_subagent_notice_can_open_the_handoff_turn(tmp_path, monkeypatch, kind, later):
+    call, result = background_rows.agent_rows()
+    call.update(uuid='agent-call', parentUuid='typed')
+    result.update(uuid='agent-result', parentUuid='agent-call')
+    notices = background_rows.agent_notice(50, kind)
+    notices[-1].update(uuid='agent-notice', parentUuid='typed-end')
+    rows = [prompt(0, 'typed', None, 'typed-prompt'), call, result,
+            answer(5, 'typed', 'agent-result'), duration(6, 'typed', 'typed-answer'),
+            *notices, answer(55, 'handoff', 'agent-notice'), duration(56, 'handoff', 'handoff-answer')]
+    child = tmp_path / SESSION / 'subagents' / f'agent-{background_rows.CHILD}.jsonl'
+    background_rows.write(child, background_rows.child_rows())
+    reason = None
+    if later:
+        rows.append(root('system', 57, 'later', 'handoff-end', subtype='synthetic'))
+        reason = 'later record row is not proved'
+
+    state, turns = assert_check(tmp_path, monkeypatch, rows, reason)
+    proof = refresh_close(state)
+    assert proof.turn == turns[-1] and proof.input_at == at(50.02)
+    assert proof.tail_clear is (not later)
+    assert state.completed_turns == tuple(turns) and state.queue_error is None
+    assert state.queued == state.consumed == ()
+    assert state.pending_tools == (('Agent',) if kind == 'interim' else ())
 
 
 def background_call(second, name, parent, prompt_id, *, watch=True):
@@ -391,8 +419,8 @@ def test_only_the_measured_metadata_shape_can_follow_the_duration(tmp_path, monk
             duration(56, 'handoff', 'handoff-answer'), row]
     state, _ = assert_check(tmp_path, monkeypatch, rows)
     assert refresh_close(state).tail_clear
-    assert_check(tmp_path, monkeypatch, [*rows[:-1], dict(row, timestamp=stamp(56))],
-                 'later record row is not proved')
+    for extra in (dict(timestamp=stamp(56)), dict(unexpected=True), dict(uuid='unexpected')):
+        assert_check(tmp_path, monkeypatch, [*rows[:-1], dict(row, **extra)], 'later record row is not proved')
 
 
 @pytest.mark.parametrize('change', [

@@ -1690,7 +1690,7 @@ class _Reader(JsonLinesReader):
                         self.open['carrier_slot'] = self.task_queue.carrier_slot
                 else:
                     self.children.notice(notice, enqueued_at)
-                    self.start_notice_turn(at)
+                    self.start_notice_turn(at, refresh_input=entry)
             return
         if kind == 'ai-title' and not ai_title(entry):
             self.tools_known = False
