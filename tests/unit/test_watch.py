@@ -44,6 +44,40 @@ def test_an_unreadable_record_pointer_reads_unknown_with_its_reason(drydock, mon
     assert pointer.read_bytes() == b"\xff"
 
 
+@pytest.mark.usefixtures('synthetic_disk_room')
+def test_collect_isolates_a_seat_without_a_program(drydock, monkeypatch):
+    from types import SimpleNamespace
+
+    from quarterdeck import auth_failure, post, program_rollout
+    from quarterdeck.seat import Seat
+    from quarterdeck.ship import load
+
+    ship = load(drydock)
+    unreadable = Seat(ship, ship.seat('captain'), None)
+    peer = Seat(ship, ship.seat('worker-1'), None)
+    unreadable.spec = SimpleNamespace(**{name: value for name, value in vars(unreadable.spec).items()
+                                        if name != 'harness'})
+    monkeypatch.setattr(watch, 'seats', lambda *args: [unreadable, peer])
+    monkeypatch.setattr(auth_failure, 'status', lambda seat: 'generated sign-in failure' if seat is peer else None)
+
+    def release_status(ship, *, seat_programs, seats, **kwargs):
+        assert seat_programs == {peer.name: peer.spec.harness}
+        assert seats == [peer]
+        return []
+
+    monkeypatch.setattr(program_rollout, 'status', release_status)
+    store = post.Store(ship.runtime)
+    store.new('order', 'desk', peer.name, 'Generated waiting order')
+
+    facts, collection = watch.collect(ship, None, store=store, login=[])
+
+    assert collection.selected == [unreadable, peer]
+    assert facts.seat_holds == ['captain: release program reading unavailable']
+    assert facts.waiting == 1
+    assert facts.sign_in_failures == ['worker-1: generated sign-in failure']
+    assert facts.needs_human == [peer.name]
+
+
 def test_the_status_line_says_everything_that_waits():  # law: nothing-waits-silently
     quiet = Facts(service="ok", waiting=0, oldest=0, blind=0)
     assert quiet.line() == "service ok · 0 waiting · qd status"

@@ -10,6 +10,7 @@ import pytest
 
 from quarterdeck import auth_failure, watch
 from quarterdeck.harness.types import AUTHENTICATION, State, TurnFailure
+from quarterdeck.ship import SeatSpec
 
 
 def environment(tmp_path, monkeypatch, *, human=False):
@@ -167,7 +168,7 @@ def test_status_line_names_authentication_with_no_open_order(tmp_path, monkeypat
     monkeypatch.setattr(watch, 'Door', lambda s: SimpleNamespace(human_obstruction=lambda: (watch.Reading(False, AUTHENTICATION, 'needs a human'), AUTHENTICATION)))
     ship = seat.ship
     ship.workspace = tmp_path
-    seat.spec = SimpleNamespace(pools=['synthetic-pool'])
+    seat.spec = SeatSpec(seat.name, 'office' if human else 'crew', 'worker', 'codex', ('synthetic-pool',))
     monkeypatch.setattr(auth_failure.turn_failure, 'current', Mock(return_value=state.failure))
     monkeypatch.setattr(watch, 'seats', lambda *a: [seat])
     monkeypatch.setattr(watch, 'limit_state', lambda *a, panes=None: ([], [], []))

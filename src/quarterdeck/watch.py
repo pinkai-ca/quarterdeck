@@ -1465,11 +1465,19 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     from . import brief_change, compaction_alert, jail_end, ledger_recovery, model_mismatch, pr_screen, stop_barrier, write_bound
     from . import program_holds, program_rollout, raise_notice
     outcomes, outcome_errors = check_reading if check_reading is not None else check_outcome.collect(ship.runtime)
+    seat_programs = {}
+    for seat in selected:
+        if not isinstance(seat, UnresolvedSeat):
+            with _one_seat(seat.name, reading.prefix['seat_holds']):
+                program = getattr(seat.spec, 'harness', None)
+                if not isinstance(program, str) or not program:
+                    raise ValueError(f'{seat.name}: release program reading unavailable')
+                seat_programs[seat.name] = program
     release_holds, release_notices = {}, []
     release_failures = program_rollout.status(ship, seat_holds=release_holds, details=release_notices,
-                                             seat_programs={seat.name: seat.spec.harness for seat in selected
-                                                            if not isinstance(seat, UnresolvedSeat)},
-                                             seats=readable, store=store, attempts=attempts)
+                                             seat_programs=seat_programs,
+                                             seats=[seat for seat in readable if seat.name in seat_programs],
+                                             store=store, attempts=attempts)
     if release_holds:
         reading.prefix['needs_human'] = list(release_holds)  # law: nothing-waits-silently
         reading.prefix['seat_holds'].extend(f'{name}: {reason}' for name, reason in release_holds.items())
