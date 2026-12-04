@@ -38,7 +38,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `output.py` | one shape for every reading, rendered for a person or serialized as JSON |
 | `closed_pipe.py` | a completed command keeps its own status when a standard output pipe closes; only the broken stream is retired |
 | `paste_refusal.py` | proved owned-unsubmitted paste cleanup, and refusal evidence scoped by payload, version and geometry |
-| `pending.py`, `delivery_record.py` | saved paste evidence and historical receipts; the service schedules each message |
+| `pending.py`, `delivery_record.py` | saved paste evidence, temporary check inbox registration and historical receipts |
 | `post_sender.py` | whether a post with no seat named may sign as the operator or `--from`: refused when this process runs in a seat's session of the ship posted to or a fleet peer: by its ancestry, or a program's measured process marker, joined to a launch record by process id and start time; or, apart from that, by a program's measured marker beside a declared seat's own home, every link resolved; or, inside a jail, which hides the pane, by the jail's own first process with HOME in a declared seat's own folder |
 | `post_notices.py` | derived settlement of exact informational notices; never a read receipt |
 | `post_view.py` | a jailed seat's view of the post: copies of what it sent or received, a refused message only as its notice, its own inbox, the shorts taken; kept by the service, bound in the post's place |
@@ -85,7 +85,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `claude_qualification.py` | once-per-digest qualification, sweep and input reservations, temporary seat preparation and visible case outcomes |
 | `claude_qualification_evidence.py` | the bounded screen and record observations checked against the qualification contract |
 | `claude_qualification_hook.py` | the disposable probe’s fixed tools and one child reservation |
-| `claude_qualification_seat.py` | the private seat collector and its four candidate inputs through the Door |
+| `claude_qualification_seat.py` | the private seat collector, its Door and inbox watch, and bounded refusal diagnostics |
 | `claude_qualification_shapes.py` | bounded, sanitized record shapes for a held disposable qualification |
 | `claude_release.py` | Claude Code native publisher discovery, signed manifest verification and immutable candidate staging in private ship runtime |
 | `capabilities.py` | what each adapter declares of its harness's efforts and defaults, the checks of a seat's `model` and `effort` against that, and the words for a program's own default |

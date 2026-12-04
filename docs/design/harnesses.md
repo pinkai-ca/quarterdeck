@@ -254,8 +254,13 @@ case whose saved evidence is the native record, from the baseline turn to
 the remote cleanup, keeps the whole record within the read's 4 MiB: its
 checks replay only on every row (one session on every row, and per case the
 reserved input, the bytes before Enter, the turn's chain or the resumed
-prefix). A fixed list names those cases. Every other capture, a launch, a
+prefix). The list includes busy watch, own watch and Bash restart. Every
+other capture, a launch, a
 screen frame or the operator's reading, keeps its 256 KiB cap.
+The private qualification seat uses the temporary check inbox and keeps its
+normal crew door. Its live check registration lets it run and re-arm
+`qd inbox --wait` inside the throwaway until the collector retires the seat.
+
 Only an accepted turn supplies the prefix saved for resume. A missing
 resumed record, a changed path, device/inode or session, and a changed byte
 prefix have separate hold reasons. Complete rows appended to the same
@@ -286,8 +291,11 @@ The context keeps its first frame and its last three. The remote observation
 keeps its branch for the baseline, the candidate's resume and its cleanup:
 connected, disconnected, record unreadable, prefix changed, native pointer
 unreadable or mismatched, no proved connection, or bridge rows without a
-native pointer. It also keeps each bridge-session row's position, whether it
-is the measured pointer, and whether its status and link-event rows held.
+native pointer. It keeps the first eight bridge-session positions of the
+current launch after any saved prefix and counts later ones. These positions
+are offsets in the whole record. Each shows whether the pointer, status and
+link-event rows held. Rejected turn and resume candidates keep the indexes
+and shapes read at the failing check.
 The type allowlist includes every row kind the Claude reader itself knows.
 The seat waits for the evidence's own readiness on a frame captured at each
 poll. A candidate that never shows one holds as `candidate composer

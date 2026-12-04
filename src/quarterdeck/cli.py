@@ -1867,8 +1867,9 @@ def _inbox_target(ship: shipmod.Ship, name: str | None):
     def validate():
         if check_inbox_owner(ship.runtime, chosen) != owner:
             raise ShipError(f'{chosen}: temporary check inbox ownership changed')
+        return owner.get('watch', False)
 
-    return chosen, owner['human'], validate
+    return chosen, owner['human'] or owner.get('watch', False), validate
 
 
 def cmd_thread(args: argparse.Namespace) -> Reading:
@@ -1911,7 +1912,7 @@ def cmd_thread(args: argparse.Namespace) -> Reading:
 
 def cmd_inbox(args: argparse.Namespace) -> Reading | None:
     ship = load_ship(args)
-    seat, human, validate = _inbox_target(ship, args.seat)
+    seat, may_wait, validate = _inbox_target(ship, args.seat)
     operator_name = getattr(ship, 'operator', None)
     operator_seat = operator_name.lower() if isinstance(operator_name, str) and operator_name else None
     operator = operator_seat is not None and seat == operator_seat
@@ -1919,7 +1920,7 @@ def cmd_inbox(args: argparse.Namespace) -> Reading | None:
     if not args.wait:
         # A hand reads only what is open for it, as its inbox file does; --all still prints the whole history.
         open_only = not args.all and role == 'hand'
-        excluded = desk_request.printed_ids(ship.runtime, seat) if not args.all and human and operator else ()
+        excluded = desk_request.printed_ids(ship.runtime, seat) if not args.all and may_wait and operator else ()
         store = post.Store(ship.runtime)
 
         def read(view):
@@ -1930,7 +1931,7 @@ def cmd_inbox(args: argparse.Namespace) -> Reading | None:
             validate()
         return Reading(data,
                        lambda data: post.render_inbox_reading(data).rstrip("\n"))
-    if not human:
+    if not may_wait:
         raise ShipError(f"{seat} is reached through its door; --wait is for seats in a human's session")
     shipmod.fence(ship)
     ready = post.operator_ready(ship.runtime, seat) if operator else None
@@ -1943,8 +1944,7 @@ def cmd_inbox(args: argparse.Namespace) -> Reading | None:
         second = None
     else:
         messages, opened, second = ready
-    if validate is not None:
-        validate()
+    check_watch = validate() is True if validate is not None else False
     # A message this watch's seat was given before (a print judged blind, a resend) says it is a second delivery.
     if second is None:
         now = {attempt.path for attempt in opened}
@@ -1964,7 +1964,9 @@ def cmd_inbox(args: argparse.Namespace) -> Reading | None:
             return text.removesuffix("\n")  # the emitter adds the final newline
         caller = os.environ.get('QD_SEAT') or operator_seat
         target = () if caller == seat else (seat,)
-        return text + watch_instruction(qd_command(ship.folder, 'inbox', '--wait', *target))
+        # The private qualification observes the native callback for this exact bare watch command.
+        command = 'qd inbox --wait' if check_watch and not target else qd_command(ship.folder, 'inbox', '--wait', *target)
+        return text + watch_instruction(command)
 
     batch = Reading(data, render_batch)
     from . import inbox_watch

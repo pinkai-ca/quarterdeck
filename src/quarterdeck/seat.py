@@ -2962,7 +2962,7 @@ def collect_check_cleanup_notices(notices: list[str]) -> Iterator[None]:
 @contextmanager
 def temporary_seat(ship: Ship, tmux: Tmux, spec: SeatSpec, orders: list[post.Message], purpose: str,
                    *, installed_version: str | None = None, human: bool = False, check_inbox: bool = False,
-                   minimal_opening: str | None = None) -> Iterator[Seat]:
+                   check_watch: bool = False, minimal_opening: str | None = None) -> Iterator[Seat]:
     """Own a fresh temporary seat through transport retirement and every teardown stage.
 
     Callers register only orders this operation opened. Posts and receipts remain;
@@ -3027,7 +3027,7 @@ def temporary_seat(ship: Ship, tmux: Tmux, spec: SeatSpec, orders: list[post.Mes
                 task.mkdir(exist_ok=False)
                 task_created = True
             lifetime.enter_context(pending.check_inbox_registration(
-                ship.runtime, seat.name, human, enabled=check_inbox))
+                ship.runtime, seat.name, human, enabled=check_inbox, watch=check_watch))
             from . import disposable_lease
             disposable_lease.require_armed(ship, f"{seat.name}'s launch")
             session_id = tmux.new_session(session.title, env={"QD_SHIP": str(ship.folder)})

@@ -148,12 +148,16 @@ def _joined(data, launch):
     return rows
 
 
-def baseline_joined(data):
+def baseline_joined(data, *, rows=None, j=PLAIN):
     """Check the bounded snapshot against the same first-timestamp rule as the fresh seat join."""
     launch = data['launch']
     try:
-        rows = _joined(data, launch)
-        first = next((when(row['timestamp']) for row in rows if row.get('timestamp')), None)
+        if rows is None:
+            rows = _joined(data, launch)
+        first_row = next((row for row in rows if row.get('timestamp')), None)
+        if first_row is not None:
+            j.saw((first_row,))
+        first = when(first_row['timestamp']) if first_row is not None else None
         start = when(launch['at'])
         return launch['resume'] is None and first is not None and start is not None and first >= start
     except (TypeError, ValueError, RecursionError):
@@ -166,9 +170,13 @@ def baseline_prompt(row):
     return None
 
 
-def baseline_input_index(rows, session, launch, start, submitted):
-    inputs = [(i, text.strip()) for i, row in enumerate(rows)
-              if (text := baseline_prompt(row)) is not None]
+def baseline_input_index(rows, session, launch, start, submitted, j=PLAIN):
+    inputs = []
+    for index, row in enumerate(rows):
+        if row.get('type') == 'user':
+            j.saw((row,))
+        if (prompt := baseline_prompt(row)) is not None:
+            inputs.append((index, prompt.strip()))
     if not inputs:
         return None
     if len(inputs) != 1 or inputs[0][0] < start or inputs[0][1] != BASELINE:
@@ -182,7 +190,7 @@ def baseline_input_index(rows, session, launch, start, submitted):
     return first
 
 
-def _baseline_turn(data, launch, rows):
+def _baseline_turn(data, launch, rows, j=PLAIN):
     boundary = data['submission']
     raw = data['record'].encode()
     submitted = when(boundary['at'])
@@ -194,8 +202,8 @@ def _baseline_turn(data, launch, rows):
     if (prefix and not prefix.endswith(b'\n')) or hashlib.sha256(prefix).hexdigest() != boundary['sha256']:
         return False
     start = prefix.count(b'\n')
-    first = baseline_input_index(rows, data['session'], launch, start, submitted)
-    return baseline_turn_closed(rows, data['session'], launch, first)
+    first = baseline_input_index(rows, data['session'], launch, start, submitted, j)
+    return baseline_turn_closed(rows, data['session'], launch, first, j)
 
 
 # Measured on 2.1.331 (the seventh witness's baseline): the program's startup attachments, parented in a chain
@@ -217,14 +225,16 @@ def _earliest(row, chain):
     return parent
 
 
-def baseline_turn_closed(rows, session, launch, first):
+def baseline_turn_closed(rows, session, launch, first, j=PLAIN):
     """A missing linked end may be appended. A contradictory linked row cannot be repaired by append."""
     if first is None:
         return False
     chain = [rows[first]]
+    j.saw(chain)
     for row in rows[first + 1:]:
         if row.get('parentUuid') != chain[-1]['uuid']:
             continue
+        j.saw((row,))
         uid = row.get('uuid')
         if (not _fresh(row, launch, session) or when(row['timestamp']) < _earliest(row, chain)
                 or not isinstance(uid, str) or not uid):
@@ -245,10 +255,12 @@ def _fresh(row, launch, session):
             and row.get('isSidechain') is False)
 
 
-def _chain(rows, launch, session, text, *, wrapped=False):
+def _chain(rows, launch, session, text, *, wrapped=False, j=PLAIN):
     root = None
     found = []
     for row in rows:
+        if row.get('type') == 'user' or found and row.get('parentUuid') == found[-1]['uuid']:
+            j.saw((row,))
         if not _fresh(row, launch, session):
             continue
         if (typed := prompt_text(row)) is not None:
@@ -268,7 +280,7 @@ def _chain(rows, launch, session, text, *, wrapped=False):
     return found
 
 
-def wrapped_chain(rows, data, launch):
+def wrapped_chain(rows, data, launch, j=PLAIN):
     """Find the fixed input and its descendants after its own pre-submit boundary."""
     boundary = data['submission']
     raw = data['record'].encode()
@@ -280,10 +292,15 @@ def wrapped_chain(rows, data, launch):
         return []
     tail = rows[prefix.count(b'\n'):]
     session = data['session']
-    prompts = [text for row in tail if _fresh(row, launch, session) and (text := prompt_text(row)) is not None]
+    prompts = []
+    for row in tail:
+        if row.get('type') == 'user':
+            j.saw((row,))
+        if _fresh(row, launch, session) and (text := prompt_text(row)) is not None:
+            prompts.append(text)
     if not prompts or prompts[0] != WRAPPED_NATIVE or prompts.count(WRAPPED_NATIVE) != 1:
         return []
-    chain = _chain(tail, launch, session, WRAPPED_NATIVE, wrapped=True)
+    chain = _chain(tail, launch, session, WRAPPED_NATIVE, wrapped=True, j=j)
     if not chain or sum(row.get('uuid') == chain[0]['uuid'] for row in rows) != 1:
         return []
     return chain
@@ -310,7 +327,7 @@ def _ended(chain, judge=PLAIN):
     return judge.need('priced answer', False)
 
 
-def _mixed(data, launch, rows):
+def _mixed(data, launch, rows, j=PLAIN):
     prefix = data['prefix']
     if (prefix.keys() != {'length', 'sha256', 'version'} or type(prefix['length']) is not int
             or not 0 < prefix['length'] < len(data['record'].encode()) or not forms.valid_digest(prefix['sha256'])
@@ -320,11 +337,22 @@ def _mixed(data, launch, rows):
     raw = data['record'].encode()
     old, new = raw[:prefix['length']], raw[prefix['length']:]
     if not old.endswith(b'\n') or hashlib.sha256(old).hexdigest() != prefix['sha256']:
+        j.saw(rows[:old.count(b'\n')])
         return False
     before, after = decode_record(old.decode()), decode_record(new.decode())
-    return (rows == before + after
-            and any(row.get('version') == prefix['version'] and row.get('sessionId') == data['session'] for row in before)
-            and any(_fresh(row, launch, data['session']) for row in after))
+    if rows != before + after:
+        return False
+    for row in rows[:len(before)]:
+        j.saw((row,))
+        if row.get('version') == prefix['version'] and row.get('sessionId') == data['session']:
+            break
+    else:
+        return False
+    for row in rows[len(before):]:
+        j.saw((row,))
+        if _fresh(row, launch, data['session']):
+            return True
+    return False
 
 
 def _queued(rows, data, launch):
@@ -481,11 +509,15 @@ def bridge_triples(rows, session, launch, bridge=None):
     return found
 
 
-def triple_positions(rows, session, launch, bridge=None, *, limit=8):
-    """The positions (1-based rows) of each bridge-session row's triple as read: a part that did not hold is None."""
-    return [dict(pointer=index + 1, measured_pointer=measured, same_bridge=same,
-                 status=index + 2 if status else None, event=index + 3 if event else None)
-            for index, measured, same, status, event in bridge_triples(rows, session, launch, bridge)[:limit]]
+def triple_positions(rows, session, launch, bridge=None, *, start=0, limit=8):
+    """Bound the current launch's triple readings, keeping absolute 1-based record positions."""
+    # Add room to diagnose a pointer whose following rows have not arrived. The matcher still reads the
+    # original record without padding.
+    current = [triple for triple in bridge_triples([*rows, {}, {}], session, launch, bridge) if triple[0] >= start]
+    positions = [dict(pointer=index + 1, measured_pointer=measured, same_bridge=same,
+                      status=index + 2 if status else None, event=index + 3 if event else None)
+                 for index, measured, same, status, event in current[:limit]]
+    return dict(triples=positions, omitted_triples=len(current) - len(positions))
 
 
 def bridge_connection(rows, session, launch, remote):
@@ -607,7 +639,7 @@ def _selected_model(rows, data, launch, j=PLAIN):
     label = MODEL_RESULT.fullmatch(output)
     if not j.need('model result', label is not None and candidate_control_output(output, 'model', label[1])):
         return False
-    chain = wrapped_chain(rows, data, launch)
+    chain = wrapped_chain(rows, data, launch, j)
     j.saw(chain)
     if not j.need('wrapped chain', bool(chain) and rows.index(chain[0]) > rows.index(group[2])):
         return False
@@ -717,7 +749,7 @@ def _busy_watch(rows, data, launch, j=PLAIN):
     """An armed watch completed while the wrapped turn works: its enqueue, the absorbed_mid_turn removal with its
     exact text and ids, the root queued_command attachment with the same prompt and ids at the enqueue or 1 ms
     before it, all before the turn's timed close (the reader's own measured absorption, WatchCompletionQueue.absorb)."""
-    chain = wrapped_chain(rows, data, launch)
+    chain = wrapped_chain(rows, data, launch, j)
     if not j.need('wrapped chain', bool(chain)):
         return False
     session = data['session']
@@ -974,10 +1006,10 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
         return (j.need('resumed session', launch['resume'] == data['session'])
                 and j.need('ready screen', _ready(launch, data['frame'])))
     if name == 'mixed-resume':
-        return j.need('mixed prefix', _mixed(data, launch, rows))
+        return j.need('mixed prefix', _mixed(data, launch, rows, j))
     if name == 'baseline-turn':
-        return (j.need('baseline join', baseline_joined(data))
-                and j.need('baseline turn', _baseline_turn(data, launch, rows)))
+        return (j.need('baseline join', baseline_joined(data, rows=rows, j=j))
+                and j.need('baseline turn', _baseline_turn(data, launch, rows, j)))
     if name == 'model':
         return _selected_model(rows, data, launch, j)
     if name == 'busy-watch':
@@ -996,7 +1028,7 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
                 and j.need('effort result', candidate_control_output(group[2]['message']['content'], 'effort',
                                                                      data['selection'])))
     if name in WRAPPED_CASES:
-        chain = wrapped_chain(rows, data, launch)
+        chain = wrapped_chain(rows, data, launch, j)
         j.saw(chain)
         if not j.need('wrapped chain', bool(chain)):
             return False
@@ -1017,8 +1049,7 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
     if name == 'remote-cleanup':
         return _remote_cleanup(rows, data, launch, j)
     if name in ('background-stop', 'child'):
-        chain = _chain(rows, launch, data['session'], TASK)
-        j.saw(chain)
+        chain = _chain(rows, launch, data['session'], TASK, j=j)
         if not j.need('task chain', bool(chain)):
             return False
         return _stopped_task(chain, j) if name == 'background-stop' else _child(chain, data, launch, rows, j)

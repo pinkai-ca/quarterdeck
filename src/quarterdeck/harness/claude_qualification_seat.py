@@ -229,7 +229,7 @@ FAILURE_SHAPES = 6  # the read rows whose shapes a failure keeps: its first thre
 FRAME_KEPT = 3  # per reading context: its first frame and its last three
 
 
-def _failed(collector, name, predicate, read, *, fields):
+def _failed(collector, name, predicate, read, *, fields=None, decoded=None):
     """Keep why a case's last attempt failed: its first failing check by name and the rows its checks read, by
     index, with those rows themselves for the trace's shapes (never their values: shapes.failure)."""
     failures = getattr(collector, 'failures', None)
@@ -237,13 +237,12 @@ def _failed(collector, name, predicate, read, *, fields):
         return
     read = list(read)
     chosen = read if len(read) <= FAILURE_SHAPES else read[:FAILURE_SHAPES // 2] + read[-(FAILURE_SHAPES // 2):]
-    rows = {}
-    if chosen and isinstance(fields.get('record'), str):
+    if decoded is None and chosen and fields is not None and isinstance(fields.get('record'), str):
         try:
             decoded = evidence.decode_record(fields['record'])
-            rows = {index: decoded[index] for index in chosen if index < len(decoded)}
         except (ValueError, RecursionError):
-            rows = {}
+            pass
+    rows = {index: decoded[index] for index in chosen if index < len(decoded)} if decoded else {}
     previous = failures.get(name) or {}
     failures[name] = dict(predicate=predicate, read=read, rows=rows, attempts=previous.get('attempts', 0) + 1)
 
@@ -410,7 +409,7 @@ class Collector:
     def record_capture(self, name, **extra):
         self.inspect()  # explicit stop on a new question before any later action
         if found := self.record():
-            if name in evidence.WRAPPED_CASES or name == 'model':
+            if name in evidence.WRAPPED_CASES or name in ('model', 'busy-watch'):
                 found = self.wrapped_record(found)
             return self.capture(name, found[1] | extra)
         return None
@@ -633,19 +632,31 @@ class Collector:
             return 'missing file', None, None
 
         turn_closed = False
+        judge = evidence.Judge() if after_enter else evidence.PLAIN
+        judge.rows(latest.rows)
+
+        def note_failure(predicate):
+            if after_enter:
+                _failed(self, 'baseline-turn', predicate, sorted(judge.read),
+                        decoded=latest.rows)
+
         try:
             if after_enter:
                 boundary = self.baseline_submission
                 start = latest.raw[:boundary['length']].count(b'\n')
                 index = evidence.baseline_input_index(latest.rows, latest.session, self.launch, start,
-                                                      evidence.when(boundary['at']))
-                turn_closed = evidence.baseline_turn_closed(latest.rows, latest.session, self.launch, index)
+                                                      evidence.when(boundary['at']), judge)
+                turn_closed = evidence.baseline_turn_closed(latest.rows, latest.session, self.launch, index, judge)
             elif any(evidence.baseline_prompt(row) is not None for row in latest.rows):
                 raise Stop('baseline record contradictory')
         except ValueError:
+            note_failure('baseline record contradictory')
             raise Stop('baseline record contradictory') from None
         except (TypeError, AttributeError, KeyError, RecursionError):
+            note_failure('baseline record malformed')
             raise Stop('baseline record malformed') from None
+        if after_enter and not turn_closed:
+            note_failure('baseline turn')
 
         if latest.pending_tail:
             return 'pending tail', None, None
@@ -814,26 +825,24 @@ class Collector:
     def remote_observation(self, found, *, stage=None):
         label = stage or ('baseline' if self.launch is None or self.launch['resume'] is None else 'candidate resume')
         remote, event, reason, branch, positions = self._remote_observation(found)
-        self.remote[label] = dict(branch=branch, triples=positions)
+        self.remote[label] = dict(branch=branch, **positions)
         return remote, event, reason
 
     def _remote_observation(self, found):
-        """(remote, event, reason, branch, triple positions): the branch names, by a fixed name, the reading that
-        decided."""
+        """Return the remote verdict and the fixed branch name with its bounded triple positions."""
+        positions = dict(triples=[], omitted_triples=0)
         if found is None:
-            return None, None, REMOTE_UNREADABLE, 'record unreadable', []
+            return None, None, REMOTE_UNREADABLE, 'record unreadable', positions
         snapshot, data = found
         start = 0
         if self.launch['resume'] is not None:
             if not self.same_prefix(snapshot, self.prefix):
-                return None, None, REMOTE_CONTRADICTORY, 'prefix changed', []
+                return None, None, REMOTE_CONTRADICTORY, 'prefix changed', positions
             start = self.prefix[3].count(b'\n')
         path = self.seat.home / 'sessions' / f"{self.launch['pid']}.json"
-        positions = []
         try:
             rows = evidence.decode_record(data['record'])
-            positions = [item for item in evidence.triple_positions(rows, data['session'], self.launch)
-                         if item['pointer'] > start]
+            positions = evidence.triple_positions(rows, data['session'], self.launch, start=start)
             try:
                 raw, _ = read_bytes(path, 16 * 1024)
                 native = json.loads(raw, object_pairs_hook=evidence._unique)
@@ -841,16 +850,15 @@ class Collector:
                     return None, None, REMOTE_UNREADABLE, 'native pointer unreadable', positions
             except FileNotFoundError:
                 native = None
-            except (ValueError, RecursionError):
+            except (OSError, ValueError, RecursionError):
                 return None, None, REMOTE_UNREADABLE, 'native pointer unreadable', positions
             fields = {key: native.get(key) for key in ('sessionId', 'bridgeSessionId', 'pid')} if native is not None else None
             if fields is not None and (fields['sessionId'] != data['session'] or type(fields['pid']) is not int
                                        or fields['pid'] != self.launch['pid']):
                 return None, None, REMOTE_CONTRADICTORY, 'native pointer mismatched', positions
             if fields is not None and fields['bridgeSessionId'] is not None:
-                positions = [item for item in evidence.triple_positions(rows, data['session'], self.launch,
-                                                                        fields['bridgeSessionId'])
-                             if item['pointer'] > start]
+                positions = evidence.triple_positions(rows, data['session'], self.launch, fields['bridgeSessionId'],
+                                                      start=start)
                 if event := evidence.bridge_connection(rows, data['session'], self.launch, fields):
                     self.require_launch()
                     return fields, event, None, 'connected', positions

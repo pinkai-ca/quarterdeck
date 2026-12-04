@@ -621,9 +621,11 @@ def _owner_start(pid: int) -> str | None:
 
 
 @contextmanager
-def check_inbox_registration(runtime: Path, name: str, human: bool, *, enabled=False):
+def check_inbox_registration(runtime: Path, name: str, human: bool, *, enabled=False, watch=False):
     """Hold an exclusive registration lease inside the existing temporary lifetime."""
     if not enabled:
+        if watch:
+            raise ValueError('temporary watch requires inbox registration')
         yield
         return
     from .turn_failure import metadata
@@ -667,6 +669,8 @@ def check_inbox_registration(runtime: Path, name: str, human: bool, *, enabled=F
                         human=human, pid=os.getpid(), start=_owner_start(os.getpid()),
                         lock=[info.st_dev, info.st_ino],
                         registration=[registration.st_dev, registration.st_ino], token=secrets.token_hex(16))
+            if watch:
+                data['watch'] = True
             raw = json.dumps(data, sort_keys=True) + '\n'
             remaining = raw.encode('utf-8')
             while remaining:
@@ -711,8 +715,9 @@ def check_inbox_owner(runtime: Path, name: str) -> dict:
         lock, marker = _check_paths(runtime, name)
         raw = metadata(marker)
         data = json.loads(raw)
-        if (not isinstance(data, dict) or set(data) != {
-                'format', 'operation', 'runtime', 'seat', 'human', 'pid', 'start', 'lock', 'registration', 'token'}
+        fields = {'format', 'operation', 'runtime', 'seat', 'human', 'pid', 'start', 'lock', 'registration', 'token'}
+        if (not isinstance(data, dict) or data.keys() not in (fields, fields | {'watch'})
+                or data.get('watch', True) is not True
                 or type(data['format']) is not int or data['format'] != 1
                 or data['operation'] != 'check' or data['runtime'] != str(runtime.resolve())
                 or data['seat'] != name or type(data['human']) is not bool

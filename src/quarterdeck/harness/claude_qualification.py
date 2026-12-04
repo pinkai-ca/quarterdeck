@@ -83,6 +83,7 @@ RECORD_EVIDENCE = frozenset((
     'baseline-turn', 'candidate-ready', 'remote-resume', 'mixed-resume', 'wrapped-paste', 'root-turn',
     'working-queue', 'queue-settlement', 'bash-timed', 'background-stop', 'child', 'manual-compact',
     'reactive-compact', 'terminal-overload', 'usage-refusal', 'remote-cleanup', 'effort', 'model',
+    'busy-watch', 'own-watch', 'bash-restart',
 ))
 
 
@@ -537,7 +538,8 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
     spec = shipmod.SeatSpec(f'release-check-{token}', f'qd-release-check-{token}', 'worker',
                             forms.PROGRAM, (pool.name,), persona=f'qd-release-check-{token}', cwd=workspace,
                             remote_control=True, settings=settings)
-    with temporary_seat(copied, tmux, spec, [], 'release qualification') as seat:
+    # Qualification uses the normal crew door and its own temporary watch.
+    with temporary_seat(copied, tmux, spec, [], 'release qualification', check_inbox=True, check_watch=True) as seat:
         if geometry is not None:
             width, height = geometry
             tmux.run('set-option', '-t', f'={spec.session}:', 'default-size', f'{width}x{height}')
