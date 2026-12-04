@@ -30,16 +30,16 @@ Launch, resume, version probes and native checks use the verified entry point. T
 
 ### Publisher release staging
 
-A ship can opt in to staging releases published through the Claude Code native
-`latest` channel.
+A ship can opt in to staging releases from Claude Code's native `latest` channel
+and the OpenCode 1 publisher.
 
 ```toml
 [ship]
 release_sources = ["claude"]
 ```
 
-The declaration can name only this source. An omitted or empty list leaves
-discovery off. A configured source requires a versioned active pin, for example
+The list accepts `claude` and `opencode` once each. An omitted or empty list leaves
+discovery off. Claude uses the versioned active pin, for example
 `runtime/programs/claude-2.1.317`, to decide which releases are newer. The
 service of an untended ship can look once per UTC date, at or after 16:00 UTC.
 It records the date before making a request. Restoring an older saved state
@@ -59,8 +59,17 @@ failures and verification holds appear in status. A publisher `latest` below
 the active pin appears as one informational rollback notice in status while
 that is the latest known version. Equality produces no notice.
 
-Staging leaves the active declaration and running seats as they are.
-Qualification and adoption are separate operations. A tended ship adopts its tender's tested pin at
+OpenCode records the publisher release and platform, archive manifest digest,
+bundle digest, and verified entry path in its own private discovery state.
+The OpenCode 1 adapter qualifies a declared candidate on a keyless loopback
+route using the private disposable preparation path. It records the day and
+each case before acting, and issues eligibility only after all required results
+match the exact candidate, reader contract, and route and the copy is cleaned
+up. An interrupted case remains reserved for review. A startup record can be
+read up to 4 MiB. Each case can supply at most 256 KiB of evidence, of which
+the receipt keeps the length and digest.
+
+Staging and eligibility leave active selection to the ship declaration. A tended ship adopts its tender's tested pin at
 `qd sync --tended` (`tended_pins`): only a pin with the tender's own full check mark for its exact SHA-256, with a
 carried record of that check beside it, the declaration written last. `tended_pins.admitted` is where admission and
 rollout read the evidence for a ship's active pin. The pin declaration above

@@ -414,11 +414,14 @@ class Service:
             self.log('error', step='tended_copies', error=watch_cause(error))
 
     def stage_program_releases(self) -> None:
-        from .harness.claude_release import Schedule
+        from .harness import claude_release, opencode_release
 
         if getattr(self, 'release_schedule', None) is None:
-            self.release_schedule = Schedule()
+            self.release_schedule = claude_release.Schedule()
+        if getattr(self, 'opencode_release_schedule', None) is None:
+            self.opencode_release_schedule = opencode_release.Schedule()
         self.release_schedule.tick(self.ship)
+        self.opencode_release_schedule.tick(self.ship)
 
     def log_parse_cache(self) -> None:
         """The record cache's size, read once a pass, so its bound is seen live (harness/json_record). It is written

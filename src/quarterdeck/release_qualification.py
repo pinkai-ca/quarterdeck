@@ -1,0 +1,235 @@
+"""One campaign record and an exact eligibility receipt for program qualification."""
+
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
+import hashlib
+import json
+import os
+import re
+import stat
+
+from . import daily_live, record_owner, release_discovery as discovery
+from .ship import ShipError
+
+STARTUP_READ_BYTES = 4 * 1024 * 1024
+SAVED_EVIDENCE_BYTES = 256 * 1024
+LABEL = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}')
+SHA256 = re.compile(r'[a-f0-9]{64}')
+
+
+class Held(ShipError):
+    """Qualification cannot establish the required evidence."""
+
+
+class CaseNotStarted(Held):
+    """The adapter could not start this case and reserved no action of its own."""
+
+
+class StartupOversized(Held):
+    def __init__(self):
+        super().__init__('baseline record oversized')
+
+
+@dataclass(frozen=True)
+class Release:
+    program: str
+    publisher: str
+    version: str
+    platform: str
+    manifest_digest: str
+    bundle_digest: str
+    contract: str
+    route: str
+
+    def __post_init__(self):
+        for name in ('program', 'publisher', 'version', 'platform', 'route'):
+            if not LABEL.fullmatch(getattr(self, name)):
+                raise ValueError(f'invalid release {name}')
+        for name in ('manifest_digest', 'bundle_digest', 'contract'):
+            if not SHA256.fullmatch(getattr(self, name)):
+                raise ValueError(f'invalid release {name}')
+
+
+@dataclass(frozen=True)
+class State:
+    release: dict
+    required: list
+    used_date: str | None = None
+    failures: int = 0
+    result: str = ''
+    reserved: str | None = None
+    teardown_pending: bool = False
+    reason: str | None = None
+    cases: dict = field(default_factory=dict)
+
+
+@contextmanager
+def _campaign(runtime, release, campaign, *, create=False):
+    if not LABEL.fullmatch(campaign):
+        raise ValueError('invalid release campaign')
+    with discovery.directory(runtime) as runtime_folder:
+        with discovery.directory(runtime_folder.path / 'program-releases', 0o700,
+                                 create_in=runtime_folder if create else None) as parent:
+            with discovery.directory(parent.path / release.program, 0o700,
+                                     create_in=parent if create else None) as program:
+                with discovery.directory(program.path / f'qualification-{campaign}', 0o700,
+                                         create_in=program if create else None) as folder:
+                    yield folder
+
+
+def _read(folder, release, cases):
+    try:
+        fd = discovery.owned_file(folder.path / 'state.json', os.O_RDONLY)
+    except FileNotFoundError:
+        return State(asdict(release), list(cases))
+    with os.fdopen(fd, 'rb') as stream:
+        raw = stream.read(discovery.METADATA_BYTES + 1)
+    if len(raw) > discovery.METADATA_BYTES:
+        raise Held('qualification state oversized')
+    state = State(**json.loads(raw))
+    if (state.release != asdict(release) or state.required != list(cases)
+            or not isinstance(state.cases, dict) or not state.cases.keys() <= set(cases)
+            or state.reserved is not None and state.reserved not in cases
+            or state.used_date is not None and discovery.used_day(state.used_date) is None
+            or state.reason not in (None, 'baseline record oversized')
+            or type(state.teardown_pending) is not bool
+            or type(state.failures) is not int or not 0 <= state.failures <= 6
+            or state.result not in ('', 'deferred', 'attempting', 'held', 'passed')):
+        raise Held('qualification state belongs to different evidence')
+    return state
+
+
+def joined_startup(seat):
+    """Read within the normal owned launch join, then check the join stayed put."""
+    launch, pane = seat.launched(), seat.pane()
+    if launch is None or pane is None:
+        raise Held('baseline launch unavailable')
+    record = seat.record()
+    if record is None:
+        raise Held('baseline record pending')
+    if (not record.is_relative_to(seat.home) or record.resolve() != record.absolute()
+            or record_owner.pinned_reader(seat, record) != seat.harness.name):
+        raise Held('baseline record ownership unproved')
+    raw = startup_record(record)
+    current = seat.pane()
+    if (launch != seat.launched() or current is None or (pane.id, pane.pid) != (current.id, current.pid)
+            or record != seat.record()):
+        raise Held('baseline launch or record changed')
+    return raw
+
+
+def startup_record(path):
+    """Read a stable startup record within its own bound, without retaining it."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid():
+            raise Held('baseline record unavailable')
+        if before.st_size > STARTUP_READ_BYTES:
+            raise StartupOversized()
+        raw = stream.read(STARTUP_READ_BYTES + 1)
+        if len(raw) > STARTUP_READ_BYTES:
+            raise StartupOversized()
+        after = path.lstat()
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+            raise Held('baseline record changed during reading')
+    return raw
+
+
+def _evidence(value):
+    if not isinstance(value, bytes) or len(value) > SAVED_EVIDENCE_BYTES:
+        raise Held('case evidence exceeded its saved bound')
+    return {'sha256': hashlib.sha256(value).hexdigest(), 'bytes': len(value)}
+
+
+def _check_pin(ship, release):
+    pin = ship.program_pins.get(release.program)
+    if pin is None or pin.sha256 != release.bundle_digest:
+        raise Held('candidate is not the exact declared artifact')
+    pin.verified()
+
+
+def _cases(cases):
+    names = tuple(cases)
+    if (not names or len(names) > 128 or not all(LABEL.fullmatch(name) for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError('invalid qualification cases')
+    return names
+
+
+def qualify(origin, scratch, release, campaign, cases, measure, *, now=None, qd=None):
+    """Run adapter cases on a staged disposable after reserving the day and each case.
+
+    A case returns its bounded evidence projection only after it has proved its
+    facts. Cases can resume on a fresh disposable, carrying completed evidence.
+    An adapter can decline before any action with CaseNotStarted. A reserved
+    case with an interrupted outcome holds the campaign for a person.
+    """
+    names = _cases(cases)
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    with _campaign(origin.runtime, release, campaign, create=True) as folder:
+        with discovery.poll_lock(folder.path / 'poll.lock') as owned:
+            if not owned:
+                return 'busy'
+            state = _read(folder, release, names)
+
+            def save(next_state):
+                nonlocal state
+                discovery.write_state(folder.fd, folder.path, next_state)
+                state = next_state
+
+            if state.reserved is not None or state.teardown_pending:
+                save(replace(state, result='held'))
+                return 'held'
+            if state.result == 'passed':
+                return 'passed'
+            if discovery.claim_day(state, now, save) is None:
+                return 'deferred'
+
+            def exercise(copied, tmux, executable, env):
+                for name in names:
+                    if name in state.cases:
+                        continue
+                    save(replace(state, reserved=name))
+                    try:
+                        observed = _evidence(measure(name, copied, tmux, executable, env))
+                    except CaseNotStarted:
+                        save(replace(state, reserved=None))
+                        raise
+                    except StartupOversized:
+                        save(replace(state, reason='baseline record oversized'))
+                        raise
+                    save(replace(state, reserved=None, cases={**state.cases, name: observed}))
+
+            try:
+                _check_pin(origin, release)
+                save(replace(state, teardown_pending=True))
+                run = daily_live.invoke(origin, release.program, scratch, qd, exercise=exercise)
+            except (OSError, ShipError):
+                save(replace(state, result='held'))
+                return 'held'
+            passed = run.exit_code == 0 and run.retained is None and set(state.cases) == set(names)
+            save(replace(state, result='passed' if passed else 'held', teardown_pending=run.retained is not None,
+                         failures=0 if passed else state.failures))
+            return state.result
+
+
+def admitted(ship, release, campaign, cases):
+    """Return exact, complete case receipts for this declaration and route, or hold."""
+    names = _cases(cases)
+    try:
+        with _campaign(ship.runtime, release, campaign) as folder:
+            state = _read(folder, release, names)
+        if (state.result != 'passed' or state.reserved is not None or state.teardown_pending
+                or set(state.cases) != set(names)):
+            return None
+        for evidence in state.cases.values():
+            if (not isinstance(evidence, dict) or set(evidence) != {'sha256', 'bytes'}
+                    or not isinstance(evidence['sha256'], str) or not SHA256.fullmatch(evidence['sha256'])
+                    or type(evidence['bytes']) is not int or not 0 <= evidence['bytes'] <= SAVED_EVIDENCE_BYTES):
+                return None
+        _check_pin(ship, release)
+    except (OSError, ValueError, TypeError, KeyError, ShipError):
+        return None
+    return {'release': state.release, 'cases': state.cases}

@@ -425,7 +425,7 @@ def week_used(program: str, runtime: Path) -> str | None:
             f"the turn, {round(after * 100)}% after; whole percents as the program reports them)")
 
 
-def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> CheckRun:
+def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *, exercise=None) -> CheckRun:
     """``qd check PROGRAM --minimal`` with every copied seat's workspace inside the throwaway.
 
     The workspace sits beside the copied ship, outside its folder and away from the originating project.
@@ -484,13 +484,17 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None) -> Che
         disposable_lease.admit(copied, "daily live check")  # its lifetime timer runs before its server does
         start_private(tmux)
         disposable_lease.pin_server(copied, tmux)  # the timer ends this exact server and no other
-        completed = subprocess.run(
-            [qd, "--ship", str(folder), "check", program, "--minimal"],
-            env=_child_env(folder, socket),
-            capture_output=True, text=True, check=False,
-        )
-        code = completed.returncode
-        output = _bounded(completed.stdout + completed.stderr)
+        env = _child_env(folder, socket)
+        if exercise is None:
+            completed = subprocess.run(
+                [qd, "--ship", str(folder), "check", program, "--minimal"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            code = completed.returncode
+            output = _bounded(completed.stdout + completed.stderr)
+        else:
+            exercise(copied, tmux, qd, env)
+            code = 0
     except (OSError, TmuxError, ShipError) as error:
         code = None
         output = _bounded(f"check did not finish: {error}")

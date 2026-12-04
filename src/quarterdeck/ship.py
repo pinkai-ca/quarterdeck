@@ -662,13 +662,11 @@ def _resting_subscription_hold_unit(value):
 
 
 def _release_sources(value: object) -> tuple[str, ...]:
-    if value == []:
-        return ()
-    from .harness.claude_release import SOURCE
+    from .harness.release_sources import NAMES
 
-    if value != [SOURCE]:
-        raise ShipError(f'ship.release_sources must be empty or ["{SOURCE}"]')
-    return (SOURCE,)
+    if not isinstance(value, list) or any(source not in NAMES for source in value) or len(set(value)) != len(value):
+        raise ShipError(f'ship.release_sources must name supported publishers once each ({", ".join(NAMES)})')
+    return tuple(value)
 
 
 def _program_pins(programs: object, folder: Path) -> dict[str, ProgramPin]:

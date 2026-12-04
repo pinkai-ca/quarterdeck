@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, date, datetime, time as utc_time, timedelta
+from datetime import UTC, datetime
 from enum import StrEnum
-import fcntl
 import hashlib
 from email.message import Message
 from http.client import HTTPException, parse_headers
@@ -20,11 +19,12 @@ from selectors import DefaultSelector, EVENT_READ
 import shutil
 import stat
 import subprocess
-import threading
 import time
 from urllib.parse import urljoin, urlsplit
 
-from .. import post_dir, write_bound
+from .. import post_dir, release_discovery, write_bound
+from ..release_discovery import (ATTEMPT_SECONDS, DAY, METADATA_BYTES, PROGRAM_BYTES, RETRY, Directory,
+                                 next_window as _next_window, used_day as _used_day, window as _window)
 
 SOURCE = 'claude'
 ORIGIN = 'https://downloads.claude.ai'
@@ -32,11 +32,6 @@ RELEASES = f'{ORIGIN}/claude-code-releases'
 KEY_URL = f'{ORIGIN}/keys/claude-code.asc'
 FINGERPRINT = '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE'
 
-DAY = timedelta(days=1)
-RETRY = timedelta(minutes=1)  # revisit local state only; a saved day cannot be claimed again
-ATTEMPT_SECONDS = 300
-METADATA_BYTES = 64 * 1024
-PROGRAM_BYTES = 1024 ** 3
 BLOCK = 1024 ** 2
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
@@ -152,57 +147,20 @@ def _clock() -> datetime:
     return datetime.now(UTC)
 
 
-def _used_day(value: str | None) -> date | None:
-    try:
-        day = date.fromisoformat(value)
-        return day if day != date.max and day.isoformat() == value else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _window(day: date) -> datetime:
-    return datetime.combine(day, utc_time(16), UTC)
-
-
-def _next_window(now: datetime, used: date | None) -> datetime:
-    return _window(max(now.date(), (used or now.date()) + DAY))
-
-
-@dataclass(frozen=True)
-class Directory:
-    fd: int
-
-    @property
-    def path(self) -> Path:
-        return Path('/proc/self/fd') / str(self.fd)
-
-
 @contextmanager
 def _directory(path: Path, mode: int | None = None, *, create_in: Directory | None = None):
-    if create_in is not None:
-        try:
-            path.mkdir(mode=mode)
-        except FileExistsError:
-            pass
-        else:
-            os.fsync(create_in.fd)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        info = os.fstat(fd)
-        if info.st_uid != os.getuid() or mode is not None and stat.S_IMODE(info.st_mode) != mode:
-            raise Held(Reason.STORAGE)
-        yield Directory(fd)
-    finally:
-        os.close(fd)
+        with release_discovery.directory(path, mode, create_in=create_in) as folder:
+            yield folder
+    except release_discovery.UnownedFile:
+        raise Held(Reason.STORAGE) from None
 
 
 def _owned_file(path: Path, flags: int, mode: int) -> int:
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != mode:
-        os.close(fd)
-        raise Held(Reason.STORAGE)
-    return fd
+    try:
+        return release_discovery.owned_file(path, flags, mode)
+    except release_discovery.UnownedFile:
+        raise Held(Reason.STORAGE) from None
 
 
 @contextmanager
@@ -232,16 +190,7 @@ def _read_state(folder: Path) -> State:
 
 
 def _write_state(folder: Directory, state: State) -> None:
-    temporary = folder.path / '.state.tmp'
-    temporary.unlink(missing_ok=True)
-    fd = _owned_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'w', encoding='ascii') as stream:
-        json.dump(asdict(state), stream, allow_nan=False)
-        stream.write('\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(folder.path / 'state.json')
-    os.fsync(folder.fd)
+    release_discovery.write_state(folder.fd, folder.path, state)
 
 
 def _audit(folder: Path, **receipt) -> None:
@@ -322,7 +271,7 @@ class Response:
 class Fetch:
     def __init__(self, folder: Path, stage: Directory):
         self.folder, self.stage = folder, stage
-        self.deadline = time.monotonic() + ATTEMPT_SECONDS
+        self.budget = release_discovery.Budget(time.monotonic, seconds=ATTEMPT_SECONDS)
 
     def get(self, url: str, target, limit: int, *, headers=None, expected: int | None = None,
             missing: Reason = Reason.HTTP) -> Response:
@@ -348,7 +297,7 @@ class Fetch:
         raise Held(Reason.HTTP)
 
     def _get(self, url: str, target, limit: int, headers: dict, expected: int | None) -> Response:
-        seconds = self.deadline - time.monotonic()
+        seconds = self.budget.remaining()
         if seconds < 0.01:
             raise Held(Reason.BOUNDS)
         raw = bytearray()
@@ -363,7 +312,7 @@ class Fetch:
                         streams.register(header_fd, EVENT_READ)
                         streams.register(process.stdout, EVENT_READ)
                         while streams.get_map():
-                            remaining = self.deadline - time.monotonic()
+                            remaining = self.budget.remaining()
                             if remaining <= 0 or not (ready := streams.select(remaining)):
                                 raise Held(Reason.BOUNDS)
                             for stream, _ in ready:
@@ -378,13 +327,13 @@ class Fetch:
                                     chunk = os.read(stream.fd, BLOCK)
                                     count += len(chunk)
                                     digest.update(chunk)
-                                    if count > limit or time.monotonic() > self.deadline:
+                                    if not self.budget.permits(count, limit):
                                         raise Held(Reason.BOUNDS)
                                     if chunk:
                                         target.write(chunk)
                                 if not chunk:
                                     streams.unregister(stream.fd)
-                    code = process.wait(timeout=max(0, self.deadline - time.monotonic()))
+                    code = process.wait(timeout=max(0, self.budget.remaining()))
             finally:
                 status, reply = _response(bytes(raw))
             if code in (28, 63):
@@ -598,30 +547,15 @@ def _discover(folder: Path, programs: Directory, pin, state: State) -> State:
 
 def _claim_day(folder: Directory, state: State, now: datetime) -> State | None:
     """Consume today's batch under the poll lock before any source can run."""
-    today, used = now.date(), _used_day(state.used_date)
-    if used is None:
-        _write_state(folder, replace(state, used_date=today.isoformat(), result='deferred'))
-    elif used < today and now >= _window(today):
-        claim = replace(state, used_date=today.isoformat(), result='attempting',
-                        failures=min(state.failures + 1, 6))
-        _write_state(folder, claim)
-        return claim
-    return None
+    return release_discovery.claim_day(state, now, lambda claimed: _write_state(folder, claimed))
 
 
 def poll(runtime: Path, pin, *, clock=None) -> datetime:
     """Run one due attempt under the source lock. Return the next UTC wake time."""
     clock = clock or _clock
     with _directory(runtime) as root, _state_folder(root, create=True) as folder:
-        lock = _owned_file(folder.path / 'poll.lock', os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return clock() + RETRY
-            return _poll(root, folder, pin, clock)
-        finally:
-            os.close(lock)
+        with release_discovery.poll_lock(folder.path / 'poll.lock', _owned_file) as held:
+            return _poll(root, folder, pin, clock) if held else clock() + RETRY
 
 
 def _poll(root: Directory, folder: Directory, pin, clock) -> datetime:
@@ -697,24 +631,6 @@ def status(ship) -> tuple[list[str], list[str]]:
     return [], []
 
 
-class Schedule:
-    """The service tick starts at most one background job. It performs no network or disk I/O."""
-
+class Schedule(release_discovery.Schedule):
     def __init__(self):
-        self.worker = None
-        self.next_due = None
-
-    def tick(self, ship) -> None:
-        if SOURCE not in ship.release_sources or getattr(ship, 'tended_by', None) is not None:
-            return
-        if self.worker is not None and self.worker.is_alive() or self.next_due is not None and _clock() < self.next_due:
-            return
-        self.worker = threading.Thread(target=self._work, args=(ship.runtime, ship.program_pins.get(SOURCE)),
-                                       name='program-release-discovery', daemon=True)
-        self.worker.start()
-
-    def _work(self, runtime: Path, pin) -> None:
-        try:
-            self.next_due = poll(runtime, pin)
-        except (Held, OSError):
-            self.next_due = _clock() + RETRY
+        super().__init__(SOURCE, lambda runtime, pin: poll(runtime, pin), lambda: _clock(), (Held, OSError))

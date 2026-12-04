@@ -1,0 +1,276 @@
+"""OpenCode 1 publisher identity and the local-route qualification contract."""
+
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
+import hashlib
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import tarfile
+import tempfile
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from .. import check, program_bundle, release_discovery as discovery, release_qualification as qualification, write_bound
+from ..ship import ProgramPin, program_adapter
+from . import reader_stamp
+from .opencode import OpenCodeHarness
+
+PROGRAM = 'opencode'
+PUBLISHER = 'anomalyco.opencode'
+REPOSITORY = 'https://github.com/anomalyco/opencode'
+MANIFEST = 'https://api.github.com/repos/anomalyco/opencode/releases/latest'
+VERSION = re.compile(r'1\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)')
+PLATFORMS = {'x86_64': 'linux-x64', 'aarch64': 'linux-arm64'}
+ROUTE = 'keyless-loopback'
+CASES = ('launch', 'startup-record', 'quiet', 'queued-input', 'tool', 'turn',
+         'receipt', 'limit', 'refusal', 'record-read', 'attribution')
+CONTRACT_FILES = ('harness/opencode_program.py', 'harness/opencode_release.py', 'release_qualification.py',
+                  'door.py', 'idle.py')
+
+
+@dataclass(frozen=True)
+class PublisherAsset:
+    version: str
+    platform: str
+    manifest_digest: str
+    url: str
+    digest: str
+    size: int
+
+
+def _publisher_asset(raw, native):
+    data = json.loads(raw)
+    tag = data['tag_name']
+    if (not isinstance(tag, str) or not tag.startswith('v') or not VERSION.fullmatch(tag[1:])
+            or data['html_url'] != f'{REPOSITORY}/releases/tag/{tag}'
+            or data['draft'] is not False or data['prerelease'] is not False):
+        raise qualification.Held('publisher release is outside the OpenCode 1 line')
+    filename = f'opencode-{native}.tar.gz'
+    url = f'{REPOSITORY}/releases/download/{tag}/{filename}'
+    rows = [row for row in data['assets'] if row['name'] == filename]
+    if len(rows) != 1:
+        raise qualification.Held('publisher asset is missing or ambiguous')
+    row = rows[0]
+    digest, size = row['digest'], row['size']
+    if (row['browser_download_url'] != url or not isinstance(digest, str)
+            or re.fullmatch(r'sha256:[a-f0-9]{64}', digest) is None
+            or type(size) is not int or not 0 < size <= discovery.PROGRAM_BYTES):
+        raise qualification.Held('publisher asset identity is unproved')
+    return PublisherAsset(tag[1:], native, hashlib.sha256(raw).hexdigest(), url, digest[7:], size)
+
+
+def _contract():
+    readers = reader_stamp.readers()[PROGRAM]
+    attribution = reader_stamp.attributions()[PROGRAM]
+    control = reader_stamp.files_stamp(CONTRACT_FILES)
+    if None in (readers, attribution, control):
+        raise qualification.Held('reader contract unavailable')
+    return hashlib.sha256(json.dumps((readers, attribution, control)).encode()).hexdigest()
+
+
+def _release(asset, pin):
+    return qualification.Release(PROGRAM, PUBLISHER, asset.version, asset.platform, asset.manifest_digest,
+                                 pin.sha256, _contract(), ROUTE)
+
+
+def discover(runtime, fetch, *, machine=None):
+    """Verify one publisher response and publish its exact immutable bundle.
+
+    The transport opens the given publisher URL with the supplied timeout and
+    returns a binary response stream. No program runs during discovery.
+    """
+    machine = machine or platform.machine()
+    if platform.system() != 'Linux' or machine not in PLATFORMS:
+        raise qualification.Held('publisher platform is unsupported')
+    budget = discovery.Budget()
+    manifest = BytesIO()
+    with fetch(MANIFEST, budget.remaining()) as response:
+        discovery.bounded_copy(response, manifest, discovery.METADATA_BYTES, budget)
+    asset = _publisher_asset(manifest.getvalue(), PLATFORMS[machine])
+    with discovery.directory(runtime) as root:
+        with discovery.directory(root.path / 'programs', 0o700, create_in=root):
+            programs = runtime / 'programs'
+            free, total = write_bound.disk_space(str(programs))
+            if free - asset.size < write_bound.floor(total):
+                raise qualification.Held('insufficient disk headroom for publisher archive')
+            with tempfile.TemporaryDirectory(prefix='.opencode-source-', dir=programs) as staging:
+                prepared = Path(staging)
+                with tempfile.TemporaryFile(dir=programs) as archive:
+                    with fetch(asset.url, budget.remaining()) as response:
+                        found = discovery.bounded_copy(response, archive, asset.size, budget)
+                    if found != (asset.size, asset.digest):
+                        raise qualification.Held('publisher archive digest or size did not match')
+                    archive.seek(0)
+                    with tarfile.open(fileobj=archive, mode='r|gz') as package:
+                        member = package.next()
+                        if (member is None or member.name != PROGRAM or not member.isfile()
+                                or not 0 < member.size <= discovery.PROGRAM_BYTES):
+                            raise qualification.Held('publisher archive layout is unproved')
+                        if free - asset.size - 2 * member.size < write_bound.floor(total):
+                            raise qualification.Held('insufficient disk headroom for publisher bundle')
+                        with package.extractfile(member) as source, (prepared / PROGRAM).open('xb') as output:
+                            if discovery.bounded_copy(source, output, member.size, budget)[0] != member.size:
+                                raise qualification.Held('publisher archive entry was truncated')
+                        if package.next() is not None:
+                            raise qualification.Held('publisher archive layout is unproved')
+                entry = prepared / PROGRAM
+                entry.chmod(0o500)
+                digest = program_bundle.bundle_digest(prepared, entry.relative_to(prepared))
+                bundle = programs / f'opencode-{asset.version}-{asset.platform}-{digest}'
+                program_bundle.stage(prepared, bundle, entry.relative_to(prepared), digest)
+    pin = ProgramPin(PROGRAM, bundle / PROGRAM, digest, bundle)
+    return pin, _release(asset, pin)
+
+
+class PublisherRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, target):
+        parsed = urlsplit(target)
+        if (not request.full_url.startswith(f'{REPOSITORY}/releases/download/')
+                or parsed.scheme != 'https' or parsed.netloc != 'release-assets.githubusercontent.com'):
+            raise qualification.Held('publisher redirect left the measured asset host')
+        return super().redirect_request(request, fp, code, message, headers, target)
+
+
+def _fetch(url, timeout):
+    if timeout <= 0:
+        raise qualification.Held('publisher response exceeded a bound')
+    request = Request(url, headers={'User-Agent': 'quarterdeck', 'Accept': 'application/vnd.github+json'}
+                      if url == MANIFEST else {'User-Agent': 'quarterdeck'})
+    return build_opener(PublisherRedirect()).open(request, timeout=min(timeout, 10))
+
+
+@dataclass(frozen=True)
+class DiscoveryState:
+    used_date: str | None = None
+    failures: int = 0
+    result: str = ''
+    candidate: dict | None = None
+
+
+@contextmanager
+def _discovery_folder(runtime, *, create=False):
+    with discovery.directory(runtime) as root:
+        with discovery.directory(root.path / 'program-releases', 0o700, create_in=root if create else None) as parent:
+            with discovery.directory(parent.path / PROGRAM, 0o700, create_in=parent if create else None) as folder:
+                yield folder
+
+
+def _discovery_state(folder):
+    try:
+        fd = discovery.owned_file(folder.path / 'state.json', os.O_RDONLY)
+    except FileNotFoundError:
+        return DiscoveryState()
+    with os.fdopen(fd, 'rb') as stream:
+        raw = stream.read(discovery.METADATA_BYTES + 1)
+    if len(raw) > discovery.METADATA_BYTES:
+        raise qualification.Held('publisher discovery state exceeded its bound')
+    state = DiscoveryState(**json.loads(raw))
+    if (state.used_date is not None and discovery.used_day(state.used_date) is None
+            or state.result not in ('', 'deferred', 'attempting', 'held', 'staged')
+            or type(state.failures) is not int or not 0 <= state.failures <= 6):
+        raise qualification.Held('publisher discovery state is unreadable')
+    return state
+
+
+def poll(runtime, _active=None, *, fetch=_fetch, now=None):
+    """Discover at most once in each due UTC day and retain exact staged provenance."""
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    with _discovery_folder(runtime, create=True) as folder:
+        with discovery.poll_lock(folder.path / 'poll.lock') as owned:
+            if not owned:
+                return now + discovery.RETRY
+            state = _discovery_state(folder)
+
+            def save(value):
+                discovery.write_state(folder.fd, folder.path, value)
+
+            if state.result == 'attempting':
+                state = replace(state, result='held')
+                save(state)
+            claimed = discovery.claim_day(state, now, save)
+            if claimed is None:
+                return discovery.next_window(now, discovery.used_day(state.used_date))
+            try:
+                pin, release = discover(runtime, fetch)
+            except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, qualification.Held):
+                save(replace(claimed, result='held'))
+            else:
+                save(replace(claimed, result='staged', failures=0,
+                             candidate={'path': pin.program_path, **asdict(release)}))
+            return discovery.window(now.date() + discovery.DAY)
+
+
+def status(ship):
+    if PROGRAM not in ship.release_sources:
+        return [], []
+    if getattr(ship, 'tended_by', None) is not None:
+        return [f'{PROGRAM} release look held (this ship is tended)'], []
+    try:
+        with _discovery_folder(ship.runtime) as folder:
+            state = _discovery_state(folder)
+    except FileNotFoundError:
+        return [], []
+    except (OSError, ValueError, TypeError, qualification.Held):
+        return [f'{PROGRAM} release look held (saved state unavailable)'], []
+    if state.result == 'held':
+        return [f'{PROGRAM} release look held (publisher verification incomplete)'], []
+    return [], []
+
+
+class Schedule(discovery.Schedule):
+    def __init__(self):
+        super().__init__(PROGRAM, poll, lambda: datetime.now(UTC), (OSError, ValueError, TypeError, qualification.Held))
+
+
+def _local_contract(ship, release):
+    pool, _ = check.check_pool(ship, OpenCodeHarness())
+    if (pool is None or pool.kind != 'endpoint' or pool.paid_by_key
+            or release.program != PROGRAM or release.publisher != PUBLISHER or release.route != ROUTE
+            or not VERSION.fullmatch(release.version) or release.contract != _contract()
+            or release.platform not in PLATFORMS.values()):
+        raise qualification.Held('OpenCode release or declared route differs from the local contract')
+
+
+def staged(runtime):
+    """Return the adapter-verified candidate pinned by discovery state."""
+    with _discovery_folder(runtime) as folder:
+        state = _discovery_state(folder)
+    if state.result != 'staged' or not isinstance(state.candidate, dict):
+        raise qualification.Held('publisher candidate is unavailable')
+    row = state.candidate.copy()
+    path = row.pop('path', None)
+    release = qualification.Release(**row)
+    root = f'opencode-{release.version}-{release.platform}-{release.bundle_digest}'
+    if path != f'{root}/{PROGRAM}' or release.program != PROGRAM or release.publisher != PUBLISHER:
+        raise qualification.Held('publisher candidate identity is unproved')
+    bundle = runtime / 'programs' / root
+    pin = ProgramPin(PROGRAM, bundle / PROGRAM, release.bundle_digest, bundle)
+    pin.verified()
+    return pin, release
+
+
+def qualify(origin, scratch, release, campaign, measure, **options):
+    _local_contract(origin, release)
+    verified, discovered = staged(origin.runtime)
+    if discovered != release or origin.program_pins.get(PROGRAM) != verified:
+        raise qualification.Held('candidate declaration differs from the publisher receipt')
+    def measured(case, copied, tmux, qd, env):
+        _local_contract(copied, release)
+        if case == 'launch' and program_adapter(copied, OpenCodeHarness()).version() != release.version:
+            raise qualification.Held('launched bundle version differs from its publisher receipt')
+        return measure(case, copied, tmux, qd, env)
+
+    return qualification.qualify(origin, scratch, release, campaign, CASES, measured, **options)
+
+
+def admitted(ship, release, campaign):
+    try:
+        _local_contract(ship, release)
+    except qualification.Held:
+        return None
+    return qualification.admitted(ship, release, campaign, CASES)

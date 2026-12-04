@@ -1463,9 +1463,12 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     outcomes, outcome_errors = check_reading if check_reading is not None else check_outcome.collect(ship.runtime)
     release_failures, release_notices = [], []
     if getattr(ship, "release_sources", ()):
-        from .harness import claude_release
+        from .harness.release_sources import adapters
 
-        release_failures, release_notices = claude_release.status(ship)
+        for source in adapters():
+            failures, notices = source.status(ship)
+            release_failures.extend(failures)
+            release_notices.extend(notices)
     from . import usage_forecast
     lists = _replay(reading)
     fields = _post_fields(ship, store, attempts, post_held, records, latest, lists['waiting'], reading)

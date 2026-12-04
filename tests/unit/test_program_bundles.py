@@ -123,3 +123,31 @@ def test_tended_ship_carries_the_exact_bundle_and_entry_declaration(bundle, tmp_
     assert carried == pin.for_ship(peer.folder)
     assert carried.verified().is_relative_to(peer.runtime)
     assert ship.program_adapter(ship.load(peer.folder), OpenCodeHarness()).version() == '1.19.6'
+
+
+@pytest.mark.parametrize(('replan', 'verifications'), [(False, 2), (True, 3)])
+def test_normal_up_hashes_the_full_bundle_and_status_hashes_none(bundle, monkeypatch, replan, verifications):
+    from types import SimpleNamespace
+
+    from quarterdeck import carriage, endpoint, watch
+
+    origin, pin = bundle
+    origin.file.write_text(origin.file.read_text().replace('model = "generated-model"', 'model = "generated-model"\nsandbox = false'))
+    origin = ship.load(origin.folder)
+    window = Mock(side_effect=InterruptedError('generated window boundary'))
+    terminal = SimpleNamespace(pane=lambda *args: None, launchable=lambda: None)
+    hashed = Mock(wraps=program_bundle.bundle_digest)
+    monkeypatch.setattr(program_bundle, 'bundle_digest', hashed)
+    monkeypatch.setattr(endpoint, 'choose', lambda pool, model: Choice('local', model, 32768, 2048))
+    monkeypatch.setattr(seat.Seat, '_open_window', window)
+    monkeypatch.setattr(carriage, 'misfit', Mock(side_effect=['generated replan'] if replan else [None]))
+    monkeypatch.setattr(seat.Seat, '_path', lambda self: f'{pin.path.parent}:/usr/bin:/bin')
+    worker = seat.Seat(origin, origin.seat('worker'), terminal)
+    with pytest.raises(InterruptedError, match='generated window boundary'):
+        worker.up(resume=False)
+    assert hashed.call_count == verifications
+    assert window.call_args.args[0][0] == str(pin.path)
+
+    hashed.reset_mock()
+    watch.status_reading(origin, terminal)
+    hashed.assert_not_called()
