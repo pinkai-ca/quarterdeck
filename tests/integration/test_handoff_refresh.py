@@ -569,12 +569,13 @@ def through_the_service(case, monkeypatch, change=None):
 
 
 def claims_no_fact(text):
-    for words in ('two or more compactions', 'its plan is spent'):
+    for words in ('two or more compactions', 'its plan is spent', 'its operator asked for it'):
         assert text.count(words) == text.count(f'reason given: {words}'), text
 
 
 @pytest.mark.parametrize('why, words', [('compactions', 'reason given: two or more compactions'),
-                                        ('plan-spent', 'reason given: its plan is spent')])
+                                        ('plan-spent', 'reason given: its plan is spent'),
+                                        ('asked', 'reason given: its operator asked for it')])
 def test_each_reason_goes_from_the_cli_to_the_start_as_given(ship, tmux, monkeypatch, capsys, why, words):
     case = Case(ship, tmux, monkeypatch)
     through_the_service(case, monkeypatch)
@@ -654,7 +655,7 @@ def test_a_use_without_a_known_reason_is_unreadable(ship, tmux, monkeypatch, for
     assert said.startswith('refused: ') and 'cannot be read' in said and case.now().launched().pid == case.pid
 
 
-@pytest.mark.parametrize('why', ['compactions', 'plan-spent'])
+@pytest.mark.parametrize('why', ['compactions', 'plan-spent', 'asked'])
 def test_a_refusal_a_failure_and_an_unsettled_start_each_say_the_reason_given(ship, tmux, monkeypatch, why):
     from quarterdeck.ship import ShipError
     words = handoff_refresh.REASONS[why]

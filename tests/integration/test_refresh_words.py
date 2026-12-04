@@ -73,14 +73,14 @@ def test_the_cli_names_what_it_needs(ship, tmux, monkeypatch):
         cli.cmd_refresh(cli.argparse.Namespace(ship=str(ship.folder), seat='worker-1', order=None, why=None,
                                                request_text=False))
     assert str(refused.value) == ("worker-1: qd refresh needs the request's id and the reason: qd refresh worker-1 "
-                                  "ORDER --why compactions|plan-spent; nothing was filed or ended")
+                                  "ORDER --why compactions|plan-spent|asked; nothing was filed or ended")
 
 
 def test_a_request_without_a_reason_is_refused_in_its_words(ship, tmux, monkeypatch):
     case = Case(ship, tmux, monkeypatch)
     said = handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': case.order.id})
     assert said == (f'refused: worker-1: not started fresh on request {case.order.id}: no reason was given with it '
-                    '(compactions or plan-spent); nothing was ended')
+                    '(compactions, plan-spent or asked); nothing was ended')
 
 
 def renew(case):
@@ -382,3 +382,18 @@ def test_status_never_raises_on_a_ship_whose_seats_cannot_be_read(ship, tmux, mo
     lines = handoff_refresh.status(bare, lambda name: (_ for _ in ()).throw(AttributeError('no seat')))
     assert isinstance(lines, list) and all(isinstance(line, str) for line in lines)
     assert handoff_refresh.status(SimpleNamespace(runtime=ship.runtime / 'absent'), lambda name: None) == []
+
+
+def test_the_operators_ask_is_a_reason_given_and_an_unknown_reason_is_refused(ship, tmux, monkeypatch, capsys):
+    assert handoff_refresh.REASONS['asked'] == 'reason given: its operator asked for it'
+    words = 'reason given: its operator asked for it'
+    assert handoff_refresh.given('asked') == handoff_refresh.given('asked', 3) == words
+    args = cli.build_parser().parse_args(['refresh', 'worker-1', 'ord-synthetic', '--why', 'asked'])
+    assert args.why == 'asked'
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(['refresh', 'worker-1', 'ord-synthetic', '--why', 'tired'])
+    assert "invalid choice: 'tired'" in capsys.readouterr().err
+    case = Case(ship, tmux, monkeypatch)
+    said = handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': case.order.id, 'why': 'tired'})
+    assert said == (f'refused: worker-1: not started fresh on request {case.order.id}: no reason was given with it '
+                    '(compactions, plan-spent or asked); nothing was ended')

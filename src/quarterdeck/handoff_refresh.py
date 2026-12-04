@@ -25,7 +25,9 @@ SUBJECT = 'Prepare your handoff for a fresh start'
 # late. 90 s: on 1-2 Dec 2026 no pause came later than that after any moment of a pass (the longest work between two,
 # status work, ran 63 s). Its asker waits for the act too, ASKER_SECONDS in all.
 WAIT_SECONDS = 90.0
-REASONS = {'compactions': 'reason given: two or more compactions', 'plan-spent': 'reason given: its plan is spent'}
+# 'asked': the operator's own ask, given with a request alone; nothing starts a seat on it by itself.
+REASONS = {'compactions': 'reason given: two or more compactions', 'plan-spent': 'reason given: its plan is spent',
+           'asked': 'reason given: its operator asked for it'}
 
 
 def compactions(count) -> str:
@@ -594,8 +596,8 @@ def act(service, data) -> str:
     began and failed, 'unknown:' that its result could not be saved; a start begins with started_line()."""
     name, order_id, why = data['seat'], data['order'], data.get('why')
     if not isinstance(why, str) or why not in REASONS:
-        return (f'refused: {name}: not started fresh on request {order_id}: no reason was given with it (compactions '
-                'or plan-spent); nothing was ended')
+        return (f'refused: {name}: not started fresh on request {order_id}: no reason was given with it (compactions, '
+                'plan-spent or asked); nothing was ended')
     created = (getattr(service, 'request_metadata', None) or {}).get('created_at')
     try:
         age = (post.now() - datetime.fromisoformat(created)).total_seconds()

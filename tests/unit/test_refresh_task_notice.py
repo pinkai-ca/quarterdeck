@@ -534,3 +534,41 @@ def test_a_phone_input_is_dated_by_its_own_queued_row_even_for_waking_text(tmp_p
     ]
     state, _ = assert_check(tmp_path, monkeypatch, rows, reason)
     assert refresh_close(state).tail_clear
+
+
+# -- a seat carrying the two marks a move leaves: a stopped notice and a Bash relaunch cut at its tools-used row ------
+
+MOVE_MARKS = ('stopped notice: carrier-unsettled (1)', 'Bash relaunch: tools-used unproved')
+
+
+def moved(handoff_turn):
+    """An acknowledged ordinary background Bash call, its kill recorded and dequeued with no tools-used row after it,
+    then the resume's stopped notice: the seat's own unfinished background work, its queue unknown. Then the turn
+    that holds its handoff."""
+    from tests.contract import test_claude_331_bash_resume as bash_rows
+    rows = list(watch_shape(bash_rows.before_restart() + bash_rows.resume_rows()[:2], 0))
+    rows.append(dict(background_rows.stopped_notice(20)[-1], sessionId=SESSION, uuid='synthetic-stopped'))
+    return rows + (typed_close() if handoff_turn == 'typed' else carrier_turn(50, 'handoff', 'synthetic-stopped'))
+
+
+def carries_the_marks(state):
+    assert state.queue_error == HELD and state.pending_tools is None, 'its queue reads unknown'
+    assert [hold for hold in state.queue_holds if hold.startswith(MOVE_MARKS)] == [
+        MOVE_MARKS[0], next(hold for hold in state.queue_holds if hold.startswith(MOVE_MARKS[1]))]
+
+
+@pytest.mark.parametrize('handoff_turn', ['typed', 'carrier'])
+def test_a_seat_carrying_the_moves_marks_starts_fresh_on_a_valid_handoff(tmp_path, monkeypatch, handoff_turn):
+    state, turns = assert_check(tmp_path, monkeypatch, moved(handoff_turn))
+    carries_the_marks(state)
+    assert refresh_close(state).turn == turns[-1] and refresh_close(state).input_at == at(50)
+
+
+def test_the_same_seat_is_refused_when_the_person_typed_after_its_handoff(tmp_path, monkeypatch):
+    rows = moved('typed')
+    absorbed = root('attachment', 54.5, 'absorbed', 'current', attachment=dict(
+        type='queued_command', prompt='Synthetic later typed input', timestamp=stamp(54.5)))
+    rows.insert(-2, absorbed)
+    rows[-2]['parentUuid'] = 'absorbed'
+    state, _ = assert_check(tmp_path, monkeypatch, rows, 'the record shows the person typed after it')
+    carries_the_marks(state)
