@@ -23,16 +23,20 @@ from . import claude_qualification_evidence as evidence
 from . import claude_qualification_shapes as shapes
 from . import claude_release as releases
 from .base import program_version
-from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, MAX_CAPTURE, PRIVATE_PATH_TOO_LONG,
+from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, PRIVATE_PATH_TOO_LONG,
                                    PRIVATE_RENEWAL_HELD, RECORD_SHAPES, REMOTE_CONTRADICTORY, REMOTE_DISCONNECTED,
                                    REMOTE_TEARDOWN, REMOTE_UNREADABLE, SAFE_STOPS, Stop, WRAPPED_UNCONFIRMED)
-from .claude_qualification import _publish, private_seat
+from .claude_qualification import _publish, capture_bound, private_seat
 from .claude_qualification_hook import FOREGROUND
 from .claude_children import child_paths
-from .record_file import PastBound, open_record, read_bytes
+from .record_file import MiB, PastBound, open_record, read_bytes
 
 TAKE_SECONDS = 25
-RECORD_BYTES = MAX_CAPTURE // 2
+# A record read covers startup and a first turn, measured at 0.2 to 0.9 MB on 2.1.331 and 2.1.333. It is bounded on
+# its own: saved evidence keeps its case's capture_bound, and a read past this bound is its own hold, never
+# 'unreadable'.
+RECORD_BYTES = 4 * MiB
+OVERSIZED = 'baseline record oversized'
 POLL_LIMIT = 16
 PENDING = {
     'missing file': 'baseline record file still missing',
@@ -341,7 +345,7 @@ class Collector:
         case = forms.BY_NAME[name]
         artifact = self.baseline if case.step in forms.BASELINE_STEPS else self.candidate
         raw = forms.canonical(fields)
-        if len(raw) > MAX_CAPTURE or not evidence.matches(case, artifact, raw, baseline=self.baseline):
+        if len(raw) > capture_bound(name) or not evidence.matches(case, artifact, raw, baseline=self.baseline):
             return None
         return Capture(forms.Observation(name, artifact.version, artifact.sha256, forms.NATIVE, case.form,
                                          hashlib.sha256(raw).hexdigest()), raw)
@@ -499,6 +503,8 @@ class Collector:
             data = dict(launch=self.launch, session=snapshot[2], record=snapshot[3].decode())
             if not evidence.baseline_joined(data):
                 raise Stop('baseline record unavailable')
+        except PastBound:
+            raise Stop(OVERSIZED) from None
         except (OSError, ValueError, AttributeError, TypeError, RecursionError):
             raise Stop('baseline record unavailable') from None
         self.require_launch()
@@ -543,6 +549,8 @@ class Collector:
             if final_path is not None and inventory() != final_path:
                 raise Stop('baseline record changed')
             self.require_launch()
+        except PastBound:
+            raise Stop(OVERSIZED) from None
         except (OSError, TmuxError):
             raise Stop('baseline record unreadable') from None
         self.baseline_read = latest
@@ -639,6 +647,7 @@ class Collector:
                         'qualification launch changed': 'changed',
                         'baseline record changed': 'changed',
                         'baseline record unreadable': 'unreadable',
+                        OVERSIZED: 'oversized',
                         'baseline record ambiguous': 'ambiguous',
                         'baseline record malformed': 'malformed',
                         'baseline record contradictory': 'contradictory',

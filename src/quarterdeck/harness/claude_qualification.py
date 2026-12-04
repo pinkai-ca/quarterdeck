@@ -53,7 +53,8 @@ GUARD_STOPS = ('sweep state unavailable', 'old sweep is running', 'old sweep is 
                'service stopping')
 BASELINE_RECORD_STOPS = ('baseline record file still missing', 'baseline record still undated',
                          'baseline record tail still pending', 'baseline record session unproved',
-                         'baseline record unreadable', 'baseline record malformed', 'baseline record contradictory')
+                         'baseline record unreadable', 'baseline record oversized', 'baseline record malformed',
+                         'baseline record contradictory')
 SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
               'unreserved launch opening', 'exact submission unconfirmed', 'baseline submit transport unconfirmed',
@@ -66,6 +67,15 @@ SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'operator executable changed', 'qualification interrupted', WRAPPED_UNCONFIRMED,
               PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD)
 MAX_CAPTURE = 256 * 1024
+# The reserved baseline turn's evidence alone keeps the whole joined record: its checks replay only on every row (one
+# reserved input in the record, one session on every row, unique chain rows) and on the exact bytes before Enter.
+# A first turn's record is measured at 0.2 to 0.9 MB, so this one case takes the record read's own bound.
+BASELINE_TURN_CAPTURE = 4 * 1024 * 1024
+
+
+def capture_bound(name):
+    """The largest evidence one observation case may save: MAX_CAPTURE for every case but the baseline turn."""
+    return BASELINE_TURN_CAPTURE if name == 'baseline-turn' else MAX_CAPTURE
 
 
 @dataclass(frozen=True)
@@ -247,7 +257,7 @@ class Attempt:
         artifact = self.baseline if case.step in forms.BASELINE_STEPS else self.candidate
         if reason := forms.difference(case, item, artifact):
             self.errors[item.name] = reason
-        elif (not isinstance(capture.evidence, bytes) or not 0 < len(capture.evidence) <= MAX_CAPTURE
+        elif (not isinstance(capture.evidence, bytes) or not 0 < len(capture.evidence) <= capture_bound(item.name)
               or hashlib.sha256(capture.evidence).hexdigest() != item.evidence):
             self.errors[item.name] = 'evidence bytes do not match the reported digest'
         elif not matches(case, artifact, capture.evidence, baseline=self.baseline):

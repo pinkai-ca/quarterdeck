@@ -239,6 +239,13 @@ ordinary input must match the reserved payload, session and version, be
 unique, and be dated at or after the submit boundary. Native usage and the
 timed close must belong to that turn. An ambiguous file, changed file or
 prefix, or unreadable, malformed or contradictory evidence holds the step.
+Each read of the record is bounded at 4 MiB, apart from the saved evidence:
+a first turn's record is measured at 0.2 to 0.9 MB, and a record past the
+read bound holds as `baseline record oversized`, never as unreadable. Every
+saved capture keeps its 256 KiB cap except the baseline turn's, which keeps
+the whole joined record within the read's 4 MiB: its checks replay only on
+every row (one reserved input, one session, unique turn rows) and on the
+exact bytes before Enter.
 Only an accepted turn supplies the prefix saved for resume. A missing
 resumed record, a changed path, device/inode or session, and a changed byte
 prefix have separate hold reasons. Complete rows appended to the same

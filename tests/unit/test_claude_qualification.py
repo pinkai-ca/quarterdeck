@@ -125,6 +125,26 @@ def old_rows():
     return [root(1, 'old', native.BASELINE), response(2, 'old-reply', 'old'), end(3, 'old-end', 'old-reply')]
 
 
+# The measured first write of a reserved baseline input: 194404 bytes at its first sighting, 196507, then 306675.
+MEASURED_SIZES = (194404, 196507, 306675)
+
+
+def snapshot_rows(path, size):
+    """The program's own undated file-history-snapshot rows, each about 1.2 KB of tracked file backups, appended
+    until the record holds ``size`` bytes or up to 2 KB more: a few hundred rows, within the decoder's 1024."""
+    rows, have = [], path.stat().st_size if path.exists() else 0
+    while have < size:
+        name = f'synthetic-snapshot-{have:07d}'
+        backups = {f'/synthetic/workspace/file-{index:03d}.txt': dict(
+            backupFileName=f'synthetic-backup-{have:07d}-{index:03d}', version=1, backupTime=moment(0.1))
+            for index in range(8)}
+        item = dict(type='file-history-snapshot', messageId=name, snapshot=dict(
+            messageId=name, trackedFileBackups=backups, timestamp=moment(0.1)), isSnapshotUpdate=False)
+        rows.append(item)
+        have += len(jsonl([item]).encode())
+    return rows
+
+
 def wrapped_root():
     from tests.unit.test_claude_331_paste_receipt import wrapped
 
@@ -875,6 +895,7 @@ TURN_HOLDS = {
     'wrong-input': 'baseline record contradictory',
     'wrong-version': 'baseline record contradictory',
     'wrong-session': 'baseline record contradictory',
+    'oversized-record': 'baseline record oversized',
 }
 NO_BASELINE_SUBMIT = {
     'guard-before-reservation', 'join-lost-before-submit', 'launch-changed-before-submit', 'changed-draft', 'working-draft', 'competing-record',
@@ -899,6 +920,7 @@ RESUME_HOLDS = {
                                      'manual-compact', 'late-append', 'no-record', 'startup-appends', 'absent-then-startup',
                                      'tail-completes', 'undated-record', 'tail-before-enter', 'dated-during-join',
                                      'record-advances-during-poll', 'partial-first-row', 'dated-tail-without-newline',
+                                     'startup-measured-undated', 'startup-measured-dated',
                                      *START_HOLDS, *TURN_HOLDS, *RESUME_HOLDS, *REMOTE_CASES])
 def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_posts_one_hold(
         world, tmp_path, monkeypatch, missing):
@@ -927,7 +949,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     state = SimpleNamespace(due=299, active='inactive', submits=[], cleaned=0, already_released=False,
                             elapsed=0, pending_append=None, baseline_append=None, fresh_appended=False, resumed=False,
                             replaced_pid=False, baseline_keys=0, baseline_pastes=0, shape_bytes=None,
-                            baseline_boundary=None, post_reads=0)
+                            baseline_boundary=None, post_reads=0, baseline_turn_bytes=None, measured_sizes=None)
     shape_path = world.folder / qualification.RECORD_SHAPES
     private = SimpleNamespace(_private=True, _owned=object(), _closed=False,
                               socket=str(folder / 'runtime' / 'fake-socket' / 's'))
@@ -962,8 +984,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         if state.baseline_append is not None:
             assert state.submits == ([] if missing in ('tail-before-enter', 'stale-draft-after-wait') else [native.BASELINE])
             assert not (world.folder / '02.json').exists()
-            state.baseline_append()
-            state.baseline_append = None
+            append, state.baseline_append = state.baseline_append, None
+            append()  # an append may queue the next one: the measured startup grows over several polls
         if state.pending_append is not None:
             assert state.submits == [native.BASELINE, native.WRAPPED]
             next_step = list(forms.Step).index(forms.Step.CANDIDATE_QUEUE)
@@ -999,6 +1021,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     def capture_baseline(instance, name, fields):
         if name == 'baseline-turn':
             state.baseline_boundary = fields['submission']
+            state.baseline_turn_bytes = len(forms.canonical(fields))
         proof = capture(instance, name, fields)
         if missing == 'guard-before-reservation' and name == 'baseline-ready' and proof is not None:
             state.active = 'active'
@@ -1057,7 +1080,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             elif missing == 'remote-baseline-absent':
                 self.append([row('system', 0, 'startup', subtype='info')])
             elif missing not in ('no-record', 'no-new-record', 'startup-appends', 'absent-then-startup',
-                                 'undated-only', 'dated-during-join', 'partial-first-row', 'dated-tail-without-newline'):
+                                 'undated-only', 'dated-during-join', 'partial-first-row', 'dated-tail-without-newline',
+                                 'startup-measured-undated', 'startup-measured-dated', 'oversized-record'):
                 self.append(rows)
                 self.register_bridge(rows)
                 if missing == 'competing-record':
@@ -1223,6 +1247,27 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             state.submits.append(native.BASELINE)
             if missing == 'no-prefix':
                 self.seat.raw.unlink()
+            elif missing in ('startup-measured-undated', 'startup-measured-dated', 'oversized-record'):
+                # Missing at Enter, then the measured first write: undated as ordered, or dated as the program's
+                # startup attachments and the typed root are, with the turn still open.
+                rows = startup_rows()
+                head = rows[:6] if missing != 'startup-measured-dated' else [*rows, old_rows()[0]]
+                sizes = list(MEASURED_SIZES if missing != 'oversized-record' else [collector.RECORD_BYTES + 1])
+                state.measured_sizes = []
+
+                def grow():
+                    if not self.seat.raw.exists():
+                        self.seat.append(head)
+                    self.seat.append(snapshot_rows(self.seat.raw, sizes.pop(0)))
+                    state.measured_sizes.append(self.seat.raw.stat().st_size)
+                    state.baseline_append = grow if sizes else finish if missing != 'oversized-record' else None
+
+                def finish():
+                    rest = rows[6:] + old_rows() if missing == 'startup-measured-undated' else old_rows()[1:]
+                    self.seat.append(rest)
+                    self.seat.register_bridge(rows)
+
+                state.baseline_append = grow
             elif missing in ('startup-appends', 'absent-then-startup', 'undated-only', 'guard-after-enter',
                              'dated-during-join'):
                 if missing != 'absent-then-startup':
@@ -1351,7 +1396,10 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     state.active = 'inactive'
     service = SimpleNamespace(ship=origin)
     Service.stage_program_releases(service)
-    wrapped_hold = missing in ('wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode')
+    # The measured baseline joins under its own evidence bound; the candidate's resumed record is past MAX_CAPTURE,
+    # which every other capture keeps, so the first candidate capture holds.
+    measured = missing in ('startup-measured-undated', 'startup-measured-dated')
+    wrapped_hold = missing in ('wrapped-paste', 'ambiguous', 'rewritten-prefix', 'changed-inode') or measured
     expected = list(native.ACTION.values())
     if missing in START_HOLDS:
         assert state.submits == []
@@ -1404,11 +1452,27 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             }[missing]
             assert attempt['polls'] == [{'offset_ms': 0, 'outcome': outcome, 'home_file': presence}]
         elif missing in TURN_HOLDS:
+            if missing == 'oversized-record':
+                # A first write past the record's read bound is its own hold, never 'unreadable'.
+                assert len(state.measured_sizes) == 1 and state.measured_sizes[0] > collector.RECORD_BYTES
+                assert [poll['outcome'] for poll in attempt['polls']] == ['missing file', 'oversized']
+                assert attempt['home_file'] == 'present' and state.baseline_turn_bytes is None
             assert attempt['stage'] in ('post-Enter poll', 'post-Enter timeout')
         else:
+            if measured:
+                # Missing at Enter; then 194, 196 and 306 KB, each read whole and still pending; then the dated
+                # receipt joins, and the turn's evidence, past MAX_CAPTURE, is saved under its own bound.
+                assert [low <= size <= low + 2048 for size, low in zip(state.measured_sizes, MEASURED_SIZES)] == [
+                    True] * 3
+                pending = 'undated' if missing == 'startup-measured-undated' else 'turn pending'
+                assert [poll['outcome'] for poll in attempt['polls']] == ['missing file', *[pending] * 3, 'accepted']
+                assert qualification.MAX_CAPTURE < state.baseline_turn_bytes <= qualification.BASELINE_TURN_CAPTURE
+                assert state.result.stage == 'candidate wrapped input'
+                assert 'wrapped-paste: exact submission unconfirmed' in state.result.details
             assert attempt['stage'] == 'accepted' and attempt['hold'] is None
             assert attempt['polls'][-1]['outcome'] == 'accepted'
             first = {'startup-appends': 'undated', 'absent-then-startup': 'missing file',
+                     'startup-measured-undated': 'missing file', 'startup-measured-dated': 'missing file',
                      'tail-completes': 'pending tail', 'record-advances-during-poll': 'pending tail',
                      'dated-during-join': 'join pending', 'partial-first-row': 'pending tail',
                      'dated-tail-without-newline': 'pending tail'}.get(missing, 'accepted')
@@ -1637,3 +1701,30 @@ def test_live_door_uses_admission_only_on_the_owned_resume_suffix(world, tmp_pat
     active = replace(active, program_evidence=preparation)
     owned.lookup_record = lambda: None
     assert door.confirm(native.WRAPPED, seconds=0).result == 'blind'
+
+
+def test_a_record_read_is_bounded_apart_from_the_saved_evidence():
+    # Reads cover startup and a first turn, measured at 0.2 to 0.9 MB; saved evidence keeps its own cap.
+    assert collector.RECORD_BYTES == 4 * 1024 * 1024
+    assert qualification.MAX_CAPTURE == 256 * 1024
+    assert collector.OVERSIZED == 'baseline record oversized'
+    assert collector.OVERSIZED in qualification.BASELINE_RECORD_STOPS
+    assert collector.OVERSIZED in qualification.SAFE_STOPS
+    assert qualification.BASELINE_TURN_CAPTURE == collector.RECORD_BYTES
+    assert {name: qualification.capture_bound(name) for name in forms.BY_NAME} == {
+        name: qualification.BASELINE_TURN_CAPTURE if name == 'baseline-turn' else qualification.MAX_CAPTURE
+        for name in forms.BY_NAME}
+
+
+@pytest.mark.parametrize('name', ['baseline-turn', 'baseline-ready', 'wrapped-paste', 'manual-compact', 'child'])
+def test_only_the_baseline_turn_saves_evidence_past_max_capture(monkeypatch, name):
+    # The size gate comes before the contract check: with the contract stubbed to pass, only size decides.
+    monkeypatch.setattr(collector.evidence, 'matches', lambda *args, **kwargs: True)
+    instance = SimpleNamespace(baseline=SimpleNamespace(version='2.1.331', sha256='0' * 64),
+                               candidate=SimpleNamespace(version='2.1.333', sha256='1' * 64))
+    fields = {'record': 'x' * qualification.MAX_CAPTURE}
+    assert len(forms.canonical(fields)) > qualification.MAX_CAPTURE
+    proof = collector.Collector.capture(instance, name, fields)
+    assert (proof is not None) == (name == 'baseline-turn')
+    over = {'record': 'x' * qualification.BASELINE_TURN_CAPTURE}
+    assert collector.Collector.capture(instance, name, over) is None
