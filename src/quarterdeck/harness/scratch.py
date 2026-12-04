@@ -108,7 +108,9 @@ class Reading:
         parts = [f'Claude scratch: {size}']
         if self.folders is not None:
             parts.append(f'{self.folders} conversation folders')
-        if self.retired is not None:
+        if self.retired is None:
+            parts.append('retention unknown')
+        else:
             parts.append(f'{self.retired} retired ({self.permanent} kept indefinitely)')
         if self.holds:
             parts.extend(f'{n} held: {reason}' for reason, n in self.holds.items())

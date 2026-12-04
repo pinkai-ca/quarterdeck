@@ -204,6 +204,32 @@ def test_scratch_size_is_detail_and_an_issue_shows_in_the_table(synthetic_claude
     assert 'Claude scratch: scratch filesystem exhausted' in capsys.readouterr().out
 
 
+def test_detailed_scratch_status_distinguishes_missing_zero_and_unknown_retention(synthetic_claude, capsys):
+    seat_of, _, _, _ = synthetic_claude
+    seat = seat_of()
+    args = ['--ship', str(seat.ship.folder)]
+
+    assert cli.main([*args, 'watch', 'worker']) == 0
+    assert 'Claude scratch:' not in capsys.readouterr().out
+
+    claude_scratch.choose(seat, None).prepare(seat.name)
+    assert cli.main([*args, 'watch', 'worker']) == 0
+    text = capsys.readouterr().out
+    assert '0 retired (0 kept indefinitely)' in text
+    assert 'retention unknown' not in text
+
+    (seat.trusted / scratch_retention.JOURNAL).write_bytes(b'generated unavailable journal')
+    assert cli.main([*args, 'watch', 'worker']) == 0
+    text = capsys.readouterr().out
+    assert 'Claude scratch:' in text and 'retention unknown' in text
+    assert '0 retired' not in text
+
+    assert cli.main([*args, '--json', 'status']) == 0
+    status, = json.loads(capsys.readouterr().out)['seats']
+    assert isinstance(status['scratch']['bytes'], int)
+    assert status['scratch']['retired'] is None
+
+
 def test_retry_uses_only_the_conversation_that_actually_launches(synthetic_claude, monkeypatch):
     seat, sample, _, _ = synthetic_claude
     with monkeypatch.context() as interruption:
