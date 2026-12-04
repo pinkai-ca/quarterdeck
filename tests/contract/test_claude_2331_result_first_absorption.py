@@ -111,6 +111,8 @@ def near_miss(fault):
         result['message']['content'][0]['tool_use_id'] = 'toolu_SyntheticUnopened'
     elif fault == 'result-unlinked':
         result['sourceToolAssistantUUID'] = 'synthetic-other-row'
+    elif fault == 'result-source-not-text':
+        result['sourceToolAssistantUUID'] = [call['uuid']]
     elif fault == 'sidechain-result':
         result['isSidechain'] = True
     elif fault == 'foreign-session-result':
@@ -143,7 +145,8 @@ def near_miss(fault):
 
 
 NEAR_MISSES = ['call-after-enqueue', 'call-of-another-prompt', 'call-before-turn-end', 'call-already-closed',
-               'result-of-unopened-call', 'result-unlinked', 'sidechain-result', 'foreign-session-result',
+               'result-of-unopened-call', 'result-unlinked', 'result-source-not-text', 'sidechain-result',
+               'foreign-session-result',
                'typed-prompt-first', 'result-second-after-deferred-tools', 'result-second-after-file-history',
                'dequeued-notice', 'other-remove-reason', 'attachment-2ms-early', 'attachment-other-parent',
                'no-attachment', 'no-remove']
@@ -157,6 +160,63 @@ def test_a_near_miss_of_the_result_first_form_stays_held(tmp_path, fault):
     assert state.queue_error is not None or state.queued
     cold = claude.state(record(tmp_path / 'cold', rows))
     assert replace(claude.state(path), last_write=cold.last_write) == cold
+
+
+OTHER = 'toolu_SyntheticOther'
+
+
+def two_calls(layout, first, *, other_closed=False):
+    """Two calls of the turn, in one calling row or across two; either result first after the enqueue. With
+    other_closed, the other call's result is written before the enqueue, so one call alone is open at it."""
+    rows = armed() + result_first()
+    call = next(r for r in rows if r.get('uuid') == 'synthetic-foreground')
+    block = dict(type='tool_use', id=OTHER, name='Read', input=dict(file_path='/synthetic/file'))
+    if layout == 'one-row':
+        call['message']['content'].append(block)
+        source = call['uuid']
+    else:  # the program writes a turn's parallel calls one row each, each row parented to the one before
+        second = assistant(ENQUEUED - 1.5, 'synthetic-second-call', block, parent=call['uuid'])
+        rows.insert(rows.index(call) + 1, second)
+        source = second['uuid']
+    enqueue = next(r for r in rows if r.get('operation') == 'enqueue')
+    if other_closed:
+        rows.insert(rows.index(enqueue), tool_result(ENQUEUED - 1, 'synthetic-other-result', OTHER, source))
+    if first == 'other':  # the other call's result is the first row after the enqueue, and the attachment's parent
+        index = next(i for i, r in enumerate(rows) if r.get('uuid') == 'synthetic-fore-result')
+        rows[index] = tool_result(ENQUEUED + 139, 'synthetic-fore-result', OTHER, source)
+    return rows
+
+
+@pytest.mark.parametrize('layout', ['one-row', 'across-rows'])
+@pytest.mark.parametrize('first', ['fore', 'other'])
+def test_with_two_calls_open_at_the_enqueue_either_result_first_stays_held(tmp_path, layout, first):
+    rows = two_calls(layout, first) + after()
+    path = record(tmp_path, rows)
+    state = held(path)
+    assert state.queue_error is not None or state.queued
+    cold = claude.state(record(tmp_path / 'cold', rows))
+    assert replace(claude.state(path), last_write=cold.last_write) == cold
+
+
+def test_one_call_left_open_in_its_row_after_the_other_closed_still_opens(tmp_path):
+    rows = two_calls('one-row', 'fore', other_closed=True) + after()
+    path = record(tmp_path, rows)
+    reader = claude._Reader(path)
+    state = reader.state()
+    assert [(task.call, task.phase, task.terminal) for task in reader.background.task_states()] == [
+        (WATCH_CALL, 'ended', 'completed')]
+    assert state.queue_error is None and state.pending_tools == () and state.turn_open is False
+    cold_state, _ = claude.read(record(tmp_path / 'cold', rows))
+    assert replace(state, last_write=cold_state.last_write) == cold_state
+
+
+def test_one_call_left_open_in_an_earlier_calling_row_stays_held(tmp_path):
+    # One call alone is open at the enqueue, but not in the last calling row before it: the absorption's own rule,
+    # that the result closes a call of that row or of the turn since, is unchanged and holds it.
+    rows = two_calls('across-rows', 'fore', other_closed=True) + after()
+    path = record(tmp_path, rows)
+    state = held(path)
+    assert state.queue_error is not None or state.queued
 
 
 def test_a_two_millisecond_lead_is_beyond_the_measured_one(tmp_path):

@@ -814,6 +814,7 @@ class TaskNoticeQueue:
         self.stopped = []  # (carrier time, call id, native task id), preserved across launch views
         self.earlier_calls = set()
         self.last_call = None  # the latest root assistant row that called tools: (its uuid, its calls still open)
+        self.open_calls = {}  # every root assistant row of the turn with calls still open: its uuid -> those calls
         self.previous_end = None
         self.assistant_parent = None
         self.callback = None
@@ -1120,8 +1121,9 @@ class TaskNoticeQueue:
             self._unknown('early-watch-binding-unproved')
             pending = None
         if (pending is not None and pending.read == 1 and complete and entry.get('type') == 'user'
-                and pending.notice.kind != 'monitor' and self._absorb_completion(entry, at, pending, 'ordinary')):
-            # Result first: the first row after the enqueue is the result of the call open at it. The measured
+                and pending.notice.kind != 'monitor' and self._result_of_the_one_open_call(entry)
+                and self._absorb_completion(entry, at, pending, 'ordinary')):
+            # Result first: the first row after the enqueue is the result of the one call open at it. The measured
             # absorption opens there and keeps every equality of its remove and attachment.
             self._read_through(entry, at, complete)
             return False, None
@@ -1260,6 +1262,13 @@ class TaskNoticeQueue:
         pending.completion = completion
         return True
 
+    def _result_of_the_one_open_call(self, entry):
+        """Exactly one call of the turn was open at the enqueue, in any calling row, and this row is its result."""
+        open_calls = [(row, call) for row, calls in self.open_calls.items() for call in calls]
+        result = root_tool_result(entry)
+        return (len(open_calls) == 1 and result is not None
+                and (entry.get('sourceToolAssistantUUID'), result.get('tool_use_id')) == open_calls[0])
+
     def _read_through(self, entry, at, complete):
         """A turn's own row read while a notice is absorbed keeps the version and turn the queue tracks."""
         if entry.get('isSidechain'):
@@ -1275,17 +1284,26 @@ class TaskNoticeQueue:
         kind = entry.get('type')
         if kind == 'system' and entry.get('subtype') in ('turn_duration', 'compact_boundary'):
             self.last_call = None
+            self.open_calls = {}
         elif kind == 'user':
             result = root_tool_result(entry)
             if result is None:
                 self.last_call = None  # a prompt or a notice: whatever comes next is not that call's turn
-            elif self.last_call is not None and linked_root(entry, self.session):
-                row, calls = self.last_call
-                if entry.get('sourceToolAssistantUUID') == row and result.get('tool_use_id') in calls:
-                    calls = calls - {result['tool_use_id']}
-                    self.last_call = (row, calls) if calls else None
+                self.open_calls = {}
+            elif linked_root(entry, self.session):
+                source, call = entry.get('sourceToolAssistantUUID'), result.get('tool_use_id')
+                if isinstance(source, str) and isinstance(call, str) and call in self.open_calls.get(source, ()):
+                    self.open_calls[source] = self.open_calls[source] - {call}
+                    if not self.open_calls[source]:
+                        del self.open_calls[source]
+                if self.last_call is not None:
+                    row, calls = self.last_call
+                    if source == row and call in calls:
+                        calls = calls - {call}
+                        self.last_call = (row, calls) if calls else None
         elif calls := tool_calls(entry, self.session):
             self.last_call = entry['uuid'], calls
+            self.open_calls[entry['uuid']] = calls
 
 
 def user_notice(entry):
