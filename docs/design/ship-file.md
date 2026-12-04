@@ -180,11 +180,14 @@ On the stable side the sequence starts with the move to the candidate.
 A wave snapshots the seats proved up on the program when it starts. It is
 ready to close once its canary is proved and live seats that resume have moved
 to the candidate. Seats that start or return before closure count too.
-Fresh-only seats take the candidate at their next fresh start after the
-canary. Readiness accepts a proved candidate launch or an idle old launch
-whose next start will use the candidate. An old hand finishes its current
-order and receives the next order in a fresh candidate context. Detailed
-status names each seat still blocking readiness and the proof it needs. A reviewed departure, recorded with
+Hands and seats with a retained screening record start fresh. They take
+the candidate at their next eligible fresh start after the canary only when
+their pool is covered by the pair's fixed qualification and native witness.
+An uncovered route stays on the former release and prevents closure.
+Readiness accepts a proved candidate launch or an idle old launch whose
+next start will use the candidate. An old hand finishes its current order
+and receives the next order in a fresh candidate context. Detailed status
+names each seat still blocking readiness and the proof it needs. A reviewed departure, recorded with
 `qd release-depart PROGRAM SEAT PROOF REASON` while the participant is down
 or off the program, stays in the record when it returns.
 Status asks for a declaration edit when the wave is ready. Set the proved candidate as
@@ -207,10 +210,14 @@ the service verifies its retained launch, owned conversation and final history
 before starting it directly on the promoted artifact. A repeat reads back the
 completed catch-up. If a catch-up start failed, review the exact request with
 `qd release-settle SEAT PROOF MOVE stable REASON`. The service proves
-retirement and checks the original conversation before clearing that attempt.
-A separate catch-up request can then continue unchanged work. If the history
-changed, add `--fresh` to retain the old record and explicitly start a fresh
-conversation on the promoted release. A live or unproved attempt stays held.
+retirement at any unresolved stage. Plain settlement also requires proof
+from the start journal, the retained join and record storage that the
+candidate neither joined nor wrote to the original conversation. A separate
+catch-up request can then continue the unchanged work. If that proof is
+unavailable, add `--fresh` to retain the original record and explicitly
+start a fresh conversation on the promoted release once retirement is
+proved. Recovery observes a completed start and leaves any new attempt to
+an explicit request.
 Wait for the recorded closure before editing the declaration again for a
 rollback or a new candidate. A new
 wave starts from the declared stable release and archives the preceding wave

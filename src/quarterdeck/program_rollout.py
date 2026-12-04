@@ -10,6 +10,7 @@ import os
 import shlex
 from pathlib import Path
 import stat
+from types import SimpleNamespace
 
 from . import durable, idle, input_receipt, ledger, person_quiet, post, record_owner, relaunch_intent
 from . import release_discovery as discovery
@@ -135,6 +136,11 @@ def _state(ship, program):
                    or result.get('catch_up') is not True or not isinstance(result.get('command'), str)
                    for seat, result in catchups.items())):
         raise Held('release catch-up evidence is unreadable')
+    fresh_routes = data.get('fresh_routes', {})
+    if (not isinstance(fresh_routes, dict)
+            or any(not isinstance(pools, dict) or not all(isinstance(route, dict) for route in pools.values())
+                   for pools in fresh_routes.values())):
+        raise Held('release wave fresh route evidence is unreadable')
     ready = data.get('ready_to_close')
     if ready is not None and (not isinstance(ready, dict) or not isinstance(ready.get('command'), str)
                               or not isinstance(ready.get('at'), str)):
@@ -173,22 +179,38 @@ def _require_pair_declaration(ship, state):
         _declared(ship, state['program'], reference)
 
 
-def selected_pin(ship, program, seat, *, fresh_only=False):
+def selected_pin(ship, program, seat, *, fresh_route=None):
     """Resolve independent starts from the seat's last proved choice."""
     active = _DESTINATION.get()
     if active is not None and active[:3] == (ship.folder, program, seat):
         return _declared(ship, program, active[3])
     if program not in _programs(ship, (program,)):
         return ship.program_pins.get(program)
-    return _wave_pin(ship, program, seat, _state(ship, program), fresh_only=fresh_only)
+    state = _state(ship, program)
+    route = fresh_route() if state is not None and fresh_route is not None else None
+    return _wave_pin(ship, program, seat, state, fresh_route=route)
 
 
-def _wave_pin(ship, program, seat, state, *, fresh_only=False):
+def _wave_pin(ship, program, seat, state, *, fresh_route=None):
     if state is None or state.get('closed'):
-        return ship.program_pins.get(program)
+        declared = ship.program_pins.get(program)
+        if state is None or declared is None or fresh_route is None:
+            return declared
+        if ((state.get('closed') or {}).get('outcome') != 'complete'
+                or _binding(declared) != state['pair']['artifacts']['candidate']):
+            return declared
+        spec, pool = fresh_route
+        if _fresh_route_hold(ship, state, spec, pool) is None:
+            return declared
+        try:
+            return _declared(ship, program, state['pair']['artifacts']['stable'])
+        except MissingDeclaration:
+            raise Held(f'{seat}: the promoted release is unproved on pool {pool.name}; the former release is absent') from None
     _require_pair_declaration(ship, state)
-    if fresh_only and _canary_passed(state):
-        return _declared(ship, program, state['pair']['artifacts']['candidate'])
+    if fresh_route is not None:
+        spec, pool = fresh_route
+        side = 'candidate' if _canary_passed(state) and _fresh_route_hold(ship, state, spec, pool) is None else 'stable'
+        return _declared(ship, program, state['pair']['artifacts'][side])
     reference = state['selected'].get(seat)
     if reference is None:
         reference = state.get('default')
@@ -275,12 +297,18 @@ def resume_hold(seat, record, *, program=None, state=None):
     if _IN_HAND.get() is seat or record is None or not hasattr(getattr(seat, 'ship', None), 'artifact'):
         return None
     program = program or seat.spec.harness
+    if release_sources.rollout(program) is not None and os.path.lexists(_catch_up_record_hold(seat, record)):
+        return f'{program} release resume needs a human: that conversation belongs to an unproved catch-up launch'
     if state is None:
         if program not in _programs(seat.ship, (program,)):
             return None
         state = _state(seat.ship, program)
     if state is None:
         return None
+    intent = _held_move(state)
+    if intent is not None and intent.get('catch_up') and intent['seat'] == seat.name and _target(intent).record == record:
+        command = shlex.join(('qd', 'release-settle', seat.name, state['proof'], intent['command'], 'stable'))
+        return f'{program} release resume needs a human: catch-up unproved; review with {command} REASON'
     destination = _wave_pin(seat.ship, program, seat.name, state)
     pair = state['pair']['artifacts']
     if destination is None or _binding(destination) not in pair.values():
@@ -763,8 +791,8 @@ def _participant(service, program, name):
 
 
 def _fresh_only(seat):
-    decision = getattr(seat, '_never_resumed', None)
-    return bool(decision is not None and decision())
+    decision = getattr(seat, 'fresh_only_reason', None)
+    return decision is not None and decision() is not None
 
 
 def _wave_members(ship, program, resolve):
@@ -816,10 +844,10 @@ def _launch_on(launch, pin):
 
 
 def _fresh_idle(seat, launch, store, attempts):
-    from . import hand_door, launch_opening, pending
+    from . import hand_door, launch_opening, pending, pr_screen
     from .door import Door
 
-    if (pending.active(seat)
+    if (pr_screen.held(seat.ship.runtime, seat.name) or pending.active(seat)
             or getattr(seat.harness, 'requires_deferred_opening', False) and launch_opening.hold(seat)):
         return False
     order = hand_door.order_in_hand(store, seat.name)
@@ -835,7 +863,45 @@ def _fresh_idle(seat, launch, store, attempts):
     return idle.at_rest(Door(seat).screen()) and seat.launched() == launch
 
 
-def _wave_blockers(ship, state, members, store, attempts):
+def _fresh_route_hold(ship, state, spec, pool):
+    """Use the same fixed receipts and exact native route witness as an ordinary move."""
+    if (state.get('closed') or {}).get('outcome') == 'complete':
+        try:
+            _declared(ship, state['program'], state['pair']['artifacts']['stable'])
+        except MissingDeclaration:
+            covered = state.get('fresh_routes', {}).get(spec.name, {}).get(pool.name)
+            return None if covered == _fresh_route_key(pool) else 'the former release is absent and the route is unproved'
+    scope = SimpleNamespace(ship=ship, name=spec.name, spec=spec, pool=pool)
+    try:
+        pair, _, _, _ = _pair(scope, state['proof'], wave=state)
+        if pair != state['pair']:
+            raise Held('the retained wave proof changed')
+    except (OSError, ValueError, KeyError, TypeError, shipmod.ShipError) as error:
+        return str(error)
+    return None
+
+
+def _fresh_route_key(pool):
+    from .provenance import provider_route
+
+    return dict(provider_route=provider_route(pool), kind=pool.kind, paid_by_key=pool.paid_by_key)
+
+
+def _fresh_routes(ship, state, seat):
+    routes = {}
+    declaration = ship.seats.get(seat.name, seat.spec)
+    for name in declaration.pools:
+        spec = declaration.for_pool(name)
+        if spec.harness != state['program']:
+            continue
+        pool = ship.pool(name)
+        if why := _fresh_route_hold(ship, state, spec, pool):
+            return {}, f'prove its candidate release on pool {name} ({why})'
+        routes[name] = _fresh_route_key(pool)
+    return routes, None
+
+
+def _wave_blockers(ship, state, members, store, attempts, *, routes=None):
     program = state['program']
     candidate = state['pair']['artifacts']['candidate']
     pin = _declared(ship, program, candidate)
@@ -843,6 +909,14 @@ def _wave_blockers(ship, state, members, store, attempts):
     passed = _canary_passed(state)
     blockers = {} if passed else {canary: 'complete the release canary and prove its final order'}
     for name, (seat, live) in members.items():
+        fresh_only = _fresh_only(seat)
+        if fresh_only and passed:
+            covered, why = _fresh_routes(ship, state, seat)
+            if why:
+                blockers[name] = why
+                continue
+            if routes is not None:
+                routes[name] = covered
         if live in ('down', 'left program'):
             continue
         if live != 'live':
@@ -850,12 +924,14 @@ def _wave_blockers(ship, state, members, store, attempts):
             continue
         try:
             launch = seat.launched()
-            if _fresh_only(seat):
+            if fresh_only:
                 if not _launch_on(launch, pin):
                     if not passed:
                         blockers[name] = 'wait for the canary before its next fresh start'
                     elif launch is None or not _fresh_idle(seat, launch, store, attempts):
-                        blockers[name] = 'finish work on the former release and prove it idle for its next fresh start'
+                        reason = seat.fresh_only_reason()
+                        blockers[name] = (f'finish work on the former release and prove it idle for '
+                                          f'its next fresh start ({reason})')
             elif (state['selected'].get(name) != candidate or not _launch_on(launch, pin)) and name not in blockers:
                 blockers[name] = 'move its conversation to the candidate' if passed else 'wait for the canary, then move to the candidate'
         except (OSError, ValueError, TmuxError, shipmod.ShipError):
@@ -866,9 +942,10 @@ def _wave_blockers(ship, state, members, store, attempts):
 def _close_if_complete(service, state, command):
     members = _wave_members(service.ship, state['program'], service.seat)
     _observe_participants(service, state, members)
+    routes = {}
     try:
         blocked = not _canary_passed(state) or bool(
-            _wave_blockers(service.ship, state, members, service.store, service.attempts))
+            _wave_blockers(service.ship, state, members, service.store, service.attempts, routes=routes))
     except MissingDeclaration:
         blocked = True
     if blocked:
@@ -876,6 +953,7 @@ def _close_if_complete(service, state, command):
         return
     ready = state.setdefault('ready_to_close', dict(command=command, at=post.now().isoformat()))
     if _is_promoted(service.ship, state):
+        state['fresh_routes'] = routes
         state['default'] = state['pair']['artifacts']['candidate']
         state['closed'] = dict(outcome='complete', command=ready['command'], at=post.now().isoformat())
 
@@ -884,7 +962,8 @@ def fresh_candidate_order(seat, store, attempts):
     """An order waiting for a candidate fresh start rather than the old hand's door."""
     from . import hand_door
 
-    if not _fresh_only(seat) or not hasattr(getattr(seat, 'ship', None), 'artifact') or attempts is None:
+    if (seat.spec.role != 'hand' or not hasattr(getattr(seat, 'ship', None), 'artifact')
+            or attempts is None):
         return None
     program = seat.spec.harness
     if program not in _programs(seat.ship, (program,)):
@@ -892,7 +971,7 @@ def fresh_candidate_order(seat, store, attempts):
     state = _state(seat.ship, program)
     if state is None:
         return None
-    pin = _wave_pin(seat.ship, program, seat.name, state, fresh_only=True)
+    pin = _wave_pin(seat.ship, program, seat.name, state, fresh_route=(seat.spec, seat.pool))
     launch = seat.launched()
     if pin is None or launch is None or _launch_on(launch, pin):
         return None
@@ -1189,6 +1268,7 @@ def _apply_move(service, seat, state, observed, destination, version, side, comm
                   canary=canary, previous_order=previous_order)
     if catch_up:
         intent['catch_up'] = True
+        intent['source_boundary'] = _catch_up_boundary(seat, target)
     state['preparing'] = intent
     _save(seat.ship, program, state)
     stop_started = False
@@ -1211,6 +1291,9 @@ def _apply_move(service, seat, state, observed, destination, version, side, comm
             if (tended_sync.seat_live(seat)[0] != 'down' or seat.launched() is not None
                     or process_alive(observed['origin']['pid'], observed['origin']['start'])):
                 raise Held('the old launch did not prove retirement')
+            if catch_up:
+                _require_settlement_history(seat, intent)
+                intent['source_boundary'] = _catch_up_boundary(seat, target)
             intent['stage'] = 'stopped'
             state['preparing'], state['pending'] = None, intent
             _save(seat.ship, program, state)
@@ -1491,7 +1574,7 @@ def _save_settlement_receipt(seat, state, intent, launch, conversation):
 
 def _catch_up_settlement_pin(seat, state, intent):
     if ((state.get('closed') or {}).get('outcome') != 'complete' or not _is_promoted(seat.ship, state)
-            or intent['stage'] != 'launching' or intent['side'] != 'candidate'
+            or intent['side'] != 'candidate'
             or intent['seat'] in state.get('catchups', {})):
         raise Held('no unresolved launch on the exact promoted release pair')
     pair = state['pair']
@@ -1527,10 +1610,58 @@ def _catch_up_retirement(seat, intent):
     return retained
 
 
-def _unchanged_catch_up(seat, intent):
+def _catch_up_record_hold(seat, record):
+    key = hashlib.sha256(os.fsencode(record)).hexdigest()
+    return seat.trusted / 'release-resume-holds' / f'{key}.json'
+
+
+def _catch_up_boundary(seat, target):
+    """Observe possible native starts and the record's storage before the attempted move."""
+    from . import start_attempt
+
+    def stamp(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise Held('the catch-up record storage is not a regular file')
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    starts = {}
+    try:
+        for attempt in start_attempt.every(seat.trusted):
+            decision = attempt.decision()
+            if decision is None:
+                raise Held('the start attempt before catch-up has no proved decision')
+            if decision['word'] == start_attempt.GO:
+                starts[attempt.id] = decision
+        record = target.record
+        files = [stamp(record), *(stamp(record.with_name(record.name + suffix)) for suffix in ('-wal', '-journal'))]
+        if files[0] is None:
+            raise Held('the catch-up record storage is missing')
+    except (OSError, start_attempt.Damaged, ValueError, KeyError) as error:
+        raise Held('the record or start boundary before catch-up is unreadable') from error
+    return dict(starts=starts, files=files)
+
+
+def _unchanged_catch_up(seat, intent, former):
+    from . import provenance
+
     _require_settlement_history(seat, intent)
-    if seat.lookup_record() != _target(intent).record:
+    target = _target(intent)
+    if seat.lookup_record() != target.record:
         raise Held('the owned conversation changed; request release-settle with --fresh and a reason')
+    try:
+        boundary = intent['source_boundary']
+        unchanged = (_catch_up_boundary(seat, target) == boundary
+                     and provenance.retained_release_matches(seat.trusted, target.record, seat.spec.harness,
+                                                             intent['origin']['at'], former))
+    except (OSError, ValueError, KeyError, AttributeError, shipmod.ShipError):
+        unchanged = False
+    if not unchanged:
+        raise Held('cannot prove the candidate neither joined nor wrote to the original record; '
+                   'request release-settle with --fresh and a reason')
 
 
 def _finish_catch_up_settlement(service, seat, state, intent):
@@ -1538,10 +1669,13 @@ def _finish_catch_up_settlement(service, seat, state, intent):
     review = intent['settlement']
     if review.get('fresh'):
         launch, conversation = _fresh_settlement_proof(seat, intent, pin, version)
+        marker = _catch_up_record_hold(seat, _target(intent).record)
+        marker.parent.mkdir(mode=0o700, exist_ok=True)
+        durable.replace_file(marker, json.dumps(dict(move=intent['command'], review=review['command'])) + '\n')
         words = 'started a fresh conversation on the promoted release'
     else:
         _catch_up_retirement(seat, intent)
-        _unchanged_catch_up(seat, intent)
+        _unchanged_catch_up(seat, intent, state['pair']['artifacts']['stable'])
         launch, conversation = None, None
         words = 'cleared the retired catch-up attempt; a new express catch-up can be requested'
     _save_settlement_receipt(seat, state, intent, launch, conversation)
@@ -1568,7 +1702,7 @@ def _settle_catch_up(service, seat, state, intent, *, side, reason, command, fre
             raise Held('the saved pool is spent')
         _preflight(seat, pin, version, None)
     else:
-        _unchanged_catch_up(seat, intent)
+        _unchanged_catch_up(seat, intent, state['pair']['artifacts']['stable'])
     seat._accept_pool()
     seat._admit_transition()
     if previous:
@@ -1704,6 +1838,8 @@ def recover(service):
                             _, pin, version = _source_for_settlement(seat, state, intent)
                             _finish_settlement(service, seat, state, intent, pin, version)
                         continue  # a reviewed start is observed only, never started again here
+                    if intent.get('catch_up') and intent['stage'] != 'launching':
+                        continue  # a new attempt needs an express settlement and a new request
                     if (state.get('preparing') and (_origin_running(seat, intent)
                             or intent.get('source_down') and seat.launched() is None
                             and tended_sync.seat_live(seat)[0] == 'down')):
@@ -1733,12 +1869,6 @@ def recover(service):
                                     or relaunch_intent.held(seat) or seat._walled_now()
                                     or adapter(program).history(_target(intent)) != intent['history']):
                                 raise Held('retired launch or owned history is unproved')
-                            if intent.get('source_down'):
-                                origin = _declared(seat.ship, program, pair['artifacts']['stable'])
-                                checked = _observe_retired(service, seat, pair, origin, destination,
-                                                           releases['stable'].version, intent['command'])
-                                if any(intent[key] != value for key, value in checked.items()):
-                                    raise Held('the retired launch, history or quiet evidence changed')
                             seat._admit_transition()
                             intent['stage'] = 'launching'
                             _save(seat.ship, program, state)
@@ -1767,7 +1897,7 @@ def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=(),
             continue
         intent = _held_move(state)
         for seat in seats:
-            if (seat.spec.harness != program or seat.spec.role == 'hand'
+            if (seat.spec.harness != program or _fresh_only(seat)
                     or intent is not None and intent['seat'] == seat.name):
                 continue
             try:
@@ -1780,6 +1910,14 @@ def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=(),
                 else:
                     rows.append(f'{seat.name}: {words}')
         if state.get('closed') and intent is None:
+            declared = ship.program_pins.get(program)
+            if (details is not None and state['closed'].get('outcome') == 'complete' and declared is not None
+                    and _binding(declared) == state['pair']['artifacts']['candidate']):
+                for seat in seats:
+                    if seat.spec.harness == program and _fresh_only(seat):
+                        _, why = _fresh_routes(ship, state, seat)
+                        if why:
+                            details.append(f'{seat.name}: next {program} fresh start waits to {why}')
             continue
         try:
             _require_pair_declaration(ship, state)

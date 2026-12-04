@@ -208,6 +208,7 @@ sandbox = false
         _transition = lambda self: nullcontext()
         _walled_now = _screened = lambda self: False
         _never_resumed = seats.Seat._never_resumed
+        fresh_only_reason = seats.Seat.fresh_only_reason
         _accept_pool = _admit_transition = lambda self: None
         _launch_carriage = seats.Seat._launch_carriage
         carriage = seats.Seat.carriage
@@ -1347,27 +1348,38 @@ def test_recovery_observes_an_interrupted_catch_up_without_another_launch(world)
     assert 'already completed' in catch_up(world)
 
 
-def test_retired_catch_up_recovery_starts_once_after_the_saved_stop(world, monkeypatch):
+@pytest.mark.parametrize('stage', ['prepared', 'retiring', 'stopped', 'launching'])
+def test_catch_up_reviews_every_interrupted_stage_without_a_recovery_start(world, monkeypatch, stage):
     other = before_wave_start(world)
     world.request('person', canary=False)
-    promote_candidate(world)
+    closed = promote_candidate(world)
     original = rollout._save
 
-    def interrupt_after_stop(ship, program, state):
+    def interrupt_at_stage(ship, program, state):
         original(ship, program, state)
-        if (intent := state.get('pending')) and intent['stage'] == 'stopped' and intent.get('catch_up'):
+        intent = rollout._held_move(state)
+        if intent and intent['stage'] == stage and intent.get('catch_up'):
             raise KeyboardInterrupt
 
     before = list(world.events)
     with monkeypatch.context() as interrupted:
-        interrupted.setattr(rollout, '_save', interrupt_after_stop)
+        interrupted.setattr(rollout, '_save', interrupt_at_stage)
         with pytest.raises(KeyboardInterrupt):
             catch_up(world)
     assert other.launched() is None and world.events == before
     rollout.recover(world.service)
+    assert world.events == before
+    hold = rollout._held_move(rollout._state(world.ship, PROGRAM))
+    assert hold['stage'] == stage
+    fields = dict(seat='other', move='generated-catch-up', side='stable')
+    assert 'cleared the retired catch-up attempt' in wave_review(world, 'release-settle', **fields)
     rollout.recover(world.service)
+    assert world.events == before
+    settled = rollout._state(world.ship, PROGRAM)
+    assert settled['closed'] == closed['closed'] and not rollout._held_move(settled)
+    assert 'promoted release' in catch_up(world, command='express-new-catch-up')
     assert world.events[len(before):] == [('up', 'other', world.pins['candidate'].sha256)]
-    assert 'already completed' in catch_up(world)
+
 
 
 def test_normal_retirement_retains_the_exact_artifact_and_native_history(world, monkeypatch):
@@ -1457,6 +1469,44 @@ def test_review_clears_failed_catch_up_then_an_explicit_request_can_start(world,
     assert list(state['catchups']) == ['other']
     assert state['catchups']['other']['command'] == 'explicit-next-catch-up'
     assert other.path.read_bytes() == before
+
+
+@pytest.mark.parametrize('evidence', ['joined without writes', 'wrote without joining', 'unknown start'])
+def test_failed_candidate_never_establishes_the_original_records_release(world, monkeypatch, evidence):
+    from quarterdeck import start_attempt
+
+    other, _, _ = failed_catch_up(world, monkeypatch)
+    original = other.path
+    before = original.read_bytes()
+    if evidence == 'joined without writes':
+        other._begin(world.pins['candidate'], '1.19.6', 'root')
+        assert original.read_bytes() == before
+        mark_down(world, 'other')  # normal down saves the candidate join and its retirement
+        assert provenance.retained_release(other.trusted, original, PROGRAM) == rollout._binding(world.pins['candidate'])
+        assert json.loads((other.trusted / rollout.RETIRED_RELEASE).read_text())['artifact'] == (
+            rollout._binding(world.pins['candidate']))
+    elif evidence == 'wrote without joining':
+        # The physical write changes even though the native history and file bytes are unchanged.
+        original.write_bytes(before)
+        info = original.stat()
+        os.utime(original, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000))
+    else:
+        # The start journal shows a program was allowed to run. Absence of a join is insufficient.
+        decision = {'word': start_attempt.GO, 'launch': 'generated-destination'}
+        monkeypatch.setattr(start_attempt, 'every', lambda trusted: [SimpleNamespace(
+            id='generated-start', decision=lambda: decision)])
+        monkeypatch.setattr(start_attempt, 'settle', lambda trusted: [])
+    fields = dict(seat='other', move='generated-catch-up', side='stable')
+    with pytest.raises(rollout.Held, match='neither joined nor wrote.*--fresh'):
+        wave_review(world, 'release-settle', **fields)
+    with pytest.raises(rollout.Held, match='catch-up unproved'):
+        rollout.require_resume(other, other._require_resume())
+    assert rollout.launch_held(other)
+    assert 'fresh conversation' in wave_review(world, 'release-settle', **fields, fresh=True)
+    assert original.read_bytes() == before and other.path != original
+    assert 'unproved catch-up launch' in rollout.resume_hold(other, original)
+    assert rollout.resume_hold(other, other.path) is None
+
 
 
 def test_recovery_finishes_the_recorded_retirement_review_without_starting(world, monkeypatch):
@@ -1623,6 +1673,85 @@ def test_candidate_hand_can_finish_after_wave_closes(world):
     assert promote_candidate(world)['closed']['outcome'] == 'complete'
     assert world.service.store.is_open(order)
     assert other.launched() == launch
+
+
+
+def test_retained_screened_record_uses_the_same_fresh_only_route(world, monkeypatch):
+    other = world.workers['other']
+    world.continuation('other', 'ordinary-before-screened-record')
+    monkeypatch.setattr(other, '_screened', lambda: True)
+    assert 'screened pull request' in other.fresh_only_reason()
+    with pytest.raises(seats.StrictResumeHeld, match='screened pull request') as refused:
+        other.strict_resume(PROGRAM, world.pins['candidate'].sha256, release_move=True)
+    assert refused.value.dimension == 'fresh-only'
+    complete_canary(world)
+    assert 'other' not in rollout._state(world.ship, PROGRAM)['participants']
+    assert other._adapter_for(other.spec).program_pin == world.pins['candidate']
+    from quarterdeck import pr_screen
+    with monkeypatch.context() as busy:
+        busy.setattr(pr_screen, 'held', lambda runtime, name: name == 'other')
+        world.request('person', canary=False)
+        assert any(line.startswith('other: ') and 'screened pull request' in line
+                   for line in detailed_release_reasons(world))
+        assert not promote_candidate(world).get('closed')
+        assert other.launched().release_artifact == rollout._binding(world.pins['stable'])
+    rollout.recover(world.service)
+    assert rollout._state(world.ship, PROGRAM)['closed']['outcome'] == 'complete'
+
+
+@pytest.mark.parametrize('defect', ['uncovered qualification', 'unmatched exact route', 'verifier refusal'])
+def test_uncovered_fresh_route_keeps_its_former_pin_and_blocks_promotion(world, monkeypatch, defect):
+    hand = make_hand(world)
+    complete_canary(world)
+    world.request('person', canary=False)
+    with monkeypatch.context() as scoped:
+        if defect == 'uncovered qualification':
+            checked = opencode_rollout.admitted
+            scoped.setattr(opencode_rollout, 'admitted', lambda seat, *args: seat.name != 'other' and checked(seat, *args))
+            message = 'ordinary qualification is unproved for this route'
+        elif defect == 'unmatched exact route':
+            hand.pool = seats.replace(hand.pool, endpoint='http://127.0.0.1:10/v1')
+            # That pool is now the hand's actual named route, while the retained proof still names the old address.
+            original_pool = world.ship.pools[hand.pool.name]
+            world.ship.pools[hand.pool.name] = hand.pool
+            message = 'route'
+        else:
+            verify = opencode_rollout.verify_native_witness
+            scoped.setattr(opencode_rollout, 'verify_native_witness',
+                           lambda seat, *args, **kwargs: seat.name != 'other' and verify(seat, *args, **kwargs))
+            message = 'adapter could not prove'
+        assert hand._adapter_for(hand.spec).program_pin == world.pins['stable']
+        assert any(line.startswith('other: ') and 'pool local' in line and message in line
+                   for line in detailed_release_reasons(world))
+        if defect == 'unmatched exact route':
+            rollout.recover(world.service)
+            assert not rollout._state(world.ship, PROGRAM).get('ready_to_close')
+            world.ship.pools[hand.pool.name] = original_pool
+            hand.pool = original_pool
+        else:
+            assert not promote_candidate(world).get('closed')
+    assert hand._adapter_for(hand.spec).program_pin == world.pins['candidate']
+    closed = promote_candidate(world)
+    assert closed['closed']['outcome'] == 'complete'
+    assert closed['fresh_routes']['other'] == {'local': rollout._fresh_route_key(hand.pool)}
+    assert hand._adapter_for(hand.spec).program_pin == world.pins['candidate']
+
+
+
+def test_closed_fresh_route_proof_keeps_its_scope_after_the_old_pin_is_removed(world):
+    hand = make_hand(world)
+    complete_canary(world)
+    world.request('person', canary=False)
+    promote_candidate(world)
+    update_declaration(world, world.ship.file.read_text().split('[programs.opencode.candidate]')[0])
+    assert hand._adapter_for(hand.spec).program_pin == world.pins['candidate']
+    # The same address with a key added changes the route that was approved.
+    hand.pool = seats.replace(hand.pool, api_key='generated-route-label')
+    world.ship.pools[hand.pool.name] = hand.pool
+    with pytest.raises(rollout.Held, match='promoted release is unproved on pool local'):
+        hand._adapter_for(hand.spec)
+    assert any(line.startswith('other: ') and 'pool local' in line and 'former release is absent' in line
+               for line in detailed_release_reasons(world))
 
 
 

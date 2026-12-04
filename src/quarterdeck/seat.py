@@ -615,9 +615,12 @@ class Seat:
     def name(self) -> str:
         return self.spec.name
 
-    def _adapter_for(self, spec: SeatSpec) -> Harness:
-        return shipmod.program_adapter(self.ship, harnesses.get(spec.harness), seat=self.name,
-                                       fresh_only=self._never_resumed())
+    def _adapter_for(self, spec: SeatSpec, *, pool: Pool | None = None) -> Harness:
+        def fresh_route():
+            if self.fresh_only_reason():
+                return spec, pool if pool is not None else self.pool
+
+        return shipmod.program_adapter(self.ship, harnesses.get(spec.harness), seat=self.name, fresh_route=fresh_route)
 
     @property
     def session(self) -> shipmod.Session:
@@ -1586,7 +1589,8 @@ class Seat:
         """Reuse the normal version observation before any retirement or startup."""
         selected = spec or self.spec
         self._accept_pool(selected, pool)
-        reader = self._adapter_for(selected)
+        reader = self._adapter_for(selected, pool=pool) if pool is not None and self.fresh_only_reason() else (
+            self._adapter_for(selected))
         if reader.private_version_home:
             shipmod.fence(self.ship)
         if self._prepared_observation is not None and spec is None:
@@ -1621,8 +1625,15 @@ class Seat:
         alarm's or a server's recovery, a sync's relaunch. Each starts it fresh with its open messages carried."""
         return self.spec.role == 'hand'
 
+    def fresh_only_reason(self) -> str | None:
+        if self._never_resumed():
+            return 'a hand starts fresh on every launch'
+        if self._screened():
+            return 'a record of a screened pull request is still in its home, so it would start fresh'
+        return None
+
     def resumable(self) -> bool:
-        return not self._never_resumed() and not self._screened()
+        return self.fresh_only_reason() is None
 
     def _up(self, resume: bool = True, *, observation=None, target: resume_target.Target | None = None) -> str:
         from . import program_rollout
@@ -1633,8 +1644,9 @@ class Seat:
         from . import program_rollout
         program_rollout.require_launch(self)
         self.migrate()
-        resume = resume and self.resumable()
-        if self._never_resumed():
+        fresh_only = self.fresh_only_reason() is not None
+        resume = resume and not fresh_only
+        if fresh_only:
             chosen = self._adapter_for(self.spec)
             if getattr(chosen, 'program_pin', None) != getattr(self.harness, 'program_pin', None):
                 self.harness, observation = chosen, None
@@ -2857,10 +2869,8 @@ class Seat:
         def held(dimension: str, reason: str):
             raise StrictResumeHeld(dimension, f'{self.name}: {reason}; a pin restart never starts a new conversation')
 
-        if self._never_resumed():
-            held('fresh-only', 'a hand starts fresh on every launch')
-        if self._screened():
-            held('fresh-only', 'a record of a screened pull request is still in its home, so it would start fresh')
+        if reason := self.fresh_only_reason():
+            held('fresh-only', reason)
         launched = self.launched()
         running = launched.harness if launched is not None and launched.harness else self.spec.harness
         if running != program or self.spec.harness != program:
