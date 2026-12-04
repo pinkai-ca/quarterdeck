@@ -25,7 +25,8 @@ from .opencode_cases import CASES, contract as _contract
 PROGRAM = 'opencode'
 PUBLISHER = 'anomalyco.opencode'
 REPOSITORY = 'https://github.com/anomalyco/opencode'
-MANIFEST = 'https://api.github.com/repos/anomalyco/opencode/releases/latest'
+RELEASE_API = 'https://api.github.com/repos/anomalyco/opencode/releases'
+MANIFEST = f'{RELEASE_API}/latest'
 VERSION = re.compile(r'1\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)')
 PLATFORMS = {'x86_64': 'linux-x64', 'aarch64': 'linux-arm64'}
 ROUTE = 'keyless-loopback'
@@ -72,16 +73,23 @@ def _release(asset, pin):
                                  pin.sha256, _contract(), ROUTE)
 
 
-def discover(runtime, fetch, *, machine=None, previous=None, reserve_stage=None):
+def discover(runtime, fetch, *, machine=None, previous=None, reserve_stage=None, version=None):
     """Verify publisher identity and stage a complete immutable bundle."""
     machine = machine or platform.machine()
     if platform.system() != 'Linux' or machine not in PLATFORMS:
         raise qualification.Held('publisher platform is unsupported')
+    target = MANIFEST
+    if version is not None:
+        if not isinstance(version, str) or not VERSION.fullmatch(version):
+            raise qualification.Held('requested publisher version is outside the OpenCode 1 line')
+        target = f'{RELEASE_API}/tags/v{version}'
     budget = discovery.Budget()
     manifest = BytesIO()
-    with fetch(MANIFEST, budget.remaining()) as response:
+    with fetch(target, budget.remaining()) as response:
         discovery.bounded_copy(response, manifest, discovery.METADATA_BYTES, budget)
     asset = _publisher_asset(manifest.getvalue(), PLATFORMS[machine])
+    if version is not None and version != asset.version:
+        raise qualification.Held('publisher returned a different exact release')
     if previous is not None:
         try:
             pin, release = _candidate(runtime, previous)
@@ -157,7 +165,7 @@ def _fetch(url, timeout):
     if timeout <= 0:
         raise qualification.Held('publisher response exceeded a bound')
     request = Request(url, headers={'User-Agent': 'quarterdeck', 'Accept': 'application/vnd.github+json'}
-                      if url == MANIFEST else {'User-Agent': 'quarterdeck'})
+                      if url.startswith(f'{RELEASE_API}/') else {'User-Agent': 'quarterdeck'})
     return build_opener(PublisherRedirect()).open(request, timeout=min(timeout, 10))
 
 
@@ -195,6 +203,34 @@ def _discovery_state(folder):
     return state
 
 
+def _remember(folder, candidate):
+    """Retain publisher provenance by artifact even after discovery advances."""
+    digest = candidate['bundle_digest']
+    name = f'publisher-{digest}.json'
+    old = _publisher_receipt(folder, digest)
+    if old is None:
+        discovery.write_record(folder.path, name, candidate)
+    elif {key: value for key, value in old.items() if key != 'contract'} != {
+            key: value for key, value in candidate.items() if key != 'contract'}:
+        raise qualification.Held('retained publisher evidence differs for the same artifact')
+
+
+def _publisher_receipt(folder, digest):
+    try:
+        fd = discovery.owned_file(folder.path / f'publisher-{digest}.json', os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        raw = stream.read(discovery.METADATA_BYTES + 1)
+    if len(raw) > discovery.METADATA_BYTES:
+        raise qualification.Held('publisher receipt exceeded its bound')
+    candidate = json.loads(raw)
+    if not isinstance(candidate, dict) or candidate.get('bundle_digest') != digest:
+        raise qualification.Held('publisher receipt is unreadable')
+    return candidate
+
+
+
 def _clean_staging(runtime, stage):
     name = stage.get('name') if isinstance(stage, dict) else None
     if (not isinstance(name, str) or not STAGING_NAME.fullmatch(name)
@@ -215,7 +251,7 @@ def _clean_staging(runtime, stage):
         pass  # the attempt or its cleanup already removed this staging tree
 
 
-def poll(runtime, _active=None, *, fetch=_fetch, now=None):
+def poll(runtime, _active=None, *, fetch=_fetch, now=None, version=None):
     """Discover at most once in each due UTC day and retain exact staged provenance."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
     with _discovery_folder(runtime, create=True) as folder:
@@ -242,13 +278,20 @@ def poll(runtime, _active=None, *, fetch=_fetch, now=None):
             if claimed is None:
                 return discovery.next_window(now, discovery.used_day(state.used_date))
             try:
-                pin, release = discover(runtime, fetch, previous=state.candidate,
+                saved = state.candidate
+                if isinstance(saved, dict) and isinstance(saved.get('bundle_digest'), str):
+                    digest = saved['bundle_digest']
+                    if qualification.SHA256.fullmatch(digest):
+                        _remember(folder, saved)  # carry forward a candidate staged by the former collector
+                pin, release = discover(runtime, fetch, previous=state.candidate, version=version,
                                         reserve_stage=lambda stage: save(replace(state, staging=stage)))
+                found = {'path': pin.program_path, **asdict(release)}
+                _remember(folder, found)
             except (OSError, ValueError, TypeError, KeyError, tarfile.TarError, ProgramPinError, qualification.Held):
                 save(replace(state, result='held'))
             else:
                 save(replace(state, result='staged', failures=0, staging=None,
-                             candidate={'path': pin.program_path, **asdict(release)}))
+                             candidate=found if version is None else state.candidate))
             return discovery.window(now.date() + discovery.DAY)
 
 
@@ -290,15 +333,20 @@ def staged(runtime):
     return _candidate(runtime, state.candidate)
 
 
-def _candidate(runtime, candidate):
+def _candidate_record(candidate):
     if not isinstance(candidate, dict):
-        raise qualification.Held('publisher candidate is unavailable')
+        raise qualification.Held('publisher evidence for the exact artifact is unavailable')
     row = candidate.copy()
     path = row.pop('path', None)
     release = qualification.Release(**row)
     root = f'opencode-{release.version}-{release.platform}-{release.bundle_digest}'
     if path != f'{root}/{PROGRAM}' or release.program != PROGRAM or release.publisher != PUBLISHER:
         raise qualification.Held('publisher candidate identity is unproved')
+    return root, release
+
+
+def _candidate(runtime, candidate):
+    root, release = _candidate_record(candidate)
     bundle = runtime / 'programs' / root
     pin = ProgramPin(PROGRAM, bundle / PROGRAM, release.bundle_digest, bundle)
     pin.verified()
@@ -312,8 +360,37 @@ def _require_staged(origin, release):
         raise qualification.Held('candidate declaration differs from the publisher receipt')
 
 
-def qualify_fixed(origin, scratch, release, campaign, **options):
-    return qualification.qualify_fixed(origin, scratch, release, campaign, **options)
+def declared_release(origin, digest):
+    """Resolve retained publisher evidence for either exact declared artifact."""
+    if not isinstance(digest, str) or not qualification.SHA256.fullmatch(digest):
+        raise qualification.Held('expected an exact declared artifact digest')
+    declared = origin.artifact(PROGRAM, digest)
+    if declared is None:
+        raise qualification.Held('artifact digest is not declared for OpenCode')
+    try:
+        with _discovery_folder(origin.runtime) as folder:
+            candidate = _publisher_receipt(folder, digest)
+            if candidate is None:
+                current = _discovery_state(folder).candidate
+                if isinstance(current, dict) and current.get('bundle_digest') == digest:
+                    candidate = current
+        _, release = _candidate_record(candidate)
+        release = replace(release, contract=_contract())
+        if declared.bundle is None or declared.path.relative_to(declared.bundle) != Path(PROGRAM):
+            raise qualification.Held('the declared bundle layout differs from the publisher artifact')
+        declared.verified()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise qualification.Held('publisher evidence for the declared artifact is unavailable') from error
+    _local_contract(origin, release)
+    return release
+
+
+def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None):
+    digest = release.bundle_digest if isinstance(release, qualification.Release) else release
+    declared = declared_release(origin, digest)
+    if isinstance(release, qualification.Release) and release != declared:
+        raise qualification.Held('supplied release differs from the exact declared artifact')
+    return qualification.qualify_fixed(origin, scratch, declared, campaign, now=now, qd=qd)
 
 
 def qualify(origin, scratch, release, campaign, measure, *, prepare=None, **options):

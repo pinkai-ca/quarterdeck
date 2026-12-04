@@ -144,7 +144,7 @@ def _evidence(value):
 def _check_pin(ship, release):
     pin = ship.artifact(release.program, release.bundle_digest)
     if pin is None:
-        raise Held('candidate is not the exact declared artifact')
+        raise Held('qualification requires the exact declared artifact')
     pin.verified()
     return pin
 
@@ -173,7 +173,9 @@ def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None):
     if suite is None or (contract := suite.contract()) != release.contract:
         raise Held('fixed qualification contract is unavailable or changed')
     suite.require_origin(origin, release)
-    return _run(origin, scratch, release, campaign, suite.CASES, suite.driver,
+    if not LABEL.fullmatch(campaign):
+        raise ValueError('invalid release campaign')
+    return _run(origin, scratch, release, f'artifact-{release.bundle_digest}', suite.CASES, suite.driver,
                 measurement_contract=contract, now=now, qd=qd)
 
 
@@ -244,8 +246,14 @@ def admitted(ship, release, campaign):
         if contract != release.contract:
             return None
         names = _cases(suite.CASES)
-        with _campaign(ship.runtime, release, campaign, fixed=True) as folder:
-            state = _read(folder, release, names, contract)
+        if not LABEL.fullmatch(campaign):
+            return None
+        try:
+            with _campaign(ship.runtime, release, f'artifact-{release.bundle_digest}', fixed=True) as folder:
+                state = _read(folder, release, names, contract)
+        except FileNotFoundError:
+            with _campaign(ship.runtime, release, campaign, fixed=True) as folder:
+                state = _read(folder, release, names, contract)
         if (state.result != 'passed' or state.reserved is not None or state.teardown_pending
                 or set(state.cases) != set(names)):
             return None

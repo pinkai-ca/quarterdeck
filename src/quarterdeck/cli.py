@@ -334,9 +334,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('proof', help='the native release-pair proof name')
     p.add_argument('--canary', action='store_true', help='this is a leg of the crew canary')
     p.add_argument('--after', metavar='ORDER', help='prove the delivered and answered turn on the last canary leg')
-    p = verb('release-unfreeze', cmd_release_unfreeze, 'release a frozen wave after operator review')
+    p = verb('release-unfreeze', cmd_release_review, 'release a frozen wave after operator review')
+    p.set_defaults(review_verb='release-unfreeze')
     p.add_argument('program')
     p.add_argument('proof')
+    p.add_argument('reason')
+    p = verb('release-supersede', cmd_release_review, 'close a wave after review so another pair can begin')
+    p.set_defaults(review_verb='release-supersede')
+    p.add_argument('program')
+    p.add_argument('proof')
+    p.add_argument('reason')
+    p = verb('release-settle', cmd_release_review, 'continue a held seat on its proved source release')
+    p.set_defaults(review_verb='release-settle')
+    p.add_argument('seat')
+    p.add_argument('proof')
+    p.add_argument('move', help='the exact held release move request')
+    p.add_argument('side', choices=('candidate', 'stable'))
     p.add_argument('reason')
     p = verb("fresh", cmd_fresh, "relaunch a seat without resume: a new conversation, briefed, with its open messages")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
@@ -776,13 +789,18 @@ def cmd_release_move(args: argparse.Namespace) -> str:
     return result
 
 
-def cmd_release_unfreeze(args: argparse.Namespace) -> str:
+def cmd_release_review(args: argparse.Namespace) -> str:
     from . import tended_access
 
     ship = load_ship(args)
     if tended_access.caller() is not None:
         raise ShipError('release waves are reviewed from an operator shell')
-    result = service.request(ship.runtime, 'release-unfreeze', program=args.program, proof=args.proof, reason=args.reason)
+    if args.review_verb == 'release-settle':
+        ship.seat(args.seat)
+        subject = dict(seat=args.seat, move=args.move, side=args.side)
+    else:
+        subject = dict(program=args.program)
+    result = service.request(ship.runtime, args.review_verb, **subject, proof=args.proof, reason=args.reason)
     if result.startswith(('pending:', 'qd stopped waiting')):
         args.exit_code = 3
     elif result.startswith(('refused:', 'unknown request')):

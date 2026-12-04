@@ -123,8 +123,14 @@ attribution stamps, exact case list, and input limits. It permits one bounded
 ordinary local task per disposable attempt. The queue, limit and refusal
 observations here describe that task. Admission also requires positive queue,
 limit and refusal evidence on each artifact for the supported local route.
-Qualification runs supplied by a test callback use a separate receipt
-location and cannot authorize a move.
+Fixed qualification selects either declared artifact by its SHA-256
+digest and uses its retained publisher receipt. Discovery keeps earlier
+receipts when it stages a newer artifact. The adapter can look up an older
+exact publisher version on the same daily schedule and retain its receipt
+without changing the latest candidate. The fixed campaign records its
+attempts by artifact digest, so changing the campaign name cannot repeat
+an attempt. Qualification runs supplied by a test callback use a
+separate receipt location and cannot authorize a move.
 
 The service reads an owned, bounded completion receipt and the referenced
 native evidence for both directions and the applicable positive cases. Each
@@ -149,9 +155,22 @@ clears a preparation after confirming the original launch still runs.
 An interrupted move can continue after a proved retirement if no start was
 attempted, or settle an already observed exact resume. Ambiguous evidence
 holds the wave for review and an unproved launch does not accept delivery.
+The status line names the held seat and the boundary that needs a human.
 After review, the operator can record a reason with
-`qd release-unfreeze PROGRAM PROOF REASON`. Recovery still checks the saved
-transition and can hold the wave again if the evidence remains ambiguous.
+`qd release-unfreeze PROGRAM PROOF REASON`. The saved move stays held for
+settlement and recovery preserves the review. Use
+`qd release-settle SEAT PROOF MOVE SIDE REASON` with the exact request shown
+in detailed status and the previously proved source side. Existing lifecycle
+holds apply. An exact source launch can stay up. If the seat is proved down,
+the command uses the ordinary resume path on that side. Recovery can confirm
+the reviewed launch and does not repeat its start.
+
+A wave closes once its canary is proved and all affected seats select the
+candidate. The operator can also record a supersession with
+`qd release-supersede PROGRAM PROOF REASON` after its outstanding move is
+settled. The next pair starts from the preceding wave's selection and keeps
+artifacts still selected by its seats. The service retains the prior wave
+record with its proof references.
 
 ### Public order titles and grade reasons
 

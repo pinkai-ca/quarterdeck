@@ -1972,11 +1972,17 @@ class Service:
             return program_rollout.move(self, self.seat(data['seat']), side=data.get('side'), proof=data.get('proof'),
                                         canary=data.get('canary'), after=data.get('after'),
                                         command=self.request_path.stem)
-        if kind == "release-unfreeze":
+        if kind in ('release-unfreeze', 'release-supersede', 'release-settle'):
             from . import program_rollout
+            if (getattr(self, 'request_metadata', None) or {}).get('caller') is not None or data.get('caller') is not None:
+                return 'refused: release reviews are requested from an operator shell'
             self.refresh_ship()
-            return program_rollout.unfreeze(self, program=data.get('program'), proof=data.get('proof'),
-                                            reason=data.get('reason'), command=self.request_path.stem)
+            review = dict(proof=data.get('proof'), reason=data.get('reason'), command=self.request_path.stem)
+            if kind == 'release-settle':
+                return program_rollout.settle(self, self.seat(data['seat']), move=data.get('move'),
+                                              side=data.get('side'), **review)
+            action = program_rollout.unfreeze if kind == 'release-unfreeze' else program_rollout.supersede
+            return action(self, program=data.get('program'), **review)
         if kind == "relaunch":
             return self.relaunch_request(data)
         if kind == "select":  # the seats failover acts on: a seat whose selection is unknown is held, not guessed

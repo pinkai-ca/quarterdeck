@@ -46,9 +46,10 @@ def contract():
 
 
 def require_origin(ship, release):
-    from .opencode_release import _require_staged
+    from .opencode_release import declared_release
 
-    _require_staged(ship, release)
+    if declared_release(ship, release.bundle_digest) != release:
+        raise qualification.Held('fixed qualification differs from the declared publisher artifact')
 
 
 def _require(proved, case):

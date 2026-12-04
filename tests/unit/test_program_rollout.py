@@ -37,20 +37,20 @@ def write_proof(path, data):
     return hashlib.sha256(raw).hexdigest()
 
 
-def write_witness(origin, pins, releases):
+def write_witness(origin, pins, releases, *, name='fixture', witness_id='generated'):
     folder = origin.runtime / 'program-releases' / PROGRAM
     pairs = folder / 'pairs'
-    pairs.mkdir(mode=0o700)
+    pairs.mkdir(mode=0o700, exist_ok=True)
     witnesses = folder / 'witnesses'
-    witnesses.mkdir(mode=0o700)
-    witness = witnesses / 'generated'
+    witnesses.mkdir(mode=0o700, exist_ok=True)
+    witness = witnesses / witness_id
     witness.mkdir(mode=0o700)
     artifacts = {side: rollout._binding(pin) for side, pin in pins.items()}
     route = opencode_release.ROUTE
     scope = dict(program=PROGRAM, artifacts=artifacts, releases={side: row['release'] for side, row in releases.items()},
                  route=route, provider_route=provenance.provider_route(origin.pool('local')),
                  verifier_contract=opencode_rollout.witness_contract())
-    envelope = dict(format=1, witness='generated', scope=scope)
+    envelope = dict(format=1, witness=witness_id, scope=scope)
     legs = {}
     for direction, (previous, following) in DIRECTIONS.items():
         leg = {**envelope, 'result': 'proved', 'direction': direction, 'from': artifacts[previous],
@@ -63,9 +63,9 @@ def write_witness(origin, pins, releases):
         positives[side] = write_proof(witness / f'{side}-positive.json',
                                     dict(**envelope, artifact=artifact, cases=evidence))
     receipt = write_proof(witness / 'receipt.json', dict(**envelope, result='complete', legs=legs, positive=positives))
-    proof = pairs / 'fixture.json'
+    proof = pairs / f'{name}.json'
     write_proof(proof, dict(format=1, program=PROGRAM, artifacts=artifacts, qualification=releases, cases=legs,
-                            witness={'id': 'generated', 'receipt': receipt}))
+                            witness={'id': witness_id, 'receipt': receipt}))
     return proof, witness
 
 
@@ -231,7 +231,8 @@ sandbox = false
             assert resume and self._require_resume() == target
             assert rollout.restarting(self)
             state = rollout._state(origin, PROGRAM)
-            assert state['pending']['stage'] == 'launching'
+            intent = state.get('pending') or state.get('preparing')
+            assert intent['stage'] == 'launching' or intent.get('settlement')
             pin = self.harness.program_pin
             assert self._adapter_for(self.spec).program_pin == pin
             self._begin(pin, observation[0], target.id)
@@ -274,9 +275,9 @@ sandbox = false
     service = ServiceStandIn()
     service.store, service.attempts = store, attempts
 
-    def request(name, side='candidate', *, canary=True, after=None):
+    def request(name, side='candidate', *, canary=True, after=None, proof='fixture'):
         service.request_path = Path(f'{len(events)}-{name}-{side}.json')
-        return Service.answer(service, dict(kind='release-move', seat=name, side=side, proof='fixture',
+        return Service.answer(service, dict(kind='release-move', seat=name, side=side, proof=proof,
                                             canary=canary, after=after))
 
     def continuation(name, label):
@@ -660,7 +661,8 @@ def test_review_command_unfreezes_and_preserves_the_transition_until_recovery(wo
     assert rollout.launch_held(worker)
     assert 'already recorded' in Service.answer(world.service, data)
     rollout.recover(world.service)
-    assert rollout._state(world.ship, PROGRAM)['frozen']
+    assert rollout._state(world.ship, PROGRAM) == state
+    assert rollout.launch_held(worker)
     assert [event[0] for event in world.events] == ['down', 'up']
 
 
@@ -716,3 +718,157 @@ def test_release_review_cli_uses_the_service_and_reports_refusal(world, monkeypa
     request.assert_called_once_with(world.ship.runtime, 'release-unfreeze', program=PROGRAM, proof='fixture',
                                     reason='Reviewed')
     assert 'reviewed release wave was not found' in capsys.readouterr().out
+
+
+def second_pair(world, *, stable):
+    folder = world.ship.runtime / 'programs/second'
+    folder.mkdir(mode=0o700)
+    entry = folder / 'opencode'
+    entry.write_text('#!/bin/sh\nprintf "1.19.7\\n"\n')
+    entry.chmod(0o500)
+    digest = program_bundle.bundle_digest(folder, Path('opencode'))
+    original = world.ship.file.read_text().split('[programs.opencode]')[0]
+    world.ship.file.write_text(original + f"""
+[programs.opencode]
+path = "runtime/programs/{stable.program_path}"
+sha256 = "{stable.sha256}"
+[programs.opencode.candidate]
+path = "runtime/programs/second/opencode"
+sha256 = "{digest}"
+""")
+    world.ship = world.service.ship = ship.load(world.ship.folder)
+    for worker in world.workers.values():
+        worker.ship = world.ship
+    candidate = world.ship.program_candidates[PROGRAM]
+    releases = {}
+    for side, pin in (('stable', stable), ('candidate', candidate)):
+        version = ('1.19.5' if stable == world.pins['stable'] else '1.19.6') if side == 'stable' else '1.19.7'
+        release = Release(PROGRAM, opencode_release.PUBLISHER, version, 'linux-x64', '2' * 64,
+                          pin.sha256, opencode_release._contract(), opencode_release.ROUTE)
+        names = list(opencode_release.CASES)
+        cases = {name: {'sha256': hashlib.sha256(name.encode()).hexdigest(), 'bytes': len(name)} for name in names}
+        state = State(asdict(release), names, result='passed', cases=cases, measurement_contract=release.contract)
+        campaign = f'second-{side}'
+        with _campaign(world.ship.runtime, release, campaign, create=True, fixed=True) as directory:
+            write_state(directory.path, state)
+        releases[side] = {'release': asdict(release), 'campaign': campaign}
+    write_witness(world.ship, {'stable': stable, 'candidate': candidate}, releases, name='second', witness_id='second')
+    return candidate
+
+
+def test_completed_wave_records_closure_and_keeps_first_evidence_on_second_wave(world):
+    complete_canary(world)
+    world.request('person', canary=False)
+    world.request('other', canary=False)
+    closed = rollout._state(world.ship, PROGRAM)
+    assert closed['closed']['outcome'] == 'complete'
+    assert closed['default'] == rollout._binding(world.pins['candidate'])
+    old_proof = world.proof.read_bytes()
+    candidate = second_pair(world, stable=world.pins['candidate'])
+    assert 'candidate' in world.request('worker', proof='second')
+    state = rollout._state(world.ship, PROGRAM)
+    assert state['canary']['legs'] == ['candidate'] and state['proof'] == 'second'
+    archived = rollout._read(world.ship.runtime, PROGRAM, state['previous_wave'] + '.json', 'waves')
+    assert archived == closed
+    assert world.proof.read_bytes() == old_proof and world.witness.is_dir()
+    assert world.pins['candidate'].path.is_file()
+    assert rollout.selected_pin(world.ship, PROGRAM, 'worker') == candidate
+    assert rollout.selected_pin(world.ship, PROGRAM, 'other') == world.pins['candidate']
+
+
+def wave_review(world, kind, **subject):
+    world.service.request_path = Path(f'review-{kind}.json')
+    return Service.answer(world.service, dict(kind=kind, proof='fixture', reason='Reviewed generated evidence', **subject))
+
+
+def test_reviewed_supersession_allows_second_pair_after_return_to_stable(world):
+    world.request('worker')
+    order = world.continuation('worker', 'before-return')
+    world.request('worker', 'stable', after=order)
+    second_pair(world, stable=world.pins['stable'])
+    with pytest.raises(rollout.Held, match='completed or reviewed'):
+        world.request('worker', proof='second')
+    assert 'closed as superseded' in wave_review(world, 'release-supersede', program=PROGRAM)
+    assert 'already recorded' in wave_review(world, 'release-supersede', program=PROGRAM)
+    closed = rollout._state(world.ship, PROGRAM)
+    assert closed['closed']['reason'] == 'Reviewed generated evidence'
+    assert 'candidate' in world.request('worker', proof='second')
+    state = rollout._state(world.ship, PROGRAM)
+    assert rollout._read(world.ship.runtime, PROGRAM, state['previous_wave'] + '.json', 'waves') == closed
+
+
+def test_a_different_declared_pair_cannot_discard_a_held_move(world):
+    worker = world.workers['worker']
+    worker.interruption = 'during stop'
+    with pytest.raises(KeyboardInterrupt):
+        world.request('worker')
+    before = rollout._state(world.ship, PROGRAM)
+    second_pair(world, stable=world.pins['stable'])
+    with pytest.raises(rollout.Held, match='held for review'):
+        world.request('other', proof='second')
+    with pytest.raises(rollout.Held, match='unresolved move'):
+        wave_review(world, 'release-supersede', program=PROGRAM)
+    assert rollout._state(world.ship, PROGRAM) == before
+    assert rollout.launch_held(worker)
+    assert world.pins['candidate'].path.is_file()
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_operator_settles_exact_held_seat_on_its_source(world, monkeypatch, interrupted):
+    from quarterdeck import program_holds, watch
+
+    monkeypatch.setattr(program_holds, 'policy', lambda seat: SimpleNamespace(blocked=lambda *args: None))
+    worker = world.workers['worker']
+    worker.interruption = 'during stop'
+    with pytest.raises(KeyboardInterrupt):
+        world.request('worker')
+    rollout.recover(world.service)
+    original = rollout._state(world.ship, PROGRAM)
+    intent = original['preparing']
+    holds, details = {}, []
+    assert rollout.status(world.ship, seat_holds=holds, details=details) == []
+    tmux = SimpleNamespace(pane=lambda name: None, socket='generated', sessions=lambda: [])
+    facts = watch.facts(world.ship, tmux, login=[], walls=[])
+    assert 'worker' in facts.needs_human
+    line = facts.line()
+    assert 'worker' in line and 'needs a human' in line and 'retirement' in line
+    assert intent['command'] in details[0]
+    assert 'unfrozen after review' in wave_review(world, 'release-unfreeze', program=PROGRAM)
+    rollout.recover(world.service)
+    assert rollout._state(world.ship, PROGRAM)['frozen'] is None
+    assert worker.launched() is None and rollout.launch_held(worker)
+    with pytest.raises(rollout.Held, match='was not found'):
+        wave_review(world, 'release-settle', seat='worker', side='stable', move='older-move')
+    with pytest.raises(rollout.Held, match='previously proved stable'):
+        wave_review(world, 'release-settle', seat='worker', side='candidate', move=intent['command'])
+    delivery = Service._deliver_claimed(world.service, worker, [])
+    assert 'delivery held' in delivery
+    with monkeypatch.context() as blocked:
+        blocked.setattr(relaunch_intent, 'held', lambda seat: 'ordinary lifecycle hold')
+        with pytest.raises(rollout.Held, match='ordinary lifecycle hold'):
+            wave_review(world, 'release-settle', seat='worker', side='stable', move=intent['command'])
+    assert rollout._state(world.ship, PROGRAM)['preparing'] == intent
+    worker.interruption = 'after launch' if interrupted else None
+    request = dict(seat='worker', side='stable', move=intent['command'])
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            wave_review(world, 'release-settle', **request)
+        assert rollout.launch_held(worker)
+        rollout.recover(world.service)
+    else:
+        assert 'settled on its proved stable' in wave_review(world, 'release-settle', **request)
+    rollout.recover(world.service)
+    assert 'already recorded' in wave_review(world, 'release-settle', **request)
+    assert [event[0] for event in world.events] == ['down', 'up']
+    state = rollout._state(world.ship, PROGRAM)
+    assert state['preparing'] is None and state['pending'] is None and state['frozen'] is None
+    assert state['review']['move'] == intent['command']
+    assert rollout.launch_held(worker) is None
+    assert worker.launched().resume == intent['target']['id']
+    assert rollout.selected_pin(world.ship, PROGRAM, worker.name) == world.pins['stable']
+    folder = world.ship.runtime / 'program-releases/opencode/settlements'
+    receipt, = folder.glob('*.json')
+    saved = json.loads(receipt.read_text())
+    assert saved['intent']['target'] == intent['target']
+    assert saved['intent']['history'] == intent['history']
+    assert saved['pair'] == original['pair']

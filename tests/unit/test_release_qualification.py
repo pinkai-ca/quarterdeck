@@ -6,6 +6,7 @@ import hashlib
 from io import BytesIO
 import json
 import os
+from pathlib import Path
 import subprocess
 import tarfile
 from types import SimpleNamespace
@@ -23,18 +24,17 @@ TODAY = datetime(2030, 1, 1, 16, tzinfo=UTC)
 TOMORROW = TODAY + timedelta(days=1)
 
 
-@pytest.fixture
-def publisher():
-    executable = b'#!/bin/sh\n[ "$OPENCODE_DISABLE_AUTOUPDATE" = 1 ] || exit 7\nprintf "1.19.6\\n"\n'
+def generated_publisher(version):
+    executable = f'#!/bin/sh\n[ "$OPENCODE_DISABLE_AUTOUPDATE" = 1 ] || exit 7\nprintf "{version}\\n"\n'.encode()
     archive = BytesIO()
     with tarfile.open(fileobj=archive, mode='w:gz') as package:
         member = tarfile.TarInfo('opencode')
         member.size = len(executable)
         package.addfile(member, BytesIO(executable))
     archive = archive.getvalue()
-    asset = f'{opencode.REPOSITORY}/releases/download/v1.19.6/opencode-linux-x64.tar.gz'
+    asset = f'{opencode.REPOSITORY}/releases/download/v{version}/opencode-linux-x64.tar.gz'
     manifest = {
-        'tag_name': 'v1.19.6', 'html_url': f'{opencode.REPOSITORY}/releases/tag/v1.19.6',
+        'tag_name': f'v{version}', 'html_url': f'{opencode.REPOSITORY}/releases/tag/v{version}',
         'draft': False, 'prerelease': False, 'assets': [
             {'name': 'opencode-linux-x64.tar.gz', 'browser_download_url': asset,
              'size': len(archive), 'digest': 'sha256:' + hashlib.sha256(archive).hexdigest()},
@@ -45,9 +45,17 @@ def publisher():
     def fetch(url, timeout):
         assert 0 < timeout <= 300
         seen.append(url)
-        return BytesIO({opencode.MANIFEST: json.dumps(manifest).encode(), asset: archive}[url])
+        encoded = json.dumps(manifest).encode()
+        return BytesIO({opencode.MANIFEST: encoded, f'{opencode.RELEASE_API}/tags/v{version}': encoded,
+                        asset: archive}[url])
 
     return SimpleNamespace(fetch=fetch, manifest=manifest, seen=seen, asset=asset)
+
+
+
+@pytest.fixture
+def publisher():
+    return generated_publisher('1.19.6')
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room', 'ordinary_storage')
@@ -491,3 +499,76 @@ sha256 = "{candidate.pin.sha256}"
     assert qualify(candidate, TOMORROW, measure) == 'passed'
     assert candidate.origin.file.read_bytes() == paired_declaration
     assert ship.load(origin.folder).program_pins['opencode'].sha256 == digest
+
+
+
+def test_fixed_driver_qualifies_exact_stable_and_candidate_once_by_digest(candidate, monkeypatch):
+    newer = generated_publisher('1.19.7')
+    origin = candidate.origin
+    next_day = TOMORROW + timedelta(days=1)
+    opencode.poll(origin.runtime, fetch=newer.fetch, now=next_day)
+    alternative, later = opencode.staged(origin.runtime)
+    origin.file.write_text(origin.file.read_text() + f"""
+[programs.opencode.candidate]
+path = "runtime/programs/{alternative.program_path}"
+sha256 = "{alternative.sha256}"
+""")
+    origin = load(origin.folder)
+    declared = origin.file.read_bytes()
+    pool, _ = opencode.check.check_pool(origin, OpenCodeHarness())
+    measured = []
+    from contextlib import contextmanager
+
+    @contextmanager
+    def generated_driver(copied, tmux, release, qd, env):
+        assert copied.program_pins['opencode'].sha256 == release.bundle_digest
+        assert copied.program_pins['opencode'].verified().is_file()
+        assert opencode.check.check_pool(copied, OpenCodeHarness())[0] == pool
+        assert disposable_lease.refusal(copied) is None
+        measured.append(release)
+        yield None, lambda name, *args: name.encode()
+
+    monkeypatch.setattr(opencode_cases, 'driver', generated_driver)
+
+    def run(release, name, day):
+        return opencode.qualify_fixed(origin, candidate.scratch, release.bundle_digest, name,
+                                     qd='/synthetic/qd', now=day)
+
+    assert opencode.declared_release(origin, candidate.pin.sha256) == candidate.release
+    assert opencode.declared_release(origin, alternative.sha256) == later
+    assert run(candidate.release, 'stable', TODAY) == 'deferred'
+    assert run(candidate.release, 'renamed', TODAY) == 'deferred'
+    assert run(later, 'candidate', TODAY) == 'deferred'
+    assert run(candidate.release, 'renamed', TOMORROW) == 'passed'
+    assert run(candidate.release, 'stable', next_day) == 'passed'
+    assert run(later, 'candidate', TOMORROW) == 'passed'
+    assert measured == [candidate.release, later]
+    assert opencode.admitted(origin, candidate.release, 'stable') is not None
+    assert opencode.admitted(origin, later, 'candidate') is not None
+    assert len(candidate.paths) == 2 and all(not path.exists() for path in candidate.paths)
+    assert origin.file.read_bytes() == declared
+    with pytest.raises(qualification.Held, match='not declared'):
+        opencode.qualify_fixed(origin, candidate.scratch, '0' * 64, 'unknown', qd='/synthetic/qd', now=TODAY)
+
+
+
+def test_exact_publisher_evidence_for_an_existing_declared_stable(candidate):
+    old = generated_publisher('1.19.5')
+    folder = candidate.origin.runtime / 'programs/preexisting-stable'
+    folder.mkdir(mode=0o700)
+    entry = folder / 'opencode'
+    entry.write_text('#!/bin/sh\n[ "$OPENCODE_DISABLE_AUTOUPDATE" = 1 ] || exit 7\nprintf "1.19.5\\n"\n')
+    entry.chmod(0o500)
+    digest = program_bundle.bundle_digest(folder, Path('opencode'))
+    text = candidate.origin.file.read_text().replace(candidate.pin.program_path, 'preexisting-stable/opencode')
+    candidate.origin.file.write_text(text.replace(candidate.pin.sha256, digest))
+    origin = load(candidate.origin.folder)
+    with pytest.raises(qualification.Held, match='publisher evidence'):
+        opencode.declared_release(origin, digest)
+    opencode.poll(origin.runtime, fetch=old.fetch, now=TOMORROW, version='1.19.5')
+    assert not old.seen  # the latest look already consumed this day
+    opencode.poll(origin.runtime, fetch=old.fetch, now=TOMORROW + timedelta(days=1), version='1.19.5')
+    assert old.seen == [f'{opencode.RELEASE_API}/tags/v1.19.5', old.asset]
+    release = opencode.declared_release(origin, digest)
+    assert release.bundle_digest == digest and release.version == '1.19.5'
+    assert opencode.staged(origin.runtime)[1] == candidate.release

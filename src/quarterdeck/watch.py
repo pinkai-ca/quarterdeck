@@ -1293,7 +1293,7 @@ def _replay(reading: Collection) -> dict:
             for target, value, how in step.ops:
                 if how == 'extend':
                     lists[target] += value
-                elif how == 'once':
+                elif how == 'once' or target == 'needs_human':
                     if value not in lists[target]:
                         lists[target].append(value)
                 else:
@@ -1465,7 +1465,11 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     from . import brief_change, compaction_alert, jail_end, ledger_recovery, model_mismatch, pr_screen, stop_barrier, write_bound
     from . import program_holds, program_rollout, raise_notice
     outcomes, outcome_errors = check_reading if check_reading is not None else check_outcome.collect(ship.runtime)
-    release_failures, release_notices = program_rollout.status(ship), []
+    release_holds, release_notices = {}, []
+    release_failures = program_rollout.status(ship, seat_holds=release_holds, details=release_notices)
+    if release_holds:
+        reading.prefix['needs_human'] = list(release_holds)  # law: nothing-waits-silently
+        reading.prefix['seat_holds'].extend(f'{name}: {reason}' for name, reason in release_holds.items())
     if getattr(ship, "release_sources", ()) or getattr(ship, 'release_qualification', None):
         from .harness.release_sources import adapters
 
