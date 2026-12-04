@@ -3,18 +3,40 @@ complete. The process is this test's own sleeper; the kill by handle is made to 
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from tests.testrunner import clean, procs, services
 
 
+READY_SECONDS = 30.0  # the bound on the sleeper's exec showing its command line, however busy the machine
+
+
+def ready(pid: int, ship: Path) -> bool:
+    """Whether the process's own command line already runs this ship's service: the evidence the tool reads. Popen
+    returns once the exec has closed the child's descriptors, before its arguments are in place; until then
+    /proc/<pid>/cmdline reads empty, and the tool rightly holds a process it cannot prove."""
+    try:
+        raw = Path(f'/proc/{pid}/cmdline').read_bytes()
+    except OSError:
+        return False
+    return services._ship_of([part.decode(errors='replace') for part in raw.split(b'\0')[:-1]]) == str(ship)
+
+
 def sleeper(ship: Path):
+    """A stand-in service for SHIP, returned once its command line shows it, with its start."""
     process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)', '--ship', str(ship), 'service'],
                                start_new_session=True)
-    for _ in range(100):
-        if procs.start_time(process.pid):
-            break
-    return process, procs.start_time(process.pid)
+    deadline = time.monotonic() + READY_SECONDS
+    while not ready(process.pid, ship):
+        if process.poll() is not None or time.monotonic() >= deadline:
+            process.kill()
+            process.wait()
+            raise AssertionError(f'the stand-in service never showed its command line within {READY_SECONDS:.0f} s')
+        time.sleep(0.01)
+    start = procs.start_time(process.pid)
+    assert start is not None, 'a running stand-in service has a start'
+    return process, start
 
 
 def test_a_service_that_outlives_both_stops_holds_the_cleanup(tmp_path, monkeypatch):
@@ -60,7 +82,11 @@ def test_records_and_the_scan_name_one_service_once(tmp_path):
         (folder / f'{process.pid}-{start}.json').write_text(json.dumps(dict(ship=str(ship), pid=process.pid,
                                                                              start=start)))
         stopped = services.stop(folder, scratch)
-        assert [e['pid'] for e in stopped['entries']] == [process.pid] and stopped['outcome'] == 'stopped'
+        # The whole result: a held one names its branch (its reason, what was left) and any server.
+        [entry] = stopped['entries']
+        assert (stopped['outcome'], entry['pid'], entry['outcome'], stopped['servers']) == (
+            'stopped', process.pid, 'stopped', []), stopped
+        assert 'reason' not in entry and 'left' not in entry, stopped
         assert procs.alive({process.pid: start}) == {}
     finally:
         if process.poll() is None:
