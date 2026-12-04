@@ -1119,6 +1119,12 @@ class TaskNoticeQueue:
                 return False, None
             self._unknown('early-watch-binding-unproved')
             pending = None
+        if (pending is not None and pending.read == 1 and complete and entry.get('type') == 'user'
+                and pending.notice.kind != 'monitor' and self._absorb_completion(entry, at, pending, 'ordinary')):
+            # Result first: the first row after the enqueue is the result of the call open at it. The measured
+            # absorption opens there and keeps every equality of its remove and attachment.
+            self._read_through(entry, at, complete)
+            return False, None
         if entry.get('isSidechain'):
             return False, None
         if 'version' in entry:
