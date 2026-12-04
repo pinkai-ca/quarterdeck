@@ -1116,17 +1116,23 @@ def one_look(service: Service, seat: Seat, attempts: Sequence[post.Attempt] | No
         return []
 
 
-def _submit_from_box(door, proof, pane, screen, *, at, saw):
+def _submit_from_box(door, proof, pane, screen, *, at, saw, runtime=None):
     """Reserve before Enter; only record submission after the Door actually sends it."""
+    from . import drill_settlement
+
+    if runtime is not None and not drill_settlement.armed(runtime):
+        runtime = None
     previous = proof.data['phase']
-    proof.save(phase="submitting", shown=screen.box,
-               look=dict(at=at, outcome="submitting", saw=saw))
+    drill_settlement.step(runtime, proof, 'reserve', proof.save, phase="submitting", shown=screen.box,
+                          look=dict(at=at, outcome="submitting", saw=saw))
     door.proof, door.before_submit = proof, screen
-    reason = door.submit(pane.id)
+    reason = drill_settlement.step(runtime, proof, 'submit', door.submit, pane.id)
     if reason:
-        proof.save(phase=previous, look=dict(at=at, outcome="not submitted", saw=saw, reason=reason))
+        drill_settlement.step(runtime, proof, 'publish-outcome', proof.save, phase=previous,
+                              look=dict(at=at, outcome="not submitted", saw=saw, reason=reason))
         return reason
-    proof.save(phase="submitted", look=dict(at=at, outcome="submitted", saw=saw))
+    drill_settlement.step(runtime, proof, 'publish-outcome', proof.save, phase="submitted",
+                          look=dict(at=at, outcome="submitted", saw=saw))
     return None
 
 
@@ -1187,7 +1193,9 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
         pane = seat.pane()
         if (seen is None and clear and pane is not None and screen.box
                 and door.held_matches(seat.harness.box(data["payload"]), screen)):
-            if reason := _submit_from_box(door, proof, pane, screen, at=at, saw="its exact text in the box"):
+            runtime = service.runtime if getattr(seat.harness, 'synthetic', False) is True else None
+            if reason := _submit_from_box(door, proof, pane, screen, at=at, saw="its exact text in the box",
+                                          runtime=runtime):
                 done.append(f"{message.short} to {seat.name}: not submitted · {reason}")
                 continue
             done.append(f"{message.short} to {seat.name}: submitted from the box; the record confirms it")

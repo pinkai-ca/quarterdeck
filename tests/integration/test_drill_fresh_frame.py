@@ -105,3 +105,118 @@ def test_partial_final_frame_is_followed_by_the_complete_frame(tmp_path, private
     assert all(entry["reading"] == "box visible" for entry in captures.values())
     assert all(any("[Pasted text" in row for row in entry["rows"]) for entry in captures.values())
     assert list(archived.rglob(seen["record"])) and list(archived.rglob("synthetic-events.jsonl"))
+
+
+def test_settlement_expiry_hands_only_the_expiry_snapshot_to_the_local_test_tool(
+        tmp_path, private_socket_root, monkeypatch, drill_evidence):
+    from quarterdeck import drill_settlement, pending
+    from quarterdeck.harness.synthetic_record import ClaudeShape
+    from quarterdeck.servicectl import append_log
+    from quarterdeck.tmux import TmuxError
+
+    local = tmp_path / 'local-expiry'
+    monkeypatch.setenv(drill.FAILURE_EVIDENCE_VARIABLE, str(local))
+    secret = 'synthetic text excluded from the snapshot'
+    made = {}
+
+    def exercise(self):
+        runtime = self.ship.runtime
+        assert drill_settlement.armed(runtime)
+        worker = Seat(self.ship, self.ship.seats['worker-1'], self.tmux)
+        blocker = self.store.new('report', 'captain', worker.name, f'prior drill work {secret}')
+        order = self.store.new('order', 'ship', worker.name, 'still open across fresh')
+        payload = post.typed([blocker])
+        launch = post.now().isoformat()
+        attempt = self.attempts.open(blocker, worker.name, '%1', 123, launch)
+        self.attempts.close(attempt, 'blind', secret)
+        writer = ClaudeShape(worker.home, self.ship.folder, 'generated-session', 'simulator')
+        writer.begin(f'unrelated input {secret}', 'simulator', 'ordinary')
+        proof = pending.Proof(runtime / 'post/pending' / worker.name / attempt.path.name, {})
+        proof.save(seat=worker.name, message=blocker.id,
+                   identity=dict(pane='%1', pid=123, launch=launch, harness='fake'),
+                   at=attempt.at, since=attempt.at, payload=payload, phase='pasting', record=str(writer.path),
+                   shown=None, attempts=[attempt.path.name], **{secret: 'unknown key'})
+
+        def submit(_pane):
+            raise TmuxError(secret)
+
+        door = SimpleNamespace(submit=submit)
+        with pytest.raises(TmuxError, match=secret):
+            pending._submit_from_box(door, proof, SimpleNamespace(id='%1'), SimpleNamespace(box=secret),
+                                     at=post.now().isoformat(), saw=secret, runtime=runtime)
+        append_log(runtime, 'error', step='looks', seat=worker.name, error=secret, trace=secret)
+        append_log(runtime, 'error', step='reconcile', seat=worker.name, message=blocker.id,
+                   error=f'ValueError({secret})')
+        append_log(runtime, 'error', step='looks', seat='captain', error=f'PermissionError({secret})')
+        append_log(runtime, drill_settlement.TRACE, seat=worker.name, message=order.id,
+                   observed_at=post.now().isoformat(), stage='publish-outcome', outcome='returned')
+        with (worker.home / 'synthetic-events.jsonl').open('w') as stream:
+            stream.write(json.dumps(dict(event='submitted', text=f'unrelated {secret}')) + '\n')
+            stream.write('{"event":')  # partial writer row makes non-observation unknown
+        clock = [0.0]
+        self.settlement_clock = lambda: clock[0]
+        self.settlement_guard = 4.0
+
+        def expire(_notifications, duration):
+            assert duration == drill.SETTLEMENT_FALLBACK
+            clock[0] = self.settlement_guard
+            return False
+
+        def unexpected_fresh(_seat):
+            pytest.fail('an active submission cannot start fresh')
+
+        monkeypatch.setattr(drill.service_wait.Arrivals, 'wait', expire)
+        monkeypatch.setattr(Seat, 'fresh', unexpected_fresh)
+        fresh, detail = self.fresh_after_delivery(worker, order)
+        assert fresh is None and 'expired after 4.0s (bound 4.0s)' in detail and 'submitting:' in detail
+        self.check('expiry fixture', False, detail)
+        made.update(proof=proof, writer=writer, runtime=runtime, payload=payload)
+        return self.checks
+
+    def teardown(ship, _tmux):
+        capture = ship.runtime / drill_settlement.SNAPSHOTS / 'worker-1.json'
+        assert capture.is_file(), 'capture must precede teardown'
+        made['proof'].save(phase='delivered')
+        writer = made['writer']
+        writer.begin(made['payload'], 'simulator', 'ordinary')
+        (made['runtime'] / 'log/service.jsonl').unlink()
+
+    monkeypatch.setattr(drill.Drill, 'run', exercise)
+    monkeypatch.setattr(drill.seatmod, 'bring_down', teardown)
+    passed, lines = drill.run(None)
+    assert not passed and any('expiry fixture' in line for line in lines)
+    assert not made['runtime'].exists() and not drill_evidence.exists()
+
+    scratch, results = tmp_path / 'runner-scratch', tmp_path / 'runner-results'
+    (scratch / 'evidence').mkdir(mode=0o700, parents=True)
+    staging = scratch / 'evidence' / 'failed-drills'
+    (results / 'failures').mkdir(mode=0o700, parents=True)
+    item = SimpleNamespace(nodeid='ordinary expiry fixture', funcargs={'local_drill_evidence': local})
+    assert conftest.retain_drill_evidence(item, SimpleNamespace(when='call', failed=True),
+                                          source='local_drill_evidence', destination=staging)
+    scratch_fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+    results_fd = os.open(results, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        kept = report.write_drill_evidence(results_fd, scratch_fd)
+    finally:
+        os.close(scratch_fd)
+        os.close(results_fd)
+    assert kept and kept['files'] == 1
+    snapshot, = (results / kept['folder']).rglob('worker-1.json')
+    text = snapshot.read_text()
+    assert secret not in text and made['payload'] not in text and 'generated-session' not in text
+    evidence = json.loads(text)
+    assert evidence['delivery'] == 'earlier-delivery'
+    assert evidence['elapsed_seconds'] == evidence['guard_seconds'] == 4.0
+    assert evidence['journal']['phase'] == 'submitting'
+    assert evidence['journal']['look']['outcome'] == 'submitting'
+    assert evidence['attempts']['rows'][0]['result'] == 'blind'
+    assert evidence['record']['status'] == 'read' and evidence['record']['receipts']['accepted'] == 'absent'
+    assert evidence['record']['rows'][0]['message_keys'] == ['role', 'content']
+    assert evidence['simulator']['status'] == 'partial' and evidence['simulator']['events']['submitted'] == 'unknown'
+    assert [(row['stage'], row['outcome']) for row in evidence['service']['submit_steps']] == [
+        ('reserve', 'started'), ('reserve', 'returned'), ('submit', 'started'), ('submit', 'raised')]
+    raised = evidence['service']['submit_steps'][-1]
+    assert raised['error_class'] == 'TmuxError' and raised['elapsed_ms'] >= 0
+    assert [(row['stage'], row['scope'], row['error_class']) for row in evidence['service']['errors']] == [
+        ('looks', 'seat', 'unknown'), ('reconcile', 'delivery', 'ValueError')]

@@ -21,7 +21,7 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 
 from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, pool_fence, post, seat as seatmod, seat_files, scratch_teardown, service, ship as shipmod, standing, watch
-from . import disposable_lease, service_wait, shutdown
+from . import disposable_lease, drill_settlement, service_wait, shutdown
 from .follow_geometry import mark_disposable
 from .post import Attempts, Store
 from .pending import DRILL_CAPTURE_MARKER, WAIT_SECONDS, current_identity, journals
@@ -106,6 +106,7 @@ class Drill:
         self.settlement_guard, self.settlement_clock = settlement_guard, settlement_clock
         self.store, self.attempts = Store(ship.runtime), Attempts(ship.runtime)
         self.checks: list[Check] = []
+        self.settlement_expired = False
 
     def check(self, name: str, passed: bool, detail: str = "") -> None:
         self.checks.append(Check(name, bool(passed), detail))
@@ -427,9 +428,11 @@ class Drill:
         """Wait for active delivery to settle; an unread open order can be carried by fresh."""
         reason = "pending order has no settled delivery attempt"
         notifications = service_wait.Arrivals(self.ship.runtime)
+        suspect = journal = None
 
         def ready():
-            nonlocal reason
+            nonlocal reason, suspect, journal
+            suspect = journal = None
             # Subscribe before reading, so a settlement between read and wait
             # leaves a wake queued. Notifications grant no delivery evidence.
             notifications.refresh((seat.name,), extra=(self.ship.runtime / 'post/attempts',
@@ -445,6 +448,7 @@ class Drill:
                         post.printed(self.ship.runtime, arrived[1])
                     attempts = self.attempts.all()
                     current = [a for a in attempts if a.message == order.id and a.seat == seat.name]
+                suspect = current[-1] if current else None
                 if seat.session.human and (not current or not current[-1].accepted):
                     reason = "pending order has no settled delivery attempt"
                     return None
@@ -454,6 +458,7 @@ class Drill:
                     reason = f"pending order delivery is {current[-1].result or 'unfinished'}"
                     return None
                 if unfinished := next((a for a in attempts if a.seat == seat.name and a.result is None), None):
+                    suspect = unfinished
                     reason = f"a delivery attempt is still unfinished ({unfinished.path.name})"
                     return None
                 proofs, errors = journals(seat)
@@ -473,6 +478,7 @@ class Drill:
 
                 if active := next((p for p in proofs if p.data["phase"] in active_phases
                                    and not awaits_launch(p.data)), None):
+                    journal = active
                     receipts = ', '.join(f'{name}={results.get(name, "missing")}' for name in active.data['attempts'])
                     reason = f"a delivery is still being typed or confirmed ({active.data['phase']}: {receipts})"
                     return None
@@ -509,9 +515,15 @@ class Drill:
             result = wait_for(ready, guard)
         finally:
             notifications.close()
-        return result if result is not None else (None,
-            f'outer settlement guard expired after {clock() - began:.1f}s '
-            f'(bound {guard:.1f}s): {reason}')
+        if result is not None:
+            return result
+        elapsed = clock() - began
+        detail = f'outer settlement guard expired after {elapsed:.1f}s (bound {guard:.1f}s): {reason}'
+        if drill_settlement.armed(self.ship.runtime):
+            self.settlement_expired = True
+            with suppress(Exception):  # evidence never changes the drill's verdict or teardown
+                drill_settlement.capture(self.ship.runtime, seat, order, suspect, journal, elapsed, guard)
+        return None, detail
 
     def fresh_all(self) -> None:
         """Every seat relaunched fresh receives its brief and an index of its open threads."""
@@ -563,9 +575,14 @@ def temporary_drydock() -> tuple[shipmod.Ship, Tmux, Path]:
     pool_fence.stage_copy(folder.parent, folder, DRYDOCK, socket=tmux.socket)  # before anything of it starts
     ship = shipmod.load(folder)
     mark_disposable(ship, tmux)
-    if os.environ.get(EVIDENCE_VARIABLE) or os.environ.get(FAILURE_EVIDENCE_VARIABLE):
+    local_evidence = os.environ.get(FAILURE_EVIDENCE_VARIABLE)
+    if os.environ.get(EVIDENCE_VARIABLE) or local_evidence:
         ship.runtime.mkdir(exist_ok=True)
-        (ship.runtime / DRILL_CAPTURE_MARKER).touch()
+        marker = ship.runtime / DRILL_CAPTURE_MARKER
+        if local_evidence:
+            marker.write_bytes(drill_settlement.REGISTRATION_MODE)
+        else:
+            marker.touch()
     return ship, tmux, folder.parent
 
 
@@ -689,12 +706,13 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
     else:
         ship, folder = temporary_copy(ship)
         tmux = Tmux.for_ship(ship)
-    retained, failure = None, None
+    retained, failure, exercise = None, None, None
     try:
         if life is not None:
             from . import disposable_lease
             disposable_lease.set_life(folder, life)  # before anything of it starts
-        checks = Drill(ship, tmux).run()
+        exercise = Drill(ship, tmux)
+        checks = exercise.run()
         passed = all(c.passed for c in checks)
         # A truncated installed-command log should name its failures before its passes.
         lines = [str(c) for c in sorted(checks, key=lambda c: c.passed is not False)]
@@ -708,7 +726,8 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                 try:
                     seatmod.bring_down(ship, tmux)
                 finally:
-                    if evidence := os.environ.get(EVIDENCE_VARIABLE):
+                    expired = private and getattr(exercise, 'settlement_expired', False)
+                    if not expired and (evidence := os.environ.get(EVIDENCE_VARIABLE)):
                         # A test's copy of the whole scratch, timer.out included, kept only if that test fails. It is
                         # taken before the private server's close, which may raise.
                         with suppress(Exception):  # diagnostics never replace the drill's own failure
@@ -716,8 +735,8 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                     if private and (evidence := os.environ.get(FAILURE_EVIDENCE_VARIABLE)):
                         with suppress(Exception):
                             if (runtime := getattr(ship, 'runtime', None)) is not None:
-                                keep_evidence(runtime, Path(evidence), selected=synthetic_evidence,
-                                              folder_name=folder.name)
+                                selection = drill_settlement.selected if expired else synthetic_evidence
+                                keep_evidence(runtime, Path(evidence), selected=selection, folder_name=folder.name)
                     if private and not tmux.close():
                         raise TmuxError(f'private drill cleanup held: {tmux.held}; retained ship {ship.folder}')
                     # Its programs are ended: every renewal is carried before anything of the scratch goes.

@@ -155,6 +155,7 @@ The modules that the framework table does not list, the module of each part amon
 | `copy_state.py` | which installed copy runs a ship, read-only, for the CLI and the status path |
 | `door.py` | the door: the one typing path, which clears, types, checks, submits and confirms at each speed; the wall the door reads |
 | `drill.py` | the Drill: the all-hands exercise that proves the ship works |
+| `drill_settlement.py` | bounded local evidence captured when the generated drill cannot settle a delivery |
 | `durable.py` | a file replaced whole without forcing the write to storage; three fixed records keep a forced write: a delivery's first attempt, a refusal's quarantine and a compaction's transition; in a seat's folder, through `seat_files` |
 | `endpoint_relay.py` | a jailed seat's one way out: the seat's model endpoint, relayed over a Unix socket into a jail that has no network of its own |
 | `fleet.py` | the fleet: an index of the project's declarations, never another configuration |
