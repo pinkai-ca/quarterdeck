@@ -54,7 +54,8 @@ def test_non_reader_change_and_installation_location_leave_keys_unchanged(tmp_pa
     assert all(before.values())
 
 
-@pytest.mark.parametrize('module', ('door.py', 'harness/capabilities.py', 'harness/claude_held_box.py'))
+@pytest.mark.parametrize('module', ('door.py', 'harness/capabilities.py', 'harness/claude_held_box.py',
+                                    'harness/pi_editor.py'))
 def test_held_composer_changes_leave_reader_and_attribution_keys_unchanged(tmp_path, module):
     root = copied_modules(tmp_path)
     source = Path(reader_stamp.__file__).parent.parent / module

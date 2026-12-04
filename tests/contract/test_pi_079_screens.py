@@ -5,18 +5,27 @@ measures the renderer's provider-prefix fallback at 52 columns. Paths, model,
 transcript and statistics below are invented rather than copied from a session.
 """
 
+from dataclasses import replace
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from quarterdeck.harness.pi import PiHarness
+from quarterdeck.harness.pi_editor import MARKS
+from quarterdeck.door import Door
 from quarterdeck.endpoint import Choice
 from quarterdeck.ship import Pool, SeatSpec
+from quarterdeck.tmux import Pane
+
+from .test_padded_box import capture
 
 
 FIXTURES = Path(__file__).parents[1] / 'fixtures' / 'pi' / '0.79.0'
 SHORT = 'sample line one\nsample line two\nsample line three\nsample line four'
 WRAPPED = '\n'.join([' '.join(['sample words'] * 9)] * 7 + [' '.join(['sample words'] * 7)])
+PUNCTUATION = json.loads((FIXTURES / 'punctuation-wrap.json').read_text())['cases']
 
 
 @pytest.mark.parametrize('name,box,working,effort', [
@@ -92,6 +101,34 @@ def test_measured_pi_paste_display(name, payload, width):
     screen = harness.screen((FIXTURES / f'{name}.txt').read_text())
 
     assert harness.box(payload).matches(screen.box, harness.box_columns(width))
+
+
+@pytest.mark.parametrize('sample', PUNCTUATION, ids=lambda item: f"{item['name']}-{item['width']}")
+def test_pi_punctuation_matches_the_measured_whole_composer(sample):
+    width = sample['width']
+    pane = Pane('%1', 'Measurement', 'draft', 123, width, sample['height'], False, False, None)
+    text = capture('pi', '\n'.join(sample['rows']), padding='full', width=width)
+    harness = PiHarness()
+    launched = SimpleNamespace(version='0.79.0', pane=pane.id, pid=pane.pid)
+    seat = SimpleNamespace(harness=harness, pane=lambda: pane, read_pane=lambda: (pane, text),
+                           launched=lambda: launched, tmux=SimpleNamespace())
+    door = Door(seat)
+    screen = door.screen()
+    box = harness.box(sample['payload'])
+    assert door.matches(box, screen)
+    assert door.held_matches(box, screen)
+    mark = next((mark for mark in MARKS if mark in box.text), None)
+    if mark is None:
+        assert box.matches(screen.box, width - 1)  # the existing ASCII path
+    else:
+        alternate = '—' if mark == '’' else '’'
+        edited = replace(screen, box=screen.box.replace(mark, alternate))
+        assert not door.matches(box, edited)
+        assert not door.held_matches(box, edited)
+        if '\n\n' in box.text:
+            assert not door.matches(harness.box(box.text.replace('\n\n', '\n')), screen)
+        launched.version = '1.7.0'
+        assert not door.matches(box, screen)
 
 
 def test_pi_launch_ignores_project_files_without_first_launch_question(tmp_path):

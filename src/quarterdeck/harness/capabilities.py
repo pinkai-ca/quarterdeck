@@ -30,6 +30,9 @@ def complete_box_wrap_rule(harness: str):
     if harness == 'codex':
         from .codex_editor import matches
         return '0.166.0', matches
+    if harness == 'pi':
+        from .pi_editor import matches
+        return '0.79.0', matches
     return None
 
 
