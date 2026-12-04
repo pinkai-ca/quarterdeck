@@ -463,6 +463,24 @@ def test_an_answer_beside_its_open_request_is_kept(world):
     assert not path.with_suffix('.done').exists()
 
 
+# The second stale refusal its act told the desk of
+
+def test_a_second_stale_refusal_its_act_told_the_desk_of_caps_without_a_second_notice(world):
+    step(world)
+    first = requests(world)[-1]['id']
+    reply(world, 'Handoff: ord-synthetic-handoff')
+    world.reading.uses = [dict(order=first, phase='refused', state='its handoff is stale: synthetic')]
+    world.reading.last = T0 - timedelta(minutes=30)
+    assert step(world, 1) is None and requests(world)[0]['outcome'] == 'stale', 'the first: asked again after quiet'
+    assert step(world, 22) == ('publish', None)
+    second = requests(world)[-1]['id']
+    reply(world, 'Handoff: ord-synthetic-handoff')
+    world.reading.uses.append(dict(order=second, phase='refused', state='its handoff is stale: synthetic'))
+    assert step(world, 40) is None, 'the act said the allowance is spent (stayed_line): the desk is not told again'
+    assert world.data['reason'] == auto_refresh.CAP_STALE and world.data['auto']['state'] == 'capped'
+    assert step(world, 60) is None and len(requests(world)) == 2 and world.data['reason'] == auto_refresh.CAP_STALE
+
+
 # A successful start's answer after its successor replaces the journal
 
 def successor(world, monkeypatch):

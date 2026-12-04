@@ -237,6 +237,18 @@ def carried(runtime, data) -> list[dict]:
     return acts
 
 
+def last_allowed(runtime, name, order_id) -> bool | None:
+    """Whether ORDER is the last request the ship makes of this seat in its current receipt (LIMIT): its act's stale
+    refusal then spends the allowance. None where the journal cannot be read or its receipt does not list ORDER."""
+    from . import compaction
+    try:
+        auto = (compaction.load(runtime, name) or {}).get('auto')
+        ids = [request.get('id') for request in auto['requests']]
+        return ids.index(order_id) + 1 >= LIMIT
+    except Exception:
+        return None
+
+
 def act_name(data, order_id) -> str | None:
     """The request file name the receipt chose for this request's act, before it was filed."""
     auto = data.get('auto') if isinstance(data.get('auto'), dict) else {}
@@ -293,6 +305,9 @@ def step(seat, data, reading, *, now=None, store=None) -> tuple[str, str] | None
     if len(requests) >= LIMIT:
         auto['state'] = 'capped'
         data['reason'] = CAP_STALE if all(request.get('outcome') == 'stale' for request in requests) else CAP
+        if last is not None and last.get('outcome') == 'stale' and _used(runtime, last['id']):
+            auto['told'] = True  # its act told the desk that the allowance is spent (handoff_refresh.stayed_line)
+            return None
         return _stopped(auto, seat, data['reason'])
     span, unknown, last_input = quiet(seat, now)
     if span is None:

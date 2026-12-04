@@ -48,6 +48,7 @@ OFFICE = ('Public release', "Message sent in the operator's name", "Change on on
 LOSS_LINE = 'Input waiting in its window, a draft in its box and its unfinished background work may be lost.'
 NO_RETRY = 'Nothing is tried again by itself.'
 STALE_NEXT = 'The ship asks it for a new handoff at its next natural break.'
+STALE_UNREAD = 'Whether the ship asks it for a new handoff again cannot be read.'
 NOT_READY = 'Not ready: protected work open'  # the one-line report that posts no handoff: it closes the request
 HANDOFF = re.compile(r'Handoff: (ord-[A-Za-z0-9-]+)')
 HANDED = re.compile(r'Handed on: (ord-[A-Za-z0-9-]+) to ([a-z0-9][a-z0-9-]*)')
@@ -444,9 +445,15 @@ def started_received(name) -> str:
     return f'{name} started fresh and received its handoff.'
 
 
-def stayed_line(name, why, *, automatic=False) -> str:
-    """Nothing was ended; NEXT says what happens: a stale handoff of the ship's own asking is asked for anew."""
-    nxt = STALE_NEXT if automatic and 'stale' in why else NO_RETRY
+def stayed_line(name, why, *, automatic=False, final=False) -> str:
+    """Nothing was ended; NEXT says what happens. A stale handoff of the ship's own asking is asked for anew, unless
+    its request was the last the ship makes in this conversation (FINAL True: the allowance is spent), and where that
+    cannot be read (FINAL None) no next step is claimed."""
+    from .auto_refresh import CAP
+    if automatic and 'stale' in why:
+        nxt = STALE_NEXT if final is False else f'It was {CAP}.' if final else STALE_UNREAD
+    else:
+        nxt = NO_RETRY
     return f'{name} stayed on its current conversation: {why}. {nxt}'
 
 
@@ -603,7 +610,10 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
 
     def not_started(why, *, earlier=False):
         extra = ' '.join(filter(None, [earlier_steps if earlier else '', settled(why)]))
-        tell(f'{stayed_line(name, why, automatic=automatic)} Request {order_id} ({words}) cannot be used again.'
+        from .auto_refresh import last_allowed
+        final = last_allowed(service.runtime, name, order_id) if automatic and 'stale' in why else False
+        tell(f'{stayed_line(name, why, automatic=automatic, final=final)} Request {order_id} ({words}) cannot be used '
+             'again.'
              + (f' {extra}' if extra else ''))
         return (f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended; {used_up}'
                 + (f'. {extra}' if extra else ''))
