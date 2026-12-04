@@ -7,7 +7,7 @@ import os
 import sys
 import time
 
-from . import post_dir, servicectl
+from . import operational_notices, post_dir, servicectl
 
 SERVICE = 'service'
 INDEX = 'post-index'
@@ -28,11 +28,13 @@ STAGES = {
     'select': 'inotify wait failed',
     'read': 'inotify read failed',
     'removed': 'watch removed',
+    'replaced': 'post store directory replaced',
     'overflow': 'event queue overflowed',
     'drain': 'event queue could not be drained',
 }
 SUSTAINED_SECONDS = 5
 MAX_BYTES = 4096
+WRITE_FAILURE = 'file-watch evidence could not be written'
 
 
 def reason(stage, code=None):
@@ -51,41 +53,62 @@ class Publication:
     """Write only changes, keeping the onset of each continuing affected scope."""
 
     def __init__(self, runtime, owner):
+        self.runtime = runtime
         self.path = runtime / FILES[owner]
+        self.notice = f'file-watch-{owner}-write.json'
         self.pid = os.getpid()
         self.start = None
         self.current = {}
         self.published = None
-        self.retry_at = float('-inf')
+        self.notice_renew_at = None
 
     def update(self, issues):
         now = time.monotonic()
         # Keep one current cause per scope, even when several seat folders fail.
         reasons = dict(reversed(issues))
-        self.current = {scope: (cause, self.current.get(scope, (None, now))[1]) for scope, cause in reasons.items()}
-        if self.current == self.published or now < self.retry_at:
-            return
-        try:
-            if self.current:
-                self.start = self.start or servicectl.process_start(self.pid)
-                if self.start is None:
-                    raise OSError('file-watch owner unavailable')
-                data = dict(pid=self.pid, start=self.start, issues=self.current)
-                post_dir.replace_bytes(self.path, json.dumps(data).encode(), mode=0o600)
-            else:
-                self.path.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            self.retry_at = now + 60
-            self.clear()
-        else:
+        # A failed shared instance affected every folder before individual registrations could be checked.
+        arrivals_since = self.current.get('arrivals', (None, now))[1]
+        self.current = {scope: (cause, self.current.get(scope, (None, arrivals_since))[1])
+                        for scope, cause in reasons.items()}
+        if self.current != self.published:
+            try:
+                if self.current:
+                    self.start = self.start or servicectl.process_start(self.pid)
+                    if self.start is None:
+                        raise OSError('file-watch owner unavailable')
+                    data = dict(pid=self.pid, start=self.start, issues=self.current)
+                    post_dir.replace_bytes(self.path, json.dumps(data).encode(), mode=0o600)
+                else:
+                    self.path.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                # The last atomic publication still stands. The next pass retries the current observation.
+                self._notice_failure(now)
+                return
             self.published = self.current
+        self._clear_notice()
+
+    def _notice_failure(self, now):
+        if self.notice_renew_at is None or now >= self.notice_renew_at:
+            try:
+                operational_notices.publish(self.runtime, self.notice, WRITE_FAILURE)
+            except OSError:
+                return  # the independent notice path can fail too
+            self.notice_renew_at = now + operational_notices.MAX_TTL_NS / 1e9 / 2
+
+    def _clear_notice(self):
+        if self.notice_renew_at is not None:
+            try:
+                operational_notices.remove(self.runtime, self.notice)
+            except OSError:
+                return  # retry on the next observation; the notice also expires
+            self.notice_renew_at = None
 
     def clear(self):
-        self.published = None
         try:
             self.path.unlink(missing_ok=True)
         except OSError:
             pass  # only a matching, living owner may be displayed
+        self._clear_notice()
 
 
 def _read(runtime, owner, now):
@@ -127,8 +150,12 @@ def words(issue, *, detail=False):
     return f'{scope} file watch fallback ({cause}), {affected}'
 
 
+def local_words(subject, cause, fallback):
+    return f'{subject} file watch fallback ({cause}), {fallback}'
+
+
 class LocalNotice:
-    """One notice per change, each owned by the query or viewer that observed it."""
+    """One stderr notice per change, owned by the query that observed it."""
 
     def __init__(self, subject, fallback):
         self.subject, self.fallback = subject, fallback
@@ -138,7 +165,7 @@ class LocalNotice:
         if cause == self.previous:
             return
         self.previous = cause
-        message = (f'{self.subject} file watch fallback ({cause}), {self.fallback}' if cause
+        message = (local_words(self.subject, cause, self.fallback) if cause
                    else f'{self.subject} file watch restored')
         try:
             print(f'qd: {message}', file=sys.stderr, flush=True)

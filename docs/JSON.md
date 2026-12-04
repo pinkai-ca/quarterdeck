@@ -44,11 +44,11 @@ All existing feed fields keep their names and values. Plain text status and watc
 continue to collect independently.
 
 Private detailed `status` adds `file_watches`, a list of current fallback
-observations with `scope`, `cause` and `sustained`, and `inotify_instances`
-with `limit`, `used`, `free` and `warning`. Unknown values are null. The
-status command adds these fields after obtaining a served or independent
-reading, using current evidence. The saved reading and public dashboard
-contain neither field.
+observations with `scope`, `cause` and `sustained`. When the kernel limit
+can be read, it also adds `inotify_instances` with `limit`. The status command
+adds these fields from current evidence. The saved reading and public
+dashboard contain neither field. Evidence write failures appear in
+`facts.operational_notices`.
 
 The ordinary status table shows a scratch line only when there is an issue.
 Detailed seat rows show `scratch` for managed Claude scratch and

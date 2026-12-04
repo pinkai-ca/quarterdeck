@@ -1,4 +1,4 @@
-"""Read bounded, expiring status notices from ship-local tools."""
+"""Bounded, expiring status notices from ship-local tools."""
 
 from itertools import islice
 import json
@@ -115,3 +115,40 @@ def readings(runtime: Path) -> list[str]:
             os.close(fd)
     except OSError:
         return []
+
+
+def publish(runtime: Path, name: str, text: str) -> None:
+    """Publish a short-lived notice through the same directory the status reader checks."""
+    from .seat_files import write_bytes_at
+
+    if not NAME.fullmatch(name) or not _valid_text(text):
+        raise ValueError('invalid operational notice')
+    pid = os.getpid()
+    start = writer_start(pid)
+    if start is None:
+        raise OSError('notice owner unavailable')
+    wall, monotonic = time.time_ns(), time.monotonic_ns()
+    data = dict(format=1, text=text, pid=pid, process_start=start, wall_ns=wall,
+                monotonic_ns=monotonic, expires_ns=wall + MAX_TTL_NS)
+    (runtime / DIRECTORY).mkdir(mode=0o700, exist_ok=True)
+    folder = open_directory(runtime)
+    try:
+        write_bytes_at(folder, name, json.dumps(data).encode(), mode=0o600, times=None, before_replace=None)
+    finally:
+        os.close(folder)
+
+
+def remove(runtime: Path, name: str) -> None:
+    if not NAME.fullmatch(name):
+        raise ValueError('invalid operational notice name')
+    try:
+        folder = open_directory(runtime)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            os.unlink(name, dir_fd=folder)
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(folder)

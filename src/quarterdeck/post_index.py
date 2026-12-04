@@ -234,8 +234,9 @@ class MessageIndex:
         info = os.fstat(directory)
         identity = info.st_dev, info.st_ino
         if self.changes is None or self.changes.identity != identity or self.changes.fd is None:
-            if self.changes is not None and self.changes.fd is not None:
+            if self.changes is not None and self.changes.identity != identity:
                 self.changes.close()
+                self.changes.cause = file_watch.reason('replaced')
             now = time.monotonic()
             if self.changes is None or now >= self.watch_retry_at:
                 self.changes = DirectoryChanges(directory, identity)

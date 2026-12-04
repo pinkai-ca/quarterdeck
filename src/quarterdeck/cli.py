@@ -1408,10 +1408,9 @@ def cmd_status(args: argparse.Namespace) -> Reading:
                            lambda _: collected_line(lead + ' · status unknown: evidence unavailable',
                                                    publication_age, notes=notes, fleet=fleet))
     from . import inotify_pressure
-    pressure = inotify_pressure.reading()
-    diagnostics = dict(file_watches=issues,
-                       inotify_instances=dict(limit=pressure.limit, used=pressure.used, free=pressure.free,
-                                              warning=pressure.alert()))
+    diagnostics = dict(file_watches=issues)
+    if (limit := inotify_pressure.read_limit()) is not None:
+        diagnostics['inotify_instances'] = dict(limit=limit)
     if getattr(args, 'json', False):
         from . import status_snapshot
         import time

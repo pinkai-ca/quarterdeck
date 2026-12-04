@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+import errno
 import os
 from pathlib import Path
 import select
@@ -59,7 +60,6 @@ class Arrivals:
         self.forward = ship.forward
         self.changes = None
         self.watch_retry_at = float('-inf')
-        self.watch_notice = file_watch.LocalNotice('follow viewer', 'scanning post names')
         self.seen = set()
         self.started = time.time_ns()
         self.initial = self._inventory(initial=True) - self.seen
@@ -70,20 +70,19 @@ class Arrivals:
         except FileNotFoundError:
             if self.changes is not None:
                 self.changes.close()
-                self.changes = None
+                self.changes.cause = file_watch.reason('directory', errno.ENOENT)
             return set()
         try:
             info = os.fstat(descriptor)
             identity = info.st_dev, info.st_ino
             if self.changes is None or self.changes.identity != identity or self.changes.fd is None:
-                if self.changes is not None and self.changes.fd is not None:
+                if self.changes is not None and self.changes.identity != identity:
                     self.changes.close()
+                    self.changes.cause = file_watch.reason('replaced')
                 now = time.monotonic()
                 if now >= self.watch_retry_at:
                     self.changes = post_index.DirectoryChanges(descriptor, identity)
                     self.watch_retry_at = now + post_index.WATCH_RETRY_SECONDS
-                    if self.changes.cause is not None:
-                        self.watch_notice.update(self.changes.cause)
             with os.scandir(f'/proc/self/fd/{descriptor}') as entries:
                 names = set()
                 for entry in entries:
@@ -109,11 +108,23 @@ class Arrivals:
     def fd(self):
         return self.changes.fd if self.changes is not None else None
 
+    @property
+    def notice(self):
+        if self.changes is not None and self.changes.cause:
+            return file_watch.local_words('follow viewer', self.changes.cause, 'scanning post names')
+        return None
+
+    def _store_moved(self):
+        try:
+            info = self.folder.lstat()
+        except FileNotFoundError:
+            return True
+        return self.changes.identity != (info.st_dev, info.st_ino)
+
     def recipients(self):
         changed = self.changes.names() if self.changes is not None else None
-        if self.changes is not None:
-            self.watch_notice.update(self.changes.cause)
-        if changed is None:
+        # A watch names an inode. The current path may have moved before its event reaches this frame.
+        if changed is None or self._store_moved():
             changed = self._inventory()
         changed.update(self.initial)
         self.initial.clear()
@@ -389,12 +400,18 @@ class Viewer:
         self.intent.update(sizes_to_apply)
         self.targets = sizes_to_apply
 
-    def paint(self, now, size, observed):
+    def paint(self, now, size, observed, *, notice=None):
         cols, rows = size
+        header = ()
+        if notice:
+            header = (follow_view._clip(notice, cols)[0],)
+            rows -= 1
+            if rows <= 0:
+                return header
         sizes = follow_view.widths(cols, len(self.room.columns))
         if min(sizes) < 16 or rows < max(map(len, self.room.columns)):
             line, _, _ = follow_view._clip('Enlarge the terminal to see every seat.', cols)
-            return (line,)
+            return (*header, line)
         plans = self.room.update(now, rows)
         self._size(now, sizes, rows, observed)
         activity = self.room.activity
@@ -411,8 +428,9 @@ class Viewer:
             for name in showing:
                 if name not in self.screens:
                     self.screens[name] = self.display(name)
-        return follow_view.compose(self.room.columns, plans, sizes, titles, self.screens, activity, now,
-                                   self.room.extents)
+        content = follow_view.compose(self.room.columns, plans, sizes, titles, self.screens, activity, now,
+                                      self.room.extents)
+        return header + content
 
     def run(self, descriptor, stdout, cast, *, clock=time.monotonic):
         with ExitStack() as stack:
@@ -448,7 +466,7 @@ class Viewer:
                     frame_due = now + FRAME
                     size = os.get_terminal_size(terminal_fd)
                     size = (size.columns or 80, size.lines or 24)
-                    frames.paint(size, self.paint(now, size, observed))
+                    frames.paint(size, self.paint(now, size, observed, notice=arrivals.notice))
                 events = [descriptor] if arrivals.fd is None else [descriptor, arrivals.fd]
                 # Input can wake us early. Time already spent painting counts toward the next frame.
                 ready, _, _ = select.select(events, (), (), max(0.0, frame_due - clock()))

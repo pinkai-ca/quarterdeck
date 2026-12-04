@@ -476,7 +476,7 @@ def render_table(data: dict) -> list[str]:
     from .harness import claude_extra_usage as extra_usage
     state = data["service"]
     head = f"service {state}" + ("; qd up restarts it" if state == "down" else "")
-    from . import file_watch, inotify_pressure
+    from . import file_watch
     from .headlines import details
     facts = data.get("facts")
     alerts = details(facts) if isinstance(facts, Facts) else []
@@ -488,8 +488,8 @@ def render_table(data: dict) -> list[str]:
     recovery_lines += list(getattr(facts, "post_waits", None) or [])
     recovery_lines += list(getattr(facts, "pool_forecasts", None) or [])
     recovery_lines.extend(file_watch.words(issue, detail=True) for issue in data.get('file_watches', ()))
-    if pressure := data.get('inotify_instances'):
-        recovery_lines.append(inotify_pressure.detail(**pressure))
+    if 'inotify_instances' in data:
+        recovery_lines.append(f"inotify instance limit: {data['inotify_instances']['limit']}")
     rows = [head, *recovery_lines, f"{'seat':<10} {'activity':<24} {'door':<40} {'order':<10} {'tokens today':>12}  harness · provider · pool · model · effort"]
     if accounting := getattr(facts, 'accounting', None):
         rows.insert(1, accounting)

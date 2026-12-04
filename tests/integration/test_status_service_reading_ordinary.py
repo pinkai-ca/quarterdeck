@@ -16,16 +16,39 @@ from unittest.mock import patch
 
 import pytest
 
-from quarterdeck import accounting_health, cli, output, post, service, servicectl, ship as shipmod, status_snapshot, watch
+from quarterdeck import accounting_health, cli, file_watch, inotify_pressure, output, post, service
+from quarterdeck import service_wait, servicectl, ship as shipmod, status_snapshot, watch
 from quarterdeck.seat import Seat
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+WATCH_ISSUES = (('requests', file_watch.reason('removed')),)
+LIMIT_FILE = 'generated-watch-limit'
+
 
 
 def run_service(folder, release_fd):
     from quarterdeck.tmux import Tmux
+    class TickOnly:
+        def __init__(self, runtime):
+            pass
+
+        def refresh(self, names, *, extra=()):
+            pass
+
+        def wait(self, seconds):
+            time.sleep(seconds)
+
+        def close(self):
+            pass
+
     class PausedAfterReading(service.Service):
+        def first_beat(self):
+            super().first_beat()
+            onset = time.monotonic() - file_watch.SUSTAINED_SECONDS - 1
+            with patch.object(file_watch, 'time', SimpleNamespace(monotonic=lambda: onset)):
+                file_watch.Publication(self.runtime, file_watch.SERVICE).update(WATCH_ISSUES)
+
         def publish_status(self):
             written = super().publish_status()
             # Keep all three service observations fixed until the clients
@@ -40,7 +63,8 @@ def run_service(folder, release_fd):
     ship = shipmod.load(Path(folder))
     actor = PausedAfterReading(ship, Tmux.for_ship(ship))
     try:
-        actor.run()
+        with patch.object(service_wait, 'Arrivals', TickOnly):
+            actor.run()
     finally:
         actor.ledger.close()
 
@@ -64,7 +88,9 @@ def at_publication(wall, monotonic):
 
 def read_status(folder):
     captured = io.StringIO()
-    with redirect_stdout(captured):
+    read_limit = inotify_pressure.read_limit
+    with (redirect_stdout(captured),
+          patch.object(inotify_pressure, 'read_limit', lambda: read_limit(Path(folder) / LIMIT_FILE))):
         code = cli.main(['--ship', str(folder), '--json', 'status'])
     assert code == 0
     return json.loads(captured.getvalue())
@@ -120,6 +146,7 @@ harness="fake"
 pool="fake"
 up=false
 ''')
+    (tmp_path / LIMIT_FILE).write_text('512\n')
     ship = shipmod.load(tmp_path)
     tmux.new_session(ship.sessions['crew'].title, env={'QD_SHIP': str(ship.folder)})
     seat = Seat(ship, ship.seat('worker'), tmux)
@@ -147,9 +174,9 @@ up=false
             label = snapshot.pop('reading')
             assert label['mode'] == 'served', label.get('fallback_reason')
             cold = output.value(watch.status_reading(ship, tmux))
-            assert snapshot.pop('file_watches') == []
-            pressure = snapshot.pop('inotify_instances')
-            assert pressure['used'] is None and pressure['free'] is None
+            assert snapshot.pop('file_watches') == [
+                dict(scope=scope, cause=cause, sustained=True) for scope, cause in WATCH_ISSUES]
+            assert snapshot.pop('inotify_instances') == dict(limit=512)
             assert snapshot == cold
         samples = sample_timings(tmp_path, clock)
         medians = {label: {field: statistics.median(sample[field] for sample in values)

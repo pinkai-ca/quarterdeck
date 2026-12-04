@@ -239,7 +239,10 @@ def _peer_reading(ship):
         if state == 'down':
             return dict(service='service down', alerts=[])
         alerts = _peer_publication(ship, servicectl.read_heartbeat(runtime))
-        alerts = alerts if alerts is not None else ['alerts unavailable']
+        alerts = ([alert for alert in alerts if alert != file_watch.WRITE_FAILURE]
+                  if alerts is not None else ['alerts unavailable'])
+        if file_watch.WRITE_FAILURE in operational_notices.readings(runtime):
+            alerts.append(file_watch.WRITE_FAILURE)
         alerts.extend(file_watch.words(issue) for issue in file_watch.readings(ship) if issue['sustained'])
         return dict(service=f'service {state}', alerts=alerts)
     except (OSError, RuntimeError):

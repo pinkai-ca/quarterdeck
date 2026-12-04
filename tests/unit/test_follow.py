@@ -112,7 +112,7 @@ def test_viewer_schedules_30_hz_despite_render_time_and_early_wakes(monkeypatch)
     keyboard, post_fd = 7, 8
     events = deque([(start + 0.018, post_fd), (start + 0.1, post_fd), (start + 0.135, keyboard)])
 
-    def paint(stamp, size, observed):
+    def paint(stamp, size, observed, *, notice):
         nonlocal now
         paints.append((stamp, activity.arrived))
         now += 0.05 if len(paints) == 2 else 0.006
@@ -133,7 +133,7 @@ def test_viewer_schedules_30_hz_despite_render_time_and_early_wakes(monkeypatch)
 
     terminal = StringIO()
     terminal.fileno = lambda: 9
-    arrivals = SimpleNamespace(fd=post_fd, recipients=lambda: [mail.pop()] if mail else [], close=lambda: None)
+    arrivals = SimpleNamespace(fd=post_fd, notice=None, recipients=lambda: [mail.pop()] if mail else [], close=lambda: None)
     records = SimpleNamespace(current=({}, start), close=lambda: None)
     viewer = SimpleNamespace(ship=None, specs={}, tmux=None, checker=None, room=SimpleNamespace(activity={'seat': activity}),
                              presence=None, hold=lambda *_: None, paint=paint)

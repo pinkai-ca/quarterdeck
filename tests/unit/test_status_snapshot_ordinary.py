@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from quarterdeck import accounting_health, cli, inotify_pressure, output, post, presentation, service, servicectl, ship as shipmod, status_snapshot, watch
+from quarterdeck import accounting_health, cli, file_watch, inotify_pressure, output, post, presentation, service, servicectl, ship as shipmod, status_snapshot, watch
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -49,12 +49,37 @@ def test_fresh_json_status_preserves_every_feed_field(published, monkeypatch):
     result = status()
     label = result.pop('reading')
     assert result.pop('file_watches') == []
-    assert result.pop('inotify_instances') == dict(limit=128, used=None, free=None, warning=None)
+    assert result.pop('inotify_instances') == dict(limit=128)
     assert result == output.value(cold)
     assert label['mode'] == 'served' and label['label'] == 'served: service reading at ' + label['at']
     assert set(label) == {'mode', 'at', 'label'}
     assert status_snapshot.path(ship.runtime).read_bytes() == before
     assert status_snapshot.requested(ship)
+
+
+def test_served_status_reads_current_watch_write_notice(published, monkeypatch):
+    ship, _, _, _ = published
+    before = status_snapshot.path(ship.runtime).read_bytes()
+    publisher = file_watch.Publication(ship.runtime, file_watch.SERVICE)
+    issue = (('requests', file_watch.reason('removed')),)
+    with monkeypatch.context() as failure:
+        def unavailable(*args, **kwargs):
+            raise PermissionError('generated write failure')
+
+        failure.setattr(file_watch.post_dir, 'replace_bytes', unavailable)
+        publisher.update(issue)
+
+    failed = status()
+    assert failed['reading']['mode'] == 'served'
+    assert failed['facts']['operational_notices'] == [file_watch.WRITE_FAILURE]
+    assert failed['file_watches'] == []
+
+    publisher.update(issue)
+    current = status()
+    assert current['reading']['mode'] == 'served'
+    assert current['facts']['operational_notices'] == []
+    assert [issue['scope'] for issue in current['file_watches']] == ['requests']
+    assert status_snapshot.path(ship.runtime).read_bytes() == before
 
 
 @pytest.mark.parametrize(('change', 'state', 'accounting'), [
@@ -204,7 +229,7 @@ def test_unavailable_service_reading_falls_back_cold(published, monkeypatch, cha
     assert label['label'] == 'cold: independent reading at ' + label['at']
     assert label['fallback_reason'] == reason
     assert result.pop('file_watches') == []
-    assert result.pop('inotify_instances')['used'] is None
+    assert result.pop('inotify_instances') == dict(limit=128)
     assert result == output.value(original if change != 'down' else cold(ship, SimpleNamespace()))
 
 
@@ -221,7 +246,7 @@ def test_failed_demand_write_keeps_cold_reader_even_with_a_fresh_publication(pub
     label = result.pop('reading')
     assert label['mode'] == 'cold' and label['fallback_reason'] == 'demand-write-failed'
     assert result.pop('file_watches') == []
-    assert result.pop('inotify_instances')['used'] is None
+    assert result.pop('inotify_instances') == dict(limit=128)
     assert result == output.value(original)
 
 

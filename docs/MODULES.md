@@ -189,7 +189,7 @@ The modules that the framework table does not list, the module of each part amon
 | `stalled_turn.py` | a person's seat whose open turn has had no new step for `[ship] stalled_turn` with its inbox watch off: the service's kept fact of turn progress, the status line's words and the one alarm report, which starts nothing |
 | `post.py` | Post: orders, reports, questions, answers and acknowledgments as immutable files; the store, the inbox, the attempts and the watch |
 | `file_watch.py` | current watch fallback evidence and fixed diagnostics for private status |
-| `inotify_pressure.py` | bounded kernel instance-limit read and account pressure thresholds |
+| `inotify_pressure.py` | bounded kernel inotify instance-limit read |
 | `post_index.py` | disposable metadata index for exact post references and recipient inboxes |
 | `post_lookup.py` | optional bounded candidate reads for ordinary reply references and threads |
 | `post_dir.py` | every path under `runtime/post` opened folder by folder, so that a link is refused by name and never followed |
@@ -200,7 +200,7 @@ The modules that the framework table does not list, the module of each part amon
 | `retirement_gate.py` | a completed retirement sweep may wait; its certificate never permits a move |
 | `retirement_proof.py` | read-only launch, trusted thread and native input evidence for individual retirement attempts |
 | `post_threads.py` | thread indexes, complete thread text, and bounded numbered output for `qd thread` |
-| `operational_notices.py` | read-only status lines from ship-local tools, with bounded data, expiry and writer identity checks |
+| `operational_notices.py` | status notices from ship-local tools, with bounded data, expiry and writer identity checks |
 | `presentation.py` | published operational text, independent service liveness, stale age and bounded fallback to current facts; never lifecycle, receipt or usage evidence |
 | `procstat.py` | the states `/proc` gives a process that has exited, each read as ended |
 | `program_holds.py` | timed program holds, which keep a seat's automatic moves on its current program until a set time: their runtime records and their lines |

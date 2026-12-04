@@ -1,9 +1,10 @@
-"""Exercise file notification and pressure reporting without opening kernel watches."""
+"""Exercise file notification reporting without opening kernel watches."""
 
 from argparse import Namespace
 from contextlib import closing
 import ctypes
 import errno
+from io import StringIO
 import json
 import os
 import sqlite3
@@ -13,7 +14,7 @@ from unittest.mock import Mock
 import pytest
 
 from quarterdeck import cli, file_watch, follow, inotify_pressure, post, post_index, post_lookup
-from quarterdeck import presentation, service_wait, servicectl, status_snapshot, watch
+from quarterdeck import operational_notices, presentation, service_wait, servicectl, ship as shipmod, status_snapshot, watch
 
 
 @pytest.fixture
@@ -113,7 +114,7 @@ def test_partial_registration_keeps_other_watches_keeps_tick_and_clears_after_wa
     waiter.close()
 
 
-@pytest.mark.parametrize('broken', ['select', 'read', 'descriptor range', 'malformed', 'overflow', 'busy drain'])
+@pytest.mark.parametrize('broken', ['select', 'read', 'descriptor range', 'malformed'])
 def test_select_read_and_event_failures_preserve_a_tick_and_recover(standby, broken):
     state = standby
     waiter = service_wait.Arrivals(state.runtime)
@@ -126,10 +127,9 @@ def test_select_read_and_event_failures_preserve_a_tick_and_recover(standby, bro
     elif broken == 'read':
         state.receive.side_effect = OSError(errno.EIO, 'private diagnostic')
     else:
-        event = service_wait.EVENT.pack(-1, service_wait.OVERFLOW if broken == 'overflow' else 0, 0, 0)
         state.receive.side_effect = None
-        state.receive.return_value = b'bad' if broken == 'malformed' else event
-    assert waiter.wait(1) is (broken in ('overflow', 'busy drain'))
+        state.receive.return_value = b'bad'
+    assert not waiter.wait(1)
     assert not waiter.watched and waiter.fd is None
     assert len(waiter.status()) == 1 and 'private diagnostic' not in str(waiter.status())
     assert state.receive.call_count <= 64
@@ -145,6 +145,32 @@ def test_select_read_and_event_failures_preserve_a_tick_and_recover(standby, bro
     waiter.close()
 
 
+@pytest.mark.parametrize('overflow', [True, False])
+def test_queue_overflow_and_drain_bound_keep_all_registrations(standby, overflow):
+    state = standby
+    waiter = service_wait.Arrivals(state.runtime)
+    waiter.refresh([])
+    registered = waiter.watched.copy()
+    state.rest.return_value = ([9000], [], [])
+    if overflow:
+        event = service_wait.EVENT.pack(-1, service_wait.OVERFLOW, 0, 0)
+        state.receive.side_effect = [event, BlockingIOError]
+    else:
+        state.receive.side_effect = None
+        state.receive.return_value = service_wait.EVENT.pack(101, 0, 0, 0)
+    assert waiter.wait(1)
+    assert state.receive.call_count == (2 if overflow else 64)
+    assert waiter.fd == 9000 and waiter.watched == registered and waiter.status() == ()
+    waiter.refresh([])
+    assert state.clock[0] == 100
+    assert state.library.inotify_init1.call_count == 1
+    assert state.library.inotify_add_watch.call_count == 3
+    state.library.inotify_rm_watch.assert_not_called()
+    state.rest.return_value = ([], [], [])
+    assert not waiter.wait(1) and waiter.status() == ()
+    waiter.close()
+
+
 @pytest.mark.parametrize('mask', [0x8000, 0x0400, 0x0800])
 def test_lost_watch_rearms_even_with_same_directory_identity(standby, mask):
     state = standby
@@ -155,13 +181,37 @@ def test_lost_watch_rearms_even_with_same_directory_identity(standby, mask):
     assert waiter.wait(1)
     assert waiter.status() == (('post store', file_watch.reason('removed')),)
     waiter.refresh([])
-    assert state.library.inotify_add_watch.call_count == 3
-    state.clock[0] += service_wait.RETRY_SECONDS
-    waiter.refresh([])
     assert state.library.inotify_add_watch.call_count == 4 and waiter.status()
+    assert state.clock[0] == 100 and state.library.inotify_init1.call_count == 1
     state.rest.return_value = ([], [], [])
     waiter.wait(1)
     assert waiter.status() == ()
+    waiter.close()
+
+
+def test_removed_watch_backoff_begins_only_if_next_registration_fails(standby):
+    state = standby
+    add = state.library.inotify_add_watch
+    waiter = service_wait.Arrivals(state.runtime)
+    waiter.refresh([])
+    state.receive.side_effect = [service_wait.EVENT.pack(101, 0x8000, 0, 0), BlockingIOError]
+    state.rest.return_value = ([9000], [], [])
+    assert waiter.wait(1)
+    state.clock[0] += 1
+    add.side_effect = refuse(errno.ENOSPC)
+    waiter.refresh([])
+    assert add.call_count == 4
+    assert waiter.status() == (('post store', file_watch.reason('registration', errno.ENOSPC)),)
+
+    state.clock[0] += service_wait.RETRY_SECONDS - 1
+    waiter.refresh([])
+    assert add.call_count == 4
+    add.side_effect = [103]
+    state.clock[0] += 1
+    waiter.refresh([])
+    assert add.call_count == 5
+    state.rest.return_value = ([], [], [])
+    assert not waiter.wait(1) and waiter.status() == ()
     waiter.close()
 
 
@@ -207,21 +257,96 @@ def test_local_query_and_viewer_bound_attempts_and_report_only_their_own_recover
         viewer = follow.Arrivals(SimpleNamespace(runtime=state.runtime, forward={}), ())
         for _ in range(30):
             assert viewer.recipients() == set()
+            assert 'follow viewer file watch fallback' in viewer.notice
         assert refused.call_count == 2
         refused.side_effect = None
         refused.return_value = 9000 if stage == 'instance' else 101
         state.clock[0] += post_index.WATCH_RETRY_SECONDS
         assert index.replies('generated') == []
         assert viewer.recipients() == set()
-        assert viewer.recipients() == set()
+        assert viewer.notice is None
         viewer.close()
     messages = capsys.readouterr().err.splitlines()
-    assert ['post query file watch fallback' in messages[0],
-            'follow viewer file watch fallback' in messages[1],
-            messages[2].endswith('post query file watch restored'),
-            messages[3].endswith('follow viewer file watch restored')] == [True] * 4
-    assert all('service' not in message for message in messages)
+    assert len(messages) == 2
+    assert 'post query file watch fallback' in messages[0]
+    assert messages[1].endswith('post query file watch restored')
     assert refused.call_count == 4
+
+
+def test_private_directory_replacement_shows_fallback_without_early_reopen(standby, capsys, monkeypatch):
+    store = post.Store(standby.runtime)
+    monkeypatch.setattr(post, 'POST_TIMESTAMP_TICK_NS', 0)
+    viewer = follow.Arrivals(SimpleNamespace(runtime=standby.runtime, forward={}), {'demo'})
+    try:
+        with post_index.MessageIndex(store) as index:
+            assert index.replies('generated') == []
+            assert viewer.notice is None
+            store.dir.rename(store.dir.with_name('old-store'))
+            message = store.new('order', 'author', 'demo', 'Generated replacement arrival')
+            standby.clock[0] += 1
+
+            assert index.get(message.id) == message
+            assert viewer.recipients() == {'demo'}
+            reason = file_watch.reason('replaced')
+            assert reason in capsys.readouterr().err
+            assert reason in viewer.notice
+            assert standby.library.inotify_init1.call_count == 2
+
+            standby.clock[0] += post_index.WATCH_RETRY_SECONDS - 1
+            assert index.get(message.id) == message
+            assert viewer.recipients() == set()
+            assert 'post query file watch restored' in capsys.readouterr().err
+            assert viewer.notice is None
+            assert standby.library.inotify_init1.call_count == 4
+    finally:
+        viewer.close()
+
+
+@pytest.mark.parametrize('first_frame_falls_back', [True, False])
+def test_viewer_redraw_shows_current_fallback_and_clears_it(standby, monkeypatch, first_frame_falls_back):
+    state = standby
+    problem = refuse(errno.EMFILE)
+    if first_frame_falls_back:
+        state.library.inotify_init1.side_effect = problem
+    ship = SimpleNamespace(runtime=state.runtime, forward={}, seats={}, name='synthetic')
+    viewer = follow.Viewer(ship, None, [SimpleNamespace(name='crew', title='Crew')], None)
+    terminal = StringIO()
+    terminal.fileno = lambda: 9
+    painted = []
+    paint = follow.follow_view.TerminalFrames.paint
+
+    def capture(frames, size, rows):
+        painted.append((size, rows))
+        paint(frames, size, rows)
+
+    def wait(descriptors, writers, errors, delay):
+        state.clock[0] += post_index.WATCH_RETRY_SECONDS
+        if not first_frame_falls_back and len(painted) == 1:
+            state.receive.side_effect = [OSError(errno.EIO, 'generated watch failure'), BlockingIOError]
+            state.library.inotify_init1.side_effect = problem
+        else:
+            state.library.inotify_init1.side_effect = None
+        count = 2 if first_frame_falls_back else 3
+        return ([8000] if len(painted) == count else []), [], []
+
+    read = os.read
+    monkeypatch.setattr(os, 'read', lambda fd, size: b'q' if fd == 8000 else read(fd, size))
+    monkeypatch.setattr(os, 'get_terminal_size', lambda _: os.terminal_size((80, 10)))
+    monkeypatch.setattr(follow.select, 'select', wait)
+    monkeypatch.setattr(follow, 'Records', lambda *_: SimpleNamespace(current=({}, 0.0), close=lambda: None))
+    monkeypatch.setattr(follow, 'Liveness', lambda *_: SimpleNamespace(current=follow.Presence(follow.RUNNING),
+                                                                       close=lambda: None))
+    monkeypatch.setattr(follow.follow_view.TerminalFrames, 'paint', capture)
+
+    viewer.run(8000, terminal, None, clock=lambda: state.clock[0])
+
+    index = 0 if first_frame_falls_back else 1
+    assert all('follow viewer file watch fallback' not in row for _, rows in painted[:index] for row in rows)
+    assert 'follow viewer file watch fallback' in painted[index][1][0]
+    assert all('follow viewer file watch fallback' not in row for row in painted[-1][1])
+    assert all(len(rows) <= size[1] for size, rows in painted)
+    recovered = terminal.getvalue().rsplit('follow viewer file watch fallback', 1)[1]
+    assert '\033[1;1H\033[2K' in recovered
 
 
 def test_persistent_index_failure_stays_until_certified_and_keeps_canonical_fallback(standby, monkeypatch):
@@ -298,43 +423,116 @@ def test_missing_and_invalid_status_do_not_invent_or_carry_fallback(tmp_path, mo
     assert file_watch.readings(ship) == []
 
 
-@pytest.mark.parametrize('failed', ['replace', 'remove'])
-def test_failed_publication_retries_even_when_the_previous_issue_returns(tmp_path, monkeypatch, failed):
-    clock = [10.0]
+@pytest.fixture
+def status_ship(tmp_path, monkeypatch):
+    (tmp_path / 'ship.toml').write_text('[ship]\nname="synthetic"\ncode="checkout"\n')
+    ship = shipmod.load(tmp_path)
+    ship.runtime.mkdir(exist_ok=True)
+    monkeypatch.setattr(servicectl, 'read_heartbeat', lambda runtime: (os.getpid(), 0))
+    monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
+    monkeypatch.setattr(servicectl, 'read_pass', lambda runtime, **kw: (os.getpid(), 0, 'rest'))
+    monkeypatch.setattr(watch, 'accounting_reading', lambda runtime, state: None)
+    monkeypatch.setattr(cli, 'load_ship', lambda args: ship)
+    monkeypatch.setattr(cli.Tmux, 'for_ship', lambda ship: SimpleNamespace())
+    monkeypatch.setattr(inotify_pressure, 'read_limit', lambda: None)
+    return ship
+
+
+def status_text(*, line=True):
+    result = cli.cmd_status(Namespace(line=line, json=False))
+    return result.render(result.data)
+
+
+def test_failed_replacement_keeps_last_sustained_evidence_and_retries_next_tick(status_ship, monkeypatch):
+    ship = status_ship
+    clock = [100.0]
     monkeypatch.setattr('time.monotonic', lambda: clock[0])
-    monkeypatch.setattr(servicectl, 'process_start', lambda pid: '700')
-    publisher = file_watch.Publication(tmp_path, file_watch.SERVICE)
-    a = (('requests', file_watch.reason('registration', errno.ENOSPC)),)
-    b = (('post store', file_watch.reason('registration', errno.EACCES)),)
+    publisher = file_watch.Publication(ship.runtime, file_watch.SERVICE)
+    a = ('requests', file_watch.reason('registration', errno.ENOSPC))
+    b = ('post store', file_watch.reason('registration', errno.EACCES))
     replace = Mock(wraps=file_watch.post_dir.replace_bytes)
     monkeypatch.setattr(file_watch.post_dir, 'replace_bytes', replace)
-    publisher.update(a)
-    publisher.update(a)
-    assert publisher.path.is_file() and replace.call_count == 1
+    publisher.update((a,))
+    clock[0] += file_watch.SUSTAINED_SECONDS
+    publisher.update((a,))
+    prior = publisher.path.read_bytes()
+    assert replace.call_count == 1
+    assert 'requests file watch fallback' in status_text()
 
-    if failed == 'replace':
-        with monkeypatch.context() as failure:
-            failure.setattr(replace, 'side_effect', OSError(errno.ENOSPC, 'transient replacement'))
-            publisher.update(b)
-    else:
-        original_unlink = type(publisher.path).unlink
-        def fail_once(path, **kwargs):
-            monkeypatch.setattr(type(path), 'unlink', original_unlink)
+    with monkeypatch.context() as failure:
+        failure.setattr(replace, 'side_effect', OSError(errno.ENOSPC, 'transient replacement'))
+        publisher.update((a, b))
+    assert publisher.path.read_bytes() == prior
+    assert 'requests file watch fallback' in status_text()
+    assert file_watch.WRITE_FAILURE in status_text()
+    assert any(file_watch.WRITE_FAILURE in row for row in status_text(line=False))
+
+    clock[0] += ship.tick
+    publisher.update((a, b))
+    assert {issue['scope']: issue['sustained'] for issue in file_watch.readings(ship)} == {
+        'requests': True, 'post store': False}
+    assert file_watch.WRITE_FAILURE not in status_text()
+    assert replace.call_count == 3
+    publisher.update((a, b))
+    assert replace.call_count == 3
+    clock[0] += file_watch.SUSTAINED_SECONDS
+    assert 'post store file watch fallback' in status_text()
+
+
+def test_failed_removal_is_retried_on_next_tick_after_fallback_ends(status_ship, monkeypatch):
+    ship = status_ship
+    clock = [100.0]
+    monkeypatch.setattr('time.monotonic', lambda: clock[0])
+    publisher = file_watch.Publication(ship.runtime, file_watch.SERVICE)
+    publisher.update((('requests', file_watch.reason('removed')),))
+    clock[0] += file_watch.SUSTAINED_SECONDS
+    prior = publisher.path.read_bytes()
+    unlink = type(publisher.path).unlink
+    def unavailable(path, **kwargs):
+        if path == publisher.path:
             raise PermissionError('transient removal')
-        monkeypatch.setattr(type(publisher.path), 'unlink', fail_once)
+        unlink(path, **kwargs)
+    with monkeypatch.context() as failure:
+        failure.setattr(type(publisher.path), 'unlink', unavailable)
         publisher.update(())
-    assert not publisher.path.exists()
-    publisher.update(a)
-    assert not publisher.path.exists()
+    assert publisher.path.read_bytes() == prior
+    assert file_watch.WRITE_FAILURE in status_text()
 
-    clock[0] = publisher.retry_at
-    publisher.update(a)
-    assert json.loads(publisher.path.read_text())['issues']['requests'][0] == a[0][1]
-    calls = replace.call_count
-    publisher.update(a)
-    assert replace.call_count == calls
+    clock[0] += ship.tick
     publisher.update(())
     assert not publisher.path.exists()
+    assert not operational_notices.readings(ship.runtime)
+    assert 'file watch fallback' not in status_text()
+    assert file_watch.WRITE_FAILURE not in status_text()
+
+
+@pytest.mark.parametrize('all_registrations_fail', [True, False])
+def test_sustained_instance_failure_becomes_sustained_registration_failure(
+        status_ship, standby, all_registrations_fail):
+    state = standby
+    init, add = state.library.inotify_init1, state.library.inotify_add_watch
+    init.side_effect = refuse(errno.EMFILE)
+    waiter = service_wait.Arrivals(state.runtime)
+    publisher = file_watch.Publication(state.runtime, file_watch.SERVICE)
+    waiter.refresh([])
+    publisher.update(waiter.status())
+    state.clock[0] += service_wait.RETRY_SECONDS
+    assert 'arrivals file watch fallback (inotify instance unavailable (EMFILE))' in status_text()
+
+    init.side_effect = None
+    ctypes.set_errno(errno.ENOSPC)
+    add.side_effect = [-1, -1, -1] if all_registrations_fail else [-1, 101, 102]
+    waiter.refresh([])
+    waiter.wait(0.25)
+    publisher.update(waiter.status())
+    line = status_text()
+    assert ('requests polling' if all_registrations_fail else 'requests file watch fallback') in line
+    table = status_text(line=False)
+    assert ('requests file watch fallback (watch registration failed (ENOSPC)), '
+            'request arrivals rely on the ship tick') in table
+    assert all('inotify instance unavailable' not in row for row in table)
+    assert 'inotify instance unavailable' not in status_text()
+    waiter.close()
 
 
 def test_query_notice_allows_reuse_of_a_current_certified_inventory(standby, capsys, monkeypatch):
@@ -349,7 +547,7 @@ def test_query_notice_allows_reuse_of_a_current_certified_inventory(standby, cap
     assert 'reusing a current certified inventory when possible' in capsys.readouterr().err
 
 
-def test_unknown_limit_and_counts_and_two_independent_thresholds(tmp_path):
+def test_limit_scalar_reads_one_bounded_value_without_following_links(tmp_path, monkeypatch):
     limit = tmp_path / 'limit'
     assert inotify_pressure.read_limit(limit) is None
     for contents in (b'128\n', b'512\n', b'0\n'):
@@ -362,25 +560,12 @@ def test_unknown_limit_and_counts_and_two_independent_thresholds(tmp_path):
     link.symlink_to(limit)
     assert inotify_pressure.read_limit(link) is None
 
-    observe = inotify_pressure.observe
-    assert observe(128, 112).alert() is None
-    low = observe(128, 113)
-    assert low.alert() == 'inotify instances: 15 free'
-    assert observe(128, 105, low).alert() == 'inotify instances: 23 free'
-    assert observe(128, 104, low).alert() is None
-    assert observe(512, 256).alert() is None
-    high = observe(512, 257)
-    assert high.alert() == 'inotify instances: 257 used'
-    assert observe(512, 249, high).alert() == 'inotify instances: 249 used'
-    assert observe(512, 248, high).alert() is None
-    both = observe(512, 497, high)
-    assert both.alert() == 'inotify instances: 15 free, 497 used'
-    unknown = observe(512, None, both)
-    assert unknown.alert() is None and unknown.free is None
-    assert observe(None, 498, both).alert() is None
-    assert observe(512, 492, unknown).alert() == 'inotify instances: 20 free, 492 used'
-    assert observe(1024, 492, both).alert() == 'inotify instances: 492 used'
-    assert observe(128, 492, both).alert() == 'inotify instances: 0 free, 492 used'
+    limit.write_bytes(b'128\n')
+    read = Mock(wraps=os.read)
+    monkeypatch.setattr(os, 'read', read)
+    assert inotify_pressure.read_limit(limit) == 128
+    read.assert_called_once()
+    assert read.call_args.args[1] == inotify_pressure.LIMIT_BYTES
 
 
 def test_status_applies_current_evidence_to_private_warm_and_cold_readings(tmp_path, monkeypatch):
@@ -388,12 +573,12 @@ def test_status_applies_current_evidence_to_private_warm_and_cold_readings(tmp_p
     reading = dict(service='ok', seats=[], open_orders=[], usage=[])
     issue = dict(scope='requests', cause=file_watch.reason('registration', errno.ENOSPC), sustained=True)
     diagnostics = Mock(return_value=[issue])
-    pressure_read = Mock(return_value=inotify_pressure.observe(512))
+    limit_read = Mock(return_value=512)
     monkeypatch.setattr(cli, 'load_ship', lambda args: ship)
     monkeypatch.setattr(cli.Tmux, 'for_ship', lambda ship: object())
     monkeypatch.setattr(cli, '_remaining_answers', lambda ship: {})
     monkeypatch.setattr(file_watch, 'readings', diagnostics)
-    monkeypatch.setattr(inotify_pressure, 'reading', pressure_read)
+    monkeypatch.setattr(inotify_pressure, 'read_limit', limit_read)
     monkeypatch.setattr(presentation, 'fleet_reading', lambda ship: {})
     monkeypatch.setattr(watch, 'status_reading', lambda *a: reading)
     monkeypatch.setattr(watch, 'facts', lambda *a: SimpleNamespace(line=lambda: 'service ok · qd status'))
@@ -404,15 +589,20 @@ def test_status_applies_current_evidence_to_private_warm_and_cold_readings(tmp_p
 
     text = cli.cmd_status(Namespace(line=True, json=False))
     assert 'requests file watch fallback' in text.render(text.data)
-    pressure_read.assert_not_called()
+    limit_read.assert_not_called()
     for as_json in (True, False):
         reading_result = cli.cmd_status(Namespace(line=False, json=as_json))
-        assert reading_result.data['inotify_instances'] == dict(limit=512, used=None, free=None, warning=None)
+        assert reading_result.data['inotify_instances'] == dict(limit=512)
         assert reading_result.data['file_watches'] == [issue]
         if not as_json:
             rendered = reading_result.render(reading_result.data)
-            assert 'inotify instances: account count unknown (limit 512)' in rendered
+            assert 'inotify instance limit: 512' in rendered
             assert any('request arrivals rely on the ship tick' in line for line in rendered)
-    assert pressure_read.call_count == 2
+    assert limit_read.call_count == 2
     assert not {'file_watches', 'inotify_instances'} & reading.keys()
     assert not {'file_watches', 'inotify_instances'} & status_snapshot.PUBLIC_TOP
+
+    limit_read.return_value = None
+    unknown = cli.cmd_status(Namespace(line=False, json=False))
+    assert 'inotify_instances' not in unknown.data
+    assert all('inotify instance limit' not in row for row in unknown.render(unknown.data))

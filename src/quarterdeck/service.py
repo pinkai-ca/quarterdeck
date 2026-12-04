@@ -258,8 +258,6 @@ class Service:
                         arrivals.refresh(self.ship.seats, extra=(follow_windows.directory,))
                     else:
                         arrivals.refresh(self.ship.seats)
-                    if watch_status is not None:
-                        arrival_status.update(watch_status())
                     self.loop_stamp('rest')
                     with self.timings().measure('sleep'):
                         arrivals.wait(self.ship.tick)  # arrival or one tick; no full status work in this rest

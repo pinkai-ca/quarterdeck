@@ -201,7 +201,7 @@ def run_viewer(monkeypatch, readings, keys):
     readings, keys = iter(readings), iter(keys)
     watch = SimpleNamespace(current=Presence(RUNNING), close=lambda: None)
     viewer = SimpleNamespace(ship=None, specs={}, room=SimpleNamespace(activity={}), checker=None,
-                             paint=lambda *_: ('terminal',), held=None, holds=0, unconfirmed=0.0, held_since=None,
+                             paint=lambda *_, notice: ('terminal',), held=None, holds=0, unconfirmed=0.0, held_since=None,
                              ended=None, presence=None)
     viewer.hold = lambda reason, at: follow.Viewer.hold(viewer, reason, at)
 
@@ -213,7 +213,7 @@ def run_viewer(monkeypatch, readings, keys):
         watch.current = next(readings, watch.current)
         return descriptors, [], []
 
-    monkeypatch.setattr(follow, 'Arrivals', lambda *_: SimpleNamespace(fd=None, recipients=lambda: [],
+    monkeypatch.setattr(follow, 'Arrivals', lambda *_: SimpleNamespace(fd=None, notice=None, recipients=lambda: [],
                                                                        close=lambda: None))
     monkeypatch.setattr(follow, 'Records', lambda *_: SimpleNamespace(current=({}, 0.0), close=lambda: None))
     monkeypatch.setattr(follow, 'Liveness', lambda *_: watch)
@@ -272,7 +272,7 @@ def test_a_view_held_past_the_budget_stays_open_publishes_nothing_and_recovers(d
                             interval=1.0, budget=60.0, cap=15.0, clock=clock)
     watch.close()
     readings, published, alive = [], [], []
-    viewer.paint = lambda now, size, seen: viewer._size(now, [40], 20, seen) or ('terminal',)
+    viewer.paint = lambda now, size, seen, *, notice: viewer._size(now, [40], 20, seen) or ('terminal',)
 
     def wait(descriptors, *_):
         clock.now += 0.5
@@ -285,7 +285,7 @@ def test_a_view_held_past_the_budget_stays_open_publishes_nothing_and_recovers(d
 
     next_check = [clock.now + 1.0]
     viewer.intent.updates.clear()
-    monkeypatch.setattr(follow, 'Arrivals', lambda *_: SimpleNamespace(fd=None, recipients=lambda: [],
+    monkeypatch.setattr(follow, 'Arrivals', lambda *_: SimpleNamespace(fd=None, notice=None, recipients=lambda: [],
                                                                        close=lambda: None))
     monkeypatch.setattr(follow, 'Records', lambda *_: SimpleNamespace(current=(observed, 1.0), close=lambda: None))
     monkeypatch.setattr(follow, 'Liveness', lambda *_: watch)

@@ -22,7 +22,6 @@ class Arrivals:
         self.runtime = runtime
         self.fd = None
         self.watched = {}  # held directory identity -> watch descriptor
-        self.armed_at = {}  # identity -> time of last registration
         self.targets = {}  # watched path -> (scope, identity)
         self.failed = {}  # path -> (scope, reason, retry deadline)
         self.rearmed = set()  # registrations awaiting a successful wait
@@ -33,7 +32,6 @@ class Arrivals:
     def _open(self, now):
         if now < self.retry_at:
             return
-        self.retry_at = now + RETRY_SECONDS
         try:
             self.library = ctypes.CDLL(None, use_errno=True)
             initialize = self.library.inotify_init1
@@ -52,6 +50,8 @@ class Arrivals:
             self.problem = file_watch.reason('unsupported')
         except OSError as error:
             self.problem = file_watch.reason('instance', error.errno)
+        if self.fd is None:
+            self.retry_at = now + RETRY_SECONDS
 
     def _add(self, path, scope, targets, watched, now):
         previous = self.failed.get(path)
@@ -70,7 +70,6 @@ class Arrivals:
                         self.fd, os.fsencode(f'/proc/self/fd/{directory}'), MASK)
                     if watch < 0:
                         raise OSError(ctypes.get_errno(), 'inotify add watch')
-                    self.armed_at[identity] = now
                 watched[identity] = watch
                 targets[path] = scope, identity
             finally:
@@ -100,7 +99,6 @@ class Arrivals:
             self._add(path, scope, targets, watched, now)
         descriptors = set(watched.values())
         for identity in self.watched.keys() - watched.keys():
-            del self.armed_at[identity]
             if self.watched[identity] not in descriptors:
                 self.library.inotify_rm_watch(self.fd, self.watched[identity])
         self.targets, self.watched = targets, watched
@@ -108,8 +106,9 @@ class Arrivals:
         self.rearmed.intersection_update(targets)
 
     def status(self):
-        if self.problem is not None:
-            return (('arrivals', self.problem),)  # every scope shares the failed instance
+        if self.problem is not None and (self.fd is None or not self.failed):
+            return (('arrivals', self.problem),)
+        # With an open instance, registration failures explain which paths still rely on the tick.
         return tuple(sorted({(scope, reason) for scope, reason, _ in self.failed.values()}))
 
     def _lose(self, watch):
@@ -122,9 +121,7 @@ class Arrivals:
             if identity in identities:
                 del self.targets[path]
                 self.rearmed.discard(path)
-                self.failed[path] = scope, file_watch.reason('removed'), self.armed_at[identity] + RETRY_SECONDS
-        for identity in identities:
-            del self.armed_at[identity]
+                self.failed[path] = scope, file_watch.reason('removed'), float('-inf')
         self.library.inotify_rm_watch(self.fd, watch)  # MOVE_SELF need not remove it in the kernel
 
     def _read_events(self):
@@ -139,14 +136,12 @@ class Arrivals:
             while offset < len(data):
                 watch, mask, _, size = EVENT.unpack_from(data, offset)
                 offset += EVENT.size + size
-                if mask & OVERFLOW:
-                    self._failed('overflow')
-                    return
                 if mask & REMOVED:
                     self._lose(watch)
             if offset != len(data):
                 raise OSError(errno.EIO, 'incomplete inotify read')
-        self._failed('drain')
+        # Any readable batch already wakes a pass over the canonical paths. Overflow and
+        # an unfinished drain leave the instance and its registrations available for the next wait.
 
     def _failed(self, stage, code=None):
         self.close()
@@ -182,6 +177,5 @@ class Arrivals:
             os.close(self.fd)
             self.fd = None
         self.watched.clear()
-        self.armed_at.clear()
         self.targets.clear()
         self.rearmed.clear()
