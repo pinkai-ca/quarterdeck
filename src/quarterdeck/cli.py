@@ -836,7 +836,11 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
         if (refused := tended_access.authority(ship, actor, verb, seat_of(ship, target))) is not None:
             raise ShipError(refused)
     if cancel is not None:
-        return request_queue.cancel(ship.runtime, target, None if cancel == '*' else cancel)
+        answer = request_queue.cancel(ship.runtime, target, None if cancel == '*' else cancel)
+        from . import delivery_hold  # the one explicit way to abandon a delivery hold before its deadline
+        if delivery_hold.cancel(ship.runtime, target) is not None:
+            answer += f'\n{target}: deliveries held for its fresh start resume now'
+        return answer
     seat = seat_of(ship, target)
     if release and os.environ.get('QD_SEAT') != seat.name:
         raise ShipError(f"--release is {seat.name}'s own word: only {seat.name} itself can release what it has "
@@ -1639,6 +1643,9 @@ def cmd_post(args: argparse.Namespace) -> str:
                       f'{delivery_note(ship, root.to)}')
     if found := post.already_posted(store, message):
         return not_posted_again(found)
+    if message.kind == 'order' and message.sender == message.to == seat_here and message.re:
+        from . import delivery_hold
+        delivery_hold.prove(ship, message)  # before the drop exists: what a qualifying handoff needs to hold deliveries
     post.write_drop(ship.runtime, message)  # law: can-post
     if message.kind == "ack":
         return posted(message, to, f"claims {post.short_of(message.re) if message.re else 'nothing'} for the ledger; an ack wakes nobody")

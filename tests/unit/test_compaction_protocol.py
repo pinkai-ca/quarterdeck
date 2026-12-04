@@ -1056,3 +1056,41 @@ def test_ready_compaction_waits_for_an_intentless_resting_move(world, phase):
     settle(w.seat, attempt)
     compaction.tick(w.seat)
     assert w.calls == ['down', 'fresh']
+
+
+def test_a_refused_arm_keeps_its_bounded_reason_against_the_exact_attestation(world, monkeypatch):
+    w = world
+    request = threshold(w)
+    hand = handoff(w, request)
+    w.source[0].call()
+    act = compaction.prepare_ready(w.seat, request.id, hand.id)
+    data = compaction.load(w.svc.runtime, w.seat.name)
+    assert data['reason'] == 'attestation report prepared; readiness control unconfirmed'
+    working = lambda _: w.seat.harness.state(w.source[0].path).turn_open
+    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', 'a draft', working=working(_)))
+    with pytest.raises(ShipError, match='readiness cannot arm with queue/composer/recovery uncertainty'):
+        compaction.arm(w.seat, **act)
+    data = compaction.load(w.svc.runtime, w.seat.name)
+    assert data['reason'] == 'readiness refused: composer not empty'
+    assert data['attestation']['revision'] == act['revision'] and data['attestation']['refused'] == data['reason']
+    assert data['ready'] is None, 'the refused attestation stays unarmed'
+    monkeypatch.setattr(w.seat.harness, 'screen', lambda _: Screen('synthetic', '', working=working(_)))
+    compaction.arm(w.seat, **act)
+    data = compaction.load(w.svc.runtime, w.seat.name)
+    assert data['ready'] == act['binding'] and 'refused' not in data['attestation']
+
+
+@pytest.mark.parametrize('found, reason', [
+    (dict(queue_error='task notification queue unresolved'), 'task notification queue unresolved'),
+    (dict(queued=('synthetic',)), 'input queued'), (dict(recovery=True), 'recovery held'),
+    (dict(screen=None), 'composer unreadable'), (dict(working=None), 'working state unknown'),
+    (dict(box='x'), 'composer not empty'), (dict(screen_queued=1), 'screen shows queued input'),
+    (dict(unknown='synthetic'), 'screen unknown'), (dict(interruption='synthetic'), 'screen interrupted'),
+    (dict(starting=True), 'program starting'), ({}, None)])
+def test_each_arm_uncertainty_has_its_fixed_words(found, reason):
+    state = SimpleNamespace(queue_error=found.get('queue_error'), queued=found.get('queued', ()))
+    screen = None if 'screen' in found else SimpleNamespace(
+        working=found.get('working', False), box=found.get('box', ''), queued=found.get('screen_queued', 0),
+        unknown=found.get('unknown'), interruption=found.get('interruption'), starting=found.get('starting', False))
+    assert compaction.arm_uncertainty(state, found.get('recovery', False), screen) == reason
+    assert reason is None or reason in compaction.ARM_UNCERTAINTIES

@@ -1406,6 +1406,11 @@ class Service:
                 reserved, transitioning = compaction.withheld(self.runtime, seat.name)
                 if transitioning or message.id in reserved:
                     return f"{seat.name}: compaction handoff/transition reserved; held for successor"
+                from . import delivery_hold  # read under the same admission that armed it: no attempt is opened
+                if message.id in delivery_hold.handoffs(self.runtime, seat.name):
+                    return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
+                if delivery_hold.holds(self.runtime, self.store, seat.name, message, now=post.now()):
+                    return f'{message.short} to {seat.name} · {delivery_hold.HELD_DETAIL}'
                 if not pr_screen.admits(self.runtime, seat.name, message.id):  # a hold set since the first look
                     return f'{message.short} to {seat.name} · waits: {pr_screen.SCREENING}'
                 if held := hand_door.held(seat, self.store, getattr(self, 'attempts', None), message):  # read again under admission
@@ -1892,12 +1897,19 @@ class Service:
                 reserved, transitioning = compaction.withheld(self.runtime, seat.name)
                 if transitioning or message.id in reserved:
                     return f"{message.short}: held for the compaction successor"
+                from . import delivery_hold
+                if message.id in delivery_hold.handoffs(self.runtime, seat.name):
+                    return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
                 from . import refusal
                 if message.id in refusal.excluded(self.runtime, seat.name):
                     return (f"{message.short}: {seat.name}'s provider refused its conversation at this message; "
                             f"it is not typed again (law: one-door); send a reworded message instead")
                 if seat.session.human:  # the Office is reached by its watch alone: the message is offered to it again
-                    self.attempts.close(self.attempts.open(message, seat.name, None, None, None), "resend", "re-offered to the watch")
+                    with post.admission(self.runtime, seat.name):  # the hold's own admission decides
+                        if delivery_hold.holds(self.runtime, self.store, seat.name, message, now=post.now()):
+                            return f'{message.short} to {seat.name} · {delivery_hold.HELD_DETAIL}'
+                        self.attempts.close(self.attempts.open(message, seat.name, None, None, None), "resend",
+                                            "re-offered to the watch")
                     return f"{message.short} re-offered to {seat.name}'s watch; " + ("it prints it now" if post.watch_armed(self.runtime, seat.name) else "no watch is armed yet")
                 if not seat.is_up:
                     return f"{message.short}: {seat.name} is down; it is delivered at qd up"

@@ -166,6 +166,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(write_other, 'write-bound alerts', singular='write-bound alert'),
         _named(facts.leftover_seats, 'seats left over', singular='seat left over'),
         _named(getattr(facts, 'refreshes', ()), 'seats refreshing', singular='seat refreshing'),
+        _named(getattr(facts, 'delivery_holds', ()), 'delivery holds', singular='delivery hold'),
         _named(other_relaunches, 'relaunch holds', singular='relaunch hold'),
         _named(facts.output_limits, 'at output limit'),
         _named((facts.startup_delivery,) if facts.startup_delivery else (), 'startup holds', singular='startup hold'),

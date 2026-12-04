@@ -97,7 +97,7 @@ def inputs(ship):
     paths += [runtime / name for name in (
         'post', 'post/store', 'post/attempts', 'post/pending', 'post/imports',
         'post/forwarded', 'post/outbound', 'post/drop', 'post/group-holds',
-        'post/structure-waits', *RUNTIME_SOURCES, *runtime_hints(),
+        'post/structure-waits', 'post/delivery-hold', *RUNTIME_SOURCES, *runtime_hints(),
     )]
     if getattr(ship, "release_sources", ()):
         paths.extend(runtime / "program-releases" / source / "state.json" for source in ship.release_sources)

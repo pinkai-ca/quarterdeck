@@ -186,11 +186,17 @@ def admitting(runtime, message):
         data.update(reserved=message.id, handoff_digest=digest(message.to_json()))
         data['intents'].append(message.to_json())
         save(runtime, message.to, data)  # before its immutable name is reader-visible
-    elif message.kind != 'ack' and (data.get('ready') or data.get('attestation')):
+    elif (message.kind != 'ack' and (data.get('ready') or data.get('attestation'))
+          and not _for_successor(runtime, message)):
         release(data, 'new incoming work; prepare a new handoff and renew readiness')
         save(runtime, message.to, data)
     elif manual is not None:
         save(runtime, message.to, data)
+
+
+def _for_successor(runtime, message):
+    from . import delivery_hold
+    return delivery_hold.holds(runtime, post.Store(runtime), message.to, message, now=post.now())
 
 
 def protect_closure(runtime, message):
@@ -336,7 +342,10 @@ def incoming(runtime, name, request):
     data = load(runtime, name)
     if data and data.get('reserved'):
         excluded.add(data['reserved'])
-    ids = [m.id for m in post.Store(runtime).for_seat(name) if m.kind != 'ack' and m.id not in excluded]
+    store = post.Store(runtime)
+    from . import delivery_hold  # held for the successor, a post neither reached nor can reach this launch
+    excluded |= delivery_hold.for_successor(runtime, store, name)
+    ids = [m.id for m in store.for_seat(name) if m.kind != 'ack' and m.id not in excluded]
     return hashlib.sha256(json.dumps(ids).encode()).hexdigest()
 
 
@@ -547,6 +556,24 @@ def prepare_ready(seat, request_ref, handoff_ref):
         return dict(revision=intent['revision'], report=report.id, binding=bound)
 
 
+ARM_UNCERTAINTIES = ('task notification queue unresolved', 'input queued', 'recovery held', 'composer unreadable',
+                     'working state unknown', 'composer not empty', 'screen shows queued input', 'screen unknown',
+                     'screen interrupted', 'program starting')
+
+
+def arm_uncertainty(state, recovery_held, screen):
+    """The first reason readiness cannot arm, in fixed words (ARM_UNCERTAINTIES), or None."""
+    if state.queue_error:
+        return ARM_UNCERTAINTIES[0]
+    for reason, found in zip(ARM_UNCERTAINTIES[1:], (
+            lambda: state.queued, lambda: recovery_held, lambda: screen is None, lambda: screen.working is None,
+            lambda: screen.box != '', lambda: screen.queued, lambda: screen.unknown, lambda: screen.interruption,
+            lambda: screen.starting)):
+        if found():
+            return reason
+    return None
+
+
 def arm(seat, revision, report, binding):
     report_ref, bound = report, binding
     runtime = seat.ship.runtime
@@ -568,10 +595,12 @@ def arm(seat, revision, report, binding):
         from .door import Door
         state, screen = reading.state, Door(seat).screen()
         # The tool state is not asked here: the gate reads it once, after the turn has ended.
-        if (state.queue_error or state.queued
-                or recovery.held(seat) or screen is None or screen.working is None or screen.box != '' or screen.queued
-                or screen.unknown or screen.interruption or screen.starting):
+        if (uncertain := arm_uncertainty(state, recovery.held(seat), screen)) is not None:
+            # Kept against this exact attestation, which stays unarmed, in place of the provisional reason.
+            intent['refused'] = data['reason'] = f'readiness refused: {uncertain}'
+            save(runtime, seat.name, data)
             raise ShipError('readiness cannot arm with queue/composer/recovery uncertainty')
+        intent.pop('refused', None)
         data['ready'] = bound
         data['reason'] = 'manual-only readiness' if seat.session.human else 'ready; waiting for exact turn completion'
         save(runtime, seat.name, data)

@@ -446,10 +446,11 @@ class Store:
             for name in sorted(names):
                 left = None if deadline is None else max(0.0, deadline - time.monotonic())
                 held.enter_context(admission(runtime, name, wait=left))
-            from . import compaction
+            from . import compaction, delivery_hold
             try:
                 compaction.protect_closure(runtime, viewed)
                 compaction.admitting(runtime, viewed)
+                delivery_hold.admitting(runtime, self, viewed)
             except ShipError as error:
                 # Only this fixed producer reason is safe to show in a hold.
                 if error.args == (DROP_ADMISSION_REASON,):
@@ -2355,6 +2356,11 @@ class Attempts:
             from .handoff_refresh import held_back
             runtime = store.dir.parent.parent
             waiting = [m for m in waiting if not marked_handoff(runtime, m) and not held_back(runtime, store, m)]
+            from . import delivery_hold  # a seat's handoff to its fresh start: the successor carries what it holds
+            armed = delivery_hold.handoffs(runtime, seat)
+            waiting = [m for m in waiting if m.id not in armed]
+            if any(delivery_hold.ordinary(m) for m in waiting) and delivery_hold.held(runtime, store, seat):
+                waiting = [m for m in waiting if not delivery_hold.ordinary(m)]
         # Settlement can affect only informational ship reports still eligible
         # for delivery. Accepted history must not trigger another notice scan.
         if not any(m.sender == SHIP and m.kind == 'report' for m in waiting):

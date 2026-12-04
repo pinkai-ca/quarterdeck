@@ -2716,14 +2716,16 @@ class Seat:
         from .recovery import require_clear
         require_clear(self)
         self._admit_transition()
-        if moved := self._relaunch_off_wall(resume=False):
-            return moved
-        from . import program_holds, relaunch_intent
-        if reason := program_holds.policy(self).blocked(self.name, self.spec.harness):
-            raise program_holds.Blocked(reason)
-        observation = self._observe_selection()
-        relaunch_intent.record_destination(self, False)
-        return self._relaunch_down() + "\n" + self._up(resume=False, observation=observation)
+        from . import delivery_hold
+        with delivery_hold.taken_into(self.ship.runtime, self.name):  # no gap: the same admission takes the hold
+            if moved := self._relaunch_off_wall(resume=False):
+                return moved
+            from . import program_holds, relaunch_intent
+            if reason := program_holds.policy(self).blocked(self.name, self.spec.harness):
+                raise program_holds.Blocked(reason)
+            observation = self._observe_selection()
+            relaunch_intent.record_destination(self, False)
+            return self._relaunch_down() + "\n" + self._up(resume=False, observation=observation)
 
     @_transitional
     def _fresh_on_pool(self, pool: str) -> str:
@@ -2736,17 +2738,19 @@ class Seat:
         if reason := program_holds.policy(self).blocked(self.name, selected.harness):
             raise program_holds.Blocked(reason)
         self._admit_transition()
-        observation = self._observe_selection(selected, self.ship.pool(pool))
-        relaunch_intent.record_destination(self, False, pool=pool, harness=selected.harness)
-        self.record()
-        if self.launched() is None:
-            self._reseed_for_launch()
-        stopped = self._relaunch_down()
-        self.move_to(pool)
-        self.spec = selected
-        if selected.harness != self.harness.name:
-            self.harness = self._adapter_for(selected)
-        proof = stopped + '\n' + self._up(resume=False, observation=observation)
+        from . import delivery_hold
+        with delivery_hold.taken_into(self.ship.runtime, self.name):  # no gap: the same admission takes the hold
+            observation = self._observe_selection(selected, self.ship.pool(pool))
+            relaunch_intent.record_destination(self, False, pool=pool, harness=selected.harness)
+            self.record()
+            if self.launched() is None:
+                self._reseed_for_launch()
+            stopped = self._relaunch_down()
+            self.move_to(pool)
+            self.spec = selected
+            if selected.harness != self.harness.name:
+                self.harness = self._adapter_for(selected)
+            proof = stopped + '\n' + self._up(resume=False, observation=observation)
         return f'{proof} · {resume_target.NEW_CONVERSATION}'
 
     def _walled_now(self) -> bool:
