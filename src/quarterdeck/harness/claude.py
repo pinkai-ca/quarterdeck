@@ -556,6 +556,33 @@ def _compaction_remote_input(row) -> bool:
     return False
 
 
+def _remote_input_event(row, session: str) -> str | None:
+    """For the quiet time alone: the event id of the measured 2.1.331 plain row that reports the person's input from
+    Remote Control (_compaction_remote_input's plain form, in the record's own session), or None."""
+    if (isinstance(row, dict) and row.keys() == {'type', 'v', 'sessionId', 'records'}
+            and row.get('sessionId') == session and _compaction_remote_input(row)):
+        return row['records'][0]['event_id']
+    return None
+
+
+def _remote_input_enqueue(row, session: str) -> datetime | None:
+    """The time of the queued input written on the row right after that event, as measured on 2.1.331: an enqueue of
+    the same session, with its text and its time. Anything else is None, and the event stays unknown."""
+    if (isinstance(row, dict) and row.keys() == {'type', 'operation', 'sessionId', 'timestamp', 'content'}
+            and row['type'] == 'queue-operation' and row['operation'] == 'enqueue'
+            and row['sessionId'] == session and isinstance(row['content'], str)):
+        return when(row['timestamp'])
+    return None
+
+
+def _remote_input_restated(row, counted: set[str]) -> bool:
+    """A compaction snapshot in _compaction_remote_input's measured form whose every Remote Control input restates
+    one the quiet reader has already counted at its time in this record: no new input."""
+    return ('snapshot' in row and _compaction_remote_input(row)
+            and all(item['event_id'] in counted for item in row['records']
+                    if _data_flow_event(item, ('RemoteControlInput',))))
+
+
 HISTORY_SUPPRESSION = 'history-suppression'
 
 
@@ -1035,6 +1062,10 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
     A queued input counts both when it was typed and when it was taken in, so the later time wins:
     an unrecognized row can only make the person seem more recent, never quieter. An enqueue without
     a content key records activity at its own time, but cannot identify excluded text or a receipt.
+    The person's input from Remote Control, in its measured 2.1.331 form, counts at the time of the queued
+    row written right after it; a compaction snapshot that restates only inputs counted so is no new input.
+    Any other form of such a row, or one whose queued row is not (yet) written right after it, leaves the time
+    unknown, in the words it had before.
     """
     class Evidence:
         def __init__(self):
@@ -1049,9 +1080,12 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
     if evidence.problems:
         raise ValueError('record has unreadable rows')
     found = []
-    startup = _RemoteControlStartup(Path(record).stem)
+    session = Path(record).stem
+    startup = _RemoteControlStartup(session)
     remote_events = None
     undated_remote = False
+    phone = flow_row = None  # (line, event id) of a Remote Control input waiting for its queued row, and its row
+    counted = set()  # the Remote Control inputs counted at their time in this record
 
     def person(row, text):
         if text is not None and text.strip() in excluded:
@@ -1062,6 +1096,15 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
         found.append(stamp)
 
     for line, row in rows:
+        if phone is not None:
+            # The person's own input from Remote Control, at the time of the queued row written right after it,
+            # whatever its text: it is never a notice or the ship's waking line.
+            stamp = _remote_input_enqueue(row, session) if line == phone[0] + 1 else None
+            if stamp is None:
+                raise UnknownDataFlow(_unknown_row_label(flow_row))
+            found.append(stamp)
+            counted.add(phone[1])
+            phone = None
         if startup.take(row):
             continue
         kind = row.get('type')
@@ -1070,6 +1113,12 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
                 # Use the receipt reader's exact same row and task joins on this observation.
                 remote_events = recorded_inputs.__wrapped__(record, snapshot).remote_events
             if line not in remote_events:
+                event = _remote_input_event(row, session)
+                if event is not None:
+                    phone, flow_row = (line, event), row
+                    continue
+                if _remote_input_restated(row, counted):
+                    continue
                 if mixed_remote_input(row):
                     raise ValueError(MIXED_REMOTE_INPUT)
                 raise UnknownDataFlow(_unknown_row_label(row))
@@ -1122,6 +1171,8 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
             if stamp is None:
                 raise ValueError('an input row has no time')
             found.append(stamp)
+    if phone is not None:
+        raise UnknownDataFlow(_unknown_row_label(flow_row))  # its queued row is not written yet: unknown as before
     if undated_remote:
         # The bridge status supplies only a lower bound. Later row position supplies no upper bound.
         raise ValueError('an input row has no time')
