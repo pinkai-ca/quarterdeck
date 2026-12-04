@@ -42,8 +42,8 @@ def opened(paths, process_names=None):
                 continue  # every task has exited: it holds no descriptor, though its listing is refused
             try:
                 name = (process / 'comm').read_text().strip()
-            except FileNotFoundError:
-                continue
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # gone before open, or reaped between opening comm and reading it
             except OSError:
                 return True
             if process_names is None or name in process_names:
