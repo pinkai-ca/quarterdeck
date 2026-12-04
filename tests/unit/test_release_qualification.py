@@ -551,6 +551,54 @@ sha256 = "{alternative.sha256}"
         opencode.qualify_fixed(origin, candidate.scratch, '0' * 64, 'unknown', qd='/synthetic/qd', now=TODAY)
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+def test_fixed_attempts_and_receipts_are_independent_between_contracts(candidate, monkeypatch, legacy):
+    from contextlib import contextmanager
+
+    measured = []
+
+    @contextmanager
+    def generated_driver(copied, tmux, release, qd, env):
+        measured.append(release.contract)
+        yield None, lambda name, *args: (release.contract + name).encode()
+
+    monkeypatch.setattr(opencode_cases, 'driver', generated_driver)
+
+    def run(name, when):
+        return opencode.qualify_fixed(candidate.origin, candidate.scratch, candidate.pin.sha256, name,
+                                     qd='/synthetic/qd', now=when)
+
+    original = candidate.release
+    assert run('first', TODAY) == 'deferred'
+    assert run('first', TOMORROW) == 'passed'
+    assert run('alias', TOMORROW) == 'passed'
+    folder = candidate.origin.runtime / 'program-releases' / original.program
+    old = folder / f'fixed-qualification-{qualification._fixed_key(original)}'
+    if legacy:
+        legacy_folder = folder / f'fixed-qualification-artifact-{original.bundle_digest}'
+        old.rename(legacy_folder)
+        old = legacy_folder
+    old_bytes = (old / 'state.json').read_bytes()
+    first_receipt = opencode.admitted(candidate.origin, original, 'readback')
+    assert first_receipt is not None
+
+    with monkeypatch.context() as updated:
+        updated.setattr(opencode_cases, 'LIMITS', replace(opencode_cases.LIMITS, order_bytes=1536))
+        changed = opencode.declared_release(candidate.origin, original.bundle_digest)
+        assert changed.contract != original.contract and changed.bundle_digest == original.bundle_digest
+        assert run('first', TODAY) == 'deferred'
+        assert run('second-contract', TODAY) == 'deferred'
+        assert run('second-contract', TOMORROW) == 'passed'
+        assert run('another-alias', TOMORROW + timedelta(days=1)) == 'passed'
+        receipt = opencode.admitted(candidate.origin, changed, 'first')
+        assert receipt is not None and receipt['cases'] != first_receipt['cases']
+        assert (folder / f'fixed-qualification-{qualification._fixed_key(changed)}' / 'state.json').is_file()
+
+    assert (old / 'state.json').read_bytes() == old_bytes
+    assert opencode.admitted(candidate.origin, original, 'readback') == first_receipt
+    assert run('after-contract-rollback', TOMORROW) == 'passed'
+    assert measured == [original.contract, changed.contract]
+
 
 def test_exact_publisher_evidence_for_an_existing_declared_stable(candidate):
     old = generated_publisher('1.19.5')

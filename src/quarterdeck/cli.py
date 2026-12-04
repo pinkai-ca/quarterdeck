@@ -351,6 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('move', help='the exact held release move request')
     p.add_argument('side', choices=('candidate', 'stable'))
     p.add_argument('reason')
+    p.add_argument('--fresh', action='store_true', help='start a new conversation on the proved release')
     p = verb("fresh", cmd_fresh, "relaunch a seat without resume: a new conversation, briefed, with its open messages")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p.add_argument('--cancel', nargs='?', const='*', metavar='REQUEST', help='cancel this request id, or all pending relaunches of the seat')
@@ -797,7 +798,7 @@ def cmd_release_review(args: argparse.Namespace) -> str:
         raise ShipError('release waves are reviewed from an operator shell')
     if args.review_verb == 'release-settle':
         ship.seat(args.seat)
-        subject = dict(seat=args.seat, move=args.move, side=args.side)
+        subject = dict(seat=args.seat, move=args.move, side=args.side, fresh=args.fresh)
     else:
         subject = dict(program=args.program)
     result = service.request(ship.runtime, args.review_verb, **subject, proof=args.proof, reason=args.reason)

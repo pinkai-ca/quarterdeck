@@ -561,7 +561,13 @@ class Seat:
         self._check_opening: str | None = None  # only temporary_seat's task-only check lifetime sets this
         try:
             self.spec = self._read_selection(launching)
-            self.harness = self._adapter_for(self.spec)
+            from .program_rollout import MissingDeclaration
+            try:
+                self.harness = self._adapter_for(self.spec)
+            except MissingDeclaration:
+                # Read the retained launch even when its open wave cannot choose an executable.
+                # The launch and delivery paths still check the wave before acting.
+                self.harness = harnesses.get(self.spec.harness)
         except SelectionError:
             raise
         except (ShipError, OSError, ValueError, TypeError) as error:
@@ -1706,8 +1712,7 @@ class Seat:
         resume_id = target.id if target else None
         if resume and target is None and prior:
             self.harness.preflight_resume(spec, self.home, lambda: None)
-        carriage = (carriagemod.Carriage(None, []) if program_rollout.restarting(self)
-                    else self.carriage(resume_id=resume_id, brief_at=datetime.now(timezone.utc)))
+        carriage = self._launch_carriage(resume_id)
         # Plan after supplying the brief, while the last record is still pinned.
         if self._check_opening is not None and (resume_id or carriage.rows or carriage.carried):
             raise ShipError('task-only check needs a fresh empty carriage; no launch')
@@ -1985,6 +1990,12 @@ class Seat:
     def _idle_line(self) -> str:
         """A hand's opening with nothing open ends with this line: it runs no command and waits for an order."""
         return carriagemod.HAND_IDLE if self.spec.role == 'hand' else ''
+
+    def _launch_carriage(self, resume_id):
+        from . import program_rollout
+        if resume_id is not None and program_rollout.restarting(self):
+            return carriagemod.Carriage(None, [])
+        return self.carriage(resume_id=resume_id, brief_at=datetime.now(timezone.utc))
 
     def carriage(self, *, resume_id: str | None = None, brief_at=None) -> carriagemod.Carriage:
         """Index incoming work and outgoing waits; a fresh start includes the newest eligible handoff in full.

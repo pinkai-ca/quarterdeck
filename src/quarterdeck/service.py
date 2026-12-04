@@ -1177,8 +1177,12 @@ class Service:
             results = select_results()
             for seat in self.resolved_seats():
                 with Service.seat_guard(self, 'deliveries', seat):
-                    if seat.name in getattr(self.ship, 'forward', {}) or program_rollout.launch_held(seat):
-                        continue  # the old address or unproved launch cannot take delivery
+                    if seat.name in getattr(self.ship, 'forward', {}):
+                        continue  # the old address cannot take delivery
+                    if program_rollout.launch_held(seat):
+                        if reason := program_rollout.launch_held(seat, alarm=True):
+                            self.needs_human(seat, release_hold=reason)
+                        continue  # an unproved launch cannot take delivery
                     if seat.session.human:
                         from . import alarms, human_wake, turn_failure
                         from .auth_failure import status as authentication_status, waiting as authentication_waiting
@@ -1254,22 +1258,24 @@ class Service:
         screen = Door(seat).screen()
         return screen is None or screen.text != last  # law: events-not-clocks
 
-    def needs_human(self, seat: Seat) -> None:
+    def needs_human(self, seat: Seat, *, release_hold=None) -> None:
         """Observe the standing alarm; the shared owner routes it once per reading."""
-        _, reason = Door(seat).human_obstruction()
-        from .auth_failure import status as authentication_status, waiting as authentication_waiting
-        authentication = authentication_status(seat)
-        # A pending renewal stays visible in status; call a person only after its bounded retries.
-        renewing = authentication_waiting(authentication)
-        reason = None if renewing else authentication or reason
         from . import alarms, unconfirmed_alert
-        if not reason:
-            detached = pending_delivery.detached(seat)
-            unconfirmed_alert.step(self, seat, detached)
-            reason = next(iter(detached), None)
+        reason, renewing = release_hold, False
+        if release_hold is None:
+            _, reason = Door(seat).human_obstruction()
+            from .auth_failure import status as authentication_status, waiting as authentication_waiting
+            authentication = authentication_status(seat)
+            # A pending renewal stays visible in status; call a person only after its bounded retries.
+            renewing = authentication_waiting(authentication)
+            reason = None if renewing else authentication or reason
+            if not reason:
+                detached = pending_delivery.detached(seat)
+                unconfirmed_alert.step(self, seat, detached)
+                reason = next(iter(detached), None)
         # A door obstruction masks the detached observation; it does not clear
         # that standing reading or change the door alarm's ownership.
-        if seat.session.human:
+        if seat.session.human and release_hold is None:
             from . import human_wake
             with post.reading_pass(store=getattr(self, 'store', None), attempts=getattr(self, 'attempts', None)):
                 wake = human_wake.status(seat)
@@ -1278,7 +1284,7 @@ class Service:
             self.told[seat.name] = reason
         door_reason = reason if reason and not reason.startswith(unconfirmed_alert.PREFIX) else None
         body = f'{seat.name} obstructed, {door_reason}' if door_reason else None
-        if seat.session.human:
+        if seat.session.human and release_hold is None:
             from . import stalled_turn
             # The systems seat's to judge: a report only, never a restart, a wake or any other act. Beside a reason
             # already standing it changes the alarm's words, so a new report says both rather than one hiding it.
@@ -1974,13 +1980,14 @@ class Service:
                                         command=self.request_path.stem)
         if kind in ('release-unfreeze', 'release-supersede', 'release-settle'):
             from . import program_rollout
+            # Advisory when a caller is supplied. Frontier seats share the operator's access.
             if (getattr(self, 'request_metadata', None) or {}).get('caller') is not None or data.get('caller') is not None:
                 return 'refused: release reviews are requested from an operator shell'
             self.refresh_ship()
             review = dict(proof=data.get('proof'), reason=data.get('reason'), command=self.request_path.stem)
             if kind == 'release-settle':
                 return program_rollout.settle(self, self.seat(data['seat']), move=data.get('move'),
-                                              side=data.get('side'), **review)
+                                              side=data.get('side'), fresh=data.get('fresh', False), **review)
             action = program_rollout.unfreeze if kind == 'release-unfreeze' else program_rollout.supersede
             return action(self, program=data.get('program'), **review)
         if kind == "relaunch":

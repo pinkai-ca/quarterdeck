@@ -162,17 +162,29 @@ settlement and recovery preserves the review. Use
 `qd release-settle SEAT PROOF MOVE SIDE REASON` with the exact request shown
 in detailed status and the previously proved source side. Existing lifecycle
 holds apply. An exact source launch can stay up. If the seat is proved down,
-the command uses the ordinary resume path on that side. Recovery can confirm
-the reviewed launch and does not repeat its start.
+the command uses the ordinary resume path on that side. Changed native history
+requires a new review with `qd release-settle SEAT PROOF MOVE SIDE REASON --fresh`.
+The seat must be proved down. The ordinary fresh start carries open messages
+on the proved release and retains the old record. Recovery can confirm a
+reviewed launch. Each additional attempt requires a distinct review. If a
+settlement replaces a canary launch, the next leg requires a proved turn on
+the recorded replacement launch.
 
-A wave closes once its canary is proved and all affected seats select the
-candidate. The operator can also record a supersession with
+A wave snapshots the seats proved up on the program when it starts. It closes
+once its canary is proved and each of those seats has selected the candidate,
+gone down, or left the program. The wave records departures by name. An
+independent start during an open wave uses the seat's saved selection or the
+wave's stable side. If either artifact leaves the declaration, the open wave
+and its seats stay held until the exact declaration is restored.
+The operator can also record a supersession with
 `qd release-supersede PROGRAM PROOF REASON` once its outstanding move is
-settled and all participants select the wave's common release. The wave
-stays open for returns while participants select different releases.
-The next pair starts from the preceding wave's selection and keeps
-artifacts still selected by its seats. The service retains the prior wave
-record with its proof references.
+settled and all saved selections agree with the wave's common release. The
+wave stays open for returns while selections differ. A closed wave is evidence
+only. Starts use the current declaration, including a later rollback. A new
+wave starts from the declared stable release and archives the preceding wave
+and its proof references. The same pair may start again after a supersession.
+When the preceding wave completed that pair, its recorded closure identifies
+why the pair cannot start again.
 
 ### Public order titles and grade reasons
 

@@ -75,16 +75,23 @@ def _campaign(runtime, release, campaign, *, create=False, fixed=False):
                     yield folder
 
 
-def _read(folder, release, cases, measurement_contract=None):
+def _read(folder, release, cases, measurement_contract=None, *, optional=False, legacy=False):
     try:
         fd = discovery.owned_file(folder.path / 'state.json', os.O_RDONLY)
     except FileNotFoundError:
+        if optional:
+            return None
         return State(asdict(release), list(cases), measurement_contract=measurement_contract)
     with os.fdopen(fd, 'rb') as stream:
         raw = stream.read(discovery.METADATA_BYTES + 1)
     if len(raw) > discovery.METADATA_BYTES:
         raise Held('qualification state oversized')
     state = State(**json.loads(raw))
+    if legacy:
+        if state.measurement_contract != measurement_contract:
+            return None
+        if isinstance(state.release, dict) and state.release.get('bundle_digest') != release.bundle_digest:
+            return None
     if (state.release != asdict(release) or state.required != list(cases)
             or state.measurement_contract != measurement_contract
             or not isinstance(state.cases, dict) or not state.cases.keys() <= set(cases)
@@ -96,6 +103,22 @@ def _read(folder, release, cases, measurement_contract=None):
             or state.result not in ('', 'deferred', 'attempting', 'held', 'passed')):
         raise Held('qualification state belongs to different evidence')
     return state
+
+
+def _fixed_key(release):
+    # A single component with room for the directory prefix, under both the label and filesystem bounds.
+    return hashlib.sha256(f'{release.bundle_digest}:{release.contract}'.encode()).hexdigest()
+
+
+def _legacy_state(runtime, release, campaign, cases, contract):
+    for key in dict.fromkeys((f'artifact-{release.bundle_digest}', campaign)):
+        try:
+            with _campaign(runtime, release, key, fixed=True) as folder:
+                if state := _read(folder, release, cases, contract, optional=True, legacy=True):
+                    return state
+        except FileNotFoundError:
+            continue
+    return None
 
 
 def joined_startup(seat):
@@ -175,18 +198,25 @@ def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None):
     suite.require_origin(origin, release)
     if not LABEL.fullmatch(campaign):
         raise ValueError('invalid release campaign')
-    return _run(origin, scratch, release, f'artifact-{release.bundle_digest}', suite.CASES, suite.driver,
+    return _run(origin, scratch, release, campaign, suite.CASES, suite.driver,
                 measurement_contract=contract, now=now, qd=qd)
 
 
 def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None):
     names = _cases(cases)
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    with _campaign(origin.runtime, release, campaign, create=True, fixed=measurement_contract is not None) as folder:
+    fixed = measurement_contract is not None
+    key = _fixed_key(release) if fixed else campaign
+    with _campaign(origin.runtime, release, key, create=True, fixed=fixed) as folder:
         with discovery.poll_lock(folder.path / 'poll.lock') as owned:
             if not owned:
                 return 'busy'
             state = _read(folder, release, names, measurement_contract)
+            if fixed and state.used_date is None and state.result == '':
+                legacy = _legacy_state(origin.runtime, release, campaign, names, measurement_contract)
+                if legacy is not None:
+                    discovery.write_state(folder.path, legacy)
+                    state = legacy
 
             def save(next_state):
                 nonlocal state
@@ -249,12 +279,13 @@ def admitted(ship, release, campaign):
         if not LABEL.fullmatch(campaign):
             return None
         try:
-            with _campaign(ship.runtime, release, f'artifact-{release.bundle_digest}', fixed=True) as folder:
-                state = _read(folder, release, names, contract)
+            with _campaign(ship.runtime, release, _fixed_key(release), fixed=True) as folder:
+                state = _read(folder, release, names, contract, optional=True)
         except FileNotFoundError:
-            with _campaign(ship.runtime, release, campaign, fixed=True) as folder:
-                state = _read(folder, release, names, contract)
-        if (state.result != 'passed' or state.reserved is not None or state.teardown_pending
+            state = None
+        if state is None:
+            state = _legacy_state(ship.runtime, release, campaign, names, contract)
+        if (state is None or state.result != 'passed' or state.reserved is not None or state.teardown_pending
                 or set(state.cases) != set(names)):
             return None
         for evidence in state.cases.values():
