@@ -15,7 +15,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `compaction_alert.py` | an idle seat that is ready for a fresh start by hand: one report to the systems seats for each such reading, and a named alarm while no systems seat is up |
 | `cost_evidence.py` | a turn's cost evidence, kept beside the Ledger's turns |
 | `credential.py` | the one link a seat shares with its pool, reseeded and relinked on the tick, never from a jailed seat, a seat on an endpoint pool, or a launch naming a pool not declared for the seat. Directory locking for subscription refreshes across ships. Metadata-only review holds and their audited release |
-| `daily_live.py` | the daily live test: a minimal check of each program the day's readings do not show was used, and one report to the desk |
+| `daily_live.py` | daily live checks and disposable qualification setup, including staging an exact promoted artifact for a named route |
 | `delivery_hold.py` | the per-seat hold of ordinary deliveries between a qualifying handoff and the seat's fresh start: the drop-time proof `qd post` writes beside a self-handoff (the posting process's descent and its open turn), consumed once under the seat's admission; the hold armed only once the handoff is published, one per request and per handoff, bound to its launch and boot for ten minutes; the gate the door, a resend, the inbox watch and its wake consult, which ship messages, alarms and the operator's own posts pass; the held posts carried in the successor's index; the takeover by a fresh start under the admission it owns; and its end by the deadline, a new boot or launch, an unusable request or `qd fresh --cancel` |
 | `desk_request.py` | parses terminal requests, resolves the desk, reads bounded UTF-8 input, and finds and receipts replies |
 | `doctor.py` | `qd doctor`, the installation checked and handed to a seat to fix |
@@ -211,7 +211,7 @@ The modules that the framework table does not list, the module of each part amon
 | `presentation.py` | published operational text, independent service liveness, stale age and bounded fallback to current facts; never lifecycle, receipt or usage evidence |
 | `procstat.py` | the states `/proc` gives a process that has exited, each read as ended |
 | `program_holds.py` | timed program holds, which keep a seat's automatic moves on its current program until a set time: their runtime records and their lines |
-| `program_rollout.py` | verified release selection, same-conversation moves and returns, canary continuation and review, participant and fresh-only readiness, closed-wave catch-up and reviewed recovery |
+| `program_rollout.py` | verified release selection, same-conversation moves and returns, canary continuation and review, participant and fresh-only readiness, promoted route approvals, closed-wave catch-up and reviewed recovery |
 | `program_use.py` | each program's current activity, and its last use bound to saved launch evidence |
 | `push_reminder.py` | after a push of `main`, seen on the local tracking ref alone, one order twenty quiet minutes later to the seat that `push_reminder` under `[ship]` names, where one is declared, to read the hosted runs of the pushed tips |
 | `raise_ship.py` | a template ship, declared after the person approves its exact proposal |

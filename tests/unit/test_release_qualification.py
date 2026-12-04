@@ -151,8 +151,15 @@ def qualify(candidate, day, measure, **options):
                             measure, qd='/synthetic/qd', now=day, **options)
 
 
-def test_fixed_named_pool_measures_only_that_route_in_the_copy(candidate, monkeypatch):
+@pytest.mark.parametrize('former_declared', [False, True], ids=['former-removed', 'former-declared'])
+def test_fixed_named_pool_measures_only_that_route_in_the_copy(candidate, monkeypatch, former_declared):
     declaration = candidate.origin.file.read_text()
+    if former_declared:
+        declaration += f'''
+[programs.opencode.candidate]
+path = "runtime/programs/former/opencode"
+sha256 = "{'9' * 64}"
+'''
     candidate.origin.file.write_text(declaration + '''
 [pools.alternate]
 provider = "local"
@@ -172,6 +179,8 @@ model = "generated-alternate"
         assert copied.pool('alternate') == alternate
         assert copied.seat('alternate').model == 'generated-alternate'
         assert copied.program_pins['opencode'].sha256 == candidate.pin.sha256
+        assert copied.program_pins['opencode'].verified().is_file()
+        assert not (copied.runtime / 'programs' / 'former').exists()
         return case.encode()
 
     monkeypatch.setattr(opencode_cases, 'driver', lambda *args: nullcontext((None, measure)))

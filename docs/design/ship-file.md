@@ -184,19 +184,21 @@ Hands and seats with a retained screening record start fresh. They take
 the candidate at their next eligible fresh start after the canary only when
 their pool is covered by the pair's fixed qualification and native witness.
 An uncovered route stays on the former release and prevents closure.
-After the former artifact is removed, a route recorded at closure still
-requires the saved pair, fixed qualification and native witness to pass
-current checks. Seat observation checks the declared entry and receipts. The
-normal launch verifies the complete promoted artifact before starting it.
-If a fresh-only seat has neither a proved route nor a former artifact,
-status names the held start and `qd release-qualify-route SEAT POOL PROOF`.
-The operator explicitly requests the fixed disposable check for that exact
-promoted artifact, qualification contract and pool route. The first request
-that takes the claim starts the one recorded attempt immediately. Repeat a
-busy request after the current claim finishes to read its result. A failed or
-unresolved attempt remains spent on the same scope. The completed wave's
-native witness must still verify on its original scope. A running seat keeps
-its ordinary delivery and shutdown paths.
+After closure, the saved approval stands for the exact promoted artifact and
+declared pool route. It can come from the closure record or from the explicit
+route qualification. Later changes to the framework's qualification and
+witness contracts apply to new admissions. A missing or changed route
+approval holds the fresh start and status names the seat, pool and remedy.
+The normal launch verifies the complete promoted artifact before starting it.
+
+Use `qd release-qualify-route SEAT POOL PROOF` for a new exact route with or
+without the former artifact declared. The fixed disposable check proves the
+promoted artifact on that route and stages that artifact alone. The first
+request that takes the claim starts the one recorded attempt for the artifact
+digest, current contract and
+pool route. Repeat a busy request after the claim finishes to read its result.
+A failed or unresolved attempt remains spent on the same scope. A running
+seat keeps its ordinary delivery and shutdown paths.
 Readiness accepts a proved candidate launch or an idle old launch whose
 next start will use the candidate. An old hand finishes its current order
 and receives the next order in a fresh candidate context. Detailed status

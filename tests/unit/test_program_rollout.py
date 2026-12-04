@@ -1739,82 +1739,52 @@ def test_uncovered_fresh_route_keeps_its_former_pin_and_blocks_promotion(world, 
 
 
 
-def test_closed_fresh_route_proof_keeps_its_scope_after_the_old_pin_is_removed(world):
+@pytest.mark.parametrize('former_declared', [True, False], ids=['former-declared', 'former-removed'])
+@pytest.mark.parametrize('stale', ['fixed contract', 'native contract', 'old comparison'])
+def test_closed_fresh_route_uses_its_saved_approval(world, monkeypatch, former_declared, stale):
     hand = make_hand(world)
-    complete_canary(world)
-    world.request('person', canary=False)
-    promote_candidate(world)
-    update_declaration(world, world.ship.file.read_text().split('[programs.opencode.candidate]')[0])
-    world.pins['stable'].path.unlink()
-    assert hand._adapter_for(hand.spec).program_pin == world.pins['candidate']
-    # The same address with a key added changes the route that was approved.
-    hand.pool = seats.replace(hand.pool, api_key='generated-route-label')
-    world.ship.pools[hand.pool.name] = hand.pool
-    with pytest.raises(rollout.Held, match='promoted release is unproved on pool local'):
-        hand._adapter_for(hand.spec)
-    assert any(line.startswith('other: ') and 'pool local' in line and 'former release is absent' in line
-               for line in detailed_release_reasons(world))
-
-
-@pytest.mark.parametrize(('defect', 'reason'), [
-    ('fixed contract', 'stable ordinary qualification is unproved'),
-    ('fixed receipt', 'stable ordinary qualification is unproved'),
-    ('native contract', 'retained native evidence differs'),
-    ('native verdict', 'adapter could not prove the retained native witness'),
-    ('native receipt', 'retained release record changed or its digest differs'),
-    ('pair proof', 'the retained wave proof changed'),
-])
-def test_first_fresh_start_rechecks_retained_route_proofs_after_retirement(world, monkeypatch, defect, reason):
-    hand = make_hand(world)
-    complete_canary(world)
-    world.request('person', canary=False)
-    state = promote_candidate(world)
-    update_declaration(world, world.ship.file.read_text().split('[programs.opencode.candidate]')[0])
-    assert state['fresh_routes'][hand.name][hand.pool.name] == rollout._fresh_route_key(hand.pool)
-    world.pins['stable'].path.unlink()
-    assert hand._adapter_for(hand.spec).program_pin == world.pins['candidate']
-    if defect == 'fixed contract':
+    closed = close_release(world, former_declared=former_declared)
+    assert closed['fresh_routes'][hand.name][hand.pool.name] == rollout._fresh_route_key(hand.pool)
+    if stale == 'fixed contract':
         from quarterdeck.harness import opencode_cases
 
         monkeypatch.setattr(opencode_cases, 'contract', lambda: '0' * 64)
-    elif defect == 'fixed receipt':
-        release = Release(**state['pair']['qualification']['stable']['release'])
+    elif stale == 'native contract':
+        monkeypatch.setattr(opencode_rollout, 'witness_contract', lambda: '0' * 64)
+        monkeypatch.setattr(opencode_rollout, 'verify_native_witness', lambda *a, **kw: False)
+    else:
+        world.proof.unlink()
+        (world.witness / 'receipt.json').unlink()
+        release = Release(**closed['pair']['qualification']['stable']['release'])
         with _campaign(world.ship.runtime, release, 'stable', fixed=True) as folder:
             (folder.path / 'state.json').unlink()
-    elif defect == 'native contract':
-        monkeypatch.setattr(opencode_rollout, 'witness_contract', lambda: '0' * 64)
-    elif defect == 'native verdict':
-        monkeypatch.setattr(opencode_rollout, 'verify_native_witness', lambda *a, **kw: False)
-    elif defect == 'native receipt':
-        receipt = world.witness / 'receipt.json'
-        write_proof(receipt, {**json.loads(receipt.read_text()), 'result': 'incomplete'})
-    else:
-        write_proof(world.proof, {**state['pair'], 'witness': {'id': 'different', 'receipt': '0' * 64}})
 
-    monkeypatch.setattr(hand, 'migrate', lambda: None, raising=False)
-    launch, events = hand.launched(), list(world.events)
-    with pytest.raises(rollout.Held, match=reason):
-        seats.Seat._start(hand, False, observation=None, target=None)
-    assert hand.launched() == launch and world.events == events
-    assert any(line.startswith('other: ') and 'pool local' in line and reason in line
-               for line in detailed_release_reasons(world))
+    assert hand._adapter_for(hand.spec).program_pin == world.pins['candidate']
+    assert rollout.fresh_start_hold(hand) is None
+    assert not any(line.startswith('other: ') for line in detailed_release_reasons(world))
+    assert 'already qualified' in rollout.qualify_route(hand, 'local', 'fixture')
+    assert rollout._state(world.ship, PROGRAM) == closed
 
 
-def retire_former_release(world):
+def close_release(world, *, former_declared):
     complete_canary(world)
     if world.workers['other'].spec.role != 'hand':
         world.request('other', canary=False)
     world.request('person', canary=False)
-    assert promote_candidate(world)['closed']['outcome'] == 'complete'
-    update_declaration(world, world.ship.file.read_text().split('[programs.opencode.candidate]')[0])
-    world.pins['stable'].path.unlink()
+    closed = promote_candidate(world)
+    assert closed['closed']['outcome'] == 'complete'
+    if not former_declared:
+        update_declaration(world, world.ship.file.read_text().split('[programs.opencode.candidate]')[0])
+        world.pins['stable'].path.unlink()
+    return closed
 
 
 @pytest.mark.parametrize('change', ['crew to hand', 'new hand', 'screened', 'new endpoint', 'key added'])
-def test_closed_route_hold_keeps_new_or_changed_fresh_only_seats_readable(world, monkeypatch, change):
+@pytest.mark.parametrize('former_declared', [True, False], ids=['former-declared', 'former-removed'])
+def test_closed_route_hold_keeps_new_or_changed_fresh_only_seats_readable(world, monkeypatch, change, former_declared):
     if change in ('new endpoint', 'key added'):
         make_hand(world)
-    retire_former_release(world)
+    close_release(world, former_declared=former_declared)
     origin = world.ship
     declaration = origin.file.read_text()
     name = 'other'
@@ -1869,22 +1839,62 @@ def test_closed_route_hold_keeps_new_or_changed_fresh_only_seats_readable(world,
         down.assert_called_once()
 
 
+@pytest.mark.parametrize('replacement', [None, 'former', 'changed path'])
+def test_closed_fresh_start_needs_the_exact_promoted_pin(world, replacement):
+    hand = make_hand(world)
+    close_release(world, former_declared=True)
+    declaration = world.ship.file.read_text().split('[programs.opencode]')[0]
+    if replacement:
+        pin = world.pins['stable' if replacement == 'former' else 'candidate']
+        path = pin.program_path if replacement == 'former' else 'different/opencode'
+        declaration += f'[programs.opencode]\npath = "runtime/programs/{path}"\nsha256 = "{pin.sha256}"\n'
+    update_declaration(world, declaration)
+    seat = seats.Seat(world.ship, seats.replace(world.ship.seat(hand.name), role='hand'), None)
+    assert getattr(seat.harness, 'program_pin', None) is None
+    with pytest.raises(rollout.FreshRouteHeld, match='pool local; restore the exact promoted artifact'):
+        seat._adapter_for(seat.spec)
+    reason = rollout.fresh_start_hold(seat)
+    holds = {}
+    rollout.status(world.ship, seats=[seat], seat_holds=holds)
+    assert holds == {'other': reason}
+
+
+def test_closed_status_names_the_remedy_for_an_unapproved_alternate_pool(world):
+    hand = make_hand(world)
+    close_release(world, former_declared=True)
+    text = ship.edit(world.ship.file.read_text(), 'seats.other', 'pool', ['local', 'alternate'])
+    text += '\n[pools.alternate]\nprovider = "local"\nendpoint = "http://127.0.0.1:10/v1"\n'
+    update_declaration(world, text)
+    assert world.ship.seat(hand.name).pools == ('local', 'alternate')
+    assert rollout.fresh_start_hold(hand) is None
+    assert any(line.startswith('other: ') and 'pool alternate' in line
+               and 'qd release-qualify-route other alternate fixture' in line
+               for line in detailed_release_reasons(world))
+
+
 @pytest.mark.parametrize('interrupted', [False, True], ids=['failed', 'unresolved'])
-def test_explicit_route_qualification_records_one_immediate_attempt(world, monkeypatch, interrupted):
+@pytest.mark.parametrize('former_declared', [True, False], ids=['former-declared', 'former-removed'])
+def test_explicit_route_qualification_records_one_immediate_attempt(world, monkeypatch, interrupted, former_declared):
     from contextlib import contextmanager
     from datetime import UTC, datetime
 
     from quarterdeck import cli, daily_live, release_qualification
     from quarterdeck.harness import opencode_cases
 
-    retire_former_release(world)
+    close_release(world, former_declared=former_declared)
     declaration = ship.edit(world.ship.file.read_text(), 'seats.other', 'role', 'hand')
     declaration = ship.edit(declaration, 'pools.local', 'endpoint', 'http://127.0.0.1:10/v1')
     update_declaration(world, declaration)
     seat = seats.Seat(world.ship, world.ship.seat('other'), None)
     state = rollout._state(world.ship, PROGRAM)
-    candidate = Release(**state['pair']['qualification']['candidate']['release'])
+    candidate = seats.replace(Release(**state['pair']['qualification']['candidate']['release']), contract='1' * 64)
+    monkeypatch.setattr(opencode_cases, 'contract', lambda: candidate.contract)
+    monkeypatch.setattr(opencode_release, '_contract', lambda: candidate.contract)
     monkeypatch.setattr(opencode_release, 'declared_release', lambda ship, digest: candidate)
+    monkeypatch.setattr(opencode_rollout, 'witness_contract', lambda: '0' * 64)
+    world.proof.unlink()
+    (world.witness / 'receipt.json').unlink()
+    assert 'qd release-qualify-route other local fixture' in rollout.fresh_start_hold(seat)
     runs, measured = [], []
     successful = False
     day = 4
@@ -1946,8 +1956,6 @@ def test_explicit_route_qualification_records_one_immediate_attempt(world, monke
     assert rollout.fresh_start_hold(seat)
 
     candidate = seats.replace(candidate, contract='0' * 64)
-    monkeypatch.setattr(opencode_cases, 'contract', lambda: candidate.contract)
-    monkeypatch.setattr(opencode_release, '_contract', lambda: candidate.contract)
     successful = True
     with rollout._claim(world.ship, PROGRAM):
         assert 'after the current release wave claim finishes to record approval' in command()
@@ -1956,20 +1964,31 @@ def test_explicit_route_qualification_records_one_immediate_attempt(world, monke
     assert measured == list(opencode_cases.CASES)
     assert 'already qualified' in command() and len(runs) == 2
     assert seat._adapter_for(seat.spec).program_pin == world.pins['candidate']
+    review = rollout._route_review(state, seat.pool)
+    with rollout._folder(world.ship.runtime, PROGRAM, 'fresh-qualification') as directory:
+        approval = directory.path / rollout._route_review_file(review)
+        saved = json.loads(approval.read_text())
+        write_proof(approval, {**saved, 'release': {**saved['release'], 'bundle_digest': world.pins['stable'].sha256}})
+    assert 'the saved approval is unreadable or differs' in rollout.fresh_start_hold(seat)
+    assert 'qualified pool local' in command() and len(runs) == 2  # reread the exact successful fixed receipt
     candidate = seats.replace(candidate, contract='2' * 64)
-    assert rollout.fresh_start_hold(seat)
-    assert 'qualified pool local' in command() and len(runs) == 3
-    assert seat._adapter_for(seat.spec).program_pin == world.pins['candidate']
+    assert rollout.fresh_start_hold(seat) is None
+    assert 'already qualified' in command() and len(runs) == 2
+    normal = seats.Seat(world.ship, world.ship.seat('other'), None)
+    assert normal.harness.program_pin == world.pins['candidate']
     changed = ship.edit(world.ship.file.read_text(), 'pools.local', 'endpoint', 'http://127.0.0.1:11/v1')
     update_declaration(world, changed)
     assert rollout.fresh_start_hold(seats.Seat(world.ship, world.ship.seat('other'), None))
 
 
-def test_fresh_only_service_passes_do_not_hash_and_normal_up_verifies_bundle(world, monkeypatch):
+@pytest.mark.parametrize('former_declared', [True, False], ids=['former-declared', 'former-removed'])
+def test_fresh_only_service_passes_do_not_hash_and_normal_up_verifies_bundle(world, monkeypatch, former_declared):
     from quarterdeck import carriage, endpoint, watch
+    from quarterdeck.harness import opencode_cases
 
     make_hand(world)
-    retire_former_release(world)
+    close_release(world, former_declared=former_declared)
+    monkeypatch.setattr(opencode_cases, 'contract', lambda: '0' * 64)
     update_declaration(world, ship.edit(world.ship.file.read_text(), 'seats.other', 'role', 'hand'))
     terminal = SimpleNamespace(pane=lambda *a: None, launchable=lambda: None)
     hashed = Mock(wraps=program_bundle.bundle_digest)

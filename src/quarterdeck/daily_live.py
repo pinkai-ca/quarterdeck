@@ -478,7 +478,11 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         # The copy left its runtime behind: make it as any ship's is made, fence first, before anything of it is
         # read or written. A private version home is made only inside a fenced runtime (_version_in_runtime).
         shipmod.fence(copied)
-        shipmod.stage_program_pin(origin, copied, program)
+        if pool_name is not None and artifact is not None and origin.program_pins.get(program) == artifact:
+            # A promoted route qualifies that artifact alone. Its former release may still be declared.
+            shipmod._stage_program_pin(copied, program, artifact, copied.program_pins.get(program))
+        else:
+            shipmod.stage_program_pin(origin, copied, program)
         if artifact is not None and origin.program_pins.get(program) != artifact:
             if origin.program_candidates.get(program) != artifact:
                 raise ShipError('qualification names an undeclared artifact')
