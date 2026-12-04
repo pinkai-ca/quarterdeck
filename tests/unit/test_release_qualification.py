@@ -466,7 +466,12 @@ def test_candidate_qualification_selects_its_artifact_in_the_disposable_only(can
     digest = program_bundle.bundle_digest(stable, executable.relative_to(stable))
     declaration = origin.file.read_text().replace(f'runtime/programs/{candidate.pin.program_path}',
                                                   'runtime/programs/stable/opencode').replace(candidate.pin.sha256, digest)
+    subscription = origin.folder / 'generated-subscription'
+    subscription.mkdir()
     origin.file.write_text(declaration + f'''
+[pools.generated-subscription]
+provider = "openai"
+config_dir = "{subscription}"
 [programs.opencode.candidate]
 path = "runtime/programs/{candidate.pin.program_path}"
 sha256 = "{candidate.pin.sha256}"
@@ -478,6 +483,8 @@ sha256 = "{candidate.pin.sha256}"
         assert copied.program_pins['opencode'].sha256 == candidate.pin.sha256
         assert copied.program_candidates['opencode'].sha256 == digest
         assert candidate.origin.program_pins['opencode'].sha256 == digest
+        staged = copied.pool('generated-subscription').config_dir
+        assert staged != subscription and staged.is_relative_to(copied.folder.parent) and staged.is_dir()
         return case.encode()
 
     assert qualify(candidate, TODAY, measure) == 'deferred'

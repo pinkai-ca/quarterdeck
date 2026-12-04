@@ -479,6 +479,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
                 raise ShipError('qualification names an undeclared artifact')
             stable = copied.program_pins[program]
             candidate = copied.program_candidates[program]
+            declaration = copied.file.read_text()  # includes the staged pool locations
             for section, pin in ((f'programs.{program}', candidate), (f'programs.{program}.candidate', stable)):
                 declaration = shipmod.edit(declaration, section, 'path', f'runtime/programs/{pin.program_path}')
                 declaration = shipmod.edit(declaration, section, 'sha256', pin.sha256)

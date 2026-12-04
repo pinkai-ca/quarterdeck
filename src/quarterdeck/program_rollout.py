@@ -88,12 +88,29 @@ def _state(ship, program):
             or not isinstance(pair, dict) or not isinstance(pair.get('artifacts'), dict)
             or set(pair['artifacts']) != {'stable', 'candidate'}
             or not isinstance(canary, dict) or not isinstance(canary.get('seat'), str)
-            or canary.get('legs') not in [list(_LEGS[:n]) for n in range(len(_LEGS) + 1)]):
+            or canary.get('legs') not in [list(_LEGS[:n]) for n in range(len(_LEGS) + 1)]
+            or not isinstance(canary.get('orders', []), list)
+            or not all(isinstance(order, str) and order for order in canary.get('orders', []))):
         raise Held('release rollout state is unreadable')
     if intent is not None and (not isinstance(intent, dict) or not isinstance(intent.get('seat'), str)
                                or intent.get('stage') not in ('prepared', 'retiring', 'stopped', 'launching')
                                or intent.get('side') not in ('stable', 'candidate')):
         raise Held('release move intent is unreadable')
+    orders = canary.setdefault('orders', [])
+    if len(orders) not in {len(canary['legs']), max(0, len(canary['legs']) - 1)} or len(set(orders)) != len(orders):
+        raise Held('release canary turn evidence is unreadable')
+    # Earlier state put a pre-stop write in pending. Recover it as a preparation.
+    if intent is not None and intent['stage'] in ('prepared', 'retiring'):
+        if data.get('preparing') is not None:
+            raise Held('release preparations overlap')
+        data['preparing'], data['pending'] = intent, None
+    preparing = data.get('preparing')
+    if preparing is not None and (
+            data.get('pending') is not None or not isinstance(preparing, dict)
+            or not isinstance(preparing.get('seat'), str)
+            or preparing.get('stage') not in ('prepared', 'retiring')
+            or preparing.get('side') not in ('stable', 'candidate')):
+        raise Held('release preparation is unreadable')
     return data
 
 
@@ -123,6 +140,8 @@ def selected_pin(ship, program, seat):
     active = _DESTINATION.get()
     if active is not None and active[:3] == (ship.folder, program, seat):
         return _declared(ship, program, active[3])
+    if program not in getattr(ship, 'program_candidates', {}):
+        return ship.program_pins.get(program)
     state = _state(ship, program)
     if state is None:
         return ship.program_pins.get(program)
@@ -147,10 +166,15 @@ def launch_held(seat):
     programs = {seat.spec.harness}
     if declaration is not None:
         programs.update(declaration.for_pool(pool).harness for pool in declaration.pools)
-    for program in programs:
+    for program in programs.intersection(getattr(seat.ship, 'program_candidates', {})):
         state = _state(seat.ship, program)
-        intent = state.get('pending') if state else None
-        if intent is not None and intent.get('seat') == seat.name:
+        if state is None:
+            continue
+        pending = state.get('pending')
+        preparing = state.get('preparing')
+        if pending is not None and pending.get('seat') == seat.name:
+            return 'a release move has an unresolved outcome'
+        if preparing is not None and preparing.get('seat') == seat.name and not _origin_running(seat, preparing):
             return 'a release move has an unresolved outcome'
     return None
 
@@ -181,7 +205,7 @@ def _digests(value, keys):
             and all(isinstance(item, str) and SHA256.fullmatch(item) for item in value.values()))
 
 
-def _witness(seat, source, pair, releases):
+def _witness(seat, source, pair, releases, *, returning=None):
     from .provenance import provider_route
 
     reference = pair.get('witness')
@@ -238,14 +262,14 @@ def _witness(seat, source, pair, releases):
             raise Held(f'required positive native cases are unproved ({side})')
         positives[side] = positive
 
-    verdict = source.verify_native_witness(seat, completed, legs, positives)
+    verdict = source.verify_native_witness(seat, completed, legs, positives, returning=returning)
     if verdict is None:
         raise Held('native move-and-return verifier is pending for this adapter')
     if verdict is not True:
         raise Held('adapter could not prove the retained native witness')
 
 
-def _pair(seat, proof):
+def _pair(seat, proof, *, returning=None):
     if not isinstance(proof, str) or not LABEL.fullmatch(proof):
         raise Held('release pair proof name is invalid')
     program = seat.spec.harness
@@ -271,7 +295,7 @@ def _pair(seat, proof):
         release = releases[side]
         if release.bundle_digest != pin.sha256 or not source.admitted(seat, pin, release, receipts[side].get('campaign')):
             raise Held(f'{side} ordinary qualification is unproved for this route')
-    _witness(seat, source, data, releases)
+    _witness(seat, source, data, releases, returning=returning)
     return data, stable, candidate, releases
 
 
@@ -299,6 +323,21 @@ def _launch(seat, pin, version):
 
 def _identity(launch):
     return {key: getattr(launch, key) for key in ('at', 'pane', 'pid', 'start')}
+
+
+def _origin_running(seat, observation):
+    """The original process is still in the same live pane; uncertainty grants no release."""
+    from .seat import process_start
+
+    try:
+        launch = seat.launched()
+        if launch is None or not launch.start or _identity(launch) != observation['origin']:
+            return False
+        pane = seat._lifecycle_pane(launch)
+        return (pane is not None and not pane.dead and (pane.id, pane.pid) == (launch.pane, launch.pid)
+                and process_start(launch.pid) == launch.start and seat.launched() == launch)
+    except (OSError, KeyError, ValueError, TmuxError, shipmod.ShipError):
+        return False
 
 
 def _settings(seat):
@@ -377,6 +416,8 @@ def _canary_turn(service, seat, intent, identifier, previous):
     order = service.store.get(identifier)
     target = _target(intent)
     launch = seat.launched()
+    if order is None or launch is None or _identity(launch) != previous['destination']:
+        raise Held('the canary order or its originating launch is unproved')
     forms = set(post.delivered_forms(order))
     accepted = [row for row in seat.harness.inputs(target.record)
                 if row.kind in ('accepted', 'consumed') and row.at is not None and row.at >= launch.when
@@ -384,47 +425,80 @@ def _canary_turn(service, seat, intent, identifier, previous):
     attributed = [turn for turn in seat.harness.turns(target.record)
                   if (turn.timed and turn.started is not None and turn.started >= launch.when and turn.input in forms
                       and ledger.attribution(service.store, seat.name, turn) == order.id)]
+    deliveries = [row for row in service.attempts.for_message(order.id)
+                  if row.seat == seat.name and row.accepted]
+    report = service.store.closing_report(order)
     if (order.kind != 'order' or order.to != seat.name or not launch.when <= order.at
-            or len(accepted) != 1 or len(attributed) != 1
-            or service.attempts.latest(seat.name).get(order.id) != 'delivered'
-            or service.store.is_open(order)
+            or len(accepted) != 1 or len(attributed) != 1 or len(deliveries) != 1
+            or (deliveries[0].pane, deliveries[0].pid, deliveries[0].launched_at, deliveries[0].result)
+                != (launch.pane, launch.pid, launch.at, 'delivered')
+            or report is None or report.at < accepted[0].at or previous['target'] != intent['target']
             or not any(input_receipt.confirmed(seat.harness, target.record, text, launch.when) == 'delivered'
                        for text in forms)
             or previous['history'] == intent['history']
             or adapter(seat.spec.harness).history(target, prefix=previous['history']['span']) != previous['history']):
         raise Held('the canary order and its continuation are unproved')
+    return order.id
 
 
 def _new_state(program, proof, pair, seat):
     return dict(format=1, program=program, proof=proof, pair=pair, selected={}, default=None,
-                canary={'seat': seat.name, 'legs': []}, pending=None, frozen=None, last=None)
+                canary={'seat': seat.name, 'legs': [], 'orders': []}, preparing=None, pending=None,
+                frozen=None, last=None)
 
 
 def _ready(state, seat, side, canary):
     legs = state['canary']['legs']
-    passed = legs == list(_LEGS)
+    passed = len(state['canary']['orders']) == len(_LEGS)
     if canary and state['canary']['seat'] != seat.name:
         raise Held('this wave already has its own canary')
     if not passed and (not canary or state['canary']['seat'] != seat.name or seat.session.human):
         raise Held('a crew canary must pass before the wave')
-    if not passed and side != _LEGS[len(legs)]:
-        raise Held('the canary must move, return and move again')
-    return passed
+    confirming = not passed and len(legs) == len(_LEGS)
+    expected = _LEGS[-1] if confirming or passed else _LEGS[len(legs)]
+    if not passed and side != expected:
+        raise Held('the canary must move, return, move again and prove its final turn')
+    return passed, confirming
 
 
-def _restart(seat, pin, version, target):
+@contextmanager
+def _destination_reader(seat, pin):
     original = seat.harness
     token = _DESTINATION.set((seat.ship.folder, pin.name, seat.name, _binding(pin)))
     try:
         seat.harness = seat._adapter_for(seat.spec)
-        observed, note = seat._observe_selection()
-        if observed != version:
-            raise Held('selected executable reports a different version')
-        seat._require_resume(expected=target)
-        return seat._up(resume=True, observation=(observed, note), target=target)
+        yield
     finally:
         seat.harness = original
         _DESTINATION.reset(token)
+
+
+def _check_destination(seat, pin, version, target):
+    """Check the exact selected bundle, version and the destination adapter's resume."""
+    pin.verified()
+    observed, note = seat._observe_selection(seat.spec)
+    if observed != version:
+        raise Held('selected executable reports a different version')
+    if seat._require_resume(expected=target) != target:
+        raise Held('selected executable could not prove the same resume target')
+    return observed, note
+
+
+def _preflight(seat, pin, version, target):
+    with _destination_reader(seat, pin):
+        return _check_destination(seat, pin, version, target)
+
+
+def _restart(seat, pin, version, target):
+    with _destination_reader(seat, pin):
+        observation = _check_destination(seat, pin, version, target)
+        return seat._up(resume=True, observation=observation, target=target)
+
+
+def _return_scope(side, destination, observation):
+    if side == 'stable':
+        return dict(destination=_binding(destination), target=observation['target'], history=observation['history'])
+    return None
 
 
 def _finish(service, seat, state, pin, version):
@@ -432,17 +506,20 @@ def _finish(service, seat, state, pin, version):
     target = _target(intent)
     _check_declaration(seat, state['pair'])
     launched = _launch(seat, pin, version)
+    _preflight(seat, pin, version, target)
     source = adapter(pin.name)
     if (not launched.when > datetime.fromisoformat(intent['origin']['at'])
             or launched.resume != target.id or _settings(seat) != intent['settings']
             or seat.record() != target.record or record_owner.pinned_reader(seat, target.record) != pin.name
             or source.launch_selection(launched) != intent['native_selection']
-            or seat._require_resume(expected=target) != target or not source.joined(launched, target)
+            or not source.joined(launched, target)
             or source.history(target) != intent['history']
             or seat.launched() != launched):
         raise Held('the new launch did not prove the original conversation and settings')
     state['selected'][seat.name] = _binding(pin)
-    if intent['canary'] and len(state['canary']['legs']) < len(_LEGS):
+    if intent['canary']:
+        if previous_order := intent.get('previous_order'):
+            state['canary']['orders'].append(previous_order)
         state['canary']['legs'].append(intent['side'])
     state['last'] = {**intent, 'destination': _identity(launched)}
     state['pending'] = None
@@ -455,33 +532,49 @@ def _finish(service, seat, state, pin, version):
     return f'{seat.name} continued its conversation on the {intent["side"]} release'
 
 
+def _clear_intent(seat, intent):
+    relaunch_intent.clear(seat.ship.runtime, seat.name, 'release move', operation=intent['command'])
+
+
+def _settle_preparation(seat, program, state):
+    intent = state['preparing']
+    _clear_intent(seat, intent)
+    state['preparing'] = None
+    state['frozen'] = None
+    if state['last'] is None and state.get('review') is None:
+        with _folder(seat.ship.runtime, program) as folder:
+            os.unlink('rollout.json', dir_fd=folder.fd)
+    else:
+        _save(seat.ship, program, state)
+
+
 def move(service, seat, *, side, proof, canary, after, command):
     """Apply one eligible transition. Every later request observes its durable outcome."""
     if side not in ('stable', 'candidate') or type(canary) is not bool or not isinstance(command, str):
         raise Held('release move request is incomplete')
     program = seat.spec.harness
+    if program not in seat.ship.program_candidates:
+        raise Held('the ship declares no candidate for this program')
     with _claim(seat.ship, program), ExitStack() as transition:
         state = _state(seat.ship, program)
-        if state is not None and (state.get('pending') is not None or state.get('frozen') is not None):
+        if state is not None and any(state.get(hold) is not None for hold in ('preparing', 'pending', 'frozen')):
             raise Held('the release wave is held for review')
-        try:
-            pair, stable, candidate, releases = _pair(seat, proof)
-        except (OSError, ValueError, TypeError, KeyError, shipmod.ShipError):
-            if state is not None:
-                state['frozen'] = 'release pair eligibility became unproved'
-                _save(seat.ship, program, state)
-            raise
+        pair, stable, candidate, releases = _pair(seat, proof)
         if state is None:
             if not canary or side != 'candidate' or seat.session.human:
                 raise Held('start with the crew canary on the candidate')
             state = _new_state(program, proof, pair, seat)
         if state['proof'] != proof or state['pair'] != pair:
             raise Held('the request differs from the release wave')
+        if state['canary'].get('confirmed_by') == command:
+            return f'{seat.name} already proved the final release canary turn'
         if state['last'] is not None and state['last']['command'] == command:
             return f'{seat.name} already completed this release move'
-        passed = _ready(state, seat, side, canary)
-        origin_side = 'stable' if side == 'candidate' else 'candidate'
-        origin, destination = (stable, candidate) if side == 'candidate' else (candidate, stable)
+        passed, confirming = _ready(state, seat, side, canary)
+        origin_side = 'candidate' if side == 'stable' or confirming else 'stable'
+        origin = candidate if origin_side == 'candidate' else stable
+        destination = candidate if side == 'candidate' else stable
+        version = releases[side].version
         if selected_pin(seat.ship, program, seat.name) != origin:
             raise Held('the seat does not select the expected source release')
         transition.enter_context(seat._lifecycle(automatic=True))
@@ -489,73 +582,122 @@ def move(service, seat, *, side, proof, canary, after, command):
         transition.enter_context(_acting(seat))
         if relaunch_intent.pending(seat):
             raise Held('the seat has another relaunch intent')
-        try:
-            observed = _observe(service, seat, pair, origin, destination, releases[origin_side].version, passed, command)
-            if canary and not passed and state['canary']['legs']:
-                _canary_turn(service, seat, observed, after, state['last'])
-            seat._accept_pool()
-            seat._admit_transition()
-            intent = dict(**observed, seat=seat.name, side=side, command=command, stage='prepared', canary=canary)
-            state['pending'] = intent
+        observed = _observe(service, seat, pair, origin, destination, releases[origin_side].version, passed, command)
+        previous_order = None
+        if not passed and state['canary']['legs']:
+            previous_order = _canary_turn(service, seat, observed, after, state['last'])
+        if confirming:
+            state['canary']['orders'].append(previous_order)
+            state['canary']['confirmed_by'] = command
             _save(seat.ship, program, state)
-            with relaunch_intent.section(service, seat, KIND, resume=True, automatic=True):
-                target = _target(intent)
+            service.log('release-canary', seat=seat.name, outcome='confirmed', command=command, order=previous_order)
+            return f'{seat.name} proved the final release canary turn'
+        if passed and after is not None:
+            raise Held('the release canary has already passed')
+        target = _target(observed)
+        _preflight(seat, destination, version, target)
+        seat._accept_pool()
+        seat._admit_transition()
+        intent = dict(**observed, seat=seat.name, side=side, command=command, stage='prepared',
+                      canary=canary and not passed, previous_order=previous_order)
+        state['preparing'] = intent
+        _save(seat.ship, program, state)
+        stop_started = False
+        try:
+            with relaunch_intent.section(service, seat, KIND, resume=True, automatic=True, operation=command):
                 relaunch_intent.record_destination(seat, True, target=target)
                 intent['stage'] = 'retiring'
                 _save(seat.ship, program, state)
-                try:
-                    if _pair(seat, proof)[0] != pair:
-                        raise Held('release pair eligibility changed at the last check')
-                    final = _observe(service, seat, pair, origin, destination, releases[origin_side].version, passed, command)
-                    if final != observed:
-                        raise Held('the launch, native history or quiet observation changed at the last check')
-                except (OSError, ValueError, TmuxError, shipmod.ShipError):
-                    intent['stage'] = 'prepared'  # this caller knows it has not stopped the seat
-                    raise
+                scope = _return_scope(side, destination, observed)
+                if _pair(seat, proof, returning=scope)[0] != pair:
+                    raise Held('release pair eligibility changed at the last check')
+                _preflight(seat, destination, version, target)
+                final = _observe(service, seat, pair, origin, destination, releases[origin_side].version, passed, command)
+                if final != observed:
+                    raise Held('the launch, native history or quiet observation changed at the last check')
+                stop_started = True
                 seat._relaunch_down()
-                if tended_sync.seat_live(seat)[0] != 'down' or seat.launched() is not None:
+                from .seat import process_alive
+                if (tended_sync.seat_live(seat)[0] != 'down' or seat.launched() is not None
+                        or process_alive(observed['origin']['pid'], observed['origin']['start'])):
                     raise Held('the old launch did not prove retirement')
                 intent['stage'] = 'stopped'
+                state['preparing'], state['pending'] = None, intent
                 _save(seat.ship, program, state)
                 intent['stage'] = 'launching'
                 _save(seat.ship, program, state)
-                _restart(seat, destination, releases[side].version, target)
-                return _finish(service, seat, state, destination, releases[side].version)
+                _restart(seat, destination, version, target)
+                return _finish(service, seat, state, destination, version)
         except (OSError, ValueError, TmuxError, shipmod.ShipError) as error:
-            if state['pending'] is not None and state['pending']['stage'] == 'prepared':
-                state['pending'] = None  # the last check failed before any stop
-                relaunch_intent.clear(seat.ship.runtime, seat.name, 'release preflight')
-            state['frozen'] = str(error) if isinstance(error, Held) else type(error).__name__
-            _save(seat.ship, program, state)
-            raise Held(f'{seat.name}: release wave held ({state["frozen"]})') from None
+            state = _state(seat.ship, program)
+            if state and state.get('preparing') is not None and (not stop_started or _origin_running(seat, intent)):
+                _settle_preparation(seat, program, state)
+                raise
+            if state and state.get('pending') is None and state.get('preparing') is None:
+                raise  # the transition already settled, for example before an error writing its log
+            if state is not None:
+                state['frozen'] = str(error) if isinstance(error, Held) else type(error).__name__
+                _save(seat.ship, program, state)
+                raise Held(f'{seat.name}: release wave held ({state["frozen"]})') from None
+            raise
 
 
 def _programs(ship):
-    if not hasattr(ship, 'artifact'):
-        return set()
-    return {spec.for_pool(pool).harness for spec in ship.seats.values() for pool in spec.pools}
+    return set(getattr(ship, 'program_candidates', {}))
+
+
+def unfreeze(service, *, program, proof, reason, command):
+    """Record the operator's review and release the wave for another ordinary observation."""
+    if (not isinstance(program, str) or program not in _programs(service.ship)
+            or not isinstance(proof, str) or not LABEL.fullmatch(proof)
+            or not isinstance(reason, str) or not reason.strip() or len(reason) > 200 or not reason.isprintable()):
+        raise Held('a declared release wave, its proof and a one-line review reason are required')
+    with _claim(service.ship, program):
+        state = _state(service.ship, program)
+        if state is None or state.get('proof') != proof:
+            raise Held('the reviewed release wave was not found')
+        if state.get('review', {}).get('command') == command:
+            return f'{program} release wave review was already recorded'
+        if state.get('frozen') is None:
+            raise Held('the release wave is not frozen')
+        state['review'] = dict(command=command, reason=reason, previous=state['frozen'], at=post.now().isoformat())
+        state['frozen'] = None
+        _save(service.ship, program, state)
+        service.log('release-wave', program=program, proof=proof, outcome='unfrozen', command=command, reason=reason)
+    return f'{program} release wave unfrozen after review'
 
 
 def recover(service):
-    """Resolve interrupted release intents from their exact saved scope, never a fresh start."""
+    """Resolve interrupted release intents from their exact saved scope."""
     for program in _programs(service.ship):
         try:
             before = _state(service.ship, program)
-            if before is None or before.get('pending') is None:
+            if before is None or not (before.get('preparing') or before.get('pending')):
                 continue
             with _claim(service.ship, program):
                 state = _state(service.ship, program)
-                if state is None or state['pending'] is None or state.get('frozen') is not None:
+                if state is None:
                     continue
-                intent = state['pending']
+                intent = state.get('preparing') or state.get('pending')
+                if intent is None:
+                    continue
                 seat = service.seat(intent['seat'])
                 with seat._lifecycle(automatic=True), seat._transition(), _acting(seat):
+                    if state.get('preparing') and _origin_running(seat, intent):
+                        _settle_preparation(seat, program, state)
+                        service.log('release-move', seat=seat.name, outcome='nothing ended', command=intent['command'])
+                        continue
+                    if state.get('frozen') is not None:
+                        continue
                     try:
-                        pair, stable, candidate, releases = _pair(seat, state['proof'])
+                        if state.get('preparing') is not None:
+                            raise Held('interrupted before retirement was proved')
+                        side = intent['side']
+                        destination = _declared(seat.ship, program, state['pair']['artifacts'][side])
+                        scope = _return_scope(side, destination, intent)
+                        pair, _, _, releases = _pair(seat, state['proof'], returning=scope)
                         if pair != state['pair'] or _settings(seat) != intent['settings']:
                             raise Held('the saved release or pool selection changed')
-                        side = intent['side']
-                        destination = candidate if side == 'candidate' else stable
                         if intent['stage'] == 'stopped':
                             _check_declaration(seat, pair)
                             from .seat import process_alive
@@ -568,14 +710,14 @@ def recover(service):
                             intent['stage'] = 'launching'
                             _save(seat.ship, program, state)
                             _restart(seat, destination, releases[side].version, _target(intent))
-                        elif intent['stage'] != 'launching':
-                            raise Held('interrupted before retirement was proved')
                         _finish(service, seat, state, destination, releases[side].version)
                     except (OSError, ValueError, TmuxError, shipmod.ShipError) as error:
-                        state['frozen'] = str(error) if isinstance(error, Held) else type(error).__name__
-                        _save(service.ship, program, state)
+                        current = _state(service.ship, program)
+                        if current and (current.get('pending') or current.get('preparing')):
+                            current['frozen'] = str(error) if isinstance(error, Held) else type(error).__name__
+                            _save(service.ship, program, current)
                     else:
-                        relaunch_intent.clear(service.ship.runtime, seat.name, 'release move recovery')
+                        _clear_intent(seat, intent)
         except (OSError, ValueError, KeyError, TypeError, shipmod.ShipError):
             continue  # a damaged or busy scope grants no transition
 
@@ -590,6 +732,8 @@ def status(ship):
             continue
         if state and state.get('frozen'):
             rows.append(f'{program} release wave held ({state["frozen"]})')
-        elif state and state.get('pending'):
-            rows.append(f'{program} release move awaiting proof for {state["pending"].get("seat", "unknown seat")}')
+        elif state and (intent := state.get('pending') or state.get('preparing')):
+            rows.append(f'{program} release move awaiting proof for {intent["seat"]}')
+        elif state and len(state['canary']['legs']) == len(_LEGS) > len(state['canary']['orders']):
+            rows.append(f'{program} release canary awaiting its final delivered and answered order')
     return rows

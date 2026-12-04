@@ -69,9 +69,13 @@ def write_witness(origin, pins, releases):
     return proof, witness
 
 
-def verify_generated_witness(seat, receipt, legs, positives):
+def verify_generated_witness(seat, receipt, legs, positives, *, returning=None):
     """Stand in only for the adapter's native evidence interpretation."""
-    return (all(leg['evidence']['observed'] == direction for direction, leg in legs.items())
+    target = resume_target.Target(returning['target']['id'], Path(returning['target']['record'])) if returning else None
+    return ((returning is None or returning == dict(destination=rollout._binding(seat.ship.program_pins[PROGRAM]),
+                                                     target=dict(id=target.id, record=str(target.record)),
+                                                     history=opencode_rollout.history(target)))
+            and all(leg['evidence']['observed'] == direction for direction, leg in legs.items())
             and all(row['evidence']['observed'] == f'{side}/{case}'
                     for side, positive in positives.items() for case, row in positive['cases'].items()))
 
@@ -207,12 +211,16 @@ sandbox = false
                 raise resume_target.Unproved(self.name)
             return target
 
-        def _observe_selection(self):
+        def _observe_selection(self, spec=None):
             return self._adapter_for(self.spec).version(), None
 
         def _relaunch_down(self):
             state = rollout._state(origin, PROGRAM)
-            assert state['pending']['stage'] == 'retiring'
+            assert state['preparing']['stage'] == 'retiring' and state['pending'] is None
+            if self.interruption == 'nothing ended':
+                raise rollout.Held('the stand-in refused to stop; nothing was ended')
+            if self.interruption == 'before stop':
+                raise KeyboardInterrupt
             launch = current.pop(self.name)
             by_pid.pop(launch.pid)
             events.append(('down', self.name, launch.pid))
@@ -304,6 +312,8 @@ def complete_canary(world):
     assert 'stable' in world.request('worker', 'stable', after=one)
     two = world.continuation('worker', 'returned')
     assert 'candidate' in world.request('worker', after=two)
+    three = world.continuation('worker', 'candidate-again')
+    assert 'proved the final' in world.request('worker', after=three)
 
 
 def test_move_and_return_preserve_owned_history_and_independent_selection(world):
@@ -335,9 +345,8 @@ def test_human_gate_checks_canary_and_fresh_quiet_twice(world, monkeypatch):
     with pytest.raises(rollout.Held, match='twenty-minute quiet'):
         world.request('person', canary=False)
     assert world.events == before
-    assert 'wave held' in rollout.status(world.ship)[0]
-    with pytest.raises(rollout.Held, match='held for review'):
-        world.request('other', canary=False)
+    assert not rollout.status(world.ship)
+    assert 'candidate' in world.request('other', canary=False)
 
 
 def test_human_continues_on_proved_quiet_after_canary(world):
@@ -367,7 +376,8 @@ def test_recovery_applies_only_a_known_untried_or_observed_transition(world, mon
     with pytest.raises(KeyboardInterrupt):
         world.request('worker')
     state = rollout._state(world.ship, PROGRAM)
-    assert state['pending']['command'].endswith('worker-candidate')
+    intent = state.get('preparing') or state.get('pending')
+    assert intent['command'].endswith('worker-candidate')
     with pytest.raises(rollout.Held, match='unresolved outcome'):
         rollout.require_launch(worker)
     if boundary == 'after retired receipt':
@@ -377,7 +387,7 @@ def test_recovery_applies_only_a_known_untried_or_observed_transition(world, mon
     rollout.recover(world.service)
     state = rollout._state(world.ship, PROGRAM)
     if boundary == 'during stop':
-        assert state['frozen'] and state['pending'] is not None
+        assert state['frozen'] and state['preparing'] is not None and state['pending'] is None
         assert [event[0] for event in world.events] == ['down']
     else:
         assert state['pending'] is None and state['frozen'] is None
@@ -511,6 +521,198 @@ def test_changed_retained_evidence_is_rechecked_immediately_before_retirement(wo
         world.request('worker')
     assert worker.launched() == previous
     assert rollout.selected_pin(world.ship, PROGRAM, worker.name) == world.pins['stable']
-    assert rollout._state(world.ship, PROGRAM)['frozen']
-    assert rollout._state(world.ship, PROGRAM)['pending'] is None
+    assert rollout._state(world.ship, PROGRAM) is None
+    assert rollout.launch_held(worker) is None
     assert not world.events
+
+
+@pytest.mark.parametrize('when', ['last check', 'after launch'])
+@pytest.mark.parametrize('dimension', ['digest', 'version', 'resume'])
+def test_exact_destination_is_checked_at_the_last_boundary_and_after_launch(world, monkeypatch, when, dimension):
+    worker = world.workers['worker']
+    candidate = world.pins['candidate']
+    observe, resume = worker._observe_selection, worker._require_resume
+    check = rollout._preflight
+
+    def broken():
+        state = rollout._state(world.ship, PROGRAM)
+        return (when == 'last check' and state is not None and state.get('preparing') is not None
+                or when == 'after launch' and worker.launched() is not None
+                and worker.launched().version == '1.19.6')
+
+    def version(spec=None):
+        if dimension == 'version' and broken():
+            return '9.9.9', None
+        return observe(spec)
+
+    def target(expected=None):
+        if dimension == 'resume' and expected is not None and broken():
+            raise resume_target.Unproved(worker.name, 'generated incompatible destination')
+        return resume(expected)
+
+    def preflight(seat, pin, version, target):
+        if dimension == 'digest' and broken():
+            candidate.path.unlink(missing_ok=True)
+        return check(seat, pin, version, target)
+
+    monkeypatch.setattr(worker, '_observe_selection', version)
+    monkeypatch.setattr(worker, '_require_resume', target)
+    monkeypatch.setattr(rollout, '_preflight', preflight)
+    before = worker.launched()
+    with pytest.raises(ship.ShipError):
+        world.request('worker')
+    state = rollout._state(world.ship, PROGRAM)
+    if when == 'last check':
+        assert worker.launched() == before and world.events == []
+        assert state is None and rollout.launch_held(worker) is None
+    else:
+        assert [event[0] for event in world.events] == ['down', 'up']
+        assert state['frozen'] and state['pending']['stage'] == 'launching'
+        assert rollout.selected_pin(world.ship, PROGRAM, worker.name) == world.pins['stable']
+
+
+def test_third_canary_turn_is_required_on_its_own_launch(world):
+    world.request('worker')
+    one = world.continuation('worker', 'first')
+    world.request('worker', 'stable', after=one)
+    two = world.continuation('worker', 'second')
+    world.request('worker', after=two)
+    before = list(world.events)
+    state = rollout._state(world.ship, PROGRAM)
+    assert state['canary']['orders'] == [one, two]
+    assert 'awaiting its final' in rollout.status(world.ship)[0]
+    with pytest.raises(rollout.Held, match='canary'):
+        world.request('person', canary=False)
+    with pytest.raises(rollout.Held, match='unproved'):
+        world.request('worker', after=two)
+    three = world.continuation('worker', 'third')
+    assert 'proved the final' in world.request('worker', after=three)
+    assert world.events == before
+    assert rollout._state(world.ship, PROGRAM)['canary']['orders'] == [one, two, three]
+    assert world.request('person', canary=False)
+
+
+@pytest.mark.parametrize('failure', ['nothing ended', 'before stop'])
+def test_proved_original_launch_keeps_deliveries_and_wave(world, failure):
+    world.request('worker')
+    previous_order = world.continuation('worker', 'first')
+    worker = world.workers['worker']
+    original_launch = worker.launched()
+    state = rollout._state(world.ship, PROGRAM)
+    worker.interruption = failure
+    with pytest.raises(KeyboardInterrupt if failure == 'before stop' else rollout.Held):
+        world.request('worker', 'stable', after=previous_order)
+    assert worker.launched() == original_launch
+    assert rollout.launch_held(worker) is None
+    if failure == 'before stop':
+        prepared = rollout._state(world.ship, PROGRAM)
+        assert prepared['pending'] is None and prepared['preparing'] is not None
+        rollout.recover(world.service)
+    assert rollout._state(world.ship, PROGRAM) == state
+    worker.interruption = None
+    assert 'stable' in world.request('worker', 'stable', after=previous_order)
+
+
+def test_a_foreign_relaunch_intent_is_preserved_on_section_refusal(world, monkeypatch):
+    initial = dict(seat='worker', kind=rollout.KIND, operation='another-command')
+
+    def collision(*args, **kwargs):
+        relaunch_intent._write(world.ship.runtime, initial)
+        raise relaunch_intent.Pending('another relaunch intent appeared')
+
+    monkeypatch.setattr(relaunch_intent, 'section', collision)
+    with pytest.raises(relaunch_intent.Pending):
+        world.request('worker')
+    path = relaunch_intent.path(world.ship.runtime, 'worker')
+    assert json.loads(path.read_text()) == initial
+    assert rollout._state(world.ship, PROGRAM) is None
+    assert rollout.launch_held(world.workers['worker']) is None
+    assert not world.events
+
+
+@pytest.mark.parametrize('owned', [True, False])
+def test_recovery_clears_only_the_preparations_own_relaunch_intent(world, owned):
+    worker = world.workers['worker']
+    worker.interruption = 'before stop'
+    with pytest.raises(KeyboardInterrupt):
+        world.request('worker')
+    preparing = rollout._state(world.ship, PROGRAM)['preparing']
+    operation = preparing['command'] if owned else 'another-command'
+    relaunch_intent._write(world.ship.runtime, dict(seat=worker.name, kind=rollout.KIND, operation=operation))
+    rollout.recover(world.service)
+    assert relaunch_intent.path(world.ship.runtime, worker.name).exists() is not owned
+    assert rollout._state(world.ship, PROGRAM) is None
+    assert not world.events
+
+
+def test_review_command_unfreezes_and_preserves_the_transition_until_recovery(world):
+    worker = world.workers['worker']
+    worker.interruption = 'different join'
+    with pytest.raises(rollout.Held, match='original conversation'):
+        world.request('worker')
+    original = rollout._state(world.ship, PROGRAM)
+    world.service.request_path = Path('review-generated-request.json')
+    data = dict(kind='release-unfreeze', program=PROGRAM, proof='fixture', reason='Reviewed the observed join')
+    assert 'unfrozen after review' in Service.answer(world.service, data)
+    state = rollout._state(world.ship, PROGRAM)
+    assert state['pending'] == original['pending']
+    assert state['review']['reason'] == data['reason'] and state['frozen'] is None
+    assert rollout.launch_held(worker)
+    assert 'already recorded' in Service.answer(world.service, data)
+    rollout.recover(world.service)
+    assert rollout._state(world.ship, PROGRAM)['frozen']
+    assert [event[0] for event in world.events] == ['down', 'up']
+
+
+def test_no_candidate_uses_no_release_storage(world, tmp_path, monkeypatch):
+    folder = tmp_path / 'without-candidate'
+    folder.mkdir()
+    declaration = world.ship.file.read_text().split('[programs.opencode.candidate]')[0]
+    (folder / 'ship.toml').write_text(declaration)
+    (folder / 'runtime').symlink_to(world.ship.runtime)
+    ordinary = ship.load(folder)
+    worker = world.workers['worker']
+    worker.ship = ordinary
+    monkeypatch.setattr(rollout, '_read', Mock(side_effect=AssertionError('release storage was opened')))
+    assert worker._adapter_for(worker.spec).program_pin == ordinary.program_pins[PROGRAM]
+    assert rollout.launch_held(worker) is None
+    assert rollout.status(ordinary) == []
+    world.service.ship = ordinary
+    rollout.recover(world.service)
+    rollout._read.assert_not_called()
+
+
+def test_return_requires_affirmative_evidence_for_its_current_history(world, monkeypatch):
+    world.request('worker')
+    worker = world.workers['worker']
+    initial = opencode_rollout.history(worker._require_resume())
+    one = world.continuation('worker', 'first')
+    calls = []
+
+    def proof(seat, receipt, legs, positives, *, returning=None):
+        if returning:
+            calls.append(returning)
+            return returning['history'] == initial
+        return True
+
+    monkeypatch.setattr(opencode_rollout, 'verify_native_witness', proof)
+    events = list(world.events)
+    with pytest.raises(rollout.Held, match='adapter could not prove'):
+        world.request('worker', 'stable', after=one)
+    assert calls == [dict(destination=rollout._binding(world.pins['stable']),
+                          target=dict(id=worker._require_resume().id, record=str(worker.path)),
+                          history=opencode_rollout.history(worker._require_resume()))]
+    assert world.events == events and rollout.launch_held(worker) is None
+    assert not rollout.status(world.ship)
+
+
+def test_release_review_cli_uses_the_service_and_reports_refusal(world, monkeypatch, capsys):
+    from quarterdeck import cli, tended_access
+
+    request = Mock(return_value='refused: the reviewed release wave was not found')
+    monkeypatch.setattr(cli.service, 'request', request)
+    monkeypatch.setattr(tended_access, 'caller', lambda: None)
+    assert cli.main(['--ship', str(world.ship.folder), 'release-unfreeze', PROGRAM, 'fixture', 'Reviewed']) == 2
+    request.assert_called_once_with(world.ship.runtime, 'release-unfreeze', program=PROGRAM, proof='fixture',
+                                    reason='Reviewed')
+    assert 'reviewed release wave was not found' in capsys.readouterr().out

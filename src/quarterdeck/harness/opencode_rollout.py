@@ -28,7 +28,7 @@ def witness_contract():
     return reader_stamp.files_stamp(('program_rollout.py', 'harness/opencode_rollout.py'))
 
 
-def verify_native_witness(seat, receipt, legs, positives):
+def verify_native_witness(seat, receipt, legs, positives, *, returning=None):
     """The OpenCode native witness verifier awaits the measured native proof."""
     return None
 

@@ -333,7 +333,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('side', choices=('candidate', 'stable'))
     p.add_argument('proof', help='the native release-pair proof name')
     p.add_argument('--canary', action='store_true', help='this is a leg of the crew canary')
-    p.add_argument('--after', metavar='ORDER', help='the delivered and reported canary order from the last leg')
+    p.add_argument('--after', metavar='ORDER', help='prove the delivered and answered turn on the last canary leg')
+    p = verb('release-unfreeze', cmd_release_unfreeze, 'release a frozen wave after operator review')
+    p.add_argument('program')
+    p.add_argument('proof')
+    p.add_argument('reason')
     p = verb("fresh", cmd_fresh, "relaunch a seat without resume: a new conversation, briefed, with its open messages")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p.add_argument('--cancel', nargs='?', const='*', metavar='REQUEST', help='cancel this request id, or all pending relaunches of the seat')
@@ -765,6 +769,20 @@ def cmd_release_move(args: argparse.Namespace) -> str:
     ship.seat(args.seat)
     result = service.request(ship.runtime, 'release-move', seat=args.seat, side=args.side, proof=args.proof,
                              canary=args.canary, after=args.after)
+    if result.startswith(('pending:', 'qd stopped waiting')):
+        args.exit_code = 3
+    elif result.startswith(('refused:', 'unknown request')):
+        args.exit_code = 2
+    return result
+
+
+def cmd_release_unfreeze(args: argparse.Namespace) -> str:
+    from . import tended_access
+
+    ship = load_ship(args)
+    if tended_access.caller() is not None:
+        raise ShipError('release waves are reviewed from an operator shell')
+    result = service.request(ship.runtime, 'release-unfreeze', program=args.program, proof=args.proof, reason=args.reason)
     if result.startswith(('pending:', 'qd stopped waiting')):
         args.exit_code = 3
     elif result.startswith(('refused:', 'unknown request')):

@@ -1954,6 +1954,11 @@ class Service:
             return program_rollout.move(self, self.seat(data['seat']), side=data.get('side'), proof=data.get('proof'),
                                         canary=data.get('canary'), after=data.get('after'),
                                         command=self.request_path.stem)
+        if kind == "release-unfreeze":
+            from . import program_rollout
+            self.refresh_ship()
+            return program_rollout.unfreeze(self, program=data.get('program'), proof=data.get('proof'),
+                                            reason=data.get('reason'), command=self.request_path.stem)
         if kind == "relaunch":
             return self.relaunch_request(data)
         if kind == "select":  # the seats failover acts on: a seat whose selection is unknown is held, not guessed

@@ -185,6 +185,8 @@ def read(runtime, name: str, seats) -> dict:
             or ('target' in data and not (data['resume'] and _target_valid(data['target'])))
             or not isinstance(data.get('at'), str) or not _owner_valid(data.get('owner'))
             or data.get('phase') not in (RELAUNCHING, RELEASED, FINISHING, FAILED)
+            or ('operation' in data and (data['kind'] != PROGRAM_RELEASE
+                                         or not isinstance(data['operation'], str) or not data['operation']))
             or not (data.get('before') is None or isinstance(data.get('before'), str))):
         raise ShipError(f'relaunch intent {name}: not an intent this service wrote; refused')
     try:
@@ -222,7 +224,7 @@ def _entries(runtime, declared):
     return found
 
 
-def clear(runtime, seat: str, who: str, *, keep_resting: bool = False) -> bool:
+def clear(runtime, seat: str, who: str, *, keep_resting: bool = False, operation=None) -> bool:
     """A later word that the seat stays as it is: its intent goes, logged as cleared by ``who``. A link is left.
 
     A cut-short refresh's intent never goes here, whoever asks: only the service's proof that its act is over
@@ -236,9 +238,12 @@ def clear(runtime, seat: str, who: str, *, keep_resting: bool = False) -> bool:
         return False  # nothing to clear, or a link or other file finish() already refuses and the line names
     with _intent_lock(runtime, seat):
         try:
-            kind = json.loads(post_dir.read_bytes(target, limit=LIMIT)).get('kind')
+            data = json.loads(post_dir.read_bytes(target, limit=LIMIT))
+            kind = data.get('kind')
         except (OSError, ShipError, ValueError, AttributeError):
-            kind = None
+            data, kind = {}, None
+        if operation is not None and (kind != PROGRAM_RELEASE or data.get('operation') != operation):
+            return False
         if keep_resting and kind == RESTING:
             return False
         if kind == REFRESH:
@@ -413,16 +418,17 @@ def explicit_pool(seat, pool: str) -> str | None:
 
 
 @contextmanager
-def section(service, seat, kind: str, *, resume, selected_pool=None, automatic=False, explicit=False):
+def section(service, seat, kind: str, *, resume, selected_pool=None, automatic=False, explicit=False,
+            operation=None):
     from . import resting_failover
     with (resting_failover.reading_pass(), selecting_pool(seat, selected_pool),
           program_holds.explicit_act(seat, explicit=explicit or kind in ('relaunch', 'select')),
-          _section(service, seat, kind, resume=resume, automatic=automatic)):
+          _section(service, seat, kind, resume=resume, automatic=automatic, operation=operation)):
         yield
 
 
 @contextmanager
-def _section(service, seat, kind: str, *, resume, automatic):
+def _section(service, seat, kind: str, *, resume, automatic, operation=None):
     """One relaunch of ``seat``: intent and log line before the down, log line after the up, a stop held between.
 
     Outside a running service the hold check still applies, without a service intent. ``resume`` is the
@@ -459,6 +465,8 @@ def _section(service, seat, kind: str, *, resume, automatic):
                 raise resting_failover.Held(f'{seat.name}: {resting_failover.reason(seat, resting_failover.Hold.HELD)}')
             intent = None if under_refresh else _new_intent(seat, kind, resume, controller)
             if intent is not None:
+                if operation is not None:
+                    intent['operation'] = operation
                 _write(runtime, intent)
         if intent is None:
             # A person's start under a cut-short refresh's intent: it writes and removes nothing, so that intent and
@@ -504,7 +512,10 @@ def _section(service, seat, kind: str, *, resume, automatic):
         finally:
             _active.reset(active)
             if not retain and (kind != RESTING or outcome == 'done'):
-                _remove(runtime, seat.name)
+                if operation is None:
+                    _remove(runtime, seat.name)
+                else:
+                    clear(runtime, seat.name, 'completed release section', operation=operation)
             log('relaunch', seat=seat.name, kind=kind, phase=outcome)
     finally:
         controller.relaunching = previous
