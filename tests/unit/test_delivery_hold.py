@@ -5,12 +5,15 @@ with a launch on file. The seat's handoff answers its compaction threshold reque
 delivery_hold.prove, with the pane-ancestry proof stood in for (the test process descends from no pane: that walk is
 request_queue's own, tested there). Every turn identity is read from the generated record itself."""
 
+from dataclasses import fields, replace
 from datetime import timedelta
+import inspect
 import json
+import re
 
 import pytest
 
-from quarterdeck import compaction, delivery_hold, post, request_queue, watch
+from quarterdeck import compaction, delivery_hold, headlines, output, post, request_queue, watch
 from quarterdeck.ship import ShipError
 
 from .test_compaction_protocol import threshold, world  # noqa: F401  (the fixture)
@@ -478,3 +481,78 @@ def test_the_operators_own_posts_are_his_word_and_never_held(held):
     other = ordinary(w)
     assert his.id in waiting(w) and other.id not in waiting(w)
     assert his.id not in delivery_hold.for_successor(w.svc.runtime, w.svc.store, w.seat.name)
+
+
+
+# -- the status collection: a full collection and a post refresh carry the line, and every other alert goes on ------
+
+def collected(w):
+    return watch.collect(w.svc.ship, w.svc.tmux, store=w.svc.store, attempts=w.svc.attempts)
+
+
+def blind(w):
+    """Another alert, the post's: a delivery gone blind, which a post refresh must show at once."""
+    message = w.svc.store.new('order', 'synthetic-sender', 'synthetic-absent', 'Synthetic delivery gone blind')
+    w.svc.attempts.close(w.svc.attempts.open(message, 'synthetic-absent', None, None, None), 'blind')
+
+
+def projected(facts, expected):
+    """The line as every projection of the facts shows it: the status line, the detailed status and the JSON."""
+    assert facts.delivery_holds == expected
+    shown = [line for line in expected if line in headlines.details(facts)]
+    assert shown == expected, 'the detailed status names each hold'
+    line = facts.line()  # one hold shows in its own words where they fit, more as a count
+    assert all(item in line or 'delivery hold' in line for item in expected), 'the status line shows it'
+    assert expected or ('delivery hold' not in line and 'deliveries held' not in line)
+    assert output.value(facts)['delivery_holds'] == expected, 'the JSON status carries it'
+
+
+def hold_in_force(w):
+    handoff(w)
+    return [delivery_hold.LINE.format(seat=w.seat.name)]
+
+
+def hold_unreadable(w):
+    handoff(w)
+    delivery_hold.path(w.svc.runtime, w.seat.name).write_text('{')
+    return [delivery_hold.UNREADABLE.format(seat=w.seat.name)]
+
+
+def no_hold(w):
+    return []
+
+
+@pytest.mark.parametrize('make', [hold_in_force, hold_unreadable, no_hold])
+def test_a_full_collection_and_a_post_refresh_carry_the_hold_and_every_other_alert(held, make):
+    w = held
+    expected = make(w)
+    facts, kept = collected(w)
+    assert not facts.seat_holds, 'the seat reads whole: its hold step holds nothing'
+    projected(facts, expected)
+    blind(w)
+    refreshed = watch.refresh_post(kept, store=w.svc.store, attempts=w.svc.attempts)
+    assert refreshed is not None, 'a post refresh reads on over the full collection'
+    projected(refreshed, expected)
+    assert refreshed.blind == facts.blind + 1 and 'blind' in refreshed.line(), 'the other alerts go on refreshing'
+    again, _ = collected(w)
+    assert refreshed == again, 'what a full collection would give'
+
+
+@pytest.mark.parametrize('make', [hold_in_force, hold_unreadable])
+def test_a_hold_that_arrives_with_post_traffic_shows_at_the_next_post_refresh(held, make):
+    w = held
+    facts, kept = collected(w)
+    projected(facts, [])
+    expected = make(w)
+    refreshed = watch.refresh_post(kept, store=w.svc.store, attempts=w.svc.attempts)
+    projected(refreshed, expected)
+    again = collected(w)[0]  # the compaction reading is a slow step: kept from the last full collection, by design
+    assert replace(refreshed, compactions=again.compactions) == again
+
+
+def test_every_list_a_seat_step_appends_to_is_replayed_into_the_facts():
+    """A step's append to a list the replay does not build ended every seat's reading: name each one here."""
+    targets = set(re.findall(r"ops\.append\(\('(\w+)'", inspect.getsource(watch._run_step)))
+    assert 'delivery_holds' in targets
+    assert targets <= set(watch._SEAT_LISTS), targets - set(watch._SEAT_LISTS)
+    assert set(watch._SEAT_LISTS) - {'waiting'} <= {f.name for f in fields(watch.Facts)}

@@ -1139,7 +1139,7 @@ _CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('laun
                ('detached', POST))
 _SEAT_LISTS = ('waiting', 'needs_human', 'unarmed', 'stalled_turns', 'pending', 'routes', 'unknown', 'queue_unknown',
                'queue_diagnostics', 'compactions', 'turn_errors', 'output_limits', 'sign_in_failures', 'ending',
-               'pane_obstructions', 'seat_holds')
+               'pane_obstructions', 'seat_holds', 'delivery_holds')
 
 
 @dataclass
