@@ -2077,9 +2077,8 @@ class Service:
         store = getattr(self, 'store', None) or Store(self.runtime)
         attempts = getattr(self, 'attempts', None) or Attempts(self.runtime)
         attempted = attempts.latest(seat.name)
-        excluded = (*person_quiet.waking_lines(),
-                    *(form.strip() for message in store.for_seat(seat.name) if message.id in attempted
-                      for form in post.delivered_forms(message)))
+        excluded = person_quiet.transport_lines(message for message in store.for_seat(seat.name)
+                                                if message.id in attempted)
         return person_quiet.read(seat, post.now(), excluded=excluded)
 
     def pin_restart(self, seat: Seat, pin: dict) -> str | None:

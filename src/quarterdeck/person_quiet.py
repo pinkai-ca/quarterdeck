@@ -58,6 +58,11 @@ def waking_lines() -> tuple[str, ...]:
     return (LINE,)
 
 
+def transport_lines(messages) -> tuple[str, ...]:
+    """Whole known transports that are excluded from the person's input."""
+    return (*waking_lines(), *(form.strip() for message in messages for form in post.delivered_forms(message)))
+
+
 def _known(seat, reason) -> bool:
     """A shared reason, or one the seat's adapter declares for a row it holds by name."""
     return reason in REASONS or reason in getattr(seat.harness, 'person_quiet_reasons', ())

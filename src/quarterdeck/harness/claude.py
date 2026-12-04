@@ -1291,8 +1291,55 @@ def queued_notice(entry: dict) -> str | None:
 NOTICE_GRACE_SECONDS = 60
 
 
+_REFRESH_METADATA_FIELDS = {
+    'agent-name': {'agentName'},
+    'atis-latch': {'atis'},
+    'custom-title': {'customTitle'},
+    'mode': {'mode'},
+    'permission-mode': {'permissionMode'},
+    'session-owner': {'accountUuid', 'organizationUuid'},
+}
+
+
+def _refresh_bookkeeping(row, session, leaf) -> bool:
+    """Measured undated transcript rows that can follow a requested refresh's root end."""
+    kind = row.get('type')
+    if row.get('sessionId') != session or not isinstance(kind, str):
+        return False
+    if kind == 'last-prompt':
+        return (row.keys() == {'type', 'sessionId', 'leafUuid', 'lastPrompt'}
+                and row['leafUuid'] == leaf and isinstance(row['lastPrompt'], str))
+    if kind == 'bridge-session':
+        if 'noHistoryBackfill' in row:
+            return row['noHistoryBackfill'] is True and bridge_pointer({
+                key: value for key, value in row.items() if key != 'noHistoryBackfill'})
+        return bridge_pointer(row)
+    if kind == 'data-flow-records':
+        records = row.get('records')
+        return (row.keys() == {'type', 'sessionId', 'v', 'records'} and type(row['v']) is int and row['v'] == 1
+                and isinstance(records, list) and bool(records)
+                and all(_data_flow_response(item) and 'listed' in item for item in records))
+    fields = _REFRESH_METADATA_FIELDS.get(kind)
+    if fields is None or row.keys() != fields | {'type', 'sessionId'}:
+        return False
+    if kind == 'mode':
+        return row['mode'] == 'normal'
+    if kind == 'permission-mode':
+        return row['permissionMode'] == 'bypassPermissions'
+    return all(isinstance(row[field], str) for field in fields)
+
+
 def _wall_clock() -> datetime:
     return datetime.now(timezone.utc)
+
+
+@dataclass(frozen=True)
+class _RefreshClose:
+    """The root input and end of the latest turn, for requested refresh only."""
+
+    turn: Turn
+    input_at: datetime
+    tail_clear: bool
 
 
 @dataclass(frozen=True)
@@ -1385,19 +1432,27 @@ class _Reader(JsonLinesReader):
         """JsonLinesReader.read_snapshot's own walk and cache, with each Monitor callback turn's completion and
         success standing only where this reading proves its owner and launch again."""
         previous = snapshot.readers.get(cls)
+        rows = snapshot.rows
         if previous is None:
             reader = cls(record, snapshot)
+            if not isinstance(rows, list):
+                rows = rows[:]
         else:
             reader, count, skipped = previous
             if snapshot.skipped[skipped:]:
                 reader.tools_known = False
-            reader.take_rows(row for _, row in snapshot.rows[count:])
+            reader.take_rows(row for _, row in rows[count:])
+        tail_clear = reader.refresh_tail(snapshot, rows)
         if _held(record, snapshot) and snapshot.ends_newline:
             snapshot.readers[cls] = reader, len(snapshot.rows), len(snapshot.skipped)
-        state = reader.state()
+        state = replace(reader.state(), projection_usage=claude_record.projection_usage(snapshot))
+        if reader.refresh_closed is not None and not reader.mixed_remote:
+            turn, given, _ = reader.refresh_closed
+            # Keep this evidence out of normal state serialization and comparisons.
+            object.__setattr__(state, '_refresh_close', _RefreshClose(turn, given, tail_clear))
         turns = [replace(turn, successful=None) if turn.index in reader.unproved_turns else turn
                  for turn in reader.turns]
-        return replace(state, projection_usage=claude_record.projection_usage(snapshot)), turns
+        return state, turns
 
     def monitor_proof(self):
         """(launch unproved, owner unproved) for the Monitor callbacks read so far, proved again now: the owner from
@@ -1425,6 +1480,8 @@ class _Reader(JsonLinesReader):
         self.task_queue = TaskNoticeQueue(self.background)
         self.unproved_turns = frozenset()  # Monitor callback turns the latest state reading could not prove
         self.carrier_turns = []  # (slot, turn index) of each ended turn a held carrier opened
+        self.refresh_closed = None  # the last closed turn, its dated input and its exact duration row
+        self.refresh_suffix = None  # (exact duration, last proved physical line) across appends
         self.bash_relaunch = BashRelaunchQueue(self.background)
         self.watch_completion = WatchCompletionQueue(self.background)
         self.children = Children(record)
@@ -1438,6 +1495,29 @@ class _Reader(JsonLinesReader):
         self.notice_unanswered, self.notice_at = False, None  # a notice no assistant row has followed, and its time
         self.watch_input_id = None  # input identity is distinct from a person's prompt or a receipt
         super().__init__(record, snapshot)
+
+    def refresh_tail(self, snapshot, rows) -> bool:
+        previous, self.refresh_suffix = self.refresh_suffix, None
+        if self.refresh_closed is None or not snapshot.ends_newline:
+            return False
+        _, _, duration = self.refresh_closed
+        line = snapshot.line_count
+        prior_line = previous[1] if previous is not None and previous[0] is duration else None
+        index = len(rows)
+        while line != prior_line:
+            if not index:
+                return False
+            index -= 1
+            number, row = rows[index]
+            if number != line:
+                return False  # an unreadable or otherwise skipped physical line in the suffix
+            if row is duration:
+                break
+            if not _refresh_bookkeeping(row, self.record.stem, duration['uuid']):
+                return False
+            line -= 1
+        self.refresh_suffix = duration, snapshot.line_count
+        return True
 
     def state(self, *, launched_at=None):
         notices = self.task_queue.stopped
@@ -1585,7 +1665,7 @@ class _Reader(JsonLinesReader):
             if 'version' in entry:
                 self.background.version = self.task_queue.version = entry['version']
             if watch_disposition == 'turn':
-                self.start_notice_turn(at)
+                self.start_notice_turn(at, refresh_input=entry)
             return
         private, evidence = self.task_queue.take(entry, at, complete=entry is not self.unterminated,
                                                  queue_empty=not self.queued)
@@ -1594,14 +1674,14 @@ class _Reader(JsonLinesReader):
                 notice, enqueued_at = evidence.notice, evidence.at
                 if notice.kind == 'bash':
                     if kind == 'user':
-                        self.start_notice_turn(at, watch=entry if evidence.watch else None)
+                        self.start_notice_turn(at, watch=entry if evidence.watch else None, refresh_input=entry)
                     else:
                         self.background.delivered_to_child(notice, enqueued_at, self.children.compacted_at)
                 elif notice.kind in ('failed-bash', 'monitor'):
-                    self.start_notice_turn(at, task_callback=True)
+                    self.start_notice_turn(at, task_callback=True, refresh_input=entry)
                 elif notice.kind == 'carrier':
                     opened = self.open is None
-                    self.start_notice_turn(at, task_callback=True)
+                    self.start_notice_turn(at, task_callback=True, refresh_input=entry)
                     if opened:
                         self.open['carrier_slot'] = self.task_queue.carrier_slot
                 else:
@@ -1648,9 +1728,12 @@ class _Reader(JsonLinesReader):
                 else:
                     proved = (callback_end if task_callback else
                               watch_turn is None or watch_turn.ends(entry, at, self.record.stem))
+                refresh_input = self.refresh_end_input(entry, at)
                 self.end(at, completed=proved, native_end=proved)
                 if slot is not None:
                     self.carrier_turns.append((slot, self.turns[-1].index))
+                if refresh_input is not None:
+                    self.refresh_closed = self.turns[-1], refresh_input, entry
                 spans = self.task_queue.monitor_spans
                 if task_callback and callback_end and spans and spans[-1].turn is None and spans[-1].last == at:
                     spans[-1].turn = self.turns[-1].index  # its completion stands only where a reading proves it
@@ -1659,10 +1742,12 @@ class _Reader(JsonLinesReader):
         elif kind not in ('system', *INPUT_IGNORED):
             self.tools_known = False
 
-    def start_notice_turn(self, at, *, watch=None, task_callback=False):
+    def start_notice_turn(self, at, *, watch=None, task_callback=False, refresh_input=None):
         if self.open is None:
             self.start_turn(dict(started=at, input='', usage={}, tools=[],
                                  reply='', model=None, subagents=self.subagent_turns))
+            if refresh_input is not None:
+                self.refresh_input(refresh_input, at)
             if task_callback:
                 self.open['task_callback'] = True
             if (watch is not None and native_task_id(watch.get('uuid')) and native_task_id(watch.get('promptId'))
@@ -1674,6 +1759,29 @@ class _Reader(JsonLinesReader):
                 self.last_input_at = self.watch_input_id = None
         else:
             self.tools_known = False  # this native notice belongs to a separate root turn
+
+    def refresh_root(self, row, at) -> bool:
+        return (row is not self.unterminated and row.get('version') == LINKED_VERSION
+                and linked_root(row, self.record.stem) and row.get('session_id', self.record.stem) == self.record.stem
+                and row.get('isMeta', False) is False and row.get('isVirtual', False) is False
+                and native_task_id(row.get('uuid')) and dated_row(at, row) is not None)
+
+    def refresh_input(self, row, at) -> None:
+        message = row.get('message', {})
+        if (row.get('type') == 'user' and self.refresh_root(row, at) and message.get('role') == 'user'
+                and self.content_known(message.get('content'), 'user')):
+            self.open['refresh_input'] = at
+
+    def refresh_end_input(self, row, at) -> datetime | None:
+        """Return this turn's input time when its latest root answer owns the native duration."""
+        given = self.open.get('refresh_input')
+        answer = self.open.get('refresh_answer')
+        if (given is not None and answer is not None and not self.open.get('api_error')
+                and self.refresh_root(row, at) and row['uuid'] != answer[0]
+                and row.get('parentUuid') == answer[0] and given <= answer[1] <= at
+                and type(row.get('durationMs')) is int and row['durationMs'] > 0):
+            return given
+        return None
 
     def queue(self, entry: dict) -> None:
         """A message queued mid-turn; removed when the program takes it, often into the running turn itself."""
@@ -1824,6 +1932,7 @@ class _Reader(JsonLinesReader):
                 self.end(self.last_input_at, completed=False)  # a later prompt bounds accounting, not terminal evidence
             self.start_turn({"started": self.last_input_at, "input": text, "usage": {}, "tools": [],
                          "reply": "", "model": None, "subagents": self.subagent_turns})
+            self.refresh_input(entry, self.last_input_at)
             session = entry.get('sessionId')
             if (entry.get('version') == TERMINAL_ERROR_VERSION and entry.get('isSidechain') is False
                     and entry.get('isMeta', False) is False and message.get('role') == 'user'
@@ -1904,6 +2013,14 @@ class _Reader(JsonLinesReader):
             if any(block.get('type') == 'tool_use' for block in message.get('content') or []):
                 self.tools_known = False  # an out-of-turn call is not absent execution
             return
+        if 'refresh_input' in self.open:
+            self.open.pop('refresh_answer', None)
+            stamp = when(entry.get('timestamp'))
+            if (self.refresh_root(entry, stamp) and entry.get('error') is None
+                    and message.get('stop_reason') == 'end_turn' and message.get('role') == 'assistant'
+                    and self.content_known(content, 'assistant')
+                    and any(block.get('type') == 'text' and block.get('text', '').strip() for block in content)):
+                self.open['refresh_answer'] = entry['uuid'], stamp
         terminal_at = self._terminal_error_end(entry, message)
         self.open["model"] = self.model
         key = message.get("id") or entry.get("requestId") or entry.get("uuid") or len(self.open["usage"])
@@ -1951,6 +2068,7 @@ class _Reader(JsonLinesReader):
     def end(self, at: datetime | None, *, completed: bool = True, native_end: bool = False) -> None:
         self.notice_input = None
         self.notice_unanswered = False
+        self.refresh_closed = None
         turn = self.close_turn()
         tokens = sum(turn["usage"].values(), Tokens()) if turn["usage"] else Tokens.unknown()
         self.record_turn(
@@ -2411,6 +2529,13 @@ class ClaudeHarness(Harness):
     def state_for_relaunch(self, record, launched_at):
         # This rare lifecycle read uses a fresh reader, never changes the cached record state.
         return _Reader(record).state(launched_at=launched_at)
+
+    @staticmethod
+    def closed_for_refresh(state: State, version: str | None):
+        """The measured writer requires independent proof. Older writers keep the ordinary check."""
+        if version != LINKED_VERSION:
+            return NotImplemented
+        return getattr(state, '_refresh_close', None)
 
     def human_wake_box_margin(self, pane_width: int) -> int:
         # 2.1.317: fixture non-text width 4, plus the conservative allowance 4.

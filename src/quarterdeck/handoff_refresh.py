@@ -305,6 +305,8 @@ def _identity(record):
 
 
 UNPROVED_END = 'its end is not proved by its record'
+STALE_HANDOFF = ('its handoff is stale: its handoff and report are not both in its last turn, after that '
+                 "turn's input, with no turn or input after them")
 
 
 def unproved(state, turns) -> str | None:
@@ -328,6 +330,58 @@ def stale(state, turns, handoff_at, report_at) -> bool:
         return True
     return (last.started is None or last.ended is None or not last.timed or given is None
             or not (last.started <= given <= handoff_at <= report_at <= last.ended))
+
+
+def _later_input(seat, launched, record, handoff_at, store, attempts) -> str | None:
+    """Check classified person input and exact accepted or consumed receipts on this launch's owned record."""
+    from . import input_receipt, person_quiet
+
+    launch = (launched.pane, launched.pid, launched.at)
+    confirmed = [one for one in attempts if one.result in ('delivered', 'queued')]
+    if any((one.pane, one.pid, one.launched_at) != launch for one in confirmed):
+        return 'its ship delivery does not name the current launch'
+    messages = {identifier: store.get(identifier) for identifier in {one.message for one in confirmed}}
+    if any(message.to != seat.name for message in messages.values()):
+        return 'its ship delivery does not name this seat'
+    transports = person_quiet.transport_lines(messages.values())
+    try:
+        times = seat.harness.person_inputs(record, transports)
+        if times is None or any(at.utcoffset() is None for at in times):
+            return 'its person-input evidence cannot be read'
+        if any(at > handoff_at for at in times):
+            return 'its handoff is stale: the record shows the person typed after it'
+    except (OSError, ValueError, TypeError, AttributeError, ShipError):
+        return 'its person-input evidence cannot be read'
+
+    if not confirmed:
+        return None
+    try:
+        inputs = seat.harness.inputs(record)
+        if any(problem['line'] > 0 for problem in getattr(inputs, 'skipped', ())):
+            return 'its ship delivery evidence cannot be read'
+        for attempt in confirmed:
+            forms = post.delivered_forms(messages[attempt.message])
+            since = attempt.receipt_since
+            matches = input_receipt.matcher(seat.harness, record, forms, since)
+            witnessed = False
+            for item in inputs:
+                if not matches(item):
+                    continue
+                if item.at is None or item.at.utcoffset() is None:
+                    return 'its ship delivery time cannot be proved from the record'
+                if item.at < since or item.kind == 'queued':
+                    continue
+                at = item.consumed_at if item.kind == 'consumed' else item.at if item.kind == 'accepted' else None
+                if at is None or at.utcoffset() is None or at < item.at:
+                    return 'its ship delivery time cannot be proved from the record'
+                witnessed = True
+                if at > handoff_at:
+                    return 'its handoff is stale: the record shows a ship delivery after it'
+            if attempt.result == 'delivered' and not witnessed:
+                return 'its ship delivery time cannot be proved from the record'
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
+        return 'its ship delivery evidence cannot be read'
+    return None
 
 
 def check(service, seat, order_id, store, *, own=None):
@@ -385,16 +439,28 @@ def check(service, seat, order_id, store, *, own=None):
         state, turns = seat.harness.read(record)  # one reading: the state and every turn it closed
     except (OSError, ValueError, ShipError):
         before, state, turns = None, None, []
-    if state is None or state.turn_open is not False or not state.completed_turns:
+    if state is None or state.turn_open is not False:
         return None, 'its turn is open or its record cannot be read'
-    if (why := unproved(state, turns)) is not None:
-        return None, f'its last turn is not proved complete: {why}'
-    if stale(state, turns, handoff.at, report.at):
-        return None, ('its handoff is stale: its handoff and report are not both in its last turn, after that '
-                      "turn's input, with no turn or input after them")
-    from .harness import after_turn
-    if (later := after_turn.later_work(seat.harness.name, record, state.completed_turns[-1].ended)) is not None:
-        return None, f'its handoff is stale or unproved: {later}'
+    closed_for_refresh = getattr(seat.harness, 'closed_for_refresh', None)
+    close = closed_for_refresh(state, launched.version) if closed_for_refresh is not None else NotImplemented
+    if close is not NotImplemented:
+        if close is None:
+            return None, f'its last turn is not proved complete: {UNPROVED_END}'
+        turn = close.turn
+        if not (order.at <= turn.started <= close.input_at <= handoff.at <= report.at <= turn.ended):
+            return None, STALE_HANDOFF
+        if not close.tail_clear:
+            return None, 'its handoff is stale or unproved: a later record row is not proved to be post-turn bookkeeping'
+    else:
+        if not state.completed_turns:
+            return None, 'its turn is open or its record cannot be read'
+        if (why := unproved(state, turns)) is not None:
+            return None, f'its last turn is not proved complete: {why}'
+        if stale(state, turns, handoff.at, report.at):
+            return None, STALE_HANDOFF
+        from .harness import after_turn
+        if (later := after_turn.later_work(seat.harness.name, record, state.completed_turns[-1].ended)) is not None:
+            return None, f'its handoff is stale or unproved: {later}'
     try:
         if _identity(record) != before:
             return None, 'its record changed while it was read'
@@ -404,7 +470,13 @@ def check(service, seat, order_id, store, *, own=None):
     if screen is None or screen.working is not False:
         return None, 'its screen cannot be read, or shows a turn'
     since = datetime.fromisoformat(launched.at)
-    current = [one for one in attempts.all() if one.seat == seat.name and datetime.fromisoformat(one.at) >= since]
+    try:
+        with post.reading_pass(attempts=attempts, fresh=True):
+            current = [one for one in attempts.all() if one.seat == seat.name and datetime.fromisoformat(one.at) >= since]
+            if close is not NotImplemented and not attempts.inventory_complete():
+                return None, 'its delivery attempts cannot all be read'
+    except (OSError, ValueError, TypeError, ShipError):
+        return None, 'its delivery attempts cannot all be read'
     if any(result not in SETTLED for result in attempts.latest(seat.name, attempts=current).values()):
         return None, 'a delivery to it is in progress or not confirmed'
     if pending.active(seat):
@@ -427,6 +499,14 @@ def check(service, seat, order_id, store, *, own=None):
                 return None, 'a request it filed is still open'
         except (OSError, ValueError, ShipError):
             return None, 'the open requests cannot all be read'
+    if close is not NotImplemented:
+        try:
+            if why := _later_input(seat, launched, record, handoff.at, store, current):
+                return None, why
+            if seat.launched() != launched or seat.record() != record or _identity(record) != before:
+                return None, 'its launch or record changed while its later input was read'
+        except (OSError, ValueError, TypeError, ShipError):
+            return None, 'its input binding or ship delivery evidence cannot be read'
     return handoff, None
 
 
