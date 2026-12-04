@@ -1,13 +1,14 @@
 """Generated artifacts and ship declarations, with no native provider calls."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from quarterdeck import check, endpoint_relay, key_launch, keyfile, program_bundle, seat, ship, tended_pins
+from quarterdeck import check, endpoint_relay, key_launch, keyfile, program_bundle, sandbox, seat, ship, tended_pins
 from quarterdeck.drill import Check
 from quarterdeck.endpoint import Choice
 from quarterdeck.harness.opencode import OpenCodeHarness
@@ -111,6 +112,39 @@ def test_changed_bundle_companion_refuses_selection_and_an_incomplete_copy_is_no
     with pytest.raises(ship.ProgramPinError, match='bundle SHA-256 does not match'):
         ship.stage_program_pin(origin, copied, 'opencode')
     assert not selected.bundle.exists() and list(selected.bundle.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize('kind', ['unrelayed', 'relayed', 'keyed'])
+def test_program_argv_round_trips_through_launch_builders(bundle, tmp_path, monkeypatch, kind):
+    origin, pin = bundle
+    workspace = tmp_path / 'generated workspace'
+    operator_home = tmp_path / 'operator-home'
+    seat_folder = origin.runtime / 'seats/worker'
+    seat_home = seat_folder / 'home'
+    for directory in (workspace, operator_home, seat_home):
+        directory.mkdir(parents=True)
+
+    pool = origin.pool('local')
+    if kind == 'unrelayed':
+        pool = replace(pool, endpoint=None)
+    elif kind == 'keyed':
+        pool = replace(pool, api_key='keys:generated')
+
+    monkeypatch.setattr(sandbox, 'available', lambda: True)
+    native = (str(pin.path), '--model', 'generated model', '--', '', 'café', '--clearenv')
+    jail = sandbox.plan(origin, 'worker', seat_folder, seat_home, workspace, native[0], str(pin.path.parent),
+                        home=operator_home, endpoint=pool.endpoint, pool=pool, synthetic=kind == 'unrelayed',
+                        pinned_program=pin.bundle)
+    command = sandbox.command(jail, list(native), {'GENERATED': '--'})
+    assert command[3] == 'quarterdeck.jail_environment'
+    assert ('quarterdeck.endpoint_relay' in command) is (kind != 'unrelayed')
+    if kind == 'keyed':
+        command = key_launch.command(origin.runtime / 'keys.toml', pool, keyfile.route('opencode', pool),
+                                     native[0], command, home=seat_home, private=seat_folder / 'private',
+                                     jailed=True)
+        assert command[3] == key_launch.MODULE
+
+    assert sandbox.program_argv(command) == native
 
 
 def launch_words(entry, kind):
