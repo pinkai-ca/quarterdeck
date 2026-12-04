@@ -64,6 +64,7 @@ GRACE = 30.0
 LIMIT = 4096  # an intent is a few hundred bytes; a larger file is not one
 RELAUNCHING, RELEASED, FINISHING, FAILED = 'relaunching', 'released', 'finishing', 'failed'
 RESTING = 'resting-failover'
+PROGRAM_RELEASE = 'release-move'
 REFRESH = 'refresh'  # qd refresh's one act (handoff_refresh): never finished by a service, never retried
 # A refresh cut short, by what the records prove of its old program (_cut_short_line). None of these is approved yet.
 REFRESH_REFUSES = ('{seat}: its fresh start on a refresh request was cut short, so no other start is made for it; '
@@ -86,7 +87,7 @@ CUT_SHORT_NEW_DOWN = ('{seat}: its fresh start was cut short; a later start of i
                       'before it is started again')
 AUTOMATIC_OUTCOME_UNKNOWN = 'automatic transition outcome unknown'
 KINDS = frozenset({'after-order', 'relaunch', 'refusal', 'failover', 'select', 'compaction',
-                   'server-recovery', 'fresh-handoff', RESTING, REFRESH})
+                   'server-recovery', 'fresh-handoff', RESTING, REFRESH, PROGRAM_RELEASE})
 ROUTING = frozenset({'after-order', 'relaunch', 'refusal', 'fresh-handoff'})
 _active = ContextVar('relaunch_intent', default=None)
 _selection = ContextVar('relaunch_pool_selection', default=None)
@@ -775,6 +776,8 @@ def _finish(service) -> None:
             continue
         if data['owner'] == own or not _gone(data['owner']):
             continue  # its own service is still running: its section, not this one's
+        if data['kind'] == PROGRAM_RELEASE:
+            continue  # the release journal owns its exact artifact and continuation
         if data['kind'] == REFRESH:
             _refresh_left(service, name, data)  # never finished: cleared only once proved over
             continue

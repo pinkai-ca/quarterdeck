@@ -554,6 +554,7 @@ class Seat:
                 pass  # a runtime that cannot be written: nothing is written there either
         self.home = self.folder / "home"
         self._prepared_observation: tuple[str | None, str | None] | None = None
+        self._startup_input_bytes: int | None = None
         self._check_opening: str | None = None  # only temporary_seat's task-only check lifetime sets this
         try:
             self.spec = self._read_selection(launching)
@@ -604,7 +605,7 @@ class Seat:
         return self.spec.name
 
     def _adapter_for(self, spec: SeatSpec) -> Harness:
-        return shipmod.program_adapter(self.ship, harnesses.get(spec.harness))
+        return shipmod.program_adapter(self.ship, harnesses.get(spec.harness), seat=self.name)
 
     @property
     def session(self) -> shipmod.Session:
@@ -1612,6 +1613,8 @@ class Seat:
         return not self._never_resumed() and not self._screened()
 
     def _up(self, resume: bool = True, *, observation=None, target: resume_target.Target | None = None) -> str:
+        from . import program_rollout
+        program_rollout.require_launch(self)
         self.migrate()
         resume = resume and self.resumable()
         self._accept_pool()
@@ -1700,7 +1703,8 @@ class Seat:
         resume_id = target.id if target else None
         if resume and target is None and prior:
             self.harness.preflight_resume(spec, self.home, lambda: None)
-        carriage = self.carriage(resume_id=resume_id, brief_at=datetime.now(timezone.utc))
+        carriage = (carriagemod.Carriage(None, []) if program_rollout.restarting(self)
+                    else self.carriage(resume_id=resume_id, brief_at=datetime.now(timezone.utc)))
         # Plan after supplying the brief, while the last record is still pinned.
         if self._check_opening is not None and (resume_id or carriage.rows or carriage.carried):
             raise ShipError('task-only check needs a fresh empty carriage; no launch')
@@ -1719,6 +1723,9 @@ class Seat:
         def command(opening: str | None) -> tuple[Launch, list[str]]:
             if self._check_opening is not None:
                 opening = self._check_opening
+            if (self._startup_input_bytes is not None and opening is not None
+                    and len(opening.encode()) > self._startup_input_bytes):
+                raise ShipError(f'{self.name}: launch opening exceeds its input bound')
             launch_with_record = getattr(self.harness, 'launch_with_record', None)
             if target is not None and launch_with_record is not None:
                 launch = launch_with_record(spec, pool, self.home, brief, target.id, opening, target.record)
@@ -2377,7 +2384,8 @@ class Seat:
         through the stop, the record links, the retirement, the carriage and the new launch decision, until the new
         launch is recorded (_launch_recorded) or the transition ends. Busy for its whole bounded wait: nothing is
         ended (TransitionBusy). Only inside a transition (_transition)."""
-        from . import ship_locks
+        from . import program_rollout, ship_locks
+        program_rollout.require_launch(self)
         scope = getattr(self, '_admission_scope', None)
         if scope is None:
             raise ShipError(f'{self.name}: a relaunch must run inside its transition; nothing was ended')
@@ -2804,7 +2812,7 @@ class Seat:
             proof = f"{self.name}: relaunched on {pool}, not on its walled {came_from}\n" + proof
         return stopped + "\n" + proof
 
-    def strict_resume(self, program: str, sha256: str) -> tuple[str | None, resume_target.Target]:
+    def strict_resume(self, program: str, sha256: str, *, release_move: bool = False) -> tuple[str | None, resume_target.Target]:
         """The pool (None: its own) and resume target a restart would continue this conversation with, on
         ``program``'s declared pin ``sha256``; else StrictResumeHeld, naming why. Read only: an ordinary restart starts
         a hand or a screened record fresh, and a walled pool may move it to a choice that runs another program; a pin
@@ -2820,10 +2828,15 @@ class Seat:
         running = launched.harness if launched is not None and launched.harness else self.spec.harness
         if running != program or self.spec.harness != program:
             held('program', f'it runs {running}, not {program}')
-        pin = self.ship.program_pins.get(program)
+        pin = self.ship.artifact(program, sha256) if release_move else self.ship.program_pins.get(program)
         if pin is None or pin.sha256 != sha256:
             held('superseded', f'the declared {program} pin is no longer {sha256[:12]}')
-        destination = self._off_wall_destination()
+        if not release_move and getattr(self.ship, 'program_candidates', {}).get(program) is not None:
+            if getattr(self._adapter_for(self.spec), 'program_pin', None) != pin:
+                held('superseded', 'the seat selects a different declared release')
+        if release_move and self._walled_now():
+            held('fallback', 'the current pool is at a limit and must settle its ordinary failover first')
+        destination = None if release_move else self._off_wall_destination()
         if destination is not None and self.declaration.for_pool(destination[0]).harness != program:
             held('fallback', f'its pool is walled and its next choice, {destination[0]}, runs another program')
         pool = destination[0] if destination is not None else None

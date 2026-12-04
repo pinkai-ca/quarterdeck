@@ -126,10 +126,14 @@ class ProgramPin:
         return runtime / "proven" / f"{self.name}-{version}-{self.sha256}"
 
 
-def program_adapter(ship, adapter):
+def program_adapter(ship, adapter, *, seat=None):
     """Give a program consumer its ship's pin, if it has one."""
-    pins = getattr(ship, "program_pins", None)
-    if not pins or (pin := pins.get(adapter.name)) is None:
+    pins = getattr(ship, "program_pins", None) or {}
+    pin = pins.get(adapter.name)
+    if seat is not None and hasattr(ship, 'artifact'):
+        from .program_rollout import selected_pin
+        pin = selected_pin(ship, adapter.name, seat)
+    if pin is None:
         return adapter
     from .harness.capabilities import with_program_pin
     return with_program_pin(adapter, pin)
@@ -137,8 +141,13 @@ def program_adapter(ship, adapter):
 
 def stage_program_pin(origin: Ship, copied: Ship, program: str) -> None:
     """Stage the same complete verified program artifact on another ship."""
-    pin = origin.program_pins.get(program)
-    staged = copied.program_pins.get(program)
+    for field in ('program_pins', 'program_candidates'):
+        pin = getattr(origin, field, {}).get(program)
+        staged = getattr(copied, field, {}).get(program)
+        _stage_program_pin(copied, program, pin, staged)
+
+
+def _stage_program_pin(copied, program, pin, staged):
     if pin is None and staged is None:
         return
     if pin is None or staged is None or pin.for_ship(copied.folder) != staged:
@@ -165,7 +174,7 @@ def stage_program_pin(origin: Ship, copied: Ship, program: str) -> None:
         # Reopen without following links, and copy only the inode the origin verifier saw.
         directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         with ExitStack() as opened:
-            runtime_fd = os.open(origin.runtime, directory)
+            runtime_fd = os.open(pin.path.parent.parent, directory)
             opened.callback(os.close, runtime_fd)
             programs_fd = os.open('programs', directory, dir_fd=runtime_fd)
             opened.callback(os.close, programs_fd)
@@ -323,6 +332,13 @@ class Ship:
     release_sources: tuple[str, ...] = ()  # [ship], opt-in publisher staging
     tended_by: str | None = None  # [ship], a canonical address in this project
     public_title_withheld_terms: tuple[str, ...] = ()
+    program_candidates: dict[str, ProgramPin] = field(default_factory=dict)
+
+    def artifact(self, program: str, digest: str) -> ProgramPin | None:
+        for pin in (self.program_pins.get(program), self.program_candidates.get(program)):
+            if pin is not None and pin.sha256 == digest:
+                return pin
+        return None
 
     @property
     def file(self) -> Path:
@@ -604,6 +620,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
     post_index = head.get("post_index", False)
     if type(post_index) is not bool:
         raise ShipError("ship.post_index must be true or false")
+    pins, candidates = _programs(data.get('programs', {}), folder)
     return Ship(
         folder=folder,
         name=head.get("name", folder.name),
@@ -624,7 +641,8 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         forward=_forward(data.get('forward', {})),
         push_reminder=_push_reminder(head.get("push_reminder")),
         pr_screen=_pr_screen(data.get("pr_screen")),
-        program_pins=_program_pins(data.get("programs", {}), folder),
+        program_pins=pins,
+        program_candidates=candidates,
         release_sources=_release_sources(head.get("release_sources", [])),
         resting_subscription_hold_unit=_resting_subscription_hold_unit(head.get("resting_subscription_hold_unit")),
         tended_by=_tender_name(head.get("tended_by"), folder),
@@ -669,7 +687,27 @@ def _release_sources(value: object) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _program_pins(programs: object, folder: Path) -> dict[str, ProgramPin]:
+def _programs(programs, folder):
+    if not isinstance(programs, dict):
+        raise ShipError("programs must be a table of program pins")
+    stable, candidates = {}, {}
+    for name, row in programs.items():
+        if isinstance(row, dict) and 'candidate' in row:
+            candidates[name] = row['candidate']
+            stable[name] = {key: value for key, value in row.items() if key != 'candidate'}
+        else:
+            stable[name] = row
+    pins = _program_pins(stable, folder)
+    alternatives = _program_pins(candidates, folder, suffix='.candidate')
+    for name, candidate in alternatives.items():
+        pin = pins[name]
+        first, second = pin.bundle or pin.path, candidate.bundle or candidate.path
+        if first == second or pin.sha256 == candidate.sha256:
+            raise ShipError(f'programs.{name}.candidate must be a separate artifact with a distinct digest')
+    return pins, alternatives
+
+
+def _program_pins(programs: object, folder: Path, *, suffix='') -> dict[str, ProgramPin]:
     if not isinstance(programs, dict):
         raise ShipError("programs must be a table of program pins")
     from .harness import get
@@ -677,7 +715,7 @@ def _program_pins(programs: object, folder: Path) -> dict[str, ProgramPin]:
 
     pins = {}
     for name, pin in programs.items():
-        section = f"programs.{name}"
+        section = f"programs.{name}{suffix}"
         if not supports_program_pin(get(name)):
             raise ShipError(f"{section}: executable pins are unsupported for this program")
         if not isinstance(pin, dict) or set(pin) != {"path", "sha256"}:

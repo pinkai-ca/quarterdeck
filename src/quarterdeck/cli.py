@@ -328,6 +328,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--release', action='store_true',
                    help="the seat's own word, for its own request alone: apply at the end of this turn without "
                         "waiting for what the seat has running, which is lost")
+    p = verb('release-move', cmd_release_move, 'move or return a seat on a verified release pair')
+    p.add_argument('seat')
+    p.add_argument('side', choices=('candidate', 'stable'))
+    p.add_argument('proof', help='the native release-pair proof name')
+    p.add_argument('--canary', action='store_true', help='this is a leg of the crew canary')
+    p.add_argument('--after', metavar='ORDER', help='the delivered and reported canary order from the last leg')
     p = verb("fresh", cmd_fresh, "relaunch a seat without resume: a new conversation, briefed, with its open messages")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p.add_argument('--cancel', nargs='?', const='*', metavar='REQUEST', help='cancel this request id, or all pending relaunches of the seat')
@@ -748,6 +754,22 @@ def cmd_ls(args: argparse.Namespace) -> Reading:
 def cmd_restart(args: argparse.Namespace) -> str:
     return relaunch(load_ship(args), args.seat, resume=True, cancel=getattr(args, 'cancel', None),
                     release=getattr(args, 'release', False))
+
+
+def cmd_release_move(args: argparse.Namespace) -> str:
+    from . import tended_access
+
+    ship = load_ship(args)
+    if tended_access.caller() is not None:
+        raise ShipError('release moves are requested from an operator shell')
+    ship.seat(args.seat)
+    result = service.request(ship.runtime, 'release-move', seat=args.seat, side=args.side, proof=args.proof,
+                             canary=args.canary, after=args.after)
+    if result.startswith(('pending:', 'qd stopped waiting')):
+        args.exit_code = 3
+    elif result.startswith(('refused:', 'unknown request')):
+        args.exit_code = 2
+    return result
 
 
 def cmd_refresh(args: argparse.Namespace) -> str:

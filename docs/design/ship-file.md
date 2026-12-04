@@ -79,6 +79,48 @@ carried record of that check beside it, the declaration written last. `tended_pi
 rollout read the evidence for a ship's active pin. The pin declaration above
 continues to accept a direct child of `runtime/programs`.
 
+### Move and return on a verified release pair
+
+Declare the candidate as a separate artifact with its own path and digest.
+
+```toml
+[programs.opencode.candidate]
+path = "runtime/programs/opencode-1.19.6/bin/opencode"
+sha256 = "<the candidate bundle digest>"
+```
+
+Independent starts keep each seat's last proved selection. Unmoved seats use
+the stable declaration during the wave. Both artifacts stay available while
+the wave or any seat refers to them. The stable declaration's ordinary tended
+pin sync leaves a declared pair to its own wave.
+
+The OpenCode qualification contract binds the fixed case source, reader and
+attribution stamps, exact case list, and input limits. It permits one bounded
+ordinary local task per disposable attempt. The queue, limit and refusal
+observations here describe that task. Admission also requires positive queue,
+limit and refusal evidence on each artifact for the supported local route.
+Qualification runs supplied by a test callback use a separate receipt
+location and cannot authorize a move.
+
+The service reads an owned, bounded completion receipt and the referenced
+native evidence for both directions and the applicable positive cases. Each
+piece binds the same witness, exact pair, release and verifier contracts,
+and provider route. Matching digests allow the adapter to inspect the
+evidence. The adapter must prove the recorded observations before the
+service can accept `qd release-move SEAT candidate PROOF --canary`. OpenCode
+admission stays held pending its measured native verifier. The canary moves forward, returns to `stable`, then
+moves forward again. The latter two requests each name the previous leg's
+delivered, closed and attributed order with `--after`. Other seats wait for
+those three proved legs. A human seat also needs the existing twenty-minute
+quiet proof and a fresh check of its empty composer and owned conversation.
+
+The service records intent before retirement and checks the same release,
+pool, process, record and quiet observations again immediately before
+stopping. An interrupted move can continue after a proved retirement if no
+start was attempted, or settle an already observed exact resume. Ambiguous
+evidence holds the wave for review. An unresolved seat keeps its prior
+selection and does not accept delivery on an unproved launch.
+
 ### Public order titles and grade reasons
 
 ```toml

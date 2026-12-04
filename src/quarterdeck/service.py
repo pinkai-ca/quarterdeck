@@ -1033,7 +1033,8 @@ class Service:
     def relaunch_intents(self) -> None:
         """A relaunch a stopped service left between its down and its up: finished once, here, before anything else
         reads the seat (relaunch_intent)."""
-        from . import relaunch_intent
+        from . import program_rollout, relaunch_intent
+        program_rollout.recover(self)
         relaunch_intent.finish(self)
 
     def reconcile(self) -> None:
@@ -1137,26 +1138,29 @@ class Service:
 
     def launch_openings(self) -> None:
         """Observe each reserved opening once; startup never sleeps in a service pass."""
-        from . import launch_opening, lifecycle
+        from . import launch_opening, lifecycle, program_rollout
         for seat in self.resolved_seats():
             if not getattr(seat.harness, 'requires_deferred_opening', False) or not seat.is_up:
                 continue
             try:
                 with lifecycle.claim(self.runtime, seat.name):
-                    launch_opening.advance(seat)
+                    if program_rollout.launch_held(seat) is None:
+                        launch_opening.advance(seat)
             except lifecycle.Busy:
                 continue
             except (ShipError, OSError, TmuxError) as error:
                 self.log('opening held', seat=seat.name, reason=str(error))
 
     def deliveries(self) -> None:
+        from . import program_rollout
+
         with post.reader_scope(store=self.store, attempts=self.attempts):
             select_results = getattr(self.attempts, 'delivery_results', self.attempts.latest)
             results = select_results()
             for seat in self.resolved_seats():
                 with Service.seat_guard(self, 'deliveries', seat):
-                    if seat.name in getattr(self.ship, 'forward', {}):
-                        continue  # declared forwarding disables dispatch at the old address
+                    if seat.name in getattr(self.ship, 'forward', {}) or program_rollout.launch_held(seat):
+                        continue  # the old address or unproved launch cannot take delivery
                     if seat.session.human:
                         from . import alarms, human_wake, turn_failure
                         from .auth_failure import status as authentication_status, waiting as authentication_waiting
@@ -1344,6 +1348,9 @@ class Service:
                          carried_head: str | None = None) -> str:
         """One seat's batch, with its existing lifecycle claim already held. ``carried_head``: the standing-orders
         head an earlier typing of this one message held (the door's one look retypes it with it)."""
+        from . import program_rollout
+        if reason := program_rollout.launch_held(seat):
+            return f'{seat.name}: delivery held ({reason})'
         if resend:
             from . import paste_refusal
             door = Door(seat)
@@ -1941,6 +1948,12 @@ class Service:
             # declaration and through the service's own seat, its kept continuation included (law: ship-file).
             self.refresh_ship()
             return self.control(self.seat(data["seat"]), data["name"], str(data["value"]))
+        if kind == "release-move":
+            from . import program_rollout
+            self.refresh_ship()
+            return program_rollout.move(self, self.seat(data['seat']), side=data.get('side'), proof=data.get('proof'),
+                                        canary=data.get('canary'), after=data.get('after'),
+                                        command=self.request_path.stem)
         if kind == "relaunch":
             return self.relaunch_request(data)
         if kind == "select":  # the seats failover acts on: a seat whose selection is unknown is held, not guessed

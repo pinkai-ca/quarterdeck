@@ -1,0 +1,516 @@
+"""Generated release pairs, native SQLite rows and stand-in seat lifecycle boundaries."""
+
+from contextlib import nullcontext
+from dataclasses import asdict
+from datetime import timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from quarterdeck import idle, pending, post, program_bundle, program_rollout as rollout, record_owner
+from quarterdeck import provenance, relaunch_intent, request_queue, resting_failover, seat as seats, ship, tended_sync
+from quarterdeck.harness import opencode_release, opencode_rollout, resume_target
+from quarterdeck.harness.types import Screen
+from quarterdeck.release_qualification import Release, State, _campaign
+from quarterdeck.release_discovery import write_state
+from quarterdeck.service import Service
+from tests.unit.test_opencode_record import AT, assistant, database, part, session, user
+
+PROGRAM = opencode_release.PROGRAM
+
+
+DIRECTIONS = {
+    'stable-to-candidate': ('stable', 'candidate'),
+    'candidate-to-stable': ('candidate', 'stable'),
+}
+
+
+def write_proof(path, data):
+    raw = (json.dumps(data, sort_keys=True) + '\n').encode()
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write_witness(origin, pins, releases):
+    folder = origin.runtime / 'program-releases' / PROGRAM
+    pairs = folder / 'pairs'
+    pairs.mkdir(mode=0o700)
+    witnesses = folder / 'witnesses'
+    witnesses.mkdir(mode=0o700)
+    witness = witnesses / 'generated'
+    witness.mkdir(mode=0o700)
+    artifacts = {side: rollout._binding(pin) for side, pin in pins.items()}
+    route = opencode_release.ROUTE
+    scope = dict(program=PROGRAM, artifacts=artifacts, releases={side: row['release'] for side, row in releases.items()},
+                 route=route, provider_route=provenance.provider_route(origin.pool('local')),
+                 verifier_contract=opencode_rollout.witness_contract())
+    envelope = dict(format=1, witness='generated', scope=scope)
+    legs = {}
+    for direction, (previous, following) in DIRECTIONS.items():
+        leg = {**envelope, 'result': 'proved', 'direction': direction, 'from': artifacts[previous],
+               'to': artifacts[following], 'evidence': {'observed': direction}}
+        legs[direction] = write_proof(witness / f'{direction}.json', leg)
+    positives = {}
+    required = opencode_rollout.required_positive_cases(route)
+    for side, artifact in artifacts.items():
+        evidence = {case: dict(result='proved', evidence={'observed': f'{side}/{case}'}) for case in required}
+        positives[side] = write_proof(witness / f'{side}-positive.json',
+                                    dict(**envelope, artifact=artifact, cases=evidence))
+    receipt = write_proof(witness / 'receipt.json', dict(**envelope, result='complete', legs=legs, positive=positives))
+    proof = pairs / 'fixture.json'
+    write_proof(proof, dict(format=1, program=PROGRAM, artifacts=artifacts, qualification=releases, cases=legs,
+                            witness={'id': 'generated', 'receipt': receipt}))
+    return proof, witness
+
+
+def verify_generated_witness(seat, receipt, legs, positives):
+    """Stand in only for the adapter's native evidence interpretation."""
+    return (all(leg['evidence']['observed'] == direction for direction, leg in legs.items())
+            and all(row['evidence']['observed'] == f'{side}/{case}'
+                    for side, positive in positives.items() for case, row in positive['cases'].items()))
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    folder = tmp_path / 'origin'
+    root = folder / 'runtime/programs'
+    root.mkdir(mode=0o700, parents=True)
+    declarations = []
+    for name, version in (('stable', '1.19.5'), ('candidate', '1.19.6')):
+        bundle = root / name
+        bundle.mkdir(mode=0o700)
+        entry = bundle / 'opencode'
+        entry.write_text(f'#!/bin/sh\n[ "$OPENCODE_DISABLE_AUTOUPDATE" = 1 ] || exit 2\nprintf "{version}\\n"\n')
+        entry.chmod(0o500)
+        digest = program_bundle.bundle_digest(bundle, Path('opencode'))
+        suffix = '.candidate' if name == 'candidate' else ''
+        declarations.append(f'[programs.opencode{suffix}]\npath = "runtime/programs/{name}/opencode"\nsha256 = "{digest}"\n')
+    (folder / 'ship.toml').write_text('''[ship]
+name = "generated"
+[pools.local]
+provider = "local"
+endpoint = "http://127.0.0.1:9/v1"
+[sessions.crew]
+[sessions.human]
+human = true
+[seats.worker]
+session = "crew"
+harness = "opencode"
+pool = "local"
+model = "generated-model"
+sandbox = false
+[seats.other]
+session = "crew"
+harness = "opencode"
+pool = "local"
+model = "generated-model"
+sandbox = false
+[seats.person]
+session = "human"
+harness = "opencode"
+pool = "local"
+model = "generated-model"
+sandbox = false
+''' + '\n'.join(declarations))
+    origin = ship.load(folder)
+    stable, candidate = origin.program_pins[PROGRAM], origin.program_candidates[PROGRAM]
+    pins = {'stable': stable, 'candidate': candidate}
+    releases = {}
+    for side, version in (('stable', '1.19.5'), ('candidate', '1.19.6')):
+        pin = pins[side]
+        release = Release(PROGRAM, opencode_release.PUBLISHER, version, 'linux-x64', '1' * 64,
+                          pin.sha256, opencode_release._contract(), opencode_release.ROUTE)
+        names = list(opencode_release.CASES)
+        evidence = {name: {'sha256': hashlib.sha256(name.encode()).hexdigest(), 'bytes': len(name)} for name in names}
+        state = State(asdict(release), names, used_date='2030-01-01', result='passed', cases=evidence,
+                      measurement_contract=release.contract)
+        with _campaign(origin.runtime, release, side, create=True, fixed=True) as directory:
+            write_state(directory.path, state)
+        releases[side] = {'release': asdict(release), 'campaign': side}
+
+    proof, witness = write_witness(origin, pins, releases)
+    native_verifier = opencode_rollout.verify_native_witness
+    monkeypatch.setattr(opencode_rollout, 'verify_native_witness', verify_generated_witness)
+    clock = [AT + timedelta(hours=2)]
+    events = []
+    lifecycle_checks = []
+    current = {}
+    by_pid = {}
+    counters = {'pid': 100}
+    store = post.Store(origin.runtime)
+    attempts = post.Attempts(origin.runtime)
+    monkeypatch.setattr(post, 'now', lambda: clock[0])
+
+    class Worker:
+        def __init__(self, name):
+            self.name, self.ship = name, origin
+            self.spec = self.declaration = origin.seat(name)
+            self.session = origin.session_of(self.spec)
+            self.tmux = None
+            self.pool = origin.pool('local')
+            self.home = origin.runtime / 'seats' / name / 'home'
+            self.trusted = origin.runtime / 'trusted' / name
+            self.trusted.mkdir(parents=True)
+            self.path = self.home / 'data-001' / 'opencode' / 'opencode.db'
+            with database(self.path) as conn:
+                session(conn)
+                user(conn, 'initial', 'root', 10, 'Generated initial input')
+                assistant(conn, 'initial-answer', 'initial', 'root', 20)
+            self.harness = self._adapter_for(self.spec)
+            self.interruption = None
+            self._begin(stable, '1.19.5', None)
+
+        def _begin(self, pin, version, resume):
+            counters['pid'] += 1
+            pid = counters['pid']
+            clock[0] += timedelta(seconds=1)
+            launch = seats.Launched(f'%{pid}', pid, clock[0].isoformat(), self.pool.name, resume,
+                                    [str(pin.path), '--model', f'{self.pool.name}/{self.spec.model}',
+                                     *(['--session', resume] if resume else [])],
+                                    version, PROGRAM, start=str(pid))
+            current[self.name] = launch
+            by_pid[pid] = pin.path
+
+        def launched(self):
+            return current.get(self.name)
+
+        def pane(self):
+            launch = self.launched()
+            return SimpleNamespace(id=launch.pane, pid=launch.pid, dead=False, in_mode=False) if launch else None
+
+        def _lifecycle_pane(self, launch):
+            return self.pane()
+
+        def record(self):
+            return self.path
+
+        lookup_record = record
+        _adapter_for = seats.Seat._adapter_for
+        strict_resume = seats.Seat.strict_resume
+        def _lifecycle(self, **kwargs):
+            lifecycle_checks.append(self.name)
+            return nullcontext()
+
+        _transition = lambda self: nullcontext()
+        _walled_now = _never_resumed = _screened = lambda self: False
+        _accept_pool = _admit_transition = lambda self: None
+
+        def _require_resume(self, expected=None):
+            target = resume_target.Target(self.harness.session_id(self.path), self.path)
+            if expected is not None and target != expected:
+                raise resume_target.Unproved(self.name)
+            return target
+
+        def _observe_selection(self):
+            return self._adapter_for(self.spec).version(), None
+
+        def _relaunch_down(self):
+            state = rollout._state(origin, PROGRAM)
+            assert state['pending']['stage'] == 'retiring'
+            launch = current.pop(self.name)
+            by_pid.pop(launch.pid)
+            events.append(('down', self.name, launch.pid))
+            if self.interruption == 'during stop':
+                raise KeyboardInterrupt
+
+        def _up(self, *, resume, observation, target):
+            assert resume and self._require_resume() == target
+            assert rollout.restarting(self)
+            state = rollout._state(origin, PROGRAM)
+            assert state['pending']['stage'] == 'launching'
+            pin = self.harness.program_pin
+            assert self._adapter_for(self.spec).program_pin == pin
+            self._begin(pin, observation[0], target.id)
+            events.append(('up', self.name, pin.sha256))
+            if self.interruption == 'after launch':
+                raise KeyboardInterrupt
+            if self.interruption == 'different join':
+                current[self.name] = seats.replace(self.launched(), resume='other-conversation')
+
+    workers = {name: Worker(name) for name in origin.seats}
+    samefile = rollout.os.path.samefile
+
+    def match_exe(left, right):
+        if str(left).startswith('/proc/'):
+            return by_pid.get(int(str(left).split('/')[2])) == right
+        return samefile(left, right)
+
+    monkeypatch.setattr(rollout.os.path, 'samefile', match_exe)
+    monkeypatch.setattr(seats, 'process_start', lambda pid: str(pid) if pid in by_pid else None)
+    monkeypatch.setattr(record_owner, 'pinned_reader', lambda seat, record: PROGRAM if seat.path == record else None)
+    monkeypatch.setattr(opencode_rollout, 'joined', lambda launch, target: launch.argv[-2:] == ['--session', target.id])
+    monkeypatch.setattr(pending, 'active', lambda seat: [])
+    monkeypatch.setattr(relaunch_intent, 'held', lambda seat: None)
+    monkeypatch.setattr(resting_failover, 'require_clear', lambda seat: None)
+    monkeypatch.setattr(idle, 'reading', lambda seat: (seat.harness.state(seat.path), None))
+    monkeypatch.setattr(request_queue, 'pending', lambda *args: [])
+    monkeypatch.setattr('quarterdeck.door.Door.screen', lambda self: Screen('', box='', working=False))
+
+    class ServiceStandIn:
+        ship, runtime = origin, origin.runtime
+        def seat(self, name):
+            return workers[name]
+        def log(self, *args, **kwargs):
+            pass
+        def refresh_ship(self):
+            pass
+        handoff_quiet = Service.handoff_quiet
+        relaunch_person_input = Mock(return_value={'at': (clock[0] - timedelta(minutes=21)).isoformat()})
+
+    service = ServiceStandIn()
+    service.store, service.attempts = store, attempts
+
+    def request(name, side='candidate', *, canary=True, after=None):
+        service.request_path = Path(f'{len(events)}-{name}-{side}.json')
+        return Service.answer(service, dict(kind='release-move', seat=name, side=side, proof='fixture',
+                                            canary=canary, after=after))
+
+    def continuation(name, label):
+        worker = workers[name]
+        clock[0] += timedelta(seconds=1)
+        order = store.new('order', 'ship', name, f'Generated {label} order')
+        launch = worker.launched()
+        attempt = attempts.open(order, name, launch.pane, launch.pid, launch.at)
+        attempts.close(attempt, 'delivered', 'generated record-confirmed delivery')
+        elapsed = int((clock[0] - AT).total_seconds() * 1000)
+        with database_connection(worker.path) as conn:
+            user(conn, label, 'root', elapsed + 5, post.delivered_forms(order)[0])
+            assistant(conn, label + '-answer', label, 'root', elapsed + 10)
+            part(conn, label + '-reply', label + '-answer', 'root', elapsed + 10,
+                 {'type': 'text', 'text': 'Generated reply'})
+        clock[0] += timedelta(seconds=1)
+        store.new('report', name, 'ship', 'Generated result', re=order.id)
+        return order.id
+
+    return SimpleNamespace(ship=origin, service=service, pins=pins, workers=workers, request=request,
+                           events=events, proof=proof, witness=witness, native_verifier=native_verifier,
+                           continuation=continuation, clock=clock, lifecycle_checks=lifecycle_checks)
+
+
+def database_connection(path):
+    import sqlite3
+    return sqlite3.connect(path)
+
+
+def complete_canary(world):
+    assert 'candidate' in world.request('worker')
+    one = world.continuation('worker', 'candidate')
+    assert 'stable' in world.request('worker', 'stable', after=one)
+    two = world.continuation('worker', 'returned')
+    assert 'candidate' in world.request('worker', after=two)
+
+
+def test_move_and_return_preserve_owned_history_and_independent_selection(world):
+    initial = opencode_rollout.history(world.workers['worker']._require_resume())
+    complete_canary(world)
+    worker, other = world.workers['worker'], world.workers['other']
+    assert worker.launched().resume == 'root'
+    assert worker._adapter_for(worker.spec).program_pin == world.pins['candidate']
+    assert other._adapter_for(other.spec).program_pin == world.pins['stable']
+    assert opencode_rollout.history(worker._require_resume(), prefix=initial['span']) == initial
+    assert all(pin.path.exists() for pin in world.pins.values())
+    copied = world.ship.folder.parent / 'disposable'
+    copied.mkdir()
+    (copied / 'ship.toml').write_text(world.ship.file.read_text())
+    peer = ship.load(copied)
+    ship.stage_program_pin(world.ship, peer, PROGRAM)
+    assert peer.program_candidates[PROGRAM].verified().is_relative_to(peer.runtime)
+    assert peer.program_pins[PROGRAM].verified().is_relative_to(peer.runtime)
+
+
+def test_human_gate_checks_canary_and_fresh_quiet_twice(world, monkeypatch):
+    with pytest.raises(rollout.Held, match='canary'):
+        world.request('person', canary=False)
+    complete_canary(world)
+    known = world.service.relaunch_person_input.return_value
+    recent = {'at': world.clock[0].isoformat()}
+    world.service.relaunch_person_input.side_effect = [known, recent]
+    before = list(world.events)
+    with pytest.raises(rollout.Held, match='twenty-minute quiet'):
+        world.request('person', canary=False)
+    assert world.events == before
+    assert 'wave held' in rollout.status(world.ship)[0]
+    with pytest.raises(rollout.Held, match='held for review'):
+        world.request('other', canary=False)
+
+
+def test_human_continues_on_proved_quiet_after_canary(world):
+    complete_canary(world)
+    assert 'candidate' in world.request('person', canary=False)
+    assert world.service.relaunch_person_input.call_count == 2
+    assert world.workers['person'].launched().resume == 'root'
+
+
+@pytest.mark.parametrize('boundary', ['after launch', 'during stop', 'after retired receipt'])
+def test_recovery_applies_only_a_known_untried_or_observed_transition(world, monkeypatch, boundary):
+    def forbidden(_):
+        pytest.fail('ordinary rollout storage forced a sync')
+
+    monkeypatch.setattr(os, 'fsync', forbidden)
+    monkeypatch.setattr(os, 'fdatasync', forbidden)
+    worker = world.workers['worker']
+    if boundary == 'after retired receipt':
+        original = rollout._save
+        def interrupt_before_start(ship, program, state):
+            if state.get('pending') and state['pending']['stage'] == 'launching':
+                raise KeyboardInterrupt
+            original(ship, program, state)
+        monkeypatch.setattr(rollout, '_save', interrupt_before_start)
+    else:
+        worker.interruption = boundary
+    with pytest.raises(KeyboardInterrupt):
+        world.request('worker')
+    state = rollout._state(world.ship, PROGRAM)
+    assert state['pending']['command'].endswith('worker-candidate')
+    with pytest.raises(rollout.Held, match='unresolved outcome'):
+        rollout.require_launch(worker)
+    if boundary == 'after retired receipt':
+        monkeypatch.setattr(rollout, '_save', original)
+    worker.interruption = None
+    rollout.recover(world.service)
+    rollout.recover(world.service)
+    state = rollout._state(world.ship, PROGRAM)
+    if boundary == 'during stop':
+        assert state['frozen'] and state['pending'] is not None
+        assert [event[0] for event in world.events] == ['down']
+    else:
+        assert state['pending'] is None and state['frozen'] is None
+        assert state['canary']['legs'] == ['candidate']
+        assert [event[0] for event in world.events] == ['down', 'up']
+
+
+def test_wrong_join_freezes_and_does_not_change_independent_selection(world):
+    world.workers['worker'].interruption = 'different join'
+    with pytest.raises(rollout.Held, match='original conversation'):
+        world.request('worker')
+    assert rollout.selected_pin(world.ship, PROGRAM, 'other') == world.pins['stable']
+    assert rollout._state(world.ship, PROGRAM)['frozen']
+    assert [event[0] for event in world.events] == ['down', 'up']
+
+
+def test_pair_requires_the_exact_applicable_qualification(world):
+    proof = json.loads(world.proof.read_text())
+    proof['qualification']['candidate']['release']['manifest_digest'] = '9' * 64
+    world.proof.write_text(json.dumps(proof))
+    with pytest.raises(rollout.Held, match='ordinary qualification'):
+        world.request('worker')
+    assert not world.events
+
+
+def rewrite_witness_document(world, filename, data, category, name):
+    pair = json.loads(world.proof.read_text())
+    receipt = world.witness / 'receipt.json'
+    completed = json.loads(receipt.read_text())
+    digest = write_proof(world.witness / filename, data)
+    completed[category][name] = digest
+    if category == 'legs':
+        pair['cases'][name] = digest
+    pair['witness']['receipt'] = write_proof(receipt, completed)
+    write_proof(world.proof, pair)
+
+
+def assert_unmoved(world, reason):
+    worker = world.workers['worker']
+    previous = worker.launched()
+    with pytest.raises(rollout.Held, match=reason):
+        world.request('worker')
+    assert worker.launched() == previous
+    assert rollout.selected_pin(world.ship, PROGRAM, worker.name) == world.pins['stable']
+    assert rollout._state(world.ship, PROGRAM) is None
+    assert not world.lifecycle_checks
+    assert not world.events
+
+
+@pytest.mark.parametrize('direction', DIRECTIONS)
+@pytest.mark.parametrize(('defect', 'reason'), [
+    ('missing', 'evidence is missing'),
+    ('changed', 'record changed or its digest differs'),
+    ('oversized', 'exceeded its bound'),
+    ('wrong route', 'differs from the declared pair, contract or route'),
+    ('wrong artifact', 'differs from the declared pair, contract or route'),
+    ('wrong contract', 'differs from the declared pair, contract or route'),
+    ('unproved', 'witness leg is unproved'),
+    ('adapter rejects', 'adapter could not prove'),
+])
+def test_each_retained_leg_must_prove_the_exact_move(world, direction, defect, reason):
+    filename = f'{direction}.json'
+    path = world.witness / filename
+    if defect == 'missing':
+        path.unlink()
+    elif defect == 'changed':
+        path.write_bytes(path.read_bytes() + b' ')
+    elif defect == 'oversized':
+        path.write_bytes(b' ' * (rollout.LIMIT + 1))
+    else:
+        data = json.loads(path.read_text())
+        if defect == 'wrong route':
+            data['scope']['provider_route']['address'] = 'f' * 64
+        elif defect == 'wrong artifact':
+            data['scope']['artifacts']['stable']['sha256'] = 'f' * 64
+        elif defect == 'wrong contract':
+            data['scope']['releases']['candidate']['contract'] = 'f' * 64
+        elif defect == 'unproved':
+            data['result'] = 'unproved'
+        else:
+            data['evidence'] = {'observed': 'unrelated'}
+        rewrite_witness_document(world, filename, data, 'legs', direction)
+    assert_unmoved(world, reason)
+
+
+def test_digest_only_pair_cannot_grant_admission(world):
+    pair = json.loads(world.proof.read_text())
+    del pair['witness']
+    write_proof(world.proof, pair)
+    assert_unmoved(world, 'completed native witness reference is missing')
+
+
+def test_incomplete_native_witness_cannot_grant_admission(world):
+    receipt = world.witness / 'receipt.json'
+    completed = json.loads(receipt.read_text())
+    completed['result'] = 'interrupted'
+    pair = json.loads(world.proof.read_text())
+    pair['witness']['receipt'] = write_proof(receipt, completed)
+    write_proof(world.proof, pair)
+    assert_unmoved(world, 'witness did not complete')
+
+
+def test_production_adapter_holds_even_complete_envelopes_until_native_verifier_exists(world, monkeypatch):
+    monkeypatch.setattr(opencode_rollout, 'verify_native_witness', world.native_verifier)
+    assert_unmoved(world, 'native move-and-return verifier is pending')
+
+
+@pytest.mark.parametrize('side', ['stable', 'candidate'])
+@pytest.mark.parametrize('case', ['queued-input', 'limit', 'refusal'])
+def test_an_ordinary_receipt_cannot_replace_a_required_positive_case(world, side, case):
+    filename = f'{side}-positive.json'
+    positive = json.loads((world.witness / filename).read_text())
+    del positive['cases'][case]
+    rewrite_witness_document(world, filename, positive, 'positive', side)
+    assert_unmoved(world, 'required positive native cases are unproved')
+
+
+def test_changed_retained_evidence_is_rechecked_immediately_before_retirement(world, monkeypatch):
+    observe = rollout._observe
+
+    def change_after_observing(*args):
+        result = observe(*args)
+        record = world.witness / 'candidate-to-stable.json'
+        record.write_bytes(record.read_bytes() + b' ')
+        return result
+
+    monkeypatch.setattr(rollout, '_observe', change_after_observing)
+    worker = world.workers['worker']
+    previous = worker.launched()
+    with pytest.raises(rollout.Held, match='record changed or its digest differs'):
+        world.request('worker')
+    assert worker.launched() == previous
+    assert rollout.selected_pin(world.ship, PROGRAM, worker.name) == world.pins['stable']
+    assert rollout._state(world.ship, PROGRAM)['frozen']
+    assert rollout._state(world.ship, PROGRAM)['pending'] is None
+    assert not world.events

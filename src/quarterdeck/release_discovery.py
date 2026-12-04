@@ -103,13 +103,18 @@ def poll_lock(path, opener=owned_file):
 
 def write_state(folder, state):
     """Publish a private state record while its campaign lock is held."""
-    temporary = folder / '.state.tmp'
+    write_record(folder, 'state.json', asdict(state))
+
+
+def write_record(folder, name, fields):
+    """Publish an owned JSON record while its caller holds the record lock."""
+    temporary = folder / f'.{name.removesuffix(".json")}.tmp'
     temporary.unlink(missing_ok=True)
     fd = owned_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     with os.fdopen(fd, 'w', encoding='ascii') as stream:
-        json.dump(asdict(state), stream, allow_nan=False)
+        json.dump(fields, stream, allow_nan=False)
         stream.write('\n')
-    temporary.replace(folder / 'state.json')
+    temporary.replace(folder / name)
 
 
 class Budget:

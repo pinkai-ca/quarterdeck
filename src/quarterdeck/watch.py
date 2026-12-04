@@ -1459,9 +1459,9 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
                                  for path in sorted((ship.runtime / "requests").glob("*.claimed"))]
     now = post.now()
     from . import brief_change, compaction_alert, jail_end, ledger_recovery, model_mismatch, pr_screen, stop_barrier, write_bound
-    from . import program_holds, raise_notice
+    from . import program_holds, program_rollout, raise_notice
     outcomes, outcome_errors = check_reading if check_reading is not None else check_outcome.collect(ship.runtime)
-    release_failures, release_notices = [], []
+    release_failures, release_notices = program_rollout.status(ship), []
     if getattr(ship, "release_sources", ()):
         from .harness.release_sources import adapters
 

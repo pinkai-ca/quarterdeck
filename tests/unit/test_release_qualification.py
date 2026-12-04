@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import daily_live, disposable_lease, program_bundle, record_owner, release_discovery, release_qualification as qualification
-from quarterdeck.harness import opencode_release as opencode
+from quarterdeck.harness import opencode_cases, opencode_release as opencode
 from quarterdeck.harness.opencode import OpenCodeHarness
 from quarterdeck.ship import load
 from tests.unit.test_program_bundles import DECLARATION
@@ -173,12 +173,14 @@ def test_local_disposable_reserves_each_case_and_publishes_only_complete_receipt
     assert qualify(candidate, TOMORROW, measure) == 'passed'
     assert observed == list(opencode.CASES)
     assert len(candidate.paths) == 1 and not candidate.paths[0].exists()
-    receipt = opencode.admitted(candidate.origin, candidate.release, 'generated')
+    receipt = json.loads(candidate.state.read_text())
     assert set(receipt['cases']) == set(opencode.CASES)
+    assert receipt['measurement_contract'] is None
+    assert opencode.admitted(candidate.origin, candidate.release, 'generated') is None
     for field in ('manifest_digest', 'bundle_digest', 'contract', 'route'):
         wrong = replace(candidate.release, **{field: 'a' * 64})
         assert opencode.admitted(candidate.origin, wrong, 'generated') is None
-    assert qualification.admitted(candidate.origin, candidate.release, 'generated', ['launch']) is None
+    assert qualification.admitted(candidate.origin, candidate.release, 'generated') is None
     assert qualify(candidate, TOMORROW + timedelta(days=1), measure) == 'passed'
     assert observed == list(opencode.CASES)
 
@@ -312,7 +314,7 @@ def test_deferred_campaign_uses_the_same_verified_candidate_on_its_next_day(cand
     assert pin.path.stat().st_ino == before.st_ino
     assert publisher.seen.count(publisher.asset) == 1
     assert qualify(candidate, day, measure) == 'passed'
-    assert opencode.admitted(candidate.origin, release, 'generated')['release'] == release.__dict__
+    assert json.loads(candidate.state.read_text())['release'] == release.__dict__
 
 
 @pytest.mark.parametrize('same_identity', [True, False])
@@ -362,3 +364,123 @@ def test_discovery_copy_observes_elapsed_and_byte_bounds():
     elapsed[0] = 0
     with pytest.raises(ValueError, match='exceeded a bound'):
         release_discovery.bounded_copy(BytesIO(b'abcd'), BytesIO(), 3, budget)
+
+
+def test_fixed_admission_rejects_a_generated_stub_and_an_old_case_contract(candidate, monkeypatch):
+    name = 'generated'
+    measure = lambda case, *args: case.encode()
+    assert qualify(candidate, TODAY, measure) == 'deferred'
+    assert qualify(candidate, TOMORROW, measure) == 'passed'
+    assert opencode.admitted(candidate.origin, candidate.release, name) is None
+
+    with qualification._campaign(candidate.origin.runtime, candidate.release, name, fixed=True, create=True) as folder:
+        state = qualification.State(**json.loads(candidate.state.read_text()))
+        # A generated receipt copied into the fixed location still has no measurement contract.
+        release_discovery.write_state(folder.path, state)
+        assert opencode.admitted(candidate.origin, candidate.release, name) is None
+        # This receipt stands in for the output of the adapter-owned driver.
+        state = replace(state, measurement_contract=candidate.release.contract)
+        release_discovery.write_state(folder.path, state)
+        assert opencode.admitted(candidate.origin, candidate.release, name) is not None
+        monkeypatch.setattr(opencode_cases, 'LIMITS', replace(opencode_cases.LIMITS, order_bytes=1536))
+        assert opencode_cases.contract() != candidate.release.contract
+        assert opencode.admitted(candidate.origin, candidate.release, name) is None
+
+    with pytest.raises(TypeError, match='measure'):
+        opencode.qualify_fixed(candidate.origin, candidate.scratch, candidate.release, name, measure=measure)
+
+
+def test_registered_fixed_cases_observe_a_bounded_generated_task(candidate, monkeypatch):
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    from quarterdeck import post
+    from quarterdeck.harness.types import Screen
+    from tests.unit.test_opencode_record import AT, MS, assistant, database, part, session, user
+
+    mocked_probe = Mock()
+    pane = SimpleNamespace(id='%1', pid=5)
+    clock = [AT + timedelta(milliseconds=10)]
+    monkeypatch.setattr(post, 'now', lambda: clock[0])
+    monkeypatch.setattr('quarterdeck.door.Door.screen', lambda self: Screen('', box='', working=False))
+
+    @contextmanager
+    def temporary(ship, tmux, spec, orders, purpose, *, installed_version, check_inbox):
+        assert disposable_lease.refusal(ship) is None
+        assert check_inbox and purpose == 'release qualification'
+        home = ship.runtime / 'generated-case'
+        record = home / 'data-001/opencode/opencode.db'
+        launch = SimpleNamespace(argv=[str(ship.program_pins['opencode'].path)], version=installed_version,
+                                 when=AT)
+        reader = OpenCodeHarness()
+        seat = SimpleNamespace(name=spec.name, ship=ship, home=home, tmux=tmux, harness=reader, is_up=True,
+                               launched=lambda: launch, pane=lambda: pane, record=lambda: record)
+        yield seat
+
+    def probe(ship, seat, orders, *, minimal, input_bytes, patience):
+        assert minimal and input_bytes == opencode_cases.LIMITS.order_bytes
+        assert patience == opencode_cases.LIMITS.patience_seconds
+        assert seat._startup_input_bytes == opencode_cases.LIMITS.opening_bytes
+        mocked_probe()
+        store = post.Store(ship.runtime)
+        order = store.new('order', 'ship', seat.name, 'Write the generated proof.')
+        orders.append(order)
+        with database(seat.record()) as conn:
+            session(conn)
+            user(conn, 'input', 'root', 20, post.delivered_forms(order)[0])
+            assistant(conn, 'tool', 'input', 'root', 30, finish='tool-calls')
+            part(conn, 'tool-part', 'tool', 'root', 31, {
+                'type': 'tool', 'tool': 'bash',
+                'state': {'status': 'completed', 'time': {'start': MS + 30, 'end': MS + 35}},
+            })
+            assistant(conn, 'answer', 'input', 'root', 50)
+        clock[0] = AT + timedelta(milliseconds=40)
+        store.new('report', seat.name, 'ship', 'Written.', re=order.id)
+        return [SimpleNamespace(passed=True)]
+
+    monkeypatch.setattr(opencode_cases, 'temporary_seat', temporary)
+    monkeypatch.setattr(opencode_cases.check, 'probe', probe)
+    monkeypatch.setattr(record_owner, 'pinned_reader', lambda seat, record: 'opencode')
+
+    def run(day):
+        return opencode.qualify_fixed(candidate.origin, candidate.scratch, candidate.release, 'fixed-task',
+                                     qd='/synthetic/qd', now=day)
+
+    assert run(TODAY) == 'deferred'
+    assert run(TOMORROW) == 'passed'
+    admitted = opencode.admitted(candidate.origin, candidate.release, 'fixed-task')
+    assert set(admitted['cases']) == set(opencode_cases.CASES)
+    mocked_probe.assert_called_once()
+    assert not candidate.paths[0].exists()
+
+
+def test_candidate_qualification_selects_its_artifact_in_the_disposable_only(candidate):
+    from quarterdeck import ship
+
+    origin = candidate.origin
+    stable = origin.runtime / 'programs/stable'
+    stable.mkdir(mode=0o700)
+    executable = stable / 'opencode'
+    executable.write_bytes(b'#!/bin/sh\nprintf "1.19.5\\n"\n')
+    executable.chmod(0o500)
+    digest = program_bundle.bundle_digest(stable, executable.relative_to(stable))
+    declaration = origin.file.read_text().replace(f'runtime/programs/{candidate.pin.program_path}',
+                                                  'runtime/programs/stable/opencode').replace(candidate.pin.sha256, digest)
+    origin.file.write_text(declaration + f'''
+[programs.opencode.candidate]
+path = "runtime/programs/{candidate.pin.program_path}"
+sha256 = "{candidate.pin.sha256}"
+''')
+    candidate.origin = ship.load(origin.folder)
+    paired_declaration = candidate.origin.file.read_bytes()
+
+    def measure(case, copied, *args):
+        assert copied.program_pins['opencode'].sha256 == candidate.pin.sha256
+        assert copied.program_candidates['opencode'].sha256 == digest
+        assert candidate.origin.program_pins['opencode'].sha256 == digest
+        return case.encode()
+
+    assert qualify(candidate, TODAY, measure) == 'deferred'
+    assert qualify(candidate, TOMORROW, measure) == 'passed'
+    assert candidate.origin.file.read_bytes() == paired_declaration
+    assert ship.load(origin.folder).program_pins['opencode'].sha256 == digest

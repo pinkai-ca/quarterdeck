@@ -19,8 +19,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .. import check, post_dir, program_bundle, release_discovery as discovery, release_qualification as qualification, write_bound
 from ..ship import ProgramPin, ProgramPinError, program_adapter
-from . import reader_stamp
 from .opencode import OpenCodeHarness
+from .opencode_cases import CASES, contract as _contract
 
 PROGRAM = 'opencode'
 PUBLISHER = 'anomalyco.opencode'
@@ -29,11 +29,9 @@ MANIFEST = 'https://api.github.com/repos/anomalyco/opencode/releases/latest'
 VERSION = re.compile(r'1\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)')
 PLATFORMS = {'x86_64': 'linux-x64', 'aarch64': 'linux-arm64'}
 ROUTE = 'keyless-loopback'
-CASES = ('launch', 'startup-record', 'quiet', 'queued-input', 'tool', 'turn',
-         'receipt', 'limit', 'refusal', 'record-read', 'attribution')
+
 STAGING_NAME = re.compile(r'\.opencode-source-[a-z0-9_]{8}')
-CONTRACT_FILES = ('harness/opencode_program.py', 'harness/opencode_release.py', 'release_qualification.py',
-                  'door.py', 'idle.py')
+
 
 
 @dataclass(frozen=True)
@@ -67,14 +65,6 @@ def _publisher_asset(raw, native):
     identity = json.dumps([tag, filename, url, digest, size], separators=(',', ':')).encode()
     return PublisherAsset(tag[1:], native, hashlib.sha256(identity).hexdigest(), url, digest[7:], size)
 
-
-def _contract():
-    readers = reader_stamp.readers()[PROGRAM]
-    attribution = reader_stamp.attributions()[PROGRAM]
-    control = reader_stamp.files_stamp(CONTRACT_FILES)
-    if None in (readers, attribution, control):
-        raise qualification.Held('reader contract unavailable')
-    return hashlib.sha256(json.dumps((readers, attribution, control)).encode()).hexdigest()
 
 
 def _release(asset, pin):
@@ -315,11 +305,20 @@ def _candidate(runtime, candidate):
     return pin, release
 
 
-def qualify(origin, scratch, release, campaign, measure, *, prepare=None, **options):
+def _require_staged(origin, release):
     _local_contract(origin, release)
     verified, discovered = staged(origin.runtime)
-    if discovered != release or origin.program_pins.get(PROGRAM) != verified:
+    if discovered != release or origin.artifact(PROGRAM, release.bundle_digest) != verified:
         raise qualification.Held('candidate declaration differs from the publisher receipt')
+
+
+def qualify_fixed(origin, scratch, release, campaign, **options):
+    return qualification.qualify_fixed(origin, scratch, release, campaign, **options)
+
+
+def qualify(origin, scratch, release, campaign, measure, *, prepare=None, **options):
+    _require_staged(origin, release)
+
     def preflight(case, copied, tmux, qd, env):
         _local_contract(copied, release)
         if case == 'launch' and program_adapter(copied, OpenCodeHarness()).version() != release.version:
@@ -335,4 +334,4 @@ def admitted(ship, release, campaign):
         _local_contract(ship, release)
     except qualification.Held:
         return None
-    return qualification.admitted(ship, release, campaign, CASES)
+    return qualification.admitted(ship, release, campaign)

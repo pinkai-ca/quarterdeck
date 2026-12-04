@@ -177,6 +177,9 @@ def carry(tender, peer, *, quiet) -> list[dict]:
         row = dict(program=program, state='failed', version=None, reason=None)
         rows.append(row)
         own = peer.program_pins.get(program)
+        if program in getattr(peer, 'program_candidates', {}) or program in getattr(tender, 'program_candidates', {}):
+            row.update(state='kept', reason='the declared release pair is managed by its own wave')
+            continue
         if program not in tender.program_pins:
             row.update(state='kept', reason=f'the tender declares no {program} pin; the ship\'s own pin is kept')
             continue

@@ -1,6 +1,6 @@
 """One campaign record and an exact eligibility receipt for program qualification."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 import hashlib
@@ -57,11 +57,12 @@ class State:
     reserved: str | None = None
     teardown_pending: bool = False
     reason: str | None = None
+    measurement_contract: str | None = None
     cases: dict = field(default_factory=dict)
 
 
 @contextmanager
-def _campaign(runtime, release, campaign, *, create=False):
+def _campaign(runtime, release, campaign, *, create=False, fixed=False):
     if not LABEL.fullmatch(campaign):
         raise ValueError('invalid release campaign')
     with discovery.directory(runtime) as runtime_folder:
@@ -69,22 +70,23 @@ def _campaign(runtime, release, campaign, *, create=False):
                                  create=create) as parent:
             with discovery.directory(parent.path / release.program, 0o700,
                                      create=create) as program:
-                with discovery.directory(program.path / f'qualification-{campaign}', 0o700,
-                                         create=create) as folder:
+                name = f'fixed-qualification-{campaign}' if fixed else f'qualification-{campaign}'
+                with discovery.directory(program.path / name, 0o700, create=create) as folder:
                     yield folder
 
 
-def _read(folder, release, cases):
+def _read(folder, release, cases, measurement_contract=None):
     try:
         fd = discovery.owned_file(folder.path / 'state.json', os.O_RDONLY)
     except FileNotFoundError:
-        return State(asdict(release), list(cases))
+        return State(asdict(release), list(cases), measurement_contract=measurement_contract)
     with os.fdopen(fd, 'rb') as stream:
         raw = stream.read(discovery.METADATA_BYTES + 1)
     if len(raw) > discovery.METADATA_BYTES:
         raise Held('qualification state oversized')
     state = State(**json.loads(raw))
     if (state.release != asdict(release) or state.required != list(cases)
+            or state.measurement_contract != measurement_contract
             or not isinstance(state.cases, dict) or not state.cases.keys() <= set(cases)
             or state.reserved is not None and state.reserved not in cases
             or state.used_date is not None and discovery.used_day(state.used_date) is None
@@ -140,10 +142,11 @@ def _evidence(value):
 
 
 def _check_pin(ship, release):
-    pin = ship.program_pins.get(release.program)
-    if pin is None or pin.sha256 != release.bundle_digest:
+    pin = ship.artifact(release.program, release.bundle_digest)
+    if pin is None:
         raise Held('candidate is not the exact declared artifact')
     pin.verified()
+    return pin
 
 
 def _cases(cases):
@@ -155,20 +158,33 @@ def _cases(cases):
 
 
 def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None, now=None, qd=None):
-    """Run adapter cases on a staged disposable after reserving the day and each case.
+    """Exercise generated cases in a campaign that grants no launch eligibility."""
+    def driver(*args):
+        return nullcontext((prepare, measure))
 
-    A case returns its bounded evidence projection only after it has proved its
-    facts. Cases can resume on a fresh disposable, carrying completed evidence.
-    Adapter preflight can decline before a case is reserved. A reserved case
-    with an interrupted outcome holds the campaign for a person.
-    """
+    return _run(origin, scratch, release, campaign, cases, driver, now=now, qd=qd)
+
+
+def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None):
+    """Use only the registered adapter's fixed driver and case contract."""
+    from .harness.release_sources import qualification_suite
+
+    suite = qualification_suite(release.program)
+    if suite is None or (contract := suite.contract()) != release.contract:
+        raise Held('fixed qualification contract is unavailable or changed')
+    suite.require_origin(origin, release)
+    return _run(origin, scratch, release, campaign, suite.CASES, suite.driver,
+                measurement_contract=contract, now=now, qd=qd)
+
+
+def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None):
     names = _cases(cases)
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    with _campaign(origin.runtime, release, campaign, create=True) as folder:
+    with _campaign(origin.runtime, release, campaign, create=True, fixed=measurement_contract is not None) as folder:
         with discovery.poll_lock(folder.path / 'poll.lock') as owned:
             if not owned:
                 return 'busy'
-            state = _read(folder, release, names)
+            state = _read(folder, release, names, measurement_contract)
 
             def save(next_state):
                 nonlocal state
@@ -184,27 +200,29 @@ def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None,
                 return 'deferred'
 
             def exercise(copied, tmux, executable, env):
-                for name in names:
-                    if name in state.cases:
-                        continue
-                    if prepare is not None:
-                        prepare(name, copied, tmux, executable, env)
-                    save(replace(state, reserved=name))
-                    try:
-                        observed = _evidence(measure(name, copied, tmux, executable, env))
-                    except BaseException as error:
-                        reason = 'baseline record oversized' if isinstance(error, StartupOversized) else 'case outcome unknown'
-                        save(replace(state, result='held', reason=reason))
-                        raise
-                    save(replace(state, reserved=None, cases={**state.cases, name: observed}))
+                with driver(copied, tmux, release, executable, env) as (prepare, measure):
+                    for name in names:
+                        if name in state.cases:
+                            continue
+                        if prepare is not None:
+                            prepare(name, copied, tmux, executable, env)
+                        save(replace(state, reserved=name))
+                        try:
+                            observed = _evidence(measure(name, copied, tmux, executable, env))
+                        except BaseException as error:
+                            reason = 'baseline record oversized' if isinstance(error, StartupOversized) else 'case outcome unknown'
+                            save(replace(state, result='held', reason=reason))
+                            raise
+                        save(replace(state, reserved=None, cases={**state.cases, name: observed}))
 
             def teardown(removed):
                 save(replace(state, result='held', teardown_pending=not removed))
 
             try:
-                _check_pin(origin, release)
+                pin = _check_pin(origin, release)
                 save(replace(state, teardown_pending=True))
-                run = daily_live.invoke(origin, release.program, scratch, qd, exercise=exercise, after_teardown=teardown)
+                run = daily_live.invoke(origin, release.program, scratch, qd, exercise=exercise,
+                                        after_teardown=teardown, artifact=pin)
             except (OSError, ShipError):
                 save(replace(state, result='held'))
                 return 'held'
@@ -214,12 +232,20 @@ def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None,
             return state.result
 
 
-def admitted(ship, release, campaign, cases):
-    """Return exact, complete case receipts for this declaration and route, or hold."""
-    names = _cases(cases)
+def admitted(ship, release, campaign):
+    """Return only exact receipts from the currently registered fixed case driver."""
+    from .harness.release_sources import qualification_suite
+
+    suite = qualification_suite(release.program)
+    if suite is None:
+        return None
     try:
-        with _campaign(ship.runtime, release, campaign) as folder:
-            state = _read(folder, release, names)
+        contract = suite.contract()
+        if contract != release.contract:
+            return None
+        names = _cases(suite.CASES)
+        with _campaign(ship.runtime, release, campaign, fixed=True) as folder:
+            state = _read(folder, release, names, contract)
         if (state.result != 'passed' or state.reserved is not None or state.teardown_pending
                 or set(state.cases) != set(names)):
             return None

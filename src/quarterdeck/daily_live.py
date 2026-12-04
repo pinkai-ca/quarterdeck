@@ -426,7 +426,7 @@ def week_used(program: str, runtime: Path) -> str | None:
 
 
 def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
-           exercise=None, after_teardown=None) -> CheckRun:
+           exercise=None, after_teardown=None, artifact=None) -> CheckRun:
     """``qd check PROGRAM --minimal`` with every copied seat's workspace inside the throwaway.
 
     The workspace sits beside the copied ship, outside its folder and away from the originating project.
@@ -474,6 +474,16 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         # read or written. A private version home is made only inside a fenced runtime (_version_in_runtime).
         shipmod.fence(copied)
         shipmod.stage_program_pin(origin, copied, program)
+        if artifact is not None and origin.program_pins.get(program) != artifact:
+            if origin.program_candidates.get(program) != artifact:
+                raise ShipError('qualification names an undeclared artifact')
+            stable = copied.program_pins[program]
+            candidate = copied.program_candidates[program]
+            for section, pin in ((f'programs.{program}', candidate), (f'programs.{program}.candidate', stable)):
+                declaration = shipmod.edit(declaration, section, 'path', f'runtime/programs/{pin.program_path}')
+                declaration = shipmod.edit(declaration, section, 'sha256', pin.sha256)
+            durable.replace_file(folder / 'ship.toml', declaration)
+            copied = shipmod.load(folder)
         if origin.code == "checkout":
             qd = qd or installed_qd(origin)
         else:
