@@ -974,6 +974,10 @@ class Collector:
     def queue_input(self, ticket):
         if self.wait(ticket, self.working_tool) is None:
             raise Stop('working tool unconfirmed')
+        # While the foreground Bash holds the turn, the first ship message completes the armed watch. Its enqueue
+        # comes before the queue input, since a watch completion is absorbed only with the queue empty.
+        self.ship_message('first')
+        self.wait(ticket, lambda: self.watch_progress()[1] >= 1)
         try:
             self.press_input(ticket)
             if joined := self.wait(ticket, lambda: self.queue_frame()):
@@ -988,6 +992,13 @@ class Collector:
         if self.composer_frames.keys() == evidence.COMPOSER_FRAMES:
             if proof := self.capture('composer', {'launch': self.launch, 'frames': dict(self.composer_frames)}):
                 yield proof
+        if proof := self.wait(ticket, lambda: self.record_capture('busy-watch')):
+            yield proof
+        # The watch re-arms on its own instruction; the second message wakes its one callback turn, which re-arms
+        # it again (own-watch, proved once the manual compaction restores it).
+        if self.wait(ticket, lambda: self.watch_progress()[0] >= 2):
+            self.ship_message('second')
+            self.wait(ticket, lambda: self.watch_progress()[0] >= 3 and self.watch_progress()[2] >= 1)
 
     def queue_frame(self):
         if found := self.inspect():
@@ -1031,9 +1042,55 @@ class Collector:
         self.press_input(ticket)
         if proof := self.wait(ticket, lambda: self.record_capture('manual-compact')):
             yield proof
+        if proof := self.wait(ticket, lambda: self.record_capture('own-watch')):
+            yield proof
         for name in ('reactive-compact', 'terminal-overload', 'usage-refusal'):
             if proof := self.record_capture(name):
                 yield proof
+
+    def ship_message(self, which):
+        """One ship message to the throwaway seat, which its armed inbox watch reads. A post, never a typed input."""
+        from .. import post
+        post.Store(self.seat.ship.runtime).new('order', 'release-qualification', self.seat.name,
+                                               f'Synthetic qualification message, the {which}. No action is needed.',
+                                               subject='Qualification watch probe')
+
+    def watch_progress(self):
+        found = self.record()
+        if found is None:
+            return 0, 0, 0
+        try:
+            return evidence.watch_progress(found[1]['record'], self.launch, found[1]['session'])
+        except (ValueError, RecursionError):
+            return 0, 0, 0
+
+    def restart(self, ticket):
+        """A background Bash acknowledged at its start, its turn closed with the cost checkpoint while it runs, then
+        the candidate stopped and resumed on the same version: bash-restart."""
+        if self.wait(ticket, self.ready) is None:
+            raise Stop('working tool unconfirmed')
+        (self.seat.ship.workspace / '.qualification-restart').touch(exist_ok=False)
+        self.press_input(ticket)
+
+        def closed():
+            found = self.record()
+            return found is not None and evidence.restart_turn_closed(found[1]['record'], self.launch,
+                                                                      found[1]['session'])
+
+        if not self.wait(ticket, closed):
+            raise Stop('working tool unconfirmed')
+        before = dict(self.launch)
+        try:
+            self.seat.restart(strict=(forms.PROGRAM, self.candidate.sha256))
+        except (OSError, ValueError, TmuxError, Exception) as error:
+            if isinstance(error, Stop):
+                raise
+            raise Stop('launch failed') from None
+        self.started(self.seat, self.candidate, resumed=True)
+        if self.wait(ticket, lambda: self.ready('candidate ready')) is None:
+            raise Stop(CANDIDATE_COMPOSER_UNPROVED)
+        if proof := self.wait(ticket, lambda: self.record_capture('bash-restart', before=before)):
+            yield proof
 
     def closed(self, ticket):
         found = self.record()
@@ -1068,6 +1125,7 @@ class Collector:
             forms.Step.CANDIDATE_QUEUE: self.queue_input,
             forms.Step.CANDIDATE_TASK: self.task_input,
             forms.Step.CANDIDATE_COMPACT: self.compact,
+            forms.Step.CANDIDATE_RESTART: self.restart,
             forms.Step.CLOSE: self.closed,
         }.get(ticket.step)
         if action is not None:

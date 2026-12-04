@@ -45,6 +45,7 @@ class Step(StrEnum):
     CANDIDATE_QUEUE = 'candidate queue input'
     CANDIDATE_TASK = 'candidate task input'
     CANDIDATE_COMPACT = 'candidate manual compact'
+    CANDIDATE_RESTART = 'candidate same-version restart'
     CLOSE = 'private cleanup'
 
 
@@ -69,7 +70,6 @@ CASES = (
          (NATIVE,)),
     Case(Step.CANDIDATE_RESUME, 'remote-resume', 'observed remote connections on both launches of the same conversation',
          (NATIVE,)),
-    Case(Step.CANDIDATE_RESUME, 'bash-restart', 'acknowledged foreground Bash followed by the same-version stop join'),
     Case(Step.CANDIDATE_SCREEN, 'effort', 'measured selection and matching dated native result'),
     Case(Step.CANDIDATE_SCREEN, 'status-line', 'native model, effort and context callback plus measured idle footer'),
     Case(Step.CANDIDATE_SCREEN, 'allowance', 'measured status and allowance fields from the same pool',
@@ -85,7 +85,6 @@ CASES = (
     Case(Step.CANDIDATE_QUEUE, 'composer',
          'empty, held and folded boxes with measured geometry; expanded boxes not yet measured'),
     Case(Step.CANDIDATE_QUEUE, 'busy-watch', 'bound absorbed_mid_turn removal, attachment and timed root close'),
-    Case(Step.CANDIDATE_QUEUE, 'own-watch', 'bound watch completion, resume or compact restoration, and re-arm'),
     Case(Step.CANDIDATE_QUEUE, 'remote-wake', 'observed remote wake and measured person quiet interval', (WITNESS,)),
     Case(Step.CANDIDATE_TASK, 'bash-timed', 'timed native Bash call and result for the same tool ID'),
     Case(Step.CANDIDATE_TASK, 'background-stop', 'bound background Bash task and matching successful TaskStop'),
@@ -96,6 +95,10 @@ CASES = (
     Case(Step.CANDIDATE_COMPACT, 'terminal-overload', 'root synthetic 529 no-tool error and no ordinary duration',
          (NATIVE, WITNESS, EMITTER)),
     Case(Step.CANDIDATE_COMPACT, 'usage-refusal', 'root synthetic 429 no-tool error and rejected plan-window evidence'),
+    # The watch completed, its callback re-armed it, and the manual compaction restored it (contract 4).
+    Case(Step.CANDIDATE_COMPACT, 'own-watch', 'bound watch completion, resume or compact restoration, and re-arm'),
+    # Contract 4 names the measured form: the stop join is measured for a Bash acknowledged in the background.
+    Case(Step.CANDIDATE_RESTART, 'bash-restart', 'acknowledged background Bash followed by the same-version stop join'),
     Case(Step.CLOSE, 'remote-cleanup', 'proved remote connection and linked private seat and server teardown', (NATIVE,)),
     Case(Step.CLOSE, 'operator-program', 'same operator link and native version before and after', (NATIVE,)),
 )

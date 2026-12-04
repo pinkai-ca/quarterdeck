@@ -204,12 +204,13 @@ staged link.
 | --- | --- | --- |
 | Baseline start | Zero | Verified executable and version, fresh owned launch without an opening input, and an empty signed-in idle composer with measured geometry |
 | Baseline turn | One baseline root input | First exact root input past the reservation’s submit boundary, with linked usage and timed close in the saved session prefix |
-| Candidate resume | Zero if no provider input | Candidate executable and version, ready composer, same record and old prefix, and separate remote connection evidence from both launches. The first native append is checked here or from the first candidate input. Use a same-digest witness for ordinary Bash restart and its matched stop join |
+| Candidate resume | Zero if no provider input | Candidate executable and version, ready composer, same record and old prefix, and separate remote connection evidence from both launches. The first native append is checked here or from the first candidate input |
 | Candidate screen | Zero: local commands only | The current effort and model re-selected by `/effort` and `/model` through the door, each proved by its measured local command group (the model's identity by the wrapped input's native answer). The status line: the throwaway's own `statusLine` wraps the ordinary footer renderer, passes its stdin, output and exit status through unchanged, and keeps the callback's model ID, effort and context used. The footer it rendered must be drawn on an idle frame, and a renderer that fails holds the case as `status line renderer failed`. The allowance is the shared pool's reading from the origin's ledger, the reading status shows; a sanctioned fixture is still allowed |
-| Wrapped input | Candidate slot one | Measured idle wrapped carrier with matching IDs, one leading tab, U+200B and the opening tag on its own line. Start the fixed, bounded foreground Bash probe |
-| Queue | Candidate slot two | The composer, read from frames already shown, with no typing: empty from the ready frame, held from this input's frame before Enter, and folded from the wrapped input's frame before Enter. Expanded boxes are not yet measured. Exact literal queue input while the tool is working, matching removal and materialization, and explicit turn disposition. The foreground turn records usage and native close after the local gate opens. Use same-digest evidence for any busy-watch, watch completion, restoration, re-arm or remote wake and person quiet interval the turn did not demonstrate |
+| Wrapped input | Candidate slot one | Measured idle wrapped carrier with matching IDs, one leading tab, U+200B and the opening tag on its own line. The same input first arms the bare `qd inbox --wait` in the background, then starts the fixed, bounded foreground Bash probe |
+| Queue | Candidate slot two | The composer, read from frames already shown, with no typing: empty from the ready frame, held from this input's frame before Enter, and folded from the wrapped input's frame before Enter. Expanded boxes are not yet measured. Exact literal queue input while the tool is working, matching removal and materialization, and explicit turn disposition. The foreground turn records usage and native close after the local gate opens. While the foreground Bash holds the turn, a first ship message completes the armed watch before the queue input is typed: busy-watch is its absorbed_mid_turn removal, queued_command attachment and the turn's timed close, all in that launch. The watch re-arms on its own instruction; a second ship message wakes its one callback turn, which re-arms it again |
 | Task | Candidate slot three, at most one child | Timed Bash call and result, background task and matching stop, and the single child call, child end and final notice |
-| Manual compact and rare forms | Candidate slot four | Manual boundary, summary, timestamp and logical parent. Reactive automatic compaction, terminal overload and usage refusal are approved contract exclusions (below) unless a witness or the owned record shows them |
+| Manual compact and rare forms | Candidate slot four | Manual boundary, summary, timestamp and logical parent. Own-watch is the second watch's completion dequeued after its turn, its recorded carrier, the callback turn's re-arm and timed close, and this compaction's restoration of the running re-armed watch. Reactive automatic compaction, terminal overload and usage refusal are approved contract exclusions (below) unless a witness or the owned record shows them |
+| Same-version restart | Candidate slot five | A Bash acknowledged in the background at its start, its turn closed with the cost checkpoint while it runs. The candidate is then stopped and resumed on the same version, giving the kill notice and the measured stop join in order. That restarted launch carries every later case |
 | Cleanup | Zero | Temporary seat and private server retired, with teardown tied to the observed remote connection when proved. Operator link and version compared before and after with the updater disabled |
 
 The collector reads bounded native record bytes and joined pane frames.
@@ -318,8 +319,11 @@ it can supply evidence.
 
 Every provider-backed input uses the persisted reservation. The fixed
 pre-tool hook admits only the probe’s bounded commands and reserves its
-single child before starting it. A separate control or remote/watch input
-has no extra budget. Missing cases hold at the exact observation. Sign-in,
+single child before starting it. It also admits the bare inbox watch at most
+three times (its arm and two re-arms) and the restart probe once. The paid
+ceiling is eight turns: the baseline input, five candidate inputs, the child
+and the watch's one callback. There are two candidate launches, the resume
+and the same-version restart. The screen step's local commands are unpaid. Missing cases hold at the exact observation. Sign-in,
 failed launch or an unfamiliar question stops the attempt and closes the
 disposable seat. A terminal hold files one report for each declared
 recipient through the ordinary post.

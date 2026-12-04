@@ -30,9 +30,14 @@ COSTS = {
     Step.CANDIDATE_QUEUE: (0, 1, 0),
     Step.CANDIDATE_TASK: (0, 1, 1),
     Step.CANDIDATE_COMPACT: (0, 1, 0),
+    Step.CANDIDATE_RESTART: (0, 1, 0),
 }
 ZERO = (0, 0, 0)
-LIMITS = (1, 4, 1)
+LIMITS = (1, 5, 1)
+# The paid ceiling (contract 4): eight paid turns, the baseline's, five candidate inputs', the child's and the own
+# watch's callback, and two candidate launches, the resume and the same-version restart.
+PAID_TURNS = 8
+CANDIDATE_LAUNCHES = 2
 ABORTS = ('sign-in required', 'launch failed', 'unfamiliar account question')
 EVIDENCE_ONLY = 'qualified as evidence'
 MISSING_RUNTIME_SUPPORT = (
@@ -279,7 +284,8 @@ class Attempt:
                                                         forms.NATIVE, case.form, item.evidence)
 
     def bound(self, case, raw, ticket):
-        if case.step not in forms.BASELINE_STEPS and case.name not in ('candidate-pin', 'remote-resume', 'remote-cleanup'):
+        launch_bound = ('candidate-pin', 'remote-resume', 'remote-cleanup', 'bash-restart')
+        if case.step not in forms.BASELINE_STEPS and case.name not in launch_bound:
             return True
         data = json.loads(raw)
         if case.name == 'baseline-pin':
@@ -293,6 +299,12 @@ class Attempt:
                     and data['baseline_remote']['launch'] == self.baseline_launch)
         if case.name == 'remote-cleanup':
             return data['launch'] == self.candidate_launch
+        if case.name == 'bash-restart':
+            # The same-version restart's own launch replaces the candidate's for every later case.
+            if data['before'] != self.candidate_launch:
+                return False
+            self.candidate_launch = data['launch']
+            return True
         if data['launch'] != self.baseline_launch:
             return False
         return case.name != 'baseline-turn' or data['submission']['reservation'] == ticket.reservation

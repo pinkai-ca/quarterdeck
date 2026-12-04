@@ -18,6 +18,7 @@ from quarterdeck.door import Delivery, Door
 from quarterdeck.service import Service
 from quarterdeck.tmux import SOCKET_LIMIT, TmuxError, socket_bytes
 from quarterdeck.harness import admission_keys, claude_admission as forms
+from quarterdeck.harness import claude_background
 from quarterdeck.harness import claude_qualification as qualification
 from quarterdeck.harness import claude_release as release
 from quarterdeck.harness.claude import ClaudeHarness
@@ -205,6 +206,27 @@ def bridge_registration(seen, rows):
     return dict(sessionId=SESSION, pid=seen['pid'], bridgeSessionId=rows[-3]['bridgeSessionId'])
 
 
+def restart_rows():
+    """The restart probe's background Bash, acknowledged at its start, its turn closed and the cost checkpoint written
+    while it runs (the measured ordinary relaunch's first part)."""
+    call = response(30, 'restart-call', 'summary', stop_reason='tool_use', content=[
+        {'type': 'tool_use', 'id': 'restart-tool', 'name': 'Bash',
+         'input': {'command': native.RESTART_COMMAND, 'description': 'Synthetic restart probe',
+                   'run_in_background': True}}])
+    task = 'restarttask'
+    ack = row('user', 30.5, 'restart-ack', 'restart-call', promptId='restart-prompt',
+              sourceToolAssistantUUID='restart-call', message={'role': 'user', 'content': [
+                  {'type': 'tool_result', 'tool_use_id': 'restart-tool', 'is_error': False,
+                   'content': f'Command running in background with ID: {task}. Output is being written to: '
+                              f'/synthetic/{task}.output. {claude_background.BASH_ACK_GUIDANCE}'}]},
+              toolUseResult={'backgroundTaskId': task, 'stdout': '', 'stderr': '', 'interrupted': False,
+                             'isImage': False, 'noOutputExpected': False})
+    cost = dict(type='cost-state', sessionId=SESSION, totalCostUSD=0, totalAPIDuration=0,
+                totalAPIDurationWithoutRetries=0, totalToolDuration=0, totalLinesAdded=0, totalLinesRemoved=0,
+                totalDuration=100, startTime=100, modelUsage={}, hasUnknownModelCost=False)
+    return [call, ack, response(31, 'restart-reply', 'restart-ack'), end(32, 'restart-end', 'restart-reply'), cost]
+
+
 def control_rows(name, value, second, display=None):
     """The measured local command group of /NAME VALUE, as the candidate writes it at SECOND."""
     prompt = f'{name}-command-prompt'
@@ -363,7 +385,7 @@ def test_staged_digest_has_one_durable_attempt_and_one_baseline_four_candidate_o
     assert (transport.opened, transport.closed) == (1, 1)
     assert transport.submissions == list(qualification.COSTS)
     reserved = [json.loads(path.read_bytes()) for path in sorted(world.folder.glob('0*.json'))]
-    assert [sum(item[field] for item in reserved) for field in ('baseline_inputs', 'candidate_inputs', 'children')] == [1, 4, 1]
+    assert [sum(item[field] for item in reserved) for field in ('baseline_inputs', 'candidate_inputs', 'children')] == [1, 5, 1]
     assert qualification.saved_result(world.origin.runtime, world.candidate.sha256) == first
     result_path = world.folder / 'result.json'
     result_path.unlink()
@@ -990,7 +1012,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     assert not origin.release_sources
     assert qualification.run_pending(replace(origin, release_qualification=None)) is None
 
-    state = SimpleNamespace(due=299, active='inactive', submits=[], local_commands=[], cleaned=0,
+    state = SimpleNamespace(due=299, active='inactive', submits=[], local_commands=[], restarted=False, cleaned=0,
                             already_released=False,
                             elapsed=0, pending_append=None, baseline_append=None, fresh_appended=False, resumed=False,
                             replaced_pid=False, baseline_keys=0, baseline_pastes=0, shape_bytes=None,
@@ -1141,6 +1163,10 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         def restart(self, *, strict):
             assert self.resumed and self.raw.is_file()
             assert strict == (forms.PROGRAM, world.candidate.sha256)
+            if state.resumed:  # the same-version restart of the restart step: the candidate stopped and resumed
+                state.restarted = True
+                self.publish_launch()
+                return
             state.resumed = True
             self.publish_launch()
             if missing == 'resume-rewrite':
@@ -1452,6 +1478,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                 self.seat.append(candidate_rows()[2:3])
             elif payload == native.COMPACT and missing not in ('manual-compact', 'late-append'):
                 self.seat.append(candidate_rows()[-2:])
+            elif payload == native.RESTART_INPUT:
+                self.seat.append(restart_rows())
             return Delivery('queued' if payload == native.QUEUE else 'delivered', 'synthetic transport')
 
     monkeypatch.setattr(seat, 'temporary_seat', temporary)
@@ -2157,3 +2185,123 @@ def test_a_failed_renderer_holds_the_status_line_case_by_name_and_no_other(world
     with pytest.raises(qualification.Stop):
         qualification.Attempt.observe(attempt, qualification.CaseHold('composer', qualification.STATUSLINE_FAILED),
                                       SimpleNamespace(step=forms.Step.CANDIDATE_QUEUE))
+
+
+# -- the watch and restart cases, on the reader's own measured fixtures (2.1.331) -----------------------------------
+
+from tests.contract import test_claude_331_bash_resume as bash_resume
+from tests.contract import test_claude_own_watch as own_watch
+from tests.contract.test_claude_watch_absorbed_mid_turn import worked_on
+
+MEASURED = forms.Artifact(own_watch.NEW, 'e' * 64)
+
+
+def measured_launch(second, *, pid=101, resume=own_watch.SESSION):
+    return dict(pane='%2', pid=pid, at=own_watch.stamp(second), start=str(2000 + pid), version=own_watch.NEW,
+                sha256=MEASURED.sha256, remote='qd-release-check-aabbccdd', resume=resume)
+
+
+def explained(name, data):
+    case = forms.BY_NAME[name]
+    raw = forms.canonical(data)
+    return native.matches(case, MEASURED, raw), native.explain(case, MEASURED, raw)[0]
+
+
+def busy_record():
+    return own_watch.started_watch() + worked_on()
+
+
+def test_busy_watch_reads_the_measured_absorption_and_close(monkeypatch):
+    rows = busy_record()
+    # The busy turn's typed root stands in for the wrapped input, whose chain finds it.
+    monkeypatch.setattr(native, 'wrapped_chain', lambda found, data, launch: [r for r in found
+                                                                             if r.get('promptId') == 'prompt-busy'][:1])
+    data = dict(launch=measured_launch(-1), session=own_watch.SESSION, record=jsonl(rows),
+                submission=dict(length=1, sha256='0' * 64))
+    assert explained('busy-watch', data) == (True, None)
+    removal = next(i for i, r in enumerate(rows) if r.get('operation') == 'remove')
+    without = rows[:removal] + rows[removal + 1:]
+    assert explained('busy-watch', dict(data, record=jsonl(without)))[1] == 'absorbed removal'
+    attachment = next(i for i, r in enumerate(rows) if r.get('type') == 'attachment'
+                      and r['attachment'].get('type') == 'queued_command')
+    shifted = [dict(r, timestamp=own_watch.stamp(5)) if i == attachment else r for i, r in enumerate(rows)]
+    assert explained('busy-watch', dict(data, record=jsonl(shifted)))[1] == 'absorbed attachment'
+
+
+def own_record(*, restored=True, rearm=True):
+    """The watch completes after its turn, its carrier wakes one callback turn that re-arms a second watch, and the
+    manual compaction restores that second, running watch."""
+    rows = own_watch.started_watch()
+    text = own_watch.completed_notice()
+    carrier = own_watch.row('user', 6, own_watch.NEW, uuid='callback-carrier', promptId='callback-prompt',
+                            turnPromptId='callback-prompt', promptSource='system', rowSource='recorded',
+                            turnOrigin='task_notification', queueSkipAttachments=True,
+                            origin=dict(kind='task-notification', producer='session-task', runId='run-callback'),
+                            message=dict(role='user', content=text))
+    second_call, second_task = 'toolu_WatchQuillTwo', 'synthwatchtwo'
+    call = own_watch.tool(7, own_watch.NEW, second_call, 'Bash', command='qd inbox --wait',
+                          description=own_watch.DESC, run_in_background=True)
+    call['uuid'] = 'rearm-call'
+    ack = own_watch.row('user', 7.5, own_watch.NEW, uuid='rearm-ack', parentUuid='rearm-call',
+                        sourceToolAssistantUUID='rearm-call', promptId='callback-prompt',
+                        message=dict(role='user', content=[dict(
+                            type='tool_result', tool_use_id=second_call, is_error=False,
+                            content=f'Command running in background with ID: {second_task}. Output is being written '
+                                    f'to: /synthetic/two.output. {claude_background.BASH_ACK_GUIDANCE}')]),
+                        toolUseResult=dict(backgroundTaskId=second_task, stdout='', stderr='', interrupted=False,
+                                           isImage=False, noOutputExpected=False))
+    rows += [own_watch.queue('enqueue', 5, content=text), own_watch.queue('dequeue', 5.5), carrier]
+    if rearm:
+        rows += [call, ack]
+    rows += [own_watch.answer(8, 'callback-answer'), own_watch.duration(8.5, 'callback-answer', 'callback-end')]
+    status = dict(type='task_status', taskId=second_task, taskType='local_bash', description=own_watch.DESC,
+                  status='running', deltaSummary=None, outputFilePath='/synthetic/two.output',
+                  shell=dict(kind='bash', command='qd inbox --wait', toolUseId=second_call))
+    rows += [own_watch.row('system', 9, own_watch.NEW, subtype='compact_boundary',
+                           compactMetadata=dict(trigger='manual')),
+             own_watch.row('attachment', 9.1, own_watch.NEW, attachment=status if restored else dict(status,
+                                                                                                    status='killed'))]
+    return rows
+
+
+def test_own_watch_reads_completion_callback_rearm_and_restoration():
+    data = dict(launch=measured_launch(-1), session=own_watch.SESSION, record=jsonl(own_record()))
+    assert explained('own-watch', data) == (True, None)
+    assert explained('own-watch', dict(data, record=jsonl(own_record(restored=False))))[1] == 'compact restoration'
+    assert explained('own-watch', dict(data, record=jsonl(own_record(rearm=False))))[1] == 'callback re-arm'
+
+
+def restart_record(*, checkpoint=True, notice=True):
+    rows = bash_resume.before_restart() + bash_resume.resume_rows()
+    if not checkpoint:
+        rows = [r for r in rows if r.get('type') != 'cost-state']
+    if not notice:
+        rows = rows[:-1]
+    return rows
+
+
+def test_bash_restart_reads_the_measured_background_stop_join():
+    data = dict(launch=measured_launch(6.005, pid=102), session=own_watch.SESSION, record=jsonl(restart_record()),
+                before=measured_launch(-1))
+    assert explained('bash-restart', data) == (True, None)
+    assert explained('bash-restart', dict(data, record=jsonl(restart_record(checkpoint=False))))[1] == 'kill notice'
+    assert explained('bash-restart', dict(data, record=jsonl(restart_record(notice=False))))[1] == 'stop join notice'
+    assert explained('bash-restart', dict(data, before=data['launch']))[1] == 'restarted launch'
+
+
+def test_the_hook_admits_three_watch_arms_and_one_restart_probe(tmp_path):
+    (tmp_path / '.qualification-foreground').touch()
+    watch = dict(hook_event_name='PreToolUse', tool_name='Bash',
+                 tool_input=dict(command=tool_hook.WATCH, run_in_background=True))
+    assert [tool_hook.allowed(tmp_path, watch) for _ in range(4)] == [True, True, True, False]
+    restart = dict(watch, tool_input=dict(command=tool_hook.RESTART, run_in_background=True))
+    assert not tool_hook.allowed(tmp_path, restart), 'only once the restart step opens it'
+    (tmp_path / '.qualification-restart').touch()
+    assert [tool_hook.allowed(tmp_path, restart) for _ in range(2)] == [True, False]
+
+
+def test_the_paid_ceiling_is_eight_turns_and_two_candidate_launches():
+    assert qualification.LIMITS == (1, 5, 1) and qualification.PAID_TURNS == 8
+    assert qualification.CANDIDATE_LAUNCHES == 2
+    assert qualification.COSTS[forms.Step.CANDIDATE_RESTART] == (0, 1, 0)
+    assert forms.BY_NAME['bash-restart'].form == 'acknowledged background Bash followed by the same-version stop join'

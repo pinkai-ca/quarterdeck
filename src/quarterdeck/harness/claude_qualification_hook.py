@@ -8,6 +8,9 @@ import sys
 
 FOREGROUND = 'for i in $(seq 1 120); do test -f .qualification-release && exit 0; sleep 1; done; exit 1'
 BACKGROUND = 'sleep 45'
+WATCH = 'qd inbox --wait'  # the bare inbox watch the reader recognizes on any ship
+WATCH_ARMS = 3  # the wrapped input's arm, the re-arm after its absorbed completion, the callback's re-arm
+RESTART = 'sleep 90'  # the restart probe's background Bash, still running when the candidate is stopped
 
 
 def claim(workspace, suffix):
@@ -31,6 +34,12 @@ def allowed(workspace, event):
         if command == BACKGROUND:
             return ((workspace / '.qualification-task').is_file()
                     and arguments.get('run_in_background') is True and claim(workspace, 'background-started'))
+        if command == WATCH:
+            return ((workspace / '.qualification-foreground').is_file() and arguments.get('run_in_background') is True
+                    and any(claim(workspace, f'watch-{arm}') for arm in range(1, WATCH_ARMS + 1)))
+        if command == RESTART:
+            return ((workspace / '.qualification-restart').is_file()
+                    and arguments.get('run_in_background') is True and claim(workspace, 'restart-started'))
     if name == 'TaskStop':
         task = arguments.get('task_id')
         return ((workspace / '.qualification-task').is_file() and isinstance(task, str) and task.isalnum()

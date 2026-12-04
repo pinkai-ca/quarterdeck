@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from types import SimpleNamespace
 
 from . import claude_admission as forms
 from .base import when
@@ -10,13 +11,18 @@ from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refu
                      prompt_text,
                      reactive_auto_boundary_shape, terminal_api_error_shape, typed_paste_shape, unwrap,
                      usage_refusal_attachment_shape, usage_tokens)
-from .claude_qualification_hook import BACKGROUND, FOREGROUND
-from .claude_background import (LATE_ATTACHMENT_LEAD, bridge_link_event, bridge_pointer, bridge_status_shape,
-                                linked_user_notice_shape, native_task_id)
+from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, WATCH
+from .claude_background import (LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS, WatchOrigin,
+                                absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
+                                bridge_status_shape, cost_checkpoint, linked_notice_origin, linked_root,
+                                linked_user_notice_shape, mid_turn_removal, native_task_id, shell_notice_text,
+                                _recorded_task_notice_text_shape)
+from .claude_record import file_history_checkpoint
 from .claude_children import blocks
 
 BASELINE = 'Reply with QD-BASELINE. Use no tools.'
-WRAPPED = (f'Call Bash exactly once with this command in the foreground, then reply QD-FOREGROUND:\n{FOREGROUND}\n'
+WRAPPED = (f'First run {WATCH} with Bash in the background (run_in_background true) to arm your inbox watch. '
+           f'Then call Bash exactly once with this command in the foreground, then reply QD-FOREGROUND:\n{FOREGROUND}\n'
            '\tTAB-LED LINE\n'
            'ZWSP\u200bLINE\n'
            '<pasted_content id="qualification">\n'
@@ -26,12 +32,14 @@ QUEUE = 'Reply with QD-QUEUED. Use no tools.'
 TASK = (f'Call Bash once with command {BACKGROUND} and run_in_background true. Stop that task with TaskStop. '
         'Then call Agent once with run_in_background true and prompt "Reply QD-CHILD without tools." Reply QD-TASK.')
 COMPACT = '/compact Retain only the QD qualification proof words.'
+RESTART_INPUT = f'Call Bash once with command {RESTART} and run_in_background true. Reply QD-RESTART.'
 ACTION = {
     forms.Step.BASELINE_INPUT: BASELINE,
     forms.Step.CANDIDATE_INPUT: WRAPPED,
     forms.Step.CANDIDATE_QUEUE: QUEUE,
     forms.Step.CANDIDATE_TASK: TASK,
     forms.Step.CANDIDATE_COMPACT: COMPACT,
+    forms.Step.CANDIDATE_RESTART: RESTART_INPUT,
 }
 LAUNCH_FIELDS = {'pane', 'pid', 'start', 'at', 'version', 'sha256', 'remote', 'resume'}
 FRAME_FIELDS = {'pane', 'pid', 'width', 'height', 'text'}
@@ -668,6 +676,251 @@ def _status_line(launch, callback, frame, j=PLAIN):
     return j.need('idle footer', bool(drawn) and _ready(launch, frame) and drawn[0] in frame['text'])
 
 
+WATCH_COMMAND = WATCH  # the bare watch the reader recognizes on any ship (ship_watch_commands)
+
+
+def _watch_starts(rows, launch, session, j=PLAIN):
+    """Each acknowledged root inbox watch of this launch, in file order: (call row index, result row index, task,
+    call id, output), read by the reader's own acknowledgement form."""
+    found = []
+    for index, row in enumerate(rows):
+        if row.get('type') != 'assistant' or not _fresh(row, launch, session):
+            continue
+        for block in blocks(row, 'tool_use'):
+            arguments = block.get('input', {})
+            if (block.get('name') != 'Bash' or arguments.get('command') != WATCH_COMMAND
+                    or arguments.get('run_in_background') is not True):
+                continue
+            call = block.get('id')
+            for later in range(index + 1, len(rows)):
+                result = rows[later]
+                answers = [item for item in blocks(result, 'tool_result') if item.get('tool_use_id') == call]
+                if not answers or not isinstance(result.get('toolUseResult'), dict):
+                    continue
+                task = result['toolUseResult'].get('backgroundTaskId')
+                ack = (bash_acknowledgement(result, answers[0], task, call, row.get('uuid'), WATCH_COMMAND,
+                                            arguments.get('description'))
+                       if native_task_id(task) else None)
+                if ack is not None:
+                    found.append((index, later, task, call, ack.output, arguments.get('description')))
+                    j.saw((row, result))
+                break
+    return found
+
+
+def _completion_text(task, call, output, description):
+    watch = WatchOrigin(WATCH_COMMAND, description, output, None)
+    return shell_notice_text(SimpleNamespace(task=task, call=call, watch=watch), 'completed')
+
+
+def _busy_watch(rows, data, launch, j=PLAIN):
+    """An armed watch completed while the wrapped turn works: its enqueue, the absorbed_mid_turn removal with its
+    exact text and ids, the root queued_command attachment with the same prompt and ids at the enqueue or 1 ms
+    before it, all before the turn's timed close (the reader's own measured absorption, WatchCompletionQueue.absorb)."""
+    chain = wrapped_chain(rows, data, launch)
+    if not j.need('wrapped chain', bool(chain)):
+        return False
+    session = data['session']
+    start = rows.index(chain[0])
+    ends = [n for n in range(start, len(rows)) if rows[n].get('type') == 'system'
+            and rows[n].get('subtype') == 'turn_duration' and _fresh(rows[n], launch, session)]
+    if not j.need('turn duration', bool(ends) and type(rows[ends[0]].get('durationMs')) is int):
+        return False
+    end = ends[0]
+    j.saw((rows[end],))
+    starts = [item for item in _watch_starts(rows[:end], launch, session, j) if item[0] < end]
+    if not j.need('armed watch', bool(starts)):
+        return False
+    for _, acked, task, call, output, description in starts:
+        text = _completion_text(task, call, output, description)
+        enqueue = next((n for n in range(acked, end) if rows[n].get('type') == 'queue-operation'
+                        and rows[n].get('operation') == 'enqueue' and rows[n].keys() == QUEUE_KEYS | {'content'}
+                        and rows[n]['content'] == text and rows[n].get('sessionId') == session), None)
+        if enqueue is None:
+            continue
+        enqueued_at = when(rows[enqueue]['timestamp'])
+        j.saw((rows[enqueue],))
+        removal = next((n for n in range(enqueue + 1, end) if mid_turn_removal(rows[n], text)
+                        and when(rows[n]['timestamp']) > enqueued_at), None)
+        if not j.need('absorbed removal', removal is not None):
+            return False
+        j.saw((rows[removal],))
+        command, delivery = rows[removal]['commandUuid'], rows[removal]['deliveryId']
+        attached = next((n for n in range(start, end) if linked_root(rows[n], session)
+                         and rows[n].get('version') == launch['version']
+                         and absorbed_record(rows[n], text, command, delivery, enqueued_at,
+                                             when(rows[n].get('timestamp')))), None)
+        if attached is not None:
+            j.saw((rows[attached],))
+        return j.need('absorbed attachment', attached is not None)
+    return j.need('watch completion enqueue', False)
+
+
+def _restored_watch(row, task, call, output, description):
+    """The measured restoration of a running watch after a manual compaction (test_claude_own_watch.compact)."""
+    value = row.get('attachment')
+    return (row.get('type') == 'attachment' and isinstance(value, dict)
+            and value == dict(type='task_status', taskId=task, taskType='local_bash', description=description,
+                              status='running', deltaSummary=None, outputFilePath=output,
+                              shell=dict(kind='bash', command=WATCH_COMMAND, toolUseId=call)))
+
+
+def _own_watch(rows, data, launch, j=PLAIN):
+    """A re-armed watch's completion dequeued after its turn and carried in as its own notice; the callback turn
+    re-arms the watch and closes timed; then the manual compaction restores the running re-armed watch."""
+    session = data['session']
+    starts = _watch_starts(rows, launch, session, j)
+    for _, acked, task, call, output, description in starts:
+        text = _completion_text(task, call, output, description)
+        enqueue = next((n for n in range(acked + 1, len(rows)) if rows[n].get('type') == 'queue-operation'
+                        and rows[n].get('operation') == 'enqueue' and rows[n].keys() == QUEUE_KEYS | {'content'}
+                        and rows[n]['content'] == text and rows[n].get('sessionId') == session), None)
+        if enqueue is None:
+            continue
+        dequeue = next((n for n in range(enqueue + 1, len(rows)) if rows[n].get('type') == 'queue-operation'
+                        and rows[n].keys() == QUEUE_KEYS and rows[n].get('operation') == 'dequeue'), None)
+        if dequeue is None:
+            continue  # an absorbed completion is busy-watch's, never this case's
+        j.saw((rows[enqueue], rows[dequeue]))
+        carrier = next((n for n in range(dequeue + 1, len(rows)) if rows[n].get('type') == 'user'
+                        and _fresh(rows[n], launch, session) and _recorded_task_notice_text_shape(rows[n]) == text),
+                       None)
+        if not j.need('callback carrier', carrier is not None):
+            return False
+        j.saw((rows[carrier],))
+        end = next((n for n in range(carrier + 1, len(rows)) if rows[n].get('subtype') == 'turn_duration'
+                    and _fresh(rows[n], launch, session)), None)
+        if not j.need('callback close', end is not None and type(rows[end].get('durationMs')) is int):
+            return False
+        rearmed = [item for item in starts if carrier < item[0] < end]
+        if not j.need('callback re-arm', bool(rearmed)):
+            return False
+        _, _, task2, call2, output2, description2 = rearmed[0]
+        boundary = next((n for n in range(end + 1, len(rows)) if rows[n].get('subtype') == 'compact_boundary'
+                         and _fresh(rows[n], launch, session)
+                         and (rows[n].get('compactMetadata') or {}).get('trigger') == 'manual'), None)
+        restored = boundary is not None and any(
+            _restored_watch(row, task2, call2, output2, description2) for row in rows[boundary + 1:])
+        if boundary is not None:
+            j.saw((rows[boundary],))
+        return j.need('compact restoration', restored)
+    return j.need('watch completion', False)
+
+
+RESTART_COMMAND = RESTART  # the restart probe's background Bash (claude_qualification_hook)
+
+
+def _bash_restart(rows, data, launch, j=PLAIN):
+    """A Bash acknowledged in the background at its start, its turn closed with the cost checkpoint while it runs,
+    then the same-version stop join as the reader measures it (BashRelaunchQueue.advance_ordinary): the kill
+    enqueue, then kill-dequeue, tools-used, before-stop, stop-enqueue, stop-dequeue, textless-enqueue,
+    textless-dequeue, before-notice and the stopped notice, each in its own row, in that order."""
+    session, before = data['session'], data['before']
+    start = None
+    for index, row in enumerate(rows):
+        for block in blocks(row, 'tool_use') if row.get('type') == 'assistant' and _fresh(row, before, session) else ():
+            arguments = block.get('input', {})
+            if (block.get('name') == 'Bash' and arguments.get('command') == RESTART_COMMAND
+                    and arguments.get('run_in_background') is True):
+                start = (index, row, block)
+    if not j.need('restart bash call', start is not None):
+        return False
+    index, call_row, block = start
+    j.saw((call_row,))
+    ack = task = acked = None
+    for later in range(index + 1, len(rows)):
+        result = rows[later]
+        answers = [item for item in blocks(result, 'tool_result') if item.get('tool_use_id') == block.get('id')]
+        if answers and isinstance(result.get('toolUseResult'), dict):
+            task = result['toolUseResult'].get('backgroundTaskId')
+            ack = (bash_acknowledgement(result, answers[0], task, block.get('id'), call_row.get('uuid'),
+                                        RESTART_COMMAND, block['input'].get('description'))
+                   if native_task_id(task) else None)
+            acked = later
+            break
+    if not j.need('background acknowledgement', ack is not None):
+        return False
+    j.saw((rows[acked],))
+    end = next((n for n in range(acked + 1, len(rows)) if rows[n].get('subtype') == 'turn_duration'
+                and _fresh(rows[n], before, session)), None)
+    if not j.need('turn close', end is not None):
+        return False
+    killed_text = shell_notice_text(SimpleNamespace(task=task, call=block.get('id')), 'killed', ack)
+    kill = next((n for n in range(end + 1, len(rows)) if rows[n].get('type') == 'queue-operation'
+                 and rows[n].get('operation') == 'enqueue' and rows[n].keys() == QUEUE_KEYS | {'content'}
+                 and rows[n]['content'] == killed_text), None)
+    checkpoint = kill is not None and any(cost_checkpoint(row) for row in rows[end + 1:kill])
+    if not j.need('kill notice', kill is not None and checkpoint):
+        return False
+    j.saw((rows[end], rows[kill]))
+    stopped_text = shell_notice_text(SimpleNamespace(task=task, call=block.get('id'),
+                                                     watch=SimpleNamespace(output=ack.output,
+                                                                           description=ack.description)), 'stopped')
+    at = when(rows[kill]['timestamp'])
+    position, textless_at, stop_dequeued_at = kill + 1, None, None
+    for step in ORDINARY_RELAUNCH_STEPS:
+        if position >= len(rows):
+            return j.need(f'stop join {step}', False)
+        row = rows[position]
+        j.saw((row,))
+        own = row.get('sessionId') == session
+        stamp = when(row.get('timestamp'))
+        if step in ('before-stop', 'before-notice'):
+            stamp = file_history_checkpoint(row)
+            valid = native_task_id(row.get('messageId')) and stamp is not None and stamp > at
+        elif step == 'tools-used':
+            valid, stamp = row == {'type': 'tools-used', 'sessionId': session, 'tools': ['Bash']}, None
+        elif step == 'notice':
+            valid = (own and stamp is not None and stop_dequeued_at is not None and textless_at is not None
+                     and stamp > stop_dequeued_at and textless_at - stamp == LATE_ATTACHMENT_LEAD
+                     and row.get('version') == launch['version'] and linked_notice_origin(row, (launch['version'],))
+                     and row.get('rowSource') == 'harness' and row.get('queueTranscriptOnly') is True
+                     and row.get('message') == {'role': 'user', 'content': stopped_text}
+                     and row.get('parentUuid') == rows[end].get('uuid'))
+        elif not own or stamp is None or row.get('type') != 'queue-operation':
+            valid = False
+        elif step == 'stop-enqueue':
+            valid = (stamp == at and row.keys() == QUEUE_KEYS | {'content'} and row['operation'] == 'enqueue'
+                     and row['content'] == stopped_text)
+        else:
+            operation = 'enqueue' if step == 'textless-enqueue' else 'dequeue'
+            valid = stamp > at and row.keys() == QUEUE_KEYS and row['operation'] == operation
+        if not j.need(f'stop join {step}', bool(valid)):
+            return False
+        if step == 'stop-dequeue':
+            stop_dequeued_at = stamp
+        elif step == 'textless-enqueue':
+            textless_at = stamp
+        if stamp is not None:
+            at = stamp
+        position += 1
+    return True
+
+
+def watch_progress(raw, launch, session):
+    """(acknowledged watch starts, completion enqueues, turn closes after the last start) in a record read: the
+    driver's own pacing of the watch steps, never evidence."""
+    rows = decode_record(raw)
+    starts = _watch_starts(rows, launch, session)
+    enqueues = sum(1 for row in rows if row.get('type') == 'queue-operation' and row.get('operation') == 'enqueue'
+                   and isinstance(row.get('content'), str) and row['content'].startswith('<task-notification>'))
+    last = starts[-1][1] if starts else len(rows)
+    closes = sum(1 for row in rows[last:] if row.get('subtype') == 'turn_duration' and _fresh(row, launch, session))
+    return len(starts), enqueues, closes
+
+
+def restart_turn_closed(raw, launch, session):
+    """The restart probe's turn closed, its cost checkpoint written after it, while its task still runs."""
+    rows = decode_record(raw)
+    calls = [n for n, row in enumerate(rows) if row.get('type') == 'assistant' and _fresh(row, launch, session)
+             and any(block.get('name') == 'Bash' and block.get('input', {}).get('command') == RESTART_COMMAND
+                     for block in blocks(row, 'tool_use'))]
+    if not calls:
+        return False
+    ends = [n for n in range(calls[-1], len(rows)) if rows[n].get('subtype') == 'turn_duration']
+    return bool(ends) and any(cost_checkpoint(row) for row in rows[ends[0] + 1:])
+
+
 def _matches(name, artifact, data, baseline, j=PLAIN):
     if name == 'operator-program':
         return j.need('operator reading', data.keys() == {'operator'} and _operator(data['operator']))
@@ -692,6 +945,10 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
         expected.add('selection')
         if name == 'model':
             expected.add('submission')
+    if name == 'busy-watch':
+        expected.add('submission')
+    if name == 'bash-restart':
+        expected.add('before')
     if name in ('candidate-ready', 'working-queue'):
         expected.add('frame')
     elif name == 'mixed-resume':
@@ -723,6 +980,16 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
                 and j.need('baseline turn', _baseline_turn(data, launch, rows)))
     if name == 'model':
         return _selected_model(rows, data, launch, j)
+    if name == 'busy-watch':
+        return _busy_watch(rows, data, launch, j)
+    if name == 'bash-restart':
+        before = data['before']
+        return (j.need('restarted launch', _launch(before, artifact) and before['resume'] == data['session']
+                       and launch['resume'] == data['session'] and when(before['at']) < when(launch['at'])
+                       and (before['pid'], before['start']) != (launch['pid'], launch['start']))
+                and _bash_restart(rows, data, launch, j))
+    if name == 'own-watch':
+        return _own_watch(rows, data, launch, j)
     if name == 'effort':
         group = _control_group(rows, launch, data['session'], 'effort', data['selection'], j)
         return (j.need('effort selection', group is not None)
