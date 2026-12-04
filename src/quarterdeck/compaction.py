@@ -903,8 +903,32 @@ def _asks(seat) -> bool:
 _asks.suffix = '; it is not asked for a handoff on a count'
 
 
-def status(seat, *, alerts_only=False):
-    """Read the journal for detailed status or for actionable status-line entries."""
+_ROW_SHAPE_CHECKS = frozenset({
+    'unknown native data-flow metadata', 'unknown native history', 'unknown title bookkeeping',
+    'unknown history suppression', 'unknown compaction boundary', 'row shape',
+    *(f'unknown automatic compaction boundary ({check})' for check in (
+        'row fields', 'fixed row values', 'organisations cover start', 'metadata fields',
+        'artifact read versions', 'precomputed form', 'discovered tools', 'preserved messages shape')),
+})
+_ROW_LABELS = frozenset({
+    'ai-title', 'assistant', 'data-flow-incomplete', 'data-flow-records', 'derived-from', 'history-suppression',
+    'queue-operation', 'system', 'system compact_boundary', 'system turn_duration', 'user',
+})
+
+
+def _summary_reason(reason: str) -> str:
+    """Project the journal's fixed history reason for status and alerts."""
+    prefix = 'native compaction history refused at '
+    if reason.startswith(prefix):
+        label, _, check = reason[len(prefix):].partition(' row: ')
+        if check in _ROW_SHAPE_CHECKS:
+            words = 'its record has a row of a kind the ship does not know yet'
+            return f'{words} [{label}]' if label in _ROW_LABELS else words
+    return reason
+
+
+def status(seat, *, alerts_only=False, summary=False):
+    """Read the journal for detailed watch, summary status or actionable status-line entries."""
     threshold = seat.spec.fresh_after_compactions
     try:
         data = load(seat.ship.runtime, seat.name)
@@ -930,6 +954,8 @@ def status(seat, *, alerts_only=False):
         return f'fresh transition claimed; {label}' if claimed else label
     if data is None or data.get('error') or data.get('reading_unknown') or data.get('count') is None:
         reason = data['reason'] if data else 'awaiting current record'
+        if summary:
+            reason = _summary_reason(reason)
         if claimed:
             label = 'fresh transition claimed; compaction count unknown'
             return label if alerts_only else f'{label}: {reason}'

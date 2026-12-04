@@ -216,7 +216,7 @@ class SeatReading:
         return self.activity.state == 'needs a human' or (not self.door.open and self.door.clears == "needs a human")
 
 
-def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None) -> SeatReading:
+def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None, *, summary=False) -> SeatReading:
     """One seat's row: activity, door, order, tokens today, pool and the model it runs.
 
     What the seat runs is read from its record first and its screen second; the ship file's
@@ -258,7 +258,7 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None) -> Sea
     from .person_quiet import summary as person_quiet
     wake = human_wake.status(seat) if seat.session.human else None
     return SeatReading(seat.name, act, door, order, tokens_today(seat), pool, running,
-                       seat.harness.name, seat.spec.model, version, compaction_status(seat),
+                       seat.harness.name, seat.spec.model, version, compaction_status(seat, summary=summary),
                        provider, providers.display(provider) if provider is not None else None, seat.harness.program,
                        effort=observed.get('effort'), declared_effort=seat.spec.effort,
                        model_mode=seat.spec.model_mode, effort_mode=seat.spec.effort_mode, wake=wake,
@@ -431,7 +431,7 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
     selected = seats(ship, tmux, False)
     programs, program_error = program_use.collect(ship, selected)
     outcomes = check_outcome.collect(ship.runtime)
-    seat_rows = [reading(seat, store) for seat in selected]
+    seat_rows = [reading(seat, store, summary=True) for seat in selected]
     active = [row for row in seat_rows if row.activity.state != 'off']
     active_pools = {row.pool for row in active}
     unused_alternates = {pool for row in active
@@ -1217,7 +1217,7 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
                 ops.append(('output_limits', stopped, 'append'))  # law: nothing-waits-silently
         elif step == 'compaction':
             from .compaction import status as compaction_status
-            if detail := compaction_status(seat, alerts_only=True):
+            if detail := compaction_status(seat, alerts_only=True, summary=True):
                 ops.append(('compactions', f"{name}: {detail}", 'append'))
         elif step == 'route':
             launched = ctx.get('launched')

@@ -241,20 +241,64 @@ def test_any_other_failure_is_still_the_fixed_unreadable_words(tmp_path):
     assert (reading.count, reading.reason) == (None, 'native compaction history unreadable or incomplete')
 
 
-def test_the_reason_reaches_the_status_line_and_the_watch(ship_view):
-    """Through the compactions duty: the seat's status and its watch say 'compaction count unknown: REASON' with the
-    refusal's fixed words, and no value of the refused row."""
+@pytest.mark.parametrize(('kind', 'check', 'label'), [
+    ('data-flow-records', 'unknown native data-flow metadata', 'data-flow-records'),
+    ('history-suppression', 'unknown history suppression', 'history-suppression'),
+    ('unknown', 'unknown native history', ''),
+    ('system', 'missing native parent history', None),
+    ('system compact_boundary', 'unknown automatic compaction boundary (row fields)', 'system compact_boundary'),
+    ('system compact_boundary', 'unknown automatic compaction boundary (row time)', None),
+], ids=['data-flow', 'suppression', 'unknown-name', 'missing-parent', 'boundary-fields', 'boundary-time'])
+def test_the_reason_reaches_status_and_the_detailed_watch(ship_view, monkeypatch, kind, check, label):
     from quarterdeck import compaction, watch
     from quarterdeck.seat import Seat
     ship, tmux, add = ship_view
     seat, native = add('worker')
-    native.rows.append(dict(type='history-suppression', sessionId=native.conversation, ts=SECRET, cause=SECRET))
+    if kind == 'data-flow-records':
+        native.rows.append(records(native, [dict(tool_name=SECRET)]))
+    elif kind == 'history-suppression':
+        native.rows.append(suppression(native, SECRET))
+    elif kind == 'unknown':
+        native.rows.append(dict(type=SECRET, sessionId=native.conversation))
+    elif kind == 'system':
+        native.add('system', subtype=SECRET)['parentUuid'] = 'synthetic-missing-parent'
+    else:
+        for row in native.rows:
+            row['version'] = VERSION
+        boundary = candidate_boundary(native, 'auto')
+        boundary['extra' if label else 'timestamp'] = SECRET
     native.flush()
     compaction.tick(seat)
-    expected = ('compaction count unknown: native compaction history refused at history-suppression row: unknown '
-                'history suppression')  # its rows carry no 2.1.331 version, and the row is no measured form
-    assert compaction.status(seat) == expected
+
+    detail = f'compaction count unknown: native compaction history refused at {kind} row: {check}'
+    summary = detail
+    if label is not None:
+        summary = 'compaction count unknown: its record has a row of a kind the ship does not know yet'
+        if label:
+            summary += f' [{label}]'
+    assert compaction.status(seat) == detail
     seat = Seat(ship, ship.seat(seat.name), tmux)
-    shown = watch.render_full(watch.seat_reading(seat))
-    assert f'  {expected}' in shown and SECRET not in shown
-    assert expected in watch.facts(ship, tmux).line()
+    detailed = watch.render_full(watch.seat_reading(seat))
+    facts = watch.facts(ship, tmux)
+    assert f'  {detail}' in detailed
+    assert facts.compactions == [f'{seat.name}: {summary}']
+    line = facts.line()
+    expected_line = '1 compaction reading' if check.endswith('(row time)') else summary
+    assert expected_line in line
+
+    loads = []
+    load = compaction.load
+
+    def observed_load(runtime, name):
+        loads.append(name)
+        return load(runtime, name)
+
+    monkeypatch.setattr(compaction, 'load', observed_load)
+    status = watch.status_reading(ship, tmux, collected=facts)
+    assert loads == [seat.name]
+    assert status['seats'][0].compaction == summary
+    table = watch.render_table(status)
+    assert f'  {summary}' in table
+    if summary != detail:
+        assert detail not in '\n'.join(table) and detail not in line
+    assert SECRET not in '\n'.join([*detailed, *table, line])
