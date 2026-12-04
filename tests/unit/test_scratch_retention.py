@@ -1,11 +1,12 @@
 """Generated scratch trees and ordinary retirement decisions."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import trusted_files
+from quarterdeck import lifecycle, service as servicemod, trusted_files
 from quarterdeck.harness import scratch_retention as retention
 from quarterdeck.harness import scratch
 
@@ -143,6 +144,56 @@ def test_tick_cap_and_retry_keep_partial_tree_in_place(setup, monkeypatch):
     assert [b.folder.exists() for b in old] == [False, False, True]
     sweep.tick(service, now=NOW)
     assert len(list(old[2].folder.iterdir())) == 2
+
+
+def test_service_sweep_rate_limits_real_lock_contention_and_journal_fault_independently(setup, monkeypatch):
+    create, world = setup
+    busy, faulty, ready = (create(name) for name in ('generated-busy', 'generated-fault', 'generated-ready'))
+    expired = []
+    for seat in (busy, faulty, ready):
+        oldest, _, _ = [folder(seat, OLD - n) for n in (3, 1, 0)]
+        expired.append(oldest.folder)
+    ready_next = folder(ready, OLD - 2).folder
+
+    service = servicemod.Service.__new__(servicemod.Service)
+    service.ship, service.seat = world.ship, world.seat
+    service.log_path = world.ship.runtime / 'log' / 'service.jsonl'
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(servicemod, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(retention, 'time', SimpleNamespace(time=lambda: NOW))
+
+    def events():
+        return [{key: value for key, value in json.loads(row).items() if key != 'at'}
+                for row in service.log_path.read_text().splitlines()]
+
+    skipped = {'event': 'skipped', 'step': 'retire_scratch', 'error': 'Busy'}
+    fault = {'event': 'error', 'step': 'retire_scratch', 'error': 'OperationalError'}
+    with lifecycle.claim(world.ship.runtime, busy.name):
+        service.retire_scratch()
+        assert events() == [skipped]
+        assert [path.exists() for path in expired] == [True, False, False]
+        assert ready_next.is_dir()
+
+        with retention._db(faulty.trusted) as db:
+            db.execute('DROP TABLE conversations')
+        clock.now = 30
+        service.retire_scratch()
+        assert events() == [skipped, fault]
+        assert not ready_next.exists()
+
+        for at, expected in (
+            (3599, [skipped, fault]),
+            (3600, [skipped, fault, skipped]),
+            (3629, [skipped, fault, skipped]),
+            (3630, [skipped, fault, skipped, fault]),
+        ):
+            clock.now = at
+            service.retire_scratch()
+            assert events() == expected
+
+    service.retire_scratch()
+    assert not expired[0].exists()
+    assert events() == [skipped, fault, skipped, fault]
 
 
 def test_next_visit_finishes_partial_tree_before_the_next_eligible_row(setup, monkeypatch):

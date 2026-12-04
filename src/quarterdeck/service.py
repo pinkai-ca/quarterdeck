@@ -54,6 +54,7 @@ STATUS_INTERVAL = 0.7  # cheap change checks; deadlines start after the check/co
 FULL_STATUS_INTERVAL = 5.0  # a non-post change collects in full at most this often; post traffic refreshes post facts
 ACCOUNT_RETRY = 60.0  # unchanged transient source failures, never provider pacing
 RELAUNCH_RETRY = 30.0  # transient automatic lifecycle failures, per seat and decision
+SCRATCH_REPORT_INTERVAL = 60 * 60
 REQUEST_BUSY = 'its post is busy for the moment, so nothing was ended; the request waits for the next pass'
 QUICK_REQUEST_SECONDS = 0.02
 QUICK_REQUEST_OPERATIONS = 128
@@ -549,9 +550,23 @@ class Service:
 
             if getattr(self, '_scratch_retirement', None) is None:
                 self._scratch_retirement = Sweep()
-            self._scratch_retirement.tick(self)
-        except Exception:
-            return  # scratch upkeep can wait for a later pass
+            self._scratch_retirement.tick(self, on_error=self._report_scratch_error)
+        except Exception as error:
+            self._report_scratch_error(error)
+
+    def _report_scratch_error(self, error: Exception) -> None:
+        kind = type(error)
+        now = time.monotonic()
+        reported = self.__dict__.setdefault('_scratch_reported_at', {})
+        last = reported.get(kind)
+        if last is not None and now - last < SCRATCH_REPORT_INTERVAL:
+            return
+        event = 'skipped' if isinstance(error, (lifecycle.Busy, ship_locks.Busy)) else 'error'
+        try:
+            self.log(event, step='retire_scratch', error=kind.__name__)
+        except OSError:
+            return  # an unavailable log leaves the sweep and the pass free to continue
+        reported[kind] = now
 
     def retire_watch_markers(self) -> None:
         """Move superseded inbox-watch markers no reader can consult, after post retirement has read its inputs."""

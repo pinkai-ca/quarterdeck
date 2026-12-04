@@ -375,7 +375,7 @@ class Sweep:
     seat_index: int = 0
     cursors: dict = field(default_factory=dict)
 
-    def tick(self, service, *, now=None):
+    def tick(self, service, *, now=None, on_error=None):
         names = tuple(service.ship.seats)
         if not names:
             return
@@ -389,8 +389,9 @@ class Sweep:
             try:
                 with lifecycle.claim(service.ship.runtime, name):
                     self.visit(service.seat(name), now)
-            except ERRORS:
-                continue  # unknown or busy: the runtime stays as it is
+            except ERRORS as error:
+                if on_error is not None:
+                    on_error(error)
 
     def visit(self, seat, now):
         with _db(seat.trusted) as db:
