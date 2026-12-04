@@ -177,7 +177,7 @@ model = "generated-alternate"
     monkeypatch.setattr(opencode_cases, 'driver', lambda *args: nullcontext((None, measure)))
     release = opencode.declared_release(origin, candidate.pin.sha256)
     options = dict(qd='/synthetic/qd', pool='alternate')
-    assert qualification.qualify_fixed(origin, candidate.scratch, release, 'route', now=TODAY, **options) == 'deferred'
+    assert qualification.qualify_fixed(origin, candidate.scratch, release, 'route', now=TODAY, **options) == 'passed'
     assert qualification.qualify_fixed(origin, candidate.scratch, release, 'route', now=TOMORROW, **options) == 'passed'
     assert len(candidate.paths) == 1 and not candidate.paths[0].exists()
     assert not qualification.retained_receipt(origin, release, 'route')

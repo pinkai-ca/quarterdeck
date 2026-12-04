@@ -1869,7 +1869,8 @@ def test_closed_route_hold_keeps_new_or_changed_fresh_only_seats_readable(world,
         down.assert_called_once()
 
 
-def test_explicit_route_qualification_records_only_exact_success_and_uses_fixed_attempts(world, monkeypatch):
+@pytest.mark.parametrize('interrupted', [False, True], ids=['failed', 'unresolved'])
+def test_explicit_route_qualification_records_one_immediate_attempt(world, monkeypatch, interrupted):
     from contextlib import contextmanager
     from datetime import UTC, datetime
 
@@ -1908,6 +1909,17 @@ def test_explicit_route_qualification_records_only_exact_success_and_uses_fixed_
         runs.append(pool_name)
         if successful:
             exercise(origin, None, None, {})
+        else:
+            route = release_qualification.route_scope(origin.pool(pool_name))
+            key = release_qualification._fixed_key(candidate, route)
+            with _campaign(origin.runtime, candidate, key, fixed=True) as folder:
+                recorded = json.loads((folder.path / 'state.json').read_text())
+            assert recorded['result'] == 'attempting' and recorded['failures'] == 1
+            assert recorded['used_date'] == '2026-12-04' and recorded['pool_route'] == route
+            assert 'after the current qualification claim finishes' in command()
+            assert runs == ['local']
+            if interrupted:
+                raise KeyboardInterrupt
         after_teardown(True)
         return daily_live.CheckRun(program, 0 if successful else 1, '')
 
@@ -1921,23 +1933,31 @@ def test_explicit_route_qualification_records_only_exact_success_and_uses_fixed_
     command = lambda: cli.cmd_release_qualify_route(args)
     with pytest.raises(rollout.Held, match='exact completed wave'):
         rollout.qualify_route(seat, 'local', 'other-wave')
-    assert 'deferred' in command() and not runs
+    assert not runs
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            command()
+        assert 'has an unresolved attempt' in (outcome := command())
+    else:
+        assert 'its one attempt did not pass' in (outcome := command())
+    assert runs == ['local']
     day += 1
-    assert 'held' in command() and runs == ['local']
-    assert 'deferred' in command() and runs == ['local']
+    assert command() == outcome and runs == ['local']
     assert rollout.fresh_start_hold(seat)
-    day += 1
+
+    candidate = seats.replace(candidate, contract='0' * 64)
+    monkeypatch.setattr(opencode_cases, 'contract', lambda: candidate.contract)
+    monkeypatch.setattr(opencode_release, '_contract', lambda: candidate.contract)
     successful = True
+    with rollout._claim(world.ship, PROGRAM):
+        assert 'after the current release wave claim finishes to record approval' in command()
+    assert rollout.fresh_start_hold(seat)
     assert 'qualified pool local' in command() and runs == ['local', 'local']
     assert measured == list(opencode_cases.CASES)
     assert 'already qualified' in command() and len(runs) == 2
     assert seat._adapter_for(seat.spec).program_pin == world.pins['candidate']
-    candidate = seats.replace(candidate, contract='0' * 64)
-    monkeypatch.setattr(opencode_cases, 'contract', lambda: candidate.contract)
-    monkeypatch.setattr(opencode_release, '_contract', lambda: candidate.contract)
+    candidate = seats.replace(candidate, contract='2' * 64)
     assert rollout.fresh_start_hold(seat)
-    assert 'deferred' in command() and len(runs) == 2
-    day += 1
     assert 'qualified pool local' in command() and len(runs) == 3
     assert seat._adapter_for(seat.spec).program_pin == world.pins['candidate']
     changed = ship.edit(world.ship.file.read_text(), 'pools.local', 'endpoint', 'http://127.0.0.1:11/v1')

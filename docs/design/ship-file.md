@@ -191,8 +191,10 @@ normal launch verifies the complete promoted artifact before starting it.
 If a fresh-only seat has neither a proved route nor a former artifact,
 status names the held start and `qd release-qualify-route SEAT POOL PROOF`.
 The operator explicitly requests the fixed disposable check for that exact
-promoted artifact and pool. A deferred or failed check grants no eligibility
-and follows the fixed driver's one-attempt window. The completed wave's
+promoted artifact, qualification contract and pool route. The first request
+that takes the claim starts the one recorded attempt immediately. Repeat a
+busy request after the current claim finishes to read its result. A failed or
+unresolved attempt remains spent on the same scope. The completed wave's
 native witness must still verify on its original scope. A running seat keeps
 its ordinary delivery and shutdown paths.
 Readiness accepts a proved candidate launch or an idle old launch whose

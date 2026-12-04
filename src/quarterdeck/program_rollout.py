@@ -975,23 +975,32 @@ def qualify_route(seat, pool_name, proof):
         return f'{seat.name}: pool {pool.name} already qualified on {proof}'
     release, result = adapter(program).qualify_route(scope, pin, 'fresh-route')
     if result != 'passed':
-        return f'{seat.name}: qualification on pool {pool.name} is {result}'
+        detail = {
+            'busy': 'is in progress; repeat this command after the current qualification claim finishes',
+            'held': 'is held; its one attempt did not pass',
+            'unresolved': 'has an unresolved attempt; it cannot be retried on this artifact, contract and pool route',
+        }[result]
+        return f'{seat.name}: qualification on pool {pool.name} {detail}'
     review = _route_review(state, pool)
-    with _claim(ship, program):
-        current = shipmod.load(ship.folder)
-        wave = _state(current, program)
-        current_pool = current.pool(pool.name)
-        if (wave is None or wave.get('closed') is None or _route_review(wave, current_pool) != review
-                or current.program_pins.get(program) != pin or pool.name not in current.seat(seat.name).pools
-                or current.seat(seat.name).for_pool(pool.name).harness != program):
-            raise Held('the promoted wave, artifact or declared route changed during qualification')
-        scope.ship, scope.pool = current, current_pool
-        _promoted_witness(scope, wave)
-        if release.bundle_digest != pin.sha256 or not adapter(program).qualified_route(scope, release, 'fresh-route'):
-            raise Held('the exact promoted route qualification is unproved')
-        with _folder(ship.runtime, program, 'fresh-qualification', create=True) as folder:
-            discovery.write_record(folder.path, _route_review_file(review), dict(
-                format=1, review=review, release=asdict(release), seat=seat.name, at=post.now().isoformat()))
+    try:
+        with _claim(ship, program):
+            current = shipmod.load(ship.folder)
+            wave = _state(current, program)
+            current_pool = current.pool(pool.name)
+            if (wave is None or wave.get('closed') is None or _route_review(wave, current_pool) != review
+                    or current.program_pins.get(program) != pin or pool.name not in current.seat(seat.name).pools
+                    or current.seat(seat.name).for_pool(pool.name).harness != program):
+                raise Held('the promoted wave, artifact or declared route changed during qualification')
+            scope.ship, scope.pool = current, current_pool
+            _promoted_witness(scope, wave)
+            if release.bundle_digest != pin.sha256 or not adapter(program).qualified_route(scope, release, 'fresh-route'):
+                raise Held('the exact promoted route qualification is unproved')
+            with _folder(ship.runtime, program, 'fresh-qualification', create=True) as folder:
+                discovery.write_record(folder.path, _route_review_file(review), dict(
+                    format=1, review=review, release=asdict(release), seat=seat.name, at=post.now().isoformat()))
+    except ship_locks.Busy:
+        return (f'{seat.name}: qualification on pool {pool.name} passed; repeat this command after the current '
+                'release wave claim finishes to record approval')
     return f'{seat.name}: qualified pool {pool.name} on {proof}'
 
 

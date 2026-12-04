@@ -237,12 +237,21 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                 discovery.write_state(folder.path, next_state)
                 state = next_state
 
-            if state.reserved is not None or state.teardown_pending:
+            if route is not None:
+                # Named routes are requested explicitly for a promoted artifact. The date records the attempt.
+                if state.reserved is not None or state.teardown_pending or state.result == 'attempting':
+                    return 'unresolved'
+                if state.result in ('held', 'passed'):
+                    return state.result
+                if state.failures or state.cases:
+                    return 'unresolved'
+                save(replace(state, used_date=now.date().isoformat(), result='attempting', failures=1))
+            elif state.reserved is not None or state.teardown_pending:
                 save(replace(state, result='held'))
                 return 'held'
-            if state.result == 'passed':
+            elif state.result == 'passed':
                 return 'passed'
-            if discovery.claim_day(state, now, save) is None:
+            elif discovery.claim_day(state, now, save) is None:
                 return 'deferred'
 
             def exercise(copied, tmux, executable, env):
@@ -262,7 +271,8 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                         save(replace(state, reserved=None, cases={**state.cases, name: observed}))
 
             def teardown(removed):
-                save(replace(state, result='held', teardown_pending=not removed))
+                outcome = 'attempting' if route is not None and removed else 'held'
+                save(replace(state, result=outcome, teardown_pending=not removed))
 
             try:
                 pin = _check_pin(origin, release)
