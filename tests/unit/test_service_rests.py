@@ -1,5 +1,8 @@
 """Unchanged presentation rests; changed hints request fresh facts, never an action."""
 
+from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -244,6 +247,86 @@ def test_a_working_seats_record_growing_never_requests_a_reading(tmp_path):
         record.write('a turn of the working seat\n')
     Path(str(native) + '-wal').write_text('its write-ahead log')
     assert service_status.inputs(ship) == before
+
+
+@pytest.mark.usefixtures('synthetic_disk_room')
+def test_only_the_trusted_forecast_rewrite_leaves_status_and_watch_unchanged(tmp_path, monkeypatch):
+    from quarterdeck import output, post, presentation, record_growth, service_timing, watch
+    from quarterdeck.seat import Seat
+
+    ship = hinted_ship(tmp_path)
+    tmux = SimpleNamespace(clients_attached=lambda sessions: True)
+    seat = Seat(ship, ship.seat('worker'), tmux)
+    seat.trusted.mkdir(parents=True, exist_ok=True)
+    journal = seat.trusted / 'record-growth' / 'generated-record.json'
+    data = dict(version=1, first=[1, 1024], last=[1, 1024], report=None, published=False, crew_accepted=False)
+    record_growth._save(journal, data)
+    os.utime(journal.parent, ns=(1, 1))
+    old_folder_stamp = service_status.fingerprint(journal.parent)
+    same_name = seat.folder / 'record-growth'
+    same_name.mkdir()
+    receipts = seat.trusted / 'thread-reads.json'
+    receipts.write_text('{"format": 1, "seat": "worker", "read": {}}')
+    pointer = seat.trusted / 'record'
+    native = tmp_path / 'generated-record.jsonl'
+    native.write_text('')
+    pointer.write_text(f'{native}\n')
+
+    wall = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    clock = [0.0]
+
+    class FixedWall(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wall.astimezone(tz) if tz is not None else wall.replace(tzinfo=None)
+
+    monkeypatch.setattr(post, 'now', lambda: wall)
+    monkeypatch.setattr(watch, 'datetime', FixedWall)
+    monkeypatch.setattr(watch, 'date', SimpleNamespace(today=wall.date))
+    monkeypatch.setattr(servicemod.time, 'time', wall.timestamp)
+    monkeypatch.setattr(servicemod.time, 'monotonic', lambda: clock[0])
+
+    def rendered():
+        status = watch.status_reading(ship, tmux)
+        detail = watch.seat_reading(seat)
+        return (
+            '\n'.join(watch.render_table(status)).encode(),
+            json.dumps(output.value(status)).encode(),
+            presentation.collected_line(status['facts'], None).encode(),
+            '\n'.join(watch.render_full(detail)).encode(),
+            json.dumps(output.value(detail)).encode(),
+        )
+
+    service = Service(ship, tmux)
+    try:
+        service.heartbeat = lambda: None
+        requests = []
+        service.publish_status = lambda: requests.append((service.status_request[0], service.status_sample.trigger))
+        service.store.new('report', 'issuer', 'worker', 'Generated notice for status')
+        service.status_due()
+        before = service_status.inputs(ship)
+        assert {str(same_name), str(receipts), str(pointer)} <= dict(before).keys()
+        assert str(journal.parent) not in dict(before)
+        before_output = rendered()
+        assert b'1 waiting' in before_output[2]
+
+        record_growth._save(journal, dict(data, last=[2, 2048]))
+        assert service_status.fingerprint(journal.parent) != old_folder_stamp
+        assert service_status.inputs(ship) == before
+        assert rendered() == before_output
+        clock[0] = servicemod.FULL_STATUS_INTERVAL + 1
+        service.status_due()
+        assert requests == [('full', service_timing.StatusTrigger.FIRST)]
+
+        next_record = tmp_path / 'next-generated-record.jsonl'
+        next_record.write_text('')
+        replace(pointer, f'{next_record}\n')
+        assert service_status.inputs(ship) != before
+        clock[0] += servicemod.STATUS_INTERVAL + 1
+        service.status_due()
+        assert requests == [('full', service_timing.StatusTrigger.FIRST), ('full', service_timing.StatusTrigger.METADATA)]
+    finally:
+        service.ledger.close()
 
 
 def test_the_service_collects_again_only_for_a_kept_input(tmp_path, monkeypatch):

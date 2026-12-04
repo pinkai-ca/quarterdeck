@@ -87,9 +87,10 @@ def inputs(ship):
     is listed, not stamped: a file added or removed changes the listing, while a rename of a file the
     service rewrites leaves it as it was. Never an input: what the service writes itself (SERVICE_WRITTEN,
     its heartbeat and its accounting snapshot) and a working seat's native record, which grows on every
-    turn. Those, native screens, expiring grants, disk space and changes outside these hints are read by
-    the periodic refresh (the ship's status_refresh, 30 s by default); every alert the line carries is
-    either in a file kept here or as slow as a screen.
+    turn. The trusted record-growth journal only serves forecasting, whose published posts are watched
+    separately. Native records, screens, expiring grants, disk space and changes outside these hints are
+    read by the periodic refresh (the ship's status_refresh, 30 s by default). Every alert the line
+    carries is either in a file kept here or as slow as a screen.
     """
     runtime = ship.runtime
     paths = [ship.file]
@@ -103,10 +104,12 @@ def inputs(ship):
     for name in sorted(ship.seats):
         paths += [runtime / 'post/pending' / name, runtime / 'post/drop' / name]
         # Its own folder (what its program and its watch write) and its trusted one (what the service writes).
-        for folder in (runtime / 'seats' / name, trusted_files.folder(runtime, name)):
+        trusted = trusted_files.folder(runtime, name)
+        growth = trusted / 'record-growth'
+        for folder in (runtime / 'seats' / name, trusted):
             try:
                 paths += sorted(path for path in folder.iterdir()
-                                if path.name != 'home' and path.name not in SERVICE_WRITTEN)
+                                if path.name != 'home' and path.name not in SERVICE_WRITTEN and path != growth)
             except FileNotFoundError:
                 pass
             except OSError:
