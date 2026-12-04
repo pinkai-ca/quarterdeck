@@ -174,18 +174,3 @@ def test_a_close_variant_in_a_snapshot_stays_unknown(tmp_path, records):
     assert claude.compactions(native.path).count is None
     with pytest.raises(ValueError, match='unknown native data-flow metadata'):
         claude.person_inputs(native.path, ())
-
-
-@pytest.mark.parametrize('records', [
-    # The three other fixed forms the measurement met stay refused here: a memory write's id of an unmeasured length,
-    # an event naming only an unknown server type, and a response beside two update events.
-    pytest.param([{'event_id': SHORT_MEMORY['event_id'],
-                   'touched': {**SHORT_MEMORY['touched'], 'id': 'a' * 49}}, LISTED], id='memory-other-length'),
-    pytest.param([{'event_id': SHORT_MEMORY['event_id'], 'server': {'type': 'unknown'}}], id='unknown-server-event'),
-    pytest.param([LISTED, {'event_id': SHORT_MEMORY['event_id'],
-                           'source': {'type': 'unknown', 'id': None}}, SHORT_MEMORY], id='response-two-updates'),
-])
-def test_the_other_measured_forms_are_not_taken_by_this_change(tmp_path, records):
-    native, _ = _record(tmp_path, records, False)
-    with pytest.raises(ValueError, match='unknown native data-flow metadata'):
-        claude.person_inputs(native.path, ())

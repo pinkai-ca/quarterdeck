@@ -355,6 +355,13 @@ MEASURED_RECORDS = [
     pytest.param([SESSION_EVENT, LISTED_RESPONSE], False, id='session-source-and-response'),
     pytest.param([UNKNOWN_EVENT], False, id='unknown-source'),
     pytest.param([UNKNOWN_EVENT, LISTED_RESPONSE], False, id='unknown-source-and-response'),
+    # Measured on 2.1.331 records since: a memory write of a third length, a server-only event, two update events.
+    pytest.param([memory(id=MEMORY[:49]), LISTED_RESPONSE], False, id='memory-49-and-response'),
+    pytest.param([dict(event_id=EVENT.format(11), server=dict(type='unknown')), LISTED_RESPONSE], False,
+                 id='unknown-server-and-response'),
+    pytest.param([LISTED_RESPONSE, SHORT_MEMORY, UNKNOWN_EVENT], False, id='response-and-two-updates'),
+    pytest.param([memory(id=MEMORY[:49]), dict(event_id=EVENT.format(11), server=dict(type='unknown'))], True,
+                 id='snapshot-memory-49-and-server'),
 ]
 
 

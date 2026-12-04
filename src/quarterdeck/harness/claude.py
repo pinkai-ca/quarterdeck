@@ -74,7 +74,8 @@ DATA_FLOW_ROWS = ('data-flow-records', 'data-flow-incomplete', 'derived-from')
 RESPONSE_ID = re.compile(r'msg_(?:staging_|local_)?[A-Za-z0-9]{1,64}')
 TOOL_USE_ID = re.compile(r'toolu_[A-Za-z0-9]{1,64}')
 REMOTE_CONTROL_EVENTS = ('RemoteControlLinked', 'RemoteControlInput')
-MEMORY_WRITE_ID = re.compile(r'[-0-9_a-z]{55}')
+# The program's memory write names its memory by an id of a measured length: 55 or 49 here, 42 as an update event.
+MEMORY_WRITE_ID = re.compile(r'[-0-9_a-z]{55}|[-0-9_a-z]{49}')
 
 
 def ai_title(entry: dict) -> bool:
@@ -272,7 +273,7 @@ def _data_flow_snapshot_item(item) -> bool:
         return item['tool_name'] not in REMOTE_CONTROL_EVENTS
     return (_data_flow_snapshot_tool(item) or _data_flow_response(item)
             or _data_flow_memory_write(item) or _data_flow_update_event(item) or _data_flow_web_search(item)
-            or _data_flow_tool_record(item))
+            or _data_flow_tool_record(item) or _data_flow_server_event(item))
 
 
 def data_flow_metadata(row) -> bool:
@@ -292,7 +293,8 @@ def data_flow_metadata(row) -> bool:
             # link it restates is bookkeeping too; a Remote Control input never is.
             return all(_data_flow_snapshot_item(item) or _data_flow_link(item) for item in items)
         return (all(_data_flow_response(item) or _data_flow_memory_write(item) for item in items)
-                or _data_flow_update(items) or _data_flow_bookkeeping(items) or _data_flow_tool_records(items)
+                or _data_flow_update(items) or _data_flow_update_pair(items) or _data_flow_server(items)
+                or _data_flow_bookkeeping(items) or _data_flow_tool_records(items)
                 or any(map(_data_flow_web_search, items)) and any(map(_data_flow_response, items))
                 and all(_data_flow_web_search(item) or _data_flow_response(item) for item in items))
     if kind == 'data-flow-incomplete':
@@ -700,6 +702,38 @@ def _data_flow_update(items) -> bool:
         return False
     event = events[0]
     return _data_flow_update_event(event) or len(items) == 2 and _data_flow_event(event, ('Read',))
+
+
+_PAIRED_MEMORY_WRITE_ID = re.compile(r'[-0-9_a-z]{42}|[-0-9_a-z]{49}')
+
+
+def _listed_response(item) -> bool:
+    return _data_flow_response(item) and item.keys() == {'listed', 'response_id'}
+
+
+def _data_flow_unknown_source(event) -> bool:
+    return _data_flow_update_event(event) and 'source' in event and event['source']['type'] == 'unknown'
+
+
+def _data_flow_update_pair(items) -> bool:
+    """One response reference beside two update events, measured on 2.1.331: the program's memory write, its id of
+    42 or 49, and an event of unknown source. Exactly these three items, in any order; bookkeeping only."""
+    return (len(items) == 3 and sum(map(_listed_response, items)) == 1
+            and sum(_data_flow_memory_write(item, id_pattern=_PAIRED_MEMORY_WRITE_ID) for item in items) == 1
+            and sum(map(_data_flow_unknown_source, items)) == 1)
+
+
+def _data_flow_server_event(event) -> bool:
+    """An event naming only a server of type 'unknown', measured on 2.1.331: no id, no tool, no text."""
+    return (isinstance(event, dict) and event.keys() == {'event_id', 'server'}
+            and isinstance(event['event_id'], str) and BRIDGE_EVENT_ID.fullmatch(event['event_id']) is not None
+            and event['server'] == {'type': 'unknown'})
+
+
+def _data_flow_server(items) -> bool:
+    """That server event beside one response reference, as measured in a plain row; alone it is not measured."""
+    return (len(items) == 2 and sum(map(_data_flow_server_event, items)) == 1
+            and sum(map(_listed_response, items)) == 1)
 
 
 def compactions(record: Path):
