@@ -17,7 +17,7 @@ dependencies = []
 dev = ["pytest>=8", "pytest-xdist>=3"]
 
 [project.scripts]
-qd = "quarterdeck:main"
+qd = "quarterdeck:console_main"
 qd-fakeharness = "quarterdeck.fakeharness:main"
 
 [tool.setuptools.packages.find]

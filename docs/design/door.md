@@ -97,6 +97,23 @@ still owns the service lock. The `stop-unwound` row includes `ledger_close_ms`,
 the elapsed whole milliseconds of that close attempt, including a failed
 attempt. A close failure logs its exception class before the unwind row.
 
+The installed standalone service can go directly to process exit after an
+ordinary SIGTERM. The service first unwinds its synchronous writers, closes
+its arrival watches, ends and reaps its accounting worker, and closes the
+writable ledger. A delivery pointer, a pending request claim, a deferred
+stop, an unproved writer drain or any surviving Python thread keeps the usual
+interpreter exit. The observation writer confirms full writes and closes
+within its existing bound. Those writes and closes let the next process read
+the log. They add no storage sync and give no power-loss guarantee. The
+existing journal and ledger persistence rules still apply.
+
+On the direct exit, CPython runs its Python `atexit` callbacks once. The
+console flushes stdout, stderr and native stdio, then exits with the original
+status. It leaves interpreter and module teardown, shutdown-time object
+finalizers, native exit callbacks and C runtime destructors to the ordinary
+path. The kernel closes the process's descriptors and releases its service
+lock. An unproved callback or flush uses normal finalization.
+
 The same boundary recognizes the waking line's `human-wake.json` reservation. A stop before paste keeps that prepared reservation unchanged and unsent. The `paste_boundary = "prepared-before-paste-v1"` marker proves that no payload paste began, so the next service may cancel that reservation and deliver the open message once through the ordinary door. Ambiguous paste and submission keep their holds.
 
 A message the door typed into a turn that ended in an error is not settled as received. Where the record proves no model output, the attempt and its journal read `unacted`: no tick types it again, and the next start carries it as unread. Where output is unknown they read `uncertain` and wait for a hand. Where the record shows output, its receipt stands. How a turn's error is classified, and what a provider refusal does to the seat, is [Seats](seats.md#6-seats). What the attempt file stores, and when a delivery counts, is [Post](post.md#7-post).

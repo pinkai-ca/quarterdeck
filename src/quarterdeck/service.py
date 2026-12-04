@@ -195,6 +195,7 @@ class Service:
         self.legacy_lock: int | None = None  # the earlier service lock, held for that installer until it exits
 
     def run(self) -> None:
+        self.shutdown_complete = False
         from . import disposable_lease, pool_fence
         pool_fence.require(self.ship, "service start")  # a disposable ship's pools are its staged ones, or nothing runs
         disposable_lease.admit(self.ship, "service start")  # and its lifetime timer runs, within its life
@@ -265,14 +266,17 @@ class Service:
                 beat.join(timeout=0.2)
                 watch.join(timeout=0.2)
                 bound.close()
-                if driver := getattr(self, 'account_driver', None):
-                    driver.close()
+                driver = getattr(self, 'account_driver', None)
+                accounting_closed = driver is None or driver.close() is True
             finally:
-                ledger_close_ms = self._close_writable_ledger()
+                ledger_close_ms, ledger_closed = self._close_writable_ledger()
             if (unwound := getattr(stop, 'unwound', None)) is not None:
-                unwound(ledger_close_ms=ledger_close_ms)
+                observations_closed = unwound(ledger_close_ms=ledger_close_ms)
+                self.shutdown_complete = (
+                    observations_closed is True and accounting_closed and ledger_closed
+                    and shutdown.journals_clear(self.runtime))
 
-    def _close_writable_ledger(self) -> int:
+    def _close_writable_ledger(self) -> tuple[int, bool]:
         started = time.monotonic_ns()
         failure = None
         try:
@@ -283,7 +287,7 @@ class Service:
         if failure is not None:
             with contextlib.suppress(Exception):
                 self.log('error', step='ledger_close', error=failure)
-        return elapsed
+        return elapsed, failure is None
 
     def rebind(self) -> None:
         """A service that found its ship on tmux's default server follows it to its own once it has moved.

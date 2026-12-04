@@ -146,8 +146,9 @@ def record_incumbent(revisions):
 
 def failing_command(source):
     project = source / 'pyproject.toml'
-    project.write_text(project.read_text().replace('qd = "quarterdeck:main"',
-                                                   'qd = "quarterdeck.resource_test_failure:main"'))
+    declaration = project.read_text()
+    entry = tomllib.loads(declaration)['project']['scripts']['qd']
+    project.write_text(declaration.replace(f'qd = "{entry}"', 'qd = "quarterdeck.resource_test_failure:main"'))
     (source / 'src/quarterdeck/resource_test_failure.py').write_text('''
 import sys
 def main():

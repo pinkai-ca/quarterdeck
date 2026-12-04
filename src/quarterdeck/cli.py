@@ -22,7 +22,7 @@ from . import resting_failover
 from . import (__version__, check, copy_state, daily_live, doctor, drill, harness as harnesses, install, ledger, post, relaunch_intent, sandbox, seat as seatmod, service,
                ship as shipmod, standing, watch)
 from .output import Reading
-from . import closed_pipe, desk_request, ledger_reading, lifecycle, output, ship_selection
+from . import closed_pipe, desk_request, ledger_reading, lifecycle, output, ship_selection, shutdown
 from .ship import ShipError
 from .harness.capabilities import selection_label
 from .tmux import CUTOVER, Tmux, TmuxError, ship_socket as shipsocket
@@ -30,9 +30,12 @@ from .tmux import CUTOVER, Tmux, TmuxError, ship_socket as shipsocket
 RESTART_CONTROLS = {"pool": "restart", "harness": "fresh", "cwd": "restart", "persona": "restart"}
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, standalone: bool = False) -> int:
     try:
-        return _main(argv)
+        return _main(argv, standalone=standalone)
+    except shutdown.CleanServiceExit as stopped:
+        shutdown.exit_after_callbacks(stopped.code)
+        raise SystemExit(stopped.code) from None
     except check.CheckInterrupted:
         # qd check uses this exception for SIGTERM and SIGHUP.
         raise
@@ -41,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
-def _main(argv: list[str] | None) -> int:
+def _main(argv: list[str] | None, *, standalone: bool = False) -> int:
     argv = list(argv if argv is not None else sys.argv[1:])
     try:
         install.route_cutover.check_install_proof(argv)
@@ -71,6 +74,7 @@ def _main(argv: list[str] | None) -> int:
     if (refused := lease_refusal(args)) is not None:
         completed_error(f"qd: {refused}")
         return 2
+    args.standalone = standalone
     try:
         result = args.run(args)
         status = getattr(args, "exit_code", 0)
@@ -1851,7 +1855,13 @@ def cmd_service(args: argparse.Namespace) -> str | None:
         return delivery_boundary.settle(ship, Tmux.for_ship(ship), os.environ.get('QD_SEAT') or None)
     # Recovery/exec precedes construction (and therefore the ledger and service lock).
     install.bootstrap_service(ship, ['--ship', str(ship.folder), 'service'])
-    service.Service(ship, Tmux.for_ship(ship)).run()
+    running = service.Service(ship, Tmux.for_ship(ship))
+    try:
+        running.run()
+    except SystemExit as stopped:
+        if getattr(args, 'standalone', False) and getattr(running, 'shutdown_complete', False):
+            raise shutdown.CleanServiceExit(stopped.code) from None
+        raise
 
 
 def cmd_ledger(args: argparse.Namespace) -> Reading:

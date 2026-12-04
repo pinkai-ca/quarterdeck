@@ -47,7 +47,8 @@ def _append(path: Path, data: bytes) -> None:
     """The observation writer's one write, in its own thread only."""
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
-        os.write(fd, data)
+        if os.write(fd, data) != len(data):
+            raise OSError("incomplete stop observation")
     finally:
         os.close(fd)
 
@@ -60,21 +61,28 @@ class _Observations:
 
     def __init__(self, path: Path):
         self.path, self.rows, self.dropped = path, queue.SimpleQueue(), 0
+        self.lost = False
         self.thread = threading.Thread(target=self._write, name='service-stop-observations', daemon=True)
         self.thread.start()
 
     def put(self, row: dict) -> None:
         if self.rows.qsize() >= CHANNEL_ROWS:
             self.dropped += 1
+            self.lost = True
             return
         row['dropped_before'], self.dropped = self.dropped, 0
         self.rows.put_nowait(row)
 
     def flush(self, seconds: float, *, close: bool = False) -> bool:
-        """Whether the writer reached every row put before this within ``seconds``; it is never waited for longer."""
+        """For close, also prove all rows were written and the writer ended within the same bound."""
+        deadline = time.monotonic() + seconds
         reached = threading.Event()
         self.rows.put_nowait((_CLOSE if close else _FLUSH, reached))
-        return _wait(reached, seconds)
+        drained = _wait(reached, seconds)
+        if not close or not drained:
+            return drained
+        self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        return not self.thread.is_alive() and not self.lost
 
     def _write(self) -> None:
         while True:
@@ -89,7 +97,7 @@ class _Observations:
                 at = datetime.fromtimestamp(wall / 1e9).astimezone().isoformat(timespec='milliseconds')
                 _append(self.path, (json.dumps({'at': at, **row}) + '\n').encode())
             except Exception:
-                pass  # this row is lost; the next is tried
+                self.lost = True  # the next row is still tried
 
 
 def released_owner_row(pid, start, members):
@@ -136,6 +144,76 @@ def process_gone(expected: dict) -> bool:
 
 def pointer_path(runtime: Path) -> Path:
     return runtime / "service.delivery"
+
+
+def journals_clear(runtime: Path) -> bool:
+    """Only a positively clear delivery pointer and request claim directory qualify for early exit."""
+    try:
+        pointer_path(runtime).lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        return False
+    try:
+        with os.scandir(runtime / 'requests') as requests:
+            return not any(row.name.endswith('.claimed') for row in requests)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+class CleanServiceExit(SystemExit):
+    """The standalone service unwound with its service-owned writers closed."""
+
+
+def exit_after_callbacks(status) -> None:
+    """Use process exit after the last Python callback and stream flush, or return for normal finalization."""
+    import atexit
+    import ctypes
+    import sys
+
+    if (sys.implementation.name != 'cpython' or sys.platform != 'linux'
+            or type(status) is not int or not 0 <= status <= 255
+            or threading.enumerate() != [threading.main_thread()]
+            or getattr(threading, '_threading_atexits', None) != []
+            or not hasattr(atexit, '_run_exitfuncs')):
+        return
+
+    failed = False
+    old_hook = sys.unraisablehook
+
+    def note_failure(error):
+        nonlocal failed
+        failed = True
+        old_hook(error)
+
+    try:
+        # CPython drains and clears the Python callbacks, including on callback error. If a later flush
+        # fails, normal interpreter shutdown sees the already-drained list and does not run them twice.
+        sys.unraisablehook = note_failure
+        try:
+            atexit._run_exitfuncs()
+        finally:
+            hook_unchanged = sys.unraisablehook is note_failure
+            if hook_unchanged:
+                sys.unraisablehook = old_hook
+        if (failed or not hook_unchanged or threading.enumerate() != [threading.main_thread()]
+                or threading._threading_atexits):
+            return
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                stream.flush()
+        # Interpreter teardown flushes Python streams and libc exit flushes any native stdio.
+        fflush = ctypes.CDLL(None).fflush
+        fflush.argtypes = (ctypes.c_void_p,)
+        if fflush(None) != 0:
+            return
+    except Exception:
+        return
+    os._exit(status)
 
 
 def _read(path: Path, limit: int):
@@ -456,6 +534,7 @@ class Stop:
         self.owner = None
         self.duty, self.duty_ns = None, None  # the main loop's last stamp (note_duty), a fixed label
         self.stop_ns = None  # the first SIGTERM's monotonic stamp: the stop's identity in every line
+        self.stop_deferred = False
         self.held_ns = None  # when the current deferral began holding, None while nothing holds
         self.observe(log_path)
 
@@ -518,7 +597,7 @@ class Stop:
             self.observations.put({'wall_ns': time.time_ns(), 'event': event, 'pid': self.pid,
                                    'start': (self.owner or {}).get('start'), 'stop_ns': self.stop_ns, **fields})
         except Exception:
-            pass  # the row is lost, the stop is not
+            self.observations.lost = True  # the stop is unaffected
 
     def signal(self, *_):
         now = _clock()
@@ -527,15 +606,18 @@ class Stop:
         if self.stop_ns is None:
             self.stop_ns = now
         deferral = _deferral(self._delivering, self._relaunching)
+        if deferral != 'none':
+            self.stop_deferred = True
         self._observe(SIGNALLED, signal_ns=now, repeat=repeat, duty=self.duty,
                       duty_ms=None if self.duty_ns is None else (now - self.duty_ns) // 10**6, deferral=deferral,
                       held_ms=None if self.held_ns is None else (now - self.held_ns) // 10**6)
         if deferral == 'none':
             raise SystemExit(0)
 
-    def unwound(self, *, ledger_close_ms: int | None = None) -> None:
+    def unwound(self, *, ledger_close_ms: int | None = None) -> bool:
         """The end of the service's unwinding (Service.run, last): a received stop's row, then the writer is given at
-        most FLUSH_SECONDS for what is left; past that the rows are left behind, and so may be lost."""
+        most FLUSH_SECONDS for what is left. Prove a fully written and closed observation channel for an ordinary
+        stop only. A deferred stop keeps the normal exit for any delivery or relaunch recovery left behind."""
         if self.stop_ns is not None:
             fields = dict(since_signal_ms=self._since_stop(_clock()))
             if ledger_close_ms is not None:
@@ -543,9 +625,11 @@ class Stop:
             self._observe(UNWOUND, **fields)
         if self.observations is not None:
             try:
-                self.observations.flush(FLUSH_SECONDS, close=True)
+                closed = self.observations.flush(FLUSH_SECONDS, close=True)
+                return closed and self.stop_ns is not None and not self.stop_deferred
             except Exception:
                 pass
+        return False
 
     @contextmanager
     def installed(self):

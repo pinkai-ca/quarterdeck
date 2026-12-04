@@ -4,6 +4,14 @@ __version__ = "0.1.0"
 
 
 def main():
+    return _entry(standalone=False)
+
+
+def console_main():
+    return _entry(standalone=True)
+
+
+def _entry(*, standalone):
     """Keep text status jobs small; all other commands use the ordinary CLI."""
     import sys
     from .presentation import command_line, unavailable_line
@@ -19,7 +27,7 @@ def main():
             silence('stdout')
         return finish(0)
     from .cli import main as command
-    result = command()
+    result = command(standalone=standalone)
     if result:
         alarm = unavailable_line(sys.argv[1:])
         if alarm is not None:

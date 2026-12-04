@@ -328,7 +328,8 @@ class Driver:
         """Collect retired children without waiting for one that is still exiting."""
         self.reaping[:] = [child for child in self.reaping if child.poll() is None]
 
-    def close(self):
+    def close(self) -> bool:
+        """Close the parent's writer resources and say whether all its children were reaped."""
         self.gate.reject()
         self.full_generation += 1
         self.full_continuation = self.continuing = None
@@ -354,6 +355,7 @@ class Driver:
             finally:
                 if plan is not None:
                     plan.close()
+        return not self.reaping
 
     def collect(self, service):
         for seat in service.resolved_seats():
