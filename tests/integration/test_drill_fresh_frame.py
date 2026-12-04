@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import drill, input_receipt, post
+from quarterdeck import disposable_lease, drill, input_receipt, post
 from quarterdeck.door import Door
 from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.harness.synthetic_control import events
@@ -54,6 +54,7 @@ def test_partial_final_frame_is_followed_by_the_complete_frame(tmp_path, private
 
     def exercise(self):
         worker = Seat(self.ship, self.ship.seats["worker-1"], self.tmux)
+        disposable_lease.admit(self.ship, 'generated drill startup')
         worker.up()
         assert drill.wait_for(lambda: Door(worker).reading().open, 10)
         service = Service(self.ship, self.tmux)
