@@ -146,7 +146,7 @@ The modules that the framework table does not list, the module of each part amon
 | Module | What it holds |
 | --- | --- |
 | `accounting_health.py` | the Ledger's health as the service reports it: a named cause, such as a busy database or full storage, and disposable status evidence |
-| `accounting_slices.py` | the Ledger's catch-up in slices: a low-priority child process reads the records and plans the rows, and the service commits the plan in bounded steps |
+| `accounting_slices.py` | the Ledger's catch-up in slices: a low-priority child reads the records and plans the rows, and the service commits the plan in bounded steps and publishes a person's operational turn reading |
 | `accounting_gate.py` | private, tick-bounded input evidence lets a completed accounting job wait for a change or a due hold, with a ten-minute backstop and bounded class/count start diagnostics |
 | `accounting_scope.py` | per-input dirty observations and proven record owners select whole-seat jobs below unchanged global barriers, without postponing the full backstop |
 | `acts.py` | `qd press`, `qd type` and `qd set-aside`: a systems seat's answer to what the door cannot settle (a screen it does not know, or one named delivery journal that is provably stuck, moved unchanged into the runtime's evidence), through the door's own path, recorded before anything is sent or moved, and never into a session the human owns |

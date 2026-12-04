@@ -1,6 +1,8 @@
 """Generated API error rows and ordinary Door/Watch/Service lifecycle stand-ins."""
 
 from datetime import datetime, timezone
+import json
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -9,6 +11,7 @@ import pytest
 from quarterdeck import headlines, idle, record_follow, service, ship as shipmod, turn_failure, watch
 from quarterdeck.door import Delivery, Door
 from quarterdeck.harness import claude
+from quarterdeck.harness.base import record_fingerprint
 from quarterdeck.harness.types import Screen
 from quarterdeck.seat import Launched
 
@@ -161,29 +164,68 @@ def test_door_holds_then_delivers_with_the_same_empty_screen(tmp_path, drydock, 
     seat.tmux.keys.assert_not_called()
 
 
-@pytest.mark.parametrize('human', [False, True], ids=['crew', 'human-metadata'])
-def test_service_files_the_named_alarm_once(tmp_path, drydock, human):
-    record, state = state_of(tmp_path, overload(UNMEASURED))
+def account_turn(svc, seat, record):
+    path = seat.trusted / turn_failure.FILE
+    stamp = json.loads(json.dumps(record_fingerprint(record)))
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        svc.account()
+        assert svc.accounting_health.failures == 0
+        driver = svc.account_driver
+        if driver.job and not driver.active and path.is_file():
+            value = json.loads(path.read_text())
+            if value['fingerprint'] == stamp:
+                return value
+        time.sleep(0.01)
+    pytest.fail('sliced accounting did not publish the current record reading')
+
+
+@pytest.mark.parametrize('human', [False, True], ids=['crew', 'human-sliced-accounting'])
+def test_service_files_the_named_alarm_once(drydock, human, monkeypatch):
     ship = shipmod.load(drydock)
+    home = ship.runtime / 'seats' / 'worker-1' / 'home'
+    record = home / 'projects' / 'generated' / 'synthetic.jsonl'
+    record.parent.mkdir(parents=True)
+    append_rows(record, *overload(UNMEASURED))
     seat = generated_seat(ship, record, human=human)
-    if human:
-        (seat.trusted / 'record').write_text(str(record) + '\n')
-        turn_failure.publish(seat, record, state, ())
-        seat.record = Mock(side_effect=AssertionError('a human alarm reads only published metadata'))
+    seat.home = home
     svc = service.Service(ship, seat.tmux)
+    svc.resolved_seats = lambda: [seat]
     try:
-        for _ in range(2):
-            svc.needs_human(seat)
-        assert [(m.kind, m.sender, m.to, m.body) for m in svc.store.all()] == [
-            ('report', 'ship', 'desk', 'worker-1 obstructed, api error form unmeasured')]
         if human:
-            assert str(Door(seat).reading()) == 'held: api error form unmeasured'
-            step = watch._run_step('auth', seat, {}, None, None, None)
-            assert ('seat_holds', 'worker-1: api error form unmeasured', 'append') in step.ops
+            (seat.trusted / 'record').write_text(str(record) + '\n')
+            svc._accounting_tick = True  # the service tick selects the real child and sliced publication
+            published = account_turn(svc, seat, record)
+            assert published['format'] == 1 and published['failure'] is None
+            assert published.get('error_hold') == claude.API_ERROR_UNMEASURED
+            assert set(published) == {'format', 'identity', 'record', 'fingerprint', 'failure', 'error_hold'}
+            assert 'Synthetic prompt.' not in json.dumps(published)
+            assert 'Synthetic API error.' not in json.dumps(published)
+        with monkeypatch.context() as looking:
+            if human:
+                looking.setattr(seat, 'record',
+                                Mock(side_effect=AssertionError('a human alarm reads only published metadata')))
+                assert str(Door(seat).reading()) == 'held: api error form unmeasured'
+                step = watch._run_step('auth', seat, {}, None, None, None)
+                assert ('seat_holds', 'worker-1: api error form unmeasured', 'append') in step.ops
+            for _ in range(2):
+                svc.needs_human(seat)
+            assert [(m.kind, m.sender, m.to, m.body) for m in svc.store.all()] == [
+                ('report', 'ship', 'desk', 'worker-1 obstructed, api error form unmeasured')]
+        if human:
+            job = svc.account_driver.job
             append_rows(record, duration())
-            turn_failure.publish(seat, record, claude.state(record), ())
+            closed = account_turn(svc, seat, record)
+            assert svc.account_driver.job > job
+            assert closed['format'] == 1 and closed['failure'] is None
+            assert 'error_hold' not in closed
             assert turn_failure.error_hold(seat) is None
+            assert Door(seat).reading().reason == "a human's session"
+            svc.needs_human(seat)
+            assert svc.told[seat.name] is None
     finally:
+        if getattr(svc, 'account_driver', None) is not None:
+            svc.account_driver.close()
         svc.ledger.close()
 
 

@@ -238,7 +238,7 @@ def worker():
                     for reading in human:
                         person, record, state, inputs, stamp = reading
                         failure = replace(state.failure, inputs=()) if state.failure else None
-                        send(('human', person.name, str(record), failure, stamp))
+                        send(('human', person.name, str(record), failure, getattr(state, 'error_hold', None), stamp))
                         del person, record, state, inputs, failure, stamp, reading
                     release(item.path, keep_projection=True)
                     del notices, human, observations
@@ -503,9 +503,10 @@ class Driver:
                 service.log(packet[1], **packet[2])
             elif packet[0] == 'human':
                 from .turn_failure import publish
-                seat = next((s for s in service.resolved_seats() if s.name == packet[1]), None)
-                if seat is not None and str(seat.record()) == packet[2]:
-                    publish(seat, Path(packet[2]), SimpleNamespace(failure=packet[3]), (), packet[4])
+                _, name, record, failure, error_hold, stamp = packet
+                seat = next((s for s in service.resolved_seats() if s.name == name), None)
+                if seat is not None and str(seat.record()) == record:
+                    publish(seat, Path(record), SimpleNamespace(failure=failure, error_hold=error_hold), (), stamp)
             elif packet[0] == 'done':
                 if self.scope is not None and self.completion:
                     # A record job cannot supply a global completion, even if
