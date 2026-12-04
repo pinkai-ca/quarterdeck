@@ -300,6 +300,8 @@ class Proof:
             return None
         if not self.same_launch(seat):
             return uncertain("pending delivery belongs to a different pane/process/launch")
+        if self.data.get('look', {}).get('outcome') == SUBMIT_RAISED:
+            return uncertain('submit outcome uncertain; record-first settlement pending')
         if phase not in ("submitted", "queued"):
             return uncertain("paste/submit outcome uncertain; never resent")
         if screen is None or screen.box is None or screen.interruption or screen.unknown:
@@ -1027,6 +1029,7 @@ def detached(seat: Seat) -> list[str]:
 
 RETYPED = "retyped by the door's one look"
 RETYPING, NOT_TYPED = "retyping", "retype not typed"
+SUBMIT_RAISED = 'submit raised'
 # The latest results of a delivery the door could not confirm: unfinished, typed and waiting for the record,
 # blind, or queued and not yet read. Every other result is settled, and its journal is never opened by the look.
 UNCONFIRMED = (None, "pending", "typed", "blind", "queued")
@@ -1126,6 +1129,17 @@ def _save_automatic_look(proof, *, look, **fields) -> None:
     _keep_look_outcome(proof, 'automatic_look', look['at'], look['outcome'])
 
 
+def record_submit_raise(proof, error, *, at=None, settling=False, runtime=None):
+    """Publish uncertainty without retaining exception text or leaving an in-flight submit."""
+    from . import drill_settlement
+
+    at = at or post.now().isoformat()
+    outcome = 'held' if settling else SUBMIT_RAISED
+    drill_settlement.step(runtime, proof, 'publish-outcome', proof.save, phase='pasting',
+                          submit_raise=dict(at=at, cause=drill_settlement.error_class(error)),
+                          look=dict(at=at, outcome=outcome, saw=SUBMIT_RAISED))
+
+
 def _submit_from_box(door, proof, pane, screen, *, at, saw, runtime=None, observation=None):
     """Reserve before Enter; only record submission after the Door actually sends it."""
     from . import drill_settlement
@@ -1133,10 +1147,20 @@ def _submit_from_box(door, proof, pane, screen, *, at, saw, runtime=None, observ
     if runtime is not None and not drill_settlement.armed(runtime):
         runtime = None
     previous = proof.data['phase']
+    settling = (observation == 'automatic_look'
+                and proof.data.get('look', {}).get('outcome') == SUBMIT_RAISED)
     drill_settlement.step(runtime, proof, 'reserve', proof.save, phase="submitting", shown=screen.box,
                           look=dict(at=at, outcome="submitting", saw=saw))
     door.proof, door.before_submit = proof, screen
-    reason = drill_settlement.step(runtime, proof, 'submit', door.submit, pane.id)
+    try:
+        reason = drill_settlement.step(runtime, proof, 'submit', door.submit, pane.id)
+    except BaseException as error:
+        record_submit_raise(proof, error, at=at, settling=settling, runtime=runtime)
+        if observation is not None:
+            _keep_look_outcome(proof, observation, at, proof.data['look']['outcome'])
+        if not isinstance(error, Exception):
+            raise
+        return SUBMIT_RAISED
     if reason:
         drill_settlement.step(runtime, proof, 'publish-outcome', proof.save, phase=previous,
                               look=dict(at=at, outcome="not submitted", saw=saw, reason=reason))
@@ -1177,24 +1201,23 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
         if held_path(service.runtime, proof.path):
             continue  # before the screen: a settled boundary is never typed again
         data = proof.data
-        owed = data.get("look", {}).get("outcome") == NOT_TYPED
-        if (data["phase"] in TERMINAL or ("look" in data and not owed) or not proof.same_launch(seat)
+        outcome = data.get('look', {}).get('outcome')
+        owed, raised = outcome == NOT_TYPED, outcome == SUBMIT_RAISED
+        if (data["phase"] in TERMINAL or ("look" in data and not (owed or raised)) or not proof.same_launch(seat)
                 or holds_screen_queue(data) or data.get("recovery")
                 or "receipt_refresh" in data or data.get("paste_clear")):
             continue
         door = Door(seat)
-        screen = door.screen()
-        reading = proof.reading(seat, screen)
-        if reading is None or reading[1] != "needs a human":
-            continue  # still within its ordinary wait: the look is only for what the door cannot confirm
+        if not raised:
+            screen = door.screen()
+            reading = proof.reading(seat, screen)
+            if reading is None or reading[1] != "needs a human":
+                continue  # still within its ordinary wait: the look is only for what the door cannot confirm
         message = _message_of(service, proof, known)
         if message is None:
             _save_automatic_look(proof, look=dict(at=post.now().isoformat(), outcome="held", saw="not one message"))
             continue
         at = post.now().isoformat()
-        if _looked_before(seat, message, attempts, known):
-            _save_automatic_look(proof, look=dict(at=at, outcome="held", saw="typed once more already; never again by itself"))
-            continue
         seen = _in_record(seat, message, data["since"])
         if seen == "delivered":
             _save_automatic_look(proof, look=dict(at=at, outcome="delivered", saw="the record shows it"))
@@ -1203,6 +1226,14 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
                 service.attempts.close(known[name], "delivered", "the record shows it at the door's one look")
             done.append(f"{message.short} to {seat.name}: delivered (the record shows it)")
             continue
+        if _looked_before(seat, message, attempts, known):
+            _save_automatic_look(proof, look=dict(at=at, outcome="held", saw="typed once more already; never again by itself"))
+            continue
+        if raised:
+            screen = door.screen()
+            reading = proof.reading(seat, screen)
+            if reading is None or reading[1] != 'needs a human':
+                continue
         clear = screen is not None and not screen.unknown and not screen.interruption and not screen.starting
         pane = seat.pane()
         if (seen is None and clear and pane is not None and screen.box
@@ -1210,9 +1241,10 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
             runtime = service.runtime if getattr(seat.harness, 'synthetic', False) is True else None
             if reason := _submit_from_box(door, proof, pane, screen, at=at, saw="its exact text in the box",
                                           runtime=runtime, observation='automatic_look'):
-                done.append(f"{message.short} to {seat.name}: not submitted · {reason}")
+                detail = ('submit outcome uncertain' if reason == SUBMIT_RAISED else f'not submitted · {reason}')
+                done.append(f'{message.short} to {seat.name}: {detail}')
                 continue
-            done.append(f"{message.short} to {seat.name}: submitted from the box; the record confirms it")
+            done.append(f"{message.short} to {seat.name}: submitted from the box; waiting for record confirmation")
             continue
         if seen is None and clear and screen.box == "" and idle.reading(seat)[1] is None:
             folder = seat.ship.runtime / "post" / "pending" / seat.name
@@ -1332,6 +1364,8 @@ def _submit_claimed(service: Service, seat: Seat) -> str:
     message = _message_of(service, proof, known)
     if reason := _submit_from_box(door, proof, pane, screen, at=post.now().isoformat(), saw="qd submit",
                                   observation='explicit_submit'):
+        if reason == SUBMIT_RAISED:
+            return f'{seat.name}: submit outcome uncertain; the delivery needs a record-first look'
         return f"{seat.name}: not submitted · {reason}"
     delivery = door.confirm(proof.data["payload"])
     proof.finish(delivery.result)

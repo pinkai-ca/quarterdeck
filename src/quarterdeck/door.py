@@ -879,7 +879,16 @@ class Door:
             current = self.seat.pane()
             if current is None or current.in_mode or not proof.same_launch(self.seat):
                 return Delivery('blind', 'human wake pane changed after paste; not submitted or cleared')
-        if reason := self.submit(pane.id):
+        try:
+            reason = self.submit(pane.id)
+        except BaseException as error:
+            if proof is None:
+                raise
+            pending.record_submit_raise(proof, error)
+            if not isinstance(error, Exception):
+                raise
+            return Delivery('blind', 'submit outcome uncertain; the delivery needs a record-first look')
+        if reason:
             return Delivery("blind", f"{reason}; draft not submitted or cleared; needs a human")
         if proof:
             proof.save(phase="submitted")
