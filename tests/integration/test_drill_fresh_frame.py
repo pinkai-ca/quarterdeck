@@ -107,8 +107,9 @@ def test_partial_final_frame_is_followed_by_the_complete_frame(tmp_path, private
     assert list(archived.rglob(seen["record"])) and list(archived.rglob("synthetic-events.jsonl"))
 
 
-def test_settlement_expiry_hands_only_the_expiry_snapshot_to_the_local_test_tool(
-        tmp_path, private_socket_root, monkeypatch, drill_evidence):
+@pytest.mark.parametrize('case', ['expiry', 'another-check-failed', 'capture-error'])
+def test_settlement_expiry_keeps_the_drills_earlier_evidence(
+        case, tmp_path, private_socket_root, monkeypatch, drill_evidence):
     from quarterdeck import drill_settlement, pending
     from quarterdeck.harness.synthetic_record import ClaudeShape
     from quarterdeck.servicectl import append_log
@@ -119,6 +120,13 @@ def test_settlement_expiry_hands_only_the_expiry_snapshot_to_the_local_test_tool
     secret = 'synthetic text excluded from the snapshot'
     made = {}
 
+    if case == 'capture-error':
+        def fail_capture(*_args):
+            made['capture_failed'] = True
+            raise OSError('generated capture failure')
+
+        monkeypatch.setattr(drill_settlement, 'capture', fail_capture)
+
     def exercise(self):
         runtime = self.ship.runtime
         assert drill_settlement.armed(runtime)
@@ -127,6 +135,13 @@ def test_settlement_expiry_hands_only_the_expiry_snapshot_to_the_local_test_tool
         order = self.store.new('order', 'ship', worker.name, 'still open across fresh')
         payload = post.typed([blocker])
         launch = post.now().isoformat()
+        earlier_paths = []
+        if case == 'another-check-failed':
+            earlier = self.store.new('order', 'ship', worker.name, 'earlier matrix check')
+            delivered = self.attempts.open(earlier, worker.name, '%1', 123, launch)
+            self.attempts.close(delivered, 'delivered', 'generated matrix check delivery')
+            earlier_paths.append(delivered.path)
+            self.check('earlier matrix check', False, 'generated report missing after delivery')
         attempt = self.attempts.open(blocker, worker.name, '%1', 123, launch)
         self.attempts.close(attempt, 'blind', secret)
         writer = ClaudeShape(worker.home, self.ship.folder, 'generated-session', 'simulator')
@@ -150,7 +165,8 @@ def test_settlement_expiry_hands_only_the_expiry_snapshot_to_the_local_test_tool
         append_log(runtime, 'error', step='looks', seat='captain', error=f'PermissionError({secret})')
         append_log(runtime, drill_settlement.TRACE, seat=worker.name, message=order.id,
                    observed_at=post.now().isoformat(), stage='publish-outcome', outcome='returned')
-        with (worker.home / 'synthetic-events.jsonl').open('w') as stream:
+        simulator = worker.home / 'synthetic-events.jsonl'
+        with simulator.open('w') as stream:
             stream.write(json.dumps(dict(event='submitted', text=f'unrelated {secret}')) + '\n')
             stream.write('{"event":')  # partial writer row makes non-observation unknown
         clock = [0.0]
@@ -170,22 +186,33 @@ def test_settlement_expiry_hands_only_the_expiry_snapshot_to_the_local_test_tool
         fresh, detail = self.fresh_after_delivery(worker, order)
         assert fresh is None and 'expired after 4.0s (bound 4.0s)' in detail and 'submitting:' in detail
         self.check('expiry fixture', False, detail)
-        made.update(proof=proof, writer=writer, runtime=runtime, payload=payload)
+        made.update(proof=proof, writer=writer, runtime=runtime, payload=payload,
+                    paths=[*earlier_paths, attempt.path, proof.path, writer.path, simulator])
         return self.checks
 
     def teardown(ship, _tmux):
         capture = ship.runtime / drill_settlement.SNAPSHOTS / 'worker-1.json'
-        assert capture.is_file(), 'capture must precede teardown'
+        if case == 'capture-error':
+            assert made['capture_failed'] and not capture.exists()
+        else:
+            assert capture.is_file(), 'capture must precede teardown'
         made['proof'].save(phase='delivered')
         writer = made['writer']
         writer.begin(made['payload'], 'simulator', 'ordinary')
         (made['runtime'] / 'log/service.jsonl').unlink()
+        made['files'] = {path.relative_to(ship.runtime): path.read_bytes() for path in made['paths']}
 
     monkeypatch.setattr(drill.Drill, 'run', exercise)
     monkeypatch.setattr(drill.seatmod, 'bring_down', teardown)
     passed, lines = drill.run(None)
     assert not passed and any('expiry fixture' in line for line in lines)
-    assert not made['runtime'].exists() and not drill_evidence.exists()
+    if case == 'another-check-failed':
+        assert any('earlier matrix check' in line and 'generated report missing' in line for line in lines)
+    assert not made['runtime'].exists()
+    scratch_copy, = drill_evidence.iterdir()
+    assert (scratch_copy / 'drydock' / 'ship.toml').is_file()
+    for path, data in made['files'].items():
+        assert (scratch_copy / 'drydock' / 'runtime' / path).read_bytes() == data
 
     scratch, results = tmp_path / 'runner-scratch', tmp_path / 'runner-results'
     (scratch / 'evidence').mkdir(mode=0o700, parents=True)
@@ -201,8 +228,16 @@ def test_settlement_expiry_hands_only_the_expiry_snapshot_to_the_local_test_tool
     finally:
         os.close(scratch_fd)
         os.close(results_fd)
-    assert kept and kept['files'] == 1
-    snapshot, = (results / kept['folder']).rglob('worker-1.json')
+    assert kept and not kept.get('error') and not kept.get('limited')
+    assert kept['folder'] == 'failures/drill'
+    archived, = (results / kept['folder']).glob('*/qd-drill-*')
+    assert not (archived / 'ship.toml').exists()
+    for path, data in made['files'].items():
+        assert (archived / path).read_bytes() == data
+    snapshot = archived / drill_settlement.SNAPSHOTS / 'worker-1.json'
+    if case == 'capture-error':
+        assert not snapshot.exists()
+        return
     text = snapshot.read_text()
     assert secret not in text and made['payload'] not in text and 'generated-session' not in text
     evidence = json.loads(text)

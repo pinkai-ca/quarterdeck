@@ -106,7 +106,6 @@ class Drill:
         self.settlement_guard, self.settlement_clock = settlement_guard, settlement_clock
         self.store, self.attempts = Store(ship.runtime), Attempts(ship.runtime)
         self.checks: list[Check] = []
-        self.settlement_expired = False
 
     def check(self, name: str, passed: bool, detail: str = "") -> None:
         self.checks.append(Check(name, bool(passed), detail))
@@ -520,7 +519,6 @@ class Drill:
         elapsed = clock() - began
         detail = f'outer settlement guard expired after {elapsed:.1f}s (bound {guard:.1f}s): {reason}'
         if drill_settlement.armed(self.ship.runtime):
-            self.settlement_expired = True
             with suppress(Exception):  # evidence never changes the drill's verdict or teardown
                 drill_settlement.capture(self.ship.runtime, seat, order, suspect, journal, elapsed, guard)
         return None, detail
@@ -618,11 +616,12 @@ def temporary_copy(ship: shipmod.Ship) -> tuple[shipmod.Ship, Path]:
 
 
 def synthetic_evidence(relative: Path) -> bool:
-    """The generated drydock's delivery attempts, journals, simulator events and records."""
+    """The generated drydock's delivery evidence and settlement snapshots."""
     parts = relative.parts
     if relative.suffix == ".json":
         return ((len(parts) == 3 and parts[:2] == ("post", "attempts"))
-                or (len(parts) == 4 and parts[:2] == ("post", "pending")))
+                or (len(parts) == 4 and parts[:2] == ("post", "pending"))
+                or drill_settlement.selected(relative))
     return len(parts) >= 4 and parts[0] == "seats" and parts[2] == "home" and is_evidence_file(Path(*parts[3:]))
 
 
@@ -706,7 +705,7 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
     else:
         ship, folder = temporary_copy(ship)
         tmux = Tmux.for_ship(ship)
-    retained, failure, exercise = None, None, None
+    retained, failure = None, None
     try:
         if life is not None:
             from . import disposable_lease
@@ -726,8 +725,7 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                 try:
                     seatmod.bring_down(ship, tmux)
                 finally:
-                    expired = private and getattr(exercise, 'settlement_expired', False)
-                    if not expired and (evidence := os.environ.get(EVIDENCE_VARIABLE)):
+                    if evidence := os.environ.get(EVIDENCE_VARIABLE):
                         # A test's copy of the whole scratch, timer.out included, kept only if that test fails. It is
                         # taken before the private server's close, which may raise.
                         with suppress(Exception):  # diagnostics never replace the drill's own failure
@@ -735,8 +733,8 @@ def run(ship: shipmod.Ship | None, keep: bool = False, life: int | None = None) 
                     if private and (evidence := os.environ.get(FAILURE_EVIDENCE_VARIABLE)):
                         with suppress(Exception):
                             if (runtime := getattr(ship, 'runtime', None)) is not None:
-                                selection = drill_settlement.selected if expired else synthetic_evidence
-                                keep_evidence(runtime, Path(evidence), selected=selection, folder_name=folder.name)
+                                keep_evidence(runtime, Path(evidence), selected=synthetic_evidence,
+                                              folder_name=folder.name)
                     if private and not tmux.close():
                         raise TmuxError(f'private drill cleanup held: {tmux.held}; retained ship {ship.folder}')
                     # Its programs are ended: every renewal is carried before anything of the scratch goes.
