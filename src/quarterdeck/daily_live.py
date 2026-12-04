@@ -18,7 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -426,7 +426,7 @@ def week_used(program: str, runtime: Path) -> str | None:
 
 
 def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
-           exercise=None, after_teardown=None, artifact=None) -> CheckRun:
+           exercise=None, after_teardown=None, artifact=None, pool_name=None) -> CheckRun:
     """``qd check PROGRAM --minimal`` with every copied seat's workspace inside the throwaway.
 
     The workspace sits beside the copied ship, outside its folder and away from the originating project.
@@ -435,7 +435,12 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     from .check import check_pool
 
     adapter = harnesses.get(program)
-    pool, _ = check_pool(origin, adapter)
+    def scoped(ship):
+        return ship if pool_name is None else replace(ship, pools={pool_name: ship.pool(pool_name)})
+
+    if pool_name is not None and exercise is None:
+        raise ShipError('a named pool requires a fixed qualification exercise')
+    pool, _ = check_pool(scoped(origin), adapter)
     if pool is None:
         return CheckRun(program, None, '', not_tested=_no_pool_reason(program))
     parent = root / f"qd-daily-live-{secrets.token_hex(8)}"
@@ -457,7 +462,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
         copied = shipmod.load(folder)
         declaration = copied.file.read_text()
         original_layout = shipmod._from_text(declaration, origin.folder)
-        if check_pool(original_layout, adapter)[0] != pool:
+        if check_pool(scoped(original_layout), adapter)[0] != pool:
             not_tested = 'the declared check pool changed'
             raise ShipError(not_tested)
         workspace = parent / 'workspace'
@@ -506,7 +511,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
             output = _bounded(completed.stdout + completed.stderr)
         else:
             try:
-                exercise(copied, tmux, qd, env)
+                exercise(scoped(copied), tmux, qd, env)
             except Exception as error:
                 output = f'qualification exercise did not finish ({type(error).__name__})'
             else:

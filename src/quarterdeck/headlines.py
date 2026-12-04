@@ -93,7 +93,15 @@ def _human_holds(facts):
     named = _named(facts.needs_human, 'need human', lambda name: f'{name} needs a human', singular='needs a human')
     if not any(reasons.values()):
         return named, other_holds
-    short = named.details
+    def short_hold(name, default):
+        for reason in reasons[name]:
+            prefix, separator, command = reason.partition('; run qd release-qualify-route ')
+            lead, _, _ = prefix.partition('; ')
+            if separator and lead.startswith('promoted release is unproved on pool '):
+                return _plain(f'{name}: {lead}; qd release-qualify-route {command}')
+        return default
+
+    short = tuple(short_hold(name, item) for name, item in zip(facts.needs_human, named.details))
     details = tuple(_plain(f"{name}: {'; '.join(reasons[name])}") if reasons[name] else short_item
                     for name, short_item in zip(facts.needs_human, short))
     return named._replace(details=details, short_details=short), other_holds

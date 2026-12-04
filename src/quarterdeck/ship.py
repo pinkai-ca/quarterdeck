@@ -75,6 +75,18 @@ class ProgramPin:
             return path
         return str(self.path.parent) + (os.pathsep + path if path else '')
 
+    def check_entry(self) -> None:
+        """Check declared entry metadata without reading the executable or bundle."""
+        programs = self.bundle.parent if self.bundle is not None else self.path.parent
+        directories = (programs,) if self.bundle is None else (programs, self.bundle)
+        for path in directories:
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ProgramPinError(f'{self.name} pin directory is not an owned directory with mode 0700')
+        info = self.path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o500:
+            raise ProgramPinError(f'{self.name} pin entry is not an owned executable with mode 0500')
+
     def verified(self) -> Path:
         """Verify the ship's private executable or bundle before handing its entry path to a caller."""
         folder = self.path.parent

@@ -1,5 +1,6 @@
 """Generated publisher artifacts, recorded cases and a private disposable stand-in."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import hashlib
@@ -148,6 +149,40 @@ sha256 = "{pin.sha256}"
 def qualify(candidate, day, measure, **options):
     return opencode.qualify(candidate.origin, candidate.scratch, candidate.release, 'generated',
                             measure, qd='/synthetic/qd', now=day, **options)
+
+
+def test_fixed_named_pool_measures_only_that_route_in_the_copy(candidate, monkeypatch):
+    declaration = candidate.origin.file.read_text()
+    candidate.origin.file.write_text(declaration + '''
+[pools.alternate]
+provider = "local"
+endpoint = "http://127.0.0.1:8020/v1"
+
+[seats.alternate]
+session = "crew"
+harness = "opencode"
+pool = "alternate"
+model = "generated-alternate"
+''')
+    origin = load(candidate.origin.folder)
+    alternate = origin.pool('alternate')
+
+    def measure(case, copied, *_):
+        assert set(copied.pools) == {'alternate'}
+        assert copied.pool('alternate') == alternate
+        assert copied.seat('alternate').model == 'generated-alternate'
+        assert copied.program_pins['opencode'].sha256 == candidate.pin.sha256
+        return case.encode()
+
+    monkeypatch.setattr(opencode_cases, 'driver', lambda *args: nullcontext((None, measure)))
+    release = opencode.declared_release(origin, candidate.pin.sha256)
+    options = dict(qd='/synthetic/qd', pool='alternate')
+    assert qualification.qualify_fixed(origin, candidate.scratch, release, 'route', now=TODAY, **options) == 'deferred'
+    assert qualification.qualify_fixed(origin, candidate.scratch, release, 'route', now=TOMORROW, **options) == 'passed'
+    assert len(candidate.paths) == 1 and not candidate.paths[0].exists()
+    assert not qualification.retained_receipt(origin, release, 'route')
+    assert not qualification.retained_receipt(origin, release, 'route', pool=origin.pool('local'))
+    assert qualification.retained_receipt(origin, release, 'route', pool=alternate)
 
 
 def test_local_disposable_reserves_each_case_and_publishes_only_complete_receipt(candidate):

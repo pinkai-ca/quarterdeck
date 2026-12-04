@@ -1260,7 +1260,8 @@ class Service:
 
     def needs_human(self, seat: Seat, *, release_hold=None) -> None:
         """Observe the standing alarm; the shared owner routes it once per reading."""
-        from . import alarms, unconfirmed_alert
+        from . import alarms, program_rollout, unconfirmed_alert
+        release_hold = release_hold or program_rollout.fresh_start_hold(seat)
         reason, renewing = release_hold, False
         if release_hold is None:
             _, reason = Door(seat).human_obstruction()

@@ -16,7 +16,7 @@ from . import durable, idle, input_receipt, ledger, person_quiet, post, record_o
 from . import release_discovery as discovery
 from . import resting_failover, ship as shipmod, ship_locks, tended_sync
 from .harness import release_sources, resume_target
-from .release_qualification import LABEL, Release, SHA256
+from .release_qualification import LABEL, Release, SHA256, route_scope
 from .tmux import TmuxError
 
 
@@ -37,6 +37,10 @@ class Held(shipmod.ShipError):
 
 
 class MissingDeclaration(Held):
+    pass
+
+
+class FreshRouteHeld(Held):
     pass
 
 
@@ -204,10 +208,11 @@ def _wave_pin(ship, program, seat, state, *, fresh_route=None):
         if why is None:
             return declared
         try:
-            return _declared(ship, program, state['pair']['artifacts']['stable'])
-        except MissingDeclaration:
-            raise Held(f'{seat}: the promoted release is unproved on pool {pool.name}; '
-                       f'the former release is absent ({why})') from None
+            return _former_entry(ship, state)
+        except (MissingDeclaration, OSError, shipmod.ProgramPinError):
+            command = shlex.join(('qd', 'release-qualify-route', seat, pool.name, state['proof']))
+            raise FreshRouteHeld(f'promoted release is unproved on pool {pool.name}; '
+                                 f'{why}; run {command}') from None
     _require_pair_declaration(ship, state)
     if fresh_route is not None:
         spec, pool = fresh_route
@@ -272,6 +277,21 @@ def _hold_words(intent):
 def require_launch(seat):
     if reason := launch_held(seat):
         raise Held(f'{seat.name}: {reason}')
+
+
+def fresh_start_hold(seat, *, state=None):
+    if not hasattr(getattr(seat, 'ship', None), 'artifact') or not _fresh_only(seat):
+        return None
+    try:
+        if state is None:
+            selected_pin(seat.ship, seat.spec.harness, seat.name, fresh_route=lambda: (seat.spec, seat.pool))
+        else:
+            _wave_pin(seat.ship, seat.spec.harness, seat.name, state, fresh_route=(seat.spec, seat.pool))
+    except FreshRouteHeld as error:
+        return str(error)
+    except Held:
+        pass  # other release holds already have their own status and alarm
+    return None
 
 
 @contextmanager
@@ -421,8 +441,8 @@ def _digests(value, keys):
             and all(isinstance(item, str) and SHA256.fullmatch(item) for item in value.values()))
 
 
-def _witness(seat, source, pair, releases, *, returning=None):
-    from .provenance import provider_route
+def _witness(seat, source, pair, releases, *, returning=None, original_route=False):
+    from .provenance import provider_route, valid_provider_route
 
     reference = pair.get('witness')
     if not isinstance(reference, dict):
@@ -438,9 +458,18 @@ def _witness(seat, source, pair, releases, *, returning=None):
     verifier_contract = source.witness_contract()
     if required is None or verifier_contract is None:
         raise Held('native witness contract is unavailable for this route')
+    completed = _read(seat.ship.runtime, program, 'receipt.json', 'witnesses', name, digest=digest)
+    if completed is None:
+        raise Held('retained native evidence is missing (receipt.json)')
+    witnessed_route = provider_route(seat.pool)
+    if original_route:
+        saved_scope = completed.get('scope')
+        witnessed_route = saved_scope.get('provider_route') if isinstance(saved_scope, dict) else None
+        if not valid_provider_route(witnessed_route):
+            raise Held('the completed wave did not retain its native witness route')
     scope = dict(program=program, artifacts=pair['artifacts'],
                  releases={side: asdict(release) for side, release in releases.items()},
-                 route=route, provider_route=provider_route(seat.pool),
+                 route=route, provider_route=witnessed_route,
                  verifier_contract=verifier_contract)
 
     def document(filename, expected):
@@ -451,7 +480,8 @@ def _witness(seat, source, pair, releases, *, returning=None):
             raise Held(f'retained native evidence differs from the declared pair, contract or route ({filename})')
         return data
 
-    completed = document('receipt.json', digest)
+    if completed.get('witness') != name or completed.get('scope') != scope:
+        raise Held('retained native evidence differs from the declared pair, contract or route (receipt.json)')
     if completed.get('result') != 'complete' or completed.get('legs') != pair['cases']:
         raise Held('native move-and-return witness did not complete on these legs')
     positive_refs = completed.get('positive')
@@ -485,7 +515,7 @@ def _witness(seat, source, pair, releases, *, returning=None):
         raise Held('adapter could not prove the retained native witness')
 
 
-def _pair(seat, proof, *, returning=None, wave=None, retired_stable=False):
+def _pair(seat, proof, *, returning=None, wave=None, retired_stable=False, check_bytes=True):
     if not isinstance(proof, str) or not LABEL.fullmatch(proof):
         raise Held('release pair proof name is invalid')
     program = seat.spec.harness
@@ -520,8 +550,12 @@ def _pair(seat, proof, *, returning=None, wave=None, retired_stable=False):
         if release.bundle_digest != data['artifacts'][side].get('sha256'):
             raise Held(f'{side} ordinary qualification differs from its release artifact')
         campaign = receipts[side].get('campaign')
-        receipt = (source.retained_qualification(seat, release, campaign) if pin is None
-                   else source.admitted(seat, pin, release, campaign))
+        if pin is not None and check_bytes:
+            receipt = source.admitted(seat, pin, release, campaign)
+        else:
+            if pin is not None:
+                pin.check_entry()
+            receipt = source.retained_qualification(seat, release, campaign)
         if not receipt:
             raise Held(f'{side} ordinary qualification is unproved for this route')
     _witness(seat, source, data, releases, returning=returning)
@@ -875,16 +909,114 @@ def _fresh_idle(seat, launch, store, attempts):
     return idle.at_rest(Door(seat).screen()) and seat.launched() == launch
 
 
+def _route_review(state, pool):
+    proof = json.dumps(state['pair'], sort_keys=True).encode()
+    return dict(proof=state['proof'], pair=hashlib.sha256(proof).hexdigest(), closed=state['closed'],
+                route=route_scope(pool))
+
+
+def _route_review_file(review):
+    return hashlib.sha256(json.dumps(review, sort_keys=True).encode()).hexdigest() + '.json'
+
+
+def _promoted_witness(scope, state):
+    program, pair = state['program'], state['pair']
+    label = state['proof']
+    if not isinstance(label, str) or not LABEL.fullmatch(label):
+        raise Held('the completed wave has no valid proof name')
+    proof = _read(scope.ship.runtime, program, f'{label}.json', 'pairs')
+    if proof != pair:
+        raise Held('the retained wave proof changed')
+    releases = {side: Release(**pair['qualification'][side]['release']) for side in ('stable', 'candidate')}
+    if (not _digests(pair['cases'], _DIRECTIONS.keys())
+            or any(release.bundle_digest != pair['artifacts'][side]['sha256'] for side, release in releases.items())):
+        raise Held('the completed wave did not retain the exact release evidence')
+    # The completed witness still proves its own comparison route. The fixed driver proves the new fresh route.
+    _witness(scope, adapter(program), pair, releases, original_route=True)
+
+
+def _approved_route(scope, state):
+    review = _route_review(state, scope.pool)
+    record = _read(scope.ship.runtime, state['program'], _route_review_file(review), 'fresh-qualification')
+    if record is None:
+        return False
+    pin = _declared(scope.ship, state['program'], state['pair']['artifacts']['candidate'])
+    release = Release(**record['release'])
+    if (record['review'] != review or release.bundle_digest != pin.sha256
+            or not adapter(state['program']).qualified_route(scope, release, 'fresh-route')):
+        raise Held('the exact promoted route qualification is unproved')
+    pin.check_entry()
+    _promoted_witness(scope, state)
+    return True
+
+
+def qualify_route(seat, pool_name, proof):
+    """Explicitly qualify a fresh-only seat's named route on the exact completed wave."""
+    if not _fresh_only(seat):
+        raise Held('only a fresh-only seat can qualify a fresh route')
+    ship = seat.ship
+    declaration = ship.seat(seat.name)
+    spec = declaration.for_pool(pool_name) if pool_name in declaration.pools else None
+    if spec is None or spec.harness != seat.spec.harness:
+        raise Held('the exact pool is not declared for this seat and program')
+    pool, program = ship.pool(pool_name), spec.harness
+    state = _state(ship, program)
+    pin = ship.program_pins.get(program)
+    if (state is None or state['proof'] != proof or (state.get('closed') or {}).get('outcome') != 'complete'
+            or pin is None or _binding(pin) != state['pair']['artifacts']['candidate']):
+        raise Held('the exact completed wave and promoted artifact are required')
+    scope = SimpleNamespace(ship=ship, name=spec.name, spec=spec, pool=pool)
+    _promoted_witness(scope, state)
+    try:
+        already = _approved_route(scope, state)
+    except (OSError, ValueError, KeyError, TypeError, shipmod.ShipError):
+        already = False  # an expired approval never stops an express qualification under the current contract
+    if already:
+        return f'{seat.name}: pool {pool.name} already qualified on {proof}'
+    release, result = adapter(program).qualify_route(scope, pin, 'fresh-route')
+    if result != 'passed':
+        return f'{seat.name}: qualification on pool {pool.name} is {result}'
+    review = _route_review(state, pool)
+    with _claim(ship, program):
+        current = shipmod.load(ship.folder)
+        wave = _state(current, program)
+        current_pool = current.pool(pool.name)
+        if (wave is None or wave.get('closed') is None or _route_review(wave, current_pool) != review
+                or current.program_pins.get(program) != pin or pool.name not in current.seat(seat.name).pools
+                or current.seat(seat.name).for_pool(pool.name).harness != program):
+            raise Held('the promoted wave, artifact or declared route changed during qualification')
+        scope.ship, scope.pool = current, current_pool
+        _promoted_witness(scope, wave)
+        if release.bundle_digest != pin.sha256 or not adapter(program).qualified_route(scope, release, 'fresh-route'):
+            raise Held('the exact promoted route qualification is unproved')
+        with _folder(ship.runtime, program, 'fresh-qualification', create=True) as folder:
+            discovery.write_record(folder.path, _route_review_file(review), dict(
+                format=1, review=review, release=asdict(release), seat=seat.name, at=post.now().isoformat()))
+    return f'{seat.name}: qualified pool {pool.name} on {proof}'
+
+
+def _former_entry(ship, state):
+    pin = _declared(ship, state['program'], state['pair']['artifacts']['stable'])
+    pin.check_entry()
+    return pin
+
+
 def _fresh_route_hold(ship, state, spec, pool):
     """Use the same fixed receipts and exact native route witness as an ordinary move."""
     scope = SimpleNamespace(ship=ship, name=spec.name, spec=spec, pool=pool)
     try:
-        former = state['pair']['artifacts']['stable']
-        retired = ((state.get('closed') or {}).get('outcome') == 'complete'
-                   and ship.artifact(state['program'], former['sha256']) is None)
-        if retired and state.get('fresh_routes', {}).get(spec.name, {}).get(pool.name) != _fresh_route_key(pool):
-            return 'the former release is absent and the route is unproved'
-        pair, _, _, _ = _pair(scope, state['proof'], wave=state, retired_stable=retired)
+        retired = False
+        if (state.get('closed') or {}).get('outcome') == 'complete':
+            try:
+                _former_entry(ship, state)
+            except (MissingDeclaration, OSError, shipmod.ProgramPinError):
+                retired = True
+        if retired:
+            if _approved_route(scope, state):
+                return None
+            if state.get('fresh_routes', {}).get(spec.name, {}).get(pool.name) != _fresh_route_key(pool):
+                return 'the former release is absent and the route is unproved'
+        pair, _, _, _ = _pair(scope, state['proof'], wave=state, retired_stable=retired, check_bytes=False)
         if pair != state['pair']:
             raise Held('the retained wave proof changed')
     except (OSError, ValueError, KeyError, TypeError, shipmod.ShipError) as error:
@@ -982,7 +1114,10 @@ def fresh_candidate_order(seat, store, attempts):
     state = _state(seat.ship, program)
     if state is None:
         return None
-    pin = _wave_pin(seat.ship, program, seat.name, state, fresh_route=(seat.spec, seat.pool))
+    try:
+        pin = _wave_pin(seat.ship, program, seat.name, state, fresh_route=(seat.spec, seat.pool))
+    except FreshRouteHeld:
+        return None  # an existing launch still takes its ordinary delivery
     launch = seat.launched()
     if pin is None or launch is None or _launch_on(launch, pin):
         return None
@@ -1920,16 +2055,23 @@ def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=(),
                     seat_holds.setdefault(seat.name, words)
                 else:
                     rows.append(f'{seat.name}: {words}')
-        if state.get('closed') and intent is None:
+        if state.get('closed'):
             declared = ship.program_pins.get(program)
-            if (details is not None and state['closed'].get('outcome') == 'complete' and declared is not None
+            if (state['closed'].get('outcome') == 'complete' and declared is not None
                     and _binding(declared) == state['pair']['artifacts']['candidate']):
                 for seat in seats:
                     if seat.spec.harness == program and _fresh_only(seat):
-                        _, why = _fresh_routes(ship, state, seat)
-                        if why:
-                            details.append(f'{seat.name}: next {program} fresh start waits to {why}')
-            continue
+                        if hold := fresh_start_hold(seat, state=state):
+                            if seat_holds is None:
+                                rows.append(f'{seat.name}: {hold}')
+                            else:
+                                seat_holds[seat.name] = hold
+                        if details is not None:
+                            _, why = _fresh_routes(ship, state, seat)
+                            if why:
+                                details.append(f'{seat.name}: next {program} fresh start waits to {why}')
+            if intent is None:
+                continue
         try:
             _require_pair_declaration(ship, state)
         except MissingDeclaration:

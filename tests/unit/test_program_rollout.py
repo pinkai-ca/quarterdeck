@@ -1706,8 +1706,9 @@ def test_uncovered_fresh_route_keeps_its_former_pin_and_blocks_promotion(world, 
     world.request('person', canary=False)
     with monkeypatch.context() as scoped:
         if defect == 'uncovered qualification':
-            checked = opencode_rollout.admitted
-            scoped.setattr(opencode_rollout, 'admitted', lambda seat, *args: seat.name != 'other' and checked(seat, *args))
+            checked = opencode_rollout.retained_qualification
+            scoped.setattr(opencode_rollout, 'retained_qualification',
+                           lambda seat, *args: seat.name != 'other' and checked(seat, *args))
             message = 'ordinary qualification is unproved for this route'
         elif defect == 'unmatched exact route':
             hand.pool = seats.replace(hand.pool, endpoint='http://127.0.0.1:10/v1')
@@ -1797,6 +1798,177 @@ def test_first_fresh_start_rechecks_retained_route_proofs_after_retirement(world
     assert hand.launched() == launch and world.events == events
     assert any(line.startswith('other: ') and 'pool local' in line and reason in line
                for line in detailed_release_reasons(world))
+
+
+def retire_former_release(world):
+    complete_canary(world)
+    if world.workers['other'].spec.role != 'hand':
+        world.request('other', canary=False)
+    world.request('person', canary=False)
+    assert promote_candidate(world)['closed']['outcome'] == 'complete'
+    update_declaration(world, world.ship.file.read_text().split('[programs.opencode.candidate]')[0])
+    world.pins['stable'].path.unlink()
+
+
+@pytest.mark.parametrize('change', ['crew to hand', 'new hand', 'screened', 'new endpoint', 'key added'])
+def test_closed_route_hold_keeps_new_or_changed_fresh_only_seats_readable(world, monkeypatch, change):
+    if change in ('new endpoint', 'key added'):
+        make_hand(world)
+    retire_former_release(world)
+    origin = world.ship
+    declaration = origin.file.read_text()
+    name = 'other'
+    if change == 'new hand':
+        name = 'new'
+        declaration += '\n[seats.new]\nsession = "crew"\nharness = "opencode"\npool = "local"\nrole = "hand"\n'
+    elif change == 'screened':
+        from quarterdeck import pr_screen
+
+        monkeypatch.setattr(pr_screen, 'screening_left', lambda runtime, name: name == 'other')
+    else:
+        declaration = ship.edit(declaration, 'seats.other', 'role', 'hand')
+        if change == 'new endpoint':
+            declaration = ship.edit(declaration, 'pools.local', 'endpoint', 'http://127.0.0.1:10/v1')
+        elif change == 'key added':
+            declaration = ship.edit(declaration, 'pools.local', 'api_key', 'keys:generated-key-name')
+    update_declaration(world, declaration)
+    monkeypatch.setattr(seats.Seat, 'launched', lambda self: world.current.get(self.name))
+    terminal = SimpleNamespace(pane=lambda *a: None)
+    seat = seats.Seat(world.ship, world.ship.seat(name), terminal)
+    assert seat.harness.name == PROGRAM and getattr(seat.harness, 'program_pin', None) is None
+    assert rollout.launch_held(seat) is None
+    reason = rollout.fresh_start_hold(seat)
+    assert f'pool local' in reason and f'qd release-qualify-route {name} local fixture' in reason
+    with pytest.raises(rollout.FreshRouteHeld, match='pool local'):
+        seat._adapter_for(seat.spec)
+    assert rollout.fresh_candidate_order(seat, world.service.store, world.service.attempts) is None
+    holds, detail = {}, []
+    rollout.status(world.ship, seats=[seat], seat_holds=holds, details=detail,
+                   store=world.service.store, attempts=world.service.attempts)
+    assert holds == {name: reason}
+    assert any(line.startswith(f'{name}: ') and 'pool local' in line for line in detail)
+
+    from quarterdeck import alarms, headlines, watch
+
+    notified = Mock()
+    monkeypatch.setattr(alarms, 'notify', notified)
+    service = SimpleNamespace(told={}, alarm_recipients=lambda *a: [])
+    Service.needs_human(service, seat)
+    assert notified.call_args.args[3:5] == (reason, f'{name} obstructed, {reason}')
+    facts = watch.Facts('ok', 0, 0, 0, needs_human=[name], seat_holds=[f'{name}: {reason}'])
+    line = headlines.status_line(facts)
+    assert name in line and 'pool local' in line and 'release-qualify-route' in line
+    if seat.launched() is not None:
+        deliver = Mock(return_value='generated delivery')
+        delivery = SimpleNamespace(attempts=SimpleNamespace(last_results=lambda name: {}), _deliver_current=deliver)
+        assert Service._deliver_claimed(delivery, seat, [SimpleNamespace(id='generated')]) == 'generated delivery'
+        deliver.assert_called_once()
+        down = Mock(return_value='generated down')
+        monkeypatch.setattr(seat, '_down', down)
+        assert seat.down() == 'generated down'
+        down.assert_called_once()
+
+
+def test_explicit_route_qualification_records_only_exact_success_and_uses_fixed_attempts(world, monkeypatch):
+    from contextlib import contextmanager
+    from datetime import UTC, datetime
+
+    from quarterdeck import cli, daily_live, release_qualification
+    from quarterdeck.harness import opencode_cases
+
+    retire_former_release(world)
+    declaration = ship.edit(world.ship.file.read_text(), 'seats.other', 'role', 'hand')
+    declaration = ship.edit(declaration, 'pools.local', 'endpoint', 'http://127.0.0.1:10/v1')
+    update_declaration(world, declaration)
+    seat = seats.Seat(world.ship, world.ship.seat('other'), None)
+    state = rollout._state(world.ship, PROGRAM)
+    candidate = Release(**state['pair']['qualification']['candidate']['release'])
+    monkeypatch.setattr(opencode_release, 'declared_release', lambda ship, digest: candidate)
+    runs, measured = [], []
+    successful = False
+    day = 4
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime(2026, 12, day, 17, tzinfo=UTC).astimezone(tz)
+
+    @contextmanager
+    def driver(copied, tmux, release, executable, env):
+        assert release == candidate and copied.pool('local').endpoint == 'http://127.0.0.1:10/v1'
+
+        def measure(case, *args):
+            measured.append(case)
+            return b'generated fixed case'
+
+        yield None, measure
+
+    def invoke(origin, program, scratch, qd, *, exercise, after_teardown, artifact, pool_name):
+        assert pool_name == 'local' and artifact == world.pins['candidate']
+        runs.append(pool_name)
+        if successful:
+            exercise(origin, None, None, {})
+        after_teardown(True)
+        return daily_live.CheckRun(program, 0 if successful else 1, '')
+
+    monkeypatch.setattr(cli, 'load_ship', lambda args: world.ship)
+    monkeypatch.setattr(cli, 'seat_of', lambda ship, name: seat)
+    monkeypatch.setattr('quarterdeck.tended_access.caller', lambda: None)
+    monkeypatch.setattr(release_qualification, 'datetime', Clock)
+    monkeypatch.setattr(opencode_cases, 'driver', driver)
+    monkeypatch.setattr(daily_live, 'invoke', invoke)
+    args = SimpleNamespace(seat=seat.name, pool='local', proof='fixture')
+    command = lambda: cli.cmd_release_qualify_route(args)
+    with pytest.raises(rollout.Held, match='exact completed wave'):
+        rollout.qualify_route(seat, 'local', 'other-wave')
+    assert 'deferred' in command() and not runs
+    day += 1
+    assert 'held' in command() and runs == ['local']
+    assert 'deferred' in command() and runs == ['local']
+    assert rollout.fresh_start_hold(seat)
+    day += 1
+    successful = True
+    assert 'qualified pool local' in command() and runs == ['local', 'local']
+    assert measured == list(opencode_cases.CASES)
+    assert 'already qualified' in command() and len(runs) == 2
+    assert seat._adapter_for(seat.spec).program_pin == world.pins['candidate']
+    candidate = seats.replace(candidate, contract='0' * 64)
+    monkeypatch.setattr(opencode_cases, 'contract', lambda: candidate.contract)
+    monkeypatch.setattr(opencode_release, '_contract', lambda: candidate.contract)
+    assert rollout.fresh_start_hold(seat)
+    assert 'deferred' in command() and len(runs) == 2
+    day += 1
+    assert 'qualified pool local' in command() and len(runs) == 3
+    assert seat._adapter_for(seat.spec).program_pin == world.pins['candidate']
+    changed = ship.edit(world.ship.file.read_text(), 'pools.local', 'endpoint', 'http://127.0.0.1:11/v1')
+    update_declaration(world, changed)
+    assert rollout.fresh_start_hold(seats.Seat(world.ship, world.ship.seat('other'), None))
+
+
+def test_fresh_only_service_passes_do_not_hash_and_normal_up_verifies_bundle(world, monkeypatch):
+    from quarterdeck import carriage, endpoint, watch
+
+    make_hand(world)
+    retire_former_release(world)
+    update_declaration(world, ship.edit(world.ship.file.read_text(), 'seats.other', 'role', 'hand'))
+    terminal = SimpleNamespace(pane=lambda *a: None, launchable=lambda: None)
+    hashed = Mock(wraps=program_bundle.bundle_digest)
+    monkeypatch.setattr(program_bundle, 'bundle_digest', hashed)
+    window = Mock(side_effect=InterruptedError('generated window boundary'))
+    monkeypatch.setattr(seats.Seat, '_open_window', window)
+    monkeypatch.setattr(endpoint, 'choose', lambda pool, model: endpoint.Choice('local', model, 32768, 2048))
+    monkeypatch.setattr(carriage, 'misfit', lambda *a, **kw: None)
+    service = SimpleNamespace(ship=world.ship, tmux=terminal, runtime=world.ship.runtime)
+    for _ in range(3):
+        resolved = Service.resolved_seats(service)
+        assert any(seat.name == 'other' and seat.harness.program_pin == world.pins['candidate'] for seat in resolved)
+        watch.status_reading(world.ship, terminal)
+    hashed.assert_not_called()
+    hand = seats.Seat(world.ship, world.ship.seat('other'), terminal)
+    with pytest.raises(InterruptedError, match='generated window boundary'):
+        hand.up(resume=False)
+    assert hashed.call_count == 2
+    assert window.call_args.args[0][0] == str(world.pins['candidate'].path)
 
 
 

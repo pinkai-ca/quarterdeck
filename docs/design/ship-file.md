@@ -186,7 +186,15 @@ their pool is covered by the pair's fixed qualification and native witness.
 An uncovered route stays on the former release and prevents closure.
 After the former artifact is removed, a route recorded at closure still
 requires the saved pair, fixed qualification and native witness to pass
-current checks. The promoted artifact must still verify.
+current checks. Seat observation checks the declared entry and receipts. The
+normal launch verifies the complete promoted artifact before starting it.
+If a fresh-only seat has neither a proved route nor a former artifact,
+status names the held start and `qd release-qualify-route SEAT POOL PROOF`.
+The operator explicitly requests the fixed disposable check for that exact
+promoted artifact and pool. A deferred or failed check grants no eligibility
+and follows the fixed driver's one-attempt window. The completed wave's
+native witness must still verify on its original scope. A running seat keeps
+its ordinary delivery and shutdown paths.
 Readiness accepts a proved candidate launch or an idle old launch whose
 next start will use the candidate. An old hand finishes its current order
 and receives the next order in a fresh candidate context. Detailed status

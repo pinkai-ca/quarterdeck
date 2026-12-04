@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 
-from .. import key_launch
+from .. import key_launch, release_qualification
 from . import opencode_record, opencode_release, reader_stamp, sqlite_snapshot
 
 PROGRAM = opencode_release.PROGRAM
@@ -21,6 +21,20 @@ def admitted(seat, pin, release, campaign):
 def retained_qualification(seat, release, campaign):
     view = replace(seat.ship, pools={seat.pool.name: seat.pool})
     return opencode_release.retained_qualification(view, release, campaign)
+
+
+def qualify_route(seat, pin, campaign):
+    view = replace(seat.ship, pools={seat.pool.name: seat.pool})
+    release = opencode_release.declared_release(view, pin.sha256)
+    result = release_qualification.qualify_fixed(seat.ship, seat.ship.runtime / 'release-route-checks',
+                                                 release, campaign, pool=seat.pool.name)
+    return release, result
+
+
+def qualified_route(seat, release, campaign):
+    view = replace(seat.ship, pools={seat.pool.name: seat.pool})
+    opencode_release._local_contract(view, release)
+    return release_qualification.retained_receipt(view, release, campaign, pool=seat.pool)
 
 
 def required_positive_cases(route):

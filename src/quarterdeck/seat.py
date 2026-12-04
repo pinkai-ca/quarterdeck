@@ -563,12 +563,11 @@ class Seat:
         self._check_opening: str | None = None  # only temporary_seat's task-only check lifetime sets this
         try:
             self.spec = self._read_selection(launching)
-            from .program_rollout import MissingDeclaration
+            from .program_rollout import Held
             try:
                 self.harness = self._adapter_for(self.spec)
-            except MissingDeclaration:
-                # Read the retained launch even when its open wave cannot choose an executable.
-                # The launch and delivery paths still check the wave before acting.
+            except Held:
+                # Keep the adapter's record reader available even when the next launch has no selection.
                 self.harness = harnesses.get(self.spec.harness)
         except SelectionError:
             raise
@@ -1577,7 +1576,8 @@ class Seat:
         paid = pool or self.pool
         if paid.name not in selected.pools:
             raise ShipError(self.pool_move_hold or f"{self.name}: pool {paid.name!r} is no longer declared")
-        reader = self._adapter_for(selected)
+        reader = (self._adapter_for(selected, pool=paid) if pool is not None and self.fresh_only_reason()
+                  else self._adapter_for(selected))
         if reason := keyfile.accepts(reader, paid, selected):
             raise ShipError(f"{self.name}: {reason}")
         if found := keyfile.problem(paid):  # every launch door passes here, before anything of a launch is made

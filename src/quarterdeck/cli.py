@@ -338,6 +338,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('seat')
     p.add_argument('proof', help='the completed wave’s native release-pair proof name')
     p.set_defaults(catch_up=True, side='candidate', canary=False, after=None)
+    p = verb('release-qualify-route', cmd_release_qualify_route, 'qualify a fresh-only route on a completed wave')
+    p.add_argument('seat')
+    p.add_argument('pool')
+    p.add_argument('proof', help='the completed wave’s native release-pair proof name')
     p = verb('release-unfreeze', cmd_release_review, 'release a frozen wave after operator review')
     p.set_defaults(review_verb='release-unfreeze')
     p.add_argument('program')
@@ -803,6 +807,15 @@ def cmd_release_move(args: argparse.Namespace) -> str:
     elif result.startswith(('refused:', 'unknown request')):
         args.exit_code = 2
     return result
+
+
+def cmd_release_qualify_route(args: argparse.Namespace) -> str:
+    from . import program_rollout, tended_access
+
+    if tended_access.caller() is not None:
+        raise ShipError('release route qualification is requested from an operator shell')
+    ship = load_ship(args)
+    return program_rollout.qualify_route(seat_of(ship, args.seat), args.pool, args.proof)
 
 
 def cmd_release_review(args: argparse.Namespace) -> str:

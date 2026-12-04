@@ -59,6 +59,7 @@ class State:
     reason: str | None = None
     measurement_contract: str | None = None
     cases: dict = field(default_factory=dict)
+    pool_route: dict | None = None
 
 
 @contextmanager
@@ -75,13 +76,13 @@ def _campaign(runtime, release, campaign, *, create=False, fixed=False):
                     yield folder
 
 
-def _read(folder, release, cases, measurement_contract=None, *, optional=False, legacy=False):
+def _read(folder, release, cases, measurement_contract=None, *, optional=False, legacy=False, pool_route=None):
     try:
         fd = discovery.owned_file(folder.path / 'state.json', os.O_RDONLY)
     except FileNotFoundError:
         if optional:
             return None
-        return State(asdict(release), list(cases), measurement_contract=measurement_contract)
+        return State(asdict(release), list(cases), measurement_contract=measurement_contract, pool_route=pool_route)
     with os.fdopen(fd, 'rb') as stream:
         raw = stream.read(discovery.METADATA_BYTES + 1)
     if len(raw) > discovery.METADATA_BYTES:
@@ -93,7 +94,7 @@ def _read(folder, release, cases, measurement_contract=None, *, optional=False, 
         if isinstance(state.release, dict) and state.release.get('bundle_digest') != release.bundle_digest:
             return None
     if (state.release != asdict(release) or state.required != list(cases)
-            or state.measurement_contract != measurement_contract
+            or state.measurement_contract != measurement_contract or state.pool_route != pool_route
             or not isinstance(state.cases, dict) or not state.cases.keys() <= set(cases)
             or state.reserved is not None and state.reserved not in cases
             or state.used_date is not None and discovery.used_day(state.used_date) is None
@@ -105,9 +106,18 @@ def _read(folder, release, cases, measurement_contract=None, *, optional=False, 
     return state
 
 
-def _fixed_key(release):
+def _fixed_key(release, pool_route=None):
     # A single component with room for the directory prefix, under both the label and filesystem bounds.
-    return hashlib.sha256(f'{release.bundle_digest}:{release.contract}'.encode()).hexdigest()
+    key = f'{release.bundle_digest}:{release.contract}'
+    if pool_route is not None:
+        key += ':' + json.dumps(pool_route, sort_keys=True)
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def route_scope(pool):
+    from .provenance import provider_route
+
+    return dict(name=pool.name, route=provider_route(pool), kind=pool.kind, paid_by_key=pool.paid_by_key)
 
 
 def _legacy_state(runtime, release, campaign, cases, contract):
@@ -188,31 +198,35 @@ def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None,
     return _run(origin, scratch, release, campaign, cases, driver, now=now, qd=qd)
 
 
-def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None):
+def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool=None):
     """Use only the registered adapter's fixed driver and case contract."""
     from .harness.release_sources import qualification_suite
 
     suite = qualification_suite(release.program)
     if suite is None or (contract := suite.contract()) != release.contract:
         raise Held('fixed qualification contract is unavailable or changed')
-    suite.require_origin(origin, release)
+    if pool is None:
+        suite.require_origin(origin, release)
+    else:
+        suite.require_origin(replace(origin, pools={pool: origin.pool(pool)}), release)
     if not LABEL.fullmatch(campaign):
         raise ValueError('invalid release campaign')
     return _run(origin, scratch, release, campaign, suite.CASES, suite.driver,
-                measurement_contract=contract, now=now, qd=qd)
+                measurement_contract=contract, now=now, qd=qd, pool=pool)
 
 
-def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None):
+def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None, pool=None):
     names = _cases(cases)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     fixed = measurement_contract is not None
-    key = _fixed_key(release) if fixed else campaign
+    route = route_scope(origin.pool(pool)) if pool is not None else None
+    key = _fixed_key(release, route) if fixed else campaign
     with _campaign(origin.runtime, release, key, create=True, fixed=fixed) as folder:
         with discovery.poll_lock(folder.path / 'poll.lock') as owned:
             if not owned:
                 return 'busy'
-            state = _read(folder, release, names, measurement_contract)
-            if fixed and state.used_date is None and state.result == '':
+            state = _read(folder, release, names, measurement_contract, pool_route=route)
+            if fixed and pool is None and state.used_date is None and state.result == '':
                 legacy = _legacy_state(origin.runtime, release, campaign, names, measurement_contract)
                 if legacy is not None:
                     discovery.write_state(folder.path, legacy)
@@ -254,7 +268,7 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                 pin = _check_pin(origin, release)
                 save(replace(state, teardown_pending=True))
                 run = daily_live.invoke(origin, release.program, scratch, qd, exercise=exercise,
-                                        after_teardown=teardown, artifact=pin)
+                                        after_teardown=teardown, artifact=pin, **({'pool_name': pool} if pool else {}))
             except (OSError, ShipError):
                 save(replace(state, result='held'))
                 return 'held'
@@ -264,7 +278,7 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
             return state.result
 
 
-def retained_receipt(ship, release, campaign):
+def retained_receipt(ship, release, campaign, *, pool=None):
     """Read the exact saved qualification against the current fixed case driver."""
     from .harness.release_sources import qualification_suite
 
@@ -278,12 +292,13 @@ def retained_receipt(ship, release, campaign):
         names = _cases(suite.CASES)
         if not LABEL.fullmatch(campaign):
             return None
+        route = route_scope(pool) if pool is not None else None
         try:
-            with _campaign(ship.runtime, release, _fixed_key(release), fixed=True) as folder:
-                state = _read(folder, release, names, contract, optional=True)
+            with _campaign(ship.runtime, release, _fixed_key(release, route), fixed=True) as folder:
+                state = _read(folder, release, names, contract, optional=True, pool_route=route)
         except FileNotFoundError:
             state = None
-        if state is None:
+        if state is None and pool is None:
             state = _legacy_state(ship.runtime, release, campaign, names, contract)
         if (state is None or state.result != 'passed' or state.reserved is not None or state.teardown_pending
                 or set(state.cases) != set(names)):
