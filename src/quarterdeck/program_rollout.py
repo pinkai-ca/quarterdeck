@@ -124,7 +124,6 @@ def _state(ship, program):
     departures = data.get('departures', {})
     if (not isinstance(participants, dict) or not isinstance(departures, dict)
             or any(outcome not in (None, 'down', 'left program', 'departed') for outcome in participants.values())
-            or not departures.keys() <= participants.keys()
             or not {name for name, outcome in participants.items() if outcome == 'departed'} <= departures.keys()
             or any(not isinstance(review, dict) or not isinstance(review.get('command'), str)
                    or not _review_words(review.get('reason')) or not isinstance(review.get('at'), str)
@@ -174,20 +173,22 @@ def _require_pair_declaration(ship, state):
         _declared(ship, state['program'], reference)
 
 
-def selected_pin(ship, program, seat):
+def selected_pin(ship, program, seat, *, fresh_only=False):
     """Resolve independent starts from the seat's last proved choice."""
     active = _DESTINATION.get()
     if active is not None and active[:3] == (ship.folder, program, seat):
         return _declared(ship, program, active[3])
     if program not in _programs(ship, (program,)):
         return ship.program_pins.get(program)
-    return _wave_pin(ship, program, seat, _state(ship, program))
+    return _wave_pin(ship, program, seat, _state(ship, program), fresh_only=fresh_only)
 
 
-def _wave_pin(ship, program, seat, state):
+def _wave_pin(ship, program, seat, state, *, fresh_only=False):
     if state is None or state.get('closed'):
         return ship.program_pins.get(program)
     _require_pair_declaration(ship, state)
+    if fresh_only and _canary_passed(state):
+        return _declared(ship, program, state['pair']['artifacts']['candidate'])
     reference = state['selected'].get(seat)
     if reference is None:
         reference = state.get('default')
@@ -761,21 +762,40 @@ def _participant(service, program, name):
         return 'uncertain'
 
 
+def _fresh_only(seat):
+    decision = getattr(seat, '_never_resumed', None)
+    return bool(decision is not None and decision())
+
+
+def _wave_members(ship, program, resolve):
+    members = {}
+    for name in sorted(_eligible(ship, program)):
+        try:
+            seat = resolve(name)
+            live = tended_sync.seat_live(seat)[0] if seat.spec.harness == program else 'left program'
+        except (OSError, KeyError, TmuxError, shipmod.ShipError):
+            seat, live = None, 'uncertain'
+        members[name] = (seat, live)
+    return members
+
+
 def _snapshot(service, program):
-    return {name: None for name in sorted(_eligible(service.ship, program))
-            if _participant(service, program, name) == 'live'}
+    return {name: None for name, (seat, live) in _wave_members(service.ship, program, service.seat).items()
+            if live == 'live' and not _fresh_only(seat)}
 
 
-def _observe_participants(service, state):
-    # Old open waves cannot reconstruct their original membership. Preserve seats that already took part.
-    if 'participants' not in state:
-        state['participants'] = dict.fromkeys(_snapshot(service, state['program']) | state['selected'])
-    participants = state['participants']
+def _observe_participants(service, state, members=None):
+    if members is None:
+        members = _wave_members(service.ship, state['program'], service.seat)
+    participants = state.setdefault('participants', dict.fromkeys(state['selected']))
     intent = _held_move(state)
-    for name in sorted(participants.keys() | _eligible(service.ship, state['program'])):
+    for name in sorted(participants.keys() | members.keys()):
         if intent is not None and name == intent['seat']:
             continue
-        current = _participant(service, state['program'], name)
+        seat, current = members.get(name, (None, 'left program'))
+        if _fresh_only(seat):
+            participants.pop(name, None)
+            continue
         if name not in participants and current not in ('live', 'uncertain'):
             continue
         if name in state.get('departures', {}) and current in ('down', 'left program'):
@@ -784,35 +804,125 @@ def _observe_participants(service, state):
             participants[name] = current if current in ('down', 'left program') else None
 
 
-def _close_if_complete(service, state, command):
-    _observe_participants(service, state)
+def _canary_passed(state):
+    return len(state['canary']['orders']) == len(_LEGS)
+
+
+def _launch_on(launch, pin):
+    if launch is None or not tended_sync.runs_pin(launch, pin):
+        return False
+    artifact = getattr(launch, 'release_artifact', None)
+    return artifact is None or artifact == _binding(pin)
+
+
+def _fresh_idle(seat, launch, store, attempts):
+    from . import hand_door, launch_opening, pending
+    from .door import Door
+
+    if (pending.active(seat)
+            or getattr(seat.harness, 'requires_deferred_opening', False) and launch_opening.hold(seat)):
+        return False
+    order = hand_door.order_in_hand(store, seat.name)
+    if order is not None and hand_door.order_given(store, attempts, order, launch.at):
+        return False
+    record = seat.lookup_record()
+    if record is None:
+        joined = seat.join(publish=False)
+        if joined.record is not None or joined.reason != 'no record yet':
+            return False
+    elif idle.check(seat.harness.state(record), seat=seat) is not None:
+        return False
+    return idle.at_rest(Door(seat).screen()) and seat.launched() == launch
+
+
+def _wave_blockers(ship, state, members, store, attempts):
+    program = state['program']
     candidate = state['pair']['artifacts']['candidate']
-    if (len(state['canary']['orders']) != len(_LEGS)
-            or any(outcome is None and not _participant_on_candidate(service, state, name, candidate)
-                   for name, outcome in state['participants'].items())):
+    pin = _declared(ship, program, candidate)
+    canary = state['canary']['seat']
+    passed = _canary_passed(state)
+    blockers = {} if passed else {canary: 'complete the release canary and prove its final order'}
+    for name, (seat, live) in members.items():
+        if live in ('down', 'left program'):
+            continue
+        if live != 'live':
+            blockers[name] = 'prove whether its program is running'
+            continue
+        try:
+            launch = seat.launched()
+            if _fresh_only(seat):
+                if not _launch_on(launch, pin):
+                    if not passed:
+                        blockers[name] = 'wait for the canary before its next fresh start'
+                    elif launch is None or not _fresh_idle(seat, launch, store, attempts):
+                        blockers[name] = 'finish work on the former release and prove it idle for its next fresh start'
+            elif (state['selected'].get(name) != candidate or not _launch_on(launch, pin)) and name not in blockers:
+                blockers[name] = 'move its conversation to the candidate' if passed else 'wait for the canary, then move to the candidate'
+        except (OSError, ValueError, TmuxError, shipmod.ShipError):
+            blockers[name] = 'prove its launch and work state'
+    return blockers
+
+
+def _close_if_complete(service, state, command):
+    members = _wave_members(service.ship, state['program'], service.seat)
+    _observe_participants(service, state, members)
+    try:
+        blocked = not _canary_passed(state) or bool(
+            _wave_blockers(service.ship, state, members, service.store, service.attempts))
+    except MissingDeclaration:
+        blocked = True
+    if blocked:
         state.pop('ready_to_close', None)
         return
     ready = state.setdefault('ready_to_close', dict(command=command, at=post.now().isoformat()))
     if _is_promoted(service.ship, state):
-        state['default'] = candidate
+        state['default'] = state['pair']['artifacts']['candidate']
         state['closed'] = dict(outcome='complete', command=ready['command'], at=post.now().isoformat())
 
 
-def _participant_on_candidate(service, state, name, candidate):
-    if state['selected'].get(name) != candidate:
+def fresh_candidate_order(seat, store, attempts):
+    """An order waiting for a candidate fresh start rather than the old hand's door."""
+    from . import hand_door
+
+    if not _fresh_only(seat) or not hasattr(getattr(seat, 'ship', None), 'artifact') or attempts is None:
+        return None
+    program = seat.spec.harness
+    if program not in _programs(seat.ship, (program,)):
+        return None
+    state = _state(seat.ship, program)
+    if state is None:
+        return None
+    pin = _wave_pin(seat.ship, program, seat.name, state, fresh_only=True)
+    launch = seat.launched()
+    if pin is None or launch is None or _launch_on(launch, pin):
+        return None
+    if getattr(launch, 'release_artifact', None) is None:
+        former = seat.ship.artifact(program, state['pair']['artifacts']['stable']['sha256'])
+        if former is None or not _launch_on(launch, former):
+            return None
+    order = hand_door.order_in_hand(store, seat.name)
+    if order is not None and not hand_door.order_given(store, attempts, order, launch.at):
+        return order
+
+
+def fresh_candidate_delivery_wait(seat, store, attempts, message):
+    from . import hand_door
+
+    order = fresh_candidate_order(seat, store, attempts)
+    return order is not None and (message.obligation or hand_door.in_thread(store, message, order))
+
+
+def fresh_candidate_ready(seat, store, attempts):
+    if seat.session.human or getattr(seat, 'withdrawn_pool', None) is not None:
         return False
-    try:
-        seat = service.seat(name)
-        if tended_sync.seat_live(seat)[0] != 'live':
-            return False
-        launch = seat.launched()
-        pin = _declared(service.ship, state['program'], candidate)
-        if launch is None or not tended_sync.runs_pin(launch, pin):
-            return False
-        artifact = getattr(launch, 'release_artifact', None)
-        return artifact is None or artifact == candidate
-    except (OSError, TmuxError, shipmod.ShipError):
+    if fresh_candidate_order(seat, store, attempts) is None:
         return False
+    from . import fresh_handoff
+
+    launch = seat.launched()
+    return bool(launch is not None and tended_sync.seat_live(seat)[0] == 'live'
+                and not (relaunch_intent.held(seat) or fresh_handoff.active(seat.ship.runtime, seat.name))
+                and _fresh_idle(seat, launch, store, attempts))
 
 
 def _is_promoted(ship, state):
@@ -977,6 +1087,8 @@ def move(service, seat, *, side, proof, canary, after, command, catch_up=False):
             or (catch_up and (side != 'candidate' or canary or after is not None))):
         raise Held('release move request is incomplete')
     program = seat.spec.harness
+    if _fresh_only(seat):
+        raise Held('this seat takes the candidate at a fresh start')
     if program not in seat.ship.program_candidates and not catch_up:
         raise Held('the ship declares no candidate for this program')
     verb = 'release catch-up' if catch_up else 'release move'
@@ -992,7 +1104,7 @@ def move(service, seat, *, side, proof, canary, after, command, catch_up=False):
                 raise Held('the exact promoted pair is no longer declared')
         retry = state.get('pending') if catch_up else None
         readback = (retry is not None and retry.get('catch_up') and retry['seat'] == seat.name
-                    and retry['stage'] == 'launching')
+                    and retry['stage'] == 'launching' and retry.get('settlement') is None)
         if (not readback and state is not None
                 and any(state.get(hold) is not None for hold in ('preparing', 'pending', 'frozen'))):
             raise Held('the release wave is held for review')
@@ -1028,6 +1140,9 @@ def move(service, seat, *, side, proof, canary, after, command, catch_up=False):
         transition.enter_context(seat._transition())
         transition.enter_context(_acting(seat))
         if readback:
+            if seat.launched() is None:
+                review = shlex.join(('qd', 'release-settle', seat.name, proof, retry['command'], 'stable'))
+                raise Held(f'the catch-up launch is unproved; review it with {review} REASON')
             _finish(service, seat, state, destination, version)
             _clear_intent(seat, retry)
             return f'{seat.name} already completed release catch-up {retry["command"]}'
@@ -1349,12 +1464,7 @@ def _finish_settlement(service, seat, state, intent, pin, version):
         launch, conversation = _fresh_settlement_proof(seat, intent, pin, version)
     else:
         launch, conversation = _settlement_proof(seat, intent, pin, version), None
-    _record_settlement(seat, state, intent, launch, conversation)
-    _clear_intent(seat, intent)
-    relaunch_intent.clear(seat.ship.runtime, seat.name, 'settled release review',
-                          operation=review['command'])
-    state['pending'] = state['preparing'] = state['frozen'] = None
-    state['last_settlement'] = review
+    _save_settlement_receipt(seat, state, intent, launch, conversation)
     if state['canary']['seat'] == seat.name:
         legs = state['canary']['legs']
         state['canary']['settlement'] = dict(command=review['command'], side=review['side'], launch=_identity(launch))
@@ -1367,6 +1477,121 @@ def _finish_settlement(service, seat, state, intent, pin, version):
     service.log('release-move', seat=seat.name, outcome='settled on source', command=review['command'])
     fresh = ' with a fresh conversation' if review.get('fresh') else ''
     return f'{seat.name} release move settled on its proved {review["side"]} release{fresh}'
+
+
+def _save_settlement_receipt(seat, state, intent, launch, conversation):
+    review = intent['settlement']
+    _record_settlement(seat, state, intent, launch, conversation)
+    _clear_intent(seat, intent)
+    relaunch_intent.clear(seat.ship.runtime, seat.name, 'settled release review',
+                          operation=review['command'])
+    state['pending'] = state['preparing'] = state['frozen'] = None
+    state['last_settlement'] = review
+
+
+def _catch_up_settlement_pin(seat, state, intent):
+    if ((state.get('closed') or {}).get('outcome') != 'complete' or not _is_promoted(seat.ship, state)
+            or intent['stage'] != 'launching' or intent['side'] != 'candidate'
+            or intent['seat'] in state.get('catchups', {})):
+        raise Held('no unresolved launch on the exact promoted release pair')
+    pair = state['pair']
+    _check_declaration(seat, pair)
+    if _settings(seat) != intent['settings']:
+        raise Held('the saved seat settings changed')
+    pin = _declared(seat.ship, state['program'], pair['artifacts']['candidate'])
+    try:
+        release = Release(**pair['qualification']['candidate']['release'])
+    except (KeyError, TypeError, ValueError) as error:
+        raise Held('the promoted release evidence is unreadable') from error
+    if (release.program, release.bundle_digest) != (pin.name, pin.sha256):
+        raise Held('the promoted release does not match the saved evidence')
+    return pin, release.version
+
+
+def _catch_up_retirement(seat, intent):
+    from . import start_attempt
+    from .seat import process_alive
+
+    live, why = tended_sync.seat_live(seat)
+    origin = intent['origin']
+    if (live != 'down' or seat.launched() is not None or not origin['start']
+            or process_alive(origin['pid'], origin['start'])):
+        raise Held(why or 'the catch-up launch is live or its retirement is unproved')
+    # A missing launch file alone says nothing about an earlier start gate.
+    if holds := start_attempt.settle(seat.trusted):
+        raise Held(f'the catch-up retirement is unproved: {holds[0].strip()}')
+    old = _target(intent).record
+    retained = _retained_record(old)
+    if retained is None or record_owner.pinned_reader(seat, old) != seat.spec.harness:
+        raise Held('catch-up settlement requires the retained original record')
+    return retained
+
+
+def _unchanged_catch_up(seat, intent):
+    _require_settlement_history(seat, intent)
+    if seat.lookup_record() != _target(intent).record:
+        raise Held('the owned conversation changed; request release-settle with --fresh and a reason')
+
+
+def _finish_catch_up_settlement(service, seat, state, intent):
+    pin, version = _catch_up_settlement_pin(seat, state, intent)
+    review = intent['settlement']
+    if review.get('fresh'):
+        launch, conversation = _fresh_settlement_proof(seat, intent, pin, version)
+        words = 'started a fresh conversation on the promoted release'
+    else:
+        _catch_up_retirement(seat, intent)
+        _unchanged_catch_up(seat, intent)
+        launch, conversation = None, None
+        words = 'cleared the retired catch-up attempt; a new express catch-up can be requested'
+    _save_settlement_receipt(seat, state, intent, launch, conversation)
+    _save(seat.ship, state['program'], state)
+    service.log('release-catch-up', seat=seat.name, outcome='settled', command=review['command'])
+    return f'{seat.name}: {words}'
+
+
+def _settle_catch_up(service, seat, state, intent, *, side, reason, command, fresh):
+    from . import program_holds
+
+    pin, version = _catch_up_settlement_pin(seat, state, intent)
+    if side != 'stable':
+        raise Held('review the failed catch-up from its former stable side')
+    previous = intent.get('settlement')
+    if previous and (not previous.get('fresh') or seat.launched() is not None):
+        return _finish_catch_up_settlement(service, seat, state, intent)
+    retained = _catch_up_retirement(seat, intent)
+    if fresh:
+        resting_failover.require_clear(seat)
+        if held := relaunch_intent.held(seat) or program_holds.policy(seat).blocked(seat.name, pin.name):
+            raise Held(held)
+        if seat._walled_now():
+            raise Held('the saved pool is spent')
+        _preflight(seat, pin, version, None)
+    else:
+        _unchanged_catch_up(seat, intent)
+    seat._accept_pool()
+    seat._admit_transition()
+    if previous:
+        if previous['command'] == command:
+            raise Held('this review already recorded a start; review again to request another')
+        _record_settlement(seat, state, intent, None)
+    review = dict(command=command, move=intent['command'], side=side, reason=reason, at=post.now().isoformat())
+    if fresh:
+        review.update(fresh=True, retained_record=retained)
+    intent['settlement'] = review
+    _save(seat.ship, state['program'], state)
+    if fresh:
+        _clear_intent(seat, intent)
+        if previous:
+            relaunch_intent.clear(seat.ship.runtime, seat.name, 'superseded catch-up review',
+                                  operation=previous['command'])
+        with relaunch_intent.section(service, seat, KIND, resume=False, automatic=True, operation=command):
+            relaunch_intent.record_destination(seat, False)
+            if _catch_up_retirement(seat, intent) != retained:
+                raise Held('the retained original record changed during review')
+            _restart(seat, pin, version, None)
+            return _finish_catch_up_settlement(service, seat, state, intent)
+    return _finish_catch_up_settlement(service, seat, state, intent)
 
 
 def settle(service, seat, *, proof, move, side, reason, command, fresh=False):
@@ -1388,6 +1613,8 @@ def settle(service, seat, *, proof, move, side, reason, command, fresh=False):
         intent = _held_move(state)
         if intent is None or (intent['seat'], intent['command']) != (seat.name, move):
             raise Held('the reviewed release move was not found')
+        if intent.get('catch_up'):
+            return _settle_catch_up(service, seat, state, intent, side=side, reason=reason, command=command, fresh=fresh)
         origin, pin, version = _source_for_settlement(seat, state, intent)
         if side != origin:
             raise Held(f'the seat can only settle on its previously proved {origin} release')
@@ -1471,8 +1698,11 @@ def recover(service):
                 seat = service.seat(intent['seat'])
                 with seat._lifecycle(automatic=True), seat._transition(), _acting(seat):
                     if intent.get('settlement') is not None:
-                        _, pin, version = _source_for_settlement(seat, state, intent)
-                        _finish_settlement(service, seat, state, intent, pin, version)
+                        if intent.get('catch_up'):
+                            _finish_catch_up_settlement(service, seat, state, intent)
+                        else:
+                            _, pin, version = _source_for_settlement(seat, state, intent)
+                            _finish_settlement(service, seat, state, intent, pin, version)
                         continue  # a reviewed start is observed only, never started again here
                     if (state.get('preparing') and (_origin_running(seat, intent)
                             or intent.get('source_down') and seat.launched() is None
@@ -1525,7 +1755,7 @@ def recover(service):
             continue  # a damaged or busy scope grants no transition
 
 
-def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=()):
+def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=(), store=None, attempts=None):
     rows = []
     for program in _programs(ship):
         try:
@@ -1565,6 +1795,20 @@ def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=())
                     rows.append(f'{name}: {words}')
                 else:
                     seat_holds[name] = words
+        blockers = None
+        if not state.get('closed') and details is not None and store is not None and attempts is not None:
+            members = _wave_members(ship, program, {seat.name: seat for seat in seats}.__getitem__)
+            if seat_programs is not None:
+                members = {name: member for name, member in members.items()
+                           if seat_programs.get(name, program) == program}
+            try:
+                blockers = _wave_blockers(ship, state, members, store, attempts)
+            except MissingDeclaration:
+                pass  # the declaration hold already names the affected seats
+            else:
+                details.extend(f'{name}: {program} release wave waits to {why}'
+                               for name, why in sorted(blockers.items())
+                               if intent is None or name != intent['seat'])
         if intent is not None:
             name = intent['seat']
             phase = _move_status(ship, state)
@@ -1579,8 +1823,8 @@ def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=())
                 rows.append(f'{name}: {words}')
         elif state and state.get('frozen'):
             rows.append(f'{program} release wave held ({state["frozen"]})')
-        elif state.get('ready_to_close'):
+        elif state.get('ready_to_close') and not blockers:
             rows.append(_promotion_words(program))
-        elif state and not state.get('closed') and len(state['canary']['legs']) == len(_LEGS) > len(state['canary']['orders']):
+        elif len(state['canary']['legs']) == len(_LEGS) > len(state['canary']['orders']):
             rows.append(f'{program} release canary awaiting its final delivered and answered order')
     return rows

@@ -55,6 +55,19 @@ def given(attempts: post.Attempts, name: str, launched_at: str) -> set[str]:
             if attempt.seat == name and attempt.launched_at == launched_at and attempt.result != 'withheld'}
 
 
+def in_thread(store: post.Store, message: post.Message, order: post.Message) -> bool:
+    return belongs(message, order, _by_id(store))
+
+
+def order_given(store: post.Store, attempts: post.Attempts, order: post.Message, launched_at: str) -> bool:
+    received = given(attempts, order.to, launched_at)
+    if order.id in received:
+        return True
+    by_id = _by_id(store)
+    return any(identifier in by_id and belongs(by_id[identifier], order, by_id) for identifier in received)
+
+
+
 def held(seat, store: post.Store, attempts: post.Attempts, message: post.Message) -> str | None:
     """Why the door holds ``message`` for this hand now, or None: it goes as before. Every other role: None."""
     if seat.spec.role != 'hand':

@@ -1416,11 +1416,13 @@ class Service:
             # A hand's conversation holds an outsider's text while its screen's hold stands: nothing but the screen's
             # own instruction is typed there. The message waits, unread and with no attempt, until the release.
             return f'{message.short} to {seat.name} · waits: {pr_screen.SCREENING}'
-        from . import hand_door
+        from . import hand_door, program_rollout
         if held := hand_door.held(seat, self.store, getattr(self, 'attempts', None), message):
             # A hand holds one order at a time: what does not belong to its order in hand waits, unread and with
             # no attempt, for the report on it and the fresh start that carries the next (hand_door).
             return f'{message.short} to {seat.name} · {held}'
+        if program_rollout.fresh_candidate_delivery_wait(seat, self.store, getattr(self, 'attempts', None), message):
+            return f'{message.short} to {seat.name} · waits: its order starts on the next program release'
         door = Door(seat)
         speed = message.speed
         reading = door.reading()
@@ -1451,6 +1453,8 @@ class Service:
                     return f'{message.short} to {seat.name} · waits: {pr_screen.SCREENING}'
                 if held := hand_door.held(seat, self.store, getattr(self, 'attempts', None), message):  # read again under admission
                     return f'{message.short} to {seat.name} · {held}'
+                if program_rollout.fresh_candidate_delivery_wait(seat, self.store, getattr(self, 'attempts', None), message):
+                    return f'{message.short} to {seat.name} · waits: its order starts on the next program release'
                 bound = pending_delivery.current_identity(seat)
                 if bound is None:
                     return f'{seat.name}: current pane/process/launch unproved; message waits unread'
@@ -2744,21 +2748,29 @@ class Service:
 
     @resting_failover.reading_pass()
     def fresh_after_order(self) -> None:
-        """Read each closing-turn decision once; start fresh outside that read-only view."""
+        """Read each fresh decision once; start fresh outside that read-only view."""
+        from . import program_rollout
+
+        attempts = getattr(self, 'attempts', None)
         for seat in self.resolved_seats():
             with Service.seat_guard(self, 'fresh_after_order', seat):
-                with post.reading_pass(store=self.store, attempts=getattr(self, 'attempts', None)):
-                    ready = Service._fresh_after_order_ready(self, seat)
+                def candidate_ready():
+                    return program_rollout.fresh_candidate_ready(seat, self.store, attempts)
+
+                with post.reading_pass(store=self.store, attempts=attempts):
+                    candidate = candidate_ready()
+                    ready = candidate or Service._fresh_after_order_ready(self, seat)
                 if not ready:
                     Service._clear_relaunch_retry(self, seat, 'after-order fresh start', keep_down=True)
                     continue
-                Service._automatic_transition(self, seat, 'after-order fresh start',
-                                              lambda: Service._fresh_closed_order(self, seat))
+                action = (lambda: Service._fresh_closed_order(self, seat, candidate_ready)) if candidate else (
+                    lambda: Service._fresh_closed_order(self, seat))
+                Service._automatic_transition(self, seat, 'after-order fresh start', action)
 
-    def _fresh_closed_order(self, seat):
+    def _fresh_closed_order(self, seat, recheck=None):
         from . import relaunch_intent
         with relaunch_intent.section(self, seat, 'after-order', resume=False, automatic=True):
-            proof = seat.fresh()  # law: context-is-cache
+            proof = seat.fresh(recheck=recheck) if recheck is not None else seat.fresh()  # law: context-is-cache
         self.log('fresh', seat=seat.name, proof=proof)
 
     def _fresh_after_order_ready(self, seat) -> bool:

@@ -127,13 +127,13 @@ class ProgramPin:
         return runtime / "proven" / f"{self.name}-{version}-{self.sha256}"
 
 
-def program_adapter(ship, adapter, *, seat=None):
+def program_adapter(ship, adapter, *, seat=None, fresh_only=False):
     """Give a program consumer its ship's pin, if it has one."""
     pins = getattr(ship, "program_pins", None) or {}
     pin = pins.get(adapter.name)
     if seat is not None and hasattr(ship, 'artifact'):
         from .program_rollout import selected_pin
-        pin = selected_pin(ship, adapter.name, seat)
+        pin = selected_pin(ship, adapter.name, seat, fresh_only=fresh_only)
     if pin is None:
         return adapter
     from .harness.capabilities import with_program_pin

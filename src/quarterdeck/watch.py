@@ -1469,7 +1469,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     release_failures = program_rollout.status(ship, seat_holds=release_holds, details=release_notices,
                                              seat_programs={seat.name: seat.spec.harness for seat in selected
                                                             if not isinstance(seat, UnresolvedSeat)},
-                                             seats=readable)
+                                             seats=readable, store=store, attempts=attempts)
     if release_holds:
         reading.prefix['needs_human'] = list(release_holds)  # law: nothing-waits-silently
         reading.prefix['seat_holds'].extend(f'{name}: {reason}' for name, reason in release_holds.items())

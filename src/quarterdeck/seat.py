@@ -616,7 +616,8 @@ class Seat:
         return self.spec.name
 
     def _adapter_for(self, spec: SeatSpec) -> Harness:
-        return shipmod.program_adapter(self.ship, harnesses.get(spec.harness), seat=self.name)
+        return shipmod.program_adapter(self.ship, harnesses.get(spec.harness), seat=self.name,
+                                       fresh_only=self._never_resumed())
 
     @property
     def session(self) -> shipmod.Session:
@@ -1633,6 +1634,10 @@ class Seat:
         program_rollout.require_launch(self)
         self.migrate()
         resume = resume and self.resumable()
+        if self._never_resumed():
+            chosen = self._adapter_for(self.spec)
+            if getattr(chosen, 'program_pin', None) != getattr(self.harness, 'program_pin', None):
+                self.harness, observation = chosen, None
         self._accept_pool()
         if launchable := getattr(self.tmux, "launchable", None):
             launchable()  # a socket too long or not this user's refuses before anything of the launch is made
@@ -2737,9 +2742,11 @@ class Seat:
 
     @resting_failover.reading_pass()
     @_transitional
-    def fresh(self, *, explicit: bool = False) -> str:
+    def fresh(self, *, explicit: bool = False, recheck=None) -> str:
         """Relaunch without resume: a new conversation that begins with the brief and the open messages."""
         with self._lifecycle(resting_clear=True):
+            if recheck is not None and not recheck():
+                raise ShipError(f'{self.name}: the order or idle launch changed before its fresh start')
             if explicit and self.withdrawn_pool is not None:
                 pool, _ = self.launch_choice()
                 if pool in _fallback_keys(self) and (waits := self._key_admission(pool, running=False)):
