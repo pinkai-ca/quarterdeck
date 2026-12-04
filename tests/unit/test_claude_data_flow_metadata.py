@@ -362,6 +362,11 @@ MEASURED_RECORDS = [
     pytest.param([LISTED_RESPONSE, SHORT_MEMORY, UNKNOWN_EVENT], False, id='response-and-two-updates'),
     pytest.param([memory(id=MEMORY[:49]), dict(event_id=EVENT.format(11), server=dict(type='unknown'))], True,
                  id='snapshot-memory-49-and-server'),
+    # Measured on 2.1.331 since: a listed response sent by the row's own session, beside a memory write of 42 or Read.
+    pytest.param([SHORT_MEMORY, dict(LISTED_RESPONSE, mark_sent_by='synthetic-conversation')], False,
+                 id='memory-42-and-sent-response'),
+    pytest.param([READ_EVENT, dict(LISTED_RESPONSE, mark_sent_by='synthetic-conversation')], False,
+                 id='read-and-sent-response'),
     pytest.param([UNKNOWN_EVENT, READ_EVENT, LISTED_RESPONSE], False, id='unknown-source-read-and-response'),
 ]
 

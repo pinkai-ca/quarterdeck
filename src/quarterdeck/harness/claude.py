@@ -369,6 +369,7 @@ def data_flow_metadata(row) -> bool:
             return all(_data_flow_snapshot_item(item) or _data_flow_link(item) for item in items)
         return (all(_data_flow_response(item) or _data_flow_memory_write(item) for item in items)
                 or _data_flow_update(items) or _data_flow_update_pair(items) or _data_flow_read_update(items)
+                or _data_flow_sent_pair(items, row['sessionId'])
                 or _data_flow_server(items)
                 or _data_flow_bookkeeping(items) or _data_flow_tool_records(items)
                 or any(map(_data_flow_web_search, items)) and any(map(_data_flow_response, items))
@@ -807,6 +808,24 @@ def _data_flow_read_update(items) -> bool:
     return (len(items) == 3 and sum(map(_listed_response, items)) == 1
             and sum(_data_flow_event(item, ('Read',)) for item in items) == 1
             and sum(map(_data_flow_unknown_source, items)) == 1)
+
+
+def _sent_response(item, session) -> bool:
+    """A listed response the program marks as sent by the row's own session, measured on 2.1.331: exactly listed,
+    mark_sent_by and response_id, the mark being the row's own session id."""
+    return (_data_flow_response(item) and item.keys() == {'listed', 'mark_sent_by', 'response_id'}
+            and item['mark_sent_by'] == session)
+
+
+def _data_flow_sent_pair(items, session) -> bool:
+    """That sent response beside one event, measured on 2.1.331 in a plain row: the program's memory write with an
+    id of 42, or its own Read event. Exactly these two items, in any order, as their listed-response siblings take
+    them (_data_flow_update); bookkeeping only. Any other event, a Remote Control one among them, stays unknown."""
+    if len(items) != 2 or sum(_sent_response(item, session) for item in items) != 1:
+        return False
+    event = next(item for item in items if not _sent_response(item, session))
+    return (_data_flow_memory_write(event, id_pattern=_SHORT_MEMORY_WRITE_ID)
+            or _data_flow_event(event, ('Read',)))
 
 
 def _data_flow_server_event(event) -> bool:
