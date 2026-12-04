@@ -209,7 +209,7 @@ staged link.
 | Wrapped input | Candidate slot one | Measured idle wrapped carrier with matching IDs, one leading tab, U+200B and the opening tag on its own line. Start the fixed, bounded foreground Bash probe |
 | Queue | Candidate slot two | Exact literal queue input while the tool is working, matching removal and materialization, and explicit turn disposition. The foreground turn records usage and native close after the local gate opens. Use same-digest evidence for any busy-watch, watch completion, restoration, re-arm or remote wake and person quiet interval the turn did not demonstrate |
 | Task | Candidate slot three, at most one child | Timed Bash call and result, background task and matching stop, and the single child call, child end and final notice |
-| Manual compact and rare forms | Candidate slot four | Manual boundary, summary, timestamp and logical parent. Use separately witnessed interactive reactive automatic compact, terminal overload and usage-refusal evidence when absent from the owned record |
+| Manual compact and rare forms | Candidate slot four | Manual boundary, summary, timestamp and logical parent. Reactive automatic compaction, terminal overload and usage refusal are approved contract exclusions (below) unless a witness or the owned record shows them |
 | Cleanup | Zero | Temporary seat and private server retired, with teardown tied to the observed remote connection when proved. Operator link and version compared before and after with the updater disabled |
 
 The collector reads bounded native record bytes and joined pane frames.
@@ -323,6 +323,24 @@ has no extra budget. Missing cases hold at the exact observation. Sign-in,
 failed launch or an unfamiliar question stops the attempt and closes the
 disposable seat. A terminal hold files one report for each declared
 recipient through the ordinary post.
+
+Contract revision 4 excludes, by name, the four forms no step of an attempt
+can produce, each with the visible hold the ship shows instead where the
+form appears unmeasured:
+- remote wake: no driver can produce a person's remote input, and the
+  reader refuses an unmeasured remote input form and holds the seat;
+- reactive compaction: it costs a whole context, and the compaction history
+  refuses an unmeasured automatic boundary;
+- terminal overload: it cannot be produced safely, and an unmeasured error
+  form holds the seat as `api error form unmeasured`;
+- usage refusal: a walled seat is read from its pool's allowance, not from
+  the refusal row.
+
+An exclusion is a `contract exclusion` source whose evidence digest binds
+the contract, the case and that hold. Admission accepts one for those four
+names alone, and refuses any other case's exclusion or an altered record.
+The attempt fills them only where nothing observed the case, so a witnessed
+or native form stands as itself.
 
 Contract revision 3 requires these readiness, turn and remote proofs.
 Earlier claims remain spent. Earlier receipts do not supply revision 3

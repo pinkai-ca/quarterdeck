@@ -321,6 +321,13 @@ class Attempt:
                     continue
                 self.observe(item, ticket)
 
+    def exclude(self):
+        """The approved exclusions (forms.EXCLUSIONS), only where nothing observed the case: a native or witnessed
+        observation of an excluded form stands as itself."""
+        for name in forms.EXCLUSIONS:
+            if name not in self.observed and name not in self.errors and name not in self.holds:
+                self.observed[name] = forms.excluded(name, self.candidate)
+
     def missing(self):
         return tuple(f'{case.name}: {self.errors.get(case.name, self.holds.get(case.name, "missing observation"))} '
                      f'({case.form})'
@@ -385,6 +392,7 @@ def _measure(runtime, folder, candidate, baseline, *, prior, transport, executab
                 reasons += (earlier,)
         return Result('held', stage, (*reasons, *state.missing()))
 
+    state.exclude()
     if missing := state.missing():
         return Result('held', 'evidence', missing)
     admission = forms.Admission(artifact, baseline, candidate.manifest_sha256,

@@ -1904,3 +1904,41 @@ def test_the_trace_names_the_kinds_the_reader_knows():
     known = record_shapes.ENUMS[((), 'type')]
     assert {'frame-link', 'artifact-comment-monitor', 'artifact-autoreact-ledger', 'history-suppression'} <= known
     assert 'unknown-native-kind' not in known
+
+
+# -- the four approved exclusions (contract 4) ----------------------------------------------------------------------
+
+def test_an_attempt_admits_the_four_exclusions_by_name_and_no_other(world):
+    prior = witnesses(world, forms.BY_NAME.keys() - DIRECT - forms.EXCLUSIONS.keys())
+    result = run(world, prior=prior)
+    assert result.state == EVIDENCE_STATE
+    admission = forms.read(world.origin.runtime, world.candidate.sha256, result.admission)
+    sources = {item.name: item.source for item in admission.observations}
+    assert {name for name, source in sources.items() if source == forms.EXCLUDED} == set(forms.EXCLUSIONS)
+    for item in admission.observations:
+        if item.source == forms.EXCLUDED:
+            assert item.evidence == forms.exclusion_digest(item.name) and item.form == forms.BY_NAME[item.name].form
+
+
+def test_an_exclusion_of_any_other_case_or_record_is_refused(world):
+    artifact = forms.Artifact(world.candidate.version, world.candidate.sha256)
+    for name in sorted(forms.BY_NAME.keys() - forms.EXCLUSIONS.keys()):
+        case = forms.BY_NAME[name]
+        if case.step in forms.BASELINE_STEPS:
+            continue
+        forged = forms.Observation(name, artifact.version, artifact.sha256, forms.EXCLUDED, case.form,
+                                   sha256(name.encode()).hexdigest())
+        assert forms.difference(case, forged, artifact) == 'exclusion is not approved for this case'
+        with pytest.raises(ValueError):
+            forms.excluded(name, artifact)
+    case = forms.BY_NAME['usage-refusal']
+    altered = replace(forms.excluded('usage-refusal', artifact), evidence=forms.exclusion_digest('terminal-overload'))
+    assert forms.difference(case, altered, artifact) == 'exclusion record differs from the contract'
+    assert forms.difference(case, forms.excluded('usage-refusal', artifact), artifact) is None
+
+
+def test_an_observed_form_stands_as_itself_and_is_never_replaced_by_its_exclusion(world):
+    result = run(world)  # every non-direct case witnessed, the four among them
+    admission = forms.read(world.origin.runtime, world.candidate.sha256, result.admission)
+    assert {item.name: item.source for item in admission.observations if item.name in forms.EXCLUSIONS} == {
+        name: forms.WITNESS for name in forms.EXCLUSIONS}

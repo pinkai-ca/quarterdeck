@@ -13,7 +13,7 @@ import re
 import stat
 
 PROGRAM = 'claude'
-CONTRACT = 3
+CONTRACT = 4  # 4: the four approved exclusions (EXCLUSIONS)
 DIGEST = re.compile(r'[0-9a-f]{64}')
 VERSION = re.compile(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}')
 METADATA_LIMIT = 32 * 1024
@@ -21,6 +21,19 @@ NATIVE = 'native'
 WITNESS = 'same-digest witness'
 EMITTER = 'exact emitter'
 FIXTURE = 'sanctioned fixture'
+EXCLUDED = 'contract exclusion'
+# The four forms no step of an attempt can produce, excluded from admission by name, each with the visible hold the
+# ship shows instead where the form appears unmeasured. No other case is ever excluded.
+EXCLUSIONS = {
+    'remote-wake': ("no driver can produce a person's remote input; an unmeasured remote input form is refused by "
+                    "the reader and holds the seat"),
+    'reactive-compact': ('a reactive compaction costs a whole context; the compaction history refuses it as '
+                         "'unknown automatic compaction boundary (program version)'"),
+    'terminal-overload': ("an overload cannot be produced safely; an unmeasured error form holds the seat as "
+                          "'api error form unmeasured'"),
+    'usage-refusal': ("a walled seat is read from its pool's allowance, not the refusal row; an unmeasured error form "
+                      "holds the seat as 'api error form unmeasured'"),
+}
 
 
 class Step(StrEnum):
@@ -110,9 +123,27 @@ class Observation:
     evidence: str
 
 
+def exclusion_digest(name: str) -> str:
+    """The evidence of an approved exclusion: its contract, its case and the hold the ship shows instead."""
+    return hashlib.sha256(canonical({'contract': CONTRACT, 'case': name, 'hold': EXCLUSIONS[name]})).hexdigest()
+
+
+def excluded(name: str, artifact: Artifact) -> Observation:
+    """An approved exclusion as the admission carries it, in place of an observation. Only EXCLUSIONS' names."""
+    if name not in EXCLUSIONS:
+        raise ValueError('not an approved exclusion')
+    return Observation(name, artifact.version, artifact.sha256, EXCLUDED, BY_NAME[name].form, exclusion_digest(name))
+
+
 def difference(case: Case, item: Observation, artifact: Artifact) -> str | None:
     if (item.version, item.sha256) != (artifact.version, artifact.sha256):
         return 'executable identity differs'
+    if item.source == EXCLUDED:
+        if case.name not in EXCLUSIONS:
+            return 'exclusion is not approved for this case'
+        if item.form != case.form or item.evidence != exclusion_digest(case.name):
+            return 'exclusion record differs from the contract'
+        return None
     if item.source not in case.sources:
         return 'evidence source is not allowed'
     if item.form != case.form:
@@ -136,7 +167,7 @@ class Admission:
             raise ValueError('incomplete admission')
         for case, item in zip(CASES, self.observations, strict=True):
             artifact = self.baseline if case.step in BASELINE_STEPS else self.candidate
-            if item.source not in (NATIVE, WITNESS) or difference(case, item, artifact) is not None:
+            if item.source not in (NATIVE, WITNESS, EXCLUDED) or difference(case, item, artifact) is not None:
                 raise ValueError('mismatched admission evidence')
 
     def encoded(self) -> bytes:
