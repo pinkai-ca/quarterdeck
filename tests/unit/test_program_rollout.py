@@ -781,8 +781,16 @@ def wave_review(world, kind, **subject):
     return Service.answer(world.service, dict(kind=kind, proof='fixture', reason='Reviewed generated evidence', **subject))
 
 
-def test_reviewed_supersession_allows_second_pair_after_return_to_stable(world):
+def test_mixed_selections_keep_the_wave_open_until_its_seats_return(world):
     world.request('worker')
+    assert rollout.selected_pin(world.ship, PROGRAM, 'worker') == world.pins['candidate']
+    assert rollout.selected_pin(world.ship, PROGRAM, 'other') == world.pins['stable']
+    open_wave = rollout._state(world.ship, PROGRAM)
+    events = list(world.events)
+    with pytest.raises(rollout.Held, match='worker still selects another release'):
+        wave_review(world, 'release-supersede', program=PROGRAM)
+    assert rollout._state(world.ship, PROGRAM) == open_wave
+    assert world.events == events
     order = world.continuation('worker', 'before-return')
     world.request('worker', 'stable', after=order)
     second_pair(world, stable=world.pins['stable'])

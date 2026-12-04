@@ -167,8 +167,10 @@ the reviewed launch and does not repeat its start.
 
 A wave closes once its canary is proved and all affected seats select the
 candidate. The operator can also record a supersession with
-`qd release-supersede PROGRAM PROOF REASON` after its outstanding move is
-settled. The next pair starts from the preceding wave's selection and keeps
+`qd release-supersede PROGRAM PROOF REASON` once its outstanding move is
+settled and all participants select the wave's common release. The wave
+stays open for returns while participants select different releases.
+The next pair starts from the preceding wave's selection and keeps
 artifacts still selected by its seats. The service retains the prior wave
 record with its proof references.
 

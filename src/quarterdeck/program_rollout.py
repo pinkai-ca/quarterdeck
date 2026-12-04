@@ -734,6 +734,11 @@ def supersede(service, *, program, proof, reason, command):
             return f'{program} release wave closure was already recorded'
         if state.get('closed') or _held_move(state) or state.get('frozen') is not None:
             raise Held('the wave is already closed or has an unresolved move')
+        common = state.get('default') or state['pair']['artifacts']['stable']
+        for name in sorted(_participants(service.ship, program)):
+            if state['selected'].get(name, common) != common:
+                raise Held(f'{name} still selects another release; return it to the common release before superseding')
+        _declared(service.ship, program, common)
         state['closed'] = dict(outcome='superseded', command=command, reason=reason, at=post.now().isoformat())
         _save(service.ship, program, state)
         service.log('release-wave', program=program, proof=proof, outcome='superseded', command=command)
