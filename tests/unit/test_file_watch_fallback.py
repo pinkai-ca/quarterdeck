@@ -535,6 +535,85 @@ def test_sustained_instance_failure_becomes_sustained_registration_failure(
     waiter.close()
 
 
+def test_reopened_instance_reports_absent_targets_until_watches_recover(status_ship, standby):
+    state = standby
+    for folder in ('requests', 'post'):
+        (state.runtime / folder).rename(state.runtime / f'pending-{folder}')
+    publisher = file_watch.Publication(status_ship.runtime, file_watch.SERVICE)
+    init = state.library.inotify_init1
+    init.side_effect = refuse(errno.EMFILE)
+
+    with closing(service_wait.Arrivals(state.runtime)) as waiter:
+        waiter.refresh([])
+        waiter.wait(0.25)
+        publisher.update(waiter.status())
+        state.clock[0] += service_wait.RETRY_SECONDS
+        assert 'arrivals file watch fallback (inotify instance unavailable (EMFILE))' in status_text()
+
+        init.side_effect = None
+        waiter.refresh([])
+        waiter.wait(0.25)
+        publisher.update(waiter.status())
+        assert init.call_count == 2
+        state.library.inotify_add_watch.assert_not_called()
+        state.rest.assert_not_called()
+        line = status_text()
+        assert 'arrivals file watch fallback (watch target directories are absent)' in line
+        assert 'inotify instance unavailable' not in line
+
+        for folder in ('requests', 'post'):
+            (state.runtime / f'pending-{folder}').rename(state.runtime / folder)
+        waiter.refresh([])
+        publisher.update(waiter.status())
+        assert state.library.inotify_add_watch.call_count == 3
+        assert 'arrivals file watch fallback (reopened watches await a successful wait)' in status_text()
+        assert not waiter.wait(0.25)
+        state.rest.assert_called_once_with([9000], [], [], 0.25)
+        publisher.update(waiter.status())
+        assert 'file watch fallback' not in status_text()
+
+
+def test_healthy_instance_waits_for_lazy_targets_without_warning_or_backoff(standby):
+    runtime = standby.runtime / 'lazy'
+    runtime.mkdir()
+    with closing(service_wait.Arrivals(runtime)) as waiter:
+        waiter.refresh([])
+        waiter.wait(0.25)
+        assert waiter.status() == ()
+        standby.library.inotify_add_watch.assert_not_called()
+
+        (runtime / 'requests').mkdir()
+        waiter.refresh([])
+        standby.library.inotify_add_watch.assert_called_once()
+        assert not waiter.wait(0.25)
+        standby.rest.assert_called_once_with([9000], [], [], 0.25)
+        assert waiter.status() == ()
+
+
+def test_sustained_registration_failure_becomes_sustained_instance_failure(status_ship, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr('time.monotonic', lambda: clock[0])
+    publisher = file_watch.Publication(status_ship.runtime, file_watch.SERVICE)
+    registration = file_watch.reason('registration', errno.ENOSPC)
+    instance = file_watch.reason('instance', errno.EMFILE)
+    publisher.update((('requests', registration),))
+    clock[0] += file_watch.SUSTAINED_SECONDS
+    assert f'requests file watch fallback ({registration})' in status_text()
+
+    publisher.update((('arrivals', instance),))
+    line = status_text()
+    assert f'arrivals file watch fallback ({instance})' in line
+    assert registration not in line
+
+    publisher.update(())
+    assert 'file watch fallback' not in status_text()
+    clock[0] += status_ship.tick
+    publisher.update((('arrivals', instance),))
+    assert 'file watch fallback' not in status_text()
+    clock[0] += file_watch.SUSTAINED_SECONDS
+    assert f'arrivals file watch fallback ({instance})' in status_text()
+
+
 def test_query_notice_allows_reuse_of_a_current_certified_inventory(standby, capsys, monkeypatch):
     monkeypatch.setattr(post, 'POST_TIMESTAMP_TICK_NS', 0)
     store = post.Store(standby.runtime)

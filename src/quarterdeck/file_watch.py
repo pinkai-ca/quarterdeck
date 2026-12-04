@@ -23,6 +23,8 @@ DETAIL = {
 STAGES = {
     'unsupported': 'inotify unavailable',
     'instance': 'inotify instance unavailable',
+    'targets-absent': 'watch target directories are absent',
+    'awaiting-wait': 'reopened watches await a successful wait',
     'directory': 'directory could not be checked',
     'registration': 'watch registration failed',
     'select': 'inotify wait failed',
@@ -66,8 +68,10 @@ class Publication:
         now = time.monotonic()
         # Keep one current cause per scope, even when several seat folders fail.
         reasons = dict(reversed(issues))
-        # A failed shared instance affected every folder before individual registrations could be checked.
+        # A shared instance failure overlaps every folder that relies on the tick.
         arrivals_since = self.current.get('arrivals', (None, now))[1]
+        if 'arrivals' in reasons and 'arrivals' not in self.current:
+            arrivals_since = min((since for _, since in self.current.values()), default=now)
         self.current = {scope: (cause, self.current.get(scope, (None, arrivals_since))[1])
                         for scope, cause in reasons.items()}
         if self.current != self.published:

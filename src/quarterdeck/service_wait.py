@@ -106,8 +106,12 @@ class Arrivals:
         self.rearmed.intersection_update(targets)
 
     def status(self):
-        if self.problem is not None and (self.fd is None or not self.failed):
-            return (('arrivals', self.problem),)
+        if self.problem is not None:
+            if self.fd is None:
+                return (('arrivals', self.problem),)
+            if not self.failed:
+                stage = 'awaiting-wait' if self.watched else 'targets-absent'
+                return (('arrivals', file_watch.reason(stage)),)
         # With an open instance, registration failures explain which paths still rely on the tick.
         return tuple(sorted({(scope, reason) for scope, reason, _ in self.failed.values()}))
 
