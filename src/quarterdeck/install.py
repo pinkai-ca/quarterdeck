@@ -408,6 +408,10 @@ def _entry_id(path: Path) -> list[int] | None:
     return [info.st_dev, info.st_ino]
 
 
+def _valid_entry_id(value) -> bool:
+    return isinstance(value, list) and len(value) == 2 and all(type(number) is int for number in value)
+
+
 def _exchange(first: Path, second: Path) -> None:
     """Atomically publish a prepared sibling even when both names hold nonempty directories."""
     rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
@@ -443,6 +447,46 @@ def _settle_entry(live: Path, peer: Path, temporary: Path, wanted: list[int] | N
         temporary.rename(peer)
 
 
+def _marker_fields(fact: dict) -> dict:
+    return {'commit': fact['commit'], 'instance': fact['instance']}
+
+
+def _write_marker(folder: Path, fact: dict) -> None:
+    durable.replace_file(folder / copy_state.MARKER, json.dumps(_marker_fields(fact)) + '\n')
+
+
+def _operation_staging(ship: Ship, pending: dict) -> Path:
+    return ship.runtime / 'upgrade' / pending['token']
+
+
+def _settle_legacy_marker(ship: Ship, pending: dict, *, restore: bool = False) -> None:
+    marker = pending['legacy_marker']
+    staging = _operation_staging(ship, pending)
+    previous = ship.runtime / 'venv.prev'
+    if (copy_state.root_id(staging) != marker['stage']
+            or copy_state.root_id(previous) != pending['old_previous_identity']):
+        raise ShipError('copy marker directory identity mismatch; recovery remains pending')
+    prepared, prior = marker['prepared'], marker['prior']
+    wanted, displaced = (prior, prepared) if restore else (prepared, prior)
+    _settle_entry(previous / copy_state.MARKER, staging / copy_state.MARKER,
+                  staging / '.marker.swap', wanted, displaced)
+
+
+def _prepare_legacy_marker(ship: Ship, data: dict) -> None:
+    pending = data['pending']
+    staging = _operation_staging(ship, pending)
+    staging.mkdir(mode=0o700, parents=True)
+    fact = pending['target']
+    fact['instance'] = uuid4().hex
+    _write_marker(staging, fact)
+    previous = ship.runtime / 'venv.prev' / copy_state.MARKER
+    pending['legacy_marker'] = dict(stage=copy_state.root_id(staging),
+                                    prepared=_entry_id(staging / copy_state.MARKER),
+                                    prior=_entry_id(previous), publication_restored=False)
+    _save(ship.runtime, data)
+    _settle_legacy_marker(ship, pending)
+
+
 def _settle_publication(ship: Ship, pending: dict, *, restore: bool = False) -> None:
     live = ship.runtime / 'venv'
     back = pending['kind'] == 'back'
@@ -454,9 +498,7 @@ def _settle_publication(ship: Ship, pending: dict, *, restore: bool = False) -> 
     if not isinstance(entries, dict) or any(
             not name or name in ('.', '..') or '/' in name or '\x00' in name or name.startswith('.qd-install-')
             or not isinstance(pair, list) or len(pair) != 2
-            or any(identity is not None and (
-                not isinstance(identity, list) or len(identity) != 2
-                or any(type(number) is not int for number in identity)) for identity in pair)
+            or any(identity is not None and not _valid_entry_id(identity) for identity in pair)
             for name, pair in entries.items()):
         raise ShipError('unknown copy publication journal; recovery remains pending')
     order = list(enumerate(entries.items()))
@@ -476,11 +518,16 @@ def _publish(ship: Ship, data: dict, peer: Path) -> None:
         _phase(ship, data, 'swapping', mutable=True, backup_ready=None, publication=None)
         _rename(ship, data, BACKUP, 'venv')
         return
+    if pending['kind'] == 'back' and 'instance' not in pending['target']:
+        _prepare_legacy_marker(ship, data)
     # Keep the live root inode: running seats may already have it mounted. All
     # executable names (including their interpreter aliases) travel in one bin.
     names = sorted({path.name for root in (live, peer) for path in root.iterdir()},
                    key=lambda name: (name == 'bin', name))
     entries = {name: [_entry_id(live / name), _entry_id(peer / name)] for name in names}
+    if marker := pending.get('legacy_marker'):
+        if entries.get(copy_state.MARKER, [None, None])[1] != marker['prepared']:
+            raise ShipError('prepared copy marker identity changed; recovery remains pending')
     if pending['kind'] == 'sync':
         pending['backup_identity'] = copy_state.root_id(peer)
     _phase(ship, data, 'swapping', mutable=True, backup_ready=None, publication=entries)
@@ -526,7 +573,10 @@ def _cleanup(ship: Ship, data: dict) -> None:
             raise ShipError('copy backup is missing or changed; cleanup remains pending')
         _remove(ship.runtime / 'venv.prev')
         _rename(ship, data, BACKUP, 'venv.prev')
-    staging = ship.runtime / 'upgrade' / pending['token']
+    staging = _operation_staging(ship, pending)
+    if (marker := pending.get('legacy_marker')) and os.path.lexists(staging):
+        if copy_state.root_id(staging) != marker['stage']:
+            raise ShipError('copy marker staging identity changed; cleanup remains pending')
     _remove(staging)
     if (ship.runtime / 'upgrade').is_dir() and not any((ship.runtime / 'upgrade').iterdir()):
         (ship.runtime / 'upgrade').rmdir()
@@ -576,6 +626,14 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
             or (pending.get('backup_ready') is not None if 'publication' in pending
                 else type(pending.get('backup_ready')) is not bool)):
         raise ShipError('unknown copy journal; recovery cannot infer directory roles; inspect qd doctor')
+    marker = pending.get('legacy_marker')
+    if 'legacy_marker' in pending and (
+            pending['kind'] != 'back' or not copy_state.valid_fact(pending.get('old_previous'))
+            or 'instance' in pending['old_previous'] or not isinstance(marker, dict)
+            or type(marker.get('publication_restored')) is not bool
+            or not _valid_entry_id(marker.get('stage')) or not _valid_entry_id(marker.get('prepared'))
+            or 'prior' not in marker or marker['prior'] is not None and not _valid_entry_id(marker['prior'])):
+        raise ShipError('unknown copy marker journal; recovery remains pending')
     if pending.get('activated'):
         _cleanup(ship, data)
         return ['completed the activated copy cleanup']
@@ -593,10 +651,17 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
         if not pending['restored']:
             if pending['old_live_identity'] is None:
                 _remove(ship.runtime / 'venv')  # a failed first install has no earlier live paths
-            else:
+            elif marker is None or not marker['publication_restored']:
                 _settle_publication(ship, pending, restore=True)
+                if marker is not None:
+                    # Once the marker is undone, the publication's recorded inode pair no longer applies.
+                    marker['publication_restored'] = True
+                    _save(ship.runtime, data)
         data['current'] = pending['old_current']
-        data['previous_copy'] = None if pending['kind'] == 'back' else _kept_previous(ship, pending)
+        if pending['kind'] == 'back':
+            data['previous_copy'] = pending['old_previous'] if marker is not None else None
+        else:
+            data['previous_copy'] = _kept_previous(ship, pending)
     elif pending['kind'] == 'back' and mutable:
         # Undo progress is itself journaled. Completed inverse moves count durably.
         forward = [m for m in pending['moves'] if not m.get('undo')]
@@ -640,12 +705,14 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
         consumed = pending.get('backup_started') and backup == 'venv.prev'
         data['previous_copy'] = None if consumed else pending['old_previous']
         data['current'] = pending['old_current']
+    if marker is not None and not pending['restored']:
+        _settle_legacy_marker(ship, pending, restore=True)
     _phase(ship, data, 'restored', restored=True,
            restored_identity=copy_state.root_id(ship.runtime / 'venv'))
     if 'publication' in pending and pending['kind'] == 'sync':
         _remove(ship.runtime / BACKUP)
     proofs = _restart_old(ship, data, bootstrap=bootstrap)
-    if pending['kind'] == 'back' and mutable:
+    if pending['kind'] == 'back' and mutable and marker is None:
         # Keep the candidate until the original has been restored/restarted where possible.
         _phase(ship, data, 'discarding_failed_previous', discard_previous=True)
         _remove(ship.runtime / 'venv.prev')
@@ -739,13 +806,14 @@ def package_origin(live: Path, have_laws: bool) -> tuple[Path, str]:
 def _proof(ship: Ship, fact: dict) -> tuple[str, list[str]]:
     """Exactly the same live-path proof for sync and back; no ship handoff or source redirect."""
     live = ship.runtime / 'venv'
-    if 'instance' not in fact:
-        # The ordinary back proof can record an identity; a legacy no-op never does.
-        fact['instance'] = uuid4().hex
-        durable.replace_file(live / copy_state.MARKER,
-                             json.dumps(dict(commit=fact['commit'], instance=fact['instance'])) + '\n')
     have_laws = fact['have_laws']
     fact['proof_command'] = 'origin'
+    try:
+        marker = json.loads((live / copy_state.MARKER).read_text())
+    except (OSError, ValueError, RecursionError):
+        raise ShipError('published copy identity is missing or unreadable') from None
+    if marker != _marker_fields(fact):
+        raise ShipError('published copy identity does not match its prepared copy')
     package, fact['package_digest'] = package_origin(live, have_laws)
     environment = _proof_environment()
     fact['proof_command'] = '--version'
@@ -846,7 +914,8 @@ def stage_disposable_copy(origin: Ship, disposable: Ship) -> Path:
               '--no-build-isolation', str(staging)], 'installing disposable ship commit',
              timeout=60, cwd=runtime, env=environment)
     fact = dict(commit=commit, ref=commit, at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
-                have_laws=selected.fact['have_laws'])
+                have_laws=selected.fact['have_laws'], instance=uuid4().hex)
+    _write_marker(live, fact)
     _proof(disposable, fact)
     if fact['package_digest'] != selected.fact['package_digest']:
         raise ShipError(f'disposable package does not match the recorded proof for {commit[:7]}')
@@ -1078,8 +1147,7 @@ def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
                     fact.update(have_laws=True, fallback=False)
                 else:
                     fact.update(have_laws=resources.fallback(staging, share), fallback=True)
-                durable.replace_file(backup / copy_state.MARKER,
-                                     json.dumps(dict(commit=commit, instance=fact['instance'])) + '\n')
+                _write_marker(backup, fact)
                 _publish(ship, data, backup)
             # A previous copy's last proof does not establish a command in this attempt.
             fact.pop('proof_command', None)

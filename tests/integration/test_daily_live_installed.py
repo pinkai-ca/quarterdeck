@@ -70,7 +70,9 @@ sandbox = true
     origin.runtime.mkdir()
     python = environment(origin.runtime / 'venv')
     install_package(python, source)
-    fact = dict(commit=installed_commit, ref='main', at='2026-11-21T00:00:00+00:00', have_laws=True)
+    fact = dict(commit=installed_commit, ref='main', at='2026-11-21T00:00:00+00:00', have_laws=True,
+                instance='1' * 32)
+    install._write_marker(origin.runtime / 'venv', fact)
     install._proof(origin, fact)
     install._save(origin.runtime, dict(format=copy_state.FORMAT, current=fact))
     before = fingerprint(origin.runtime)

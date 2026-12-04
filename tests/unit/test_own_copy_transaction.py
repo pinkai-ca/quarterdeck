@@ -1,7 +1,9 @@
 """Synthetic functional transactions; proof and process internals are separate gates."""
 
 import json
+from pathlib import Path
 import shutil
+from types import SimpleNamespace
 
 import pytest
 
@@ -181,6 +183,8 @@ def test_back_exchanges_contents_proves_live_and_needs_no_source(transaction, mo
 def test_interrupted_publication_restores_both_roles_without_moving_live(transaction, monkeypatch, back, cut_at):
     tx = transaction
     tx.seed(previous=True)
+    if back:
+        tx.mark_previous()
     runtime = tx.ship.runtime
     live = runtime / 'venv'
     original = snapshot(live)
@@ -230,6 +234,7 @@ def test_second_back_returns_to_other_copy_without_rebuilding(transaction):
 def test_back_failed_proof_restores_original_and_discards_candidate(transaction, running):
     tx = transaction
     tx.seed(previous=True)
+    tx.mark_previous()
     before = snapshot(tx.ship.runtime / 'venv')
     tx.failure, tx.running = 'proof', running
     with pytest.raises(ShipError, match='recovery completed'):
@@ -243,6 +248,143 @@ def test_back_failed_proof_restores_original_and_discards_candidate(transaction,
     assert tx.named('start') == ([('start', 'original')] if running else [])
     assert tx.running is running
     assert tx.named('install') == tx.named('archive') == tx.named('git') == []
+
+
+REAL_PROOF = install._proof
+
+
+def copy_entries(root):
+    return {p.relative_to(root): (p.lstat().st_dev, p.lstat().st_ino) for p in (root, *root.rglob('*'))}
+
+
+@pytest.fixture
+def legacy_back(transaction, monkeypatch, prior_marker):
+    tx = transaction
+    tx.seed(previous=True)
+    live, previous = (tx.ship.runtime / role for role in ('venv', 'venv.prev'))
+    (live / copy_state.MARKER).write_text('generated original live marker')
+    if prior_marker:
+        (previous / copy_state.MARKER).write_text('generated prior marker')
+    original = [(copy_entries(root), snapshot(root)) for root in (live, previous)]
+    before = tx.read()
+    proved = []
+
+    def package_origin(folder, have_laws):
+        assert folder == live and have_laws
+        pending = tx.read()['pending']
+        journal = pending['legacy_marker']
+        marker = live / copy_state.MARKER
+        info = marker.lstat()
+        assert journal['prepared'] == [info.st_dev, info.st_ino]
+        assert pending['publication'][copy_state.MARKER][1] == journal['prepared']
+        assert json.loads(marker.read_text()) == dict(commit=OLDER, instance=pending['target']['instance'])
+        proved.append(journal['prepared'])
+        return live / 'lib/quarterdeck', 'a' * 64
+
+    monkeypatch.setattr(install, '_proof', REAL_PROOF)
+    monkeypatch.setattr(install, 'package_origin', package_origin)
+    monkeypatch.setattr(install, '_run', lambda *args, **kwargs: SimpleNamespace(stdout='generated version'))
+
+    def restored():
+        assert [(copy_entries(root), snapshot(root)) for root in (live, previous)] == original
+        data = tx.read()
+        assert data['current'] == before['current']
+        assert data['previous_copy'] == before['previous_copy']
+        assert data['pending'] is None
+        assert not (tx.ship.runtime / 'upgrade').exists()
+
+    return SimpleNamespace(tx=tx, restored=restored, proved=proved)
+
+
+@pytest.mark.parametrize('prior_marker', [False, True])
+@pytest.mark.parametrize('failure', ['version proof', 'activation'])
+def test_legacy_back_restores_both_original_copies_on_failure(legacy_back, monkeypatch, failure, prior_marker):
+    tx = legacy_back.tx
+    if failure == 'version proof':
+        def fail_proof(argv, *args, **kwargs):
+            assert argv[1] == '--version'
+            assert legacy_back.proved
+            raise ShipError('generated proof failure')
+        monkeypatch.setattr(install, '_run', fail_proof)
+    else:
+        tx.running = True
+
+        def fail_target(ship, **kwargs):
+            if (ship.runtime / 'venv/content.txt').read_text() == 'previous':
+                assert legacy_back.proved
+                raise ShipError('generated activation failure')
+            return tx.start(ship, **kwargs)
+        monkeypatch.setattr(install.servicectl, 'start', fail_target)
+
+    with pytest.raises(ShipError, match='recovery completed'):
+        install.upgrade(tx.ship, back=True)
+    assert tx.read()['last_failure']['phase'] == ('proving' if failure == 'version proof' else 'target_ready')
+    legacy_back.restored()
+
+
+@pytest.mark.parametrize('prior_marker', [False, True])
+@pytest.mark.parametrize('cut', ['during marker restore', 'after marker restore'])
+def test_legacy_back_recovery_retries_after_a_marker_restore_cut(legacy_back, monkeypatch, cut, prior_marker):
+    tx = legacy_back.tx
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(install, '_activate', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            install.upgrade(tx.ship, back=True)
+    assert legacy_back.proved
+    settle = install._settle_legacy_marker
+    rename = Path.rename
+
+    def cut_after(ship, pending, *, restore):
+        assert restore and tx.read()['pending']['legacy_marker']['publication_restored']
+        settle(ship, pending, restore=restore)
+        raise KeyboardInterrupt
+
+    def cut_during(source, destination):
+        result = rename(source, destination)
+        if destination.name == '.marker.swap':
+            assert tx.read()['pending']['legacy_marker']['publication_restored']
+            raise KeyboardInterrupt
+        return result
+
+    with monkeypatch.context() as patch:
+        if cut == 'during marker restore':
+            patch.setattr(Path, 'rename', cut_during)
+        else:
+            patch.setattr(install, '_settle_legacy_marker', cut_after)
+        with pytest.raises(KeyboardInterrupt):
+            install.recover(tx.ship)
+
+    assert install.recover(tx.ship) == ['interrupted copy operation undone; earlier copy restored']
+    legacy_back.restored()
+    assert install.recover(tx.ship) == []
+
+
+@pytest.mark.parametrize('prior_marker', [False, True])
+def test_legacy_back_can_undo_partial_marker_preparation(legacy_back, monkeypatch, prior_marker):
+    tx = legacy_back.tx
+    rename = Path.rename
+
+    def cut(source, destination):
+        result = rename(source, destination)
+        if destination.name == '.marker.swap':
+            pending = tx.read()['pending']
+            assert 'publication' not in pending
+            info = destination.lstat()
+            assert pending['legacy_marker']['prepared'] == [info.st_dev, info.st_ino]
+            raise KeyboardInterrupt
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'rename', cut)
+        with pytest.raises(KeyboardInterrupt):
+            install.upgrade(tx.ship, back=True)
+    assert not legacy_back.proved
+    assert install.recover(tx.ship) == ['interrupted copy operation undone; earlier copy restored']
+    legacy_back.restored()
 
 
 def test_legacy_without_backup_refuses_back_and_keeps_record(transaction):

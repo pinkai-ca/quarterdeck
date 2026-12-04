@@ -134,6 +134,14 @@ class Transaction:
             inert_copy(self.ship.runtime / 'venv.prev', 'previous')
         state(self.ship, fact(), fact(OLDER) if previous else None, legacy=legacy)
 
+    def mark_previous(self):
+        data = self.read()
+        previous = data['previous_copy']
+        previous.update(instance='1' * 32, package_digest='a' * 64)
+        marker = self.ship.runtime / 'venv.prev' / copy_state.MARKER
+        marker.write_text(json.dumps(dict(commit=previous['commit'], instance=previous['instance'])) + '\n')
+        state(self.ship, data['current'], previous)
+
     def git(self, repo, *args):
         self.calls.append(('git', *args))
         if args[0] == 'rev-parse':
