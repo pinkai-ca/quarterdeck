@@ -41,6 +41,7 @@ MISSING_RUNTIME_SUPPORT = (
     'accounting and attribution interpretation',
 )
 WRAPPED_UNCONFIRMED = 'wrapped-paste: exact submission unconfirmed'
+CANDIDATE_COMPOSER_UNPROVED = 'candidate composer unproved'  # no frame the evidence reads as ready, within the wait
 PRIVATE_PATH_TOO_LONG = 'private tmux path too long'
 PRIVATE_RENEWAL_HELD = 'private renewal held'
 RECORD_SHAPES = 'record-shapes.json'
@@ -60,7 +61,7 @@ SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'unreserved launch opening', 'exact submission unconfirmed', 'baseline submit transport unconfirmed',
               'working tool unconfirmed',
               'baseline record unavailable', 'baseline record ambiguous', 'baseline record changed',
-              'baseline composer unproved', 'qualification launch changed',
+              'baseline composer unproved', CANDIDATE_COMPOSER_UNPROVED, 'qualification launch changed',
               'baseline prefix unavailable', 'baseline evidence unproved', 'resumed record unavailable',
               'resumed record identity changed', 'baseline prefix changed', 'private cleanup unconfirmed',
               'operator executable unavailable',

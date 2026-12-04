@@ -38,6 +38,51 @@ GEOMETRY = (120, 50)
 WRAPPED_CASES = {'wrapped-paste', 'root-turn', 'bash-timed'}
 
 
+class _Failed(Exception):
+    def __init__(self, predicate):
+        super().__init__(predicate)
+        self.predicate = predicate
+
+
+class _Plain:
+    """The ordinary reading: each named check is only its truth, so matches() is unchanged."""
+
+    @staticmethod
+    def need(_name, ok):
+        return ok
+
+    @staticmethod
+    def saw(_rows):
+        pass
+
+    @staticmethod
+    def rows(_rows):
+        pass
+
+
+PLAIN = _Plain()
+
+
+class Judge:
+    """An explaining reading: the first named check that fails ends it with that name, and every row a check read
+    is kept by its index in the record (the very row objects, found by identity)."""
+
+    def __init__(self):
+        self.index = {}
+        self.read = set()
+
+    def rows(self, rows):
+        self.index = {id(row): n for n, row in enumerate(rows)}
+
+    def need(self, name, ok):
+        if not ok:
+            raise _Failed(name)
+        return ok
+
+    def saw(self, rows):
+        self.read.update(n for row in rows if (n := self.index.get(id(row))) is not None)
+
+
 def _unique(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -232,11 +277,13 @@ def wrapped_chain(rows, data, launch):
     return chain
 
 
-def _ended(chain):
-    if len(chain) < 3 or chain[-1].get('type') != 'system' or chain[-1].get('subtype') != 'turn_duration':
+def _ended(chain, judge=PLAIN):
+    judge.saw(chain)
+    if not judge.need('turn duration', len(chain) >= 3 and chain[-1].get('type') == 'system'
+                      and chain[-1].get('subtype') == 'turn_duration'):
         return False
     duration = chain[-1].get('durationMs')
-    if type(duration) is not int or duration < 0:
+    if not judge.need('turn duration', type(duration) is int and duration >= 0):
         return False
     for row in chain[1:-1]:
         if row.get('type') != 'assistant':
@@ -248,7 +295,7 @@ def _ended(chain):
                 and all(type(usage.get(name)) is int and usage[name] >= 0 for name in ('input_tokens', 'output_tokens'))
                 and usage_tokens(usage).written > 0 and row.get('isApiErrorMessage') is not True):
             return True
-    return False
+    return judge.need('priced answer', False)
 
 
 def _mixed(data, launch, rows):
@@ -275,10 +322,11 @@ def _queued(rows, data, launch):
             and (stamp := when(row.get('timestamp'))) is not None and stamp.tzinfo is not None and stamp >= at]
 
 
-def _settled_queue(rows, data, launch):
+def _settled_queue(rows, data, launch, judge=PLAIN):
     queue = _queued(rows, data, launch)
+    judge.saw(row for _, row in queue)
     enqueue = [(n, row) for n, row in queue if row.get('operation') == 'enqueue' and row.get('content') == QUEUE]
-    if len(enqueue) != 1:
+    if not judge.need('one literal enqueue', len(enqueue) == 1):
         return False
     start, put = enqueue[0]
     for n, row in queue:
@@ -291,14 +339,17 @@ def _settled_queue(rows, data, launch):
         if ((exact_remove or single)
                 and any(_fresh(item, launch, data['session']) and prompt_text(item) == QUEUE for item in rows[n + 1:])):
             chain = _chain(rows[n + 1:], launch, data['session'], QUEUE)
-            return _ended(chain) and when(put['timestamp']) <= when(row['timestamp'])
-    return False
+            return (_ended(chain, judge)
+                    and judge.need('removal after enqueue', when(put['timestamp']) <= when(row['timestamp'])))
+    return judge.need('joined removal and queued turn', False)
 
 
-def _compact(rows, data, launch, *, reactive):
+def _compact(rows, data, launch, *, reactive, judge=PLAIN):
     previous = set()
     boundary = None
     for row in rows:
+        if row.get('subtype') == 'compact_boundary' or row.get('isCompactSummary') is True:
+            judge.saw((row,))  # every boundary and summary is read, fresh or not
         if not _fresh(row, launch, data['session']):
             continue
         meta = row.get('compactMetadata')
@@ -315,7 +366,7 @@ def _compact(rows, data, launch, *, reactive):
             return True
         if isinstance(row.get('uuid'), str):
             previous.add(row['uuid'])
-    return False
+    return judge.need('compact summary' if boundary is not None else 'compact boundary', False)
 
 
 
@@ -334,55 +385,95 @@ def _tool_pairs(chain, name):
     return pairs
 
 
-def _timed_shell(chain):
+def _timed_shell(chain, judge=PLAIN):
+    judge.saw(chain)
     shells = [(row, call, result) for row, call, result in _tool_pairs(chain, 'Bash')
               if call.get('input', {}).get('command') == FOREGROUND
               and call['input'].get('run_in_background', False) is False]
-    return len(shells) == 1 and when(shells[0][0]['timestamp']) < when(shells[0][2]['timestamp'])
+    return (judge.need('one foreground bash pair', len(shells) == 1)
+            and judge.need('timed bash', when(shells[0][0]['timestamp']) < when(shells[0][2]['timestamp'])))
 
 
-def _stopped_task(chain):
+def _stopped_task(chain, judge=PLAIN):
+    judge.saw(chain)
     shells = [(call, result) for _, call, result in _tool_pairs(chain, 'Bash')
               if call.get('input', {}).get('command') == BACKGROUND and call['input'].get('run_in_background') is True]
     stops = _tool_pairs(chain, 'TaskStop')
-    if len(shells) != 1 or len(stops) != 1:
+    if not judge.need('one background bash and stop', len(shells) == 1 and len(stops) == 1):
         return False
     _, started = shells[0]
     at, call, result = stops[0]
     task = started.get('toolUseResult', {}).get('backgroundTaskId')
     mirror = result.get('toolUseResult', {})
-    return (native_task_id(task) and call.get('input', {}).get('task_id') == task == mirror.get('task_id')
-            and mirror.get('task_type') == 'local_bash' and mirror.get('command') == BACKGROUND
-            and mirror.get('message') == f'Successfully stopped task: {task} ({BACKGROUND})'
-            and when(started['timestamp']) <= when(at['timestamp']))
+    return judge.need('stopped task', bool(
+        native_task_id(task) and call.get('input', {}).get('task_id') == task == mirror.get('task_id')
+        and mirror.get('task_type') == 'local_bash' and mirror.get('command') == BACKGROUND
+        and mirror.get('message') == f'Successfully stopped task: {task} ({BACKGROUND})'
+        and when(started['timestamp']) <= when(at['timestamp'])))
 
 
-def _child(chain, data, launch, rows):
+def _child(chain, data, launch, rows, judge=PLAIN):
+    judge.saw(chain)
     agents = _tool_pairs(chain, 'Agent')
-    if len(agents) != 1 or _tool_pairs(chain, 'Task'):
+    if not judge.need('one agent pair', len(agents) == 1 and not _tool_pairs(chain, 'Task')):
         return False
     start, call, result = agents[0]
     mirror = result.get('toolUseResult', {})
     child = mirror.get('agentId')
     output = mirror.get('outputFile')
     child_record = data['child']
-    if (not native_task_id(child) or child_record.keys() != {'name', 'record'}
+    if not judge.need('agent launch', not (
+            not native_task_id(child) or child_record.keys() != {'name', 'record'}
             or child_record['name'] != f'agent-{child}.jsonl' or mirror.get('isAsync') is not True
             or mirror.get('status') != 'async_launched' or not isinstance(output, str) or not output
-            or call.get('input', {}).get('prompt') != 'Reply QD-CHILD without tools.'):
+            or call.get('input', {}).get('prompt') != 'Reply QD-CHILD without tools.')):
         return False
     members = decode_record(child_record['record'])
     endings = [when(row.get('timestamp')) for row in members if row.get('type') == 'assistant'
                and row.get('message', {}).get('stop_reason') == 'end_turn'
                and row.get('isSidechain') is True and row.get('agentId') == child
                and row.get('version') == launch['version']]
-    if (len(endings) != 1 or endings[0] is None or endings[0] < when(start['timestamp'])
-            or any(row.get('sessionId') != data['session'] or row.get('agentId') != child for row in members)):
+    if not judge.need('child end', not (
+            len(endings) != 1 or endings[0] is None or endings[0] < when(start['timestamp'])
+            or any(row.get('sessionId') != data['session'] or row.get('agentId') != child for row in members))):
         return False
-    return any(_fresh(row, launch, data['session'])
-               and (notice := linked_user_notice_shape(row)) is not None and notice.kind == 'finished'
-               and (notice.task, notice.output) == (child, output) and notice.call in (None, call['id'])
-               and when(row['timestamp']) >= max(endings[0], when(result['timestamp'])) for row in rows)
+    judge.saw(row for row in rows if row.get('type') == 'user' and linked_user_notice_shape(row) is not None)
+    return judge.need('finished notice', any(
+        _fresh(row, launch, data['session'])
+        and (notice := linked_user_notice_shape(row)) is not None and notice.kind == 'finished'
+        and (notice.task, notice.output) == (child, output) and notice.call in (None, call['id'])
+        and when(row['timestamp']) >= max(endings[0], when(result['timestamp'])) for row in rows))
+
+
+def bridge_triples(rows, session, launch, bridge=None):
+    """Each bridge-session row of SESSION with the two rows after it, by index: (index, whether it is the measured
+    native pointer, whether it names BRIDGE (its own, when BRIDGE is None), whether the next row is this launch's
+    status for it, and the link event the row after that carries, or None). Only a measured pointer can connect."""
+    found = []
+    previous = set()
+    for index, (pointer, status, snapshot) in enumerate(zip(rows, rows[1:], rows[2:])):
+        if isinstance(uid := pointer.get('uuid'), str) and uid:
+            previous.add(uid)
+        if pointer.get('type') != 'bridge-session' or pointer.get('sessionId') != session:
+            continue
+        measured = bridge_pointer(pointer)
+        own = pointer.get('bridgeSessionId')
+        named = bridge if bridge is not None else own
+        status_ok = bool(isinstance(named, str) and named
+                         and isinstance(url := status.get('url'), str) and url.rstrip('/').endswith('/' + named)
+                         and _fresh(status, launch, session) and bridge_status_shape(status, status.get('parentUuid'))
+                         and (status['parentUuid'] is None or status['parentUuid'] in previous))
+        event = (bridge_link_event(snapshot, snapshot=True) or None
+                 if status_ok and snapshot.get('sessionId') == session else None)
+        found.append((index, measured, own == named, status_ok, event))
+    return found
+
+
+def triple_positions(rows, session, launch, bridge=None, *, limit=8):
+    """The positions (1-based rows) of each bridge-session row's triple as read: a part that did not hold is None."""
+    return [dict(pointer=index + 1, measured_pointer=measured, same_bridge=same,
+                 status=index + 2 if status else None, event=index + 3 if event else None)
+            for index, measured, same, status, event in bridge_triples(rows, session, launch, bridge)[:limit]]
 
 
 def bridge_connection(rows, session, launch, remote):
@@ -391,41 +482,37 @@ def bridge_connection(rows, session, launch, remote):
             or type(remote['pid']) is not int or remote['pid'] != launch['pid']
             or not isinstance(remote['bridgeSessionId'], str) or not remote['bridgeSessionId']):
         return None
-    events = []
-    previous = set()
-    for pointer, status, snapshot in zip(rows, rows[1:], rows[2:]):
-        if isinstance(uid := pointer.get('uuid'), str) and uid:
-            previous.add(uid)
-        if (bridge_pointer(pointer) and pointer['sessionId'] == session
-                and pointer['bridgeSessionId'] == remote['bridgeSessionId']
-                and isinstance(url := status.get('url'), str) and url.rstrip('/').endswith('/' + remote['bridgeSessionId'])
-                and _fresh(status, launch, session) and bridge_status_shape(status, status.get('parentUuid'))
-                and (status['parentUuid'] is None or status['parentUuid'] in previous)
-                and snapshot.get('sessionId') == session and (event := bridge_link_event(snapshot, snapshot=True))):
-            events.append(event)
+    triples = bridge_triples(rows, session, launch, remote['bridgeSessionId'])
+    events = [event for _, measured, same, status, event in triples if measured and same and status and event]
     return events[0] if len(events) == 1 else None
 
 
-def _remote_resume(rows, data, launch, baseline):
+def _remote_resume(rows, data, launch, baseline, j=PLAIN):
     previous = data['baseline_remote']
     before = previous['launch']
-    if (previous.keys() != {'launch', 'remote'} or baseline is None or not _launch(before, baseline)
+    if not j.need('baseline launch', not (
+            previous.keys() != {'launch', 'remote'} or baseline is None or not _launch(before, baseline)
             or before['resume'] is not None or when(before['at']) >= when(launch['at'])
             or (before['pid'], before['start']) == (launch['pid'], launch['start'])
-            or launch['remote'] != before['remote'] or launch['resume'] != data['session']):
+            or launch['remote'] != before['remote'] or launch['resume'] != data['session'])):
         return False
+    j.saw(row for row in rows if row.get('type') == 'bridge-session' or row.get('subtype') == 'bridge_status')
     first = bridge_connection(rows, data['session'], before, previous['remote'])
     resumed = bridge_connection(rows, data['session'], launch, data['remote'])
-    return first is not None and resumed is not None and first != resumed
+    return (j.need('baseline connection', first is not None) and j.need('resumed connection', resumed is not None)
+            and j.need('distinct connections', first != resumed))
 
 
-def _remote_cleanup(rows, data, launch):
+def _remote_cleanup(rows, data, launch, j=PLAIN):
     session = data['session']
+    j.saw(row for row in rows if row.get('type') == 'bridge-session' or row.get('subtype') == 'bridge_status')
     event = bridge_connection(rows, session, launch, data['remote'])
-    return (launch['resume'] == session and event is not None
-            and data['closed'] == dict(pane=launch['pane'], pid=launch['pid'], start=launch['start'],
-                                       sessionId=session, bridgeSessionId=data['remote']['bridgeSessionId'], event=event,
-                                       seat_retired=True, server_removed=True))
+    return (j.need('resumed session', launch['resume'] == session)
+            and j.need('resumed connection', event is not None)
+            and j.need('teardown fields', data['closed'] == dict(
+                pane=launch['pane'], pid=launch['pid'], start=launch['start'], sessionId=session,
+                bridgeSessionId=data['remote']['bridgeSessionId'], event=event, seat_retired=True,
+                server_removed=True)))
 
 
 def _error_root(row, launch, session):
@@ -457,16 +544,18 @@ def _operator(reading):
             and isinstance(version, str) and forms.VERSION.fullmatch(version) is not None)
 
 
-def _matches(name, artifact, data, baseline):
+def _matches(name, artifact, data, baseline, j=PLAIN):
     if name == 'operator-program':
-        return data.keys() == {'operator'} and _operator(data['operator'])
+        return j.need('operator reading', data.keys() == {'operator'} and _operator(data['operator']))
     launch = data['launch']
-    if not _launch(launch, artifact):
+    if not j.need('launch identity', _launch(launch, artifact)):
         return False
     if name in ('baseline-pin', 'candidate-pin'):
-        return data.keys() == {'launch'} and (launch['resume'] is None) == (name == 'baseline-pin')
+        return j.need('pin fields', data.keys() == {'launch'}
+                      and (launch['resume'] is None) == (name == 'baseline-pin'))
     if name == 'baseline-ready':
-        return data.keys() == {'launch', 'frame'} and launch['resume'] is None and _ready(launch, data['frame'])
+        return (j.need('evidence fields', data.keys() == {'launch', 'frame'} and launch['resume'] is None)
+                and j.need('ready screen', _ready(launch, data['frame'])))
     expected = {'launch', 'session', 'record'}
     if name in ('candidate-ready', 'working-queue'):
         expected.add('frame')
@@ -480,42 +569,58 @@ def _matches(name, artifact, data, baseline):
         expected.update(('remote', 'closed'))
     elif name in WRAPPED_CASES or name == 'baseline-turn':
         expected.add('submission')
-    if data.keys() != expected:
+    if not j.need('evidence fields', data.keys() == expected):
         return False
-    rows = _joined(data, launch)
+    try:
+        rows = _joined(data, launch)
+    except ValueError:
+        if j is PLAIN:
+            raise
+        return j.need('record identity', False)
+    j.rows(rows)
     if name == 'candidate-ready':
-        return launch['resume'] == data['session'] and _ready(launch, data['frame'])
+        return (j.need('resumed session', launch['resume'] == data['session'])
+                and j.need('ready screen', _ready(launch, data['frame'])))
     if name == 'mixed-resume':
-        return _mixed(data, launch, rows)
+        return j.need('mixed prefix', _mixed(data, launch, rows))
     if name == 'baseline-turn':
-        return baseline_joined(data) and _baseline_turn(data, launch, rows)
-    if name == 'wrapped-paste':
-        return bool(wrapped_chain(rows, data, launch))
-    if name == 'root-turn':
-        return _ended(wrapped_chain(rows, data, launch))
+        return (j.need('baseline join', baseline_joined(data))
+                and j.need('baseline turn', _baseline_turn(data, launch, rows)))
+    if name in WRAPPED_CASES:
+        chain = wrapped_chain(rows, data, launch)
+        j.saw(chain)
+        if not j.need('wrapped chain', bool(chain)):
+            return False
+        if name == 'wrapped-paste':
+            return True
+        return _ended(chain, j) if name == 'root-turn' else _timed_shell(chain, j)
     if name == 'working-queue':
         screen = _screen(launch, data['frame'])
-        return (screen is not None and screen.working is True and screen.queued > 0
-                and any(row.get('operation') == 'enqueue' and row.get('content') == QUEUE
-                        for _, row in _queued(rows, data, launch)))
+        queued = _queued(rows, data, launch)
+        j.saw(row for _, row in queued)
+        return (j.need('working screen', screen is not None and screen.working is True and screen.queued > 0)
+                and j.need('literal enqueue', any(row.get('operation') == 'enqueue' and row.get('content') == QUEUE
+                                                  for _, row in queued)))
     if name == 'queue-settlement':
-        return _settled_queue(rows, data, launch)
+        return _settled_queue(rows, data, launch, j)
     if name == 'remote-resume':
-        return _remote_resume(rows, data, launch, baseline)
+        return _remote_resume(rows, data, launch, baseline, j)
     if name == 'remote-cleanup':
-        return _remote_cleanup(rows, data, launch)
-    if name == 'bash-timed':
-        return _timed_shell(wrapped_chain(rows, data, launch))
+        return _remote_cleanup(rows, data, launch, j)
     if name in ('background-stop', 'child'):
         chain = _chain(rows, launch, data['session'], TASK)
-        return _stopped_task(chain) if name == 'background-stop' else _child(chain, data, launch, rows)
+        j.saw(chain)
+        if not j.need('task chain', bool(chain)):
+            return False
+        return _stopped_task(chain, j) if name == 'background-stop' else _child(chain, data, launch, rows, j)
     if name in ('manual-compact', 'reactive-compact'):
-        return _compact(rows, data, launch, reactive=name == 'reactive-compact')
+        return _compact(rows, data, launch, reactive=name == 'reactive-compact', judge=j)
     if name in ('terminal-overload', 'usage-refusal'):
         for index, row in enumerate(rows):
             if (index == 0 or row.get('type') != 'assistant' or not _fresh(row, launch, data['session'])
                     or not terminal_api_error_shape(row, row.get('message', {}))):
                 continue
+            j.saw((row, rows[index - 1]))
             if name == 'usage-refusal':
                 if _usage_limit_refusal(row, _usage_refusal_chain(rows, index, launch, data['session'])):
                     return True
@@ -525,7 +630,9 @@ def _matches(name, artifact, data, baseline):
                     and row['apiErrorStatus'] == 529 and row.get('error') == 'server_error' and row.get('apiError') is None
                     and not any(item.get('subtype') == 'turn_duration' for item in rows[index + 1:])):
                 return True
-    return False  # Cases requiring a distinct, authenticated witness have no native shortcut here.
+        return j.need('error row', False)
+    # Cases requiring a distinct, authenticated witness have no native shortcut here.
+    return j.need('no native form', False)
 
 
 def matches(case, artifact, raw, *, baseline=None):
@@ -536,3 +643,20 @@ def matches(case, artifact, raw, *, baseline=None):
                 and bool(_matches(case.name, artifact, data, baseline)))
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         return False
+
+
+def explain(case, artifact, raw, *, baseline=None):
+    """Why this evidence does not match its case: (the first failing check by its fixed name, or None where it
+    matches, and the indexes of the record rows the checks read, in order). It reads as matches() does."""
+    judge = Judge()
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique)
+        judge.need('canonical evidence', isinstance(data, dict) and forms.canonical(data) == raw)
+        if case.name == 'mixed-resume':
+            judge.need('baseline version', baseline is not None and data['prefix']['version'] == baseline.version)
+        judge.need('native form', bool(_matches(case.name, artifact, data, baseline, judge)))
+        return None, sorted(judge.read)
+    except _Failed as failed:
+        return failed.predicate, sorted(judge.read)
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return 'evidence shape', sorted(judge.read)

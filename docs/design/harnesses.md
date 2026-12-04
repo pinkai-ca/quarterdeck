@@ -273,7 +273,26 @@ absent file, an unreadable inventory and a home the poll has yet to observe.
 The full poll count and whether a file was ever seen are retained. Format 2
 remains earlier evidence without these fields.
 
-Both formats distinguish an accepted prefix from an unconfirmed baseline
+Format 4 adds why each case failed. Every case whose capture was attempted
+and did not match keeps its first failing check by a fixed name (such as
+`turn duration`, `literal enqueue`, `compact boundary` or `ready screen`),
+how often it was tried, the 1-based rows its checks read (the first and last
+twelve), and the shapes of up to six of them. Every screen frame judged for
+readiness or the working queue is kept by its context as fields alone:
+ready, box empty or shown, working, queued count, starting, the
+interruption's name, whether an unknown question showed, and the geometry.
+The context keeps its first frame and its last three. The remote observation
+keeps its branch for the baseline, the candidate's resume and its cleanup:
+connected, disconnected, record unreadable, prefix changed, native pointer
+unreadable or mismatched, no proved connection, or bridge rows without a
+native pointer. It also keeps each bridge-session row's position, whether it
+is the measured pointer, and whether its status and link-event rows held.
+The type allowlist includes every row kind the Claude reader itself knows.
+The seat waits for the evidence's own readiness on a frame captured at each
+poll. A candidate that never shows one holds as `candidate composer
+unproved`.
+
+Each format distinguishes an accepted prefix from an unconfirmed baseline
 reading. They show available readings in file order from the saved prefix,
 the resume comparison and just before cleanup. They mark the saved byte range,
 equal and changed rows by position, trailing rows and omitted rows. The shape

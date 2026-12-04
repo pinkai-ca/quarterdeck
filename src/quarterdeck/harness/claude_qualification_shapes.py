@@ -3,6 +3,7 @@
 import json
 
 from . import claude_qualification_evidence as evidence
+from .claude import DATA_FLOW_ROWS, HISTORY_SUPPRESSION, INPUT_IGNORED, _Reader
 from .base import when
 
 ROW_LIMIT = 24
@@ -33,13 +34,16 @@ FIELDS = {
     ('compactMetadata',): frozenset('trigger preTokens userContext'.split()),
 }
 
+# The row kinds the reader itself knows (claude.py's own list: its row kinds, the data-flow rows, the bookkeeping it
+# ignores for input and its history note), named as they are; a kind it does not know stays unnamed.
+_READER_KINDS = frozenset((*DATA_FLOW_ROWS, *_Reader.kinds, *INPUT_IGNORED, HISTORY_SUPPRESSION))
 ENUMS = {
     ((), 'type'): frozenset("""
         user assistant system attachment queue-operation progress summary bridge-session
         data-flow-records data-flow-incomplete derived-from last-prompt cost-state mode custom-title ai-title
         agent-name permission-mode session-owner atis-latch file-history-snapshot file-history-delta
         tools-used api-request api-request-shape api-request-blob
-    """.split()),
+    """.split()) | _READER_KINDS,
     ((), 'subtype'): frozenset('turn_duration compact_boundary bridge_status local_command api_error'.split()),
     ((), 'operation'): frozenset('enqueue dequeue remove popAll delivered_to_agent'.split()),
     ((), 'promptSource'): frozenset({'typed'}),
@@ -190,8 +194,20 @@ def input_attempt():
             'home_file': 'unseen', 'file_seen': False, 'poll_count': 0, 'polls': [], 'hold': None}
 
 
+def failure(item, *, aliases):
+    """One failing case as the trace keeps it: its first failing check by name, how often it was tried, the 1-based
+    rows its checks read (the first and last ROW_LIMIT // 2 of them) and the shapes of the few kept, never values."""
+    read = item['read']
+    shown = read if len(read) <= ROW_LIMIT else read[:ROW_LIMIT // 2] + read[-(ROW_LIMIT // 2):]
+    return {'predicate': item['predicate'], 'attempts': item['attempts'], 'read_count': len(read),
+            'read_rows': [index + 1 for index in shown],
+            'rows': [{'row': index + 1, 'shape': _object(row, (), aliases)}
+                     for index, row in sorted(item['rows'].items())]}
+
+
 def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False, ready=False,
-                resume=None, resume_checked=False, cleanup=None, attempt=None):
+                resume=None, resume_checked=False, cleanup=None, attempt=None, failures=None, frames=None,
+                remote=None):
     base_lines, baseline_lines, resume_lines, cleanup_lines = map(_lines, (prefix, baseline, resume, cleanup))
     zero = _input_time(baseline_launch, prefix, base_lines) or _input_time(baseline_launch, baseline, baseline_lines)
     aliases = {}
@@ -202,7 +218,9 @@ def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False,
     resumed = _view(resume, resume_lines, **common) if resume_checked else {'status': 'not compared'}
     final = {'status': 'same as resume'} if cleanup is not None and cleanup == resume else _view(
         cleanup, cleanup_lines, **common)
-    return {'format': 3, 'baseline_input_attempt': attempt if attempt is not None else input_attempt(),
+    return {'format': 4, 'baseline_input_attempt': attempt if attempt is not None else input_attempt(),
             'baseline_input_time': 'observed' if zero else 'unavailable',
             'baseline_turn_proved': turn, 'baseline_ready_proved': ready,
-            'saved_prefix': saved, 'resume_comparison': resumed, 'before_cleanup': final}
+            'saved_prefix': saved, 'resume_comparison': resumed, 'before_cleanup': final,
+            'failures': {name: failure(item, aliases=aliases) for name, item in sorted((failures or {}).items())},
+            'frames': dict(sorted((frames or {}).items())), 'remote': dict(sorted((remote or {}).items()))}

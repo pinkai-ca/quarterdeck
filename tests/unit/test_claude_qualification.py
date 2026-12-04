@@ -910,6 +910,7 @@ REMOTE_CASES = {
     'remote-candidate-contradictory': qualification.REMOTE_CONTRADICTORY,
 }
 RESUME_HOLDS = {
+    'candidate-wrong-geometry': 'candidate composer unproved',
     'unavailable-resume': 'resumed record unavailable',
     'resume-replaced': 'resumed record identity changed',
     'resume-session': 'resumed record identity changed',
@@ -1119,7 +1120,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
         def pane(self):
             bound = self.launched()
-            width = 119 if missing == 'wrong-geometry' else 120
+            narrow = missing == 'wrong-geometry' or missing == 'candidate-wrong-geometry' and self.resumed
+            width = 119 if narrow else 120
             return SimpleNamespace(id=bound.pane, pid=bound.pid, width=width, height=50, dead=False, in_mode=False)
 
         def join(self, **kwargs):
@@ -1556,9 +1558,31 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             assert value.encode() not in raw
         assert stat.S_IMODE(shape_path.stat().st_mode) == 0o400
         shapes = json.loads(raw)
-        assert shapes['format'] == 3
+        assert shapes['format'] == 4
         resumed = shapes['resume_comparison']
         saved = shapes['saved_prefix']
+        assert all('text' not in reading for kept in shapes['frames'].values()
+                   for reading in (kept['first'], *kept['last'])), 'a judged frame is kept as fields alone'
+        if missing == 'candidate-wrong-geometry':
+            # The looser test of old accepted this frame; the evidence's own keeps the wait polling, then fails by name.
+            kept = shapes['frames']['candidate ready']
+            assert kept['count'] > 1 and not kept['first']['ready'] and not any(item['ready'] for item in kept['last'])
+            assert kept['first']['width'] == 119 and kept['first']['box_empty'] and kept['first']['working'] is False
+            assert shapes['frames']['baseline ready']['last'][-1]['ready']
+        if missing == 'manual-compact':
+            assert shapes['failures']['manual-compact']['predicate'] == 'compact boundary'
+        if missing in REMOTE_CASES:
+            branches = {'remote-baseline-absent': ('baseline', 'disconnected'),
+                        'remote-candidate-absent': ('candidate resume', 'disconnected'),
+                        'remote-candidate-unreadable': ('candidate resume', 'native pointer unreadable'),
+                        'remote-candidate-contradictory': ('candidate resume', 'native pointer mismatched')}
+            stage, branch = branches[missing]
+            assert shapes['remote'][stage]['branch'] == branch
+            if missing != 'remote-baseline-absent':
+                connected = shapes['remote']['baseline']
+                assert connected['branch'] == 'connected' and connected['triples']
+                assert all(part['measured_pointer'] and part['status'] and part['event']
+                           for part in connected['triples'])
         if missing in START_HOLDS:
             assert saved['status'] == 'unavailable'
             assert shapes['baseline_input_time'] == 'unavailable'
@@ -1777,3 +1801,106 @@ def test_only_a_record_case_is_accepted_past_max_capture(name):
         qualification.Attempt.observe(attempt, qualification.Capture(item, raw), SimpleNamespace(step=case.step))
         assert attempt.errors == {name: 'native evidence differs from the contract' if reaches
                                   else 'evidence bytes do not match the reported digest'}
+
+
+# -- a failing case names its first failing check and the rows its checks read (the failure trace) ------------------
+
+def broken(world, name, change):
+    """The case's matching evidence with one change made to its decoded record or its fields."""
+    case = forms.BY_NAME[name]
+    data = fields(world, case)
+    rows = [json.loads(line) for line in data['record'].splitlines()] if 'record' in data else None
+    change(data, rows)
+    if rows is not None:
+        data['record'] = jsonl(rows)
+    seen = launch(world, case.step in forms.BASELINE_STEPS)
+    return case, forms.Artifact(seen['version'], seen['sha256']), forms.canonical(data)
+
+
+def where(world, name, *uids):
+    rows = [json.loads(line) for line in fields(world, forms.BY_NAME[name])['record'].splitlines()]
+    return [index for index, row in enumerate(rows) if row.get('uuid') in uids]
+
+
+BASELINE = forms.Artifact('2.1.317', '0' * 64)
+
+
+@pytest.mark.parametrize('name', sorted(DIRECT - {'operator-program'}))
+def test_matching_evidence_explains_as_matching(world, name):
+    case = forms.BY_NAME[name]
+    seen = launch(world, case.step in forms.BASELINE_STEPS)
+    artifact = forms.Artifact(seen['version'], seen['sha256'])
+    raw = forms.canonical(fields(world, case))
+    baseline = forms.Artifact('2.1.317', world.pin.sha256)
+    assert native.matches(case, artifact, raw, baseline=baseline) == (native.explain(case, artifact, raw,
+                                                                                     baseline=baseline)[0] is None)
+
+
+def drop(*uids):
+    return lambda data, rows: rows.__setitem__(slice(None), [row for row in rows if row.get('uuid') not in uids])
+
+
+def unflag_summary(data, rows):
+    next(row for row in rows if row.get('uuid') == 'summary').pop('isCompactSummary')
+
+
+def other_enqueue(data, rows):
+    next(row for row in rows if row.get('operation') == 'enqueue')['content'] = 'Synthetic other input'
+
+
+def working_frame(data, rows):
+    data['frame'] = dict(data['frame'], text=WORKING)
+
+
+@pytest.mark.parametrize(('name', 'change', 'predicate', 'uids'), [
+    ('root-turn', drop('wrapped-end'), 'turn duration',
+     ('wrapped', 'foreground', 'foreground-result', 'wrapped-reply')),
+    ('manual-compact', unflag_summary, 'compact summary', ('compact',)),
+    ('working-queue', other_enqueue, 'literal enqueue', ()),
+    ('candidate-ready', working_frame, 'ready screen', ()),
+], ids=['turn-end', 'compact-summary', 'enqueue', 'ready-screen'])
+def test_a_failing_case_names_its_check_and_the_rows_it_read(world, name, change, predicate, uids):
+    case, artifact, raw = broken(world, name, change)
+    assert not native.matches(case, artifact, raw)
+    found, read = native.explain(case, artifact, raw)
+    assert found == predicate
+    if name == 'working-queue':
+        rows = [json.loads(line) for line in json.loads(raw)['record'].splitlines()]
+        assert read == [index for index, row in enumerate(rows) if row.get('type') == 'queue-operation']
+    else:
+        assert read == where(world, name, *uids)
+
+
+def test_a_wrong_baseline_version_is_named(world):
+    case = forms.BY_NAME['mixed-resume']
+    seen = launch(world, False)
+    raw = forms.canonical(fields(world, case))
+    assert native.explain(case, forms.Artifact(seen['version'], seen['sha256']), raw,
+                          baseline=forms.Artifact('2.1.316', world.pin.sha256))[0] == 'baseline version'
+
+
+def test_the_collector_keeps_a_failure_as_shapes_alone(world):
+    case, artifact, raw = broken(world, 'root-turn', drop('wrapped-end'))
+    data = json.loads(raw)
+    instance = SimpleNamespace(baseline=BASELINE, candidate=artifact, failures={})
+    assert collector.Collector.capture(instance, 'root-turn', data) is None
+    assert collector.Collector.capture(instance, 'root-turn', data) is None
+    kept = instance.failures['root-turn']
+    assert (kept['predicate'], kept['attempts'], kept['read']) == (
+        'turn duration', 2, where(world, 'root-turn', 'wrapped', 'foreground', 'foreground-result', 'wrapped-reply'))
+    trace = record_shapes.diagnostics(failures=instance.failures)
+    shown = trace['failures']['root-turn']
+    assert shown['read_rows'] == [index + 1 for index in kept['read']] and len(shown['rows']) == 4
+    assert shown['rows'][0]['shape']['keys']['type']['enum'] == 'user'
+    text = json.dumps(trace)
+    for value in ('Synthetic reply', native.FOREGROUND, 'QD-FOREGROUND', 'TAB-LED LINE', SESSION + '"'):
+        assert value not in text
+    good = fields(world, forms.BY_NAME['root-turn'])
+    assert collector.Collector.capture(instance, 'root-turn', good) is not None
+    assert 'root-turn' not in instance.failures, 'a case that matches later keeps no failure'
+
+
+def test_the_trace_names_the_kinds_the_reader_knows():
+    known = record_shapes.ENUMS[((), 'type')]
+    assert {'frame-link', 'artifact-comment-monitor', 'artifact-autoreact-ledger', 'history-suppression'} <= known
+    assert 'unknown-native-kind' not in known

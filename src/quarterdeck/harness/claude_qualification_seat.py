@@ -25,6 +25,7 @@ from . import claude_release as releases
 from .base import program_version
 from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, PRIVATE_PATH_TOO_LONG,
                                    PRIVATE_RENEWAL_HELD, RECORD_SHAPES, REMOTE_CONTRADICTORY, REMOTE_DISCONNECTED,
+                                   CANDIDATE_COMPOSER_UNPROVED,
                                    REMOTE_TEARDOWN, REMOTE_UNREADABLE, SAFE_STOPS, Stop, WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, capture_bound, private_seat
 from .claude_qualification_hook import FOREGROUND
@@ -224,6 +225,45 @@ def open_collector(origin, candidate, executable):
                 collector.check_operator()
 
 
+FAILURE_SHAPES = 6  # the read rows whose shapes a failure keeps: its first three and its last three
+FRAME_KEPT = 3  # per reading context: its first frame and its last three
+
+
+def _failed(collector, name, predicate, read, *, fields):
+    """Keep why a case's last attempt failed: its first failing check by name and the rows its checks read, by
+    index, with those rows themselves for the trace's shapes (never their values: shapes.failure)."""
+    failures = getattr(collector, 'failures', None)
+    if failures is None:
+        return
+    read = list(read)
+    chosen = read if len(read) <= FAILURE_SHAPES else read[:FAILURE_SHAPES // 2] + read[-(FAILURE_SHAPES // 2):]
+    rows = {}
+    if chosen and isinstance(fields.get('record'), str):
+        try:
+            decoded = evidence.decode_record(fields['record'])
+            rows = {index: decoded[index] for index in chosen if index < len(decoded)}
+        except (ValueError, RecursionError):
+            rows = {}
+    previous = failures.get(name) or {}
+    failures[name] = dict(predicate=predicate, read=read, rows=rows, attempts=previous.get('attempts', 0) + 1)
+
+
+def _judged(collector, context, screen, frame, proved):
+    """Keep one judged frame's reading, as screen fields alone: never the screen's text."""
+    frames = getattr(collector, 'frames', None)
+    if frames is None or screen is None:
+        return
+    reading = dict(ready=bool(proved), box_empty=screen.box == '', box_shown=screen.box is not None,
+                   working=screen.working, queued=screen.queued, starting=screen.starting,
+                   interruption=screen.interruption.name if screen.interruption is not None else None,
+                   unknown=screen.unknown is not None, width=frame.get('width'), height=frame.get('height'))
+    kept = frames.setdefault(context, dict(count=0, first=None, last=[]))
+    kept['count'] += 1
+    if kept['first'] is None:
+        kept['first'] = reading
+    kept['last'] = [*kept['last'], reading][-FRAME_KEPT:]
+
+
 class Collector:
     def __init__(self, host, close, baseline, candidate, operator):
         self.host = host
@@ -238,6 +278,9 @@ class Collector:
         self.baseline_turn = self.baseline_ready = self.resume_checked = False
         self.wrapped_before = self.wrapped_seen = None
         self.operator_before = self.operator_after = None
+        self.failures = {}  # case name -> why its last attempt failed and the rows its checks read (shapes.failure)
+        self.frames = {}  # reading context -> every frame judged there, as screen fields alone (shapes.frame)
+        self.remote = {}  # 'baseline' or 'candidate' -> its last remote observation's branch and triple positions
 
     def wait(self, ticket, observe, *, deadline=None):
         next_guard = time.monotonic()
@@ -288,11 +331,15 @@ class Collector:
         if not same:
             raise Stop('qualification launch changed')
 
-    def ready(self):
+    def ready(self, context='idle before input'):
+        """A frame captured now that the evidence itself reads as ready (evidence._ready), with the door's reading
+        open: the one readiness the seat waits for and the evidence later judges."""
         found = self.inspect()
         if found is not None:
             screen, frame = found
-            if screen.box == '' and screen.working is False and self.door.reading(screen).open:
+            proved = evidence._ready(self.launch, frame) and self.door.reading(screen).open
+            _judged(self, context, screen, frame, proved)
+            if proved:
                 return frame
         return None
 
@@ -339,14 +386,21 @@ class Collector:
         return shapes.diagnostics(
             prefix=self.prefix, baseline=self.baseline_record, baseline_launch=self.baseline_launch,
             turn=self.baseline_turn, ready=self.baseline_ready, resume=self.resume_record,
-            resume_checked=self.resume_checked, cleanup=found[0] if found else None, attempt=self.baseline_attempt)
+            resume_checked=self.resume_checked, cleanup=found[0] if found else None, attempt=self.baseline_attempt,
+            failures=self.failures, frames=self.frames, remote=self.remote)
 
     def capture(self, name, fields):
         case = forms.BY_NAME[name]
         artifact = self.baseline if case.step in forms.BASELINE_STEPS else self.candidate
         raw = forms.canonical(fields)
-        if len(raw) > capture_bound(name) or not evidence.matches(case, artifact, raw, baseline=self.baseline):
+        if len(raw) > capture_bound(name):
+            _failed(self, name, 'evidence bound', (), fields=fields)
             return None
+        if not evidence.matches(case, artifact, raw, baseline=self.baseline):
+            predicate, read = evidence.explain(case, artifact, raw, baseline=self.baseline)
+            _failed(self, name, predicate, read, fields=fields)
+            return None
+        getattr(self, 'failures', {}).pop(name, None)
         return Capture(forms.Observation(name, artifact.version, artifact.sha256, forms.NATIVE, case.form,
                                          hashlib.sha256(raw).hexdigest()), raw)
 
@@ -467,7 +521,9 @@ class Collector:
     def ready_frame(self):
         found = self.inspect()
         if found is not None:
-            return self.capture('baseline-ready', {'launch': self.launch, 'frame': found[1]})
+            proof = self.capture('baseline-ready', {'launch': self.launch, 'frame': found[1]})
+            _judged(self, 'baseline ready', found[0], found[1], proof is not None)
+            return proof
         return None
 
     def baseline_snapshot(self):
@@ -697,11 +753,17 @@ class Collector:
             raise Stop('baseline evidence unproved')
         old_remote, _, old_reason = self.remote_observation(before)
         self.started(self.host.resume(), self.candidate, resumed=True)
-        if frame := self.wait(ticket, self.ready):
-            if proof := self.wait(ticket, lambda: self.record_capture('candidate-ready', frame=frame)):
-                yield proof
-        else:
-            raise Stop('launch failed')
+        # Readiness is the evidence's own, on a frame captured at each poll: a frame it would reject never ends the
+        # wait, and a wait that never sees one fails by name.
+        if not self.wait(ticket, lambda: self.ready('candidate ready')):
+            raise Stop(CANDIDATE_COMPOSER_UNPROVED)
+
+        def candidate_ready():
+            frame = self.ready('candidate ready')
+            return self.record_capture('candidate-ready', frame=frame) if frame else None
+
+        if proof := self.wait(ticket, candidate_ready):
+            yield proof
         self.resume_checked = True
         current = self.record()
         self.resume_record = current[0] if current is not None else None
@@ -734,39 +796,55 @@ class Collector:
         else:
             yield CaseHold('remote-resume', REMOTE_CONTRADICTORY)
 
-    def remote_observation(self, found):
+    def remote_observation(self, found, *, stage=None):
+        label = stage or ('baseline' if self.launch is None or self.launch['resume'] is None else 'candidate resume')
+        remote, event, reason, branch, positions = self._remote_observation(found)
+        self.remote[label] = dict(branch=branch, triples=positions)
+        return remote, event, reason
+
+    def _remote_observation(self, found):
+        """(remote, event, reason, branch, triple positions): the branch names, by a fixed name, the reading that
+        decided."""
         if found is None:
-            return None, None, REMOTE_UNREADABLE
+            return None, None, REMOTE_UNREADABLE, 'record unreadable', []
         snapshot, data = found
         start = 0
         if self.launch['resume'] is not None:
             if not self.same_prefix(snapshot, self.prefix):
-                return None, None, REMOTE_CONTRADICTORY
+                return None, None, REMOTE_CONTRADICTORY, 'prefix changed', []
             start = self.prefix[3].count(b'\n')
         path = self.seat.home / 'sessions' / f"{self.launch['pid']}.json"
+        positions = []
         try:
             rows = evidence.decode_record(data['record'])
+            positions = [item for item in evidence.triple_positions(rows, data['session'], self.launch)
+                         if item['pointer'] > start]
             try:
                 raw, _ = read_bytes(path, 16 * 1024)
                 native = json.loads(raw, object_pairs_hook=evidence._unique)
                 if not isinstance(native, dict):
-                    return None, None, REMOTE_UNREADABLE
+                    return None, None, REMOTE_UNREADABLE, 'native pointer unreadable', positions
             except FileNotFoundError:
                 native = None
+            except (ValueError, RecursionError):
+                return None, None, REMOTE_UNREADABLE, 'native pointer unreadable', positions
             fields = {key: native.get(key) for key in ('sessionId', 'bridgeSessionId', 'pid')} if native is not None else None
             if fields is not None and (fields['sessionId'] != data['session'] or type(fields['pid']) is not int
                                        or fields['pid'] != self.launch['pid']):
-                return None, None, REMOTE_CONTRADICTORY
+                return None, None, REMOTE_CONTRADICTORY, 'native pointer mismatched', positions
             if fields is not None and fields['bridgeSessionId'] is not None:
+                positions = [item for item in evidence.triple_positions(rows, data['session'], self.launch,
+                                                                        fields['bridgeSessionId'])
+                             if item['pointer'] > start]
                 if event := evidence.bridge_connection(rows, data['session'], self.launch, fields):
                     self.require_launch()
-                    return fields, event, None
-                return None, None, REMOTE_CONTRADICTORY
+                    return fields, event, None, 'connected', positions
+                return None, None, REMOTE_CONTRADICTORY, 'no proved connection', positions
             if any(row.get('type') == 'bridge-session' or row.get('subtype') == 'bridge_status' for row in rows[start:]):
-                return None, None, REMOTE_CONTRADICTORY
+                return None, None, REMOTE_CONTRADICTORY, 'bridge rows without native pointer', positions
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
-            return None, None, REMOTE_UNREADABLE
-        return None, None, REMOTE_DISCONNECTED
+            return None, None, REMOTE_UNREADABLE, 'record unreadable', positions
+        return None, None, REMOTE_DISCONNECTED, 'disconnected', positions
 
     def wrapped_input(self, ticket):
         (self.seat.ship.workspace / '.qualification-foreground').touch(exist_ok=False)
@@ -813,7 +891,9 @@ class Collector:
 
     def queue_frame(self):
         if found := self.inspect():
-            return self.record_capture('working-queue', frame=found[1])
+            proof = self.record_capture('working-queue', frame=found[1])
+            _judged(self, 'working queue', found[0], found[1], proof is not None)
+            return proof
         return None
 
     def task_input(self, ticket):
@@ -857,7 +937,7 @@ class Collector:
 
     def closed(self, ticket):
         found = self.record()
-        remote, event, reason = self.remote_observation(found)
+        remote, event, reason = self.remote_observation(found, stage='candidate cleanup')
         self.close()
         launch = self.launch
         if remote is None:
