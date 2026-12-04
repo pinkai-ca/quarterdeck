@@ -149,8 +149,15 @@ def _clock() -> datetime:
 
 @contextmanager
 def _directory(path: Path, mode: int | None = None, *, create_in: Directory | None = None):
+    if create_in is not None:
+        try:
+            path.mkdir(mode=mode)
+        except FileExistsError:
+            pass
+        else:
+            os.fsync(create_in.fd)
     try:
-        with release_discovery.directory(path, mode, create_in=create_in) as folder:
+        with release_discovery.directory(path, mode) as folder:
             yield folder
     except release_discovery.UnownedFile:
         raise Held(Reason.STORAGE) from None
@@ -190,7 +197,16 @@ def _read_state(folder: Path) -> State:
 
 
 def _write_state(folder: Directory, state: State) -> None:
-    release_discovery.write_state(folder.fd, folder.path, state)
+    temporary = folder.path / '.state.tmp'
+    temporary.unlink(missing_ok=True)
+    fd = _owned_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w', encoding='ascii') as stream:
+        json.dump(asdict(state), stream, allow_nan=False)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(folder.path / 'state.json')
+    os.fsync(folder.fd)
 
 
 def _audit(folder: Path, **receipt) -> None:

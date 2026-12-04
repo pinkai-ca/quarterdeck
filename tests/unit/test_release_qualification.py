@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 from io import BytesIO
 import json
+import os
 import subprocess
 import tarfile
 from types import SimpleNamespace
@@ -49,7 +50,16 @@ def publisher():
     return SimpleNamespace(fetch=fetch, manifest=manifest, seen=seen, asset=asset)
 
 
-pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room', 'ordinary_storage')
+
+
+@pytest.fixture
+def ordinary_storage(monkeypatch):
+    def forbidden(_):
+        pytest.fail('ordinary release storage forced a sync')
+
+    monkeypatch.setattr(os, 'fsync', forbidden)
+    monkeypatch.setattr(os, 'fdatasync', forbidden)
 
 
 def test_discovery_reserves_the_day_before_staging_and_reuses_immutable_artifact(tmp_path, monkeypatch, publisher):
@@ -321,7 +331,7 @@ def test_discovery_recovers_only_its_recorded_staging_tree(candidate, same_ident
         state = replace(opencode._discovery_state(directory), result='attempting',
                         staging={'name': expired.name, 'device': info.st_dev,
                                  'inode': info.st_ino if same_identity else info.st_ino + 1})
-        release_discovery.write_state(directory.fd, directory.path, state)
+        release_discovery.write_state(directory.path, state)
 
     def no_fetch(*args):
         pytest.fail('the interrupted day was already claimed')

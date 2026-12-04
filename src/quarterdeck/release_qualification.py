@@ -66,11 +66,11 @@ def _campaign(runtime, release, campaign, *, create=False):
         raise ValueError('invalid release campaign')
     with discovery.directory(runtime) as runtime_folder:
         with discovery.directory(runtime_folder.path / 'program-releases', 0o700,
-                                 create_in=runtime_folder if create else None) as parent:
+                                 create=create) as parent:
             with discovery.directory(parent.path / release.program, 0o700,
-                                     create_in=parent if create else None) as program:
+                                     create=create) as program:
                 with discovery.directory(program.path / f'qualification-{campaign}', 0o700,
-                                         create_in=program if create else None) as folder:
+                                         create=create) as folder:
                     yield folder
 
 
@@ -172,7 +172,7 @@ def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None,
 
             def save(next_state):
                 nonlocal state
-                discovery.write_state(folder.fd, folder.path, next_state)
+                discovery.write_state(folder.path, next_state)
                 state = next_state
 
             if state.reserved is not None or state.teardown_pending:

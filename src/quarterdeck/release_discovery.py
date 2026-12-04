@@ -71,14 +71,12 @@ class Directory:
 
 
 @contextmanager
-def directory(path, mode=None, *, create_in=None):
-    if create_in is not None:
+def directory(path, mode=None, *, create=False):
+    if create:
         try:
             path.mkdir(mode=mode)
         except FileExistsError:
             pass
-        else:
-            os.fsync(create_in.fd)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
@@ -103,7 +101,7 @@ def poll_lock(path, opener=owned_file):
         os.close(fd)
 
 
-def write_state(folder_fd, folder, state):
+def write_state(folder, state):
     """Publish a private state record while its campaign lock is held."""
     temporary = folder / '.state.tmp'
     temporary.unlink(missing_ok=True)
@@ -111,10 +109,7 @@ def write_state(folder_fd, folder, state):
     with os.fdopen(fd, 'w', encoding='ascii') as stream:
         json.dump(asdict(state), stream, allow_nan=False)
         stream.write('\n')
-        stream.flush()
-        os.fsync(stream.fileno())
     temporary.replace(folder / 'state.json')
-    os.fsync(folder_fd)
 
 
 class Budget:

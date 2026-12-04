@@ -102,7 +102,7 @@ def discover(runtime, fetch, *, machine=None, previous=None, reserve_stage=None)
                     asset.version, asset.platform, asset.manifest_digest):
                 return pin, _release(asset, pin)
     with discovery.directory(runtime) as root:
-        with discovery.directory(root.path / 'programs', 0o700, create_in=root) as programs:
+        with discovery.directory(root.path / 'programs', 0o700, create=True) as programs:
             pin = _download(runtime / 'programs', programs, asset, fetch, budget, reserve_stage)
     return pin, _release(asset, pin)
 
@@ -129,15 +129,12 @@ def _download(folder, programs, asset, fetch, budget, reserve_stage):
                 _extract(archive, entry, budget, free - asset.size, total)
             digest = program_bundle.bundle_digest(prepared, Path(PROGRAM))
             bundle = folder / f'opencode-{asset.version}-{asset.platform}-{digest}'
-            with discovery.directory(stage.path / prepared.name, 0o700) as directory:
-                os.fsync(directory.fd)
             try:
                 post_dir._rename_noreplace(prepared.name, bundle.name, stage.fd, programs.fd)
             except FileExistsError:
                 pass  # an existing artifact is usable only after its complete digest verifies
             pin = ProgramPin(PROGRAM, bundle / PROGRAM, digest, bundle)
             pin.verified()
-            os.fsync(programs.fd)
             return pin
 
 
@@ -152,9 +149,7 @@ def _extract(archive, entry, budget, free, total):
         with package.extractfile(member) as source, entry.open('xb') as output:
             if discovery.bounded_copy(source, output, member.size, budget)[0] != member.size:
                 raise qualification.Held('publisher archive entry was truncated')
-            output.flush()
             os.fchmod(output.fileno(), 0o500)
-            os.fsync(output.fileno())
         if package.next() is not None:
             raise qualification.Held('publisher archive layout is unproved')
 
@@ -188,8 +183,8 @@ class DiscoveryState:
 @contextmanager
 def _discovery_folder(runtime, *, create=False):
     with discovery.directory(runtime) as root:
-        with discovery.directory(root.path / 'program-releases', 0o700, create_in=root if create else None) as parent:
-            with discovery.directory(parent.path / PROGRAM, 0o700, create_in=parent if create else None) as folder:
+        with discovery.directory(root.path / 'program-releases', 0o700, create=create) as parent:
+            with discovery.directory(parent.path / PROGRAM, 0o700, create=create) as folder:
                 yield folder
 
 
@@ -226,7 +221,6 @@ def _clean_staging(runtime, stage):
                     if not stat.S_ISDIR(present.st_mode) or not os.path.samestat(info, present):
                         raise qualification.Held('interrupted publisher staging was replaced')
                     shutil.rmtree(name, dir_fd=programs.fd)
-                    os.fsync(programs.fd)
     except FileNotFoundError:
         pass  # the attempt or its cleanup already removed this staging tree
 
@@ -242,7 +236,7 @@ def poll(runtime, _active=None, *, fetch=_fetch, now=None):
 
             def save(value):
                 nonlocal state
-                discovery.write_state(folder.fd, folder.path, value)
+                discovery.write_state(folder.path, value)
                 state = value
 
             if state.staging is not None:
