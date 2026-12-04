@@ -1,11 +1,14 @@
 """Generated artifacts and ship declarations, with no native provider calls."""
 
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from quarterdeck import program_bundle, seat, ship, tended_pins
+from quarterdeck import check, endpoint_relay, key_launch, keyfile, program_bundle, seat, ship, tended_pins
+from quarterdeck.drill import Check
 from quarterdeck.endpoint import Choice
 from quarterdeck.harness.opencode import OpenCodeHarness
 from tests.unit.test_opencode_fresh_record import FreshDatabase
@@ -110,12 +113,77 @@ def test_changed_bundle_companion_refuses_selection_and_an_incomplete_copy_is_no
     assert not selected.bundle.exists() and list(selected.bundle.parent.iterdir()) == []
 
 
-def test_tended_ship_carries_the_exact_bundle_and_entry_declaration(bundle, tmp_path):
+def launch_words(entry, kind):
+    interpreter = '/usr/bin/python3'
+    program = [str(entry), '--generated-task']
+    environment = [interpreter, '-I', '-m', 'quarterdeck.jail_environment', '--']
+    jail = ['bwrap', '--clearenv', '--setenv', 'GENERATED', '--', '--die-with-parent', '--']
+    inside = [interpreter, '-I', '-c', endpoint_relay.INSIDE,
+              f'{endpoint_relay.INSIDE_FOLDER}/{endpoint_relay.SOCKET}', '1234', '--']
+    relay = [interpreter, '-I', '-m', 'quarterdeck.endpoint_relay', '/generated/relay', '127.0.0.1', '5678', '', '--']
+    if kind == 'direct':
+        return program
+    if kind == 'jail':
+        return [*environment, *jail, *program]
+    if kind == 'relay':
+        return [*environment, *relay, *jail, *inside, *program]
+    if kind == 'other':
+        return [*environment, *relay, *jail, *inside, '/generated/other', str(entry)]
+    if kind == 'unknown':
+        return ['/generated/wrapper', '--', *program]
+    if kind == 'malformed':
+        return [*environment, *relay, 'bwrap', '--unknown', '--', *program]
+    raise AssertionError(kind)
+
+
+def check_recorded_command(origin, command, monkeypatch):
+    saved = list(command)
+    ran = SimpleNamespace(argv=command)
+    wake = Mock(return_value=[Check('generated wake', True)])
+
+    @contextmanager
+    def temporary(ship, tmux, spec, orders, purpose, **options):
+        yield SimpleNamespace(ship=ship, launched=lambda: ran, trusted=ship.runtime / 'generated', name=spec.name)
+
+    monkeypatch.setattr(check, 'temporary_seat', temporary)
+    monkeypatch.setattr(check, 'probe', lambda *args, **kwargs: [Check('generated task and turn', True)])
+    monkeypatch.setattr(check, 'probe_wake', wake)
+    checks = check.check(origin, 'opencode', SimpleNamespace())
+    assert command == saved and ran.argv is command
+    return checks, wake
+
+
+@pytest.mark.parametrize(('kind', 'proved'), [
+    ('direct', True), ('jail', True), ('relay', True), ('keyed', True),
+    ('other', False), ('unknown', False), ('malformed', False),
+])
+def test_pinned_check_marks_only_the_recorded_executable(bundle, monkeypatch, kind, proved):
+    origin, pin = bundle
+    if kind == 'keyed':
+        command = key_launch.command(origin.runtime / 'keys.toml', SimpleNamespace(api_key='keys:generated'),
+                                     keyfile.Route(variable='GENERATED_KEY'), 'opencode',
+                                     launch_words(pin.path, 'jail'), home=origin.runtime,
+                                     private=origin.runtime, jailed=True)
+    else:
+        command = launch_words(pin.path, kind)
+    checks, wake = check_recorded_command(origin, command, monkeypatch)
+    assert next(row for row in checks if getattr(row, 'reason', None) == 'program').passed is proved
+    assert wake.call_count == int(proved)
+    marker = pin.proof(origin.runtime, '1.19.6')
+    if proved:
+        assert marker.read_text().splitlines()[1] == str(pin.path)
+    else:
+        assert not marker.exists()
+
+
+def test_tended_ship_carries_the_exact_bundle_and_entry_declaration(bundle, tmp_path, monkeypatch):
     origin, pin = bundle
     peer = declare(tmp_path / 'peer')
     marker = pin.proof(origin.runtime, '1.19.6')
-    marker.parent.mkdir()
-    marker.write_text('2026-12-04T07:00:00+00:00\n')
+    assert not marker.exists()
+    checks, _ = check_recorded_command(origin, launch_words(pin.path, 'relay'), monkeypatch)
+    assert all(result.passed is not False for result in checks)
+    assert marker.read_text().splitlines()[1] == str(pin.path)
     assert tended_pins.carry(origin, peer, quiet=lambda: None) == [
         dict(program='opencode', state='carried', version='1.19.6', reason=None),
     ]
@@ -127,8 +195,6 @@ def test_tended_ship_carries_the_exact_bundle_and_entry_declaration(bundle, tmp_
 
 @pytest.mark.parametrize(('replan', 'verifications'), [(False, 2), (True, 3)])
 def test_normal_up_hashes_the_full_bundle_and_status_hashes_none(bundle, monkeypatch, replan, verifications):
-    from types import SimpleNamespace
-
     from quarterdeck import carriage, endpoint, watch
 
     origin, pin = bundle

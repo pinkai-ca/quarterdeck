@@ -31,7 +31,7 @@ import time
 from dataclasses import asdict, dataclass
 
 from . import first_install, trusted_files
-from . import key_launch, keyfile
+from . import keyfile
 from . import check_outcome, harness as harnesses, durable, human_wake, pending, post, providers, record_owner, sandbox, standing
 from .door import Delivery, Door
 from .drill import Check, wait_for
@@ -256,7 +256,8 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
                    else probe(seat.ship, seat, orders, **options))
         if selected is not None:
             launched = seat.launched()
-            ran = launched is not None and str(selected) in (key_launch.inner(launched.argv)[:1] if pin is not None else launched.argv)
+            recorded = launched.argv if launched is not None else ()
+            ran = str(selected) in (sandbox.program_argv(recorded)[:1] if pin is not None else recorded)
             checks.append(ProbeCheck("the seat ran the program doctor shows", ran,
                                      f"{selected} in launch.json" if ran else f"{selected} not in the seat's launch", 'program'))
     if not all(c.passed is True for c in checks):

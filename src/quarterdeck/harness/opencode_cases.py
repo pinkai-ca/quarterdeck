@@ -6,7 +6,7 @@ import hashlib
 import json
 import secrets
 
-from .. import check, disposable_lease, first_install, idle, input_receipt, key_launch, ledger, post
+from .. import check, disposable_lease, first_install, idle, input_receipt, ledger, post, sandbox
 from .. import release_qualification as qualification
 from ..door import Door
 from ..seat import temporary_seat
@@ -19,7 +19,7 @@ CASES = ('launch', 'startup-record', 'quiet', 'queued-input', 'tool', 'turn',
          'receipt', 'limit', 'refusal', 'record-read', 'attribution')
 FILES = ('harness/opencode_cases.py', 'harness/opencode_program.py', 'harness/opencode_release.py',
          'release_qualification.py', 'daily_live.py', 'check.py', 'seat.py', 'door.py', 'idle.py',
-         'ledger.py', 'order_attribution.py')
+         'ledger.py', 'order_attribution.py', 'sandbox.py', 'key_launch.py', 'endpoint_relay.py')
 
 
 @dataclass(frozen=True)
@@ -110,7 +110,7 @@ def _case(name, seat, selected, record, state, turn, order, release):
     launch = seat.launched()
     if name == 'launch':
         _require(launch is not None and seat.is_up and launch.version == release.version
-                 and key_launch.inner(launch.argv)[:1] == [str(selected.program_pin.path)], name)
+                 and sandbox.program_argv(launch.argv)[:1] == (str(selected.program_pin.path),), name)
     elif name == 'startup-record':
         _require(len(qualification.joined_startup(seat)) <= LIMITS.startup_read_bytes, name)
     elif name == 'quiet':

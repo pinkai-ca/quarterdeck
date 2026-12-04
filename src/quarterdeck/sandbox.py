@@ -64,6 +64,61 @@ NEVER = (Path('/tmp'), Path('/dev'), Path('/dev/shm'), *COVERED)
 FRAMEWORK_TOOLS = ("qd", "node")  # what a seat's program needs beside itself: qd to post, node where the program is JavaScript
 
 
+_ENVIRONMENT_LAUNCHER = ('-I', '-m', 'quarterdeck.jail_environment')
+_RELAY_LAUNCHER = ('-I', '-m', 'quarterdeck.endpoint_relay')
+# Arity of each option written by command() and its mount builders.
+_JAIL_OPTION_WORDS = {
+    **dict.fromkeys(('--bind', '--bind-try', '--ro-bind', '--ro-bind-try', '--setenv', '--symlink'), 2),
+    **dict.fromkeys(('--dev', '--dir', '--perms', '--proc', '--remount-ro', '--size', '--tmpfs'), 1),
+    **dict.fromkeys((jail_environment.CLEAR, '--unshare-ipc', '--unshare-net', '--unshare-pid', '--die-with-parent'), 0),
+}
+
+
+def program_argv(argv):
+    """Read the native argv from a recorded direct, keyed or managed jail launch."""
+    from . import key_launch
+
+    if not isinstance(argv, (list, tuple)) or not argv or any(not isinstance(word, str) for word in argv):
+        return ()
+    command = tuple(key_launch.inner(argv))
+    if command[1:4] != _ENVIRONMENT_LAUNCHER:
+        return command
+    if command[4:5] != ('--',) or not Path(command[0]).is_absolute():
+        return ()
+    interpreter, jail = command[0], command[5:]
+    relay = jail[:4] == (interpreter, *_RELAY_LAUNCHER)
+    if relay:
+        # The endpoint relay takes exactly four operands before its command separator.
+        if jail[8:9] != ('--',):
+            return ()
+        jail = jail[9:]
+    if not jail or jail[0] != PROGRAM:
+        return ()
+
+    position = 1
+    cleared = False
+    while position < len(jail) and jail[position] != '--':
+        option = jail[position]
+        size = _JAIL_OPTION_WORDS.get(option)
+        if size is None:
+            return ()
+        cleared = cleared or option == jail_environment.CLEAR
+        position += 1 + size
+    if not cleared:
+        return ()
+    command = jail[position + 1:]
+    if not relay:
+        return command
+
+    from . import endpoint_relay
+
+    path = f'{endpoint_relay.INSIDE_FOLDER}/{endpoint_relay.SOCKET}'
+    if (len(command) < 8 or not Path(command[0]).is_absolute()
+            or command[1:5] != ('-I', '-c', endpoint_relay.INSIDE, path) or command[6] != '--'):
+        return ()
+    return command[7:]
+
+
 def seats_hidden(argv: object) -> bool | None:
     """Whether a saved managed launch hides sibling seats; malformed evidence is unknown.
 
@@ -78,11 +133,11 @@ def seats_hidden(argv: object) -> bool | None:
         argv = argv[list(argv).index('--') + 1:]  # a seat on a key starts behind the launcher that hands it its key
         if not argv:
             return None
-    if list(argv[1:4]) == ['-I', '-m', 'quarterdeck.jail_environment'] and '--' in argv:
+    if tuple(argv[1:4]) == _ENVIRONMENT_LAUNCHER and '--' in argv:
         argv = argv[list(argv).index('--') + 1:]  # a jail starts behind the launcher that empties its environment
         if not argv:
             return None
-    if list(argv[1:4]) == ['-I', '-m', 'quarterdeck.endpoint_relay'] and '--' in argv:
+    if tuple(argv[1:4]) == _RELAY_LAUNCHER and '--' in argv:
         argv = argv[list(argv).index('--') + 1:]  # an endpoint seat's jail runs behind its relay
         if not argv:
             return None
@@ -1110,7 +1165,7 @@ def command(jail: Jail, argv: list[str], environment: dict[str, str] | None = No
     # An IPC space of its own: no System V shared memory, semaphores or message queues of the machine's programs.
     args += ["--setenv", "HOME", str(jail.seat_home), "--unshare-pid", "--unshare-net", "--unshare-ipc",
              "--die-with-parent"]
-    launcher = [sys.executable, "-I", "-m", "quarterdeck.jail_environment", "--"]
+    launcher = [sys.executable, *_ENVIRONMENT_LAUNCHER, "--"]
     if relay is None:
         return [*launcher, *args, "--", *argv]
     from . import endpoint_relay
@@ -1121,5 +1176,5 @@ def command(jail: Jail, argv: list[str], environment: dict[str, str] | None = No
     proxied = bool(name) and port < 1024 and jail.endpoint.startswith('https:')
     inside = [python, "-I", "-c", endpoint_relay.INSIDE, f"{endpoint_relay.INSIDE_FOLDER}/{endpoint_relay.SOCKET}",
               f"{port}:{name}" if proxied else str(port), "--", *argv]
-    return [*launcher, sys.executable, "-I", "-m", "quarterdeck.endpoint_relay", str(relay), host, str(port), name or "", "--",
+    return [*launcher, sys.executable, *_RELAY_LAUNCHER, str(relay), host, str(port), name or "", "--",
             *args, "--", *inside]
