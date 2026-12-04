@@ -385,6 +385,8 @@ def fix(ship: Ship, failed: list[Check], tmux: Tmux) -> list[Check]:
               "free what is full. Change nothing of the ship's declaration without saying so. Then report on this order, "
               "saying what you changed and what you could not.")
     orders: list[post.Message] = []
+    from . import disposable_lease
+    disposable_lease.admit(ship, "qd doctor --fix")
     with temporary_seat(ship, tmux, spec, orders, "qd doctor") as seat:
         order = store.new("order", post.SHIP, seat_name, body, subject="qd doctor")
         orders.append(order)

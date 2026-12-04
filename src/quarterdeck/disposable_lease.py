@@ -10,11 +10,10 @@ marked project share it:
   moved again. A restart, a rerun of
   init or setup, or a second timer extends nothing.
 
-``admit`` is the one gate, called before anything of a throwaway can start: a service (servicectl.start, the service's
-own run and each pass), a seat's pane, a temporary seat, a check. The first call arms the lease and starts the timer,
-and refuses the start unless the timer is proved running (it holds ``timer.lock``). After the deadline it refuses every
-start, restart and new work; ``refusal`` says so to the CLI, where only inspection and exact cleanup remain. A marked
-root whose record names no lease, or an unreadable one, is refused the same way: it never runs as an ordinary ship.
+Startup entry points call ``admit`` to arm the lease and start its timer. The shared seat and temporary seat launch
+paths and each service pass call ``require_armed``; they refuse an unarmed lease. Both gates require a running timer
+(it holds ``timer.lock``). After the deadline they refuse starts and restarts; ``refusal`` also refuses new work at
+the CLI, where inspection and exact cleanup remain. A marked root with a missing or unreadable lease is refused.
 
 A gate proves a running timer without ever taking ``timer.lock`` itself (``timer_owner``): ``timer.json`` names a pid and
 start that are alive now, and that very process holds a write flock on an open descriptor of this scratch's
@@ -193,8 +192,16 @@ def require_open(root: Path) -> None:
 
 
 def admit(target, action: str) -> None:
-    """The gate before anything of a throwaway starts. Ordinary ships pass untouched. The first start arms the lease
-    and starts the timer; every start after the deadline, or on a record that proves no lease, is refused."""
+    """Prepare an explicit startup by arming the lease and proving its timer."""
+    _admit(target, action, arm=True)
+
+
+def require_armed(target, action: str) -> None:
+    """Admit an operation only on an already armed lease with a running timer."""
+    _admit(target, action, arm=False)
+
+
+def _admit(target, action: str, *, arm: bool) -> None:
     root = _root(target)
     if root is None:
         return
@@ -207,6 +214,8 @@ def admit(target, action: str) -> None:
         else:
             expired = None
             if lease["armed_at"] is None:
+                if not arm:
+                    raise ShipError(f"{action} refused: the disposable lease at {root} is not armed; run qd up first")
                 lease["armed_at"] = now
                 lease["deadline"] = now + lease["life"]
                 _save(scratch)

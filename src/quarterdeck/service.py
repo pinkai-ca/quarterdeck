@@ -359,7 +359,7 @@ class Service:
         self.fence_logged = None
         from . import disposable_lease
         try:
-            disposable_lease.admit(self.ship, "service pass")
+            disposable_lease.require_armed(self.ship, "service pass")
         except ShipError as error:
             # A throwaway past its life does nothing of a pass; its timer ends this service.
             if getattr(self, 'lease_logged', None) != str(error):

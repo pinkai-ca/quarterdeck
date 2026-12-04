@@ -125,6 +125,48 @@ def test_a_marked_scratch_starts_with_an_unarmed_thirty_minute_lease(world):
     assert lease.refusal(t.folder) is None
 
 
+def test_the_shared_pane_launch_refuses_an_unarmed_lease(world):
+    t = world.throwaway("a")
+    stub = SimpleNamespace(ship=t.ship, name="desk")
+    before = record(t.root)
+    with pytest.raises(ShipError, match="desk's launch refused: .*lease.*is not armed"):
+        seatmod.Seat._open_window(stub, ["true"], {}, "")
+    assert record(t.root) == before
+    assert not lease.timer_held(t.root)
+
+
+@pytest.mark.parametrize("names", [(), ("desk",)], ids=["whole ship", "one seat"])
+def test_qd_up_arms_before_its_first_seat_and_the_timer_ends_it(world, monkeypatch, names):
+    tmux = Tmux.private(socket_parent())
+    t = world.throwaway("a", socket=tmux.socket)
+    monkeypatch.setattr(Tmux, "for_ship", lambda ship: tmux)
+    monkeypatch.setattr(service, "start", lambda ship: "synthetic service")
+    open_window = seatmod.Seat._open_window
+    expected = dict(life=1800, armed_at=world.clock.now, deadline=world.clock.now + 1800)
+    openings = []
+
+    def checked_opening(seat, *args, **kwargs):
+        assert record(t.root)["lease"] == expected
+        assert lease.timer_held(t.root)
+        openings.append(seat.name)
+        return open_window(seat, *args, **kwargs)
+
+    monkeypatch.setattr(seatmod.Seat, "_open_window", checked_opening)
+    try:
+        lines = cli.cmd_up(parsed(t.folder, "up", *names))
+        assert openings == ["desk"] and any(line.startswith("desk up") for line in lines)
+        launched = seatmod.Seat(t.ship, t.ship.seat("desk"), tmux).launched()
+        assert seatmod.process_alive(launched.pid, launched.start)
+        world.clock.now = expected["deadline"]
+        assert lease.run_timer(t.root) == "expired"
+        assert not seatmod.process_alive(launched.pid, launched.start)
+        row = json.loads((t.root / pool_fence.SCRATCH / lease.RECEIPT).read_text())["ships"]["throwaway"]
+        assert row["server"] and all(word.endswith(" ended") for word in row["server"])
+        assert not tmux.sessions()
+    finally:
+        assert tmux.close()
+
+
 def test_the_first_start_arms_the_lease_and_its_timer_and_nothing_later_moves_it(world, lease_timer):
     t = world.throwaway("a")
     lease.admit(t.ship, "service start")
