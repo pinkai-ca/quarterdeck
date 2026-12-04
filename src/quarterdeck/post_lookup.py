@@ -16,7 +16,7 @@ import threading
 import time
 import tomllib
 
-from . import fleet_post, post, post_dir, post_index, post_threads, trusted_files
+from . import file_watch, fleet_post, post, post_dir, post_index, post_threads, trusted_files
 from .post_view import REFUSED, SHORTS
 from .ship import ShipError
 
@@ -164,6 +164,8 @@ class Holder:
         self.revision = 0
         self.certified = None
         self.retry_at = 0.0
+        self.watch_retry_at = 0.0
+        self.watch_failure = None
         with db:
             for statement in post_index.SCHEMA.values():
                 db.execute(statement)
@@ -187,6 +189,8 @@ class Holder:
         if path_stamp != held:
             raise post_index.IndexUnavailable('the canonical directory changed')
         changed = self.watch.names()
+        if self.watch.cause is not None:
+            self.watch_failure = self.watch.cause
         if self._path_stamp() != path_stamp or post_index._stamp(os.fstat(self.directory)) != path_stamp:
             self.pending = self.certified = None
             raise post_index.IndexUnavailable('the canonical path changed during observation')
@@ -206,8 +210,10 @@ class Holder:
         self.close()
         self.directory = post_dir.open_directory(self.store.dir, create=False)
         identity = post_index._stamp(os.fstat(self.directory))[:2]
+        self.watch_retry_at = time.monotonic() + post_index.WATCH_RETRY_SECONDS
         self.watch = post_index.DirectoryChanges(self.directory, identity)
         if self.watch.fd is None:
+            self.watch_failure = self.watch.cause
             raise post_index.IndexUnavailable('the store watch is unavailable')
 
     def _entry(self, name, started):
@@ -247,7 +253,9 @@ class Holder:
                             (name, identity, message.re, message.to, message.short))
 
     def refresh(self):
-        if time.monotonic() < self.retry_at:
+        now = time.monotonic()
+        watch_lost = self.watch_failure is not None and (self.watch is None or self.watch.fd is None)
+        if now < self.retry_at or (watch_lost and now < self.watch_retry_at):
             return
         try:
             self._open()
@@ -270,6 +278,7 @@ class Holder:
             if self._sample() != (stamp, set()):
                 raise post_index.IndexUnavailable('the committed inventory changed')
             self.revision, self.certified, self.pending = revision, started, set()
+            self.watch_failure = None
         except _UNPROVED:
             self.close()
             self.retry_at = time.monotonic() + REFRESH_SECONDS
@@ -403,6 +412,7 @@ def _serve(store, directory):
             pass
     with closing(sqlite3.connect(f'/proc/self/fd/{directory}/{db_name}', timeout=0)) as db:
         holder = Holder(store, db)
+        status = file_watch.Publication(store.dir.parent.parent, file_watch.INDEX)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
                 listener.bind(_socket_name(directory))
@@ -411,6 +421,8 @@ def _serve(store, directory):
                 listener.settimeout(REFRESH_SECONDS)
                 while True:
                     holder.refresh()
+                    issues = (('post index', holder.watch_failure),) if holder.watch_failure else ()
+                    status.update(issues)
                     try:
                         peer, _ = listener.accept()
                     except TimeoutError:
@@ -418,6 +430,7 @@ def _serve(store, directory):
                     with peer:
                         _answer_peer(peer, holder)
         finally:
+            status.clear()
             holder.close()
             try:
                 os.unlink(SOCKET, dir_fd=directory)

@@ -147,6 +147,9 @@ up=false
             label = snapshot.pop('reading')
             assert label['mode'] == 'served', label.get('fallback_reason')
             cold = output.value(watch.status_reading(ship, tmux))
+            assert snapshot.pop('file_watches') == []
+            pressure = snapshot.pop('inotify_instances')
+            assert pressure['used'] is None and pressure['free'] is None
             assert snapshot == cold
         samples = sample_timings(tmp_path, clock)
         medians = {label: {field: statistics.median(sample[field] for sample in values)

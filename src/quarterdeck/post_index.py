@@ -12,7 +12,7 @@ import stat
 import struct
 import time
 
-from . import fleet_post, forward_post, post, post_dir
+from . import file_watch, fleet_post, forward_post, post, post_dir
 
 CACHE = 'message-index-v1.sqlite3'
 SCHEMA = {
@@ -29,6 +29,7 @@ STAMP = re.compile(r'\((\d{1,20}), (\d{1,20}), (-?\d{1,20}), (-?\d{1,20})\)', re
 EVENT = struct.Struct('iIII')
 CHILD_EVENTS = 0x000003ce  # modify, attrib, close-write, moved from/to, create, delete
 WATCH_EVENTS = CHILD_EVENTS | 0x00000c00  # delete or move of the directory itself
+WATCH_RETRY_SECONDS = 5
 
 
 class IndexUnavailable(RuntimeError):
@@ -49,14 +50,24 @@ class DirectoryChanges:
     def __init__(self, directory, identity):
         self.identity = identity
         self.fd = None
+        self.cause = None
+        stage = 'instance'
         try:
             libc = ctypes.CDLL(None, use_errno=True)
             descriptor = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
-            if descriptor >= 0:
-                self.fd = descriptor
-                if libc.inotify_add_watch(descriptor, os.fsencode(f'/proc/self/fd/{directory}'), WATCH_EVENTS) < 0:
-                    self.close()
-        except (AttributeError, OSError):
+            if descriptor < 0:
+                self.cause = file_watch.reason(stage, ctypes.get_errno())
+                return
+            self.fd = descriptor
+            stage = 'registration'
+            if libc.inotify_add_watch(descriptor, os.fsencode(f'/proc/self/fd/{directory}'), WATCH_EVENTS) < 0:
+                self.cause = file_watch.reason(stage, ctypes.get_errno())
+                self.close()
+        except AttributeError:
+            self.cause = file_watch.reason('unsupported')
+            self.close()
+        except OSError as error:
+            self.cause = file_watch.reason(stage, error.errno)
             self.close()
 
     def names(self):
@@ -67,23 +78,39 @@ class DirectoryChanges:
             try:
                 data = os.read(self.fd, 65536)
             except BlockingIOError:
+                self.cause = file_watch.reason('overflow') if lost else None
                 return None if lost else names
-            except OSError:
+            except OSError as error:
+                self.cause = file_watch.reason('read', error.errno)
+                self.close()
+                return None
+            if not data:
+                self.cause = file_watch.reason('read')
                 self.close()
                 return None
             offset = 0
             while offset < len(data):
+                if len(data) - offset < EVENT.size:
+                    self.cause = file_watch.reason('read')
+                    self.close()
+                    return None
                 _, mask, _, size = EVENT.unpack_from(data, offset)
                 offset += EVENT.size
+                if offset + size > len(data):
+                    self.cause = file_watch.reason('read')
+                    self.close()
+                    return None
                 name = os.fsdecode(data[offset:offset + size].split(b'\0', 1)[0])
                 offset += size
                 if not name:
                     lost = True
                     if mask & 0x00008c00:  # ignored, moved or deleted watch
+                        self.cause = file_watch.reason('removed')
                         self.close()
                         return None
                 elif name.endswith('.json'):
                     names.add(name)
+        self.cause = file_watch.reason('drain')
         return None  # Continuous arrivals can prevent a complete drain.
 
     def close(self):
@@ -108,6 +135,8 @@ class MessageIndex:
         self._cache_path = os.fsdecode(self.cache)
         self.changes = None
         self.revision = None
+        self.watch_retry_at = float('-inf')
+        self.watch_notice = file_watch.LocalNotice('post query', 'using store inventory or canonical lookup')
 
     def __enter__(self):
         return self
@@ -204,9 +233,12 @@ class MessageIndex:
         info = os.fstat(directory)
         identity = info.st_dev, info.st_ino
         if self.changes is None or self.changes.identity != identity or self.changes.fd is None:
-            if self.changes is not None:
+            if self.changes is not None and self.changes.fd is not None:
                 self.changes.close()
-            self.changes = DirectoryChanges(directory, identity)
+            now = time.monotonic()
+            if self.changes is None or now >= self.watch_retry_at:
+                self.changes = DirectoryChanges(directory, identity)
+                self.watch_retry_at = now + WATCH_RETRY_SECONDS
             self.revision = None
         watched = self.changes.fd is not None
         revision, cached_stamp, certified_at = self._snapshot(db)
@@ -215,6 +247,8 @@ class MessageIndex:
             started = time.time_ns()
             stamp = _stamp(os.fstat(directory))
             changed = self.changes.names()
+            if self.changes.cause:
+                self.watch_notice.update(self.changes.cause)
             if watched and self.changes.fd is None:
                 break
             if _stamp(os.fstat(directory)) != stamp:
@@ -264,6 +298,8 @@ class MessageIndex:
                 raise _InvalidCache('damaged post index') from error
             raise
         self.revision = revision
+        if self.changes.cause is None:
+            self.watch_notice.update(None)
         return result
 
     def _query(self, search):

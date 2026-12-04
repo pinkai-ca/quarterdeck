@@ -1367,13 +1367,16 @@ def cmd_status(args: argparse.Namespace) -> Reading:
             raise ShipError('public status unavailable')
         return Reading(reading, lambda data: '')
     ship = load_ship(args)
+    from . import file_watch
     from .presentation import fleet_reading
     fleet = fleet_reading(ship)
+    issues = file_watch.readings(ship)
     if args.line:
         warning = copy_state.select(ship.folder, mode=ship.code, mode_known=True).warning
         from .headlines import note
-        from .presentation import collected_line
+        from .presentation import collected_line, file_watch_notes
         notes = (note(warning, 'copy warning'),) if warning else ()
+        notes += file_watch_notes(issues)
         publication_age = None
         if not getattr(args, 'json', False):
             from .presentation import published_reading
@@ -1383,8 +1386,9 @@ def cmd_status(args: argparse.Namespace) -> Reading:
                 return Reading(dict(line=line, copy_warning=warning), lambda d: d['line'])
         try:
             facts = watch.facts(ship, Tmux.for_ship(ship))
-            if warning or fleet:
-                return Reading({**output.value(facts), **fleet, **({'copy_warning': warning} if warning else {})},
+            if warning or fleet or issues:
+                return Reading({**output.value(facts), **fleet, **({'copy_warning': warning} if warning else {}),
+                                **({'file_watches': issues} if issues else {})},
                                lambda _: collected_line(facts, publication_age, notes=notes, fleet=fleet))
             return Reading(facts, lambda f: collected_line(f, publication_age))
         except sqlite3.DatabaseError as error:
@@ -1394,15 +1398,20 @@ def cmd_status(args: argparse.Namespace) -> Reading:
             state = watch.service_state(ship.runtime)
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
             reason = 'ledger malformed; stop the service, then qd ledger --recover'
-            return Reading(dict(service=state, facts=None, error=reason, **fleet),
+            return Reading(dict(service=state, facts=None, error=reason, file_watches=issues, **fleet),
                            lambda _: collected_line(lead + ' · ' + reason, publication_age, notes=notes, fleet=fleet))
         except (OSError, ValueError, TypeError, KeyError):
             state = watch.service_state(ship.runtime)
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
             return Reading(dict(service=state, facts=None, error='status evidence unavailable',
-                                copy_warning=warning, **fleet),
+                                copy_warning=warning, file_watches=issues, **fleet),
                            lambda _: collected_line(lead + ' · status unknown: evidence unavailable',
                                                    publication_age, notes=notes, fleet=fleet))
+    from . import inotify_pressure
+    pressure = inotify_pressure.reading()
+    diagnostics = dict(file_watches=issues,
+                       inotify_instances=dict(limit=pressure.limit, used=pressure.used, free=pressure.free,
+                                              warning=pressure.alert()))
     if getattr(args, 'json', False):
         from . import status_snapshot
         import time
@@ -1411,17 +1420,17 @@ def cmd_status(args: argparse.Namespace) -> Reading:
         if status_snapshot.request(ship):
             served, reason = status_snapshot.served_result(ship)
             if served is not None:
-                return Reading({**served, **fleet}, watch.render_table)
+                return Reading({**served, **fleet, **diagnostics}, watch.render_table)
         else:
             reason = 'demand-write-failed'
         wall = time.time_ns()
         reading = status_snapshot.labelled(watch.status_reading(ship, Tmux.for_ship(ship)), 'cold', wall)
         reading['reading']['fallback_reason'] = reason
-        return Reading({**reading, **fleet}, watch.render_table)
+        return Reading({**reading, **fleet, **diagnostics}, watch.render_table)
     from . import program_holds
 
     with program_holds.status_pass():
-        data = {**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet, **_remaining_answers(ship)}
+        data = {**watch.status_reading(ship, Tmux.for_ship(ship)), **fleet, **_remaining_answers(ship), **diagnostics}
         hold_words = tuple(program_holds.details(ship, lambda name: seat_of(ship, name)))
     return Reading(data, lambda rows: [*watch.render_table(rows), *hold_words])
 

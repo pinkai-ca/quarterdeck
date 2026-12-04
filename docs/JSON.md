@@ -43,6 +43,13 @@ uses the independent reading and says `cold: independent reading at <time>`.
 All existing feed fields keep their names and values. Plain text status and watch
 continue to collect independently.
 
+Private detailed `status` adds `file_watches`, a list of current fallback
+observations with `scope`, `cause` and `sustained`, and `inotify_instances`
+with `limit`, `used`, `free` and `warning`. Unknown values are null. The
+status command adds these fields after obtaining a served or independent
+reading, using current evidence. The saved reading and public dashboard
+contain neither field.
+
 The ordinary status table shows a scratch line only when there is an issue.
 Detailed seat rows show `scratch` for managed Claude scratch and
 null otherwise. Its `bytes` is the allocated size of the seat's scratch tree, or null

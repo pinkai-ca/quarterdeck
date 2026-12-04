@@ -201,3 +201,10 @@ existing status schedule is unchanged. Without them, the service performs only
 its periodic whole collections while a call has arrived within five minutes;
 post traffic alone adds no headless collection. Demand aging and reading aging
 are independent, and both require chronological wall/monotonic observations.
+
+
+The service keeps its ship tick when file notifications fail. Current detailed status identifies the affected arrival paths and the observed reason. A fallback lasting five seconds also appears on the status line. The service retries a failed registration or instance on the existing pass, at most once per minute per failed watch. It clears a fallback after registering the affected directories and completing a wait on the instance. An idle wait can time out normally. This verifies the registration and wait, and does not require a synthetic arrival.
+
+When the optional post index cannot use its store watch, thread and post-reference lookups use the canonical store. Its own status clears after it again certifies an inventory with the watch. Individual queries and the follow viewer report their own fallback locally. The viewer still scans post names when needed. Each of these readers bounds attempts to reopen its watch to one every five seconds.
+
+Detailed private status reads the current Linux inotify instance limit once, from a single kernel file with a 32-byte read bound. The account's used and free counts are unknown because the kernel exposes no exact account count by this route. The service and status line make no attempt to count descriptors. The pressure policy for exact readings warns below 16 free and above 256 used, clears those warnings at 24 free and 248 used respectively, and combines them if both apply. Unknown readings show no numeric warning.

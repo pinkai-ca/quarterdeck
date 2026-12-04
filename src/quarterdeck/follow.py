@@ -11,7 +11,7 @@ from threading import Event, Thread
 import time
 import tty
 
-from . import fleet_post, follow_geometry, follow_view, post, post_dir, post_index, record_follow, servicectl
+from . import file_watch, fleet_post, follow_geometry, follow_view, post, post_dir, post_index, record_follow, servicectl
 from .seat import Seat, read_seat
 from .ship import SeatSpec, ShipError
 from .tmux import PrivateTmuxError, Tmux, TmuxError, TmuxNoServer
@@ -58,6 +58,8 @@ class Arrivals:
         self.selected = selected
         self.forward = ship.forward
         self.changes = None
+        self.watch_retry_at = float('-inf')
+        self.watch_notice = file_watch.LocalNotice('follow viewer', 'scanning post names')
         self.seen = set()
         self.started = time.time_ns()
         self.initial = self._inventory(initial=True) - self.seen
@@ -74,9 +76,14 @@ class Arrivals:
             info = os.fstat(descriptor)
             identity = info.st_dev, info.st_ino
             if self.changes is None or self.changes.identity != identity or self.changes.fd is None:
-                if self.changes is not None:
+                if self.changes is not None and self.changes.fd is not None:
                     self.changes.close()
-                self.changes = post_index.DirectoryChanges(descriptor, identity)
+                now = time.monotonic()
+                if now >= self.watch_retry_at:
+                    self.changes = post_index.DirectoryChanges(descriptor, identity)
+                    self.watch_retry_at = now + post_index.WATCH_RETRY_SECONDS
+                    if self.changes.cause is not None:
+                        self.watch_notice.update(self.changes.cause)
             with os.scandir(f'/proc/self/fd/{descriptor}') as entries:
                 names = set()
                 for entry in entries:
@@ -104,6 +111,8 @@ class Arrivals:
 
     def recipients(self):
         changed = self.changes.names() if self.changes is not None else None
+        if self.changes is not None:
+            self.watch_notice.update(self.changes.cause)
         if changed is None:
             changed = self._inventory()
         changed.update(self.initial)

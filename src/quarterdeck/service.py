@@ -29,7 +29,7 @@ from pathlib import Path
 
 from . import trusted_files
 from . import harness as harnesses
-from . import service_status, service_timing, service_wait
+from . import file_watch, service_status, service_timing, service_wait
 from . import shutdown, lifecycle, resting_failover
 from .harness import held_reading, reader_stamp
 from . import pending as pending_delivery, delivery_record
@@ -229,6 +229,8 @@ class Service:
         from . import jail_end, write_bound  # noqa: F401  (jail_end registers its hold with relaunch_intent)
         bound = write_bound.Alarm(self).start()  # its own thread and period: a hung pass never delays it
         arrivals = service_wait.Arrivals(self.runtime)
+        arrival_status = file_watch.Publication(self.runtime, file_watch.SERVICE)
+        watch_status = getattr(arrivals, 'status', None)
         stop = Stop(self.runtime, self.lock)
         if (observe := getattr(stop, 'observe', None)) is not None:
             observe(getattr(self, 'log_path', None))  # its stop's rows go to this log, by a writer of their own
@@ -256,12 +258,17 @@ class Service:
                         arrivals.refresh(self.ship.seats, extra=(follow_windows.directory,))
                     else:
                         arrivals.refresh(self.ship.seats)
+                    if watch_status is not None:
+                        arrival_status.update(watch_status())
                     self.loop_stamp('rest')
                     with self.timings().measure('sleep'):
                         arrivals.wait(self.ship.tick)  # arrival or one tick; no full status work in this rest
+                    if watch_status is not None:
+                        arrival_status.update(watch_status())
                     self.timings().publish(self.log)
         finally:
             try:
+                arrival_status.clear()
                 arrivals.close()
                 beat_stop.set()
                 beat.join(timeout=0.2)

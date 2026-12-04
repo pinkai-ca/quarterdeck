@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from quarterdeck import accounting_health, cli, output, post, presentation, service, servicectl, ship as shipmod, status_snapshot, watch
+from quarterdeck import accounting_health, cli, inotify_pressure, output, post, presentation, service, servicectl, ship as shipmod, status_snapshot, watch
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -28,6 +28,7 @@ def published(tmp_path, monkeypatch):
                             framework=presentation.framework_stamp(), stamp=presentation.fingerprint(ship.file))
     assert status_snapshot.path(ship.runtime).exists()
     monkeypatch.setattr(cli, 'load_ship', lambda args: ship)
+    monkeypatch.setattr(inotify_pressure, 'read_limit', lambda: 128)
     monkeypatch.setattr(cli.Tmux, 'for_ship', lambda ship: SimpleNamespace())
     try:
         yield ship, lock, clock, reading
@@ -47,6 +48,8 @@ def test_fresh_json_status_preserves_every_feed_field(published, monkeypatch):
     monkeypatch.setattr(watch, 'status_reading', unused)
     result = status()
     label = result.pop('reading')
+    assert result.pop('file_watches') == []
+    assert result.pop('inotify_instances') == dict(limit=128, used=None, free=None, warning=None)
     assert result == output.value(cold)
     assert label['mode'] == 'served' and label['label'] == 'served: service reading at ' + label['at']
     assert set(label) == {'mode', 'at', 'label'}
@@ -200,6 +203,8 @@ def test_unavailable_service_reading_falls_back_cold(published, monkeypatch, cha
     assert calls == [True] and label['mode'] == 'cold'
     assert label['label'] == 'cold: independent reading at ' + label['at']
     assert label['fallback_reason'] == reason
+    assert result.pop('file_watches') == []
+    assert result.pop('inotify_instances')['used'] is None
     assert result == output.value(original if change != 'down' else cold(ship, SimpleNamespace()))
 
 
@@ -215,6 +220,8 @@ def test_failed_demand_write_keeps_cold_reader_even_with_a_fresh_publication(pub
     result = status()
     label = result.pop('reading')
     assert label['mode'] == 'cold' and label['fallback_reason'] == 'demand-write-failed'
+    assert result.pop('file_watches') == []
+    assert result.pop('inotify_instances')['used'] is None
     assert result == output.value(original)
 
 

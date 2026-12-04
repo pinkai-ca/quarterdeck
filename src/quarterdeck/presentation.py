@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import time
 
-from . import copy_state, operational_notices, servicectl, ship as shipmod, ship_selection
+from . import copy_state, file_watch, operational_notices, servicectl, ship as shipmod, ship_selection
 from . import headlines
 from .procstat import EXITED
 
@@ -62,7 +62,7 @@ def _render(data, *, lead=None, notes=(), fleet=None):
     return _render_fleet(headlines.text_document(line), fleet, lead=lead, notes=notes)
 
 
-def cached_line(folder, *, fleet=None):
+def cached_line(folder, *, fleet=None, notes=()):
     """A fast presentation may never hide death, a busy owner or unverified freshness."""
     folder = Path(folder).expanduser().resolve()
     runtime = folder / 'runtime'
@@ -102,7 +102,7 @@ def cached_line(folder, *, fleet=None):
         if ('accounting' not in data or current == accounting_health.UNKNOWN
                 or data['accounting'] != current):
             return None  # derived text cannot outrank changed or unavailable accounting evidence
-        return _render(data, fleet=fleet) if fresh(data['wall'], data['monotonic']) else None
+        return _render(data, fleet=fleet, notes=notes) if fresh(data['wall'], data['monotonic']) else None
     except (OSError, ValueError, TypeError, KeyError, UnicodeError):
         return None
 
@@ -123,7 +123,7 @@ def published_reading(folder, *, status_refresh=None, notes=(), fleet=None):
     runtime = folder / 'runtime'
     if stop_barrier.status(runtime):
         return None, None
-    line = cached_line(folder, fleet=fleet) if not notes else None
+    line = cached_line(folder, fleet=fleet, notes=notes)
     if line is not None:
         return line, None
     lead = service_lead(runtime)
@@ -239,7 +239,9 @@ def _peer_reading(ship):
         if state == 'down':
             return dict(service='service down', alerts=[])
         alerts = _peer_publication(ship, servicectl.read_heartbeat(runtime))
-        return dict(service=f'service {state}', alerts=alerts if alerts is not None else ['alerts unavailable'])
+        alerts = alerts if alerts is not None else ['alerts unavailable']
+        alerts.extend(file_watch.words(issue) for issue in file_watch.readings(ship) if issue['sustained'])
+        return dict(service=f'service {state}', alerts=alerts)
     except (OSError, RuntimeError):
         return dict(service='service evidence unavailable', alerts=[])
 
@@ -289,10 +291,10 @@ def fleet_groups(reading, *, shared=frozenset()):
         if copy := peer.get('copy'):
             text = f'{name}: {copy}'
             groups.append(headlines.note(text, text))
-        if peer['alerts'] == ['alerts unavailable']:
+        if 'alerts unavailable' in peer['alerts']:
             text = f'{name}: alerts unavailable'
             groups.append(headlines.note(text, text))
-        elif alerts := [alert for alert in peer['alerts'] if alert not in shared]:
+        if alerts := [alert for alert in peer['alerts'] if alert not in shared and alert != 'alerts unavailable']:
             details = tuple(f'{name}: {alert}' for alert in alerts)
             groups.append(headlines.Group(details, f'{name}: {len(details)} alerts', len(details)))
     return groups
@@ -416,6 +418,12 @@ def seat_elsewhere(folder) -> bool:
                 and Path(folder).expanduser().resolve() != Path(home).expanduser().resolve())
 
 
+def file_watch_notes(issues):
+    return tuple(headlines.note(file_watch.words(issue),
+                                'post index fallback' if issue['scope'] == 'post index' else f"{issue['scope']} polling")
+                 for issue in issues if issue['sustained'])
+
+
 def command_line(argv):
     """Only the plain canonical text command bypasses the normal parser/handoff."""
     if os.environ.get(copy_state.DEFAULT_SHIP_ENV):
@@ -436,18 +444,19 @@ def command_line(argv):
                             and Path(sys.executable).parent.resolve() != selected.qd.parent.resolve()):
         return None
     fleet = fleet_reading(ship)
-    line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh, fleet=fleet)
+    notes = file_watch_notes(file_watch.readings(ship))
+    line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh, fleet=fleet, notes=notes)
     if line is not None:
         return line
     from . import watch
     from .tmux import Tmux, TmuxError
 
     try:
-        return collected_line(watch.facts(ship, Tmux.for_ship(ship)), publication_age, fleet=fleet)
+        return collected_line(watch.facts(ship, Tmux.for_ship(ship)), publication_age, fleet=fleet, notes=notes)
     except (TmuxError, shipmod.ShipError):
         return None  # preserve the CLI's native failure exit and independent alarm
     except (OSError, ValueError, KeyError, TypeError):
-        return unavailable_line(argv)
+        return unavailable_line(argv, notes=notes)
 
 
 def service_lead(runtime):
@@ -465,7 +474,7 @@ def service_lead(runtime):
         return 'service unknown'
 
 
-def unavailable_line(argv):
+def unavailable_line(argv, *, notes=()):
     """Even a declaration/reader refusal must not leave tmux showing cached health."""
     folder = command_folder(argv)
     if folder is None or seat_elsewhere(folder):
@@ -479,4 +488,4 @@ def unavailable_line(argv):
     except OSError:
         lead = 'service unknown'
         publication_age = None
-    return collected_line(lead + ' · status unknown: reading unavailable', publication_age)
+    return collected_line(lead + ' · status unknown: reading unavailable', publication_age, notes=notes)

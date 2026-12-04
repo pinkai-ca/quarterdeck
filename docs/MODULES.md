@@ -188,6 +188,8 @@ The modules that the framework table does not list, the module of each part amon
 | `person_quiet.py` | a human seat's quiet time, from the seat's record, and one wake per readiness |
 | `stalled_turn.py` | a person's seat whose open turn has had no new step for `[ship] stalled_turn` with its inbox watch off: the service's kept fact of turn progress, the status line's words and the one alarm report, which starts nothing |
 | `post.py` | Post: orders, reports, questions, answers and acknowledgments as immutable files; the store, the inbox, the attempts and the watch |
+| `file_watch.py` | current watch fallback evidence and fixed diagnostics for private status |
+| `inotify_pressure.py` | bounded kernel instance-limit read and account pressure thresholds |
 | `post_index.py` | disposable metadata index for exact post references and recipient inboxes |
 | `post_lookup.py` | optional bounded candidate reads for ordinary reply references and threads |
 | `post_dir.py` | every path under `runtime/post` opened folder by folder, so that a link is refused by name and never followed |
