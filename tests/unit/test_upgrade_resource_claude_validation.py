@@ -384,8 +384,9 @@ def harness(drydock, tmp_path, monkeypatch):
     runtime.mkdir(parents=True, exist_ok=True)
     h = SimpleNamespace(ship=ship, runtime=runtime, venv=runtime / 'venv', record=runtime / install.RECORD,
                         target=tmp_path / 'target', calls=[], running=False, proof_error=None,
-                        pip_writes_qd=True, statuses=[])
+                        version_failure=None, statuses=[])
     h.share = h.venv / 'share/quarterdeck'
+    staged = runtime / 'venv.backup'
     declared_target(h.target, {'standing-orders/laws.md': 'target laws\n',
                                'ships/drydock/ship.toml': 'target drydock\n'})
 
@@ -411,21 +412,36 @@ def harness(drydock, tmp_path, monkeypatch):
     def run(argv, doing, timeout=None, **kwargs):
         if argv[0] == 'cp':
             h.calls.append('cp')
+            assert (Path(argv[-2]), Path(argv[-1])) == (h.venv, staged)
             shutil.copytree(argv[-2], argv[-1], symlinks=True)
         elif argv[1:3] == ['-m', 'venv']:
             h.calls.append('venv')
-            write(Path(argv[-1]) / 'bin/python', '')
+            assert Path(argv[-1]) == staged
+            write(staged / 'bin/python', '').chmod(0o755)
         elif argv[1:3] == ['-m', 'pip']:
             h.calls.append('pip')
-            if h.pip_writes_qd:
-                qd = write(h.venv / 'bin/qd', '#!/bin/sh\necho "qd synthetic-test"\n')
-                qd.chmod(0o755)
+            assert Path(argv[0]) == staged / 'bin/python' and executable(Path(argv[0]))
+            assert '--no-compile' in argv
+            write(staged / 'bin/qd', '#!/bin/sh\necho "qd synthetic-test"\n').chmod(0o755)
+        elif argv[1:4] == ['-I', '-m', 'compileall']:
+            h.calls.append('compileall')
+            assert Path(argv[0]) == staged / 'bin/python' and executable(Path(argv[0]))
+            assert Path(argv[-1]) == staged / 'lib'
+            assert Path(argv[argv.index('-s') + 1]) == staged
+            assert Path(argv[argv.index('-p') + 1]) == h.venv
         elif doing == 'checking live package, prefix and resources':
             h.calls.append(('origin', argv[-1]))
             package = h.venv / 'lib/synthetic-test/quarterdeck'
             return SimpleNamespace(stdout=json.dumps(dict(package=str(package), package_digest='f' * 64)), returncode=0)
         else:
             h.calls.append(('proof', argv[-1]))
+            assert Path(argv[0]) == h.venv / 'bin/qd' and argv[-1] in ('--version', 'laws', '--help')
+            if argv[-1] == '--version':
+                # Inject the launch failure after the staged executables have passed publication.
+                if h.version_failure == 'missing':
+                    Path(argv[0]).unlink()
+                elif h.version_failure == 'not-executable':
+                    Path(argv[0]).chmod(0o644)
             if not executable(Path(argv[0])):
                 raise ShipError(f'{doing} failed (exit 126)')  # what _run says when the program cannot run
             if argv[-1] != '--version' and h.proof_error is not None:
@@ -459,7 +475,7 @@ def harness(drydock, tmp_path, monkeypatch):
 def existing_venv(h, python=True):
     (h.venv / 'bin').mkdir(parents=True)
     if python:
-        (h.venv / 'bin/python').touch()
+        write(h.venv / 'bin/python', '').chmod(0o755)
 
 
 def earlier_copy(h, commit=PRIOR, *, proven=True):
@@ -509,7 +525,7 @@ def test_claude_failed_proof_restores_a_half_made_preexisting_venv(harness):
     assert 'synthetic' not in str(raised.value)
     assert h.venv.is_dir() and files_under(h.venv) == {}, 'the half-made environment is back as it was'
     assert not os.path.lexists(h.runtime / 'venv.prev')
-    assert h.calls == ['cp', 'venv', 'pip', *PROOF_SEQUENCE] and 'start' not in h.calls
+    assert h.calls == ['cp', 'venv', 'pip', 'compileall', *PROOF_SEQUENCE]
     assert_failed(h)
 
 
@@ -556,13 +572,16 @@ def test_claude_installed_version_failure_is_marked_as_the_version_step(harness,
     """The record names the step that actually failed: the version query, never a proof that did not run."""
     h = harness
     existing_venv(h)
-    h.pip_writes_qd = False
+    h.version_failure = command
+    incumbent_qd = h.venv / 'bin/qd'
     if command == 'not-executable':
-        write(h.venv / 'bin/qd', '#!/bin/sh\necho "qd synthetic-test"\n').chmod(0o644)
+        write(incumbent_qd, 'unproven earlier launcher\n').chmod(0o644)
+    before = files_under(h.venv)
     with pytest.raises(ShipError, match='proving'):
         install.upgrade(h.ship, 'HEAD', h.tmux)
-    assert (h.venv / 'bin/python').exists()
-    assert ('proof', '--version') in h.calls and ('proof', 'laws') not in h.calls
+    assert files_under(h.venv) == before
+    assert not os.access(incumbent_qd, os.X_OK)
+    assert h.calls == ['cp', 'pip', 'compileall', *PROOF_SEQUENCE[:-1]]
     assert_failed(h, step='--version')
 
 
@@ -632,7 +651,7 @@ def test_claude_existing_venv_without_record_is_unknown_not_initial(harness):
     installed = next(line for line in proofs if line.startswith('installed '))
     assert 'was unknown' in installed and 'no proven previous copy' in installed
     assert not any('checkout' in line or 'first' in line for line in proofs)
-    assert h.calls == ['cp', 'pip', *PROOF_SEQUENCE]
+    assert h.calls == ['cp', 'pip', 'compileall', *PROOF_SEQUENCE]
     data = json.loads(h.record.read_text())
     assert data['previous'] is None and data['current']['commit'] == TARGET
     assert (h.runtime / f'requests/upgrade-rebrief-{TARGET}.json').exists()
@@ -710,8 +729,7 @@ def test_claude_resource_failure_after_pip_restores_the_earlier_copy(harness, mo
     with pytest.raises(ShipError, match='resource synchronization failed') as raised:
         install.upgrade(h.ship, 'HEAD', h.tmux)
     assert 'resource step failure' not in str(raised.value)
-    assert 'pip' in h.calls and not any(isinstance(call, tuple) for call in h.calls), 'no proof ran'
-    assert h.calls[-1] == 'start' and h.running
+    assert h.calls == ['stop', 'cp', 'pip', 'compileall', 'start'] and h.running
     assert files_under(h.share) == {'standing-orders/laws.md': b'earlier laws\n'}
     assert_failed(h, phase='resources', step='resource synchronization failed', current=PRIOR)
 
