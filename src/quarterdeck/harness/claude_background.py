@@ -52,6 +52,11 @@ TERMINAL = frozenset({'completed', 'failed', 'killed'})
 # (toolUseResult {persistent, taskId, timeoutMs}) and an envelope whose summary is followed by exactly one <event>,
 # in two forms: task-id alone while it runs, or task-id, tool-use-id, output-file and status when it ends.
 MONITOR_VERSIONS = frozenset({VERSION})
+# Every version on which a Monitor form was measured: its own forms on MONITOR_VERSIONS, the linked ones on
+# LINKED_VERSION. On any other version a Monitor call or its notice is no form the reader knows: it holds, under
+# this fixed reason, and never reads as input.
+MONITOR_MEASURED = MONITOR_VERSIONS | {LINKED_VERSION}
+UNMEASURED_MONITOR = 'monitor-version-unmeasured'
 # Claude Code's own note on a killed task when it stopped the command itself, under memory pressure while the
 # session was idle: measured byte for byte the same on every instance, it says the command ended, so the kill ends
 # the task. Measured on Claude Code 2.1.317 only, on two carriers: the queue enqueue and the user task-notification
@@ -887,7 +892,8 @@ class TaskNoticeQueue:
         self.background.end(task, 'failed', pending.at)
         return True
 
-    NAMED = frozenset({'stopped', UNPROVED_MONITOR_LAUNCH})  # holds with their own proofs, never discharged here
+    # Holds with their own proofs, never discharged here.
+    NAMED = frozenset({'stopped', UNPROVED_MONITOR_LAUNCH, UNMEASURED_MONITOR})
     # Ownership and attribution that no consumption settles: whose event a Monitor callback is, which Bash task a
     # dequeued notice or a failed callback belongs to, and which watch an early notice binds. The enqueue may be
     # consumed while these stay held, in each walk by its own evidence.
@@ -1147,6 +1153,9 @@ class TaskNoticeQueue:
         if complete:
             self.track_turn(entry, at)
             self._note_calls(entry)
+        if self.unmeasured_monitor(entry):
+            self.hold(UNMEASURED_MONITOR)
+            return kind != 'assistant', None  # a notice is no input and no receipt; a call's row stays its turn's
         # On a release measured again, only an own Bash notice already pending here, on the same version, is read.
         remeasured = (pending is not None and pending.version != LINKED_VERSION and pending.notice.kind == 'bash'
                       and pending.version in DEQUEUE_VERSIONS and entry.get('version') == pending.version)
@@ -1270,6 +1279,33 @@ class TaskNoticeQueue:
         self._unknown('queue-disposition-unproved')
         # A different queue operation stays with the ordinary queue reader.
         return False, None
+
+    def unmeasured_monitor(self, entry):
+        """A Monitor call, or a notice of one, on a version where no Monitor form is measured: its event notice, or
+        any notice naming a Monitor call read on such a version, in a queue operation, a recorded notice row or a
+        queued_command attachment."""
+        kind = entry.get('type')
+        version = self.version if kind == 'queue-operation' else entry.get('version')
+        if version in MONITOR_MEASURED:
+            return False
+        message = entry.get('message') if isinstance(entry.get('message'), dict) else {}
+        content = message.get('content')
+        if kind == 'assistant':
+            return isinstance(content, list) and any(
+                isinstance(block, dict) and block.get('type') == 'tool_use' and block.get('name') == 'Monitor'
+                for block in content)
+        text = None
+        if kind == 'queue-operation' and entry.get('operation') in ('enqueue', 'remove'):
+            text = entry.get('content')
+        elif (kind == 'user' and isinstance(entry.get('origin'), dict)
+              and entry['origin'].get('kind') == 'task-notification'):
+            text = content
+        elif kind == 'attachment' and isinstance(entry.get('attachment'), dict):
+            attachment = entry['attachment']
+            if attachment.get('type') == 'queued_command' and attachment.get('commandMode') == 'task-notification':
+                text = attachment.get('prompt')
+        return isinstance(text, str) and (monitor_event(text) is not None
+                                          or bool(set(identities(text)) & self.background.unmeasured_monitors))
 
     def _window_row(self, entry):
         """A row the measured absorptions admit between the enqueue and their opening row: the turn's own rows and
@@ -1526,6 +1562,7 @@ class BackgroundBash:
         self.call_carriers = {}
         self.task_calls = {}
         self.unknown_calls = set()
+        self.unmeasured_monitors = set()  # Monitor calls read on a version where no Monitor form is measured
         self.unbound = False
         self.monitor_calls = set()
         self.stopped_monitors = set()
@@ -1568,6 +1605,11 @@ class BackgroundBash:
             return
         if name == 'Monitor' and isinstance(call, str) and call and version in MONITOR_VERSIONS:
             self.monitor_calls.add(call)
+            return
+        if name == 'Monitor' and version not in MONITOR_MEASURED:
+            self.unbound = True  # its task runs unseen: the tools stay unknown
+            if isinstance(call, str) and call:
+                self.unmeasured_monitors.add(call)
             return
         if name not in ('Bash', 'TaskStop'):
             return

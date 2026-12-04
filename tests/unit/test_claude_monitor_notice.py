@@ -4,15 +4,17 @@ Measured on Claude Code 2.1.317 records, shape only: a Monitor call whose result
 timeoutMs}, and its <task-notification> with exactly one <event> after its summary, in two forms: task-id alone
 while it runs, or task-id, tool-use-id, output-file and status when it ends. Its carriers are the queue enqueue
 and remove, the queued_command attachment with origin {kind, producer}, and the user row. A notice the reader
-cannot parse used to turn the whole record's tool state unknown; it now holds only a Bash task it names.
-Identities and text are synthetic.
+cannot parse used to turn the whole record's tool state unknown; it now holds only a Bash task it names. A Monitor
+notice written by a release where no Monitor form is measured holds the queue under its own fixed reason, whatever
+its carrier. Identities and text are synthetic.
 """
 from __future__ import annotations
 
 import pytest
 
-from quarterdeck import idle
-from tests.unit.test_claude_background_ordinary import CALL, TASK, call, ended, prompt, read, result, row, text
+from quarterdeck import idle, input_receipt
+from quarterdeck.harness import claude, claude_background
+from tests.unit.test_claude_background_ordinary import AT, CALL, TASK, call, ended, prompt, read, result, row, text
 
 MONITOR, MONITOR_TASK = 'call-monitor-larch', 'task-monitor-larch'
 VERSION = '2.1.317'
@@ -107,8 +109,21 @@ def test_an_unparseable_notice_naming_a_bash_task_holds_that_task(tmp_path):
     assert state.pending_tools is None, 'the Bash task it names is unknown, never ended'
 
 
-def test_an_unmeasured_versions_monitor_notice_still_holds_only_itself(tmp_path):
+def test_an_unmeasured_versions_monitor_notice_holds_the_queue_under_its_fixed_reason(tmp_path):
+    # The call is measured (2.1.317); its notice, carried only by the queued_command attachment, is written by a
+    # release where no Monitor form is measured. It is no form the reader knows: unknown, never input or receipt.
+    payload = event('ended')
     rows = bash_done() + [prompt(4.5, 'synthetic watch request'), *monitor_started(5), ended(6.5),
-                          *flat(carried(event('ended'), 'attachment', 7, version='2.1.399')), *replied(8)]
+                          *flat(carried(payload, 'attachment', 7, version='2.1.399')), *replied(8)]
+    record, state = read(tmp_path, rows)
+    assert state.pending_tools is None and state.queue_error is not None
+    assert state.queue_holds == ('task queue: ' + claude_background.UNMEASURED_MONITOR,)
+    assert payload not in [item.text for item in claude.inputs(record)]
+    assert input_receipt.confirmed(claude.ClaudeHarness(), record, payload, AT) is None
+
+
+def test_the_same_notice_on_the_measured_version_still_reads_as_the_monitors_own(tmp_path):
+    rows = bash_done() + [prompt(4.5, 'synthetic watch request'), *monitor_started(5), ended(6.5),
+                          *flat(carried(event('ended'), 'attachment', 7)), *replied(8)]
     _, state = read(tmp_path, rows)
-    assert state.pending_tools == ()
+    assert state.pending_tools == () and state.queue_error is None
