@@ -450,13 +450,15 @@ class Store:
             try:
                 compaction.protect_closure(runtime, viewed)
                 compaction.admitting(runtime, viewed)
-                delivery_hold.admitting(runtime, self, viewed)
             except ShipError as error:
                 # Only this fixed producer reason is safe to show in a hold.
                 if error.args == (DROP_ADMISSION_REASON,):
                     raise _AdmissionRefused(DROP_ADMISSION_REASON) from None
                 raise
-            return publish()
+            published = publish()
+            # Only a published handoff arms a hold, under the same admission: a failed publication arms nothing.
+            delivery_hold.admitting(runtime, self, viewed)
+            return published
 
     def _write(self, message: Message) -> Path:
         """Publish while the caller holds admission; fixed-intent recovery verifies first."""
@@ -2359,8 +2361,9 @@ class Attempts:
             from . import delivery_hold  # a seat's handoff to its fresh start: the successor carries what it holds
             armed = delivery_hold.handoffs(runtime, seat)
             waiting = [m for m in waiting if m.id not in armed]
-            if any(delivery_hold.ordinary(m) for m in waiting) and delivery_hold.held(runtime, store, seat):
-                waiting = [m for m in waiting if not delivery_hold.ordinary(m)]
+            hold = delivery_hold.in_force(runtime, store, seat) if any(map(delivery_hold.ordinary, waiting)) else None
+            if hold is not None:
+                waiting = [m for m in waiting if not delivery_hold.ordinary(m, hold)]
         # Settlement can affect only informational ship reports still eligible
         # for delivery. Accepted history must not trigger another notice scan.
         if not any(m.sender == SHIP and m.kind == 'report' for m in waiting):

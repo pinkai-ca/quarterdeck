@@ -1409,7 +1409,9 @@ class Service:
                 from . import delivery_hold  # read under the same admission that armed it: no attempt is opened
                 if message.id in delivery_hold.handoffs(self.runtime, seat.name):
                     return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
-                if delivery_hold.holds(self.runtime, self.store, seat.name, message, now=post.now()):
+                # The one look of an attempt already open goes on: it was in flight before any hold.
+                if (not pending_delivery.retyping(seat.name, message.id)
+                        and delivery_hold.holds(self.runtime, self.store, seat.name, message, now=post.now())):
                     return f'{message.short} to {seat.name} · {delivery_hold.HELD_DETAIL}'
                 if not pr_screen.admits(self.runtime, seat.name, message.id):  # a hold set since the first look
                     return f'{message.short} to {seat.name} · waits: {pr_screen.SCREENING}'
@@ -1900,6 +1902,9 @@ class Service:
                 from . import delivery_hold
                 if message.id in delivery_hold.handoffs(self.runtime, seat.name):
                     return f'{seat.name}: its handoff waits for its fresh start; it is not typed'
+                # Refused before anything below can cancel or change an attempt: a resend is never turned blind here.
+                if delivery_hold.holds(self.runtime, self.store, seat.name, message, now=post.now()):
+                    return delivery_hold.RESEND_HELD.format(short=message.short, seat=seat.name)
                 from . import refusal
                 if message.id in refusal.excluded(self.runtime, seat.name):
                     return (f"{message.short}: {seat.name}'s provider refused its conversation at this message; "

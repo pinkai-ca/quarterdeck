@@ -1110,6 +1110,11 @@ def _looked_before(seat: Seat, message: post.Message, attempts: Sequence[post.At
     return any(p.data.get("look", {}).get("outcome") in ("retyped", "second delivery") for p in _named(seat, names, known))
 
 
+def retyping(seat: str, message_id: str) -> bool:
+    """Whether this message's own journal is being retyped now by its one look: an attempt already in flight."""
+    return any(Path(path).parent.name == seat and Path(path).name.startswith(f'{message_id}-') for path in _RETYPING)
+
+
 def one_look(service: Service, seat: Seat, attempts: Sequence[post.Attempt] | None = None) -> list[str]:
     from . import lifecycle
 

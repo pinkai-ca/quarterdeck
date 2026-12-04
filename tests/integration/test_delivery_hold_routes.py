@@ -15,7 +15,8 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 def armed(case):
     with post.admission(case.ship.runtime, case.name):
-        data = delivery_hold.arm(case.ship.runtime, case.store, case.handoff, case.order, now=post.now())
+        data = delivery_hold.arm(case.ship.runtime, case.store, case.handoff, case.order, owner='refresh',
+                                 operator=str(case.ship.operator).lower(), now=post.now())
     assert data is not None and delivery_hold.held(case.ship.runtime, case.store, case.name)
     return data
 
@@ -27,13 +28,14 @@ def attempted(case, message):
 def test_the_door_and_a_resend_open_no_attempt_while_it_holds(ship, tmux, monkeypatch):
     case = Case(ship, tmux, monkeypatch)
     armed(case)
-    later = case.store.new('order', 'operator', 'worker-1', 'synthetic later work')
+    later = case.store.new('order', 'synthetic-sender', 'worker-1', 'synthetic later work')
     for _ in range(3):
         case.service.deliveries()
     assert later.id not in post.Attempts(ship.runtime).latest(), 'no attempt was opened'
     assert 'synthetic later work' not in tmux.capture(case.seat.pane().id, history=200)
     assert case.service.answer({'kind': 'resend', 'message': later.id}) == (
-        f'{later.short} to worker-1 · {delivery_hold.HELD_DETAIL}')
+        delivery_hold.RESEND_HELD.format(short=later.short, seat='worker-1'))
+    assert later.id not in post.Attempts(ship.runtime).latest(), 'the resend changed no attempt'
 
 
 def test_the_refresh_act_takes_it_over_and_carries_every_held_post_once(ship, tmux, monkeypatch):
@@ -41,7 +43,7 @@ def test_the_refresh_act_takes_it_over_and_carries_every_held_post_once(ship, tm
     attempts = case.service.attempts  # the request reached the seat before it answered, as in life
     attempts.close(attempts.open(case.order, 'worker-1', None, None, None), 'delivered')
     armed(case)
-    later = case.store.new('order', 'operator', 'worker-1', 'synthetic held work')
+    later = case.store.new('order', 'synthetic-sender', 'worker-1', 'synthetic held work')
     case.service.deliveries()
     assert attempted(case, later) is None
     said = case.act()
@@ -59,7 +61,7 @@ def test_a_persons_watch_prints_nothing_held_and_resumes_after_cancel(ship, tmux
     text, opened = post.wait(ship.runtime, 'desk', interval=0.1, stop_after=2)
     post.printed(ship.runtime, opened)  # the request itself reaches the person's seat as ever
     armed(case)
-    later = case.store.new('order', 'operator', 'desk', 'synthetic person work')
+    later = case.store.new('order', 'synthetic-sender', 'desk', 'synthetic person work')
     assert post.wait(ship.runtime, 'desk', interval=0.1, stop_after=0.5) is None, 'the watch prints nothing held'
     assert delivery_hold.cancel(ship.runtime, 'desk')['state'] == 'cancelled'
     text, opened = post.wait(ship.runtime, 'desk', interval=0.1, stop_after=2)

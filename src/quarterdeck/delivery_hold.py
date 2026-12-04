@@ -1,15 +1,17 @@
 """Ordinary deliveries held between a seat's qualifying handoff and its fresh start.
 
-When a seat publishes the handoff that answers its own open refresh or compaction request, the post admission arms a
-hold for that seat, bound to the request, the handoff's id and bytes, the seat's launch and the machine's boot. For
-ten minutes from that publication, ordinary posts to the seat are held from every delivery route (the door, a resend,
-the inbox watch and its wake): none opens an attempt, and the fresh start carries every one of them, open, in the
-successor's index. Ship messages and alarms keep their own route. An attempt already in flight goes on.
+When a seat publishes the handoff that answers its own open refresh or compaction request, proved by its own posting
+process in its open turn, the same post admission arms a hold for that seat once the handoff is published, bound to
+the request, the handoff's id and bytes, the seat's launch and the machine's boot. For ten minutes from that
+publication, ordinary posts to the seat are held from every delivery route (the door, a resend, the inbox watch and
+its wake): none opens an attempt, and the fresh start carries every one of them, open, in the successor's index. Ship
+messages, alarms and the operator's own posts keep their route. An attempt already in flight goes on.
 
-The hold ends at its deadline, by `qd fresh --cancel`, when the boot or the seat's launch changes, or when a fresh
-start takes it over into its own launch and then records the successor (done) or fails (failed). Ordinary delivery
-then resumes by its own arrival and retry paths. A handoff arms one hold at most: it never reopens one. A hold file
-that cannot be read holds nothing and authorizes no fresh start; the status line says so.
+The hold ends at its deadline, by `qd fresh --cancel`, when the boot or the seat's launch changes, when its request can
+no longer be used, or when a fresh start takes it over into its own launch and then records the successor (done) or
+fails (failed). Ordinary delivery then resumes by its own arrival and retry paths. One hold per request and per
+handoff, never extended: a second qualifying handoff while one runs arms nothing. A hold file that cannot be read
+holds nothing, authorizes no fresh start and says so on the status line; cancel ends it.
 """
 
 from __future__ import annotations
@@ -27,10 +29,12 @@ VERSION = 1
 HOLD = timedelta(minutes=10)
 STATES = ('holding', 'taken', 'expired', 'cancelled', 'failed', 'done')
 ENDED = ('expired', 'cancelled', 'failed', 'done')
-USED_KEPT = 32  # the handoffs a seat has armed holds with, newest last: none arms a second
+OWNERS = ('refresh', 'compaction')  # the record that owns the request the handoff answers
+KEPT = 32  # the handoffs and requests a seat has armed holds with, newest last: none arms a second
 LINE = '{seat}: deliveries held for fresh start'
 UNREADABLE = '{seat}: delivery hold unreadable; deliveries go on and it authorizes no fresh start'
 HELD_DETAIL = 'held for its fresh start; carried by the successor'
+RESEND_HELD = '{short}: {seat} holds its deliveries for its fresh start; not resent, the successor carries it'
 
 
 def folder(runtime) -> Path:
@@ -64,22 +68,33 @@ def launch(runtime, seat) -> dict | None:
     return {key: data.get(key) for key in ('pane', 'pid', 'at')}
 
 
+def _moment(text):
+    value = datetime.fromisoformat(text)
+    if value.tzinfo is None:
+        raise ValueError('a hold time without its zone')
+    return value
+
+
 def load(runtime, seat) -> dict | None:
+    """The seat's hold, or None; any field out of form reads as unreadable (ShipError), never another error."""
     try:
         data = json.loads(path(runtime, seat).read_text())
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as error:
         raise ShipError('delivery hold unreadable') from error
-    keys = ('request', 'handoff', 'digest', 'boot', 'at', 'until', 'state')
-    if (not isinstance(data, dict) or data.get('version') != VERSION or data.get('seat') != seat
-            or any(not isinstance(data.get(key), str) for key in keys) or data['state'] not in STATES
-            or not isinstance(data.get('launch'), dict) or not isinstance(data.get('used'), list)
-            or any(not isinstance(item, str) for item in data['used'])):
-        raise ShipError('delivery hold unreadable')
     try:
-        datetime.fromisoformat(data['at']), datetime.fromisoformat(data['until'])
-    except ValueError as error:
+        strings = ('request', 'handoff', 'digest', 'boot', 'at', 'until', 'state', 'owner', 'operator')
+        if (not isinstance(data, dict) or data.get('version') != VERSION or data.get('seat') != seat
+                or any(not isinstance(data.get(key), str) for key in strings) or data['state'] not in STATES
+                or data['owner'] not in OWNERS or not isinstance(data.get('launch'), dict)
+                or set(data['launch']) != {'pane', 'pid', 'at'}
+                or any(not isinstance(data.get(key), list) or any(not isinstance(item, str) for item in data[key])
+                       for key in ('used', 'requests'))):
+            raise ValueError('delivery hold form')
+        if not _moment(data['at']) < _moment(data['until']):
+            raise ValueError('delivery hold times')
+    except (ValueError, TypeError, KeyError) as error:
         raise ShipError('delivery hold unreadable') from error
     return data
 
@@ -90,53 +105,7 @@ def save(runtime, seat, data) -> None:
     durable.replace_file(target, json.dumps(data, sort_keys=True) + '\n')
 
 
-def arm(runtime, store, message, request, *, now) -> dict | None:
-    """Under the seat's post admission, before the handoff is published: a prepared hold, effective only once that
-    exact handoff is in the store (active() checks it). Single use: a handoff that armed a hold never arms another."""
-    seat = message.to
-    try:
-        prior = load(runtime, seat)
-    except ShipError:
-        return None  # an unreadable hold is never overwritten by a guess
-    used = list(prior['used']) if prior else []
-    if message.id in used or prior and prior['state'] == 'taken':
-        return None  # single use; a start that took a hold over keeps it until it ends
-    current_launch = launch(runtime, seat)
-    if current_launch is None or not all(current_launch.values()):
-        return None
-    data = dict(version=VERSION, seat=seat, request=request.id, handoff=message.id, digest=digest(message),
-                launch=current_launch, boot=boot() or '', at=now.isoformat(), until=(now + HOLD).isoformat(),
-                state='holding', used=(used + [message.id])[-USED_KEPT:])
-    save(runtime, seat, data)
-    return data
-
-
-def qualifying(runtime, store, message):
-    """The open request a seat's handoff answers, where the refresh or compaction record owns that request: an
-    order from the seat to itself replying to an open order to it, either the refresh request (held_back) or the
-    compaction journal's own threshold request. Else None."""
-    if message.kind != 'order' or message.sender != message.to or not message.re:
-        return None
-    try:
-        request = store.get(message.re)
-    except ShipError:
-        return None
-    if request.kind != 'order' or request.to != message.to or not store.is_open(request):
-        return None
-    from . import compaction, handoff_refresh
-    if handoff_refresh.held_back(runtime, store, message):
-        return request
-    try:
-        data = compaction.load(runtime, message.to)
-    except ShipError:
-        return None
-    from .post import Message
-    try:
-        owned = data and data.get('request') and Message.from_json(data['request']).id == request.id
-    except (ValueError, TypeError, KeyError, ShipError):
-        return None
-    return request if owned else None
-
+# -- the drop-time proof ---------------------------------------------------------------------------------------------
 
 def proofs(runtime) -> Path:
     return Path(runtime) / 'post' / 'handoff-proofs'
@@ -173,37 +142,47 @@ def open_turn(seat) -> dict | None:
 
 def prove(ship, message) -> Path | None:
     """At drop time, before the drop exists: the posting process's own proof and its open turn, in a private
-    sidecar bound to the drop's id and bytes, the seat, its launch and the request it answers. Without a proof
-    (any doubt here) the post goes on as ever and no hold is armed for it."""
-    from . import request_queue
+    sidecar bound to the drop's id and bytes, the seat, its launch and the request it answers. Any doubt or failure
+    here, a write failure among them, leaves no proof: the post goes on as ever and no hold is armed for it."""
     if message.kind != 'order' or message.sender != message.to or not message.re:
         return None
+    target = None
     try:
+        from . import request_queue
         seat = _seat(ship, message.sender)
         origin = request_queue.launch_binding(seat)
         own = request_queue.own_proof(seat.name, origin)
         turn = open_turn(seat)
+        if turn is None:
+            return None
+        data = dict(version=VERSION, drop=message.id, digest=digest(message), seat=seat.name, request=message.re,
+                    launch=origin, own=own, turn=turn)
+        target = proofs(ship.runtime) / f'{message.id}.json'
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        durable.replace_file(target, json.dumps(data, sort_keys=True) + '\n')
+        target.chmod(0o600)
+        return target
     except Exception:
+        if target is not None:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
         return None
-    if turn is None:
-        return None
-    data = dict(version=VERSION, drop=message.id, digest=digest(message), seat=seat.name, request=message.re,
-                launch=origin, own=own, turn=turn)
-    target = proofs(ship.runtime) / f'{message.id}.json'
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    durable.replace_file(target, json.dumps(data, sort_keys=True) + '\n')
-    target.chmod(0o600)
-    return target
 
 
 def _consume(runtime, message) -> dict | None:
-    """The drop's own proof, taken once under the seat's admission: read, then removed whatever it shows."""
+    """The drop's own proof, taken once under the seat's admission: read, then removed whatever it shows. Every
+    post consumes its own sidecar, so none is left behind for a post that does not qualify."""
     target = proofs(runtime) / f'{message.id}.json'
     try:
         data = json.loads(target.read_text())
     except (OSError, ValueError):
         data = None
-    target.unlink(missing_ok=True)
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        pass
     keys = ('drop', 'digest', 'seat', 'request')
     if (not isinstance(data, dict) or data.get('version') != VERSION
             or any(not isinstance(data.get(key), str) for key in keys)
@@ -215,89 +194,181 @@ def _consume(runtime, message) -> dict | None:
     return data
 
 
-def proved(runtime, message, proof) -> bool:
+def proved(runtime, message, proof):
     """The drop-time proof still holds at admission: the same launch the filer descended from, and the same joined
-    record and open turn read once now. A post that waited into another turn is not bound to that later turn."""
-    from . import request_queue
+    record and open turn read once now; the seat when it does, else None. A post that waited into another turn is
+    not bound to that later turn."""
     try:
+        from . import request_queue
         seat = _seat_at(runtime, message.to)
         origin = request_queue.launch_binding(seat)
+        if origin is None or proof['launch'] != origin:
+            return None
+        if not request_queue.proved_own(seat.name, dict(caller=seat.name, own=proof['own'], origin=proof['launch']),
+                                        origin):
+            return None
+        return seat if open_turn(seat) == proof['turn'] else None
     except Exception:
-        return False
-    if origin is None or proof['launch'] != origin:
-        return False
-    if not request_queue.proved_own(seat.name, dict(caller=seat.name, own=proof['own'], origin=proof['launch']),
-                                    origin):
-        return False
-    return open_turn(seat) == proof['turn']
+        return None
+
+
+# -- arming ----------------------------------------------------------------------------------------------------------
+
+def qualifying(runtime, store, message):
+    """(request, owner) for a seat's handoff answering an open order to it that the refresh rule (held_back) or the
+    compaction journal (its own threshold request) owns; else None."""
+    if message.kind != 'order' or message.sender != message.to or not message.re:
+        return None
+    try:
+        request = store.get(message.re)
+    except ShipError:
+        return None
+    if request.kind != 'order' or request.to != message.to or not store.is_open(request):
+        return None
+    from . import handoff_refresh
+    if handoff_refresh.held_back(runtime, store, message):
+        return request, 'refresh'
+    return (request, 'compaction') if _compaction_request(runtime, message.to) == request.id else None
+
+
+def _compaction_request(runtime, seat) -> str | None:
+    from . import compaction
+    from .post import Message
+    try:
+        data = compaction.load(runtime, seat)
+        return Message.from_json(data['request']).id if data and data.get('request') and not data.get('disabled') \
+            else None
+    except (ShipError, ValueError, TypeError, KeyError):
+        return None
+
+
+def arm(runtime, store, message, request, *, owner, operator, now) -> dict | None:
+    """Under the seat's post admission, once the handoff is published. One hold per request and per handoff, never
+    extended: a hold still in force is never replaced, and an unreadable one is never overwritten by a guess."""
+    seat = message.to
+    try:
+        prior = load(runtime, seat)
+    except ShipError:
+        return None
+    used, requests = (list(prior['used']), list(prior['requests'])) if prior else ([], [])
+    if message.id in used or request.id in requests:
+        return None
+    if prior is not None and _in_force(runtime, store, prior, now=now):
+        return None
+    current_launch = launch(runtime, seat)
+    if current_launch is None or not all(current_launch.values()):
+        return None
+    data = dict(version=VERSION, seat=seat, request=request.id, owner=owner, operator=operator, handoff=message.id,
+                digest=digest(message), launch=current_launch, boot=boot() or '', at=now.isoformat(),
+                until=(now + HOLD).isoformat(), state='holding', used=(used + [message.id])[-KEPT:],
+                requests=(requests + [request.id])[-KEPT:])
+    save(runtime, seat, data)
+    return data
 
 
 def admitting(runtime, store, message) -> None:
-    """Under the addressee's admission, before publication: a qualifying handoff, proved by its own posting process
-    in its open turn, arms the seat's hold. Without that proof it is filed as ever and arms nothing."""
+    """Under the addressee's admission, right after the post is published: its proof sidecar is consumed, whatever
+    the post, and a qualifying handoff proved by its own posting process in its open turn arms the seat's hold."""
     from . import post
-    if (request := qualifying(runtime, store, message)) is None:
-        return
     proof = _consume(runtime, message)
-    if proof is not None and proved(runtime, message, proof):
-        arm(runtime, store, message, request, now=post.now())
+    if proof is None or (found := qualifying(runtime, store, message)) is None:
+        return
+    if (seat := proved(runtime, message, proof)) is not None:
+        request, owner = found
+        arm(runtime, store, message, request, owner=owner, operator=str(seat.ship.operator).lower(), now=post.now())
 
+
+# -- reading ---------------------------------------------------------------------------------------------------------
 
 def _current(runtime, data, *, now) -> bool:
     """The hold's own conditions: its boot and the seat's launch unchanged and its deadline not passed. A start that
     took it over keeps it past the deadline, but never more than one more HOLD: a start lost on the way holds no
-    seat for good."""
-    limit = datetime.fromisoformat(data['until']) + (HOLD if data['state'] == 'taken' else timedelta(0))
+    seat for good, and a stale takeover counts as ended."""
+    limit = _moment(data['until']) + (HOLD if data['state'] == 'taken' else timedelta(0))
     return (data['boot'] != '' and data['boot'] == (boot() or '') and data['launch'] == launch(runtime, data['seat'])
             and now < limit)
 
 
-def active(runtime, store, seat, *, now) -> dict | None:
-    """The hold in force for this seat, or None: holding or taken over, current, and its exact handoff published."""
-    data = load(runtime, seat)
-    if data is None or data['state'] not in ('holding', 'taken') or not _current(runtime, data, now=now):
-        return None
+def _usable(runtime, data) -> bool:
+    """Whether the request the hold serves can still be used: a refresh request its rule has not refused or failed,
+    or the compaction journal's own request still. An unreadable refresh use counts as unusable."""
+    if data['owner'] == 'compaction':
+        return _compaction_request(runtime, data['seat']) == data['request']
+    from . import handoff_refresh
+    try:
+        use = json.loads((handoff_refresh.folder(runtime) / f"{data['request']}.json").read_text())
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return isinstance(use, dict) and use.get('phase') not in ('refused', 'failed')
+
+
+def _in_force(runtime, store, data, *, now) -> bool:
+    if data['state'] not in ('holding', 'taken') or not _current(runtime, data, now=now):
+        return False
+    if data['state'] == 'holding' and not _usable(runtime, data):
+        return False
     try:
         published = store.get(data['handoff'])
     except ShipError:
+        return False
+    return digest(published) == data['digest']
+
+
+def active(runtime, store, seat, *, now) -> dict | None:
+    """The hold in force for this seat, or None: holding or taken over, current, its request usable and its exact
+    handoff published. Unreadable raises ShipError, and nothing else."""
+    data = load(runtime, seat)
+    if data is None:
         return None
-    return data if digest(published) == data['digest'] else None
+    try:
+        return data if _in_force(runtime, store, data, now=now) else None
+    except (ValueError, TypeError, KeyError, OSError) as error:
+        raise ShipError('delivery hold unreadable') from error
 
 
-def ordinary(message) -> bool:
-    """A post the hold holds: anything but the ship's own messages, which include its alarms."""
+def ordinary(message, data=None) -> bool:
+    """A post a hold holds: anything but the ship's own messages (its alarms among them), an ack, and the operator's
+    own posts, which are his word as his typing is."""
     from . import post
-    return message.sender != post.SHIP and message.kind != 'ack'
+    if message.sender == post.SHIP or message.kind == 'ack':
+        return False
+    return data is None or message.sender != data.get('operator')
 
 
 def holds(runtime, store, seat, message, *, now) -> bool:
     """Whether an ordinary delivery of MESSAGE to SEAT must wait for the fresh start. Unreadable holds nothing."""
-    if not ordinary(message):
-        return False
     try:
         data = active(runtime, store, seat, now=now)
     except ShipError:
         return False
-    return data is not None and message.id != data['handoff']
+    return data is not None and ordinary(message, data) and message.id != data['handoff']
+
+
+def in_force(runtime, store, seat) -> dict | None:
+    """The hold in force for this seat now, or None; an unreadable hold holds nothing."""
+    from . import post
+    try:
+        return active(runtime, store, seat, now=post.now())
+    except ShipError:
+        return None
 
 
 def held(runtime, store, seat) -> bool:
-    """Whether a hold is in force for this seat now; an unreadable hold holds nothing."""
-    from . import post
-    try:
-        return active(runtime, store, seat, now=post.now()) is not None
-    except ShipError:
-        return False
+    return in_force(runtime, store, seat) is not None
 
 
 def for_successor(runtime, store, seat) -> set[str]:
     """The ordinary posts this seat's running hold keeps for its successor: never attempted, so they neither reached
     nor can reach the current launch. Empty without a hold in force."""
-    if not held(runtime, store, seat):
+    data = in_force(runtime, store, seat)
+    if data is None:
         return set()
     from . import post
     attempted = post.Attempts(runtime).latest()
-    return {message.id for message in store.for_seat(seat) if ordinary(message) and message.id not in attempted}
+    return {message.id for message in store.for_seat(seat)
+            if ordinary(message, data) and message.id != data['handoff'] and message.id not in attempted}
 
 
 def handoffs(runtime, seat) -> set[str]:
@@ -308,6 +379,8 @@ def handoffs(runtime, seat) -> set[str]:
         return set()
     return set(data['used']) if data else set()
 
+
+# -- ending ----------------------------------------------------------------------------------------------------------
 
 def end(runtime, seat, state, *, handoff=None) -> dict | None:
     """Close a running hold (expired, cancelled, failed or done); a named handoff ends only its own hold."""
@@ -324,6 +397,23 @@ def end(runtime, seat, state, *, handoff=None) -> dict | None:
     return data
 
 
+def cancel(runtime, seat) -> dict | None:
+    """Abandon the seat's hold under its admission: ordinary delivery resumes by its own paths. An unreadable hold is
+    ended too: it is set aside, unchanged, beside its place, so that nothing of it is lost and nothing holds."""
+    from . import post
+    with post.admission(runtime, seat):
+        if (ended := end(runtime, seat, 'cancelled')) is not None:
+            return ended
+        try:
+            load(runtime, seat)
+        except ShipError:
+            target = path(runtime, seat)
+            aside = target.with_name(f'{seat}.unreadable-{post.now().strftime("%Y%m%dT%H%M%S%f")}.json')
+            target.replace(aside)
+            return dict(seat=seat, state='cancelled', unreadable=str(aside))
+        return None
+
+
 def take_over(runtime, store, seat, *, now) -> dict | None:
     """A fresh start, under the seat's admission, takes a running hold into its launch: it holds until that start
     records its successor (done) or fails (failed), past the deadline, so that no gap opens between the two."""
@@ -336,13 +426,6 @@ def take_over(runtime, store, seat, *, now) -> dict | None:
     data['state'] = 'taken'
     save(runtime, seat, data)
     return data
-
-
-def cancel(runtime, seat) -> dict | None:
-    """Abandon the seat's running hold under its admission: ordinary delivery resumes by its own paths."""
-    from . import post
-    with post.admission(runtime, seat):
-        return end(runtime, seat, 'cancelled')
 
 
 @contextmanager
@@ -362,14 +445,17 @@ def taken_into(runtime, seat):
         end(runtime, seat, 'done', handoff=data['handoff'])
 
 
+def line(runtime, store, seat, *, now) -> str | None:
+    """The seat's status line for its hold: held, unreadable, or nothing; never an error past the status step."""
+    try:
+        return LINE.format(seat=seat) if active(runtime, store, seat, now=now) is not None else None
+    except ShipError:
+        return UNREADABLE.format(seat=seat)
+    except Exception:
+        return None  # a reading that is not a ship's (a stand-in store) has no hold to name
+
+
 def status(runtime, seats, *, now) -> list[str]:
     from . import post
     store = post.Store(runtime)
-    lines = []
-    for seat in seats:
-        try:
-            if active(runtime, store, seat, now=now) is not None:
-                lines.append(LINE.format(seat=seat))
-        except ShipError:
-            lines.append(UNREADABLE.format(seat=seat))
-    return lines
+    return [found for seat in seats if (found := line(runtime, store, seat, now=now)) is not None]

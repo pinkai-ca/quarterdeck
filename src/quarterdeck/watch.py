@@ -1178,6 +1178,10 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
         if step == 'pending':
             ctx['pending'] = pending = attempts.undelivered(store, name, results=latest)
             ops.append(('waiting', pending, 'extend'))
+            # In the same reading that leaves held posts out of waiting: they are never shown nowhere.
+            runtime = getattr(getattr(seat, 'ship', None), 'runtime', None)
+            if runtime is not None and (words := delivery_hold.line(runtime, store, name, now=post.now())):
+                ops.append(('delivery_holds', words, 'append'))  # law: nothing-waits-silently
             if pending and getattr(getattr(seat, 'spec', None), 'role', None) == 'hand':
                 from . import hand_door
                 for message in pending:  # a hand's one order at a time: what its door holds is named
@@ -1484,7 +1488,6 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         move_holds=move_reasons,
         leftover_seats=leftover_seats(ship),
         refreshes=handoff_refresh.status(ship, lambda name: Seat(ship, ship.seat(name), tmux)),
-        delivery_holds=delivery_hold.status(ship.runtime, sorted(getattr(ship, 'seats', ())), now=post.now()),
         credential_recoveries=credential.recovery_words(ship.runtime),
         raises=raise_notice.unseen(ship.runtime, store),
         request_waits=[request_queue.headline(row) for row in
