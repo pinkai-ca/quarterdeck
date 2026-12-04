@@ -136,7 +136,8 @@ class MessageIndex:
         self.changes = None
         self.revision = None
         self.watch_retry_at = float('-inf')
-        self.watch_notice = file_watch.LocalNotice('post query', 'using store inventory or canonical lookup')
+        self.watch_notice = file_watch.LocalNotice(
+            'post query', 'reusing a current certified inventory when possible, otherwise checking the store')
 
     def __enter__(self):
         return self

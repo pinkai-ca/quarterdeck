@@ -2,7 +2,6 @@
 
 from argparse import Namespace
 from contextlib import closing
-from datetime import datetime, timezone
 import ctypes
 import errno
 import json
@@ -81,9 +80,7 @@ def test_canonical_post_arrival_is_still_read_on_the_polling_pass(standby):
     waiter = service_wait.Arrivals(standby.runtime)
     store = post.Store(standby.runtime)
     assert store.all() == []
-    message = post.Message('ord-20261201-1200-demo-000001', 'order', 'demo', 'other',
-                           datetime(2026, 12, 1, 12, tzinfo=timezone.utc), 'generated', None)
-    store._write(message)
+    message = store.new('order', 'demo', 'other', 'Generated arrival')
     assert not waiter.wait(0.25)
     assert store.all() == [message]
     assert waiter.status()
@@ -299,6 +296,57 @@ def test_missing_and_invalid_status_do_not_invent_or_carry_fallback(tmp_path, mo
     holder.path.write_text(json.dumps(dict(pid=os.getpid(), start=start[0],
                                            issues={'post index': ['private path', 10.0]})))
     assert file_watch.readings(ship) == []
+
+
+@pytest.mark.parametrize('failed', ['replace', 'remove'])
+def test_failed_publication_retries_even_when_the_previous_issue_returns(tmp_path, monkeypatch, failed):
+    clock = [10.0]
+    monkeypatch.setattr('time.monotonic', lambda: clock[0])
+    monkeypatch.setattr(servicectl, 'process_start', lambda pid: '700')
+    publisher = file_watch.Publication(tmp_path, file_watch.SERVICE)
+    a = (('requests', file_watch.reason('registration', errno.ENOSPC)),)
+    b = (('post store', file_watch.reason('registration', errno.EACCES)),)
+    replace = Mock(wraps=file_watch.post_dir.replace_bytes)
+    monkeypatch.setattr(file_watch.post_dir, 'replace_bytes', replace)
+    publisher.update(a)
+    publisher.update(a)
+    assert publisher.path.is_file() and replace.call_count == 1
+
+    if failed == 'replace':
+        with monkeypatch.context() as failure:
+            failure.setattr(replace, 'side_effect', OSError(errno.ENOSPC, 'transient replacement'))
+            publisher.update(b)
+    else:
+        original_unlink = type(publisher.path).unlink
+        def fail_once(path, **kwargs):
+            monkeypatch.setattr(type(path), 'unlink', original_unlink)
+            raise PermissionError('transient removal')
+        monkeypatch.setattr(type(publisher.path), 'unlink', fail_once)
+        publisher.update(())
+    assert not publisher.path.exists()
+    publisher.update(a)
+    assert not publisher.path.exists()
+
+    clock[0] = publisher.retry_at
+    publisher.update(a)
+    assert json.loads(publisher.path.read_text())['issues']['requests'][0] == a[0][1]
+    calls = replace.call_count
+    publisher.update(a)
+    assert replace.call_count == calls
+    publisher.update(())
+    assert not publisher.path.exists()
+
+
+def test_query_notice_allows_reuse_of_a_current_certified_inventory(standby, capsys, monkeypatch):
+    monkeypatch.setattr(post, 'POST_TIMESTAMP_TICK_NS', 0)
+    store = post.Store(standby.runtime)
+    with post_index.MessageIndex(store) as index:
+        assert index.replies('generated') == []
+    standby.library.inotify_init1.side_effect = refuse(errno.EMFILE)
+    with post_index.MessageIndex(store) as index:
+        monkeypatch.setattr(index, '_update', Mock(side_effect=AssertionError('current inventory was reused')))
+        assert index.replies('generated') == []
+    assert 'reusing a current certified inventory when possible' in capsys.readouterr().err
 
 
 def test_unknown_limit_and_counts_and_two_independent_thresholds(tmp_path):

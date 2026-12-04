@@ -81,6 +81,7 @@ class Publication:
             self.published = self.current
 
     def clear(self):
+        self.published = None
         try:
             self.path.unlink(missing_ok=True)
         except OSError:
