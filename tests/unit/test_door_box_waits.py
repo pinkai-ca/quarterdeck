@@ -7,14 +7,15 @@ waits.
 
 import json
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
 from quarterdeck import door as doormod
-from quarterdeck import pending
+from quarterdeck import paste_refusal, pending, post
 from quarterdeck.door import cannot_become, fold_head
 from quarterdeck.harness.types import Box
-from .test_pending_delivery import setup  # noqa: F401
+from .test_pending_delivery import input_row, setup  # noqa: F401
 
 
 class Clock:
@@ -135,12 +136,177 @@ def test_timeout_evidence_uses_its_last_capture_and_same_capture_dimensions(draw
         assert evidence['rows'][-1] == 'partial [masked]'
         assert all(sample not in row and 'unrelated' not in row for row in evidence['rows'])
     elif final_frame == 'unreadable box':
+        assert 'paste_comparison' not in pending.active(seat)[0].data
         assert evidence == {'timed_out': True, 'geometry': [91, 27], 'reading': 'no box',
                             'rows': ['synthetic redraw'] * (pending.SCREEN_ROWS - 2) + ['partial [masked]', clipped_row],
                             'cut': 3}
     else:
+        assert 'paste_comparison' not in pending.active(seat)[0].data
         assert evidence == {'timed_out': True, 'geometry': None, 'reading': 'no pane captured',
                             'rows': [], 'cut': 0}
+
+
+def comparison(proof):
+    fields = json.loads(proof.path.read_text())['paste_comparison']
+    assert set(fields) == {'at', 'geometry', 'ordinary', 'held', 'expected_chars', 'expected_lines',
+                           'shown_chars', 'shown_lines'}
+    assert post.datetime.fromisoformat(fields.pop('at')).utcoffset() is not None
+    return fields
+
+
+@pytest.mark.parametrize('case', ['curly quote', 'wrap', 'empty'])
+def test_a_visible_mismatch_keeps_fixed_whole_box_results(drawn, monkeypatch, case):
+    svc, seat, live, state, _ = drawn
+    if case == 'curly quote':
+        body, draw = "Here's a unique sentence.", lambda text, _: text.replace("'", '’')
+    elif case == 'wrap':
+        # The held rule accepts the exact edge before the next logical line. The
+        # ordinary editor expects its additional empty row after that edge.
+        width = live['pane'].width
+        body, draw = 'x' * seat.harness.box_columns(width) + '\nend', lambda text, _: text
+    else:
+        body, draw = 'Unique message for an empty drawing.', lambda *_: ''
+    state['draw'] = draw
+    read_pane = seat.read_pane
+    captured = []
+
+    def capture():
+        pane, raw = read_pane()
+        if state['pasted_at'] is not None:
+            if case == 'curly quote':
+                pane = replace(pane, width=91, height=27)
+            captured.append(pane)
+        return pane, raw
+
+    monkeypatch.setattr(seat, 'read_pane', capture)
+    message = svc.store.new('order', 'desk', seat.name, body)
+    svc.deliver(seat, [message])
+    proof, = pending.active(seat)
+    shown = draw(state['text'], None)
+    assert comparison(proof) == dict(ordinary='mismatched', held='matched' if case == 'wrap' else 'mismatched',
+                                    geometry=[captured[-1].width, captured[-1].height],
+                                    expected_chars=len(state['pasted']),
+                                    expected_lines=len(post.typed([message]).splitlines()),
+                                    shown_chars=len(shown), shown_lines=len(shown.splitlines()))
+    assert svc.attempts.latest()[message.id] == 'blind'
+    assert (live['pasted'], live['submitted']) == (1, 0)
+
+
+def test_a_redraw_then_match_keeps_no_comparison(drawn):
+    svc, seat, live, state, _ = drawn
+    state['draw'] = lambda text, since: '' if since < 0.5 else text
+    deliver(svc, seat)
+    proof, = pending.active(seat)
+    assert 'paste_comparison' not in proof.data
+    assert (live['pasted'], live['submitted']) == (1, 1)
+
+
+@pytest.mark.parametrize('outcome', ['obstructed', 'cleared', 'clear unconfirmed'])
+def test_an_alternative_paste_outcome_skips_the_comparison(drawn, monkeypatch, outcome):
+    svc, seat, live, state, _ = drawn
+    state['draw'] = lambda *_: 'Synthetic different draft'
+    calls = []
+
+    def obstruction(self, screen=doormod.UNCAPTURED):
+        if outcome == 'obstructed' and state['pasted_at'] is not None:
+            return 'synthetic adapter obstruction'
+        return None
+
+    def clear(door, *_):
+        calls.append('clear')
+        if outcome == 'cleared':
+            return 'synthetic cleanup finished'
+        door.proof.save(paste_clear={'stage': 'checking_empty'})
+        return None
+
+    def keep(*_):
+        calls.append('comparison')
+
+    monkeypatch.setattr(doormod.Door, 'adapter_obstruction', obstruction)
+    monkeypatch.setattr(paste_refusal, 'clear', clear)
+    monkeypatch.setattr(doormod.Door, '_keep_paste_comparison', keep)
+    message = deliver(svc, seat)
+    assert calls == ([] if outcome == 'obstructed' else ['clear'])
+    assert svc.attempts.latest()[message.id] == ('withheld' if outcome == 'cleared' else 'blind')
+    assert (live['pasted'], live['submitted']) == (1, 0)
+
+
+def test_the_comparison_does_not_observe_the_pane_again(drawn, monkeypatch):
+    svc, seat, live, state, _ = drawn
+    state['draw'] = lambda *_: 'Synthetic different draft'
+    original = doormod.Door._keep_paste_comparison
+    calls = []
+
+    def observe_later(door, *_):
+        door.captured_pane = replace(live['pane'], width=91, height=27)
+
+    def keep(door, *args):
+        def unexpected(*_):
+            calls.append('observation')
+            pytest.fail('diagnostics must use the captured frame')
+        with monkeypatch.context() as patch:
+            patch.setattr(door, 'screen', unexpected)
+            patch.setattr(seat, 'read_pane', unexpected)
+            patch.setattr(seat, 'pane', unexpected)
+            patch.setattr(seat, 'launched', unexpected)
+            original(door, *args)
+
+    monkeypatch.setattr(paste_refusal, 'clear', observe_later)
+    monkeypatch.setattr(doormod.Door, '_keep_paste_comparison', keep)
+    deliver(svc, seat)
+    proof, = pending.active(seat)
+    fields = comparison(proof)
+    assert calls == [] and fields['ordinary'] == 'mismatched'
+    assert fields['geometry'] == [live['pane'].width, live['pane'].height]
+    assert live['submitted'] == 0
+
+
+@pytest.mark.parametrize('failed_observation', [None, 'paste_comparison', 'automatic_look', 'explicit_submit'])
+def test_manual_submit_keeps_the_automatic_decision_separately(drawn, monkeypatch, failed_observation):
+    svc, seat, live, state, _ = drawn
+    record = seat.record()
+    state['draw'] = lambda *_: 'Synthetic different draft'
+    real_save = pending.Proof.save
+
+    def save(proof, **fields):
+        if failed_observation in fields:
+            raise OSError('synthetic diagnostic write failure')
+        return real_save(proof, **fields)
+
+    monkeypatch.setattr(pending.Proof, 'save', save)
+    message = deliver(svc, seat)
+    proof, = pending.active(seat)
+    automatic_at = post.now() + timedelta(seconds=pending.WAIT_SECONDS + 1)
+    monkeypatch.setattr(post, 'now', lambda: automatic_at)
+    assert pending.one_look(svc, seat) == []
+    after_look = json.loads(proof.path.read_text())
+    assert after_look['look']['outcome'] == 'held'
+    if failed_observation != 'automatic_look':
+        assert after_look['automatic_look'] == dict(at=automatic_at.isoformat(), outcome='held')
+    else:
+        assert 'automatic_look' not in after_look
+
+    state['draw'] = lambda text, _: text
+    manual_at = automatic_at + timedelta(seconds=1)
+    monkeypatch.setattr(post, 'now', lambda: manual_at)
+    keys = svc.tmux.keys
+
+    def confirm(*args):
+        keys(*args)
+        input_row(record, state['pasted'], manual_at)
+
+    monkeypatch.setattr(svc.tmux, 'keys', confirm)
+    assert 'submitted from the box' in pending.submit(svc, seat)
+    final = json.loads(proof.path.read_text())
+    assert final['look']['saw'] == 'qd submit' and final['phase'] == 'delivered'
+    assert final.get('automatic_look') == after_look.get('automatic_look')
+    assert final.get('paste_comparison') == after_look.get('paste_comparison')
+    if failed_observation != 'explicit_submit':
+        assert final['explicit_submit'] == dict(at=manual_at.isoformat(), outcome='submitted')
+    else:
+        assert 'explicit_submit' not in final
+    assert svc.attempts.latest()[message.id] == 'delivered'
+    assert (live['pasted'], live['submitted']) == (1, 1)
 
 
 def test_a_box_still_drawing_its_start_keeps_the_wait(drawn):

@@ -8,7 +8,7 @@ clocks or marking delivery. The original attempt time survives every restart.
 from __future__ import annotations
 
 from datetime import datetime
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 import errno
@@ -1116,7 +1116,17 @@ def one_look(service: Service, seat: Seat, attempts: Sequence[post.Attempt] | No
         return []
 
 
-def _submit_from_box(door, proof, pane, screen, *, at, saw, runtime=None):
+def _keep_look_outcome(proof, field, at, outcome) -> None:
+    with suppress(Exception):  # the existing look owns the decision and its durable outcome
+        proof.save(**{field: dict(at=at, outcome=outcome)})
+
+
+def _save_automatic_look(proof, *, look, **fields) -> None:
+    proof.save(look=look, **fields)
+    _keep_look_outcome(proof, 'automatic_look', look['at'], look['outcome'])
+
+
+def _submit_from_box(door, proof, pane, screen, *, at, saw, runtime=None, observation=None):
     """Reserve before Enter; only record submission after the Door actually sends it."""
     from . import drill_settlement
 
@@ -1130,9 +1140,13 @@ def _submit_from_box(door, proof, pane, screen, *, at, saw, runtime=None):
     if reason:
         drill_settlement.step(runtime, proof, 'publish-outcome', proof.save, phase=previous,
                               look=dict(at=at, outcome="not submitted", saw=saw, reason=reason))
+        if observation is not None:
+            _keep_look_outcome(proof, observation, at, "not submitted")
         return reason
     drill_settlement.step(runtime, proof, 'publish-outcome', proof.save, phase="submitted",
                           look=dict(at=at, outcome="submitted", saw=saw))
+    if observation is not None:
+        _keep_look_outcome(proof, observation, at, "submitted")
     return None
 
 
@@ -1175,15 +1189,15 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
             continue  # still within its ordinary wait: the look is only for what the door cannot confirm
         message = _message_of(service, proof, known)
         if message is None:
-            proof.save(look=dict(at=post.now().isoformat(), outcome="held", saw="not one message"))
+            _save_automatic_look(proof, look=dict(at=post.now().isoformat(), outcome="held", saw="not one message"))
             continue
         at = post.now().isoformat()
         if _looked_before(seat, message, attempts, known):
-            proof.save(look=dict(at=at, outcome="held", saw="typed once more already; never again by itself"))
+            _save_automatic_look(proof, look=dict(at=at, outcome="held", saw="typed once more already; never again by itself"))
             continue
         seen = _in_record(seat, message, data["since"])
         if seen == "delivered":
-            proof.save(look=dict(at=at, outcome="delivered", saw="the record shows it"))
+            _save_automatic_look(proof, look=dict(at=at, outcome="delivered", saw="the record shows it"))
             proof.finish("delivered")
             for name in data["attempts"]:
                 service.attempts.close(known[name], "delivered", "the record shows it at the door's one look")
@@ -1195,7 +1209,7 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
                 and door.held_matches(seat.harness.box(data["payload"]), screen)):
             runtime = service.runtime if getattr(seat.harness, 'synthetic', False) is True else None
             if reason := _submit_from_box(door, proof, pane, screen, at=at, saw="its exact text in the box",
-                                          runtime=runtime):
+                                          runtime=runtime, observation='automatic_look'):
                 done.append(f"{message.short} to {seat.name}: not submitted · {reason}")
                 continue
             done.append(f"{message.short} to {seat.name}: submitted from the box; the record confirms it")
@@ -1219,7 +1233,7 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
                 _RETYPING.discard(str(proof.path))
             done += _settle_retype(service, seat, proof, message, known, why)
             continue
-        proof.save(look=dict(at=at, outcome="held", saw=reading[0][:200]))
+        _save_automatic_look(proof, look=dict(at=at, outcome="held", saw=reading[0][:200]))
     return done
 
 
@@ -1245,8 +1259,9 @@ def _settle_retype(service: Service, seat: Seat, proof: Proof, message: post.Mes
                 raise
     at = post.now().isoformat()
     if any(later.data.get("phase") not in ("prepared", "cancelled") for later in seconds):
-        proof.save(look=dict(at=at, outcome="retyped", saw=look.get("saw", "an empty box, an idle seat, not in the record")),
-                   phase="cancelled", resolution=RETYPED)
+        _save_automatic_look(proof, phase="cancelled", resolution=RETYPED,
+                             look=dict(at=at, outcome="retyped",
+                                       saw=look.get("saw", "an empty box, an idle seat, not in the record")))
         for name in proof.data["attempts"]:
             if name in known:
                 service.attempts.close(known[name], "blind", RETYPED)
@@ -1264,7 +1279,7 @@ def _settle_retype(service: Service, seat: Seat, proof: Proof, message: post.Mes
             for attempt in service.attempts.for_message(message.id):
                 if attempt.path.name in names and attempt.result is None:
                     service.attempts.close(attempt, "withheld", f"{reason}{RESEND_DETAIL}")
-    proof.save(look=dict(at=at, outcome=NOT_TYPED, saw=reason))
+    _save_automatic_look(proof, look=dict(at=at, outcome=NOT_TYPED, saw=reason))
     if look.get("previous") == reason:
         return []  # the same reason as the last look's: logged once while it stands
     return [f"{message.short} to {seat.name}: {reason}; still owed its one retype"]
@@ -1315,7 +1330,8 @@ def _submit_claimed(service: Service, seat: Seat) -> str:
         return refusal
     known = {a.path.name: a for a in service.attempts.all()}  # one load, on a request, never a pass
     message = _message_of(service, proof, known)
-    if reason := _submit_from_box(door, proof, pane, screen, at=post.now().isoformat(), saw="qd submit"):
+    if reason := _submit_from_box(door, proof, pane, screen, at=post.now().isoformat(), saw="qd submit",
+                                  observation='explicit_submit'):
         return f"{seat.name}: not submitted · {reason}"
     delivery = door.confirm(proof.data["payload"])
     proof.finish(delivery.result)

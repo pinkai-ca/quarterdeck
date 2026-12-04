@@ -134,6 +134,7 @@ class Door:
         self.after_paste = None
         self.submit_frame = None
         self.captured_pane = None
+        self._comparison_pane = None
         self.captured_text: str | None = None
         self._box_wait_timed_out = False
         self.human_wake = False
@@ -810,7 +811,8 @@ class Door:
             proof.save(phase="pasting")
         self.tmux.paste(pane.id, text)
         self._box_wait_timed_out = False
-        shown = self.box_shows(self.harness.box(text))  # its event, not a guess at draw speed
+        box = self.harness.box(text)
+        shown = self.box_shows(box)  # its event, not a guess at draw speed
         self.after_paste = shown
         unread = shown is None or shown.box is None
         if (unread or self._box_wait_timed_out) and proof and not self.seat.session.human:
@@ -825,7 +827,8 @@ class Door:
             except (OSError, ValueError, TypeError):
                 pass
         activity_unknown = shown is None or shown.working is None
-        if activity_unknown or not self.matches(self.harness.box(text), shown):  # law: one-door
+        self._comparison_pane = None
+        if activity_unknown or not self.matches(box, shown):  # law: one-door
             current = self.captured_pane
             diagnostic = self.short_pane_reason(text, current)
             if (diagnostic and proof and current and current.id == pane.id and current.pid == pane.pid
@@ -855,6 +858,9 @@ class Door:
             if unread and proof and 'paste_screen' in proof.data:
                 reason = (f"box showed None ({proof.data['paste_screen']['reading']}), not the message; not "
                           "submitted or cleared; the screen read is kept in its journal; needs a human")
+            if proof is not None and not unread and current is not None:
+                with suppress(Exception):  # comparison diagnostics never affect a delivery
+                    self._keep_paste_comparison(proof, box, shown, current)
             return Delivery("blind", f'{diagnostic}; {reason}' if diagnostic else reason)
         if proof and not proof.same_launch(self.seat):
             return Delivery("blind", "launch changed after paste; not submitted or cleared")
@@ -973,6 +979,11 @@ class Door:
 
     def matches(self, box, screen: Screen) -> bool:
         pane = self.seat.pane()
+        self._comparison_pane = pane
+        return self._match_at(box, screen, pane, getattr(self.seat, 'launched', lambda: None),
+                              same_capture=pane == self.captured_pane)
+
+    def _match_at(self, box, screen, pane, read_launch, *, same_capture):
         columns = self.harness.box_columns_for_screen(pane.width, screen) if pane else None
         if screen.working is None:
             return False
@@ -982,35 +993,43 @@ class Door:
         slack = complete_box_wrap_slack(self.harness.name, self.harness.wrap_slack)
         if box.matches(shown, columns, slack):
             return True
-        if (pane is not None and pane == self.captured_pane and columns is not None
+        unmatched = False
+        if (pane is not None and same_capture and columns is not None
                 and (extra := complete_box_wrap_rule(self.harness.name)) is not None):
             version, compare = extra
             if compare(box.text, shown, columns):
-                try:
-                    launch = getattr(self.seat, 'launched', lambda: None)()
-                except (OSError, ValueError, ShipError):
-                    launch = None
-                if launch is not None and (launch.version, launch.pane, launch.pid) == (version, pane.id, pane.pid):
-                    return True
+                if read_launch is None:
+                    unmatched = None  # the extra rule needs a launch observation this frame does not carry
+                else:
+                    try:
+                        launch = read_launch()
+                    except (OSError, ValueError, ShipError):
+                        launch = None
+                    if launch is not None and (launch.version, launch.pane, launch.pid) == (version, pane.id, pane.pid):
+                        return True
         scroll = getattr(self.harness, 'box_scroll', None)
         height = getattr(pane, 'height', None)
         return bool(scroll and self.harness.box_geometry_known and type(height) is int
                     and screen.box is not None and 0 < len(screen.box.splitlines()) <= height
-                    and scroll.matches(box, screen.box, columns, self.harness.wrap_slack))
+                    and scroll.matches(box, screen.box, columns, self.harness.wrap_slack)) or unmatched
 
     def held_matches(self, box, screen: Screen) -> bool:
         """qd submit and the second look compare the whole composer, allowing supported soft wraps.
 
         Draft evidence that does not prove a draft's contents (a chip that names only the paste's size) matches a
         paste the door has just made into the empty box it read, never a draft held from an earlier paste."""
+        return self._held_match(box, screen, lambda: self.matches(box, screen), self.seat.pane)
+
+    def _held_match(self, box, screen, match, read_pane):
         evidence = getattr(screen, "draft_evidence", None)
         if evidence is not None and not getattr(evidence, "proves_contents", True):
             return False
-        if self.matches(box, screen):
-            return True
-        if getattr(screen, "draft_evidence", None) is not None or getattr(self.harness, 'exact_input_text', False):
-            return False
-        pane = self.seat.pane()
+        ordinary = match()
+        if ordinary or evidence is not None or getattr(self.harness, 'exact_input_text', False):
+            return ordinary
+        return self._held_wrap_matches(box, screen, read_pane()) or ordinary
+
+    def _held_wrap_matches(self, box, screen, pane) -> bool:
         if pane is None or screen.box is None:
             return False
         columns = self.harness.box_columns_for_screen(pane.width, screen)
@@ -1019,6 +1038,17 @@ class Door:
             return True
         rule = held_box_wrap_rule(self.harness.name)
         return rule is not None and rule(box.text, shown, columns, pane.width)
+
+    def _keep_paste_comparison(self, proof, box, screen, pane) -> None:
+        """Use the mismatched frame's geometry without capturing or consulting the pane again."""
+        ordinary = False if pane == self._comparison_pane else self._match_at(box, screen, pane, None, same_capture=True)
+        held = self._held_match(box, screen, lambda: ordinary, lambda: pane)
+        from .post import now
+        results = {True: 'matched', False: 'mismatched', None: 'unknown'}
+        proof.save(paste_comparison=dict(at=now().isoformat(), geometry=[pane.width, pane.height],
+                                         ordinary=results[ordinary], held=results[held],
+                                         expected_chars=len(box.text), expected_lines=len(box.text.splitlines()),
+                                         shown_chars=len(screen.box), shown_lines=len(screen.box.splitlines())))
 
     def activity_screen(self, seconds: float | None = None) -> Screen | None:
         """Wait through a redraw, without acting on an unreadable intermediate frame."""
