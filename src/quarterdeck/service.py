@@ -1260,10 +1260,10 @@ class Service:
 
     def needs_human(self, seat: Seat, *, release_hold=None) -> None:
         """Observe the standing alarm; the shared owner routes it once per reading."""
-        from . import alarms, program_rollout, unconfirmed_alert
+        from . import alarms, program_rollout, turn_failure, unconfirmed_alert
         release_hold = release_hold or program_rollout.fresh_start_hold(seat)
-        reason, renewing = release_hold, False
-        if release_hold is None:
+        reason, renewing = release_hold or turn_failure.error_hold(seat), False
+        if reason is None:
             _, reason = Door(seat).human_obstruction()
             from .auth_failure import status as authentication_status, waiting as authentication_waiting
             authentication = authentication_status(seat)
@@ -1500,7 +1500,11 @@ class Service:
                 else:
                     told_errors.pop(seat.name, None)
             if delivery.result == "withheld":
-                self.withheld[(attempt.message, seat.name)] = screen.text if screen else ""
+                key = attempt.message, seat.name
+                if detail.startswith('held: '):
+                    self.withheld.pop(key, None)  # a record can clear a turn hold while the screen stays the same
+                else:
+                    self.withheld[key] = screen.text if screen else ""
             self.log("delivery", seat=seat.name, messages=[message.id], speed=speed, result=delivery.result, detail=detail)
             return f"{message.short} to {seat.name} · {delivery.result}: {detail}"
 

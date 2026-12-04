@@ -100,7 +100,7 @@ class Reading:
     def __str__(self) -> str:
         if self.open:
             text = "activity unknown" if self.working is None else ("open, queues" if self.working else "open")
-        elif self.waiting:
+        elif self.waiting or self.reason.startswith('held: '):
             text = self.reason
         else:
             text = f"obstructed: {self.display_reason or self.reason}, {self.clears}"
@@ -300,7 +300,16 @@ class Door:
         except (OSError, ValueError, TypeError, UnicodeError):
             return None  # absence/unreadable/changing evidence is unknown
 
+    def turn_hold(self) -> str | None:
+        from .turn_failure import error_hold
+
+        if reason := error_hold(self.seat):
+            return f'held: {reason}'
+        return None
+
     def adapter_obstruction(self, screen=UNCAPTURED) -> str | None:
+        if reason := self.turn_hold():
+            return reason
         hook = self.adapter_hook("delivery_obstruction")
         if hook is None:
             return None
@@ -347,6 +356,8 @@ class Door:
     def reading(self, screen=UNCAPTURED) -> Reading:
         """Omitted capture reads once; an explicitly unavailable frame never becomes idle."""
         from .turn_failure import obstruction
+        if reason := self.turn_hold():
+            return Reading(False, reason, 'needs a human')
         if reason := obstruction(self.seat):
             return Reading(False, reason, "needs a human")  # law: nothing-waits-silently
         if self.seat.session.human:
@@ -746,6 +757,8 @@ class Door:
         self.paste_started = False
         self.since = datetime.now(timezone.utc)
         from .turn_failure import obstruction
+        if reason := self.turn_hold():
+            return Delivery('withheld', reason)
         if reason := obstruction(self.seat):
             return Delivery("withheld", reason)  # before any dismissal, interrupt or paste (law: one-door)
         if any(ord(c) < 32 and c not in "\n\t" or ord(c) == 127 for c in text):
@@ -1162,6 +1175,8 @@ class Door:
         """Re-read activity immediately; a delivery's earlier frame is not permission."""
         if self.seat.session.human:
             return False, f"{self.seat.name}: a human owns this session; no interrupt key sent"
+        if for_delivery and (reason := self.turn_hold()):
+            return False, reason
         interrupt_hook = self.adapter_hook("interrupt_obstruction")
         delivery_hook = self.adapter_hook("delivery_obstruction")
         guarded = interrupt_hook is not None or delivery_hook is not None

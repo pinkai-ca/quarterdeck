@@ -1211,11 +1211,15 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
                 ops.append(('seat_holds', refused_pool, 'append'))  # law: nothing-waits-silently
         elif step == 'auth':
             from .auth_failure import status as authentication_status, waiting as authentication_waiting
+            from .turn_failure import error_hold
             ctx['authentication'] = authentication = authentication_status(seat)
             if reason := authentication:
                 ops.append(('sign_in_failures', f"{name}: {reason}", 'append'))  # law: nothing-waits-silently
                 if not authentication_waiting(reason):
                     ops.append(('needs_human', name, 'append'))
+            if getattr(seat.session, 'human', False) and (hold := error_hold(seat)):
+                ops.append(('needs_human', name, 'once'))
+                ops.append(('seat_holds', f'{name}: {hold}', 'append'))
         elif step == 'obstruction':
             from .turn_failure import obstruction as failure_obstruction
             if not ctx.get('authentication') and (reason := failure_obstruction(seat, store)):

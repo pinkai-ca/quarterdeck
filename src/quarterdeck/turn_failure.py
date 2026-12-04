@@ -1,4 +1,4 @@
-"""A turn that ended in a recorded error: shown, alarmed and its input left unsettled.
+"""Recorded turn failures and the reader's named holds on open turns.
 
 The record is read first (law: record-first). A seat in a human's session is read from a small
 operational file the service writes from its own reading of the record, so an automatic status line
@@ -61,12 +61,14 @@ def identity(seat: Seat) -> dict | None:
 
 
 def publish(seat: Seat, record: Path, state, turns, stamp=None) -> None:
-    """Service only: the error's kind, code, first words and time, never inputs, replies or subjects."""
+    """Service only: the named hold or error's kind, code, first words and time."""
     stamp = stamp if stamp is not None else record_fingerprint(record)
     if record_fingerprint(record) != stamp:
         return  # never certify old turn data against a newer source
     failure = getattr(state, 'failure', None)
     data = {'format': 1, 'identity': identity(seat), 'record': str(record), 'fingerprint': stamp, 'failure': None}
+    if hold := getattr(state, 'error_hold', None):
+        data['error_hold'] = words(hold)
     if failure:
         data['failure'] = {'message': words(failure.message), 'kind': failure.kind, 'code': failure.code,
                            'model_output': failure.model_output,
@@ -82,15 +84,19 @@ def publish(seat: Seat, record: Path, state, turns, stamp=None) -> None:
         durable.replace_file(path, text)
 
 
+def _published(seat: Seat) -> dict:
+    data = json.loads(metadata(seat.trusted / FILE))
+    if (data.get('format') != 1 or data.get('identity') != identity(seat)
+            or metadata(seat.trusted / trusted_files.RECORD).strip() != data['record']):
+        return {}
+    return data
+
+
 def cached(seat: Seat) -> TurnFailure | None:
     """A human seat's latest failure from owned metadata and the record's stat, never its bytes."""
     try:
-        data = json.loads(metadata(seat.trusted / FILE))
-        if data.get('format') != 1 or data.get('identity') != identity(seat):
-            return None
-        if metadata(seat.trusted / trusted_files.RECORD).strip() != data['record']:
-            return None
-        failure = data['failure']
+        data = _published(seat)
+        failure = data.get('failure')
         if not failure:
             return None
         code = failure.get('code')
@@ -110,19 +116,34 @@ def cached(seat: Seat) -> TurnFailure | None:
         return None  # missing or unproved metadata establishes no current failure
 
 
-def current(seat: Seat) -> TurnFailure | None:
-    """The latest ended turn's failure in the seat's own record; a later turn clears it."""
-    if seat.session.human:
-        return cached(seat)
+def _state(seat: Seat):
     read = getattr(seat, 'record', None)  # a reading-only stand-in without a record shows no failure
     try:
         record = read() if read is not None else None
         if record is None:
             return None
         from . import record_follow  # each collection reads only what the record gained since (law: record-first)
-        return getattr(record_follow.state(seat, record), 'failure', None)
+        return record_follow.state(seat, record)
     except OSError:
         return None  # the unreadable record is reported by the ordinary reading
+
+
+def current(seat: Seat) -> TurnFailure | None:
+    """The latest ended turn's failure in the seat's own record; a later turn clears it."""
+    return cached(seat) if seat.session.human else getattr(_state(seat), 'failure', None)
+
+
+def error_hold(seat: Seat) -> str | None:
+    """The reader's named open-turn hold. A human's seat uses the service's owned reading."""
+    if getattr(getattr(seat, 'harness', None), 'reads_queue_error', False) is not True:
+        return None
+    if not seat.session.human:
+        return getattr(_state(seat), 'error_hold', None)
+    try:
+        hold = _published(seat).get('error_hold')
+        return words(hold) if isinstance(hold, str) and 0 < len(hold) <= 160 else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def describe(failure: TurnFailure) -> str:
