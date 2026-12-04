@@ -239,7 +239,8 @@ deferred_tools_delta, agent_listing_delta), the first one parented to the
 reserved root prompt, may be stamped up to 1 ms before that prompt, the
 same lead the reader takes for an absorbed attachment. Any other kind, a
 longer lead or an attachment after another row of the turn still holds as
-contradictory. Its path, device,
+contradictory. Each candidate turn's chain, from its own root prompt, keeps
+the same rule. Its path, device,
 inode, native session and bytes must agree with the boundary. The first
 ordinary input must match the reserved payload, session and version, be
 unique, and be dated at or after the submit boundary. Native usage and the

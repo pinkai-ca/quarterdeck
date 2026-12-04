@@ -205,7 +205,7 @@ def _chain(rows, launch, session, text, *, wrapped=False):
         elif root is not None and row.get('parentUuid') == found[-1]['uuid'] and isinstance(row.get('uuid'), str):
             if row['uuid'] in {entry['uuid'] for entry in found}:
                 return []
-            if when(row['timestamp']) < when(found[-1]['timestamp']):
+            if when(row['timestamp']) < _earliest(row, found):  # the baseline turn's rule: one measured lead
                 return []
             found.append(row)
     return found

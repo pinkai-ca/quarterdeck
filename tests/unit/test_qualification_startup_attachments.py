@@ -117,3 +117,53 @@ def test_the_measured_later_rows_meet_no_further_baseline_check(launch):
     data = dict(launch=dict(launch, resume=None), session=SESSION,
                 record=''.join(json.dumps(row) + '\n' for row in rows))
     assert evidence._joined(data, data['launch']) and evidence.baseline_joined(data)
+
+
+# The candidate's turns go through evidence._chain (wrapped-paste, root-turn, queue, task and compaction cases): the
+# same rule holds there, from each turn's own root prompt. Rows from second 10 carry the candidate version.
+def candidate_turn(*, lead=0.001, kinds=('environment', 'model', 'deferred_tools_delta', 'agent_listing_delta')):
+    first = root(11, 'synthetic-candidate-root', evidence.QUEUE)
+    rows, parent = [first], first['uuid']
+    for index, kind in enumerate(kinds):
+        uid = f'synthetic-candidate-attachment-{index}'
+        rows.append(attachment(11 - lead if index < 2 else 11, uid, parent, kind))
+        parent = uid
+    return rows + [response(12, 'synthetic-candidate-reply', parent),
+                   end(13, 'synthetic-candidate-end', 'synthetic-candidate-reply')]
+
+
+@pytest.fixture
+def candidate_launch():
+    from .test_claude_qualification import CANDIDATE_VERSION, moment
+    return dict(at=moment(10), version=CANDIDATE_VERSION)
+
+
+def chain(rows, launch):
+    return evidence._chain(rows, launch, SESSION, evidence.QUEUE)
+
+
+def test_the_candidate_chain_closes_with_the_measured_lead(candidate_launch):
+    rows = candidate_turn()
+    found = chain(rows, candidate_launch)
+    assert [row['uuid'] for row in found] == [row['uuid'] for row in rows]
+    assert evidence._ended(found)
+
+
+def test_the_candidate_chain_at_the_root_time_closes_as_before(candidate_launch):
+    assert len(chain(candidate_turn(lead=0), candidate_launch)) == 7
+
+
+def test_the_candidate_chain_refuses_two_milliseconds(candidate_launch):
+    assert chain(candidate_turn(lead=0.002), candidate_launch) == []
+
+
+@pytest.mark.parametrize('kind', ['skill_listing', 'session_context', 'date', 'queued_command'])
+def test_the_candidate_chain_refuses_another_kind_a_millisecond_early(candidate_launch, kind):
+    assert chain(candidate_turn(kinds=(kind, 'model', 'deferred_tools_delta', 'agent_listing_delta')),
+                 candidate_launch) == []
+
+
+def test_a_later_candidate_attachment_before_its_own_parent_is_refused(candidate_launch):
+    rows = candidate_turn(lead=0)
+    rows[2]['timestamp'] = (evidence.when(rows[1]['timestamp']) - evidence.STARTUP_LEAD).isoformat()
+    assert chain(rows, candidate_launch) == []
