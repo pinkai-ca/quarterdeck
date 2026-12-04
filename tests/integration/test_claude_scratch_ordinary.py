@@ -259,7 +259,7 @@ def append_closing_rows(record, block_size):
             stream.write(json.dumps(row) + '\n')
 
 
-@pytest.mark.parametrize('block_size', [None, 6, 7])
+@pytest.mark.parametrize('block_size', [None, 1, 6, 7])
 def test_retirement_needs_an_ended_owned_launch_and_a_joined_fresh_successor(
         synthetic_claude, monkeypatch, block_size):
     seat, sample, _, _ = synthetic_claude

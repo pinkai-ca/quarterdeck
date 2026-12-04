@@ -3,7 +3,7 @@
 The check runs beside the reader for handoff refresh and after an identity-bound stop for scratch retirement.
 It reads back from the record's end, under LIMIT bytes, to the row that ended the turn the reader proved.
 The ordinary handoff check accepts only the whole session blocks and measured bridge pointers described below.
-The scratch retirement check can also accept the two measured closing forms for a stopped Claude session.
+The scratch retirement check can also accept a closing session prefix and cost checkpoint for a stopped Claude session.
 
 Claude's session block, one measured sample (the captain's own Claude Code record, one conversation, read for kind
 names, field names, value types and times only, 1 December 2026): of 455 turn_duration rows, 50 were followed first
@@ -96,11 +96,11 @@ def _blocks(program, end, after) -> str | None:
 
 
 def _claude_stop_rows(end, after, session) -> bool:
-    """Claude Code 2.1.331 can write one final cost checkpoint after six or seven session rows on exit."""
+    """Accept a nonempty ordered session prefix followed by one final Claude Code 2.1.331 cost checkpoint."""
     from .claude_background import cost_checkpoint
 
     if (end.get('version') != '2.1.331' or end.get('sessionId') != session
-            or len(after) not in (len(CLAUDE_BLOCK), len(CLAUDE_BLOCK) + 1)):
+            or not 2 <= len(after) <= len(CLAUDE_BLOCK) + 1):
         return False
     rows, checkpoint = after[:-1], after[-1]
     leaf = rows[0].get('leafUuid')

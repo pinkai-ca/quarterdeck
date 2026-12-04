@@ -73,7 +73,7 @@ def claude_closing_rows(end, block_size):
     return [dict(row, sessionId=session) for row in block[:block_size]] + [checkpoint]
 
 
-@pytest.mark.parametrize('block_size', [6, 7])
+@pytest.mark.parametrize('block_size', range(1, 8))
 def test_exact_claude_closing_rows_are_accepted_only_for_scratch(tmp_path, block_size):
     ended = datetime.now(timezone.utc)
     session = str(uuid4())
@@ -94,7 +94,8 @@ def test_exact_claude_closing_rows_are_accepted_only_for_scratch(tmp_path, block
 @pytest.mark.parametrize('change', [
     'two checkpoints', 'checkpoint session', 'another whole session', 'checkpoint before block',
     'row after checkpoint', 'wrong leaf', 'missing end uuid', 'other version', 'missing version',
-    'malformed checkpoint', 'malformed prefix', 'shorter prefix',
+    'malformed checkpoint', 'malformed prefix', 'missing middle row', 'out of order',
+    'missing last-prompt', 'missing leaf', 'checkpoint only', 'different prefix row session',
 ])
 @pytest.mark.parametrize('block_size', [6, 7])
 def test_claude_closing_near_misses_stay_unproved(tmp_path, block_size, change):
@@ -127,8 +128,18 @@ def test_claude_closing_near_misses_stay_unproved(tmp_path, block_size, change):
             rows[-1]['hasUnknownModelCost'] = 0
         case 'malformed prefix':
             rows[2]['extra'] = 'generated unexpected field'
-        case 'shorter prefix':
-            rows = [*rows[:5], rows[-1]]
+        case 'missing middle row':
+            rows.pop(1)
+        case 'out of order':
+            rows[1], rows[2] = rows[2], rows[1]
+        case 'missing last-prompt':
+            rows.pop(0)
+        case 'missing leaf':
+            del rows[0]['leafUuid']
+        case 'checkpoint only':
+            rows = rows[-1:]
+        case 'different prefix row session':
+            rows[1]['sessionId'] = str(uuid4())
 
     record = tmp_path / 'generated.jsonl'
     record.write_text(''.join(json.dumps(row) + '\n' for row in [end, *rows]))
