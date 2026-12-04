@@ -36,6 +36,7 @@ from .types import AUTHENTICATION, Inputs, State, TurnFailure, ControlAnswer, Co
 from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejected_limit_info
 from .claude_background import deferred_tools_record
 from .claude_background import (notification as background_notification, BackgroundBash, BRIDGE_EVENT_ID, LINKED_VERSION,
+                                BRIDGE_VERSIONS, DEQUEUE_VERSIONS, MANUAL_COMPACT_VERSIONS, TYPED_PROMPT_VERSIONS,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
                                 AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
                                 bridge_link_event, bridge_pointer, bridge_status, dated_row, linked_notice_origin,
@@ -404,7 +405,7 @@ class _RemoteControlStartup:
                 self.phase = phase
             elif bridge_pointer(row):
                 self.phase = 'status'
-        elif phase == 'status' and bridge_status(row, None):
+        elif phase == 'status' and bridge_status(row, None, BRIDGE_VERSIONS):
             self.phase = 'snapshot'
         elif phase == 'snapshot':
             self.linked = bridge_link_event(row, snapshot=True) is not None
@@ -891,7 +892,7 @@ def compactions(record: Path):
                 if parent is not None and parent not in self.seen:
                     raise ValueError('missing native parent history')
                 if self.history.conversation is None:
-                    if self.bridge is None and kind == 'system' and bridge_status(row, None):
+                    if self.bridge is None and kind == 'system' and bridge_status(row, None, BRIDGE_VERSIONS):
                         # 2.1.331 with Remote Control on can write its bridge status before the first prompt, with
                         # no parent; the prompt is then parented to it. Bookkeeping: one, leading, measured.
                         self.bridge, self.bridge_session, self.seen[key] = key, row['sessionId'], None
@@ -1557,10 +1558,11 @@ class _WatchTurn:
     answered: bool = False
     pending: dict = field(default_factory=dict)  # a calling row's uuid -> [its message id, its calls not answered]
     early: datetime | None = None  # after a deferred-tools record: the earliest its assistant child may be stamped
+    version: str = TYPED_PASTE_VERSION  # the callback's own version: every row of its lineage carries it
 
     def linked(self, row, at, session, *, parent=None):
         parent = self.parent if parent is None else parent
-        return (self.parent is not None and row.get('version') == TYPED_PASTE_VERSION
+        return (self.parent is not None and row.get('version') == self.version
                 and linked_root(row, session) and row.get('session_id', session) == session
                 and row.get('parentUuid') == parent and native_task_id(row.get('uuid'))
                 and row['uuid'] != parent and dated_row(at, row) is not None
@@ -1939,7 +1941,8 @@ class _Reader(JsonLinesReader):
                     and dated_row(at, watch) is not None):
                 self.last_input, self.last_input_at = '', at
                 self.watch_input_id = watch['promptId']
-                self.open['watch_turn'] = _WatchTurn(self.watch_input_id, watch['uuid'], at)
+                version = watch.get('version') if watch.get('version') in DEQUEUE_VERSIONS else TYPED_PASTE_VERSION
+                self.open['watch_turn'] = _WatchTurn(self.watch_input_id, watch['uuid'], at, version=version)
             elif self.watch_input_id is not None:
                 self.last_input_at = self.watch_input_id = None
         else:

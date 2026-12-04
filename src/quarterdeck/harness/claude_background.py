@@ -21,8 +21,20 @@ from ..seat_command import qd_command
 
 VERSION = '2.1.317'  # the first version measured for every form below
 LINKED_VERSION = '2.1.331'
+# A later release on which some LINKED_VERSION forms were measured again, byte for byte the same. Only the forms named
+# below read on it; every other LINKED_VERSION form stays LINKED_VERSION alone and holds on it.
+REMEASURED = '2.1.333'
+LINKED_REMEASURED = frozenset({LINKED_VERSION, REMEASURED})
+BRIDGE_VERSIONS = LINKED_REMEASURED  # the leading bridge_status row and the compaction history's origin
+MANUAL_COMPACT_VERSIONS = LINKED_REMEASURED  # the manual compaction boundary
+BASH_NOTICE_VERSIONS = LINKED_REMEASURED  # a root background Bash call, its acknowledgement and its notice
+WATCH_ARM_VERSIONS = LINKED_REMEASURED  # the inbox watch's arm
+DEQUEUE_VERSIONS = LINKED_REMEASURED  # the end-of-turn dequeue of a notice and its callback turn
+TYPED_PROMPT_VERSIONS = LINKED_REMEASURED  # the typed root prompt
 MEASURED = frozenset({VERSION, '2.1.322'})  # 2.1.322 measured the same, form for form, where it appears below
 CALL_VERSIONS = MEASURED | {'2.1.325', LINKED_VERSION}
+# A root background Bash call: the watch's arm and an ordinary background shell, beside every earlier version.
+BACKGROUND_CALL_VERSIONS = CALL_VERSIONS | BASH_NOTICE_VERSIONS | WATCH_ARM_VERSIONS
 STATUS_VERSIONS = MEASURED | {'2.1.325'}  # running local_bash restoration measured on 2.1.325 too
 ERROR_VERSIONS = frozenset({VERSION})  # native failed background invocation with a string result
 EXIT_VERSIONS = frozenset({VERSION, '2.1.325'})  # own root/child process death measured across program exit
@@ -236,14 +248,14 @@ def main_thread_request(row, session):
             and isinstance(tail, list) and bool(tail) and all(map(valid_request_hash, tail)))
 
 
-def linked_notice_origin(entry):
+def linked_notice_origin(entry, versions=(LINKED_VERSION,)):
     origin = entry.get('origin')
-    return (entry.get('version') == LINKED_VERSION and entry.get('type') == 'user'
+    return (entry.get('version') in versions and entry.get('type') == 'user'
             and not entry.get('isSidechain') and isinstance(origin, dict) and origin.get('kind') == 'task-notification')
 
 
-def recorded_task_notice_text(entry, *, task_only=False):
-    if not linked_notice_origin(entry) or entry.get('isSidechain') is not False:
+def recorded_task_notice_text(entry, *, task_only=False, versions=(LINKED_VERSION,)):
+    if not linked_notice_origin(entry, versions) or entry.get('isSidechain') is not False:
         return None
     origin, message, prompt = entry['origin'], entry.get('message'), entry.get('promptId')
     fields = {'kind', 'producer'} if task_only else {'kind', 'producer', 'runId'}
@@ -258,8 +270,8 @@ def recorded_task_notice_text(entry, *, task_only=False):
     return content if isinstance(content, str) else None
 
 
-def linked_user_notice(entry, *, own_shell=False):
-    notice = linked_notice(recorded_task_notice_text(entry))
+def linked_user_notice(entry, *, own_shell=False, versions=(LINKED_VERSION,)):
+    notice = linked_notice(recorded_task_notice_text(entry, versions=versions))
     return notice if notice is not None and (notice.kind != 'bash' or own_shell) else None
 
 
@@ -382,6 +394,7 @@ class PendingNotice:
     previous_end: tuple[str, datetime] | None = None
     assistant_parent: tuple[str, str, datetime] | None = None
     slot: 'QueueSlot | None' = None  # the native enqueue this notice was read from
+    version: str | None = None  # the program version the queue read at its enqueue
 
 
 @dataclass(frozen=True)
@@ -1134,10 +1147,14 @@ class TaskNoticeQueue:
         if complete:
             self.track_turn(entry, at)
             self._note_calls(entry)
-        if linked_notice_origin(entry):
+        # On a release measured again, only an own Bash notice already pending here, on the same version, is read.
+        remeasured = (pending is not None and pending.version != LINKED_VERSION and pending.notice.kind == 'bash'
+                      and pending.version in DEQUEUE_VERSIONS and entry.get('version') == pending.version)
+        if linked_notice_origin(entry) or remeasured and linked_notice_origin(entry, DEQUEUE_VERSIONS):
             # A Bash notice is the seat's own only where this queue already holds it, dequeued, with the same text.
             notice = linked_user_notice(entry, own_shell=pending is not None and pending.dequeued_at is not None
-                                        and pending.notice.kind == 'bash')
+                                        and pending.notice.kind == 'bash',
+                                        versions=DEQUEUE_VERSIONS if remeasured else (LINKED_VERSION,))
             if pending is not None and pending.notice.kind == 'failed-bash':
                 text = recorded_task_notice_text(entry)
                 notice = pending.notice if text == pending.text else None
@@ -1186,7 +1203,9 @@ class TaskNoticeQueue:
         if kind in ('user', 'assistant') or entry.get('subtype') == 'compact_boundary':
             # Only the measured assistant chain can carry a notice through a turn already in progress.
             if pending is not None:
-                if kind == 'assistant' and pending.dequeued_at is None and complete and pending.notice.kind != 'monitor':
+                if (kind == 'assistant' and pending.dequeued_at is None and complete
+                        and pending.notice.kind != 'monitor'
+                        and pending.version == LINKED_VERSION):  # the absorbed and early forms: measured on it alone
                     pending.absorption = BashAbsorption.start(entry, at, pending, self.background, self.turn,
                                                               prior_call=pending.notice.call in self.earlier_calls)
                     if pending.absorption is not None:
@@ -1200,22 +1219,34 @@ class TaskNoticeQueue:
                         self._read_through(entry, at, complete)
                         return False, None
                 self._unknown('intervening-turn')
-        if kind != 'queue-operation' or self.version != LINKED_VERSION:
+        if kind != 'queue-operation' or self.version not in DEQUEUE_VERSIONS:
             return False, None
         text = entry.get('content')
+        if self.version != LINKED_VERSION:
+            # Measured again on a later release: an own Bash notice's enqueue and its end-of-turn dequeue alone.
+            # Any other operation on that release is left to the ordinary reader, as before; one that follows such
+            # a notice still pending leaves the queue unknown.
+            if pending is not None:
+                if entry.get('operation') != 'dequeue' or pending.notice.kind != 'bash':
+                    self._unknown('queue-disposition-unproved')
+                    return False, None
+            elif entry.get('operation') != 'enqueue' or getattr(queued_task_notice(text), 'kind', None) != 'bash':
+                return False, None
         keys = {'type', 'operation', 'timestamp', 'sessionId'}
         operation = entry.get('operation')
         own = entry.get('sessionId') == self.session
         if (operation == 'enqueue' and fresh and queue_empty and self.previous_end is not None
                 and own and dated_row(at, entry) is not None and set(entry) == keys | {'content'}
                 and (notice := queued_monitor_event(text)) is not None):
-            self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end, slot=self.ledger.current)
+            self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end, slot=self.ledger.current,
+                                         version=self.version)
             return True, None
         if operation == 'enqueue' and (notice := queued_task_notice(text)) is not None:
             if notice.kind != 'failed-bash' or self.previous_end is not None:
                 if own and dated_row(at, entry) is not None and set(entry) == keys | {'content'} and pending is None:
                     self.pending = PendingNotice(notice, text, at, previous_end=self.previous_end,
-                                                 assistant_parent=self.assistant_parent, slot=self.ledger.current)
+                                                 assistant_parent=self.assistant_parent, slot=self.ledger.current,
+                                                 version=self.version)
                 else:
                     self._unknown('enqueue-unproved')
                 return True, None
@@ -1252,7 +1283,7 @@ class TaskNoticeQueue:
     def _absorb_completion(self, entry, at, pending, expected):
         """Open the measured absorption of an owned completion on the row that begins it."""
         if (pending.dequeued_at is not None or pending.absorption is not None or pending.early is not None
-                or pending.unmeasured):
+                or pending.unmeasured or pending.version != LINKED_VERSION):  # the absorbed forms: on it alone
             return False
         completion = TaskNoticeAbsorption.start(pending, self.background, self.last_call, self.turn,
                                                 prior_call=pending.notice.call in self.earlier_calls,
@@ -1540,7 +1571,7 @@ class BackgroundBash:
             return
         if name not in ('Bash', 'TaskStop'):
             return
-        if version == LINKED_VERSION and not linked:
+        if version in LINKED_REMEASURED and not linked:  # a restriction: it holds wherever the linked rules apply
             self.unbound = True
             return
         if not isinstance(call, str) or not call or not isinstance(arguments, dict):
@@ -1562,7 +1593,7 @@ class BackgroundBash:
         self.calls[call] = name, wanted, at, version, watch, linked, command, description, row_uuid
         if self.carrier_of is not None and (carrier := self.carrier_of(row_uuid)) is not None:
             self.call_carriers[call] = carrier
-        if name == 'Bash' and (not isinstance(wanted, bool) or wanted and version not in CALL_VERSIONS):
+        if name == 'Bash' and (not isinstance(wanted, bool) or wanted and version not in BACKGROUND_CALL_VERSIONS):
             self.unknown_calls.add(call)
 
     def result(self, call, entry, block, at, *, linked=True):
@@ -1581,9 +1612,9 @@ class BackgroundBash:
             return
         name, wanted, called_at, version, watch, own_call, command, description, call_row = info
         result = entry.get('toolUseResult')
-        allowed = CALL_VERSIONS if name == 'Bash' else STOP_VERSIONS
+        allowed = BACKGROUND_CALL_VERSIONS if name == 'Bash' else STOP_VERSIONS
         supported = version in allowed and entry.get('version') == version
-        if version == LINKED_VERSION:
+        if version in LINKED_REMEASURED:
             supported = supported and linked
         if name == 'Bash':
             if (version in ERROR_VERSIONS and supported and wanted is True
@@ -1602,7 +1633,8 @@ class BackgroundBash:
                     and called_at is not None and dated_row(at, entry) is not None and called_at < at):
                 timeout_ack = bash_timeout_acknowledgement(entry, block, task, call_row, description)
             if (not supported or not isinstance(task, str) or not task or block.get('is_error', False)
-                    or version == LINKED_VERSION and (not native_task_id(task) or wanted is not True and timeout_ack is None)
+                    or version in LINKED_REMEASURED and (not native_task_id(task)
+                                                         or wanted is not True and timeout_ack is None)
                     or at is None or called_at is None or at < called_at
                     or call in self.tasks or task in self.task_calls):
                 self.unknown_calls.add(call)
@@ -1611,15 +1643,15 @@ class BackgroundBash:
             if (watch and own_call and linked and wanted is True and native_task_id(call) and native_task_id(task)
                     and isinstance(description, str) and description
                     and (output := watch_output(block, task)) is not None):
-                exact = (version == LINKED_VERSION and called_at < at
+                exact = (version in WATCH_ARM_VERSIONS and called_at < at
                          and bash_acknowledgement(entry, block, task, call, call_row, command, description) is not None)
                 cwd = entry.get('cwd')
                 origin = WatchOrigin(command, description, output, entry.get('promptId'), exact,
                                      cwd if isinstance(cwd, str) else None)
             ack = absorption_ack = None
-            if version == LINKED_VERSION and not watch and own_call and linked and called_at < at:
+            if version in BASH_NOTICE_VERSIONS and not watch and own_call and linked and called_at < at:
                 ack = bash_acknowledgement(entry, block, task, call, call_row, command, description)
-                if ack is None:
+                if ack is None and version == LINKED_VERSION:  # the absorbed forms are measured on it alone
                     absorption_ack = bash_acknowledgement(entry, block, task, call, call_row, command, description,
                                                           with_cwd_hint=True)
             self.tasks[call] = Task(call, task, at, at, other_evidence_at=at, version=version, called_at=called_at,
@@ -1699,15 +1731,15 @@ class BackgroundBash:
         self.early.setdefault(notice.call, []).append((notice.task, 'completed', None, at,
                                                        LINKED_VERSION, CHILD_COMPLETION, compacted_at))
 
-    def owns_notice(self, task, pending, acknowledgement):
-        return (task is not None and acknowledgement is not None and task.version == LINKED_VERSION
+    def owns_notice(self, task, pending, acknowledgement, versions=(LINKED_VERSION,)):
+        return (task is not None and acknowledgement is not None and task.version in versions
                 and task.task == pending.notice.task and acknowledgement.output == pending.notice.output
                 and task.phase == 'pending' and not task.invalid and not task.undated_evidence
                 and task.call not in self.unknown_calls and task.called_at is not None
                 and task.latest <= pending.at)
 
-    def owns_completion(self, task, pending, acknowledgement):
-        return (self.owns_notice(task, pending, acknowledgement)
+    def owns_completion(self, task, pending, acknowledgement, versions=(LINKED_VERSION,)):
+        return (self.owns_notice(task, pending, acknowledgement, versions)
                 and pending.text == shell_notice_text(task, 'completed', acknowledgement))
 
     def failed_notice_task(self, pending):
@@ -1725,7 +1757,9 @@ class BackgroundBash:
         if task is None:
             return False
         acknowledgement = task.watch or task.bash_ack or task.absorption_ack or task.timeout_ack
-        if not self.owns_completion(task, pending, acknowledgement):
+        # Dequeued at its turn's end, the one form measured again on a later release, on its notice's own version.
+        if (task.version != (pending.version or task.version)
+                or not self.owns_completion(task, pending, acknowledgement, DEQUEUE_VERSIONS)):
             return False
         self.end(task, 'completed', pending.at)
         return True
@@ -1769,14 +1803,14 @@ class BackgroundBash:
             metadata = entry.get('compactMetadata')
             # Measured on 2.1.331: the same running attachment follows a manual and an automatic boundary alike.
             trigger = metadata.get('trigger') if isinstance(metadata, dict) else None
-            restoring = (version == LINKED_VERSION and linked_root(entry, self.session)
-                         and trigger in ('manual', 'auto'))
+            restoring = ((version == LINKED_VERSION or version in MANUAL_COMPACT_VERSIONS and trigger == 'manual')
+                         and linked_root(entry, self.session) and trigger in ('manual', 'auto'))
             self.compact_at, self.compact_trigger = (at, trigger) if restoring else (None, None)
         elif self.compact_at is not None and kind in ('assistant', 'user'):
             message = entry.get('message')
             content = message.get('content') if isinstance(message, dict) else None
             # The summary follows either boundary; the /compact command's own rows follow only the manual one.
-            local_compact = (kind == 'user' and version == LINKED_VERSION and linked_root(entry, self.session)
+            local_compact = (kind == 'user' and version in MANUAL_COMPACT_VERSIONS and linked_root(entry, self.session)
                              and (entry.get('isCompactSummary') is True or self.compact_trigger == 'manual'
                                   and isinstance(content, str)
                                   and content.startswith(('<local-command-caveat>', '<command-name>/compact</command-name>',
@@ -1879,7 +1913,8 @@ class BackgroundBash:
         task.running_seen = True
         self.seen(task, at)
         supported = version in STATUS_VERSIONS or (
-            version == LINKED_VERSION and root and self.restored_watch(task, attachment))
+            version in MANUAL_COMPACT_VERSIONS and version == task.version and root
+            and self.restored_watch(task, attachment))
         if (not supported or attachment.get('status') != 'running' or at is None
                 or at < task.latest or task.phase in ('ended', 'ended-by-relaunch') or task.invalid):
             self.invalidate(task, 'unmeasured-or-conflicting-task-status')
@@ -1890,7 +1925,11 @@ class BackgroundBash:
         """The running attachment after a manual or automatic compaction preserves one already acknowledged root
         watch."""
         watch = task.watch
-        return (task.version == LINKED_VERSION and task.phase == 'pending' and watch is not None
+        # On a release measured again, only after the manual boundary measured there; the automatic one stays on
+        # LINKED_VERSION alone.
+        measured = task.version == LINKED_VERSION or (task.version in MANUAL_COMPACT_VERSIONS
+                                                      and self.compact_trigger == 'manual')
+        return (measured and task.phase == 'pending' and watch is not None
                 and self.compact_at is not None and task.acknowledged_at < self.compact_at
                 and attachment.keys() == {'type', 'taskId', 'taskType', 'status', 'description', 'deltaSummary',
                                          'outputFilePath', 'shell'}
@@ -1977,11 +2016,11 @@ def bridge_pointer(row):
                     for key in ('bridgeSessionId', 'ownerAccountUuid', 'ownerOrganizationUuid')))
 
 
-def bridge_status(row, parent):
+def bridge_status(row, parent, versions=(LINKED_VERSION,)):
     return (row.keys() == {'type', 'subtype', 'content', 'url', 'isMeta', 'timestamp', 'uuid', 'userType',
                           'entrypoint', 'cwd', 'sessionId', 'version', 'gitBranch', 'dataFlowOn',
                           'parentUuid', 'isSidechain'}
-            and row['type'] == 'system' and row['subtype'] == 'bridge_status' and row['version'] == LINKED_VERSION
+            and row['type'] == 'system' and row['subtype'] == 'bridge_status' and row['version'] in versions
             and row['parentUuid'] == parent and row['isSidechain'] is False and row['isMeta'] is False
             and row['dataFlowOn'] is True and row['userType'] == 'external' and row['entrypoint'] == 'cli'
             and all(isinstance(row[key], str) and row[key] for key in ('uuid', 'url', 'cwd', 'gitBranch'))
@@ -3136,7 +3175,7 @@ class WatchCompletionQueue:
         self.track_turn(row, at)
         if not row.get('isSidechain') and 'version' in row:
             self.version = row['version']
-        if (self.version != LINKED_VERSION or self.turn is None or not queue_empty or not task_queue_empty
+        if (self.version not in DEQUEUE_VERSIONS or self.turn is None or not queue_empty or not task_queue_empty
                 or row.get('type') != 'queue-operation' or row.get('operation') != 'enqueue'
                 or row.keys() != QUEUE_KEYS | {'content'} or row['sessionId'] != self.session or at is None):
             return 'ordinary'
@@ -3146,14 +3185,16 @@ class WatchCompletionQueue:
             return 'ordinary'
         task = self.background.tasks.get(notice.call)
         watch = task.watch if task is not None else None
-        if (watch is None or task.task != notice.task or task.version != LINKED_VERSION or task.phase != 'pending'
+        if (watch is None or task.task != notice.task or task.version != self.version
+                or task.version not in WATCH_ARM_VERSIONS or task.phase != 'pending'
                 or task.invalid or task.call in self.background.unknown_calls or at < task.latest
                 or not native_task_id(watch.prompt) or at <= self.turn.started or notice.output != watch.output
                 or text != shell_notice_text(task, 'completed')):
             return 'ordinary'
         if self.turn.prompt == watch.prompt and not self.background.calls and self.turn.started <= task.called_at:
             self.pending = WatchCompletion(task, text, at, self.turn, 'dequeue')
-        elif self.turn.prompt != watch.prompt and task.acknowledged_at < self.turn.started:
+        elif (self.turn.prompt != watch.prompt and task.acknowledged_at < self.turn.started
+              and task.version == LINKED_VERSION):  # the absorbed forms are measured on it alone
             foreground = self.foreground
             if foreground is not None and self.turn.started <= foreground.started < at:
                 self.pending = WatchCompletion(task, text, at, self.turn, 'remove', foreground)
@@ -3165,7 +3206,7 @@ class WatchCompletionQueue:
         return 'private'
 
     def root(self, row):
-        return (row.get('version') == LINKED_VERSION and linked_root(row, self.session)
+        return (row.get('version') in TYPED_PROMPT_VERSIONS and linked_root(row, self.session)
                 and row.get('session_id', self.session) == self.session)
 
     def absorb(self, row, at):
@@ -3183,8 +3224,8 @@ class WatchCompletionQueue:
                 if mid_turn_removal(row, entry.text) and at > entry.enqueued_at:
                     entry.command, entry.delivery, entry.disposed_at = row['commandUuid'], row['deliveryId'], at
                     return 'private'
-            elif self.root(row) and absorbed_record(row, entry.text, entry.command, entry.delivery,
-                                                   entry.enqueued_at, at):
+            elif (self.root(row) and row.get('version') == entry.task.version
+                  and absorbed_record(row, entry.text, entry.command, entry.delivery, entry.enqueued_at, at)):
                 self.absorbing.remove(entry)
                 self.settle_absorbed(entry)
                 return 'private'
@@ -3239,7 +3280,7 @@ class WatchCompletionQueue:
             return None
         if phase in ('dequeue', 'last-answer') and kind == 'data-flow-records' and 'version' not in row:
             return 'ordinary'
-        if not self.root(row) or at is None:
+        if not self.root(row) or row.get('version') != pending.task.version or at is None:
             return None
         if phase == 'dequeue' and total_tokens_attachment(row) and at <= pending.enqueued_at:
             return 'ordinary'
@@ -3302,7 +3343,8 @@ class WatchCompletionQueue:
             return None
         if (phase == 'callback' and kind == 'user' and at > pending.disposed_at
                 and row.get('parentUuid') == pending.parent and row.get('promptId') != pending.turn.prompt
-                and native_task_id(row.get('uuid')) and linked_user_notice(row, own_shell=True) is not None
+                and native_task_id(row.get('uuid'))
+                and linked_user_notice(row, own_shell=True, versions=DEQUEUE_VERSIONS) is not None
                 and row['message']['content'] == pending.text and 'queueTranscriptOnly' not in row):
             self.end(pending)
             return 'turn'
