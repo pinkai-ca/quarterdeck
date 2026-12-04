@@ -229,6 +229,7 @@ The modules that the framework table does not list, the module of each part amon
 | `setup_answers.py` | one answer resolver for setup's conversation, flags, file and summary edits |
 | `setup_proposal.py` | read-only setup discovery, and the one renderer of a proposed ship |
 | `ship.py` | the Ship: `ship.toml` read and checked, with its kind, sessions, pools, seats and groups; the line editor that `qd set` writes with; the runtime's fence |
+| `program_bundle.py` | digest a program bundle's selected entry and complete file tree, and stage the same verified layout on another ship |
 | `shutdown.py` | the service's stop at a durable delivery boundary, held through a relaunch section (`relaunch_intent.py`), the stop's own observations (signal, release, unwinding, a long hold), handed to a writer thread of their own for the service log, and read-only diagnosis of unresolved startup delivery evidence |
 | `stop_barrier.py` | a service stop's process identities, retained until every exit is confirmed |
 | `barrier_settle.py` | `qd service --settle-barrier`: an unreadable stop barrier moved aside unchanged, only when no service, scope member or QD_SHIP carrier of the ship runs |
@@ -278,6 +279,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `claude_watch.py` | recorded watch output for attribution and the exact native task artifact for passive status |
 | `closed_record.py` | whether a payload is absent from a closed launch's record |
 | `codex_editor.py` | Codex's measured curly quote wraps in the whole composer, for the door |
+| `opencode_program.py` | OpenCode 1 launch and version probes using a verified executable or bundle |
 | `pi_editor.py` | pi's measured curly punctuation wraps in the whole composer, for the door |
 | `codex_usage.py` | Codex usage windows, from one snapshot dated by its record event |
 | `compactions.py` | a complete snapshot of the current record and its work frontier, for fresh readiness |

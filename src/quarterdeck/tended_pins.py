@@ -63,8 +63,10 @@ class Untested(ShipError):
 
 
 def pinnable(name: str) -> bool:
+    from .harness.capabilities import supports_program_pin
+
     try:
-        return hasattr(harnesses.get(name), 'with_program_pin')
+        return supports_program_pin(harnesses.get(name))
     except (ShipError, KeyError, ValueError):
         return False
 
@@ -147,8 +149,8 @@ def admitted(ship, program: str, version: str | None) -> dict | None:
 
 
 def _stage(tender, peer, program: str, pin: shipmod.ProgramPin) -> shipmod.ProgramPin:
-    """The tender's executable under the same filename in the tended ship's programs, verified by its digest."""
-    staged = shipmod.ProgramPin(program, peer.folder / 'runtime' / 'programs' / pin.path.name, pin.sha256)
+    """The tender's verified executable or bundle in the tended ship's own layout."""
+    staged = pin.for_ship(peer.folder)
     proposed = replace(peer, program_pins={**peer.program_pins, program: staged})
     shipmod.stage_program_pin(tender, proposed, program)  # an existing file of that name must verify, never replaced
     staged.verified()
@@ -182,14 +184,15 @@ def carry(tender, peer, *, quiet) -> list[dict]:
             pin, version, checked = tested(tender, program)
             row['version'] = version
             current = peer.program_pins.get(program)
-            if (current is not None and current.sha256 == pin.sha256 and current.path.name == pin.path.name
+            selected = pin.for_ship(peer.folder)
+            if (current == selected
                     and carried(peer.runtime, program, version, pin.sha256) is not None):
                 current.verified()
                 row['state'] = 'current'
                 continue
             staged = _stage(tender, peer, program, pin)
             _record(tender, peer, program, version, pin, checked)
-            if current is not None and current.sha256 == pin.sha256 and current.path.name == pin.path.name:
+            if current == selected:
                 row['state'] = 'current'  # declared already: the record was what was missing
                 continue
             if (reason := quiet()) is not None:
@@ -199,7 +202,7 @@ def carry(tender, peer, *, quiet) -> list[dict]:
             shipmod.set_values(peer, [(f'programs.{program}', 'path', relative),
                                       (f'programs.{program}', 'sha256', pin.sha256)])
             declared = shipmod.load(peer.folder).program_pins.get(program)
-            if declared is None or declared.sha256 != pin.sha256:
+            if declared != staged:
                 raise ShipError(f'{program}: the declaration did not read back with the carried pin')
             declared.verified()
             row['state'] = 'carried'

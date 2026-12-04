@@ -100,8 +100,8 @@ def eligible_pools(tender: ships.Ship, chosen: dict[str, str]) -> None:
 
 
 def pins(tender: ships.Ship, harnesses: set[str]) -> tuple[tuple[str, str, str], ...]:
-    """The tender's declared pins of the programs these seats run: (program, file name, SHA-256), from its declaration."""
-    return tuple(sorted((name, pin.path.name, pin.sha256) for name, pin in tender.program_pins.items()
+    """The tender's pins as program, entry path below runtime/programs and SHA-256."""
+    return tuple(sorted((name, pin.program_path, pin.sha256) for name, pin in tender.program_pins.items()
                         if name in harnesses))
 
 
@@ -129,7 +129,7 @@ def verify_bound_pins(tender: ships.Ship, selected: tuple) -> None:
     decision is recorded, so a decision is never written for a pin that could not start."""
     for program, filename, digest in selected:
         origin = tender.program_pins.get(program)
-        if origin is None or (origin.path.name, origin.sha256) != (filename, digest):
+        if origin is None or (origin.program_path, origin.sha256) != (filename, digest):
             raise ShipError(f"{program}: the pin bound by the proposal is no longer the tender's; no decision recorded, "
                             "no ship started")
         try:
@@ -145,8 +145,8 @@ def stage(tender: ships.Ship, current: ships.Ship, selected: tuple) -> list[str]
     for program, filename, digest in selected:
         pin = current.program_pins.get(program)
         origin = tender.program_pins.get(program)
-        if (pin is None or origin is None or (pin.path.name, pin.sha256) != (filename, digest)
-                or (origin.path.name, origin.sha256) != (filename, digest)):
+        if (pin is None or origin is None or (pin.program_path, pin.sha256) != (filename, digest)
+                or (origin.program_path, origin.sha256) != (filename, digest)):
             raise ShipError(f"{program}: the pin bound by the approved proposal is no longer the tender's; "
                             "no crew started; ask the person again about the new proposal")
         try:

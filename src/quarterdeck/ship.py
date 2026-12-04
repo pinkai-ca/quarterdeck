@@ -56,13 +56,42 @@ class ProgramPin:
     name: str
     path: Path
     sha256: str
+    bundle: Path | None = None
+
+    @property
+    def program_path(self) -> str:
+        """The entry's path below runtime/programs, the same on every ship."""
+        return self.path.relative_to(self.bundle.parent).as_posix() if self.bundle is not None else self.path.name
+
+    def for_ship(self, folder: Path) -> ProgramPin:
+        programs = folder / RUNTIME / 'programs'
+        bundle = programs / self.bundle.name if self.bundle is not None else None
+        return replace(self, path=programs / self.program_path, bundle=bundle)
+
+    def with_companions(self, path: str) -> str:
+        """Resolve commands beside the entry point first for a verified bundle."""
+        if self.bundle is None:
+            return path
+        return str(self.path.parent) + (os.pathsep + path if path else '')
 
     def verified(self) -> Path:
-        """Verify the ship's private copy before handing its absolute path to a caller."""
+        """Verify the ship's private executable or bundle before handing its entry path to a caller."""
         folder = self.path.parent
 
         def refuse(reason: str) -> ProgramPinError:
             return ProgramPinError(f"{self.name} pin {self.path}: {reason}. Restore the declared runtime copy.")
+
+        if self.bundle is not None:
+            from .program_bundle import bundle_digest
+            try:
+                actual = bundle_digest(self.bundle, self.path.relative_to(self.bundle))
+            except ValueError as error:
+                raise refuse(str(error)) from None
+            except OSError:
+                raise refuse('cannot read the complete bundle') from None
+            if actual != self.sha256:
+                raise refuse('bundle SHA-256 does not match ship.toml')
+            return self.path
 
         directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         try:
@@ -100,17 +129,30 @@ class ProgramPin:
 def program_adapter(ship, adapter):
     """Give a program consumer its ship's pin, if it has one."""
     pins = getattr(ship, "program_pins", None)
-    return adapter.with_program_pin(pin) if pins and (pin := pins.get(adapter.name)) is not None else adapter
+    if not pins or (pin := pins.get(adapter.name)) is None:
+        return adapter
+    from .harness.capabilities import with_program_pin
+    return with_program_pin(adapter, pin)
 
 
 def stage_program_pin(origin: Ship, copied: Ship, program: str) -> None:
-    """Stage a new copy of the verified executable for this program in a disposable ship."""
+    """Stage the same complete verified program artifact on another ship."""
     pin = origin.program_pins.get(program)
     staged = copied.program_pins.get(program)
     if pin is None and staged is None:
         return
-    if pin is None or staged is None or (pin.path.name, pin.sha256) != (staged.path.name, staged.sha256):
+    if pin is None or staged is None or pin.for_ship(copied.folder) != staged:
         raise ProgramPinError(f"{program} pin declaration changed while preparing the disposable ship. Try again.")
+
+    if pin.bundle is not None:
+        from . import program_bundle
+        try:
+            program_bundle.stage(pin.bundle, staged.bundle, pin.path.relative_to(pin.bundle), pin.sha256)
+        except ValueError as error:
+            raise ProgramPinError(f'{program} pin {pin.path}: {error}. Restore the declared runtime copy.') from None
+        except OSError:
+            raise ProgramPinError(f'{program} pin {pin.path}: cannot stage the complete verified bundle.') from None
+        return
 
     changed = f"{program} pin {pin.path}: file changed while staging the executable. Restore the declared runtime copy."
     try:
@@ -633,20 +675,24 @@ def _program_pins(programs: object, folder: Path) -> dict[str, ProgramPin]:
     if not isinstance(programs, dict):
         raise ShipError("programs must be a table of program pins")
     from .harness import get
+    from .harness.capabilities import supports_program_pin
 
     pins = {}
     for name, pin in programs.items():
         section = f"programs.{name}"
-        if not hasattr(get(name), "with_program_pin"):
+        if not supports_program_pin(get(name)):
             raise ShipError(f"{section}: executable pins are unsupported for this program")
         if not isinstance(pin, dict) or set(pin) != {"path", "sha256"}:
             raise ShipError(f"[{section}] requires path and sha256")
         path, digest = pin["path"], pin["sha256"]
-        if not isinstance(path, str) or not re.fullmatch(r"runtime/programs/[A-Za-z0-9][A-Za-z0-9._+-]*", path):
-            raise ShipError(f"{section}.path must be runtime/programs/<filename>, relative to ship.toml")
+        component = r'[A-Za-z0-9][A-Za-z0-9._+-]*'
+        if not isinstance(path, str) or not re.fullmatch(rf'runtime/programs/{component}(?:/{component})*', path):
+            raise ShipError(f"{section}.path must name a file below runtime/programs, relative to ship.toml")
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
             raise ShipError(f"{section}.sha256 must be a 64-digit hexadecimal SHA-256")
-        pins[name] = ProgramPin(name, folder / path, digest.lower())
+        parts = Path(path).parts
+        bundle = folder.joinpath(*parts[:3]) if len(parts) > 3 else None
+        pins[name] = ProgramPin(name, folder / path, digest.lower(), bundle)
     return pins
 
 

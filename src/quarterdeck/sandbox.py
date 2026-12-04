@@ -123,7 +123,7 @@ class Jail:
     seat: str = ''  # the seat's name, set inside as QD_SEAT
     path: str = ''  # the PATH qd launches with, set inside as PATH
     launch: str = ''  # this launch's own token, drawn at plan: it names the launch's relay folder (relay_folder)
-    pinned_program: Path | None = None  # the verified executable selected by this launch, bound at its own path
+    pinned_program: Path | None = None  # the verified executable or bundle, bound at its own path
 
 
 def git_identity(workspace: Path) -> tuple[tuple[str, str], ...]:

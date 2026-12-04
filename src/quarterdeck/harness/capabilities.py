@@ -9,6 +9,17 @@ from dataclasses import dataclass, replace
 from ..ship import ShipError
 
 
+def supports_program_pin(adapter) -> bool:
+    return adapter.name == 'opencode' or hasattr(adapter, 'with_program_pin')
+
+
+def with_program_pin(adapter, pin):
+    if adapter.name == 'opencode':
+        from .opencode_program import PinnedOpenCode
+        return PinnedOpenCode(pin)
+    return adapter.with_program_pin(pin)
+
+
 def persistent_screen_queue(harness: str):
     """Optional control-side policy for a queue evidenced by the native screen."""
     if harness == "grok":

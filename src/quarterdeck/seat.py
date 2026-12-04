@@ -1743,7 +1743,7 @@ class Seat:
                 endpoint = pool.endpoint if pool.kind == 'endpoint' else None  # its one way out, relayed in
                 pin = getattr(self.harness, 'program_pin', None)
                 # The adapter verifies its pin when it selects the executable for this launch.
-                pinned_program = pin.path if pin is not None and launch.argv[0] == str(pin.path) else None
+                pinned_program = (pin.bundle or pin.path) if pin is not None and launch.argv[0] == str(pin.path) else None
                 jail = sandbox.plan(self.ship, self.name, self.folder, self.home, self.ship.cwd_of(self.spec), launch.argv[0], path,
                                     endpoint=endpoint, pool=pool, synthetic=self.harness.synthetic, pinned_program=pinned_program)
                 argv = sandbox.command(jail, argv, launch.env)  # the jail starts from nothing but these
@@ -2151,7 +2151,12 @@ class Seat:
         return unread
 
     def _path(self) -> str:
-        return prepare_program_path(self.ship, synthetic=self.harness.synthetic)
+        path = prepare_program_path(self.ship, synthetic=self.harness.synthetic)
+        pin = getattr(self.harness, 'program_pin', None)
+        if pin is None or pin.bundle is None:
+            return path
+        commands, _, external = path.partition(os.pathsep)
+        return os.pathsep.join((commands, pin.with_companions(external)))
 
     @property
     def _tmux_tmpdirs(self) -> Path:

@@ -8,7 +8,7 @@ A page of [the design](../DESIGN.md).
 
 ### Program executables
 
-Claude Code and Grok Build support optional executable pins. Copy the release's executable into `runtime/programs/` beside `ship.toml`. The directory must belong to the ship's user and have mode `0700`. The copy must be an owned regular file with mode `0500`. Compute its SHA-256 with `sha256sum` and use all 64 hexadecimal digits in the declaration.
+Claude Code, Grok Build and OpenCode 1 support optional program pins. Copy the release's executable into `runtime/programs/` beside `ship.toml`. The directory must belong to the ship's user and have mode `0700`. The copy must be an owned regular file with mode `0500`. Compute its SHA-256 with `sha256sum` and use all 64 hexadecimal digits in the declaration.
 
 ```toml
 [programs.claude]
@@ -18,7 +18,15 @@ sha256 = "<64 hexadecimal digits>"
 
 Quarterdeck verifies the copy before each launch and refuses a missing or changed pin. With the table omitted, Claude Code uses the executable on PATH. `qd doctor` reports the declared copy and `qd check claude` runs it in temporary seats. To adopt a new release, stage another copy under a different filename, update the path and digest together in `ship.toml`, then run `qd check claude`. When a seat is ready, `qd restart <seat>` starts the selected copy with its saved conversation.
 
-A jailed launch mounts only its verified executable from `runtime/programs/`, read-only at its declared path.
+A path with another directory level names a bundle. The first directory below `runtime/programs/` is the bundle root. Its tree consists of owned directories in mode `0700` and regular files in mode `0500` for executables or `0400` for data. Use `quarterdeck.program_bundle.bundle_digest(bundle_root, relative_entry_path)` for the declaration digest. It binds the entry path and all directory and file names, modes and contents. Stage a bundle under a new root for each release. Executables resolve their companions from their staged layout. Bare command lookup uses the entry point's directory before the host PATH, with the ship's own `qd` still first for a seat.
+
+```toml
+[programs.opencode]
+path = "runtime/programs/opencode-1.19.6/bin/opencode"
+sha256 = "<64 hexadecimal digits from bundle_digest>"
+```
+
+Launch, resume, version probes and native checks use the verified entry point. The OpenCode updater is disabled for launch and version probes. A disposable or tended ship stages the complete verified tree and uses its own copy. A jailed launch mounts its verified bundle or single executable read-only at the declared location.
 
 ### Publisher release staging
 
