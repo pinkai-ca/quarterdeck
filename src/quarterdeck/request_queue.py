@@ -580,6 +580,21 @@ def retire(path, *, clear_claim=False):
     clear_metadata(path)
 
 
+def retire_answer(path) -> bool:
+    """The answer of a request whose one client keeps its outcome elsewhere, removed by that client: only once the
+    request is neither waiting nor claimed, and only a regular file. False where nothing was removed."""
+    if any(os.path.lexists(path.with_suffix(suffix)) for suffix in ('.json', '.claimed')):
+        return False
+    answer = path.with_suffix('.done')
+    try:
+        if not stat.S_ISREG(os.lstat(answer).st_mode):
+            return False
+        answer.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def settle(path, proof, *, clear_claim=False):
     answer(path, proof)
     retire(path, clear_claim=clear_claim)

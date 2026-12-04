@@ -166,8 +166,8 @@ def test_each_refusal_after_the_use_is_saved_says_the_request_cannot_be_used_aga
         tail = f'. {USED_UP}' if earlier else ''
         assert said == (f'refused: worker-1: not started fresh on request {first}: {why}; nothing was ended; request '
                         f'{first} cannot be used again{tail}')
-        assert desk_notices(case)[-1] == (f'worker-1 was NOT started fresh on request {first} ({GIVEN}): {why}. Nothing '
-                                          f'was ended. Request {first} cannot be used again.'
+        assert desk_notices(case)[-1] == (f'worker-1 stayed on its current conversation: {why}. Nothing is tried '
+                                          f'again by itself. Request {first} ({GIVEN}) cannot be used again.'
                                           + (f' {USED_UP}' if earlier else ''))
         assert said.count('nothing was ended') == 1
     assert case.uses()[0]['phase'] == 'refused' and case.now().launched().pid == case.pid
@@ -219,9 +219,11 @@ def test_the_notices_of_a_start_say_what_may_be_lost_and_where_the_old_conversat
     monkeypatch.setattr(seatmod.Seat, '_fresh', lambda self: '')  # a start that gives no proof line
     case.act()
     before, after = desk_notices(case)[-2:]
-    assert before == (f'worker-1 starts fresh now on request {case.order.id}, on its handoff {case.handoff.id} '
-                      f'({GIVEN}). It may lose {handoff_refresh.LOSSES}. The old conversation stays in its record.')
-    assert after == f'worker-1 started fresh on request {case.order.id} ({GIVEN}). the start gave no proof line'
+    assert before == (f'worker-1 starts fresh now, on request {case.order.id}, on its handoff {case.handoff.id}. '
+                      'Input waiting in its window, a draft in its box and its unfinished background work may be '
+                      'lost. The old conversation stays in its record.')
+    assert after == (f'worker-1 started fresh; its handoff is not yet confirmed in its new conversation. '
+                     f'(request {case.order.id}, {GIVEN}) the start gave no proof line')
 
 
 def failed_after_the_stop(case, monkeypatch, *, pinned):
@@ -243,8 +245,8 @@ def test_the_down_state_is_said_only_where_the_records_prove_it(ship, tmux, monk
     state = f'{DOWN} Its handoff is still open.' if pinned else UNKNOWN
     assert said == (f'failed: worker-1: its fresh start on request {case.order.id} failed after it began: synthetic. '
                     f'{state}')
-    assert desk_notices(case)[-1] == (f'worker-1: its fresh start on request {case.order.id} ({GIVEN}) failed: '
-                                      f'synthetic. {state}')
+    assert desk_notices(case)[-1] == (f"worker-1's fresh start failed: synthetic. {state} It is not tried again by "
+                                      f'itself. (request {case.order.id}, {GIVEN})')
     lines = handoff_refresh.status(ship, case_seat(ship, tmux))
     assert f'worker-1 fresh start on request {case.order.id} ({GIVEN}) failed: {state}' in lines
 
@@ -322,3 +324,52 @@ def test_other_kinds_rows_are_unchanged(ship):
     request_queue.enqueue(ship.runtime, 'stop', {'seat': 'worker-1'}, name='120000-stop-1')
     [row] = [row for row in request_queue.pending(ship.runtime) if row['kind'] == 'stop']
     assert request_queue.describe(row).endswith('\n  cancel: qd cancel 120000-stop-1')  # main's own exact-id cancel
+
+
+@pytest.mark.parametrize('count, words', [(1, '1 compaction'), (2, '2 compactions'), (5, '5 compactions')])
+def test_the_ships_own_start_says_its_real_count(ship, tmux, monkeypatch, count, words):
+    """Asked by the ship after COUNT compactions: 'after 1 compaction', 'after N compactions', and the reason the
+    same count, never a fixed one. A request's own reason keeps the words it was given (GIVEN, above)."""
+    case = Case(ship, tmux, monkeypatch)
+    monkeypatch.setattr(seatmod.Seat, '_fresh', lambda self: '')  # a start that gives no proof line
+    case.service.request_metadata = {'created_at': post.now().isoformat()}  # filed now, as the service reads it
+    said = handoff_refresh.act(case.service, {'seat': 'worker-1', 'order': case.order.id, 'why': 'compactions',
+                                              'asker': post.SHIP, 'count': count})
+    assert said.startswith('worker-1 started fresh'), said
+    before, after = desk_notices(case)[-2:]
+    assert before.startswith(f'worker-1 starts fresh now, after {words}, on its handoff {case.handoff.id}. ')
+    assert f'(request {case.order.id}, reason given: {words})' in after
+    assert 'two or more' not in before + after and case.uses()[0]['count'] == count
+
+
+def starting(ship, monkeypatch, **fields):
+    monkeypatch.setattr(handoff_refresh, '_open_use', lambda use, seat: True)
+    monkeypatch.setattr(handoff_refresh, '_intent_state', lambda runtime, name: 'under way')
+    use = dict(version=1, why='compactions', seat='worker-1', order='ord-a', handoff='ord-b', phase='starting',
+               at=post.now().isoformat(), launch=None, **fields)
+    handoff_refresh._save(ship.runtime, use)
+
+
+def test_the_ships_own_start_under_way_shows_its_before_line_as_its_one_line(ship, tmux, monkeypatch):
+    before = handoff_refresh.before_line('worker-1', 'ord-b', count=1)
+    starting(ship, monkeypatch, count=1, notices=[before])
+    lines = [line for line in handoff_refresh.status(ship, case_seat(ship, tmux)) if 'worker-1' in line]
+    assert lines == [before], 'the desk\'s own words, and one line for the start'
+
+
+def test_a_requested_start_under_way_keeps_its_own_line(ship, tmux, monkeypatch):
+    starting(ship, monkeypatch, notices=[handoff_refresh.before_line('worker-1', 'ord-b', order_id='ord-a')])
+    lines = [line for line in handoff_refresh.status(ship, case_seat(ship, tmux)) if 'worker-1' in line]
+    assert lines == [f'worker-1 starting fresh on handoff ord-b ({GIVEN}); may lose {handoff_refresh.LOSSES}']
+
+
+def test_status_never_raises_on_a_ship_whose_seats_cannot_be_read(ship, tmux, monkeypatch):
+    """watch.collect calls it with whatever ship it holds; a stand-in with no seats shows the records, never raises."""
+    from types import SimpleNamespace
+    at = (post.now() - timedelta(minutes=5))
+    handoff_refresh._save(ship.runtime, dict(version=1, why='compactions', seat='worker-1', order='ord-a',
+                                             handoff='ord-b', phase='starting', at=at.isoformat(), launch=None))
+    bare = SimpleNamespace(runtime=ship.runtime)
+    lines = handoff_refresh.status(bare, lambda name: (_ for _ in ()).throw(AttributeError('no seat')))
+    assert isinstance(lines, list) and all(isinstance(line, str) for line in lines)
+    assert handoff_refresh.status(SimpleNamespace(runtime=ship.runtime / 'absent'), lambda name: None) == []

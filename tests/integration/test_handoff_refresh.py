@@ -100,8 +100,12 @@ def test_a_counting_handoff_starts_the_seat_fresh_once_with_that_handoff(ship, t
     carried = json.dumps(launch)
     assert case.handoff.id in carried and 'your handoff, in full' in carried
     desk = [m.body for m in case.store.all() if m.sender == post.SHIP and m.to == 'desk']
-    assert any('starts fresh now' in body and case.handoff.id in body and 'may lose' in body for body in desk)
-    assert any('started fresh on request' in body for body in desk)
+    if name == 'desk':  # its own start: no post to its old conversation; the opening and the status line carry it
+        assert not any('starts fresh now' in body for body in desk)
+        assert 'starts fresh now' in carried and 'not yet confirmed' in carried
+    else:
+        assert any('starts fresh now' in body and case.handoff.id in body and 'may be lost' in body for body in desk)
+        assert any('started fresh; its handoff is not yet confirmed' in body for body in desk)
     assert all('synthetic handoff' not in body for body in desk), 'no handoff content in a notice'
     assert 'refused' in case.act() and len(case.uses()) == 1, 'one use: the same request never starts it again'
 
@@ -343,7 +347,7 @@ def test_anything_arriving_between_the_notice_and_the_stop_ends_nothing_and_the_
     said = case.act()
     assert said.startswith('refused: ') and case.now().launched().pid == case.pid
     assert case.uses()[0]['phase'] == 'refused'
-    assert any(m.to == 'desk' and 'was NOT started fresh' in m.body for m in case.store.all())
+    assert any(m.to == 'desk' and 'stayed on its current conversation' in m.body for m in case.store.all())
 
 
 def test_a_recovery_that_knows_no_binding_carries_the_same_handoff(ship, tmux, monkeypatch):
@@ -439,7 +443,7 @@ def test_an_error_from_a_check_ends_nothing(ship, tmux, monkeypatch, stage, erro
     assert said.startswith('refused: ') and 'a check could not be made' in said and case.now().launched().pid == case.pid
     if stage == 'second check':
         assert case.uses()[0]['phase'] == 'refused'
-        assert any(m.to == 'desk' and 'was NOT started fresh' in m.body for m in case.store.all())
+        assert any(m.to == 'desk' and 'stayed on its current conversation' in m.body for m in case.store.all())
     else:
         assert case.uses() == []
 
@@ -519,7 +523,7 @@ def test_a_failure_whose_result_cannot_be_saved_is_unknown(ship, tmux, monkeypat
     said = case.act()
     assert said.startswith('unknown: worker-1: ') and 'its result is unknown' in said
     assert case.uses()[0]['phase'] == 'starting', 'kept unsettled'
-    assert any('fresh start on request' in m.body and 'failed' in m.body for m in case.store.all() if m.to == 'desk')
+    assert any("fresh start is unknown; check its state" in m.body for m in case.store.all() if m.to == 'desk')
 
 
 def test_an_error_that_leaves_the_old_launch_running_ended_nothing(ship, tmux, monkeypatch):
@@ -528,7 +532,7 @@ def test_an_error_that_leaves_the_old_launch_running_ended_nothing(ship, tmux, m
     said = case.act()
     assert said.startswith('refused: ') and 'its start was refused before the stop' in said
     assert case.now().launched().pid == case.pid and case.uses()[0]['phase'] == 'refused'
-    assert any(m.to == 'desk' and 'was NOT started fresh' in m.body for m in case.store.all())
+    assert any(m.to == 'desk' and 'stayed on its current conversation' in m.body for m in case.store.all())
 
 
 def test_a_newer_refused_self_order_does_not_count_as_newest(ship, tmux, monkeypatch):
@@ -590,7 +594,9 @@ def test_each_reason_goes_from_the_cli_to_the_start_as_given(ship, tmux, monkeyp
     assert cli.main(['refresh', 'worker-1', case.order.id, '--why', why]) == 0
     assert case.uses()[0]['why'] == why
     notices = [m.body for m in post.Store(ship.runtime).all() if m.to == 'desk' and m.sender == post.SHIP]
-    assert any(words in body and 'starts fresh now' in body for body in notices), notices
+    # The one 'before' line names the asker alone (the approved short form); the reason given stands in the after line.
+    assert any(body.startswith('worker-1 starts fresh now, on request ') for body in notices), notices
+    assert any(words in body and 'started fresh;' in body for body in notices), notices
     assert any(words in body and 'started fresh' in body for body in notices), notices
     assert any(words in line and 'starting fresh' in line for line in lines), lines
     for text in [*notices, *lines, capsys.readouterr().out]:
@@ -655,7 +661,7 @@ def test_a_refusal_a_failure_and_an_unsettled_start_each_say_the_reason_given(sh
     monkeypatch.setattr(handoff_refresh, 'check', lambda *a, own=None, **k: (None, 'synthetic hold') if own else
                         (refused.handoff, None))
     assert refused.act().startswith('refused: ')
-    notices = [m.body for m in post.Store(ship.runtime).all() if 'NOT started fresh' in m.body]
+    notices = [m.body for m in post.Store(ship.runtime).all() if 'stayed on its current conversation' in m.body]
     assert notices and all(words in body for body in notices)
     monkeypatch.undo()
     case = Case(ship, tmux, monkeypatch, name='desk', why=why)

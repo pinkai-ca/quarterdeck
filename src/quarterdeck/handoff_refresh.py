@@ -26,6 +26,18 @@ SUBJECT = 'Prepare your handoff for a fresh start'
 # status work, ran 63 s). Its asker waits for the act too, ASKER_SECONDS in all.
 WAIT_SECONDS = 90.0
 REASONS = {'compactions': 'reason given: two or more compactions', 'plan-spent': 'reason given: its plan is spent'}
+
+
+def compactions(count) -> str:
+    return f'{count} compaction' if count == 1 else f'{count} compactions'
+
+
+def given(reason, count=None) -> str:
+    """The reason's words. Where the ship asked by itself after COUNT compactions, it says that count, never a
+    fixed one; a request's own reason stays as it was given."""
+    if reason == 'compactions' and isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        return f'reason given: {compactions(count)}'
+    return REASONS[reason]
 POST_LIMIT = 30.0  # one deadline from the act's start, its checks' time included, for every post wait before the stop
 ASKER_SECONDS = WAIT_SECONDS + POST_LIMIT  # how long qd refresh waits for its answer; past it the result is unknown
 LOSSES = ('input still waiting in its window (keyboard, phone or a published page), a draft in its box, its own '
@@ -33,6 +45,9 @@ LOSSES = ('input still waiting in its window (keyboard, phone or a published pag
 STATES = ('none open', 'finished')
 OFFICE = ('Public release', "Message sent in the operator's name", "Change on one of the operator's accounts",
           'File handed to a door')
+LOSS_LINE = 'Input waiting in its window, a draft in its box and its unfinished background work may be lost.'
+NO_RETRY = 'Nothing is tried again by itself.'
+STALE_NEXT = 'The ship asks it for a new handoff at its next natural break.'
 NOT_READY = 'Not ready: protected work open'  # the one-line report that posts no handoff: it closes the request
 HANDOFF = re.compile(r'Handoff: (ord-[A-Za-z0-9-]+)')
 HANDED = re.compile(r'Handed on: (ord-[A-Za-z0-9-]+) to ([a-z0-9][a-z0-9-]*)')
@@ -44,6 +59,7 @@ HANDED = re.compile(r'Handed on: (ord-[A-Za-z0-9-]+) to ([a-z0-9][a-z0-9-]*)')
 SETTLED = ('delivered', 'watch', 'launch', 'withheld', 'queued')
 PHASES = ('starting', 'failed', 'refused', 'done')
 UNSETTLED_AFTER = timedelta(minutes=10)  # longer than any stop and start: the act is over
+OWN_NOTICE_SHOWN = timedelta(minutes=30)  # how long the status line shows the desk's own start's latest line
 
 
 def folder(runtime):
@@ -157,8 +173,19 @@ def status(ship, seat_of) -> list[str]:
     ONE line for each start: where a refresh's intent is on file, relaunch_intent.status gives it, and none here."""
     from . import relaunch_intent
     lines = []
+    try:  # inside the guard: a ship whose seats cannot be read shows no desk's own notice, and still never raises
+        desks = {name for name, spec in ship.seats.items() if spec.role == 'desk'}
+    except Exception:
+        desks = set()
     for data in records(ship.runtime):
         try:
+            notices = data.get('notices')
+            if (data.get('seat') in desks and data.get('phase') in ('done', 'refused') and isinstance(notices, list)
+                    and notices and post.now() - datetime.fromisoformat(data['at']) <= OWN_NOTICE_SHOWN):
+                # The desk's own settled start: its latest notice stands here, never in its post. While a start is under
+                # way, failed or cut short, the one line below (or its intent's) stands instead: one line per start.
+                lines.append(str(notices[-1]))
+                continue
             if data['phase'] == 'unknown':
                 lines.append(f"a fresh start record {data['order']} cannot be read; every refresh is refused")
                 continue
@@ -172,21 +199,25 @@ def status(ship, seat_of) -> list[str]:
             intent = _intent_state(ship.runtime, name)
             if not held or intent == 'left':
                 continue
-            given = REASONS[data['why']]
+            words = given(data['why'], data.get('count'))
+            # The ship's own start shows the before line, the desk's agreed words, as its one line while under way.
+            before = data['notices'][0] if (data.get('count') is not None and isinstance(notices, list) and notices
+                                            and isinstance(notices[0], str)) else None
+            starting = before or f"{name} starting fresh on handoff {data['handoff']} ({words}); may lose {LOSSES}"
             if data['phase'] == 'starting' and intent == 'under way':
-                lines.append(f"{name} starting fresh on handoff {data['handoff']} ({given}); may lose {LOSSES}")
+                lines.append(starting)
             elif data['phase'] == 'failed':
                 try:  # its state now, not as it was when it failed
                     store = post.Store(ship.runtime)
                     state = _state(seat_of(name), store, store.get(data['handoff']))
                 except Exception:
                     state = 'Its state cannot be read. Do not start it until its state has been checked.'
-                lines.append(f"{name} fresh start on request {data['order']} ({given}) failed: {state}")
+                lines.append(f"{name} fresh start on request {data['order']} ({words}) failed: {state}")
             elif post.now() - datetime.fromisoformat(data['at']) > timedelta(minutes=2):
                 # Cut short, and no intent records how far: nothing proves whether its program was ended.
                 lines.append(relaunch_intent.CUT_SHORT.format(seat=name))
             else:
-                lines.append(f"{name} starting fresh on handoff {data['handoff']} ({given}); may lose {LOSSES}")
+                lines.append(starting)
         except Exception:
             order = data.get('order')
             named = (isinstance(order, str) and re.fullmatch(r'[A-Za-z0-9._-]+', order)
@@ -216,6 +247,12 @@ def request_text(person: bool) -> str:
             'have in hand and the next steps. Put nothing private in it: no private message, page comment, draft, '
             'account detail or secret. 2. Then report on this order with --to ship with exactly these lines, choosing '
             'one value in each:\nHandoff: <the id of the order you just posted>\n' + '\n'.join(lines) + '\n' + end)
+
+
+def names_handoff(body) -> bool:
+    """The report begins with the Handoff line, as the act's own statement check reads it (_statement)."""
+    lines = body.strip().split('\n') if isinstance(body, str) else []
+    return bool(lines) and HANDOFF.fullmatch(lines[0].strip()) is not None
 
 
 def _statement(report, person: bool, ship, store, seat):
@@ -391,6 +428,36 @@ def check(service, seat, order_id, store, *, own=None):
     return handoff, None
 
 
+def before_line(name, handoff_id, *, order_id=None, count=None) -> str:
+    """The one notice before any refresh, whoever asked: only the asker differs (the ship after N compactions, or a
+    request)."""
+    asker = f'after {compactions(count)}' if count is not None else f'on request {order_id}'
+    return (f'{name} starts fresh now, {asker}, on its handoff {handoff_id}. {LOSS_LINE} '
+            'The old conversation stays in its record.')
+
+
+def started_unconfirmed(name) -> str:
+    return f'{name} started fresh; its handoff is not yet confirmed in its new conversation.'
+
+
+def started_received(name) -> str:
+    return f'{name} started fresh and received its handoff.'
+
+
+def stayed_line(name, why, *, automatic=False) -> str:
+    """Nothing was ended; NEXT says what happens: a stale handoff of the ship's own asking is asked for anew."""
+    nxt = STALE_NEXT if automatic and 'stale' in why else NO_RETRY
+    return f'{name} stayed on its current conversation: {why}. {nxt}'
+
+
+def failed_line(name, state) -> str:
+    return f"{name}'s fresh start failed: {state} It is not tried again by itself."
+
+
+def unknown_line(name) -> str:
+    return f"The outcome of {name}'s fresh start is unknown; check its state before it is started again."
+
+
 def started_line(name, order_id) -> str:
     """The one first line of a start's answer; the CLI exits 0 for this exact line alone."""
     return f'{name} started fresh on request {order_id}.'
@@ -434,7 +501,8 @@ def act(service, data) -> str:
     with post.ordinary_waits(), post.shared_limit(POST_LIMIT):
         try:
             with seat._lifecycle(automatic=True):
-                return _claimed(service, seat, store, desk, name, order_id, why)
+                asked = dict(count=data.get('count')) if data.get('asker') == post.SHIP else {}  # the ship's own asking
+                return _claimed(service, seat, store, desk, name, order_id, why, **asked)
         except lifecycle.Busy:
             return (f'refused: {name}: not started fresh on request {order_id}: another change of it is under way; '
                     'nothing was ended')
@@ -483,9 +551,15 @@ def _disarm_unless_held(seat) -> str | None:
     return None
 
 
-def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
-    """The act under its claim: every check, the one use, the notice, every check again, then the start."""
-    given = REASONS[reason]
+def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) -> str:
+    """The act under its claim: every check, the one use, the notice, every check again, then the start.
+
+    The notices go to the desk, never to the old conversation of the seat being started: where that seat is the desk
+    itself, they are kept in the use record (its status line shows them) and staged into the fresh desk's opening.
+    ``count`` is set where the ship asked by itself, after that many compactions."""
+    words = given(reason, count)
+    automatic = count is not None
+    own = name == desk  # the desk's own start: no post to its old conversation, whose watch would print it
     from . import compaction, relaunch_intent
     from .seat import TransitionBusy, process_alive
     try:
@@ -497,7 +571,8 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
     try:
         launch = compaction.key_for(seat.launched())
         use = dict(version=1, seat=name, order=order_id, handoff=handoff.id, phase='starting',
-                   at=post.now().isoformat(), launch=launch, why=reason)
+                   at=post.now().isoformat(), launch=launch, why=reason, count=count,
+                   notices=[before_line(name, handoff.id, order_id=order_id, count=count)])
         _save(service.runtime, use)  # one use, saved before the notice and the stop
     except Exception as error:
         return (f'refused: {name}: not started fresh on request {order_id}: the record of this fresh start could not '
@@ -505,6 +580,17 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
     # From here a use of this request is saved: no later act can use the request or its handoff again.
     used_up = f'request {order_id} cannot be used again'
     earlier_steps = 'Earlier steps of this act may already have taken effect.'
+
+    def tell(text):
+        """A notice to the desk; for the desk's own start, the use record keeps it for its status line instead."""
+        if own:
+            use['notices'] = [*use['notices'], text]
+            try:
+                _save(service.runtime, use)
+            except Exception:
+                pass  # the act's own answer still says it
+        else:
+            _tell(store, desk, text)
 
     def settled(why):
         """Record the refusal; the words that say so when it could not be recorded, or ''."""
@@ -516,13 +602,13 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
 
     def not_started(why, *, earlier=False):
         extra = ' '.join(filter(None, [earlier_steps if earlier else '', settled(why)]))
-        _tell(store, desk, f'{name} was NOT started fresh on request {order_id} ({given}): {why}. Nothing was ended. '
-                           f'Request {order_id} cannot be used again.' + (f' {extra}' if extra else ''))
+        tell(f'{stayed_line(name, why, automatic=automatic)} Request {order_id} ({words}) cannot be used again.'
+             + (f' {extra}' if extra else ''))
         return (f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended; {used_up}'
                 + (f'. {extra}' if extra else ''))
     try:
-        store.new('report', post.SHIP, desk, f'{name} starts fresh now on request {order_id}, on its handoff '
-                  f'{handoff.id} ({given}). It may lose {LOSSES}. The old conversation stays in its record.')
+        if not own:
+            store.new('report', post.SHIP, desk, use['notices'][0])
     except Exception as error:
         unsaved = settled('the notice could not be posted')
         return (f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended; '
@@ -534,6 +620,8 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
     if why is not None:
         return not_started(why)
     seat.bound_handoff = handoff.id
+    if own:  # the fresh desk finds both lines in its opening; the second is true wherever that opening is read
+        seat.staged_notices = (use['notices'][0], started_unconfirmed(name))
     try:
         if held := _disarm_unless_held(seat):  # every check has passed: a prepared compaction no longer starts it
             return not_started(f'it is held: {held}')
@@ -553,23 +641,29 @@ def _claimed(service, seat, store, desk, name, order_id, reason) -> str:
         if intact:
             return not_started(f'its start was refused before the stop ({error})', earlier=True)
         state = _state(seat, store, handoff)
-        with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
-            _tell(store, desk, f'{name}: its fresh start on request {order_id} ({given}) failed: {error}. {state}')
         try:
             _save(service.runtime, {**use, 'phase': 'failed', 'state': state})
+            use.update(phase='failed', state=state)  # so a notice the use record keeps saves this phase, never 'starting'
         except Exception:
+            with post.shared_limit(POST_LIMIT):
+                tell(f'{unknown_line(name)} (request {order_id}, {words})')
             return (f'unknown: {name}: its fresh start on request {order_id} failed after it began ({error}), and '
                     f'that could not be saved, so its result is unknown. {state}')
+        with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
+            tell(f'{failed_line(name, f"{error}. {state}")} (request {order_id}, {words})')
         return f'failed: {name}: its fresh start on request {order_id} failed after it began: {error}. {state}'
     finally:
         seat.bound_handoff = None
+        seat.staged_notices = ()
     first = (proof or '').splitlines()[0] if (proof or '').strip() else 'the start gave no proof line'
+    use['notices'] = [*use['notices'], started_unconfirmed(name)]
     try:
         _save(service.runtime, {**use, 'phase': 'done'})
     except Exception:
         pass  # a later launch, now up, settles the use by the records
-    with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
-        _tell(store, desk, f'{name} started fresh on request {order_id} ({given}). {first}')
+    if not own:
+        with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
+            _tell(store, desk, f'{started_unconfirmed(name)} (request {order_id}, {words}) {first}')
     return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip()
 
 

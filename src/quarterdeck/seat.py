@@ -2032,6 +2032,8 @@ class Seat:
         carried = list({message.id: message for message in (*selection.roots, *pending_messages)
                         if message.id not in refused}.values())
         header = post.briefed_header(self.name, self.spec.role, list(selection.roots))
+        if staged := getattr(self, 'staged_notices', ()):  # a refresh's notices for the seat it starts (handoff_refresh)
+            header = '\n'.join([header, *(f'qd > {line}' for line in staged)])
         from .post_notices import summary
         return carriagemod.Carriage(post.typed([handoff], whole=True) if handoff else None, carried, header, rows,
                                    summary(settled))

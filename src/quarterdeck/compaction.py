@@ -275,6 +275,14 @@ def refusal(name, data, message) -> str | None:
     """
     if not _id_of(message):
         return 'not a message the compaction protocol writes'
+    auto = data.get('auto') if isinstance(data.get('auto'), dict) else {}
+    if any(isinstance(item, dict) and item.get('id') == message.id for item in auto.get('requests') or ()):
+        from .handoff_refresh import SUBJECT, request_text
+        if (message.kind == 'order' and message.sender == post.SHIP and message.to == name and message.re is None
+                and message.subject == SUBJECT and message.body == request_text(True)
+                and (message.due, message.speed) == (None, None)):
+            return None  # the ship's own fixed refresh request to this seat (auto_refresh), and no other words
+        return 'not the refresh request the service wrote'
     request = _request(name, data)
     if request is not None and message.id == request.id:
         return None if message == request else 'not the threshold request the service wrote'
@@ -723,6 +731,9 @@ def tick(seat):
     from . import ship_locks
     from .seat import BusyHeld, TransitionBusy
     runtime = seat.ship.runtime
+    if getattr(seat.spec, 'refresh', False) and seat.session.human:
+        from . import auto_refresh
+        auto_refresh.confirm(seat)  # a finished refresh's 'received its handoff', once its record shows it
     if not seat.spec.fresh_after_compactions:
         if path(runtime, seat.name).exists():
             with post.admission(runtime, seat.name):
@@ -732,6 +743,8 @@ def tick(seat):
     if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
         return
     retry_available, lifecycle_taken = True, False
+    auto_act = None
+    from . import auto_refresh
 
     def proved_observation(data, observation):
         nonlocal retry_available
@@ -756,16 +769,29 @@ def tick(seat):
                     return  # a declaration edit won admission before this tick's older view
             _, reading, _ = proved_observation(data, observation)
             recover(runtime, data, seat.name)
+            automatic = auto_refresh.eligible(seat)
             if reading.count >= seat.spec.fresh_after_compactions:
-                threshold(seat, data)
+                if automatic:  # a person's seat set for refresh: the ship asks for its handoff (auto_refresh)
+                    auto_act = auto_refresh.step(seat, data, reading)
+                else:
+                    threshold(seat, data)
             else:
                 data['reason'] = 'below compaction threshold'
             prepared = data.get('ready') or (data.get('attestation') or {}).get('binding')
             if prepared and not valid_binding(seat, data, reading, prepared):
                 release(data, 'readiness stale; prepare a new handoff and renew readiness')
-            manual = (manual_reading(seat, data) if reading.count >= seat.spec.fresh_after_compactions else None)
+            manual = (manual_reading(seat, data) if reading.count >= seat.spec.fresh_after_compactions
+                      and not automatic else None)
             data['manual'] = manual
             save(runtime, seat.name, data)
+            if automatic:
+                auto_refresh.retire_answers(seat, data)  # each act's answer, once its outcome is kept as saved
+        if auto_act is not None and auto_act[0] == 'file':  # after the admission: filing takes it again
+            auto_refresh.file(seat, auto_act[1], data.get('count'), name=auto_refresh.act_name(data, auto_act[1]))
+            return
+        if auto_act is not None and auto_act[0] == 'tell':  # after the admission: the desk's post takes its own
+            auto_refresh.tell(seat, auto_act[1])
+            return
         if (reading.count < seat.spec.fresh_after_compactions or seat.session.human
                 or not data.get('ready')):
             return
@@ -862,6 +888,18 @@ def fresh_record_status(seat, data):
         return 'current launch/record identity unreadable', False
 
 
+def _asks(seat) -> bool:
+    """Whether the ship asks this seat for its handoff on a count by itself (auto_refresh)."""
+    from . import auto_refresh
+    try:
+        return auto_refresh.eligible(seat)
+    except Exception:
+        return False
+
+
+_asks.suffix = '; it is not asked for a handoff on a count'
+
+
 def status(seat, *, alerts_only=False):
     """Read the journal for detailed status or for actionable status-line entries."""
     threshold = seat.spec.fresh_after_compactions
@@ -884,13 +922,15 @@ def status(seat, *, alerts_only=False):
         if pending and alerts_only and not claimed:
             return None
         label = f"compaction count {'pending' if pending else 'unknown'}: {reason}"
+        if not pending and _asks(seat):
+            label += _asks.suffix
         return f'fresh transition claimed; {label}' if claimed else label
     if data is None or data.get('error') or data.get('reading_unknown') or data.get('count') is None:
         reason = data['reason'] if data else 'awaiting current record'
         if claimed:
             label = 'fresh transition claimed; compaction count unknown'
             return label if alerts_only else f'{label}: {reason}'
-        return f'compaction count unknown: {reason}'
+        return f'compaction count unknown: {reason}' + (_asks.suffix if _asks(seat) else '')
     count = data['count']
     if claimed:
         detail = 'fresh transition claimed; waiting for proved successor'
