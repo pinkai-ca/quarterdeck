@@ -205,12 +205,74 @@ def _data_flow_web_search(item) -> bool:
             and type(web[0][0]) is int and web[0][0] >= 0)
 
 
+_MCP_PART = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]|_(?!_)){0,63}')
+
+
+def _mcp_tool(name) -> str | None:
+    """An MCP tool's name as the program writes it, mcp__<server>__<tool>: the tool part, or None."""
+    if not isinstance(name, str) or not name.startswith('mcp__'):
+        return None
+    parts = name.removeprefix('mcp__').split('__')
+    return (parts[1] if len(parts) == 2 and all(_MCP_PART.fullmatch(part) and not part.endswith('_') for part in parts)
+            else None)
+
+
+def _uuid(value) -> bool:
+    return isinstance(value, str) and _DATA_FLOW_SOURCE_ID.fullmatch(value) is not None
+
+
+def _data_flow_tool_record(item) -> bool:
+    """The program's record of one of its own tool calls, in the four forms measured on 2.1.331 records: the call's
+    tool name and tool_use id, and exactly one fixed detail. A native call ended with no message; a WebFetch call's
+    three result counts; an MCP call's tool and its server, of type anthropic; a call that touched an artifact (written,
+    or read, its id unknown on a read) or, from SendMessage, wrote to a session. Bookkeeping only: it is no input, no
+    receipt, no queue operation, no compaction, and no tool state, which the call's own rows keep."""
+    if not isinstance(item, dict) or not isinstance(item.get('tool_use_id'), str):
+        return False
+    if TOOL_USE_ID.fullmatch(item['tool_use_id']) is None:
+        return False
+    name, keys = item.get('tool_name'), item.keys()
+    if keys == {'tool_name', 'tool_use_id', 'no_message'}:
+        return (item['no_message'] is True and isinstance(name, str) and name not in REMOTE_CONTROL_EVENTS
+                and NATIVE_TOOL_NAME.fullmatch(name) is not None)
+    if keys == {'tool_name', 'tool_use_id', 'web'}:
+        web = item['web']
+        return (name == 'WebFetch' and isinstance(web, list) and len(web) == 1 and isinstance(web[0], list)
+                and len(web[0]) == 3 and all(type(count) is int and count >= 0 for count in web[0]))
+    if keys == {'tool_name', 'tool_use_id', 'mcp_tool_name', 'server'}:
+        server = item['server']
+        return (_mcp_tool(name) is not None and item['mcp_tool_name'] == _mcp_tool(name)
+                and isinstance(server, dict) and server.keys() == {'id', 'type'}
+                and server['type'] == 'anthropic' and _uuid(server['id']))
+    if keys == {'tool_name', 'tool_use_id', 'touched'}:
+        touched = item['touched']
+        if not isinstance(touched, dict) or touched.keys() != {'action', 'id', 'kind'}:
+            return False
+        action, kind = touched['action'], touched['kind']
+        if kind == 'session':
+            return name == 'SendMessage' and action == 'write' and _uuid(touched['id'])
+        return (kind == 'artifact' and (name == 'Artifact' or _mcp_tool(name) is not None)
+                and (action == 'write' and _uuid(touched['id'])
+                     or action == 'read' and (touched['id'] is None or _uuid(touched['id']))))
+    return False
+
+
+def _data_flow_tool_records(items) -> bool:
+    """A plain row of such tool-call records, one or several, beside response references and measured WebSearch
+    records only; a WebSearch record still needs a response reference beside it, as measured."""
+    return (any(map(_data_flow_tool_record, items))
+            and all(_data_flow_tool_record(item) or _data_flow_web_search(item) or _data_flow_response(item)
+                    for item in items)
+            and (not any(map(_data_flow_web_search, items)) or any(map(_data_flow_response, items))))
+
+
 def _data_flow_snapshot_item(item) -> bool:
     # Remote Control events still need their own startup or input join.
     if _data_flow_event(item):
         return item['tool_name'] not in REMOTE_CONTROL_EVENTS
     return (_data_flow_snapshot_tool(item) or _data_flow_response(item)
-            or _data_flow_memory_write(item) or _data_flow_update_event(item) or _data_flow_web_search(item))
+            or _data_flow_memory_write(item) or _data_flow_update_event(item) or _data_flow_web_search(item)
+            or _data_flow_tool_record(item))
 
 
 def data_flow_metadata(row) -> bool:
@@ -230,7 +292,7 @@ def data_flow_metadata(row) -> bool:
             # link it restates is bookkeeping too; a Remote Control input never is.
             return all(_data_flow_snapshot_item(item) or _data_flow_link(item) for item in items)
         return (all(_data_flow_response(item) or _data_flow_memory_write(item) for item in items)
-                or _data_flow_update(items) or _data_flow_bookkeeping(items)
+                or _data_flow_update(items) or _data_flow_bookkeeping(items) or _data_flow_tool_records(items)
                 or any(map(_data_flow_web_search, items)) and any(map(_data_flow_response, items))
                 and all(_data_flow_web_search(item) or _data_flow_response(item) for item in items))
     if kind == 'data-flow-incomplete':
