@@ -309,6 +309,7 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `unit/`, `contract/`, `integration/` | the tests |
 | `fixtures/` | each program's native forms, ship files and the other fixed inputs the tests read |
 | `testrun.py`, `testrunner/` | the repository's own test tool, standard library only |
+| `testrunner/selection_check.py` | compares saved run selectors with reviewer-supplied test files |
 | `testrunner/run.py` | one run of a clean committed target, in fresh scratch the run owns |
 | `testrunner/gitops.py` | Git as the authority on what is tested |
 | `testrunner/environment.py` | the run's environment: the caller's own, less what changes where the target is imported from or how Python, pip, pytest and git start |
