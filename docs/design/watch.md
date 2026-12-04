@@ -209,4 +209,4 @@ When the optional post index cannot use its store watch, thread and post-referen
 
 A failed fallback evidence update retains the previous publication, posts an operational notice and retries on the next pass. The notice clears after the evidence is current. Successful steady observations leave the evidence in place.
 
-Detailed private status shows the current Linux inotify instance limit when it can read the scalar. It opens the kernel file without following links and reads up to 32 bytes once.
+During a current file-watch fallback, detailed private status opens the kernel file without following links and reads up to 32 bytes once. It shows the Linux inotify instance limit beside the fallback if the scalar is readable.

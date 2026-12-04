@@ -40,6 +40,64 @@ def status():
     return cli.cmd_status(SimpleNamespace(json=True, line=False)).data
 
 
+def test_no_fallback_preserves_base_status_output(published, monkeypatch, capsys):
+    monkeypatch.setattr(file_watch, 'readings', lambda ship: [])
+    monkeypatch.setattr(inotify_pressure, 'read_limit', lambda: pytest.fail('no fallback to diagnose'))
+    empty = {'service': 'ok', 'facts': None, 'seats': [], 'open_orders': [], 'usage': []}
+    monkeypatch.setattr(watch, 'status_reading', lambda *args: empty)
+    monkeypatch.setattr(cli, '_remaining_answers', lambda ship: {'remaining_answers': []})
+    monkeypatch.setattr(presentation, 'fleet_reading', lambda ship: {})
+    served = {**empty, 'reading': {'mode': 'served', 'at': '2030-01-01T00:00:00+00:00',
+                                  'label': 'served: service reading at 2030-01-01T00:00:00+00:00'}}
+    monkeypatch.setattr(status_snapshot, 'served_result', lambda ship: (served, None))
+
+    output.emit(cli.cmd_status(SimpleNamespace(json=False, line=False)))
+    assert capsys.readouterr().out == (
+        'service ok\n'
+        'seat       activity                 door                                     order      '
+        'tokens today  harness · provider · pool · model · effort\n'
+        'open orders: 0\n'
+    )
+    output.emit(cli.cmd_status(SimpleNamespace(json=True, line=False)), json_output=True)
+    assert capsys.readouterr().out == (
+        '{\n  "service": "ok",\n  "facts": null,\n  "seats": [],\n  "open_orders": [],\n  "usage": [],\n'
+        '  "reading": {\n    "mode": "served",\n    "at": "2030-01-01T00:00:00+00:00",\n'
+        '    "label": "served: service reading at 2030-01-01T00:00:00+00:00"\n  }\n}\n'
+    )
+
+
+@pytest.mark.parametrize('limit', [512, None])
+def test_limit_is_read_only_for_detailed_status_during_fallback(published, monkeypatch, limit):
+    ship, _, _, _ = published
+    file_watch.Publication(ship.runtime, file_watch.SERVICE).update((('requests', file_watch.reason('removed')),))
+    reads = []
+
+    def read_limit():
+        reads.append(True)
+        return limit
+
+    monkeypatch.setattr(inotify_pressure, 'read_limit', read_limit)
+    detailed = cli.cmd_status(SimpleNamespace(json=False, line=False))
+    rows = detailed.render(detailed.data)
+    fallback = next(index for index, row in enumerate(rows) if 'requests file watch fallback' in row)
+    assert reads == [True]
+    if limit is None:
+        assert 'inotify_instances' not in detailed.data
+        assert not any('instance limit' in row for row in rows)
+    else:
+        assert detailed.data['inotify_instances'] == dict(limit=limit)
+        assert rows[fallback + 1] == f'inotify instance limit: {limit}'
+
+    result = status()
+    assert reads == [True, True] and result['file_watches'][0]['scope'] == 'requests'
+    assert result.get('inotify_instances') == (dict(limit=limit) if limit is not None else None)
+    if limit is None:
+        assert 'inotify_instances' not in result
+    line = cli.cmd_status(SimpleNamespace(json=True, line=True))
+    assert reads == [True, True]
+    assert 'inotify_instances' not in line.data and 'instance limit' not in line.render(line.data)
+
+
 def test_fresh_json_status_preserves_every_feed_field(published, monkeypatch):
     ship, _, _, cold = published
     before = status_snapshot.path(ship.runtime).read_bytes()
@@ -48,8 +106,6 @@ def test_fresh_json_status_preserves_every_feed_field(published, monkeypatch):
     monkeypatch.setattr(watch, 'status_reading', unused)
     result = status()
     label = result.pop('reading')
-    assert result.pop('file_watches') == []
-    assert result.pop('inotify_instances') == dict(limit=128)
     assert result == output.value(cold)
     assert label['mode'] == 'served' and label['label'] == 'served: service reading at ' + label['at']
     assert set(label) == {'mode', 'at', 'label'}
@@ -72,13 +128,14 @@ def test_served_status_reads_current_watch_write_notice(published, monkeypatch):
     failed = status()
     assert failed['reading']['mode'] == 'served'
     assert failed['facts']['operational_notices'] == [file_watch.WRITE_FAILURE]
-    assert failed['file_watches'] == []
+    assert 'file_watches' not in failed and 'inotify_instances' not in failed
 
     publisher.update(issue)
     current = status()
     assert current['reading']['mode'] == 'served'
     assert current['facts']['operational_notices'] == []
     assert [issue['scope'] for issue in current['file_watches']] == ['requests']
+    assert current['inotify_instances'] == dict(limit=128)
     assert status_snapshot.path(ship.runtime).read_bytes() == before
 
 
@@ -228,8 +285,6 @@ def test_unavailable_service_reading_falls_back_cold(published, monkeypatch, cha
     assert calls == [True] and label['mode'] == 'cold'
     assert label['label'] == 'cold: independent reading at ' + label['at']
     assert label['fallback_reason'] == reason
-    assert result.pop('file_watches') == []
-    assert result.pop('inotify_instances') == dict(limit=128)
     assert result == output.value(original if change != 'down' else cold(ship, SimpleNamespace()))
 
 
@@ -245,8 +300,6 @@ def test_failed_demand_write_keeps_cold_reader_even_with_a_fresh_publication(pub
     result = status()
     label = result.pop('reading')
     assert label['mode'] == 'cold' and label['fallback_reason'] == 'demand-write-failed'
-    assert result.pop('file_watches') == []
-    assert result.pop('inotify_instances') == dict(limit=128)
     assert result == output.value(original)
 
 

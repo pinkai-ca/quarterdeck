@@ -1398,19 +1398,23 @@ def cmd_status(args: argparse.Namespace) -> Reading:
             state = watch.service_state(ship.runtime)
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
             reason = 'ledger malformed; stop the service, then qd ledger --recover'
-            return Reading(dict(service=state, facts=None, error=reason, file_watches=issues, **fleet),
+            return Reading(dict(service=state, facts=None, error=reason, **fleet,
+                                **({'file_watches': issues} if issues else {})),
                            lambda _: collected_line(lead + ' · ' + reason, publication_age, notes=notes, fleet=fleet))
         except (OSError, ValueError, TypeError, KeyError):
             state = watch.service_state(ship.runtime)
             lead = 'SERVICE DOWN' if state == 'down' else f'service {state}'
             return Reading(dict(service=state, facts=None, error='status evidence unavailable',
-                                copy_warning=warning, file_watches=issues, **fleet),
+                                copy_warning=warning, **fleet, **({'file_watches': issues} if issues else {})),
                            lambda _: collected_line(lead + ' · status unknown: evidence unavailable',
                                                    publication_age, notes=notes, fleet=fleet))
-    from . import inotify_pressure
-    diagnostics = dict(file_watches=issues)
-    if (limit := inotify_pressure.read_limit()) is not None:
-        diagnostics['inotify_instances'] = dict(limit=limit)
+    diagnostics = {}
+    if issues:
+        from . import inotify_pressure
+
+        diagnostics['file_watches'] = issues
+        if (limit := inotify_pressure.read_limit()) is not None:
+            diagnostics['inotify_instances'] = dict(limit=limit)
     if getattr(args, 'json', False):
         from . import status_snapshot
         import time
