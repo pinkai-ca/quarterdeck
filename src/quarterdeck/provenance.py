@@ -46,6 +46,8 @@ def save_launch_route(folder: Path, launch) -> None:
     path = launch_route_path(folder, launch)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     evidence = {'identity': launch_route_binding(launch), 'provider_route': launch.provider_route}
+    if (artifact := getattr(launch, 'release_artifact', None)) is not None:
+        evidence['release_artifact'] = artifact
     durable.replace_file(path, json.dumps(evidence) + '\n')
 
 
@@ -59,18 +61,18 @@ def load_launch_route(folder: Path, launch):
             _ROUTE_EVIDENCE.drop(key)
             return launch
         if kept := _ROUTE_EVIDENCE.get(key, (stamp,)):
-            identity, route = kept
+            identity, route, artifact = kept
         else:
             raw = seat_files.read_text(path)
             data = json.loads(raw) if raw is not None else {}
-            identity, route = data['identity'], data['provider_route']
+            identity, route, artifact = data['identity'], data['provider_route'], data.get('release_artifact')
             after = trusted_cache.link_stamp(path)
             if stamp != after:
                 raise ValueError('provider route changed during its read')
-            _ROUTE_EVIDENCE.keep(key, (stamp,), (after,), started, (identity, route))
+            _ROUTE_EVIDENCE.keep(key, (stamp,), (after,), started, (identity, route, artifact))
         if not launch.start or identity != launch_route_binding(launch) or not valid_provider_route(route):
             raise ValueError('unproved launch route')
-        return replace(launch, provider_route=dict(route), route_unproved=False)
+        return replace(launch, provider_route=dict(route), route_unproved=False, release_artifact=artifact)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         _ROUTE_EVIDENCE.drop(key)
         return replace(launch, route_unproved=True)
@@ -95,7 +97,29 @@ def launch_event(record: Path, launched) -> dict:
         event['provider_route'] = None
     elif (route := getattr(launched, 'provider_route', None)) is not None:
         event['provider_route'] = route
+    if (artifact := getattr(launched, 'release_artifact', None)) is not None:
+        event['release_artifact'] = artifact
     return event
+
+
+def retained_release(folder: Path, record: Path, program: str):
+    """The most recent joined launch of this owned record, if it named an artifact."""
+    text = seat_files.read_text(folder / trusted_files.LAUNCHES)
+    if not text:
+        return None
+    latest = None
+    for line in reversed(text.splitlines()):
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if event.get('record') != str(record) or event.get('harness') != program:
+            continue
+        if latest is not None and latest != event['at']:
+            break  # an older launch cannot identify the latest one
+        latest = event['at']
+        if (artifact := event.get('release_artifact')) is not None:
+            return artifact
+    return None
 
 
 def retained_routes(folder: Path, record: Path, *, cutover: datetime | None = None):

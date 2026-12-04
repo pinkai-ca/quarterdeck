@@ -180,7 +180,7 @@ sandbox = false
             launch = seats.Launched(f'%{pid}', pid, clock[0].isoformat(), self.pool.name, resume,
                                     [str(pin.path), '--model', f'{self.pool.name}/{self.spec.model}',
                                      *(['--session', resume] if resume else [])],
-                                    version, PROGRAM, start=str(pid))
+                                    version, PROGRAM, start=str(pid), release_artifact=rollout._binding(pin))
             current[self.name] = launch
             by_pid[pid] = pin.path
 
@@ -740,6 +740,12 @@ def test_release_review_cli_uses_the_service_and_reports_refusal(world, monkeypa
                      'generated-move', 'stable', 'Reviewed changed history', '--fresh']) == 2
     request.assert_called_once_with(world.ship.runtime, 'release-settle', seat='worker', move='generated-move',
                                     side='stable', proof='fixture', reason='Reviewed changed history', fresh=True)
+    for kind, args, fields in (
+            ('release-depart', [PROGRAM, 'other'], {'program': PROGRAM, 'seat': 'other'}),
+            ('release-restart-canary', ['worker'], {'seat': 'worker'})):
+        request.reset_mock()
+        assert cli.main(['--ship', str(world.ship.folder), kind, *args, 'fixture', 'Reviewed']) == 2
+        request.assert_called_once_with(world.ship.runtime, kind, proof='fixture', reason='Reviewed', **fields)
 
 
 def second_pair(world, *, stable):
@@ -991,7 +997,11 @@ def reload_declaration(world):
 
 
 def mark_down(world, name):
+    from quarterdeck import provenance
+
     launch = world.current.pop(name)
+    worker = world.workers[name]
+    provenance.remember_launch(worker.trusted, worker.path, launch)
     world.by_pid.pop(launch.pid)
 
 
@@ -1038,10 +1048,11 @@ def test_wave_records_departures_and_closed_selection_follows_declaration(world)
     assert closed['closed']['outcome'] == 'complete' and not rollout.status(world.ship)
     for key in ('participants', 'selected', 'canary', 'ready_to_close'):
         assert closed[key] == ready[key]
-    assert rollout.selected_pin(before_promotion, PROGRAM, 'other') == world.pins['candidate']
+    assert rollout.selected_pin(before_promotion, PROGRAM, 'other') == world.pins['stable']
 
     # Start the down seat only after closure, using the normal seat adapter selector.
     rollout.require_launch(other)
+    rollout.require_resume(other, other._require_resume())
     selected = other._adapter_for(other.spec)
     other._begin(selected.program_pin, selected.version(), 'root')
     assert other.launched().argv[0] == str(world.pins['candidate'].path)
@@ -1050,12 +1061,170 @@ def test_wave_records_departures_and_closed_selection_follows_declaration(world)
     mark_down(world, 'other')
     update_declaration(world, declaration.split('[programs.opencode.candidate]')[0])
     rollout.require_launch(other)
+    with pytest.raises(rollout.Held, match='other:.*different release'):
+        rollout.require_resume(other, other._require_resume())
     selected = other._adapter_for(other.spec)
-    other._begin(selected.program_pin, selected.version(), 'root')
+    other._begin(selected.program_pin, selected.version(), None)
     assert other.launched().argv[0] == str(world.pins['stable'].path)
     assert other.launched().version == '1.19.5'
     rollout.recover(world.service)
     assert rollout._state(world.ship, PROGRAM) == closed and not rollout.status(world.ship)
+
+
+@pytest.mark.parametrize('side', ['candidate', 'stable'])
+def test_canary_accepts_only_the_new_ordinary_launchs_own_order(world, side):
+    worker = world.workers['worker']
+    world.request('worker')
+    if side == 'stable':
+        world.request('worker', 'stable', after=world.continuation('worker', 'before-return'))
+    old = world.continuation('worker', 'before-ordinary-restart')
+    mark_down(world, 'worker')
+    pin = world.pins[side]
+    worker._begin(pin, worker._adapter_for(worker.spec).version(), 'root')
+    replacement = rollout._identity(worker.launched())
+    next_side = 'stable' if side == 'candidate' else 'candidate'
+    initial = rollout._state(world.ship, PROGRAM)
+    with pytest.raises(rollout.Held, match='unproved'):
+        world.request('worker', next_side, after=old)
+    assert rollout._state(world.ship, PROGRAM) == initial
+    new = world.continuation('worker', 'after-ordinary-restart')
+    assert next_side in world.request('worker', next_side, after=new)
+    recorded = rollout._state(world.ship, PROGRAM)['canary']
+    assert recorded['orders'] == [*initial['canary']['orders'], new]
+    assert recorded['replacements'][-1]['anchor']['destination'] == replacement
+    assert recorded['replacements'][-1]['order'] == new
+
+
+@pytest.mark.parametrize('side', ['candidate', 'stable'])
+def test_changed_canary_conversation_requires_a_recorded_restart(world, side):
+    worker = world.workers['worker']
+    world.request('worker')
+    if side == 'stable':
+        world.request('worker', 'stable', after=world.continuation('worker', 'before-return'))
+    old = worker.path
+    original = old.read_bytes()
+    start = rollout._state(world.ship, PROGRAM)
+    mark_down(world, 'worker')
+    worker.path = worker.home / 'fresh' / 'opencode.db'
+    with database(worker.path) as conn:
+        session(conn)
+    worker._begin(world.pins[side], worker._adapter_for(worker.spec).version(), None)
+    next_side = 'stable' if side == 'candidate' else 'candidate'
+    unrelated = world.continuation('worker', 'unrelated')
+    with pytest.raises(rollout.Held, match='release-restart-canary'):
+        world.request('worker', next_side, after=unrelated)
+    assert rollout._state(world.ship, PROGRAM) == start
+    assert f'proved {side}' in wave_review(world, 'release-restart-canary', seat='worker')
+    assert 'already recorded' in wave_review(world, 'release-restart-canary', seat='worker')
+    restarted = rollout._state(world.ship, PROGRAM)['canary']
+    receipt = rollout._read(world.ship.runtime, PROGRAM, restarted['review']['receipt'], 'canary-reviews')
+    assert receipt['previous'] == start['canary'] and receipt['side'] == side
+    assert restarted['orders'] == [] and old.read_bytes() == original
+    if side == 'candidate':
+        after = world.continuation('worker', 'new-canary')
+        assert 'stable' in world.request('worker', 'stable', after=after)
+        assert rollout._state(world.ship, PROGRAM)['canary']['orders'] == [after]
+    else:
+        assert 'candidate' in world.request('worker')
+        assert rollout._state(world.ship, PROGRAM)['canary']['orders'] == []
+
+
+@pytest.mark.parametrize('promote_before_review', [False, True])
+def test_returning_participant_reopens_readiness_and_can_finish_the_move(world, promote_before_review):
+    complete_canary(world)
+    world.request('person', canary=False)
+    other = world.workers['other']
+    mark_down(world, 'other')
+    rollout.recover(world.service)
+    assert rollout._state(world.ship, PROGRAM)['ready_to_close']
+    rollout.require_resume(other, other._require_resume())
+    other._begin(world.pins['stable'], '1.19.5', 'root')
+    if promote_before_review:
+        state = promote_candidate(world)
+    else:
+        rollout.recover(world.service)
+        state = rollout._state(world.ship, PROGRAM)
+    assert state['participants']['other'] is None
+    assert not state.get('ready_to_close') and not state.get('closed')
+    assert 'candidate' in world.request('other', canary=False)
+    if not promote_before_review:
+        promote_candidate(world)
+    closed = rollout._state(world.ship, PROGRAM)
+    assert closed['closed']['outcome'] == 'complete'
+    assert closed['selected']['other'] == rollout._binding(world.pins['candidate'])
+
+
+def test_reviewed_departure_survives_a_return(world):
+    complete_canary(world)
+    world.request('person', canary=False)
+    other = world.workers['other']
+    with pytest.raises(rollout.Held, match='proved down'):
+        wave_review(world, 'release-depart', program=PROGRAM, seat='other')
+    mark_down(world, 'other')
+    assert 'departure recorded' in wave_review(world, 'release-depart', program=PROGRAM, seat='other')
+    rollout.require_resume(other, other._require_resume())
+    other._begin(world.pins['stable'], '1.19.5', 'root')
+    rollout.recover(world.service)
+    state = rollout._state(world.ship, PROGRAM)
+    assert state['participants']['other'] == 'departed' and state['ready_to_close']
+    assert state['departures']['other']['reason'] == 'Reviewed generated evidence'
+    assert promote_candidate(world)['closed']['outcome'] == 'complete'
+
+
+def test_down_participant_cannot_resume_on_the_promoted_artifact(world, monkeypatch):
+    complete_canary(world)
+    world.request('person', canary=False)
+    other = world.workers['other']
+    mark_down(world, 'other')
+    rollout.recover(world.service)
+    closed = promote_candidate(world)
+    assert closed['closed']['outcome'] == 'complete'
+    assert closed['participants']['other'] == 'down'
+    with pytest.raises(rollout.Held, match='other:.*different release'):
+        rollout.require_resume(other, other._require_resume())
+    holds = {}
+    rollout.status(world.ship, seat_holds=holds, seats=[other])
+    assert 'different release' in holds['other']
+    assert other.launched() is None
+    ordinary = seats.Seat(world.ship, other.spec, None)
+    monkeypatch.setattr(ordinary, 'migrate', lambda: None)
+    monkeypatch.setattr(ordinary, '_resume_target', other._require_resume)
+    monkeypatch.setattr(ordinary, '_lifecycle_pane', lambda launch: None)
+    with pytest.raises(rollout.Held, match='other:.*different release'):
+        ordinary._up()
+    assert ordinary.launched() is None
+
+
+def test_managed_launch_retains_release_without_changing_legacy_launch_shape(world):
+    from quarterdeck import provenance, trusted_files
+
+    other = world.workers['other']
+    launched = seats.replace(other.launched(), provider_route=provenance.provider_route(other.pool))
+    record = other.trusted / trusted_files.LAUNCH
+    launched.write(record)
+    assert 'release_artifact' not in seats.parse_launch(record.read_text(), 'other')
+    ordinary = seats.Seat(world.ship, other.spec, None)
+    restored = ordinary.launched()
+    assert restored.release_artifact == rollout._binding(world.pins['stable'])
+    provenance.remember_launch(other.trusted, other.path, restored)
+    assert provenance.retained_release(other.trusted, other.path, PROGRAM) == restored.release_artifact
+
+
+def test_closed_wave_uses_loaded_declaration_when_edit_is_malformed(world):
+    from quarterdeck.service import ship_file_stamp
+
+    complete_canary(world)
+    world.request('person', canary=False)
+    world.request('other', canary=False)
+    assert promote_candidate(world)['closed']['outcome'] == 'complete'
+    world.service.ship_stamp = ship_file_stamp(world.ship)
+    world.ship.file.write_text('[malformed')
+    worker = seats.Seat(world.ship, world.ship.seat('worker'), None)
+    assert worker.harness.program_pin == world.pins['candidate']
+    with pytest.raises(ship.ShipError):
+        Service.refresh_ship(world.service)
+    assert world.service.ship is world.ship
+
 
 
 def test_snapshot_excludes_seats_already_down_or_on_another_program(world):

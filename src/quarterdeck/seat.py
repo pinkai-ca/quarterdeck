@@ -170,6 +170,7 @@ class Launched:
     # (launch_records). Saved in its place where the launch proved it; records_before is then read from it.
     records_prefix: dict | None = None
     program_evidence: dict | None = None  # selected executable and the joined prefix before resume
+    release_artifact: dict[str, str] | None = None
 
     def write(self, path: Path) -> None:
         data = asdict(self)
@@ -190,6 +191,7 @@ class Launched:
             data.pop('program_evidence')
         if data['start'] is None:
             data.pop('start')  # unchanged launch shape where the start was not read
+        data.pop('release_artifact')  # the optional launch-side evidence leaves launch.json compatible
         data.pop('provider_route')
         data.pop('route_unproved')
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)  # the seat's trusted folder (trusted_files)
@@ -1623,6 +1625,11 @@ class Seat:
 
     def _up(self, resume: bool = True, *, observation=None, target: resume_target.Target | None = None) -> str:
         from . import program_rollout
+        with program_rollout.launch_scope(self):
+            return self._start(resume, observation=observation, target=target)
+
+    def _start(self, resume, *, observation, target):
+        from . import program_rollout
         program_rollout.require_launch(self)
         self.migrate()
         resume = resume and self.resumable()
@@ -1659,6 +1666,7 @@ class Seat:
                 target = self._resume_target()
             else:
                 self._require_record_route(target.record, pool, previous)
+            program_rollout.require_resume(self, target)
         if self.spec.remote_control and not self.harness.remote_control:
             raise ShipError(f"{self.name}: remote_control = true, and {self.harness.name} has no Remote Control; "
                             "select a harness that offers it or drop the key")
@@ -1968,6 +1976,8 @@ class Seat:
         target = None
         if self.resumable():
             target = self._resume_target() if pool is None else self._resume_target(self.ship.pool(pool))
+            from . import program_rollout
+            program_rollout.require_resume(self, target, program=spec.harness if spec is not None else None)
         if target is None or (expected is not None and target != expected):
             raise resume_target.Unproved(self.name, launch=launched)
         self.harness.preflight_resume(self.adapter_spec(spec), self.home, lambda: target.id)
@@ -2254,12 +2264,13 @@ class Seat:
     def _gated_launch(self, pane, at, pool, resume_id, argv, version, prior, launch, route, records_prefix,
                       carried, *, program_evidence=None) -> Launched:
         """The launch record of the gate's pane, written whole before its decision."""
-        from . import relaunch_intent
+        from . import program_rollout, relaunch_intent
         selected = relaunch_intent.explicit_pool(self, pool.name) if pool.paid_by_key else None
         launched = Launched(pane.id, pane.pid, at, pool.name, resume_id, argv, version, self.spec.harness,
                             sorted(map(str, prior)), launch.price, launch.recovery, notice=launch.notice,
                             start=process_start(pane.pid), pool_selected=selected, provider_route=route,
-                            records_prefix=records_prefix, program_evidence=program_evidence)
+                            records_prefix=records_prefix, program_evidence=program_evidence,
+                            release_artifact=program_rollout.launch_artifact(self))
         if launch.deferred_opening is not None:
             from . import launch_opening
             try:
@@ -2407,6 +2418,7 @@ class Seat:
             raise ShipError(f'{self.name}: a relaunch must run inside its transition; nothing was ended')
         if post.admission_owner(self.ship.runtime, self.name) is not None:
             return  # this transition already owns it
+        scope.enter_context(program_rollout.launch_scope(self))
         try:
             self._admission_held = scope.enter_context(_Releasable(post.own_admission(self.ship.runtime, self.name)))
         except ship_locks.Busy:

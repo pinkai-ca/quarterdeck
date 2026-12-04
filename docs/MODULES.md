@@ -50,7 +50,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `pricing.py` | a pool's stated rates, and the price saved beside a launch or a model choice |
 | `hand_door.py` | a hand's one order at a time at the door: its order in hand, read as its fresh start reads it; what does not belong to it waits, unread and named on the status line, for the report and the fresh start that carries the next |
 | `hand_transcripts.py` | accounted, closed hand transcripts retained outside the seat's write allowance |
-| `provenance.py` | which launch a record belongs to |
+| `provenance.py` | which launch and managed program artifact an owned conversation belongs to |
 | `launch_records.py` | the records a launch found before it began: its inline list, or a fixed-size reference to the beginning of the seat's record-reader journal, proved while that journal's name holds the file it was read from; every reader of a launch's earlier records goes through it |
 | `route_cutover.py` | the explicit first-cutover receipt that proves which legacy launches may resume |
 | `first_install.py` | what a ship's first install accepts in its runtime: today's absence of launch history, plus a dead tmux socket and unheld empty lifecycle locks |
@@ -211,7 +211,7 @@ The modules that the framework table does not list, the module of each part amon
 | `presentation.py` | published operational text, independent service liveness, stale age and bounded fallback to current facts; never lifecycle, receipt or usage evidence |
 | `procstat.py` | the states `/proc` gives a process that has exited, each read as ended |
 | `program_holds.py` | timed program holds, which keep a seat's automatic moves on its current program until a set time: their runtime records and their lines |
-| `program_rollout.py` | verified release selection, same-conversation moves and returns, canary evidence, and interrupted transition recovery |
+| `program_rollout.py` | verified release selection, same-conversation moves and returns, canary continuation and review, participant readiness and interrupted transition recovery |
 | `program_use.py` | each program's current activity, and its last use bound to saved launch evidence |
 | `push_reminder.py` | after a push of `main`, seen on the local tracking ref alone, one order twenty quiet minutes later to the seat that `push_reminder` under `[ship]` names, where one is declared, to read the hosted runs of the pushed tips |
 | `raise_ship.py` | a template ship, declared after the person approves its exact proposal |

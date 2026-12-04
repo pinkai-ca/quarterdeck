@@ -344,6 +344,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('program')
     p.add_argument('proof')
     p.add_argument('reason')
+    for name, help_text in (
+            ('release-depart', 'record a participant’s departure after review'),
+            ('release-restart-canary', 'restart an unproved canary on its current release after review')):
+        p = verb(name, cmd_release_review, help_text)
+        p.set_defaults(review_verb=name)
+        if name == 'release-depart':
+            p.add_argument('program')
+        p.add_argument('seat')
+        p.add_argument('proof')
+        p.add_argument('reason')
     p = verb('release-settle', cmd_release_review, 'continue a held seat on its proved source release')
     p.set_defaults(review_verb='release-settle')
     p.add_argument('seat')
@@ -799,6 +809,11 @@ def cmd_release_review(args: argparse.Namespace) -> str:
     if args.review_verb == 'release-settle':
         ship.seat(args.seat)
         subject = dict(seat=args.seat, move=args.move, side=args.side, fresh=args.fresh)
+    elif args.review_verb == 'release-depart':
+        subject = dict(seat=args.seat, program=args.program)
+    elif args.review_verb == 'release-restart-canary':
+        ship.seat(args.seat)
+        subject = dict(seat=args.seat)
     else:
         subject = dict(program=args.program)
     result = service.request(ship.runtime, args.review_verb, **subject, proof=args.proof, reason=args.reason)

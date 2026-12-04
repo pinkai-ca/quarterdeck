@@ -168,12 +168,22 @@ The seat must be proved down. The ordinary fresh start carries open messages
 on the proved release and retains the old record. Recovery can confirm a
 reviewed launch. Each additional attempt requires a distinct review. If a
 settlement replaces a canary launch, the next leg requires a proved turn on
-the recorded replacement launch.
+the recorded replacement launch. An ordinary relaunch can supply that
+replacement when it proves the same artifact, owned conversation and retained
+history. The order must have been delivered and answered on the replacement
+launch. When continuation is lost, use
+`qd release-restart-canary SEAT PROOF REASON` to start the measurement sequence
+again on the proved current side. The review keeps the previous evidence.
+On the candidate side the next request needs a new order before the return.
+On the stable side the sequence starts with the move to the candidate.
 
 A wave snapshots the seats proved up on the program when it starts. It is
 ready to close once its canary is proved and each of those seats has selected
-the candidate, gone down, or left the program. The wave records departures by
-name. Status then asks for a declaration edit. Set the proved candidate as
+the candidate, is down, or is off the program. If a seat returns before
+closure, it participates again and can withdraw readiness. A reviewed
+departure, recorded with `qd release-depart PROGRAM SEAT PROOF REASON` while
+the participant is down or off the program, persists when it returns.
+Status asks for a declaration edit when the wave is ready. Set the proved candidate as
 stable and put the former stable in the candidate entry, retaining both exact
 paths and digests in one edit. The service observes the promotion and records
 closure. An independent start while the wave is open uses the seat's saved
@@ -184,8 +194,11 @@ The operator can also record a supersession with
 `qd release-supersede PROGRAM PROOF REASON` once its outstanding move is
 settled and all saved selections agree with the wave's common release. The
 wave stays open for returns while selections differ. A closed wave is evidence
-only. Starts use the current declaration. Wait for the recorded closure before
-editing the declaration again for a rollback or a new candidate. A new
+only. Starts use the loaded declaration. A seat with a conversation on the
+other managed artifact cannot resume it across the change without a proved
+move, including a seat that stayed down through promotion. The resume hold
+names the seat. An explicit fresh start still uses the declaration. Wait for
+the recorded closure before editing the declaration again for a rollback or a new candidate. A new
 wave starts from the declared stable release and archives the preceding wave
 and its proof references. The same pair may start again after a supersession.
 When the preceding wave completed that pair, its recorded closure identifies

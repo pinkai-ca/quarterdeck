@@ -1978,7 +1978,8 @@ class Service:
             return program_rollout.move(self, self.seat(data['seat']), side=data.get('side'), proof=data.get('proof'),
                                         canary=data.get('canary'), after=data.get('after'),
                                         command=self.request_path.stem)
-        if kind in ('release-unfreeze', 'release-supersede', 'release-settle'):
+        if kind in ('release-unfreeze', 'release-supersede', 'release-settle',
+                    'release-depart', 'release-restart-canary'):
             from . import program_rollout
             # Advisory when a caller is supplied. Frontier seats share the operator's access.
             if (getattr(self, 'request_metadata', None) or {}).get('caller') is not None or data.get('caller') is not None:
@@ -1988,6 +1989,10 @@ class Service:
             if kind == 'release-settle':
                 return program_rollout.settle(self, self.seat(data['seat']), move=data.get('move'),
                                               side=data.get('side'), fresh=data.get('fresh', False), **review)
+            if kind == 'release-depart':
+                return program_rollout.depart(self, name=data.get('seat'), program=data.get('program'), **review)
+            if kind == 'release-restart-canary':
+                return program_rollout.restart_canary(self, self.seat(data['seat']), **review)
             action = program_rollout.unfreeze if kind == 'release-unfreeze' else program_rollout.supersede
             return action(self, program=data.get('program'), **review)
         if kind == "relaunch":
