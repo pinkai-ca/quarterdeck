@@ -191,8 +191,8 @@ def receive(runtime, entry, raw, data, *, adopt=False, source=None):
     # The first-address ship declares the route independently of the post's author.
     # Reading that declaration also permits an author's first outbound offer before
     # the declaring ship has ever fetched the file. No peer can invent its route.
-    from .fleet import peers
-    ship = shipmod.load(runtime.parent)
+    from .fleet import load_declaration, peers
+    ship = load_declaration(runtime.parent)
     authority = peers(ship).get(origin)
     if authority is None or resolve(authority, saved['from']) != saved['via']:
         raise ShipError('forward route differs from the declaring ship; retained')

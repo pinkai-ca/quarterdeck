@@ -1,13 +1,15 @@
 """Two synthetic ships exchange the original bytes, with receiver-owned fetches."""
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, fleet_post as fleet, post, post_threads, ship as shipmod
+from quarterdeck import cli, fleet as declarations, fleet_post as fleet, post, post_threads, ship as shipmod
 from quarterdeck.service import Service
 
 
@@ -286,6 +288,92 @@ def test_discovery_includes_fixed_office_in_both_directions(pair, monkeypatch, t
     assert set(peers(left)) == {'office', 'alpha', 'beta'}
     assert set(peers(office)) == {'office', 'alpha', 'beta'}
     assert peers(office)['office'] is office
+
+
+def test_transport_reads_each_declaration_once_with_forwarding_and_reply_ancestry(pair, monkeypatch):
+    from tests.unit.test_post_forwarding import forward
+
+    left, right, source, destination = pair
+    left = forward(left)
+    order = source.new('order', 'writer', 'captain', 'Keep the forwarded original.')
+    assert fleet.run(left, source) == fleet.run(right, destination) == []
+    answer = destination.new('answer', 'writer', 'writer@alpha', 'Reply across the fleet.', re=order.id)
+    assert fleet.run(right, destination) == []
+
+    reads = Counter()
+    load = shipmod.load
+
+    def counted(folder):
+        reads[folder] += 1
+        return load(folder)
+
+    monkeypatch.setattr(shipmod, 'load', counted)
+    assert fleet.run(left, source) == []
+    assert reads == {left.folder: 1, right.folder: 1}
+    receipt = fleet.receipt_path(left, 'beta', answer.id)
+    assert receipt.read_bytes() == offer_path(right, 'alpha', answer).read_bytes()
+    assert json.loads(receipt.read_bytes())['files'][0]['reference'] is True
+    assert source.get(answer.id).re == order.id
+    assert wire(left, answer) == wire(right, answer)
+    assert wire(left, order) == wire(right, order)
+
+
+def test_transport_observes_changed_and_unreadable_peer_on_later_passes(pair):
+    from tests.unit.test_post_forwarding import forward
+
+    left, right, source, destination = pair
+    right = forward(right, target='writer@alpha')
+    order = source.new('order', 'writer', 'captain@beta', 'Follow a peer declaration.')
+    duty = SimpleNamespace(ship=left, store=source, runtime=left.runtime, fleet_exports=fleet.ExportWorklist())
+    Service.fleet_post(duty)
+    path = offer_path(left, 'alpha', order)
+    original = path.read_bytes()
+    assert source.get(order.id).to == 'writer'
+    assert fleet.status(left, source) == []
+    hold = f'{order.short}: outbound held (ShipError)'
+
+    declaration = right.file.read_text()
+    right.file.write_text(declaration.replace('writer@alpha', 'captain@alpha'))
+    Service.fleet_post(duty)
+    assert hold in fleet.status(left, source)
+    assert declarations.peers(left)['beta'].forward['captain'] == 'captain@alpha'
+    assert path.read_bytes() == original
+    assert source.get(order.id).to == 'writer'
+
+    right.file.write_text('[invalid')
+    Service.fleet_post(duty)
+    assert hold in fleet.status(left, source)
+    assert 'beta' not in declarations.peers(left)
+    assert path.read_bytes() == original
+    assert destination.all() == []
+
+    right.file.write_text(declaration)
+    Service.fleet_post(duty)
+    assert fleet.status(left, source) == []
+    assert path.read_bytes() == original
+
+
+def test_transport_peer_views_follow_each_source_and_keep_standalone_identity(pair, monkeypatch, tmp_path):
+    left, right, source, _ = pair
+    foreign_folder = tmp_path / 'other' / 'ships' / left.folder.name
+    foreign_folder.mkdir(parents=True)
+    (foreign_folder / 'ship.toml').write_text(left.file.read_text())
+    foreign = shipmod.load(foreign_folder)
+    standalone = replace(left, folder=tmp_path / left.folder.name)
+    updated = replace(standalone, name='Other display name')
+    export = fleet.export
+
+    def check_views(ship, store):
+        assert set(declarations.peers(ship)) == {'alpha', 'beta'}
+        assert declarations.peers(right)['alpha'].folder == left.folder
+        assert declarations.peers(foreign)['alpha'].folder == foreign.folder
+        assert set(declarations.peers(foreign)) == {'alpha'}
+        assert declarations.peers(standalone)['alpha'] is standalone
+        assert declarations.peers(updated)['alpha'] is updated
+        return export(ship, store)
+
+    monkeypatch.setattr(fleet, 'export', check_views)
+    assert fleet.run(left, source) == []
 
 
 def test_a_marker_without_destination_bytes_never_clears_waiting(pair):

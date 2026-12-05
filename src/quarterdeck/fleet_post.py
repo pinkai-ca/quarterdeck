@@ -21,7 +21,7 @@ import time
 
 from . import trusted_files
 from . import post_dir, ship_locks
-from .fleet import peers
+from .fleet import peers, transport_declarations
 from .ship import ShipError
 
 
@@ -822,6 +822,7 @@ def run(ship, store, *, worklist=None):
             worklist.certificate = None
 
 
+@transport_declarations()
 def _run(ship, store, *, worklist=None):
     try:
         errors = export(ship, store) if worklist is None else export(ship, store, worklist=worklist)

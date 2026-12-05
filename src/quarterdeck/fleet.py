@@ -1,10 +1,47 @@
 """The fleet is an index of project declarations, never another configuration."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import stat
 
 from . import ship as shipmod
 from .ship import ShipError
+
+
+class _PeerDeclarations:
+    def __init__(self):
+        self.projects = {}
+        self.files = {}
+
+
+_TRANSPORT_DECLARATIONS = ContextVar('fleet_transport_declarations', default=None)
+
+
+@contextmanager
+def transport_declarations():
+    """Observe full peer declarations for one transport pass, including its nested reads."""
+    token = _TRANSPORT_DECLARATIONS.set(_PeerDeclarations())
+    try:
+        yield
+    finally:
+        _TRANSPORT_DECLARATIONS.reset(token)
+
+
+def load_declaration(folder: Path) -> shipmod.Ship:
+    """Load a transport party using the same full declaration as peer discovery."""
+    observed = _TRANSPORT_DECLARATIONS.get()
+    if observed is None:
+        return shipmod.load(folder)
+    if folder not in observed.files:
+        try:
+            observed.files[folder] = shipmod.load(folder)
+        except (ShipError, OSError) as error:
+            observed.files[folder] = error.with_traceback(None)
+    result = observed.files[folder]
+    if isinstance(result, Exception):
+        raise result.with_traceback(None)
+    return result
 
 
 def project_of(ship: shipmod.Ship) -> Path | None:
@@ -128,11 +165,21 @@ def peers(ship: shipmod.Ship) -> dict[str, shipmod.Ship]:
     """Fixed project office and direct non-template ships, keyed by address name."""
     if ship.folder.parent.name != 'ships' and getattr(ship, 'kind', None) != 'office':
         return {ship.folder.name: ship}
+    observed = _TRANSPORT_DECLARATIONS.get()
+    project = project_of(ship) if observed is not None else None
+    if project is None:
+        return _discover_peers(ship)
+    if project not in observed.projects:
+        observed.projects[project] = _discover_peers(ship)
+    return observed.projects[project]
+
+
+def _discover_peers(ship: shipmod.Ship) -> dict[str, shipmod.Ship]:
     found = {}
     for file in declaration_files(ship):
         folder = file.parent
         try:
-            candidate = shipmod.load(folder)
+            candidate = load_declaration(folder)
             if folder.name == 'office' and folder.parent.name != 'ships' and getattr(candidate, 'kind', None) != 'office':
                 continue
             found[folder.name] = candidate
