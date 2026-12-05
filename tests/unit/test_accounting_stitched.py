@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 
-from quarterdeck import trusted_files
+import pytest
+
+from quarterdeck import record_location, trusted_files
 from quarterdeck.accounting_gate import BACKSTOP
 from .test_accounting_scoped_jobs import change, scopes_of, world  # noqa: F401
 
@@ -84,6 +86,30 @@ def test_a_record_that_changed_while_the_job_read_it_is_never_marked(world):
     p = e.gate.partitions
     assert p.baseline is not None and key(e.paths[BETA]) not in p.marks and key(e.paths[BETA]) in p.dirty
     assert e.gate.allowed(e.service) and e.gate.scope == {BETA}
+
+
+@pytest.mark.parametrize('known', [True, False])
+def test_a_path_that_leaves_the_full_observation_stays_owed_after_its_identity_retry(world, known):
+    e = world
+    path = e.paths[BETA] if known else e.paths[BETA].with_name('ordinary-unowned-record')
+    path.write_text('Ordinary synthetic input.\n')
+    retained = record_location.destination(path)
+    retained.parent.mkdir(parents=True)
+    retained.write_bytes(path.read_bytes())
+    e.gate.records.update((str(path), str(retained)))
+
+    full_then_retry(e, during_full=[path.unlink])
+
+    p = e.gate.partitions
+    assert e.gate.previous['partition-certified'] == int(known)
+    assert e.gate.allowed(e.service) and e.gate.scope == ({BETA} if known else None)
+    if known:
+        assert str(path) in p.dirty and str(path) not in p.marks
+        assert e.begin({BETA})
+        e.finish({BETA})
+        assert not e.gate.allowed(e.service)
+    else:
+        assert e.gate.previous['stitch-refused'] == ['record-owner']
 
 
 def test_a_global_change_across_the_span_still_forces_a_full_job(world):

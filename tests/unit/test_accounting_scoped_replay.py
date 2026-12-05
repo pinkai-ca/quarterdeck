@@ -2,13 +2,15 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 import time
 
 import pytest
 
-from quarterdeck import accounting_gate, post, record_owner, ship as shipmod, trusted_files
+from quarterdeck import accounting_gate, post, record_location, record_owner, ship as shipmod, trusted_files
 from quarterdeck.accounting_slices import Driver
 from quarterdeck.harness import synthetic_record
 from quarterdeck.harness.fake import FakeHarness
@@ -16,6 +18,7 @@ from quarterdeck.harness.synthetic_record import ClaudeShape
 from quarterdeck.ledger import Ledger
 from quarterdeck.service import Service
 from .test_accounting_slices import finish
+from .test_accounting_stitched import two_seats
 
 
 def all_rows(book):
@@ -172,6 +175,147 @@ def test_scoped_whole_inventory_equals_full_job_in_every_ledger_row(tmp_path, mo
             finish(reference, svc)
             assert reference.scope is None
             assert all_rows(svc.ledger) == scoped
+            assert {by: svc.ledger.rollup(by) for by in rollups} == rollups
+        finally:
+            reference.close()
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def append_turn(writer, text):
+    writer.begin(text, writer.model, 'high')
+    writer.tool('synthetic-tool', 'synthetic input', 'synthetic output', False)
+    writer.end('Ordinary synthetic result.')
+
+
+@pytest.mark.parametrize('race', ['young-record', 'young-wal', 'changed', 'disappeared',
+                                 'unknown-disappeared', 'unknown', 'shared', 'retired', 'settings', 'other-writer'])
+def test_full_record_races_replay_affected_owners_or_start_full(tmp_path, monkeypatch, race):
+    real_ns = time.time_ns
+    svc, alpha, beta = two_seats(tmp_path, monkeypatch)
+    record = beta.record()
+    writer = ClaudeShape(beta.home, tmp_path / 'workspace', record.stem, 'synthetic-model')
+    clock = SimpleNamespace(wall=real_ns() + 20_000_000_000, now=0.0)
+    monkeypatch.setattr(accounting_gate, 'time', SimpleNamespace(
+        time_ns=lambda: clock.wall, monotonic=lambda: clock.now))
+    # Include a post scope and attributed output in the full-replay comparison.
+    after_turns = datetime.now(timezone.utc)
+    monkeypatch.setattr(post, 'now', lambda: after_turns)
+    order = svc.store.new('order', 'ordinary-supervisor', beta.name, 'Ordinary synthetic order.')
+    monkeypatch.setattr(post, 'now', lambda: after_turns + timedelta(minutes=2))
+    svc.store.new('answer', beta.name, 'ordinary-supervisor', 'Ordinary synthetic progress.', re=order.id)
+    monkeypatch.setattr(synthetic_record, 'now', lambda: after_turns + timedelta(minutes=1))
+    append_turn(writer, 'Ordinary work on the order.')
+    driver = Driver()
+    try:
+        finish(driver, svc)
+        partitions = driver.gate.partitions
+        assert partitions.baseline is not None
+        assert svc.ledger.ingested(record) == 4
+        assert svc.ledger.db.execute('SELECT status FROM turn_attribution WHERE record=? AND turn=3',
+                                     (str(record),)).fetchone() == ('attributed',)
+        initial = svc.ledger.db.serialize()
+
+        target = record
+        if race == 'young-record':
+            append_turn(writer, 'Ordinary work in a young record.')
+        if race == 'young-wal':
+            target = Path(str(record) + '-wal')
+            target.write_bytes(b'Ordinary synthetic WAL metadata.')
+        if race in ('young-record', 'young-wal'):
+            os.utime(target, ns=(clock.wall, clock.wall))
+        if race in ('unknown', 'unknown-disappeared'):
+            target = beta.home / 'ordinary-unowned-record'
+            target.write_text('Ordinary synthetic input.')
+            driver.gate.records.add(str(target))
+        if race in ('disappeared', 'unknown-disappeared'):
+            retained = record_location.destination(target)
+            retained.parent.mkdir(parents=True)
+            retained.write_bytes(target.read_bytes())
+            if race == 'disappeared':
+                writer.path = retained
+                append_turn(writer, 'Ordinary work found only in the retained copy.')
+            # The other copy is already watched, so its appearance cannot stand in for the lost path.
+            driver.gate.records.add(str(retained))
+        if race == 'shared':
+            sources = record_owner.records
+            monkeypatch.setattr(record_owner, 'records', lambda seat: sources(seat) + sources(beta)
+                                if seat is alpha else sources(seat))
+        if race == 'retired':
+            svc.resolved_seats = lambda: [alpha]
+        if race in ('unknown', 'shared', 'retired'):
+            os.utime(target, ns=(clock.wall, clock.wall))
+
+        original_finish = driver.gate.finish
+
+        def finish_with_race(*args, **kwargs):
+            assert kwargs['committed'] and kwargs['full'] and not driver.invalid
+            assert driver.process is not None and driver.process.poll() is None
+            assert svc.ledger.ingested(record) == (5 if race == 'young-record' else 4)
+            if race == 'changed':
+                append_turn(writer, 'Ordinary independent work after the child planned.')
+            elif race in ('disappeared', 'unknown-disappeared'):
+                target.unlink()
+            elif race == 'settings':
+                svc.ship.file.write_text(svc.ship.file.read_text() + '# Ordinary declaration change.\n')
+            elif race == 'other-writer':
+                other = sqlite3.connect(svc.runtime / 'ledger.sqlite')
+                try:
+                    other.execute('PRAGMA user_version=42')
+                finally:
+                    other.close()
+            clock.wall += 10_000_000_000
+            return original_finish(*args, **kwargs)
+
+        clock.now = accounting_gate.BACKSTOP
+        with monkeypatch.context() as during:
+            during.setattr(driver.gate, 'finish', finish_with_race)
+            finish(driver, svc)
+        assert driver.job == 2 and driver.scope is None
+        diagnostic = driver.gate.previous
+        assert diagnostic['completed'] == 0
+        assert not driver.retry_seats and driver.full_continuation is None
+        assert driver.gate.allowed(svc), 'the finished full job still owes another observation'
+
+        scoped = race in ('young-record', 'young-wal', 'changed', 'disappeared')
+        assert diagnostic['partition-certified'] == int(scoped)
+        assert diagnostic['begin_valid'] == int(race not in ('young-record', 'young-wal', 'unknown', 'shared', 'retired'))
+        if race == 'other-writer':
+            assert diagnostic['end']['sql']['data_version'] == 1
+        if scoped:
+            assert driver.gate.scope == {beta.name}
+            assert partitions.baseline is not None and str(target) in partitions.dirty
+            if race == 'disappeared':
+                assert str(target) not in dict(partitions.baseline.inputs[0])
+            due = driver.gate.due
+            alpha_proof = partitions.marks[str(alpha.record())], partitions.certified[alpha.name]
+        else:
+            assert driver.gate.scope is None and partitions.baseline is None
+
+        finish(driver, svc)
+        assert driver.job == 3 and driver.scope == ({beta.name} if scoped else None)
+        assert svc.ledger.ingested(record) == (5 if race in ('young-record', 'changed', 'disappeared') else 4)
+        assert not driver.gate.allowed(svc)
+        if scoped:
+            assert alpha_proof == (partitions.marks[str(alpha.record())], partitions.certified[alpha.name])
+            clock.now = due - 1
+            assert driver.gate.due == due == 2 * accounting_gate.BACKSTOP
+            assert not driver.gate.allowed(svc)
+            clock.now = due
+            assert driver.gate.allowed(svc) and driver.gate.decision['backstop'] == 1
+
+        actual = all_rows(svc.ledger)
+        rollups = {by: svc.ledger.rollup(by) for by in ('order', 'pool', 'seat')}
+        driver.close()
+        svc.ledger.close()
+        (svc.runtime / 'ledger.sqlite').write_bytes(initial)
+        svc.ledger = Ledger(svc.runtime / 'ledger.sqlite')
+        reference = Driver()
+        try:
+            finish(reference, svc)
+            assert reference.scope is None
+            assert all_rows(svc.ledger) == actual
             assert {by: svc.ledger.rollup(by) for by in rollups} == rollups
         finally:
             reference.close()

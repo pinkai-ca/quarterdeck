@@ -199,6 +199,7 @@ class Partitions:
     def reject(self, *, keep_pending=False):
         self.baseline = None
         self.marks.clear()
+        self.dirty.clear()
         self.certified, self.dirty_seats = {}, set()
         self.post_seen, self.post_names = None, None
         self.meta_seen, self.meta_named, self.meta_prefix = {}, {}, {}
@@ -339,10 +340,11 @@ class Partitions:
                 self.reject()  # a retried seat's identity moved again within its own retry: nothing certified
                 self.refusal = ['retried-seat-moved']
                 return False
-        marks = {}
+        marks, observed = {}, set()
         for before, after, seats, _, full in readings:
-            old = records(before)
-            for path, stamp in records(after).items():
+            old, current = records(before), records(after)
+            observed.update(old.keys() | current.keys())
+            for path, stamp in current.items():
                 owners = self.owners.get(path, frozenset())
                 # A record is the job's to certify that read every one of its owners; one no seat lists is the full
                 # job's, which read the whole inventory and the ledger.
@@ -351,6 +353,14 @@ class Partitions:
                 if (path in old and old[path] == stamp
                         and path not in before.young and path not in after.young):
                     marks[path] = stamp
+        current = records(last)
+        young = set(last.young)
+        dirty = {path for path in observed if path not in current or path not in marks
+                 or current[path] != marks[path] or path in young}
+        if any(self.dirty_owner(path) is None for path in dirty):
+            self.reject()
+            self.refusal = ['record-owner']
+            return False
         # The post, seat by seat: each seat is certified at the scope its own reading's child used, and the newest
         # child's scopes say which seats the post has moved since. The certificate's post stands only at the stamps
         # those digests were taken after; a later message keeps the post due (choose) until a job covers it.
@@ -366,9 +376,8 @@ class Partitions:
             self.reject()
             self.refusal = ['post-unscoped' if pending['scopes'][-1] is None else 'post-removed']
             return False
-        current = records(last)
-        self.marks = marks
-        self.dirty = {path for path in current if path not in marks}
+        self.marks = {path: stamp for path, stamp in marks.items() if path in current}
+        self.dirty = dirty
         self.baseline = last
         self.due = now + backstop
         return True
@@ -445,13 +454,13 @@ class Partitions:
         young = set(before.young) | set(after.young)
         stale = {path for path in old.keys() | current.keys()
                  if path not in old or path not in current or old[path] != current[path] or path in young}
+        # Keep the committed partitions only when every stale path, including a vanished path, has a proven
+        # owner to replay with its whole attribution history.
+        if any(self.dirty_owner(path) is None for path in stale):
+            self.reject()
+            return
         if scope is not None:
             scope = set(scope) & self.read  # a scoped seat whose read failed is outside the job: nothing of it is marked
-            # Another seat's record or WAL can move while the plan is applied. Keep the committed partitions only
-            # when every stale path has a proven owner to replay whole, including that seat's cross-record attribution.
-            if any(self.dirty_owner(path) is None for path in stale):
-                self.reject()
-                return
         else:
             # A full job's child built its post afresh: every seat it read is certified at it, and no earlier post
             # listing is its to compare.
@@ -464,10 +473,15 @@ class Partitions:
         self.record_meta(before, self.read if scope is None else scope)
         if scope is None:
             self.marks.clear()
-            self.dirty = set(current)
+            self.dirty = stale
             self.due = now + backstop
         else:
             self.dirty.update(stale)
+            # An owner replayed while its path was absent in both observations has settled that absence.
+            for path in self.dirty - old.keys() - current.keys():
+                if self.dirty_owner(path) in scope:
+                    self.marks.pop(path, None)
+                    self.dirty.remove(path)
         for path, stamp in current.items():
             if scope is not None:
                 owners = self.owners.get(path)

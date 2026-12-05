@@ -1,7 +1,8 @@
 """Private, tick-bounded evidence for waiting between completed accounting jobs.
 
-No persistent configuration or native parsing. A missing/young/uncertain reading
-grants no reuse. The monotonic backstop also covers inputs metadata cannot see.
+No persistent configuration or native parsing. Reuse requires settled global
+evidence and proven owners for stale record paths. The monotonic backstop also
+covers inputs metadata cannot see.
 """
 
 from dataclasses import dataclass, field, replace
@@ -152,7 +153,7 @@ def differences(before, after):
     classes = dict(before.classes)
     classes.update(after.classes)
     for path in old.keys() | new.keys():
-        if old.get(path) != new.get(path):
+        if path not in old or path not in new or old[path] != new[path]:
             counts[classes.get(path, 'settings')] += 1
     if before.inputs[1:3] != after.inputs[1:3]:
         counts['settings'] += 1
@@ -245,6 +246,7 @@ class Gate:
         self.own_changes = 0
         if self.partitions is not None:
             self.partitions.reject()
+            self.previous['partition-certified'] = 0
 
     def allowed(self, service, *, retry=False):
         self.scope = None
@@ -392,6 +394,7 @@ class Gate:
                              begin=evidence(None, None, self.begin_issues),
                              end=evidence(before, after, issues, own=self.own_changes + extra))
         if self.partitions is not None:
+            self.previous['partition-certified'] = int(self.partitions.baseline is not None)
             self.previous['dirty-records'] = len(self.partitions.dirty)
             if self.partitions.refusal and not stitched and emptied:
                 self.previous['stitch-refused'] = list(self.partitions.refusal)
