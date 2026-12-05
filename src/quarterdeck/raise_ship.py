@@ -399,6 +399,9 @@ def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
     text = ships.edit(text, "ship", "operator", office.operator)
     if tender is not None:
         text = ships.edit(text, "ship", "tended_by", tender)
+    if args.kind == raise_design.SHUTTLE:
+        desk = raise_design.only_desk(office, args.kind) if owned else "desk"
+        text = ships.edit(text, "ship", "raising_desk", f"{desk}@{office.folder.name}")
     if not design:  # the design forum keeps its own packet workspace; any other ship's is the project by default
         project = office.folder.parent.parent if owned else office.folder.parent
         workspace = Path(args.workspace).expanduser().resolve() if args.workspace else project

@@ -5,10 +5,13 @@ with a desk in a human session, a commissioning seat, subscription, local and ke
 executables. No program starts: the crew's start is a recorded fake operation.
 """
 import argparse
+from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import shlex
 import stat
+import subprocess
 import tomllib
 
 import pytest
@@ -73,16 +76,84 @@ def test_the_desk_proposes_a_shuttle_bound_to_tender_commissioner_pools_and_pins
     assert before == {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
 
 
-def test_without_a_commissioner_missions_come_from_the_operator_alone(project, monkeypatch):
+def test_without_a_commissioner_the_proposal_still_names_the_raising_desk(project, monkeypatch):
     root, folder, _ = project
     as_desk(monkeypatch, folder)
     request = parse(commissioner=None, ship_folder=folder)
     draft = draft_of(request, folder)
     assert draft.commissioner is None and "commissioner" not in tomllib.loads(draft.files["ship.toml"])["ship"]
-    assert "Commissioner: none; missions come from the operator alone" in draft.summary
+    assert "Commissioner: none\n" in draft.summary
+    assert 'raising_desk = "bellwether@lanternfold"' in draft.summary
     assert ship._from_text(draft.files["ship.toml"], draft.folder).workspace == root, "the project by default"
     command = raise_ship.run(request, interactive=False)[-1]
     assert "--commissioner" not in command and f"--approve {draft.digest}" in command
+
+
+def assert_card_decisions(raised, *, accept, decline):
+    brief = standing.brief(raised, raised.seat("captain")).text
+    card = (raised.folder / "roles" / "captain.md").read_text()
+    orders = (raised.folder / "orders.md").read_text()
+    assert card.strip() in brief and orders.strip() in brief
+    assert all(field in orders for field in ("`raising_desk`", "`commissioner`", "exact `seat@ship`"))
+    command = card.split("```sh\n", 1)[1].split("```", 1)[0]
+    for verdict, senders in (("accept", accept), ("decline", decline)):
+        for sender in senders:
+            env = {**os.environ, "QD_SHIP": str(raised.folder), "sender": sender}
+            result = subprocess.check_output(["sh", "-c", command], env=env, text=True)
+            assert result.strip() == verdict, sender
+
+
+@pytest.mark.parametrize("route", ["office", "tender", "tender-with-commissioner"])
+def test_approved_shuttle_card_uses_its_declared_mission_senders(project, monkeypatch, route):
+    root, tender, calls = project
+    if route == "office":
+        owner = root / "office"
+        owner.mkdir()
+        text = (TEMPLATE.parent / "office" / "ship.toml").read_text()
+        text = ship.edit(text, "pools.codex", "provider", "openai")
+        (owner / "ship.toml").write_text(ship.edit(text, "pools.codex", "home", "codex-home"))
+        desk, mapping, commissioner = "desk", ("--pool", "anthropic=claude", "--pool", "openai=codex"), None
+    else:
+        owner = tender
+        desk, mapping = "bellwether", MAPPING
+        commissioner = "orrery@lanternfold" if route == "tender-with-commissioner" else None
+    as_desk(monkeypatch, owner, desk)
+    request = parse(commissioner=commissioner, ship_folder=owner, mapping=mapping)
+    draft = draft_of(request, owner)
+    declaration = draft.files["ship.toml"]
+    head = tomllib.loads(declaration)["ship"]
+    raising_desk = f"{desk}@{owner.name}"
+    assert head["raising_desk"] == raising_desk and head["tended_by"] == tender.name
+    assert head.get("commissioner") == commissioner
+    changed = ship.edit(declaration, "ship", "raising_desk", f"{desk}@other")
+    assert replace(draft, files={**draft.files, "ship.toml": changed}).digest != draft.digest
+
+    pending = raise_ship.run(request, interactive=False)
+    assert not calls and f"--approve {draft.digest}" in pending[-1]
+    as_person(monkeypatch)
+    raise_ship.run(replay(pending[-1]), interactive=False)
+    raised, = calls
+    assert raised.file.read_text() == declaration
+    accept = [raised.operator.lower(), raising_desk]
+    decline = ["stranger@lanternfold", desk, f"{desk}@other", "desk@lanternfold", "orrery@other"]
+    if commissioner:
+        accept.append(commissioner)
+    else:
+        decline.append("orrery@lanternfold")
+    assert_card_decisions(raised, accept=accept, decline=decline)
+
+
+def test_manual_shuttle_without_a_raising_desk_uses_only_its_declared_sources(tmp_path):
+    (tmp_path / "roles").mkdir()
+    for name in ("roles/captain.md", "orders.md"):
+        (tmp_path / name).write_text((TEMPLATE / name).read_text())
+    text = (TEMPLATE / "ship.toml").read_text()
+    text = ship.edit(text, "ship", "tended_by", "lanternfold")
+    text = ship.edit(text, "ship", "commissioner", "orrery@lanternfold")
+    (tmp_path / "ship.toml").write_text(text)
+    raised = ship.load(tmp_path)
+    assert_card_decisions(raised, accept=["operator", "orrery@lanternfold"],
+                          decline=["desk@office", "desk@lanternfold", "bellwether@lanternfold", ""])
 
 
 def test_the_digest_binds_commissioner_pins_effort_and_the_tenders_route(project, monkeypatch):

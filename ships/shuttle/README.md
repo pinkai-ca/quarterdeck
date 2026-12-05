@@ -78,8 +78,14 @@ copying, installing or loading this template.
 A crew ship's desk can also propose a shuttle that the ship will tend, with
 `qd raise shuttle NAME --tended-by TENDER` and the tender's own `--ship`; the
 person answers at their own terminal. Its pools and program pins come from the
-tender, and `--commissioner SEAT@TENDER` optionally names a seat whose missions
-the captain takes besides the operator's. `docs/SHIPS.md` describes that raise.
+tender, and `--commissioner SEAT@TENDER` optionally names another mission
+sender. `docs/SHIPS.md` describes that raise.
+
+Both raise routes record the proposing ship's desk as `raising_desk` in
+`ship.toml`. The captain takes missions from the operator and from the exact
+qualified addresses declared as `raising_desk` and `commissioner`. An existing
+shuttle needs an explicit declaration and captain card and orders update to
+use the raising desk rule. A manual copy can omit either seat.
 
 Default selection and `qd sync --all` recognize `ships/shuttle` as a tracked
 template alongside the other five. A copied shuttle under another folder name

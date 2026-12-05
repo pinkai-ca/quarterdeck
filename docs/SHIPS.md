@@ -131,7 +131,7 @@ The tender's own `--ship` is required of the desk. The proposal shows the tender
 
 ### A shuttle from the ship that tends it
 
-A shuttle can be proposed the same way, by the desk of the crew ship that will tend it, when the project has no office of its own to raise it. Its desk runs `qd raise shuttle` with its own ship as `--ship` and `--tended-by`, and you answer at your own terminal with the printed command; the desk cannot answer for you, and a shuttle never takes `--on-operator-word`. As for the design forum, only the tender's one desk proposes from a seat, its pools come from the tender's declaration and must be subscriptions or local endpoints, its programs run on the tender's pins, staged and verified before the crew starts, and the digest and the printed answer bind the tender, the commissioner, the pools, every file and the pins. `--commissioner SEAT@TENDER` is optional here: the captain then takes missions from that seat as well as from you. `--workspace` names the shuttle's working folder, the project folder by default, and `--effort SEAT=EFFORT`, like `--model`, sets the effort a seat starts at:
+A shuttle can be proposed the same way, by the desk of the crew ship that will tend it, when the project has no office of its own to raise it. Its desk runs `qd raise shuttle` with its own ship as `--ship` and `--tended-by`, and you answer at your own terminal with the printed command; the desk cannot answer for you, and a shuttle never takes `--on-operator-word`. As for the design forum, only the tender's one desk proposes from a seat, its pools come from the tender's declaration and must be subscriptions or local endpoints, its programs run on the tender's pins, staged and verified before the crew starts, and the digest and the printed answer bind the tender, the commissioner, the pools, every file and the pins. `--commissioner SEAT@TENDER` optionally names another mission sender. `--workspace` names the shuttle's working folder, the project folder by default, and `--effort SEAT=EFFORT`, like `--model`, sets the effort a seat starts at:
 
 ```sh
 qd --ship /path/to/project/ships/harbor raise shuttle errand --tended-by harbor \
@@ -139,7 +139,7 @@ qd --ship /path/to/project/ships/harbor raise shuttle errand --tended-by harbor 
   --model engineer=example-model --effort engineer=high --workspace /path/to/repository
 ```
 
-The office's own shuttle raise is unchanged: from the office, or from your shell without `--ship` or with `--ship` naming the office, `qd raise shuttle` takes the office's route above.
+From the office, or from your shell without `--ship` or with `--ship` naming the office, `qd raise shuttle` takes the office's route above. Both routes bind the qualified `raising_desk` address in the approved declaration. An office proposal records `desk@office` even if a crew ship tends the shuttle. The captain takes missions from you and from the exact addresses declared as `raising_desk` and `commissioner`. An already raised shuttle needs an explicit update to its declaration, captain card and orders to use the raising desk rule.
 
 ### Or let the desk raise it on your word
 

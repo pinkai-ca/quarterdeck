@@ -106,7 +106,7 @@ def commissioner(value: str | None, tender: ships.Ship, kind: str = KIND) -> str
     """The qualified seat of the tender that commissions this ship, by the tender's fleet address.
 
     The design forum needs one: it alone commissions the forum. A shuttle's is optional: its captain then takes
-    missions from it as well as from the operator, and without one from the operator alone (None)."""
+    missions from it as well as from the operator and the raising desk."""
     from .fleet_post import address
     fleet_address = tender.folder.name  # the canonical address, whatever display name the declaration gives
     if not value and kind != KIND:
@@ -205,8 +205,7 @@ def installed_qd(tender: ships.Ship) -> str:
 
 def summary_lines(tender: str | None, named: str | None, selected: tuple, harnesses: set[str]) -> str:
     pinned = {program for program, _, _ in selected}
-    lines = [f"Tended by and proposed by: {tender}",
-             f"Commissioner: {named}" if named else "Commissioner: none; missions come from the operator alone"]
+    lines = [f"Tended by and proposed by: {tender}", f"Commissioner: {named or 'none'}"]
     lines += [f"Program pin: {program} {filename} sha256 {digest}" for program, filename, digest in selected]
     lines += [f"Unpinned program: {name}, run as its tender runs it" for name in sorted(harnesses - pinned)]
     return "\n".join(lines) + "\n"

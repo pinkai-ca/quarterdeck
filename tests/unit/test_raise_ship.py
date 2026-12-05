@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shlex
+import tomllib
 
 import pytest
 
@@ -117,6 +118,8 @@ def test_every_complete_template_proposal_is_read_only_and_loadable(project, kin
     draft = raise_ship.proposal(args(kind), office)
     current = ship._from_text(draft.files["ship.toml"], draft.folder)
     assert current.name == "mission" and current.workspace == root
+    assert tomllib.loads(draft.files["ship.toml"])["ship"].get("raising_desk") == (
+        "desk@office" if kind == "shuttle" else None)
     assert draft.folder == root / "ships" / "mission"
     assert draft.files["orders.md"] == (source / "orders.md").read_text()
     for name, content in draft.files.items():

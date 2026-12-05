@@ -214,7 +214,7 @@ The modules that the framework table does not list, the module of each part amon
 | `program_rollout.py` | verified release selection, same-conversation moves and returns, canary continuation and review, participant and fresh-only readiness, promoted route approvals, closed-wave catch-up and reviewed recovery |
 | `program_use.py` | each program's current activity, and its last use bound to saved launch evidence |
 | `push_reminder.py` | after a push of `main`, seen on the local tracking ref alone, one order twenty quiet minutes later to the seat that `push_reminder` under `[ship]` names, where one is declared, to read the hosted runs of the pushed tips |
-| `raise_ship.py` | a template ship, declared after the person approves its exact proposal |
+| `raise_ship.py` | a template ship, declared after the person approves its exact proposal, including a shuttle's raising desk |
 | `raise_design.py` | the tender-owned raise, the design forum's and a shuttle's from a crew ship: proposed by its tender's one desk in a human session, binding commissioner (a shuttle's optional), subscription or local pools and the tender's pins, staged and verified before its crew starts |
 | `raise_desk.py` | a review forum raised by its tender's desk on the operator's word: the switch for registered review kinds alone, the live proof that the command runs under the desk's recorded launch and pane, and the desk's own decision record, reused only to resume a matching folder |
 | `raise_notice.py` | every raise seen: the order that told the office's desk of a crew qd raise started, kept beside the raise's records; the status line names the raise while that order is open, and the desk's report on it clears it |
