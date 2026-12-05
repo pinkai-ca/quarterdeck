@@ -1,10 +1,19 @@
 """The ledger rows a duty proven to touch no accounting table writes (the usage refresh) are no other writer's:
 the gate's readings take them out of the other-writers barrier. Synthetic seats, records and ledger only."""
 
+from datetime import datetime, timedelta, timezone
 import sqlite3
+import time
 from types import SimpleNamespace
 
+import pytest
+
+from quarterdeck import accounting_gate, harness, quota, service_timing
+from quarterdeck.accounting_slices import Driver
+from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.service import Service
+from quarterdeck.ship import Pool
+from .test_accounting_slices import finish, world as native_world
 from .test_accounting_scoped_jobs import change, world  # noqa: F401
 from .test_accounting_stitched import full_then_retry
 
@@ -116,3 +125,98 @@ def test_admitting_a_new_record_keeps_the_non_accounting_count_and_the_job_certi
     e.gate.finish(e.service, e.db.total_changes, full=True, scopes=scopes_of(e.gate))
     assert e.gate.completed is not None and e.gate.partitions.baseline is not None, 'the job certifies'
     assert not e.gate.allowed(e.service)
+
+
+def usage_dispatch(service):
+    """Run the real duty dispatcher with only the usage refresh enabled."""
+    other_duties = (
+        'server_recovery relaunch_intents reconcile file_drops groups fleet_post inboxes views recoveries refusals '
+        'set_asides answers looks jailed_watches write_bound_floor launch_openings deliveries follow requests '
+        'fresh_handoffs compactions output_limits person_quiet fresh_after_order rebrief push_reminders credentials '
+        'authentications model_differences failover retire_hand_transcripts account pool_forecasts record_growth '
+        'retire_post retire_watch_markers retire_scratch _drain_between_duties status_due'
+    )
+    def idle():
+        pass
+
+    for name in other_duties.split():
+        setattr(service, name, idle)
+    service.usage_pending = True
+    service._tick_steps()
+
+
+@pytest.mark.parametrize('windows, holds, writes, dependency', [
+    ((17, 2), False, (37, 6), False),
+    ((2, 2), True, (7, 7), False),
+    ((2, 2), True, (8, 8), True),
+])
+def test_real_usage_attempts_between_driver_slices(tmp_path, monkeypatch, windows, holds, writes, dependency):
+    service, seat, _, _ = native_world(tmp_path, monkeypatch)
+    # Age the generated declarations and records without waiting for the filesystem tick.
+    monkeypatch.setattr(accounting_gate, 'time', SimpleNamespace(
+        time_ns=lambda: time.time_ns() + 10_000_000_000, monotonic=time.monotonic))
+    seat.spec = SimpleNamespace()
+    seat.pool = Pool('ordinary-endpoint', 'fake', endpoint='http://ordinary.invalid')
+    reader = SimpleNamespace(background_usage=True, usage_interval=60, shared_usage_key=lambda _: None,
+                             usage_from_records=None)
+    monkeypatch.setattr(harness, 'native_for', lambda _: reader)
+    book, driver = service.ledger, Driver()
+    now = datetime.now(timezone.utc)
+    readings = {}
+    for index, weekly_count in enumerate(windows):
+        name = f'ordinary-pool-{index}'
+        service.ship.pools[name] = Pool(name, 'fake')
+        weekly = tuple(Window(f'ordinary-{n} / 7d', .3, now + timedelta(days=7)) for n in range(weekly_count))
+        daily = (Window('ordinary-day', .3, now + timedelta(days=1)),) if weekly_count == 17 else ()
+        readings[name] = Usage(weekly + daily, now)
+        if holds:
+            old = now - timedelta(hours=2)
+            book.record_usage(name, Usage((), old, 'ordinary pacing'), retry_at=old + timedelta(hours=1),
+                              retry_reason='native refusal')
+
+    monkeypatch.setattr(quota, 'read_usage', lambda _, pool, reader: readings[pool.name])
+    if dependency:
+        # The trigger changes an accounting dependency in the same statement that updates the attempt cache.
+        book.db.execute("""CREATE TRIGGER ordinary_accounting_dependency AFTER INSERT ON usage_reads
+            BEGIN INSERT OR REPLACE INTO records (record,seat,pool,error)
+                  VALUES ('ordinary-dependency', 'ordinary-seat', NEW.pool, 'ordinary-reading'); END""")
+    try:
+        with monkeypatch.context() as first:
+            first.setattr(driver, 'pump', lambda: False)
+            driver.step(service, wait=False)
+        assert driver.active and driver.gate.started is not None
+        before = book.db.total_changes
+        attempts, summaries = [], []
+        timing = service.timings()
+        service.log = lambda event, **fields: summaries.append(fields) if event == 'service-timing' else None
+        record_read = quota.record_read
+
+        def record_attempt(*args):
+            prior = book.db.total_changes
+            record_read(*args)
+            attempts.append(book.db.total_changes - prior)
+            timing.since = time.monotonic() - service_timing.INTERVAL
+
+        monkeypatch.setattr(quota, 'record_read', record_attempt)
+        with timing.measure('pass'):
+            usage_dispatch(service)
+        assert attempts == list(writes)
+        (summary,) = summaries
+        assert summary['duties']['refresh_usage']['ledger_writes'] == sum(writes)
+        assert 'pass' not in summary['duties']
+        assert timing.rows['pass']['ledger_writes'] == sum(writes)
+        assert book.db.total_changes - before == sum(writes)
+        assert book.db.execute('SELECT COUNT(*) FROM usage_holds').fetchone() == (0,)
+        finish(driver, service)
+        diagnostic = driver.gate.previous
+        sql = diagnostic['end']['sql']
+        assert sql['driver_changes'] > 0
+        assert sql['data_version'] == sql['connection_changed'] == sql['database_changed'] == 0
+        assert sql['other_changes'] == (sum(writes) if dependency else 0)
+        assert sql['non_accounting_changes'] == (0 if dependency else sum(writes))
+        assert sql['total_changes'] == sql['driver_changes'] + sql['other_changes']
+        assert diagnostic['partition-certified'] == int(not dependency)
+        assert driver.gate.allowed(service) == dependency
+    finally:
+        driver.close()
+        book.close()
