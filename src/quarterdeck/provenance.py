@@ -288,6 +288,13 @@ class Provenance:
         """Checkpoint key for the launches joined to ``record``, from the events ``prepare`` just read."""
         return owning_launch_evidence(self.launch_events.get(path, ()), str(record))
 
+    def launches_by_record(self, path: Path) -> dict[str, list[dict]]:
+        """Group one preparation's events in journal order for a reading of many records."""
+        grouped = {}
+        for event in self.launch_events.get(path, ()):
+            grouped.setdefault(event['record'], []).append(event)
+        return grouped
+
     def sync(self, seat, current: Path | None, launched, *, commit: bool = True, prepared=None) -> set[Path]:
         """Import the journal and current proven join, even if record bytes have not changed."""
         changed = set()

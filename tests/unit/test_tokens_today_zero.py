@@ -3,16 +3,18 @@ has not accounted is read for today's turns, never every record the seat ever ow
 
 Synthetic fake-program records, accounted by the service's own pass; record reads counted. No program runs.
 """
+import json
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from weakref import ref
 
 import pytest
 
-from quarterdeck import ledger, record_owner, ship as shipmod, watch
-from quarterdeck.harness import json_record, synthetic_record
+from quarterdeck import ledger, record_owner, ship as shipmod, trusted_files, watch
+from quarterdeck.harness import admission_keys, json_record, synthetic_record
 from quarterdeck.harness.base import State, Tokens, Turn
 from quarterdeck.harness.fake import FakeHarness
+from quarterdeck.provenance import Provenance, owning_launch_evidence
 from quarterdeck.seat import Seat
 from quarterdeck.service import Service
 
@@ -117,6 +119,70 @@ def test_with_no_accounting_at_all_every_record_is_still_read(seat, reads):
     reads.passing.clear()
     assert watch.tokens_today(seat).known == 0
     assert sorted(reads) == sorted(writer.path for writer in seat.writers), 'nothing proves the zero: read as before'
+
+
+def test_status_launch_evidence_matches_accounting_and_follows_the_next_preparation(seat, monkeypatch):
+    records = [writer.path for writer in seat.writers]
+    first = {'record': str(records[0]), 'at': '2026-01-03T00:00:00+00:00', 'pool': 'fake'}
+    second = {**first, 'at': '2026-01-02T00:00:00+00:00', 'harness': 'fake', 'price': {'a': 1, 'b': 2}}
+    other = {**first, 'record': str(records[1])}
+    events = [first, other, second, {**first, 'harness': None, 'price': None},
+              {**second, 'price': {'b': 2, 'a': 1.0}, 'extra': 'ignored'}]
+    journal = seat.trusted / trusted_files.LAUNCHES
+    original = ''.join(json.dumps(event) + '\n' for event in events)
+    journal.write_text(original)
+    account(seat)
+
+    with ledger.Ledger.reading(seat.ship.runtime / 'ledger.sqlite') as book:
+        seen = {}
+        accounted = book.accounted
+
+        def capture(record, evidence):
+            seen[record] = json.loads(evidence)[3].encode()
+            return accounted(record, evidence)
+
+        monkeypatch.setattr(book, 'accounted', capture)
+        assert watch.unaccounted_records(book, seat) == []
+        assert seen == {record: owning_launch_evidence(events, str(record)).encode() for record in records}
+
+        added = {**first, 'record': str(records[2])}
+        journal.write_text(original + json.dumps(added) + '\n')
+        seen.clear()
+        assert [item.path for item in watch.unaccounted_records(book, seat)] == [records[2]]
+        assert seen == {record: owning_launch_evidence([*events, added], str(record)).encode() for record in records}
+
+        journal.write_text(original)
+        monkeypatch.setattr(FakeHarness, 'stamp_extra',
+                            lambda self, record: 'changed reader source' if record == records[1] else None,
+                            raising=False)
+        assert [item.path for item in watch.unaccounted_records(book, seat)] == [records[1]]
+
+
+@pytest.mark.parametrize('missing', ['launch preparation', 'reader key'])
+def test_uncertified_launch_or_reader_evidence_uses_the_ordinary_record_read(seat, reads, monkeypatch, missing):
+    account(seat)
+    reads.clear()
+    reads.passing.clear()
+    if missing == 'launch preparation':
+        def unreadable(*args):
+            raise OSError('launch evidence could not be read after ownership was read')
+
+        monkeypatch.setattr(Provenance, 'prepare', unreadable)
+    else:
+        monkeypatch.setattr(admission_keys, 'readers', lambda admission: {})
+
+    assert watch.tokens_today(seat) == ledger.Count()
+    assert sorted(reads) == sorted(writer.path for writer in seat.writers)
+    assert all(reads.passing)
+
+
+def test_unreadable_launch_journal_marks_today_unmeasured(seat, reads):
+    account(seat)
+    reads.clear()
+    (seat.trusted / trusted_files.LAUNCHES).write_bytes(b'\xff')
+
+    assert watch.tokens_today(seat) == ledger.Count(0, 1)
+    assert reads == []
 
 
 def test_fallback_counts_each_record_and_releases_it_before_the_next_read(tmp_path, monkeypatch):

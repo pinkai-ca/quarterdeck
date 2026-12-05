@@ -50,7 +50,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `pricing.py` | a pool's stated rates, and the price saved beside a launch or a model choice |
 | `hand_door.py` | a hand's one order at a time at the door: its order in hand, read as its fresh start reads it; what does not belong to it waits, unread and named on the status line, for the report and the fresh start that carries the next |
 | `hand_transcripts.py` | accounted, closed hand transcripts retained outside the seat's write allowance |
-| `provenance.py` | which launch and managed program artifact an owned conversation belongs to |
+| `provenance.py` | which launch and managed program artifact an owned conversation belongs to, and launch events grouped by record for status |
 | `launch_records.py` | the records a launch found before it began: its inline list, or a fixed-size reference to the beginning of the seat's record-reader journal, proved while that journal's name holds the file it was read from; every reader of a launch's earlier records goes through it |
 | `route_cutover.py` | the explicit first-cutover receipt that proves which legacy launches may resume |
 | `first_install.py` | what a ship's first install accepts in its runtime: today's absence of launch history, plus a dead tmux socket and unheld empty lifecycle locks |

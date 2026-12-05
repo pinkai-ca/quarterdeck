@@ -26,6 +26,7 @@ from .harness.capabilities import selection_label
 from .harness import operational_models, reading_scope, scratch as scratchmod
 from .harness.base import record_fingerprint
 from . import resting_failover
+from .provenance import owning_launch_evidence
 from .seat import SEAT_HOLDS, LaunchUnreadable, Seat, SelectionChanging, UnresolvedSeat, launch_pool_refusal, leftover_seats, seats
 from .ship import Ship, ShipError
 from .servicectl import STALE_SECONDS
@@ -346,7 +347,8 @@ def unaccounted_records(book, seat):
             current = Path(named) if named else None
         except FileNotFoundError:
             current = None
-        prepared = book.provenance.prepare(seat, current, seat.launched())
+        launch_path, _, _ = book.provenance.prepare(seat, current, seat.launched())
+        launches = book.provenance.launches_by_record(launch_path)
         reader_keys = admission_keys.readers(admission_keys.snapshot(getattr(seat, 'ship', None)))
         missing = []
         for item in owned:
@@ -358,7 +360,8 @@ def unaccounted_records(book, seat):
             if key is None:
                 missing.append(item)
                 continue
-            launch = book.provenance.owning_launch(prepared[0], item.path)
+            record = str(item.path)
+            launch = owning_launch_evidence(launches.get(record, ()), record)
             evidence = book.accounting_evidence(seat.name, stamp, item.reason, launch, key)
             if not book.accounted(item.path, evidence):
                 missing.append(item)
