@@ -714,6 +714,15 @@ class Store:
         with reading_pass(store=self, fresh=True):
             return self._loaded()[0]
 
+    def proved_inventory(self) -> list[Message] | None:
+        """The current presentation's messages, only from an aged, complete canonical read."""
+        messages = self._loaded()[0]
+        if not post_dir.under_post(self.dir) or not self._validated_complete:
+            return None
+        if self._cache is None or (self._cache[1] is messages and self._cache_at is not None):
+            return messages
+        return None
+
     def inventory_complete(self) -> bool:
         """Whether the last canonical store reading can establish negative evidence."""
         return self._validated_complete
@@ -1689,7 +1698,8 @@ def read_operator_inbox(store: Store, read):
 
 
 def inbox_reading(store: Store, seat: str, *, recent: bool = False, open_only: bool = False,
-                  context: InboxContext | None = None, exclude: Collection[str] = ()) -> dict:
+                  context: InboxContext | None = None, exclude: Collection[str] = (),
+                  received_cutoff: datetime | None = None) -> dict:
     context = InboxContext(store) if context is None else context
     withheld, told = context.refused(seat)
     messages = [_shown(m, withheld, told, context.sender_seat) for m in store.for_seat(seat) if m.id not in exclude]
@@ -1705,7 +1715,7 @@ def inbox_reading(store: Store, seat: str, *, recent: bool = False, open_only: b
         data['settled'] = settled
     if recent:
         received = data["received"]
-        cutoff = now() - INBOX_TAIL_AGE
+        cutoff = now() - INBOX_TAIL_AGE if received_cutoff is None else received_cutoff
         # Include headings and the closing line in the received tail's byte budget.
         size = len((f"## Received ({INBOX_TAIL_MESSAGES})\n\n" + _older_line(len(received)) + "\n").encode("utf-8"))
         tail = []
@@ -1873,18 +1883,23 @@ def _entry(message: Message, closed: str | None, settled: str | None = None) -> 
 
 def render_inbox(runtime: Path, store: Store, seat: str, *, open_only: bool | None = None,
                  context: InboxContext | None = None) -> Path:
-    folder = runtime / "post" / "inbox"
-    post_dir.ensure_directory(folder)
-    path = folder / f"{seat}.md"
     text = inbox_text(store, seat, open_only=open_only, context=context)
+    return write_inbox(runtime, seat, text)[0]
+
+
+def write_inbox(runtime: Path, seat: str, text: str) -> tuple[Path, bool]:
+    """Publish rendered bytes through the ordinary post writer, only when different."""
+    folder = runtime / "post" / "inbox"
+    path = folder / f"{seat}.md"
     try:
         current = post_dir.read_text(path)
     except FileNotFoundError:
+        post_dir.ensure_directory(folder)
         current = None
     if current == text:
-        return path
+        return path, False
     durable.replace_file(path, text)
-    return path
+    return path, True
 
 
 # -- delivery attempts -----------------------------------------------------------------------

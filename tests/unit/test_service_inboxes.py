@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from quarterdeck import compaction, durable, post, service, service_inbox
+from quarterdeck import compaction, durable, post, refusal, service, service_inbox
 from quarterdeck.ship import ShipError
 
 
@@ -31,6 +31,7 @@ def inboxes(tmp_path, monkeypatch):
                           log=lambda *a, **kw: None)
     order = store.new('order', 'issuer', 'worker', 'synthetic', due='literal due time')
     for name in svc.ship.seats:
+        refusal.path(runtime, name).parent.mkdir(parents=True, exist_ok=True)
         post.render_inbox(runtime, store, name)
     clock = SimpleNamespace(ns=time.time_ns() + 10_000_000_000, at=post.now())
     monkeypatch.setattr(service_inbox.time, 'time_ns', lambda: clock.ns)
@@ -83,6 +84,10 @@ def test_each_input_alone_rebuilds(inboxes, monkeypatch, target):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{"format": 1, "seat": "worker", "events": []}')
     elif target.endswith('/compaction.json'):
+        monkeypatch.setattr(service_inbox, 'forward_post',
+                            SimpleNamespace(declared=lambda _: {'worker': 'worker@elsewhere'}))
+        service.Service.inboxes(svc)
+        previous_store = svc.store
         compaction.save(runtime, 'worker', compaction.new())
     else:
         path = runtime / target
@@ -95,11 +100,13 @@ def test_each_input_alone_rebuilds(inboxes, monkeypatch, target):
         return original(*args, **kwargs)
     monkeypatch.setattr(post, 'inbox_reading', read)
     service.Service.inboxes(svc)
-    assert 'worker' in calls
+    expected = {'worker'} if target in ('trusted/worker/refusal.json', 'inbox-content', 'inbox-removed') else {
+        'worker', 'issuer', *({'new-seat'} if target == 'membership' else ())}
+    assert set(calls) == expected and len(calls) == len(expected)
     if target == 'post/store':
         assert svc.store is previous_store, 'ordinary arrivals retain the incremental reader'
     elif target in ('ship.toml', 'membership', 'post/imports', 'post/addressed', 'post/forwarded',
-                    'trusted/worker/refusal.json', 'trusted/worker/compaction.json'):
+                    'trusted/worker/compaction.json'):
         assert svc.store is not previous_store, 'projection changes require a fresh reader'
     assert inbox.read_text() == post.inbox_text(svc.store, 'worker')
     if target == 'post/store':
@@ -119,6 +126,9 @@ def test_a_question_answer_to_another_seat_rebuilds(inboxes):
 @pytest.mark.parametrize('file', ['refusal.json', 'compaction.json'])
 def test_existing_mutable_journal_edit_without_directory_change_rebuilds(inboxes, monkeypatch, file):
     svc, _, _ = inboxes
+    if file == 'compaction.json':
+        monkeypatch.setattr(service_inbox, 'forward_post',
+                            SimpleNamespace(declared=lambda _: {'worker': 'worker@elsewhere'}))
     path = svc.runtime / 'trusted/worker' / file
     path.parent.mkdir(parents=True, exist_ok=True)
     value = ({'format': 1, 'seat': 'worker', 'events': []} if file == 'refusal.json'
@@ -138,8 +148,12 @@ def test_existing_mutable_journal_edit_without_directory_change_rebuilds(inboxes
         return original(*args, **kwargs)
     monkeypatch.setattr(post, 'inbox_reading', read)
     service.Service.inboxes(svc)
-    assert calls == ['worker', 'issuer']
-    assert svc.store is not previous_store
+    if file == 'compaction.json':
+        assert calls == ['worker', 'issuer']
+        assert svc.store is not previous_store
+    else:
+        assert calls == ['worker']
+        assert svc.store is previous_store
 
 
 def test_import_and_addressed_publication_change_inbox_without_store_change(inboxes):
@@ -166,7 +180,9 @@ def test_import_and_addressed_publication_change_inbox_without_store_change(inbo
 @pytest.mark.parametrize('offset', [-1, 0, 1])
 def test_recent_timestamps_never_become_a_certificate_by_aging(inboxes, offset):
     svc, _, clock = inboxes
-    newest = max(service_inbox.inputs(svc)[0][1][1], service_inbox.inputs(svc)[1][1])
+    inputs = service_inbox.inputs(svc)
+    newest = max(item.changed for item in (*inputs.projection, inputs.messages, *inputs.refusals.values(),
+                                           inputs.folder, *inputs.outputs.values()))
     clock.ns = newest + post.POST_TIMESTAMP_TICK_NS + offset
     service.Service.inboxes(svc)
     assert (svc.inbox_certificate is not None) == (offset > 0)
@@ -241,3 +257,309 @@ def test_unavailable_fingerprint_keeps_reading_every_pass(inboxes, monkeypatch):
     for _ in range(2):
         service.Service.inboxes(svc)
         assert svc.inbox_certificate is None
+
+
+def rendered_seats(monkeypatch):
+    calls, original = [], post.inbox_reading
+
+    def read(store, seat, **kwargs):
+        calls.append(seat)
+        return original(store, seat, **kwargs)
+
+    monkeypatch.setattr(post, 'inbox_reading', read)
+    return calls
+
+
+def test_each_observation_stats_shared_ancestors_once(inboxes, monkeypatch):
+    svc, _, _ = inboxes
+    path_type = type(svc.runtime)
+    original = path_type.lstat
+    paths = []
+
+    def lstat(path, *args, **kwargs):
+        paths.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, 'lstat', lstat)
+    first = service_inbox.inputs(svc)
+    assert svc.runtime in paths and svc.runtime / 'post' in paths
+    assert len(paths) == len(set(paths))
+    count = len(paths)
+    assert service_inbox.inputs(svc) == first
+    assert paths[:count] == paths[count:]
+
+
+def test_appends_select_direct_recipients_and_closure_including_late_replies(inboxes, monkeypatch):
+    svc, order, clock = inboxes
+    svc.ship.seats['other'] = None
+    svc.ship.seats['helper'] = SimpleNamespace(role='hand')
+    for name in svc.ship.seats:
+        refusal.path(svc.runtime, name).parent.mkdir(parents=True, exist_ok=True)
+        post.render_inbox(svc.runtime, svc.store, name, open_only=name == 'helper')
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is not None
+    calls = rendered_seats(monkeypatch)
+
+    def check(expected):
+        calls.clear()
+        service.Service.inboxes(svc)
+        assert calls == expected
+        assert svc.inbox_certificate is not None
+        calls.clear()
+        service.Service.inboxes(svc)
+        assert calls == []
+
+    svc.store.new('order', 'issuer', 'helper', 'Hand work')
+    check(['helper'])
+    svc.store.new('report', 'issuer', 'worker', 'Amendment addressed to the worker', re=order.id)
+    check(['worker'])
+    question = svc.store.new('question', 'issuer', 'worker', 'Which?')
+    check(['worker'])
+    svc.store.new('answer', 'worker', 'other', 'This one', re=question.id)
+    check(['worker', 'other'])
+    svc.store.new('report', 'worker', 'ship', 'Finished', re=order.id)
+    check(['worker'])
+    # A later arrival can carry an earlier timestamp and become the closing report.
+    late = post.Message('rep-late', 'report', 'worker', 'other', clock.at - timedelta(seconds=1),
+                        'Earlier closing report', re=order.id)
+    svc.store.write(late)
+    check(['worker', 'other'])
+    inbox = (svc.runtime / 'post/inbox/worker.md').read_text()
+    assert f'closed by {late.short}' in inbox and 'Amendment addressed to the worker' in inbox
+    assert '## Received' not in (svc.runtime / 'post/inbox/helper.md').read_text()
+
+
+def test_refusal_redaction_and_malformed_journal_fallback(inboxes, monkeypatch):
+    svc, order, _ = inboxes
+    calls = rendered_seats(monkeypatch)
+    target = refusal.path(svc.runtime, 'worker')
+    event = dict(stage='claimed', launch={}, turn=None, quarantined=[dict(message=order.id)], notices=[])
+    refusal.save(svc.runtime, 'worker', [event])
+    service.Service.inboxes(svc)
+    assert calls == ['worker']
+    inbox = svc.runtime / 'post/inbox/worker.md'
+    assert 'withheld: refused by the provider' in inbox.read_text() and order.body not in inbox.read_text()
+
+    calls.clear()
+    target.write_text('{')
+    service.Service.inboxes(svc)
+    assert calls == ['worker', 'issuer'] and svc.inbox_certificate is None
+    assert post.UNREADABLE in inbox.read_text() and order.body not in inbox.read_text()
+
+    calls.clear()
+    refusal.save(svc.runtime, 'worker', [])
+    service.Service.inboxes(svc)
+    assert calls == ['worker', 'issuer'] and svc.inbox_certificate is not None
+    assert order.body in inbox.read_text()
+
+
+def test_message_replacement_clears_old_recipient_and_renders_new_one(inboxes, monkeypatch):
+    svc, order, _ = inboxes
+    calls = rendered_seats(monkeypatch)
+    path = svc.store.dir / f'{order.id}.json'
+    durable.replace_file(path, order.to_json().replace('"to": "worker"', '"to": "issuer"'))
+    service.Service.inboxes(svc)
+    assert calls == ['worker', 'issuer']
+    for name, expected in [('worker', False), ('issuer', True)]:
+        text = (svc.runtime / 'post/inbox' / f'{name}.md').read_text()
+        assert (order.body in text) is expected
+
+
+def test_edit_to_a_skipped_output_during_a_pass_is_repaired(inboxes, monkeypatch):
+    svc, _, _ = inboxes
+    svc.store.new('order', 'issuer', 'worker', 'Targeted arrival')
+    original = post.inbox_reading
+    output = svc.runtime / 'post/inbox/issuer.md'
+
+    def change(store, seat, **kwargs):
+        assert seat == 'worker'
+        output.write_text('A simultaneous edit')
+        return original(store, seat, **kwargs)
+
+    monkeypatch.setattr(post, 'inbox_reading', change)
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is None
+    monkeypatch.setattr(post, 'inbox_reading', original)
+    service.Service.inboxes(svc)
+    assert 'A simultaneous edit' not in output.read_text()
+
+
+def test_settled_notice_rechecks_its_own_external_evidence(inboxes, monkeypatch):
+    from quarterdeck import post_notices
+
+    svc, _, clock = inboxes
+    later_launch = None
+
+    def launch(*args, **kwargs):
+        return later_launch, None
+
+    monkeypatch.setattr(post_notices, '_launch_times', launch)
+    svc.store.new('report', 'ship', 'worker', 'moved to pool mine from theirs at its wall')
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is not None
+    calls = rendered_seats(monkeypatch)
+    later_launch = clock.at + timedelta(seconds=1)
+    service.Service.inboxes(svc)
+    assert calls == ['worker']
+    assert 'settled by a later launch' in (svc.runtime / 'post/inbox/worker.md').read_text()
+
+
+def test_a_context_only_report_closes_local_work_without_entering_its_recipients_inbox(inboxes, monkeypatch):
+    svc, order, clock = inboxes
+    runtime = svc.runtime
+    message = post.Message('rep-context', 'report', 'worker@ship', 'issuer@ship', clock.at,
+                           'A copied ancestor for reference only', re=order.id)
+    raw = message.to_json()
+    imported = runtime / 'post/imports' / f'{message.id}.json'
+    imported.parent.mkdir()
+    imported.write_text(json.dumps(dict(origin='peer', context=True, sha256=hashlib.sha256(raw.encode()).hexdigest())))
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is not None
+    calls = rendered_seats(monkeypatch)
+    durable.replace_file(svc.store.dir / f'{message.id}.json', raw)
+    service.Service.inboxes(svc)
+    assert calls == ['worker']
+    assert svc.inbox_certificate is not None
+    assert 'closed by rep-context' in (runtime / 'post/inbox/worker.md').read_text()
+    assert message.body not in (runtime / 'post/inbox/issuer.md').read_text()
+
+
+def test_new_forwarding_projection_replaces_both_seats_output(inboxes, monkeypatch):
+    svc, order, _ = inboxes
+    runtime = svc.runtime
+    raw = (svc.store.dir / f'{order.id}.json').read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    forwarded = runtime / 'post/forwarded' / f'{order.id}.json'
+    forwarded.parent.mkdir()
+    forwarded.write_text(json.dumps({'format': 1, 'id': order.id, 'sha256': digest,
+                                     'from': 'worker@ship', 'to': 'issuer@ship',
+                                     'via': ['worker@ship', 'issuer@ship']}))
+    addressed = runtime / 'post/addressed' / f'{order.id}.json'
+    addressed.parent.mkdir()
+    addressed.write_text(json.dumps(dict(format=1, id=order.id, sha256=digest)))
+    calls = rendered_seats(monkeypatch)
+    service.Service.inboxes(svc)
+    assert calls == ['worker', 'issuer']
+    assert order.body not in (runtime / 'post/inbox/worker.md').read_text()
+    assert order.body in (runtime / 'post/inbox/issuer.md').read_text()
+
+
+def test_first_refusal_can_create_its_own_directory(inboxes, monkeypatch):
+    svc, order, _ = inboxes
+    for name in svc.ship.seats:
+        refusal.path(svc.runtime, name).parent.rmdir()
+    refusal.path(svc.runtime, 'worker').parent.parent.rmdir()
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is not None
+    calls = rendered_seats(monkeypatch)
+    event = dict(stage='claimed', launch={}, turn=None, quarantined=[dict(message=order.id)], notices=[])
+    refusal.save(svc.runtime, 'worker', [event])
+    service.Service.inboxes(svc)
+    assert calls == ['worker']
+    assert svc.inbox_certificate is not None
+
+
+def test_an_output_overwritten_after_our_write_does_not_certify(inboxes, monkeypatch):
+    svc, _, _ = inboxes
+    svc.store.new('order', 'issuer', 'worker', 'Targeted arrival')
+    original = post.write_inbox
+
+    def change(*args):
+        path, written = original(*args)
+        assert written
+        path.write_text('A simultaneous edit to the selected inbox')
+        return path, written
+
+    monkeypatch.setattr(post, 'write_inbox', change)
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is None
+    monkeypatch.setattr(post, 'write_inbox', original)
+    service.Service.inboxes(svc)
+    assert 'Targeted arrival' in (svc.runtime / 'post/inbox/worker.md').read_text()
+
+
+def test_malformed_import_projection_uses_the_regular_fallback(inboxes, monkeypatch):
+    svc, _, clock = inboxes
+    runtime = svc.runtime
+    message = post.Message('rep-context', 'report', 'worker@ship', 'issuer@ship', clock.at, 'Copied message')
+    raw = message.to_json()
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    imported = runtime / 'post/imports' / f'{message.id}.json'
+    imported.parent.mkdir()
+    imported.write_text(json.dumps(dict(origin='peer', context=True, sha256=digest)))
+    addressed = runtime / 'post/addressed' / f'{message.id}.json'
+    addressed.parent.mkdir()
+    addressed.write_text('{}')
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is not None
+    calls = rendered_seats(monkeypatch)
+    durable.replace_file(svc.store.dir / f'{message.id}.json', raw)
+    service.Service.inboxes(svc)
+    assert calls == ['worker', 'issuer']
+    assert svc.inbox_certificate is None
+    addressed.write_text(json.dumps(dict(format=1, id=message.id, sha256=digest)))
+    calls.clear()
+    service.Service.inboxes(svc)
+    assert calls == ['worker', 'issuer']
+    assert svc.inbox_certificate is not None
+    assert message.body in (runtime / 'post/inbox/issuer.md').read_text()
+
+
+@pytest.mark.parametrize('age_offset, rendered', [
+    (-timedelta(microseconds=1), ['worker']),
+    (timedelta(), ['worker']),
+    (timedelta(microseconds=1), []),
+])
+def test_settled_notice_dependency_ends_after_the_exact_tail_cutoff(inboxes, monkeypatch, age_offset, rendered):
+    svc, _, clock = inboxes
+    at = clock.at - post.INBOX_TAIL_AGE - age_offset
+    notice = post.Message('rep-old-pool', 'report', 'ship', 'worker', at,
+                          'moved to pool mine from theirs at its wall')
+    svc.store.write(notice)
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is not None
+    calls = rendered_seats(monkeypatch)
+
+    service.Service.inboxes(svc)
+    assert calls == rendered
+
+
+def test_recent_notice_can_enter_the_byte_capped_tail_after_its_label_changes(inboxes, monkeypatch):
+    from quarterdeck import post_notices
+
+    svc, _, clock = inboxes
+    launch = clock.at + timedelta(seconds=1)
+    monkeypatch.setattr(post_notices, '_launch_times', lambda *args, **kwargs: (launch, None))
+    notice = svc.store.new('report', 'ship', 'worker', 'moved to pool mine from theirs at its wall')
+    headings = f'## Received ({post.INBOX_TAIL_MESSAGES})\n\n{post._older_line(1)}\n'
+    line = '\n'.join(post._entry(notice, None)) + '\n'
+    monkeypatch.setattr(post, 'INBOX_TAIL_BYTES', len((headings + line).encode()))
+    target = svc.runtime / 'post/inbox/worker.md'
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is not None and notice.body not in target.read_text()
+    calls = rendered_seats(monkeypatch)
+
+    launch = None
+    service.Service.inboxes(svc)
+    assert calls == ['worker']
+    assert notice.body in target.read_text()
+
+
+def test_untold_foreign_refusal_on_an_old_open_order_still_rechecks(inboxes, monkeypatch):
+    svc, _, clock = inboxes
+    foreign_exists = False
+    monkeypatch.setattr(post, '_sender_seat', lambda store: lambda sender: foreign_exists)
+    order = post.Message('ord-old-foreign', 'order', 'speaker@peer', 'worker',
+                         clock.at - 2 * post.INBOX_TAIL_AGE, 'An old open order')
+    svc.store.write(order)
+    event = dict(stage='claimed', launch={}, turn=None, quarantined=[dict(message=order.id)], notices=[])
+    refusal.save(svc.runtime, 'worker', [event])
+    service.Service.inboxes(svc)
+    target = svc.runtime / 'post/inbox/worker.md'
+    assert refusal.NOT_TOLD in target.read_text()
+    calls = rendered_seats(monkeypatch)
+
+    foreign_exists = True
+    service.Service.inboxes(svc)
+    assert calls == ['worker']
+    assert refusal.UNTOLD in target.read_text()
