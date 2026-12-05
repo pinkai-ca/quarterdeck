@@ -8,7 +8,7 @@ Power-loss persistence is left to the operating system; retirement forces no syn
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import json
@@ -29,6 +29,7 @@ FINISHED = frozenset({'delivered', 'watch', 'launch', 'withheld', 'cancelled', '
 SETTLED = frozenset({'delivered', 'watch'})
 JOURNALS = frozenset({'delivered', 'cancelled', 'abandoned', 'unacted'})
 BATCH = 1000
+PRELIMINARY_LIMIT = 16_384
 SECONDS = 1.0
 HEARTBEAT = 0.1
 INTERVAL = 300.0
@@ -241,7 +242,6 @@ def _recover(service, progress, counts, limit):
                                         legacy='proofs' not in data)
                 if selection is None or not _batch_still_eligible(service.runtime, data, selection):
                     return {**counts, 'held': 'batch delivery unsettled'}
-                progress.fold = None
                 _resume(service, path, data, progress, counts)
                 return _prune_watch_evidence(service, counts, progress, limit, records=records)
         except (lifecycle.Busy, ship_locks.Busy):  # a busy post blocks as a busy lifecycle does: tried later
@@ -348,6 +348,7 @@ class _Negatives:
 
     def __init__(self):
         self.entries = {}
+        self.unfinished = {}
         self.until = None
         self.last = None
 
@@ -356,13 +357,13 @@ class _Negatives:
                    or self.last is not None and now < self.last)
         self.last = now
         if expired:
-            self.entries = {name: entry for name, entry in self.entries.items() if entry.reason == 'unfinished'}
+            self.entries.clear()
             self.until = None
         return expired
 
     def remember(self, name, stamp, reason, evidence, now):
         self.entries[name] = _Negative(stamp, reason, evidence)
-        if reason != 'unfinished' and self.until is None:
+        if self.until is None:
             self.until = now + NEGATIVE_RECHECK
 
 
@@ -524,41 +525,51 @@ class _Eligibility:
 
 def _selection(service, records, messages, progress):
     """Skip negative candidate work while preserving the entire evidence inventory."""
-    active, stamps, by_name, groups = [], {}, {}, {}
-    reader = service.attempts
+    inventory = progress.attempt_view(records)
     cache = progress.negatives
-    for index, attempt in enumerate(records):
-        if index % 200 == 0:
-            progress()
-        name = attempt.path.name
-        by_name[name] = attempt
-        groups.setdefault(attempt.message, []).append(attempt)
-        if attempt.path.parent == reader.dir:
-            active.append(attempt)
-            stamps[name] = reader.active_stamp(attempt)
-    for name in cache.entries.keys() - stamps.keys():
-        cache.entries.pop(name)
-    complete = service.store.inventory_complete() and all(stamps.values())
+    if cache.entries:
+        for name in cache.entries.keys() - inventory.stamps.keys():
+            cache.entries.pop(name)
+    complete = service.store.inventory_complete() and inventory.stamped
     if not complete:
         progress.blocked = True
-    eligibility = _Eligibility(service, groups, progress.closure(records, messages), progress, preliminary=True)
+    unfinished = inventory.unfinished
+    if complete:
+        skipped = len(unfinished) if cache.unfinished is unfinished else sum(
+            cache.unfinished.get(name) == stamp for name, stamp in unfinished.items())
+        progress.skipped += skipped
+        progress.reasons['unfinished'] += len(unfinished)
+        progress.examined += len(unfinished) - skipped
+        cache.unfinished = unfinished
+    else:
+        progress.examined += len(unfinished)
+    eligibility = _Eligibility(service, inventory.groups, progress.closure(messages), progress, preliminary=True)
     by_id, closed, reported = eligibility.messages, eligibility.closed, eligibility.reported
     launch_stamps = {}
     candidates, pinned, pinned_seats = set(), {}, set()
     count = 0
-    for index, attempt in enumerate(active):
-        if index % 200 == 0:
+    progress.phase = 'eligibility'
+    # Leave half the available work time for seat locks and moves. If the
+    # filter cannot finish, the full inventory still tells us which seats to try.
+    stop = (time.monotonic() + progress.deadline) / 2
+    size = len(inventory.finished)
+    offset = inventory.next_candidate
+    for index in range(size):
+        position = (offset + index) % size
+        if index >= PRELIMINARY_LIMIT or time.monotonic() >= stop:
+            inventory.next_candidate = position
+            progress.preliminary_deferred = size - index
+            candidates.update(inventory.by_seat)
+            return candidates, pinned, pinned_seats, count + progress.preliminary_deferred
+        if index % 32 == 0:
             progress()
+        attempt = inventory.finished[position]
         name, identifier = attempt.path.name, attempt.message
-        stamp = stamps[name]
+        stamp = inventory.stamps[name]
         entry = cache.entries.get(name)
         reason = entry.reason if entry is not None and entry.stamp == stamp else None
-        if complete and reason == 'unfinished':
-            progress.skipped += 1
-            progress.reasons[reason] += 1
-            continue
         message = by_id.get(identifier)
-        group = groups[identifier]
+        group = inventory.groups[identifier]
         is_closed, has_report = identifier in closed, identifier in reported
         if complete and reason is not None:
             witness = entry.evidence
@@ -575,13 +586,13 @@ def _selection(service, records, messages, progress):
                          and (not retirement_proof.sensitive(attempt)
                               or eligibility.decision(attempt)[1] == 'unsettled_latest'))
             elif reason == 'unfinished_sibling':
-                valid = by_name.get(witness.path.name) is witness
+                valid = inventory.known.get(witness.path.name) is witness
             elif reason == 'current_launch':
                 if attempt.seat not in launch_stamps:
                     path = trusted_files.path(service.runtime, attempt.seat, trusted_files.LAUNCH)
                     launch_stamps[attempt.seat] = _launch_stamp(path)
                 valid = (launch_stamps[attempt.seat] == witness[0]
-                         and by_name.get(witness[1].path.name) is witness[1]
+                         and inventory.known.get(witness[1].path.name) is witness[1]
                          and (_join(attempt) == _join(witness[1]) or not eligibility.supersession(attempt)))
                 if valid:
                     pinned[name] = entry
@@ -593,10 +604,7 @@ def _selection(service, records, messages, progress):
                 continue
         cache.entries.pop(name, None)
         progress.examined += 1
-        if attempt.result not in FINISHED:
-            reason, witness = 'unfinished', None
-        else:
-            _, reason, witness = eligibility.decision(attempt)
+        _, reason, witness = eligibility.decision(attempt)
         if reason is None:
             candidates.add(attempt.seat)
             count += 1
@@ -605,17 +613,45 @@ def _selection(service, records, messages, progress):
             cache.remember(name, stamp, reason, witness, progress.start)
     if complete:
         progress.reads.retain(eligibility.evidence.paths)
+    inventory.next_candidate = 0
     return candidates, pinned, pinned_seats, count
 
 
-def _groups(records, progress):
-    all_names, groups = {}, {}
+@dataclass
+class _AttemptView:
+    known: dict
+    groups: dict
+    stamps: dict
+    stamped: bool
+    unfinished: dict
+    finished: list
+    by_seat: dict
+    next_candidate: int = 0  # where to resume filtering an unchanged inventory
+
+
+def _attempt_view(records, reader, progress):
+    known, groups, stamps, unfinished, by_seat = {}, {}, {}, {}, {}
+    finished = []
     for index, attempt in enumerate(records):
         if index % 200 == 0:
             progress()
-        all_names[attempt.path.name] = attempt
+        name = attempt.path.name
+        known[name] = attempt
         groups.setdefault(attempt.message, []).append(attempt)
-    return all_names, groups
+        if attempt.path.parent == reader.dir:
+            stamps[name] = reader.active_stamp(attempt)
+            if attempt.result in FINISHED:
+                finished.append(attempt)
+                by_seat.setdefault(attempt.seat, []).append(attempt)
+            else:
+                unfinished[name] = stamps[name]
+    return _AttemptView(known, groups, stamps, all(stamps.values()), unfinished, finished, by_seat)
+
+
+@dataclass
+class _Inventories:
+    attempts: tuple | None = None
+    closure: tuple | None = None
 
 
 def _locked_candidates(current, reader, seat, old, eligibility, known_pins, progress, *, targets=None):
@@ -673,8 +709,9 @@ class _Progress:
         self.prior_names = frozenset(prior_names)
         self.moved_attempts = set()
         self.watch_pending = False
-        self.attempt_snapshot = None
-        self.fold = None
+        if getattr(service, '_post_retirement_inventories', None) is None:
+            service._post_retirement_inventories = _Inventories()
+        self.inventories = service._post_retirement_inventories
         if getattr(service, '_post_retirement_negatives', None) is None:
             service._post_retirement_negatives = _Negatives()
         self.negatives = service._post_retirement_negatives
@@ -689,40 +726,53 @@ class _Progress:
         self.selection_unproved = False
         self.selection_incomplete = False
         self.examined = self.skipped = self.locked_examined = 0
+        self.preliminary_deferred = 0
         self.reasons = dict.fromkeys(NEGATIVE_REASONS, 0)
 
     def attempts(self):
         """Pair an ordered inventory with its stamps, then recheck every listing."""
         reader = self.service.attempts
-        previous, self.attempt_snapshot = self.attempt_snapshot, None
-        if previous is None:
+        previous, self.inventories.attempts = self.inventories.attempts, None
+        if previous is not None and previous[0] is reader:
+            snapshot = previous[1]
+            records = self.read('attempts read', reader.recheck_inventory, snapshot, progress=self)
+            if records is snapshot[0] and reader.inventory_complete():
+                self.inventories.attempts = previous
+                return records
+        else:
             records = self.read('attempts read', reader._all_current, progress=self)
-        else:
-            records = self.read('attempts read', reader.recheck_inventory, previous, progress=self)
-        if previous is not None and records is previous[0]:
-            self.attempt_snapshot = previous
-        else:
-            self.fold = None
-            self.attempt_snapshot = reader.inventory_snapshot(records)
+        if reader.inventory_complete():
+            self.inventories.attempts = reader, reader.inventory_snapshot(records), None
         return records
+
+    def attempt_view(self, records):
+        reader = self.service.attempts
+        previous = self.inventories.attempts
+        if previous is not None and previous[0] is reader and previous[1][0] is records:
+            if previous[2] is not None:
+                return previous[2]
+        view = self.read('attempts read', _attempt_view, records, reader, self)
+        if (previous is not None and previous[0] is reader and previous[1][0] is records
+                and view.stamped and reader.inventory_complete()):
+            self.inventories.attempts = reader, previous[1], view
+        return view
 
     def messages(self):
         store = self.service.store
+        previous, self.inventories.closure = self.inventories.closure, None
         messages = self.read('store read', store.canonical_inventory)
-        if self.fold is not None and (messages is not self.fold[1] or not store.inventory_complete()):
-            self.fold = None
+        if previous is not None and previous[0] is store and previous[1] is messages and store.inventory_complete():
+            self.inventories.closure = previous
         return messages
 
-    def closure(self, records, messages):
-        """Reuse only the post closure fold across complete, unchanged observations."""
-        previous, self.fold = self.fold, None
-        complete = self.service.attempts.inventory_complete() and self.service.store.inventory_complete()
-        if complete and previous is not None and records is previous[0] and messages is previous[1]:
-            self.fold = previous
+    def closure(self, messages):
+        store = self.service.store
+        previous = self.inventories.closure
+        if previous is not None and previous[0] is store and previous[1] is messages and store.inventory_complete():
             return previous[2]
-        closure = _closure(messages, self)
-        if complete:
-            self.fold = records, messages, closure
+        closure = self.read('store read', _closure, messages, self)
+        if store.inventory_complete():
+            self.inventories.closure = store, messages, closure
         return closure
 
     @contextmanager
@@ -746,9 +796,6 @@ class _Progress:
         self.reading = self.complete_reads
         try:
             return reader(*args, **kwargs)
-        except BaseException:
-            self.fold = None
-            raise
         finally:
             elapsed = max(0.0, time.monotonic() - start)
             self.read_seconds += elapsed
@@ -773,13 +820,13 @@ def run(service, *, limit=BATCH, seconds=SECONDS, complete_reads=False, prior_na
     except SliceEnded:
         result = {**counts, 'paused': True}
     finally:
-        progress.attempt_snapshot = progress.fold = None
         service._post_retirement_progress = progress
         service.post_retirement_counts = dict(counts)
         service.post_retirement_observation = dict(
             seconds=time.monotonic() - progress.start, phase=progress.phase,
             read_seconds=progress.read_seconds, candidates=progress.candidates,
             retirable=progress.retirable, blocked=progress.blocked, attempts_examined=progress.examined,
+            preliminary_deferred=progress.preliminary_deferred,
             negatives_skipped=progress.skipped, locked_attempts_examined=progress.locked_examined,
             negative_reasons=progress.reasons, native_records_read=progress.native_reads,
             native_records_new=progress.native_new, native_records_changed=progress.native_changed,
@@ -799,8 +846,7 @@ def _run(service, limit, counts, progress):
         return recovered
     records = progress.attempts()
     messages = progress.messages()
-    candidates, pinned, pinned_seats, progress.candidates = progress.read(
-        'eligibility', _selection, service, records, messages, progress)
+    candidates, pinned, pinned_seats, progress.candidates = _selection(service, records, messages, progress)
     progress.phase = 'seat selection'
     pending_root = service.runtime / 'post' / 'pending'
     pending_names = set(post_dir.directory_names(pending_root))
@@ -817,8 +863,8 @@ def _run(service, limit, counts, progress):
     names = sorted(candidates | pending_names)
     progress.names = frozenset(names)
     cursor = getattr(service, 'post_retirement_cursor', None)
-    if cursor in names:
-        position = names.index(cursor)
+    if cursor is not None and names:
+        position = bisect_left(names, cursor)
         names = names[position:] + names[:position]
     for position, name in enumerate(names):
         if name in progress.prior_names:
@@ -847,7 +893,6 @@ def _run(service, limit, counts, progress):
                     if mine or selected:
                         progress.retirable += len(mine) + len(selected)
                         progress.phase = 'batch'
-                        progress.fold = None
                         _batch(service, name, mine, selected, progress, counts, selection.known,
                                attempt_proofs=selection.proofs)
                         return _prune_watch_evidence(service, counts, progress, limit, records=current)
@@ -895,20 +940,17 @@ def select_seat(service, name, records, messages, pinned, progress, *, targets=N
     def old(attempt):
         return live_join is None or _join(attempt) != live_join
 
-    def inventory():
-        known, groups = _groups(records, progress)
-        if any(service.attempts.active_stamp(a) is None for a in records if a.path.parent == service.attempts.dir):
-            return known, None
-        return known, _Eligibility(service, groups, progress.closure(records, messages), progress, legacy=legacy)
-
-    known, eligibility = progress.read('eligibility', inventory)
-    if eligibility is None:
+    inventory = progress.attempt_view(records)
+    if not inventory.stamped:
         progress.blocked = True
         return None
-    groups = eligibility.groups
+    known, groups = inventory.known, inventory.groups
+    eligibility = _Eligibility(service, groups, progress.closure(messages), progress, legacy=legacy)
+    current = inventory.by_seat.get(name, ()) if targets is None else sorted(
+        (known[key] for key in targets if key in known), key=lambda a: (a.at, a.path.name))
     progress.phase = 'seat selection'
     mine, proofs, launch_negatives = _locked_candidates(
-        records, service.attempts, name, old, eligibility, pinned, progress, targets=targets)
+        current, service.attempts, name, old, eligibility, pinned, progress, targets=targets)
     complete = service.store.inventory_complete()
     if not complete and post_dir.under_post(service.store.dir):
         progress.blocked = True

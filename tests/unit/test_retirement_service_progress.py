@@ -59,8 +59,8 @@ def busy_service(tmp_path, monkeypatch):
     checked = retirement._Progress.__call__
 
     def measured(progress):
-        if progress.phase == 'eligibility':
-            clock[0] += 0.25  # represent classification cost independently of host load
+        if progress.phase in ('attempts read', 'store read'):
+            clock[0] += 0.25  # represent mandatory inventory cost independently of host load
         checked(progress)
     monkeypatch.setattr(retirement._Progress, '__call__', measured)
     at = post.now()
@@ -77,7 +77,7 @@ def completed_attempts(s, messages, count):
             for _ in range(count)]
 
 
-def test_busy_service_finishes_large_eligibility_read_and_moves_a_batch(busy_service):
+def test_busy_service_finishes_large_inventory_read_and_moves_a_batch(busy_service):
     s, messages, _, beats = busy_service
     attempts = completed_attempts(s, messages, 4)
     originals = {attempt.path: attempt.path.read_bytes() for attempt in attempts}

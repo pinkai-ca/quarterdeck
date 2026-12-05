@@ -96,13 +96,42 @@ def test_unchanged_inventory_reuses_order_and_fold_but_rechecks_under_locks(tmp_
     count(actor.attempts, '_all_current', 'build')
     count(actor.attempts, 'recheck_inventory', 'recheck')
     count(retirement, '_closure', 'closure')
+    count(retirement, '_attempt_view', 'view')
 
     assert retirement.run(actor) == dict(attempts=0, journals=0)
     scopes = [(0, ()), *((1, (name,)) for name in names), (1, ())]
     assert listings == [(folder, amount, depth, seats) for depth, seats in scopes
                         for folder, amount in ((index.parent, 1), (actor.attempts.dir, 3))]
-    assert calls['build'] == 1
-    assert calls == dict(build=1, recheck=4, closure=1)
+    assert calls == dict(build=1, recheck=4, closure=1, view=1)
+
+    assert retirement.run(actor) == dict(attempts=0, journals=0)
+    assert calls == dict(build=1, recheck=9, closure=1, view=1)
+    assert listings[:10] == listings[10:]
+
+    actor.attempts = post.Attempts(actor.runtime)
+    actor.store = post.Store(actor.runtime)
+    assert retirement.run(actor) == dict(attempts=0, journals=0)
+    assert calls == dict(build=1, recheck=9, closure=2, view=2)
+
+
+def test_retained_reads_recheck_edits_and_late_closure(tmp_path, monkeypatch):
+    actor = service(tmp_path / 'runtime')
+    monkeypatch.setattr(post.time, 'time_ns', lambda: 2**62)
+    message, waiting, journal = delivery(actor, closed=False)
+    _, changing, other_journal = delivery(actor, result='cancelled')
+    assert retirement.run(actor) == dict(attempts=0, journals=0)
+
+    stamp = changing.path.stat()
+    put(changing.path, retirement.row(replace(changing, result='delivered')))
+    assert stamp.st_ino == changing.path.stat().st_ino
+    actor.store.new('report', message.to, message.sender, 'Done', re=message.id)
+    originals = {path: path.read_bytes() for path in (changing.path, waiting.path, journal, other_journal)}
+
+    assert retirement.run(actor) == dict(attempts=2, journals=2)
+    assert retirement.run(actor) == dict(attempts=0, journals=0)
+    for path, raw in originals.items():
+        assert not path.exists()
+        assert retirement.retired(path, actor.runtime).read_bytes() == raw
 
 
 @pytest.mark.parametrize('replace_file', [False, True])

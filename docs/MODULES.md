@@ -203,7 +203,7 @@ The modules that the framework table does not list, the module of each part amon
 | `post_message.py` | a message's immutable identity, its JSON and the envelope the message is typed in |
 | `post_output.py` | byte and line bounds for post tool output and UTF-8 partitioning at line boundaries |
 | `post_reads.py` | receipts for a seat's complete `qd thread` readings, with bounded progress for numbered parts of one snapshot |
-| `post_retirement.py` | finished delivery evidence moved, unchanged, out of the service's working folders into batches that every reader still resolves |
+| `post_retirement.py` | rechecked post inventories, bounded candidate checks and retirement of finished delivery evidence into batches that every reader still resolves |
 | `retirement_gate.py` | a completed retirement sweep may wait; its certificate never permits a move |
 | `retirement_proof.py` | read-only launch, trusted thread and native input evidence for individual retirement attempts |
 | `post_threads.py` | thread indexes, complete thread text, and bounded numbered output for `qd thread` |

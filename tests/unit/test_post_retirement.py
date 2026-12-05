@@ -386,6 +386,63 @@ def test_yielding_while_reading_one_seat_still_gives_the_next_seat_a_turn(tmp_pa
     assert len(s.attempts.all()) == 2
 
 
+def test_slow_preliminary_pass_yields_work_to_later_seats(tmp_path, monkeypatch, retirement_clock):
+    s = service(tmp_path)
+    cases = {name: [delivery(s, name=name) for _ in range(40)] for name in ('first', 'middle', 'last')}
+    early = cases['first'][0][1]
+    launch = s.runtime / 'trusted/first/launch.json'
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps(dict(pane=early.pane, pid=early.pid, at=early.launched_at)))
+    old_decision = retirement._Eligibility.decision
+    visits = []
+
+    def decision(eligibility, attempt):
+        if eligibility.preliminary:
+            visits.append(attempt.path.name)
+            retirement_clock.now += 0.02
+        return old_decision(eligibility, attempt)
+
+    monkeypatch.setattr(retirement._Eligibility, 'decision', decision)
+    seen = set()
+    for _ in range(4):
+        visits.clear()
+        retirement.run(s, complete_reads=True)
+        observation = s.post_retirement_observation
+        assert len(visits) <= 32
+        if observation['preliminary_deferred']:
+            assert observation['seconds'] - observation['read_seconds'] < 1
+        seen.update(name for name, group in cases.items() if all(not a.path.exists() for _, a, _ in group))
+        if seen == {'last', 'middle'}:
+            break
+    assert seen == {'last', 'middle'}
+    assert all(a.path.exists() and j.exists() for _, a, j in cases['first'])
+
+    launch.unlink()
+    assert retirement.run(s, complete_reads=True) == dict(attempts=40, journals=40)
+    for group in cases.values():
+        assert all(retirement.retired(path, tmp_path).is_file()
+                   for _, attempt, journal in group for path in (attempt.path, journal))
+
+
+def test_preliminary_limit_rotates_over_the_unchanged_inventory(tmp_path, monkeypatch):
+    s = service(tmp_path)
+    attempts = [delivery(s, closed=False)[1] for _ in range(6)]
+    visits = []
+    old_decision = retirement._Eligibility.decision
+
+    def decision(eligibility, attempt):
+        if eligibility.preliminary:
+            visits.append(attempt.path.name)
+        return old_decision(eligibility, attempt)
+
+    monkeypatch.setattr(retirement, 'PRELIMINARY_LIMIT', 2)
+    monkeypatch.setattr(retirement._Eligibility, 'decision', decision)
+    for _ in range(3):
+        assert retirement.run(s, complete_reads=True) == dict(attempts=0, journals=0)
+        assert s.post_retirement_observation['preliminary_deferred'] == 4
+    assert visits == [attempt.path.name for attempt in attempts]
+
+
 def test_batch_never_syncs_and_publishes_index_before_moves_and_completion_after(tmp_path, monkeypatch):
     import os
     s = service(tmp_path)
