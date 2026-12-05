@@ -1,8 +1,10 @@
-"""A review forum raised by its tender's desk on the operator's word: ``qd raise KIND NAME ... --on-operator-word``.
+"""A ship raised by its tender's desk on the operator's word: ``qd raise KIND NAME ... --on-operator-word``.
 
-Only a kind registered in the installed code for reviews (raise_ship.REVIEW_KINDS) takes the switch, and only from the
-tender's one desk (raise_design.owner_for), never with ``--approve`` or ``--accept``. The switch is the desk's attestation
-that the operator told it to raise this forum; code cannot check his words, so the desk's card and the ship's orders say
+Only a kind registered in the installed code for reviews (raise_ship.REVIEW_KINDS), or a shuttle on the route its
+tender's desk proposes (raise_ship.TENDED_WORD_KINDS, raise_design.routes_to_tender), takes the switch, and only from
+the tender's one desk (raise_design.owner_for), never with ``--approve`` or ``--accept``. The office's shuttle route
+and every other kind keep the person's yes. The switch is the desk's attestation that the operator told it to raise
+this ship; code cannot check his words, so the desk's card and the ship's orders say
 what counts as his word. What code checks is that the desk acted: QD_SEAT and QD_SHIP only name the route a caller
 claims, and the proof is live. This process must descend from the desk's recorded launch, by its pid and its recorded
 start time; exactly one recorded launch in the project may match this ancestry, and it must be that desk's; the launch
@@ -48,10 +50,17 @@ class Proof:
         return self.pane, self.pid, self.start
 
 
-def refuse_switch(args, registered: frozenset[str]) -> None:
-    """The narrow switch: a registered review kind, from a seat, never beside a person's answer."""
-    if args.kind not in registered:
-        raise ShipError(f"{SWITCH} is for the kinds registered for reviews ({', '.join(sorted(registered))}); "
+def refuse_switch(args, registered: frozenset[str], tended: frozenset[str] = frozenset(), *,
+                  routed: bool = False) -> None:
+    """The narrow switch: a registered review kind, or a ``tended`` kind on its tender-owned route (``routed``), from a
+    seat, never beside a person's answer."""
+    if args.kind in tended and not routed:
+        raise ShipError(f"{SWITCH} takes a {args.kind} only when its tender's desk proposes it, with --ship naming its "
+                        f"own ship; the office's {args.kind} keeps the yes from the person's own terminal; "
+                        "no ship was raised")
+    if args.kind not in registered | tended:
+        also = "".join(f" and a {kind} its tender's desk proposes" for kind in sorted(tended))
+        raise ShipError(f"{SWITCH} is for the kinds registered for reviews ({', '.join(sorted(registered))}){also}; "
                         f"{args.kind} keeps the yes from the person's own terminal; no ship was raised")
     if args.approve is not None or args.accept is not None:
         raise ShipError(f"{SWITCH} is the desk's own decision; it never goes with --approve or --accept, which are "

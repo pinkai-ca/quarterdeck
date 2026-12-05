@@ -25,6 +25,10 @@ DESIGN = raise_design.KIND  # proposed by its tender's desk, not the office's (r
 # is this line of the installed code alone, and only a tender-owned kind can be registered here; a template, a ship
 # file, a display name or a flag never makes a kind eligible. Every other kind keeps the person's yes.
 REVIEW_KINDS = frozenset({DESIGN})
+# A shuttle its tender's own desk proposes (raise_design.routes_to_tender) is raised on the operator's word the same
+# way; the office's shuttle route, and every other kind, keeps the person's yes. Like the line above, only this
+# installed code admits it.
+TENDED_WORD_KINDS = frozenset({raise_design.SHUTTLE})
 
 
 def process_ancestry(pid: int, *, proc: Path = Path("/proc")) -> tuple[tuple[int, str, int], ...]:
@@ -258,8 +262,9 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--approve", metavar="DIGEST", help="the exact pending proposal the person is answering")
     parser.add_argument("--accept", choices=("yes", "no"), help="the person's explicit answer, from their own shell")
     parser.add_argument(raise_desk.SWITCH, dest="on_operator_word", action="store_true",
-                        help=f"{', '.join(sorted(REVIEW_KINDS))} only, from the tender's desk: raise on the operator's "
-                             "own word, proved by the desk's live launch and recorded as the desk's decision")
+                        help=f"{', '.join(sorted(REVIEW_KINDS))}, and a shuttle its tender's desk proposes, only from "
+                             "the tender's desk: raise on the operator's own word, proved by the desk's live launch and "
+                             "recorded as the desk's decision")
 
 
 def assignments(values: list[str], label: str) -> dict[str, str]:
@@ -497,9 +502,9 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
     setup.refuse_expired_project(operations.project_folder())
     read, write = read or input, write or print
     word = bool(getattr(args, "on_operator_word", False))
-    if word:
-        raise_desk.refuse_switch(args, REVIEW_KINDS & {DESIGN})  # only a tender-owned kind can be one
     routed = raise_design.routes_to_tender(args)
+    if word:  # only a tender-owned route can take it: a review kind, or a shuttle on its tender's route
+        raise_desk.refuse_switch(args, REVIEW_KINDS & {DESIGN}, TENDED_WORD_KINDS, routed=routed)
     office, person = raise_design.owner_for(args, operations) if routed else office_for(args, operations)
     owned = raise_design.owned(args.kind, office)  # the owner's own kind confirms the route it was found by
     if not person and args.accept is not None:

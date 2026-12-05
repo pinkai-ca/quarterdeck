@@ -77,7 +77,8 @@ copying, installing or loading this template.
 
 A crew ship's desk can also propose a shuttle that the ship will tend, with
 `qd raise shuttle NAME --tended-by TENDER` and the tender's own `--ship`; the
-person answers at their own terminal. Its pools and program pins come from the
+person answers at their own terminal, or tells that desk to raise it with
+`--on-operator-word` in place of the answer. Its pools and program pins come from the
 tender, and `--commissioner SEAT@TENDER` optionally names another mission
 sender. `docs/SHIPS.md` describes that raise.
 

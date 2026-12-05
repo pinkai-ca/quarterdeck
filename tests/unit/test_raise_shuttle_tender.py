@@ -241,7 +241,6 @@ def test_a_pin_that_cannot_be_staged_starts_no_shuttle(project, monkeypatch):
     ("desk-outside-human", "lanternfold's desk bellwether is not in a human session"),
     ("key-pool", "pool paid (for anthropic) is a key pool paid by key; a shuttle takes subscriptions"),
     ("bad-commissioner", "must name a declared seat of lanternfold"),
-    ("operator-word", "shuttle keeps the yes from the person's own terminal"),
     ("bad-effort", "--effort names a seat absent from the selected template"),
 ])
 def test_refusals_write_nothing_and_start_nothing(project, monkeypatch, case, expected):
@@ -265,8 +264,6 @@ def test_refusals_write_nothing_and_start_nothing(project, monkeypatch, case, ex
         request = parse(mapping=("--pool", "anthropic=paid", "--pool", "openai=codex"), ship_folder=folder)
     elif case == "bad-commissioner":
         request = parse(commissioner="nobody@lanternfold", ship_folder=folder)
-    elif case == "operator-word":
-        request = parse("--on-operator-word", ship_folder=folder)
     elif case == "bad-effort":
         request = parse("--effort", "nobody=high", ship_folder=folder)
     as_desk(monkeypatch, origin, seat)

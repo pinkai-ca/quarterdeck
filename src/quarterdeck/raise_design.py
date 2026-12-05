@@ -7,8 +7,9 @@ person's shell with ``--ship`` naming one. The office's own shuttle raise is unc
 tender is found by the canonical fleet path (fleet.tender_for) and must declare exactly one desk, in a human session:
 only that desk proposes from a seat, and the person answers in their own shell under raise_ship's unchanged consent
 check. The tender's runtime keeps the request and answer records, and its desk is told of the start, as the office's
-is for the other kinds. The design forum is registered for reviews (raise_ship.REVIEW_KINDS), so the tender's desk may
-instead raise it on the operator's word (raise_desk); a shuttle is not, and always keeps the person's yes.
+is for the other kinds. The design forum is registered for reviews (raise_ship.REVIEW_KINDS), and a shuttle on this
+route is admitted beside it (raise_ship.TENDED_WORD_KINDS), so the tender's desk may instead raise either on the
+operator's word (raise_desk); the office's shuttle route always keeps the person's yes.
 
 The proposal binds, beside every file: the tender, the commissioner (the design forum's lead checks it and a
 shuttle's captain takes missions from it besides the operator's; a shuttle's is optional), and the name, file name and

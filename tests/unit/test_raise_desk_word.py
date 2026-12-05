@@ -1,4 +1,5 @@
-"""A review forum raised by its tender's desk on the operator's word, and every refusal around that route.
+"""A review forum, or a shuttle its tender's desk proposes, raised by that desk on the operator's word, and every
+refusal around that route.
 
 Every ship here is synthetic, as in test_raise_design: a tender under a temporary project's ships/, its one desk in a
 human session, invented pins, and no program started (the crew's start is a recorded fake). The desk's launch is this
@@ -11,14 +12,16 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 import pytest
 
-from quarterdeck import post, raise_desk, raise_notice, raise_ship, ship, trusted_files
+from quarterdeck import post, raise_design, raise_desk, raise_notice, raise_ship, ship, standing, trusted_files
 from quarterdeck.tmux import Pane
 
 from .test_raise_design import (as_desk, as_person, draft_of, parse, project, replay,  # noqa: F401  (fixture)
                                stage_origin)
+from .test_raise_shuttle_tender import parse as shuttle
 
 WORD = "--on-operator-word"
 
@@ -216,14 +219,15 @@ def test_review_kinds_are_registered_in_installed_code_alone():
     assert raise_ship.REVIEW_KINDS == frozenset({"design-forum"})
 
 
-@pytest.mark.parametrize("kind", ["forum", "default", "shuttle"])
+@pytest.mark.parametrize("kind", ["forum", "default"])
 def test_the_switch_is_refused_for_every_unregistered_kind(project, monkeypatch, kind):
     from quarterdeck import cli
     root, folder, calls = project
     as_desk(monkeypatch, folder)
     args = cli.build_parser().parse_args(["--ship", str(folder), "raise", kind, "quillmere", WORD])
-    with pytest.raises(ship.ShipError, match=f"{kind} keeps the yes from the person's own terminal"):
+    with pytest.raises(ship.ShipError, match=f"{kind} keeps the yes from the person's own terminal") as refused:
         raise_ship.run(args, interactive=False)
+    assert "(design-forum) and a shuttle its tender's desk proposes" in str(refused.value)
     assert calls == [] and not (root / "ships" / "quillmere").exists()
     assert not (folder / "runtime" / "raise").exists() and not (root / "office").exists()
 
@@ -258,6 +262,64 @@ def test_a_paid_pool_is_refused_before_any_decision(desk):
     with pytest.raises(ship.ShipError, match="paid by key"):
         raise_ship.run(parse(WORD, ship_folder=folder, mapping=("--pool", "claude=paid")), interactive=False)
     nothing_raised(root, folder, calls)
+
+
+# -- a shuttle its tender's desk proposes --------------------------------------------------------------------------
+
+
+def shuttle_word(folder: Path, *extra):
+    return raise_ship.run(shuttle(WORD, *extra, ship_folder=folder), interactive=False)
+
+
+def test_the_desk_raises_a_shuttle_it_proposes_on_the_operators_word(desk):
+    root, folder, calls, server = desk
+    request = shuttle(WORD, ship_folder=folder)
+    assert raise_design.routes_to_tender(request)
+    lines = shuttle_word(folder)
+    raised = ship.load(root / "ships" / "errand")
+    assert calls == [raised] and lines[-1] == "Fleet address: errand"
+    assert raised.tended_by == "lanternfold" and "claude pin claude-synthetic staged and verified" in lines
+    head = tomllib.loads(raised.file.read_text())["ship"]
+    assert (head["raising_desk"], head["commissioner"]) == ("bellwether@lanternfold", "orrery@lanternfold")
+    kept = folder / "runtime" / "raise" / "errand"
+    draft = raise_ship.proposal(shuttle(ship_folder=folder), ship.load(folder))
+    decision, = sorted(kept.glob("*.desk-*.json"))
+    assert decision.name == f"{draft.digest}.desk-00000001.json" and not list(kept.glob("*.answer-*.json"))
+    saved = json.loads(decision.read_text())
+    assert (saved["digest"], saved["by"], saved["decision"], saved["desk"]) == (draft.digest, "desk", "raise",
+                                                                                "bellwether@lanternfold")
+    assert saved["launch"] == {"pane": "%7", "pid": os.getpid(), "start": start_of(os.getpid())}
+    assert f"raised by {raise_desk.BY}: recorded the desk's decision {decision}" in lines
+    notice, = told(folder)
+    assert "raised by the desk bellwether@lanternfold on the operator's word" in notice.body
+    assert f"(decision record {decision})" in notice.body
+    assert server.asked and set(server.asked) == {"%7"}
+    again = shuttle_word(folder)  # the same command resumes the matching shuttle on that decision
+    assert "resuming without edits" in "\n".join(again) and len(calls) == 2
+    assert sorted(kept.glob("*.desk-*.json")) == [decision] and told(folder) == [notice]
+    assert f"raised by {raise_desk.BY}: reusing the desk's decision {decision}" in again
+
+
+@pytest.mark.parametrize("caller", ["office-desk", "person-shell"])
+def test_the_offices_shuttle_route_keeps_the_persons_yes(project, monkeypatch, caller):
+    root, folder, calls = project
+    owner = root / "office"
+    owner.mkdir()
+    text = (standing.project_dir() / "ships" / "office" / "ship.toml").read_text()
+    text = ship.edit(text, "pools.codex", "provider", "openai")
+    (owner / "ship.toml").write_text(ship.edit(text, "pools.codex", "home", "codex-home"))
+    mapping = ("--pool", "anthropic=claude", "--pool", "openai=codex")
+    if caller == "office-desk":
+        as_desk(monkeypatch, owner, "desk")
+        request = shuttle(WORD, commissioner=None, ship_folder=owner, mapping=mapping)
+    else:
+        as_person(monkeypatch)
+        request = shuttle(WORD, commissioner=None, mapping=mapping)
+    assert not raise_design.routes_to_tender(request)
+    with pytest.raises(ship.ShipError, match="the office's shuttle keeps the yes from the person's own terminal"):
+        raise_ship.run(request, interactive=False)
+    assert calls == [] and not (root / "ships" / "errand").exists()
+    assert not (owner / "runtime" / "raise").exists() and not (folder / "runtime" / "raise").exists()
 
 
 # -- live proof from the program (La'an 3, Pike 2) --------------------------------------------------------------
