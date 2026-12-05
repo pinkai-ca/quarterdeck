@@ -208,7 +208,7 @@ The modules that the framework table does not list, the module of each part amon
 | `retirement_proof.py` | read-only launch, trusted thread and native input evidence for individual retirement attempts |
 | `post_threads.py` | thread indexes, complete thread text, and bounded numbered output for `qd thread` |
 | `operational_notices.py` | status notices from ship-local tools, with bounded data, expiry and writer identity checks |
-| `presentation.py` | published operational text, independent service liveness, stale age and bounded fallback to current facts; never lifecycle, receipt or usage evidence |
+| `presentation.py` | published operational text and whole status, independent service liveness, stale age and bounded fallback to current facts; never lifecycle, receipt or usage evidence |
 | `procstat.py` | the states `/proc` gives a process that has exited, each read as ended |
 | `program_holds.py` | timed program holds, which keep a seat's automatic moves on its current program until a set time: their runtime records and their lines |
 | `program_rollout.py` | verified release selection, same-conversation moves and returns, canary continuation and review, participant and fresh-only readiness, promoted route approvals, closed-wave catch-up and reviewed recovery |
@@ -234,8 +234,8 @@ The modules that the framework table does not list, the module of each part amon
 | `server_recovery.py` | a ship brought back when its own tmux server has gone: only when the server is proved gone, at most twice in an hour, and through `qd up`'s own path |
 | `service.py` | the service: the ship's one long-running process, not a seat, which renders inboxes, delivers, writes attempts, answers requests, the quick ones in short bounded turns between its other duties, re-briefs seats, writes the heartbeat and alone writes the Ledger |
 | `service_inbox.py` | skips a completed inbox pass only while its file inputs and bounded received tail remain unchanged; recent timestamps and failed passes certify nothing |
-| `service_status.py` | cheap change hints for status publication; the ship file sets unchanged refresh, thirty seconds by default; never delivery evidence |
-| `service_timing.py` | one numeric summary per minute: pass count, duty totals/maxima and resting time |
+| `service_status.py` | cheap change hints and narrow wake and stall classification for status publication; the ship file sets unchanged refresh, thirty seconds by default; never delivery evidence |
+| `service_timing.py` | one numeric summary per minute: pass count, duty totals/maxima, status modes and resting time |
 | `service_wait.py` | directory arrival notifications during service rest and drill settlement, with bounded fallback checks |
 | `setup.py` | guided setup, which asks Git for a usable identity before it writes anything, with one replaceable boundary for every machine, account and live operation |
 | `setup_answers.py` | one answer resolver for setup's conversation, flags, file and summary edits |

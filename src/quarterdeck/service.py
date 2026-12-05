@@ -51,7 +51,7 @@ from .tmux import Tmux, TmuxError, ship_sessions
 
 TYPING_QUIET = 30  # seconds since a client's last key or mouse input before its session may be switched
 STATUS_INTERVAL = 0.7  # cheap change checks; deadlines start after the check/collection finishes
-FULL_STATUS_INTERVAL = 5.0  # a non-post change collects in full at most this often; post traffic refreshes post facts
+FULL_STATUS_INTERVAL = 5.0  # space out metadata-triggered readings; post traffic refreshes at once
 ACCOUNT_RETRY = 60.0  # unchanged transient source failures, never provider pacing
 RELAUNCH_RETRY = 30.0  # transient automatic lifecycle failures, per seat and decision
 SCRATCH_REPORT_INTERVAL = 60 * 60
@@ -186,10 +186,10 @@ class Service:
         self.status_checked: float | None = None
         self.status_inputs = None
         self.status_refresh = 0.0
-        self.status_full_after = 0.0  # a non-post change waits until then for its full collection
+        self.status_full_after = 0.0  # a non-post change waits until then for its reading
         self.status_kept = None  # the last full collection, which a post refresh reuses (watch.Collection)
-        self.status_request = ('full', frozenset())  # what publish_status is asked for: full, or post with door seats
-        self.status_done = None  # what publish_status did: 'full' or 'post'
+        self.status_request = ('full', frozenset())  # full or a partial refresh
+        self.status_done = None  # which mode actually published
         self.status_sample = None  # measurement for the current scheduled request
         from .structure_outcome import Passes
         self.structure_passes = Passes()
@@ -629,31 +629,30 @@ class Service:
             sessions = [session.title for session in self.ship.sessions.values()]
             demand = self.tmux.clients_attached(sessions) if hasattr(self.tmux, 'clients_attached') else None
             profile = getattr(self, 'status_profile', None)  # an asked profile collects whether or not anyone watches
-            line_only = False
+            from . import status_snapshot
+
             headless = demand is False and profile is None
-            if headless:
-                from . import status_snapshot
-                line_only = not status_snapshot.requested(self.ship)
-                if line_only and getattr(self.ship, 'tended_by', None) is None:
-                    return
-            whole_owed = not line_only and getattr(self, 'status_last_line_only', False)
+            whole_stale = getattr(self, 'status_whole_stale', False)
+            requested = status_snapshot.requested(self.ship) if headless or whole_stale else None
+            line_only = headless and not requested
+            if line_only and getattr(self.ship, 'tended_by', None) is None:
+                return
+            whole_owed = not line_only and (getattr(self, 'status_last_line_only', False)
+                                            or whole_stale and requested)
             # Headless readers use the periodic publication. A newly requested whole reading is due at once.
             if (headless and not whole_owed and not reversed_clock and self.status_inputs is not None
                     and now < getattr(self, 'status_refresh', 0.0)):
                 return
             files = service_status.inputs(self.ship)
-            # The post's traffic (store, attempts, journals, drops) refreshes only the post facts, over the last full
-            # collection; any other change collects in full, at most once every FULL_STATUS_INTERVAL; the periodic
-            # refresh collects in full. Beside the files: the service's own accounting state, held in memory and
-            # read with the service's state at every publish. It changes only on a transition, never on a pass, so
-            # a transition is published at once, by a post refresh, and the service's own churn forces nothing.
+            # Accounting transitions are post refreshes. Non-post changes keep their own guard;
+            # the periodic deadline is renewed only by a full collection.
             accounting = accounting_health.visible(self).shown()
             post_now, other_now = (service_status.split(self.ship, files) if isinstance(files, tuple)
                                    else ((), files))
             last = getattr(self, 'status_inputs', None)
             # (A post refresh with no kept collection collects in full: publish_status falls back.)
             periodic_due = now >= getattr(self, 'status_refresh', 0.0)
-            forced = whole_owed or reversed_clock or files is None or last is None or periodic_due
+            forced = profile is not None or whole_owed or reversed_clock or files is None or last is None or periodic_due
             other_due = last is not None and other_now != last[1] and now >= getattr(self, 'status_full_after', 0.0)
             post_changed = last is not None and (post_now != last[0] or accounting != last[2])
             if forced or other_due:
@@ -668,6 +667,14 @@ class Service:
                     (other_due, service_timing.StatusTrigger.METADATA),
                 ) if applies)
                 mode = service_timing.StatusMode.FULL
+                if not forced:
+                    try:
+                        alerts = service_status.alert_change(self.ship, last[1], other_now)
+                    except (OSError, TypeError, ValueError, AttributeError, ShipError):
+                        alerts = False
+                    if alerts and not (status_snapshot.requested(self.ship) if requested is None else requested):
+                        request = ('metadata', frozenset())
+                        mode = service_timing.StatusMode.METADATA
             elif post_changed:
                 request = ('post', service_status.door_seats(self.ship, last[0], post_now))
                 trigger = service_timing.StatusTrigger.POST
@@ -682,7 +689,8 @@ class Service:
                 (sample.metadata_sources, sample.metadata_unknown_families,
                  sample.metadata_trusted_other_kinds) = service_status.metadata_attribution(
                     self.ship, last[1], other_now)
-            with self.timings().measure('status' if request[0] == 'full' else 'status_post', status=sample):
+            duty = {'full': 'status', 'post': 'status_post', 'metadata': 'status_metadata'}[request[0]]
+            with self.timings().measure(duty, status=sample):
                 if profile is not None and request[0] == 'full':
                     from . import status_profile
                     published = status_profile.run(self, profile, self.publish_status)
@@ -691,16 +699,16 @@ class Service:
                 sample.failed = published is False
             if published is False:
                 return
-            # Remember the observation BEFORE collection: a change during it remains owed. No read or failed
-            # collection renews the rendering. A post refresh keeps the other inputs owed as they were.
+            # Remember the inputs observed before collection. A post refresh still owes all metadata changes.
+            done = self.status_done or request[0]
             finished = time.monotonic()
-            if (self.status_done or request[0]) == 'full':
+            if done == 'full':
                 self.status_last_line_only = line_only
-                self.status_inputs = (post_now, other_now, accounting)
                 self.status_refresh = finished + self.ship.status_refresh
+            if done in ('full', 'metadata'):
+                self.status_whole_stale = done == 'metadata'
                 self.status_full_after = finished + FULL_STATUS_INTERVAL
-            else:
-                self.status_inputs = (post_now, last[1], accounting)
+            self.status_inputs = (post_now, last[1] if done == 'post' else other_now, accounting)
         except Exception as error:
             self.log('error', step='publish_status', error=repr(error), trace=traceback.format_exc())
         finally:
@@ -710,8 +718,7 @@ class Service:
             self.next_status = time.monotonic() + STATUS_INTERVAL
 
     def publish_status(self) -> bool:
-        """Publish what status_request asks: a full collection, or a post refresh over the kept one, which falls back
-        to a full collection when it declines. status_done says which ran."""
+        """Publish a full or partial collection. A declined refresh falls back to a full read."""
         if getattr(self, 'journal_reader', None) is None:
             self.journal_reader = pending_delivery.JournalReader()
         mode, door_seats = getattr(self, 'status_request', ('full', frozenset()))
@@ -726,14 +733,23 @@ class Service:
         from .watch import held_readings
         # An unchanged native record is read once across collections, not again in each (watch.HeldReadings).
         with held_readings(self.status_readings), pending_delivery.journal_reading(self.journal_reader):
-            if mode == 'post' and kept is not None:
-                written, _ = presentation.publish_collected(self.ship, self.tmux, self.status_framework, self.store,
-                                                            self.attempts, kept=kept, door_seats=door_seats,
-                                                            observed=sample)
-                if written is not None:
-                    self.status_done = 'post'
+            if mode != 'full' and kept is not None:
+                options = dict(kept=kept, door_seats=door_seats, observed=sample)
+                if mode == 'metadata':
+                    options['metadata'] = True
+                try:
+                    written, refreshed = presentation.publish_collected(
+                        self.ship, self.tmux, self.status_framework, self.store, self.attempts, **options)
+                except Exception:
+                    if mode == 'post':
+                        raise
+                    written = None  # the ordinary collector may be able to publish
+                if written is True or mode == 'post' and written is False:
+                    if written:
+                        self.status_kept = refreshed
+                    self.status_done = mode
                     return written
-            if mode == 'post' and sample is not None:
+            if mode != 'full' and sample is not None:
                 sample.mode = (service_timing.StatusMode.NO_KEPT if kept is None else service_timing.StatusMode.DECLINED)
             keep = []
             written = presentation.publish(self.ship, self.tmux, self.status_framework, self.store, self.attempts,

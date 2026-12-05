@@ -330,20 +330,21 @@ def publish(ship, tmux, framework, store, attempts, keep: list | None = None, *,
 
 
 def publish_collected(ship, tmux, framework, store, attempts, *, kept=None, door_seats=frozenset(), line_only=False,
-                      observed=None):
+                      observed=None, metadata=False):
     """As publish. Without ``kept``, a full collection: returns (written, the collection a post refresh reuses).
-    With ``kept``, a post refresh over it (watch.refresh_post); (None, kept) when it declines and a full collection
-    is owed, which leaves the rendering as it was. An optional service timing sample receives the published line."""
+    A kept collection supports a post refresh or, with ``metadata``, a current operational alert reading.
+    Returns (None, kept) when a partial refresh declines. Only a whole reading publishes a whole snapshot."""
     written = False
     try:
-        written, collection = _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only, observed)
+        written, collection = _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only, observed,
+                                       metadata)
         return written, collection
     finally:
         if written is False:
             (ship.runtime / NAME).unlink(missing_ok=True)
 
 
-def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only, observed):
+def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only, observed, metadata):
     """Only the service writes this rendering, dating collection and publication separately."""
     from . import post, record_owner, ship as shipmod, status_snapshot, watch
     from .harness import reading_scope
@@ -351,20 +352,26 @@ def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only
     wall, monotonic = time.time_ns(), time.monotonic_ns()
     stamp = fingerprint(ship.file)
     whole_reading = None
-    if kept is None:
-        if not line_only:
+    if kept is None or metadata:
+        if metadata and not isinstance(kept, watch.Collection):
+            return None, kept
+        whole = not (line_only or metadata)
+        if whole:
             status_snapshot.invalidate(ship.runtime)
         current = shipmod.load(ship.folder)
-        observe_store = None if line_only else ((current.runtime / 'post' / 'store').absolute(),
-                                                lambda: status_snapshot.post_generation(current.runtime))
+        observe_store = (((current.runtime / 'post' / 'store').absolute(),
+                         lambda: status_snapshot.post_generation(current.runtime)) if whole else None)
         keep = []
         with (post.reading_pass(store=store, attempts=attempts, observe_store=observe_store),
               reading_scope.reading_pass(), record_owner.reader_pass()):
-            facts = watch.facts(current, tmux, store=store, attempts=attempts, keep=keep)
-            if not line_only and isinstance(facts, watch.Facts):
+            options = {'alerts_only': True} if metadata else {}
+            facts = watch.facts(current, tmux, store=store, attempts=attempts, keep=keep, **options)
+            if whole and isinstance(facts, watch.Facts):
                 whole_reading = watch.status_reading(current, tmux, store=store, collected=facts)
                 post_observation = post.store_observation(current.runtime)
-        collection = keep[0] if keep else None  # none kept: the next post change collects in full
+        collection = keep[0] if keep else None
+        if metadata and collection is None:
+            return None, kept
     else:
         collection = kept
         facts = watch.refresh_post(kept, store=store, attempts=attempts, door_seats=door_seats)
@@ -388,6 +395,8 @@ def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only
     if len(text.encode('utf-8')) > MAX_BYTES and 'alerts' in data:
         del data['alerts']  # the bounded headline remains usable on unusually crowded ships
         text = json.dumps(data, allow_nan=False) + '\n'
+    if metadata:
+        status_snapshot.invalidate(ship.runtime)
     path = ship.runtime / NAME
     temporary = path.with_suffix('.tmp')
     temporary.write_text(text)

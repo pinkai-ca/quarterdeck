@@ -5,7 +5,9 @@ covers native screens, expiring grants, disk space and changes outside these hin
 No Facts, record state or screen is reused by this scheduler.
 """
 
-from . import trusted_files
+import stat
+
+from . import stalled_turn, trusted_files
 from .harness.scratch import BINDINGS as SCRATCH_BINDINGS
 from .move_hold import WALL_MOVE
 from .service_timing import StatusMetadataFamily, StatusMetadataSource, StatusTrustedInputKind
@@ -65,7 +67,7 @@ TRUSTED_OTHER_KINDS = {
     'request-notices.json': StatusTrustedInputKind.REQUEST_NOTICES,
     'route-resume-held': StatusTrustedInputKind.ROUTE_RESUME_HOLD,
     SCRATCH_BINDINGS: StatusTrustedInputKind.SCRATCH_BINDINGS,
-    'stalled-turn.json': StatusTrustedInputKind.STALLED_TURN,
+    stalled_turn.FACT: StatusTrustedInputKind.STALLED_TURN,
     'temporary.json': StatusTrustedInputKind.TEMPORARY_SEAT,
     'thread-reads.json': StatusTrustedInputKind.THREAD_READS,
     'thread-reads-refused.txt': StatusTrustedInputKind.THREAD_READ_REFUSAL,
@@ -122,10 +124,42 @@ def inputs(ship):
 
 def split(ship, files):
     """The inputs the post's traffic changes (everything under runtime/post), and the rest. A change to the post's
-    alone needs only a post refresh; any other needs a full collection."""
+    alone needs only a post refresh. Other changes must be classified separately."""
     post = str(ship.runtime / 'post')
     ours = tuple(item for item in files if item[0] == post or item[0].startswith(post + '/'))
     return ours, tuple(item for item in files if not (item[0] == post or item[0].startswith(post + '/')))
+
+
+# Exact files with operational consumers in Watch's human wake and stalled-turn steps.
+ALERT_FILES = frozenset({trusted_files.HUMAN_WAKE, trusted_files.HUMAN_WAKE_STATUS, stalled_turn.FACT})
+
+
+def alert_change(ship, before, after):
+    """Whether all changed non-post inputs are regular-file observations of human wake or stalled turns."""
+    if not isinstance(before, tuple) or not isinstance(after, tuple):
+        return False
+    old, new = dict(before), dict(after)
+    if len(old) != len(before) or len(new) != len(after):
+        return False
+    prefix = str(ship.runtime / trusted_files.TRUSTED) + '/'
+    changed = False
+    for path in old.keys() | new.keys():
+        prior, current = old.get(path), new.get(path)
+        if prior == current and (path in old) == (path in new):
+            continue
+        if not path.startswith(prefix):
+            return False
+        seat, _, file = path[len(prefix):].partition('/')
+        spec = ship.seats.get(seat)
+        if file not in ALERT_FILES or spec is None or not ship.session_of(spec).human:
+            return False
+        # Admission for add, replacement and removal comes from the regular-file stamps.
+        if ((prior is None and current is None)
+                or any(not isinstance(stamp, tuple) or len(stamp) != 6 or not stat.S_ISREG(stamp[2])
+                       for stamp in (prior, current) if stamp is not None)):
+            return False
+        changed = True
+    return changed
 
 
 def _metadata_source(ship, path):

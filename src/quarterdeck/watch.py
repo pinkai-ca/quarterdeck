@@ -1121,11 +1121,11 @@ def _post_listing(ship, store):
 @reading_scope.reading_pass()
 def facts(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[tuple[str, str]] | None = None,
           *, store=None, attempts=None, request_rows: list[dict] | None = None, check_reading=None,
-          post_held=None, keep: list | None = None) -> Facts:
+          post_held=None, keep: list | None = None, alerts_only=False) -> Facts:
     """Everything the status line says; cheap enough for tmux to ask every few seconds. ``keep``, a list, receives
     the collection a post refresh reuses (refresh_post)."""
     facts, collection = collect(ship, tmux, walls, login, store=store, attempts=attempts, request_rows=request_rows,
-                                check_reading=check_reading, post_held=post_held)
+                                check_reading=check_reading, post_held=post_held, alerts_only=alerts_only)
     if keep is not None:
         keep.append(collection)
     return facts
@@ -1453,8 +1453,12 @@ def _pane_exits(reading: Collection, panes: dict[str, Pane | None]) -> dict[str,
 @reading_scope.reading_pass()
 def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[tuple[str, str]] | None = None,
             *, store=None, attempts=None, request_rows: list[dict] | None = None, check_reading=None,
-            post_held=None) -> tuple[Facts, Collection]:
-    """A full collection: the facts, and what a post refresh reuses until the next full collection."""
+            post_held=None, alerts_only=False) -> tuple[Facts, Collection]:
+    """Read operational alerts and retain the view used by a post refresh.
+
+    The line alone has no use for the allowance and usage rows in a whole reading.
+    Its independent alert readers still run, including those without a metadata stamp.
+    """
     store, attempts, post_held, records, latest = _post_reading(ship, store, attempts, post_held)
     selected = seats(ship, tmux, False)
     # Seats whose launch record reads: a refused record holds its seat alone, said by that seat's own line.
@@ -1534,8 +1538,8 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         usage_errors=quota.pacing_alerts(ship, now),
         release_failures=release_failures,
         release_notices=release_notices,
-        walls=walls if walls is not None else ledger_walls(ship),
-        usage=headline_readings(ship),
+        **({} if alerts_only else dict(walls=walls if walls is not None else ledger_walls(ship),
+                                       usage=headline_readings(ship))),
         disks=disks([ship.runtime, ship.workspace, Path(tempfile.gettempdir())]),
         login=login if login is not None else credential.login_needed(ship),
     )

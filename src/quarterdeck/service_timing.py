@@ -9,7 +9,7 @@ import json
 import time
 
 INTERVAL = 60.0
-FIXED_NAMES = frozenset(('pass', 'sleep', 'status', 'status_post', 'status_checks',
+FIXED_NAMES = frozenset(('pass', 'sleep', 'status', 'status_post', 'status_metadata', 'status_checks',
                          'drain_drops', 'drain_accounting', 'drain_requests'))
 
 
@@ -27,6 +27,7 @@ class StatusTrigger(Enum):
 class StatusMode(Enum):
     FULL = 'full'
     POST = 'post'
+    METADATA = 'metadata'
     NO_KEPT = 'fallback_no_kept'
     DECLINED = 'fallback_declined'
 
