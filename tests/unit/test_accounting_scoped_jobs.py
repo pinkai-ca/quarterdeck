@@ -146,7 +146,7 @@ def test_continuously_young_record_stays_dirty_without_invalidating_other_seats(
 
 @pytest.mark.parametrize('phase', ['before-start', 'during-job'])
 @pytest.mark.parametrize('global_change', [False, True])
-def test_concurrent_outside_or_global_change_forces_a_full_followup(world, phase, global_change):
+def test_a_raced_start_or_global_change_forces_full_work(world, phase, global_change):
     e = world
     change(e.paths['ordinary-alpha'])
     assert e.gate.allowed(e.service) and e.gate.scope == {'ordinary-alpha'}
@@ -160,7 +160,47 @@ def test_concurrent_outside_or_global_change_forces_a_full_followup(world, phase
         assert e.begin({'ordinary-alpha'}) is False
     else:
         e.finish({'ordinary-alpha'})
+    assert e.gate.allowed(e.service)
+    assert e.gate.scope == ({'ordinary-beta'} if phase == 'during-job' and not global_change else None)
+
+
+@pytest.mark.parametrize('ownership', ['unknown', 'shared', 'retired'])
+def test_unproved_concurrent_record_ownership_forces_a_full_followup(world, ownership):
+    e = world
+    record = e.runtime / 'ordinary-outside-record'
+    record.write_text('Ordinary native input.\n')
+    e.gate.records.add(str(record))
+    if ownership == 'shared':
+        for item in e.inventory:
+            item['sources'].append((str(record), 'fake', None, False))
+    elif ownership == 'retired':
+        e.db.execute('INSERT INTO turns VALUES (?,?)', (str(record), 'ordinary-retired'))
+        e.db.commit()
+    assert e.begin()
+    e.finish()
+    change(e.paths['ordinary-alpha'])
+    assert e.gate.allowed(e.service) and e.gate.scope == {'ordinary-alpha'}
+    assert e.begin(e.gate.scope)
+    change(record)
+    e.finish({'ordinary-alpha'})
+    assert e.gate.partitions.baseline is None
     assert e.gate.allowed(e.service) and e.gate.scope is None
+
+
+def test_young_outside_wal_retries_its_seat_without_discarding_other_marks(world):
+    e = world
+    alpha, beta = 'ordinary-alpha', 'ordinary-beta'
+    wal = Path(str(e.paths[beta]) + '-wal')
+    change(e.paths[alpha])
+    assert e.gate.allowed(e.service) and e.gate.scope == {alpha}
+    assert e.begin({alpha})
+    wal.write_text('Ordinary WAL append.\n')
+    os.utime(wal, ns=(e.clock.wall, e.clock.wall))
+    e.finish({alpha})
+    p = e.gate.partitions
+    assert p.baseline is not None and p.dirty == {str(wal)}
+    assert p.marks[str(e.paths[alpha])] == dict(p.baseline.inputs[0])[str(e.paths[alpha])]
+    assert e.gate.allowed(e.service) and e.gate.scope == {beta}
 
 
 def test_an_ambiguous_or_retired_owner_never_selects_one_seat(world):

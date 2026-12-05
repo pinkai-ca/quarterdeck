@@ -406,6 +406,10 @@ class Partitions:
                           or current[path] != self.marks[path] or path in reading.young)
         return current
 
+    def dirty_owner(self, path):
+        owners = self.owners.get(path, frozenset())
+        return next(iter(owners)) if len(owners) == 1 and owners <= self.seats else None
+
     def choose(self, reading, now, *, catching_up=False):
         """None means full, an empty set waits, otherwise these seats are dirty."""
         if self.baseline is None or catching_up or now >= self.due:
@@ -415,10 +419,10 @@ class Partitions:
         self.refresh_dirty(reading)
         selected = set()
         for path in self.dirty:
-            owners = self.owners.get(path, ())
-            if len(owners) != 1 or not set(owners) <= self.seats:
+            owner = self.dirty_owner(path)
+            if owner is None:
                 return None  # ambiguous, retired or unknown ownership is a full-job barrier
-            selected.update(owners)
+            selected.add(owner)
         if not self.dirty_seats <= self.seats:
             return None
         selected |= self.dirty_seats
@@ -432,26 +436,23 @@ class Partitions:
         self.post_due = self.post_seen is None or post_of(reading) != self.post_seen
         return selected
 
-    def outside_equal(self, before, after, scope):
-        old, new = records(before), records(after)
-        for path in old.keys() | new.keys():
-            if self.owners.get(path, frozenset()).intersection(scope):
-                continue
-            if (path not in old or path not in new or old[path] != new[path]
-                    or path in before.young or path in after.young):
-                return False
-        return True
-
     def finish(self, before, after, own, now, backstop, *, scope, full, committed, retry, scopes=None, runtime=None):
         if (not committed or retry or not global_equal(before, after, own, set_aside=self.set_aside(before, after))
-                or scope is None and not full
-                or scope is not None and not self.outside_equal(before, after, scope)):
+                or scope is None and not full):
             self.reject()
             return
         old, current = records(before), records(after)
+        young = set(before.young) | set(after.young)
+        stale = {path for path in old.keys() | current.keys()
+                 if path not in old or path not in current or old[path] != current[path] or path in young}
         if scope is not None:
             scope = set(scope) & self.read  # a scoped seat whose read failed is outside the job: nothing of it is marked
-        if scope is None:
+            # Another seat's record or WAL can move while the plan is applied. Keep the committed partitions only
+            # when every stale path has a proven owner to replay whole, including that seat's cross-record attribution.
+            if any(self.dirty_owner(path) is None for path in stale):
+                self.reject()
+                return
+        else:
             # A full job's child built its post afresh: every seat it read is certified at it, and no earlier post
             # listing is its to compare.
             self.certified, self.post_names = {}, None
@@ -465,13 +466,14 @@ class Partitions:
             self.marks.clear()
             self.dirty = set(current)
             self.due = now + backstop
+        else:
+            self.dirty.update(stale)
         for path, stamp in current.items():
-            if scope is not None and not self.owners.get(path, frozenset()).intersection(scope):
-                continue
-            if (path in old and old[path] == stamp
-                    and path not in before.young and path not in after.young):
+            if scope is not None:
+                owners = self.owners.get(path)
+                if not owners or not owners <= scope:
+                    continue
+            if path not in stale:
                 self.marks[path] = stamp
                 self.dirty.discard(path)
-            else:
-                self.dirty.add(path)
         self.baseline = after
