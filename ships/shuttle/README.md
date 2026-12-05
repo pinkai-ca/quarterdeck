@@ -75,6 +75,12 @@ signs without trying the undo. Leave or remove the timer only as the operator
 then directs. No timer, service command, root operation or undo is performed by
 copying, installing or loading this template.
 
+A crew ship's desk can also propose a shuttle that the ship will tend, with
+`qd raise shuttle NAME --tended-by TENDER` and the tender's own `--ship`; the
+person answers at their own terminal. Its pools and program pins come from the
+tender, and `--commissioner SEAT@TENDER` optionally names a seat whose missions
+the captain takes besides the operator's. `docs/SHIPS.md` describes that raise.
+
 Default selection and `qd sync --all` recognize `ships/shuttle` as a tracked
 template alongside the other five. A copied shuttle under another folder name
 is an ordinary ship; its declared name does not exclude it from discovery.

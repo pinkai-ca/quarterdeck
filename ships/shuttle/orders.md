@@ -1,6 +1,6 @@
 # Ship's orders: shuttle
 
-- The captain receives the operator's mission and gives the engineer one order to build it. The engineer does the work; there is no separate builder or desk. Nobody raises another ship.
+- The captain receives the operator's mission, or one from the commissioner that `ship.toml` names where it names one, and gives the engineer one order to build it. The engineer does the work; there is no separate builder or desk. Nobody raises another ship.
 - Every mission names its scope and what done looks like. A repository mission also names the repository, its test command (or its documented one) and, optionally, a destination branch. Missing authority is a question for the operator, never permission to guess.
 - Work is reviewed by the captain and signed by the first officer before the captain reports it done. A signature is an ordinary report naming the exact result and evidence reviewed. It does not imply a cryptographic Git signature. The first officer uses another provider from the engineer where one is available; otherwise the captain states that limitation.
 - An order stays open until its addressee reports. Keep each mission's engineering order, review, signature and final report in its thread with `--re`. An ack claims and never closes. What must survive a fresh start goes in a post.

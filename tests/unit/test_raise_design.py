@@ -344,7 +344,7 @@ def test_a_local_endpoint_pool_is_eligible_and_a_remote_keyed_one_is_not(project
 def test_commissioner_is_refused_on_every_other_kind(project, monkeypatch):
     root, folder, _ = project
     request = cli.build_parser().parse_args(["raise", "default", "crew", "--untended", "--commissioner", "a@b"])
-    with pytest.raises(ship.ShipError, match="--commissioner is for design-forum alone"):
+    with pytest.raises(ship.ShipError, match="--commissioner is for design-forum and a shuttle its tender.s desk proposes alone"):
         raise_ship.proposal(request, ship.load(folder))
 
 

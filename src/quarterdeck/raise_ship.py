@@ -246,9 +246,12 @@ def arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pool", action="append", default=[], metavar="TEMPLATE_POOL=OFFICE_POOL",
                         help="use a pool declared in the office; unchanged names are reused")
     parser.add_argument("--model", action="append", default=[], metavar="SEAT=MODEL")
+    parser.add_argument("--effort", action="append", default=[], metavar="SEAT=EFFORT",
+                        help="the effort a template seat starts at, bound by the proposal like --model")
     parser.add_argument("--workspace", help="existing project folder for this crew")
     parser.add_argument("--commissioner", metavar="SEAT@SHIP",
-                        help=f"{DESIGN} only: the one seat of the tender whose orders the forum takes")
+                        help=f"{DESIGN}, and a shuttle its tender's desk proposes: the seat of the tender whose orders "
+                             "it takes (the forum's only one; the shuttle's besides the operator, and optional)")
     tending = parser.add_mutually_exclusive_group()
     tending.add_argument("--tended-by", metavar="NAME", help="canonical fleet address of the ship that tends this one")
     tending.add_argument("--untended", action="store_true", help="raise this ship without a tender")
@@ -276,21 +279,24 @@ class Proposal:
     folder: Path
     files: dict[str, str]
     tended_by: str | None
-    commissioner: str | None = None  # the design kind's alone, as are the pins and the programs
+    commissioner: str | None = None  # a tender-owned raise's alone (raise_design), as are the pins and the programs
     pins: tuple[tuple[str, str, str], ...] = ()
     programs: frozenset[str] = frozenset()
+    tender_owned: bool = False  # a shuttle its tender's desk proposes; the design kind is tender-owned by its kind
 
     @property
     def digest(self) -> str:
         value = [self.kind, self.name, str(self.folder), self.files]
-        if self.kind == DESIGN:  # every other kind's digest is unchanged
+        if self.kind == DESIGN:  # the design kind's digest, and every office raise's, is unchanged
             value += [self.tended_by, self.commissioner, [list(pin) for pin in self.pins]]
+        elif self.tender_owned:  # never equal to the office's proposal of the same files
+            value += ["tender-owned", self.tended_by, self.commissioner, [list(pin) for pin in self.pins]]
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
     @property
     def summary(self) -> str:
         design = (raise_design.summary_lines(self.tended_by, self.commissioner, self.pins, set(self.programs))
-                  if self.kind == DESIGN else "")
+                  if self.kind == DESIGN or self.tender_owned else "")
         return (f"Raise {self.kind} ship {self.name} at {self.folder}\n"
                 f"Fleet address: {self.name}\nFiles: {', '.join(sorted(self.files))}\n" + design +
                 "The crew's opening briefs may spend subscription turns.\n"
@@ -332,17 +338,19 @@ def _eligible_tender(folder: Path, project: Path, candidate: Path) -> bool:
 def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
     """Read and validate a complete template and pool references, without writes.
 
-    For the design kind, ``office`` is the tender that owns the proposal (raise_design.owner_for)."""
+    For a tender-owned raise (raise_design.owned), ``office`` is the tender that owns the proposal
+    (raise_design.owner_for)."""
     design = args.kind == DESIGN
+    owned = raise_design.owned(args.kind, office)
     if ((args.kind not in KINDS and not design) or not ships.valid_name(args.name)
             or "@" in args.name or args.name in ships.TEMPLATES):
         raise ShipError(f"choose default, forum, shuttle or {DESIGN} and a new non-template ship folder name")
-    if not design and getattr(args, "commissioner", None):
-        raise ShipError(f"--commissioner is for {DESIGN} alone")
-    folder = (office.folder.parent if design else office.folder.parent / "ships") / args.name
+    if not owned and getattr(args, "commissioner", None):
+        raise ShipError(f"--commissioner is for {DESIGN} and a shuttle its tender's desk proposes alone")
+    folder = (office.folder.parent if owned else office.folder.parent / "ships") / args.name
     if folder.parent.is_symlink() or folder.is_symlink():
         raise ShipError("raised ships need real project folders, not links")
-    tender = args.tended_by if design else choose_tender(args, folder)
+    tender = args.tended_by if owned else choose_tender(args, folder)
     source = standing.project_dir() / "ships" / args.kind
     names = ["ship.toml", "orders.md"]
     names += [name for name in ("README.md", "mission-record.md", "work/README.md") if (source / name).is_file()]
@@ -356,10 +364,13 @@ def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
     data = tomllib.loads(text)
     selected = assignments(args.pool, "pool")
     models = assignments(args.model, "model")
+    efforts = assignments(getattr(args, "effort", []), "effort")
     if set(selected) - set(data.get("pools", {})):
         raise ShipError("--pool names a pool absent from the selected template")
     if set(models) - set(data.get("seats", {})):
         raise ShipError("--model names a seat absent from the selected template")
+    if set(efforts) - set(data.get("seats", {})):
+        raise ShipError("--effort names a seat absent from the selected template")
     # Remove the examples' payment tables. Credentials themselves are never read.
     kept, table = [], ""
     for line in text.splitlines():
@@ -388,15 +399,18 @@ def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
     text = ships.edit(text, "ship", "operator", office.operator)
     if tender is not None:
         text = ships.edit(text, "ship", "tended_by", tender)
-    if not design:  # the design forum keeps its own packet workspace
-        workspace = Path(args.workspace).expanduser().resolve() if args.workspace else office.folder.parent
+    if not design:  # the design forum keeps its own packet workspace; any other ship's is the project by default
+        project = office.folder.parent.parent if owned else office.folder.parent
+        workspace = Path(args.workspace).expanduser().resolve() if args.workspace else project
         if not workspace.is_dir():
             raise ShipError("--workspace must name an existing folder")
         text = ships.edit(text, "ship", "workspace", str(workspace))
     for seat, model in models.items():
         text = ships.edit(text, f"seats.{seat}", "model", model)
+    for seat, effort in efforts.items():
+        text = ships.edit(text, f"seats.{seat}", "effort", effort)
     named, pins = None, ()
-    if design:
+    if owned:
         text, named, pins = raise_design.declare(text, args, office, data)
     current = ships._from_text(text, folder)
     ships._validate(current)
@@ -406,12 +420,12 @@ def proposal(args: argparse.Namespace, office: ships.Ship) -> Proposal:
            for spec in current.seats.values()):
         raise ShipError("the template needs an available model; pass --model SEAT=MODEL before approval")
     files["ship.toml"] = text
-    if not design:
+    if not owned:
         files[".gitignore"] = "runtime/\n"
         return Proposal(args.kind, args.name, folder, files, tender)
-    files[".gitignore"] = raise_design.GITIGNORE
+    files[".gitignore"] = raise_design.GITIGNORE if design else "runtime/\n"
     programs = frozenset(spec.harness for spec in current.seats.values())
-    return Proposal(args.kind, args.name, folder, files, tender, named, pins, programs)
+    return Proposal(args.kind, args.name, folder, files, tender, named, pins, programs, tender_owned=not design)
 
 
 def office_for(args: argparse.Namespace, operations: setup.Operations) -> tuple[ships.Ship, bool]:
@@ -451,11 +465,12 @@ def write_once(path: Path, value: dict) -> None:
 
 def approval_command(args: argparse.Namespace, office: ships.Ship, draft: Proposal) -> str:
     command = ["qd", "--ship", str(office.folder), "raise", args.kind, args.name]
-    if draft.kind == DESIGN:
+    if draft.kind == DESIGN or draft.tender_owned:
         command[0] = raise_design.installed_qd(office)
-        command += ["--commissioner", draft.commissioner]
-    for flag in ("pool", "model"):
-        for entry in getattr(args, flag):
+        if draft.commissioner:
+            command += ["--commissioner", draft.commissioner]
+    for flag in ("pool", "model", "effort"):
+        for entry in getattr(args, flag, []):
             command += [f"--{flag}", entry]
     if args.workspace:
         command += ["--workspace", str(Path(args.workspace).expanduser().resolve())]
@@ -478,11 +493,12 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
     operations = operations or setup.Operations()
     setup.refuse_expired_project(operations.project_folder())
     read, write = read or input, write or print
-    design = args.kind == DESIGN
     word = bool(getattr(args, "on_operator_word", False))
     if word:
         raise_desk.refuse_switch(args, REVIEW_KINDS & {DESIGN})  # only a tender-owned kind can be one
-    office, person = raise_design.owner_for(args, operations) if design else office_for(args, operations)
+    routed = raise_design.routes_to_tender(args)
+    office, person = raise_design.owner_for(args, operations) if routed else office_for(args, operations)
+    owned = raise_design.owned(args.kind, office)  # the owner's own kind confirms the route it was found by
     if not person and args.accept is not None:
         raise ShipError("the desk cannot answer for the person; use the person's own shell")
     if word and person:
@@ -511,8 +527,8 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
             if saved.get("format") != 1 or saved.get("digest") != draft.digest or saved.get("answer") not in ("yes", "no"):
                 raise ShipError("unreadable office raise answer; retain it and ask the person to inspect it")
             approved = saved["answer"] == "yes"
-        # The design route reuses its first yes, and the notice told on it, when the printed yes runs again.
-        reused = design and approved and args.accept == "yes"
+        # A tender-owned route reuses its first yes, and the notice told on it, when the printed yes runs again.
+        reused = owned and approved and args.accept == "yes"
         if person and not reused and (args.accept is not None or not approved):
             response = args.accept
             if response is None and (sys.stdin.isatty() if interactive is None else interactive):
@@ -523,7 +539,7 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
             if response is not None:
                 saved = {"format": 1, "digest": draft.digest, "answer": response, "by": "person"}
                 if response == "yes":
-                    approval = person_approval(office.folder.parent.parent if design else office.folder.parent)
+                    approval = person_approval(office.folder.parent.parent if owned else office.folder.parent)
                     notes = approval.pop("notes")
                     saved.update(approval)  # every yes is seen: its terminal, its process and their ancestry
                 answer = records / f"{draft.digest}.answer-{len(answers) + 1:08d}.json"
@@ -559,7 +575,7 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
                                 "commit only its declaration and template files before rerunning raise") from None
             current = ships.load(folder)
             lines.append(f"{draft.name} created at {folder} · committed {commit} · runtime ignored")
-        if design:  # each bound pin staged and verified before anything starts
+        if owned:  # each bound pin staged and verified before anything starts
             lines += raise_design.stage(office, current, draft.pins)
         if word:  # the desk's authority, read once more before any seat starts
             raise_desk.recheck(office, desk, office.folder.parent.parent, proof)
