@@ -7,8 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import provenance
-from quarterdeck import credential, jail_end, relaunch_intent, seat as seatmod, shutdown, trusted_files, watch, write_bound
+from quarterdeck import cli, fresh_handoff, provenance
+from quarterdeck import credential, jail_end, relaunch_intent, seat as seatmod, service, shutdown, trusted_files, watch, write_bound
+from quarterdeck.harness.synthetic_record import PiShape
 from quarterdeck.service import Service
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship, ShipError
 
@@ -18,9 +19,9 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    def make(*, choices=False, role='worker'):
+    def make(*, choices=False, role='worker', fresh=None):
         pools = ('primary', 'secondary') if choices else ('primary',)
-        spec = SeatSpec('builder', 'crew', role, 'fake', pools,
+        spec = SeatSpec('builder', 'crew', role, 'fake', pools, fresh=fresh,
                         pool_choices={pool: {} for pool in pools} if choices else {})
         ship = Ship(tmp_path/'ship', 'synthetic', 'operator', tmp_path,
                     {pool: Pool(pool, 'synthetic') for pool in pools},
@@ -100,6 +101,43 @@ def record_starts(w, monkeypatch, *, previous=None):
     monkeypatch.setattr(seatmod.Seat, '_open_window', open_window)
     monkeypatch.setattr(seatmod.Seat, '_survives', lambda *_: None)
     monkeypatch.setattr(seatmod, 'process_start', lambda _pid: 'new-start')
+
+
+def test_restart_after_an_order_fresh_start_waits_for_its_own_record(world, monkeypatch, capsys):
+    w = world(role='reviewer', fresh='after-order')
+    seat = w.seat
+    try:
+        old = PiShape(seat.home, seat.ship.workspace, 'synthetic-review', 'synthetic-model')
+        order = w.service.store.new('order', 'operator', seat.name, 'Review the synthetic proposal.')
+        old.begin(order.body, 'synthetic-model', 'high')
+        w.service.store.new('report', seat.name, 'operator', 'Review finished.', re=order.id)
+        old.end('Done.')
+        assert seat.record() == old.path
+        assert seat.harness.session_id(old.path) == 'synthetic-review'
+        original = old.path.read_bytes()
+
+        w.alive = False
+        record_starts(w, monkeypatch)  # the simulated window writes no conversation record
+        monkeypatch.setattr(service, 'seats', lambda *_: [seat])
+        w.service.fresh_after_order()
+        [(argv, _)] = w.starts
+        fresh = seat.launched()
+        assert fresh != w.old and fresh.resume is None and '--resume' not in argv
+        assert str(old.path) in fresh.records_before
+        assert not (seat.trusted / trusted_files.RECORD).exists()
+        assert seat.record() is None
+
+        monkeypatch.setattr(cli, 'load_ship', lambda _: seat.ship)
+        monkeypatch.setattr(cli, 'seat_of', lambda *_: seat)
+        seat.tmux.capture = lambda *_, **__: '────────\n────────\nfake pi · model synthetic · effort high · idle'
+        assert cli.main(['--ship', str(seat.ship.folder), 'restart', seat.name]) == 0
+        assert 'handoff order' in capsys.readouterr().out
+        hold = fresh_handoff.active(seat.ship.runtime, seat.name)
+        assert hold['phase'] == 'waiting' and hold['restart'] and hold['record'] is None
+        assert seat.launched() == fresh and seat.is_up and len(w.starts) == 1
+        assert old.path.read_bytes() == original
+    finally:
+        w.service.ledger.close()
 
 
 @pytest.mark.parametrize(('kind', 'choices', 'resume', 'outcome'), [

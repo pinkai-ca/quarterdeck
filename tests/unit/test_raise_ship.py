@@ -54,6 +54,14 @@ def args(kind="shuttle", name="mission", *extra, tending=("--untended",)):
     return cli.build_parser().parse_args(["raise", kind, name, *mapping, *tending, *extra])
 
 
+@pytest.mark.parametrize("kind", ["forum", "design-forum"])
+def test_shipped_forum_reviewers_and_lead_start_fresh_after_an_order(kind):
+    template = ship.load(standing.project_dir() / "ships" / kind)
+    reviewers = template.groups["reviewers"]
+    for name in (reviewers.lead, *reviewers.members):
+        assert template.seat(name).fresh == "after-order", (kind, name)
+
+
 @pytest.mark.parametrize("kind", raise_ship.KINDS)
 def test_every_complete_template_proposal_is_read_only_and_loadable(project, kind):
     root, office, calls = project

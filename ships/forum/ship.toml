@@ -36,6 +36,7 @@ harness = "claude"
 pool = "claude"
 model = "claude-opus-5-5"
 effort = "high"
+fresh = "after-order"
 
 [seats.reviewer-1]
 session = "forum"
@@ -44,6 +45,7 @@ harness = "claude"
 pool = "claude"
 model = "claude-opus-5-5"
 effort = "high"
+fresh = "after-order"
 
 [seats.reviewer-2]
 session = "forum"
@@ -52,6 +54,7 @@ harness = "codex"
 pool = "codex"
 model = "gpt-6-astra"
 effort = "high"
+fresh = "after-order"
 
 [seats.reviewer-3]
 session = "forum"
@@ -60,6 +63,7 @@ harness = "grok"
 pool = "grok"
 model = "grok-4.7"
 effort = "high"
+fresh = "after-order"
 
 [seats.reviewer-4]
 session = "forum"
@@ -67,3 +71,4 @@ role = "reviewer"
 harness = "pi"
 pool = "local"
 model = "local-model" # replace with the model actually served
+fresh = "after-order"

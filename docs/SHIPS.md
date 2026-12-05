@@ -28,6 +28,8 @@ The name `office` reaches the project's office from any folder, as long as the `
 - [`ships/forum/`](../ships/forum/README.md), a lead and four reviewers: give every reviewer the same order, and get one combined report from the lead. The forum's README has the steps and the limits.
 - [`ships/shuttle/`](../ships/shuttle/README.md), a mission crew of three, with no desk: a captain who receives the task, an engineer who builds it, and a first officer who checks the reviewed result and signs it. The shuttle's README has the steps and the limits.
 
+In the shipped `forum` and `design-forum` templates, the lead and each reviewer start a fresh conversation after closing their last open order.
+
 ## Start with your office
 
 From the folder you cloned, make your office and open it:
