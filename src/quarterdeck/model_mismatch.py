@@ -86,13 +86,16 @@ def _identity(harness, value, *, version, screen_effort=None):
 
 
 def compare(harness, declared, running, *, version=None, source=None, screen_effort=None) -> Reading:
-    """Compare explicit catalogue names or the adapter's own identities."""
+    """Compare observed names, allowing a measured screen family where the footer leaves the tier out."""
     expected = _identity(harness, declared, version=version)
     actual = _identity(harness, running, version=version,
                        screen_effort=screen_effort if source == 'screen' else None)
     if expected is None or actual is None:
         return Reading('unknown', reason='model identity is not proved by the adapter')
-    return Reading('match' if expected == actual else 'mismatch', expected, actual, source, version=version)
+    compatible = (source == 'screen' and screen_effort is None
+                  and operational_models.tierless_label(getattr(harness, 'name', None), running,
+                                                      version=version) == expected)
+    return Reading('match' if expected == actual or compatible else 'mismatch', expected, actual, source, version=version)
 
 
 def observe(seat, *, records=None) -> Reading:
@@ -112,8 +115,9 @@ def observe(seat, *, records=None) -> Reading:
         source, screen_effort = 'record', None
         if model is None:
             screen = Door(seat).screen()
-            model = screen.shows.get('model') if screen is not None else None
-            screen_effort = screen.shows.get('effort') if screen is not None else None
+            if screen is not None:
+                model = operational_models.screen_model(seat.harness.name, screen, version=launched.version)
+                screen_effort = screen.shows.get('effort')
             source = 'screen'
         current = seat.pane()
         if (seat.launched() != launched or current is None or current.dead

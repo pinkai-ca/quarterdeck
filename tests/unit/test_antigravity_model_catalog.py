@@ -17,6 +17,7 @@ from tests.antigravity_shapes import AntigravityShape
 
 
 VERSION = '1.5.18'
+TIERLESS_VERSION = '1.5.24'
 MODEL_ID = 'gemini-4-carbon-high'
 HIGH = 'Gemini 4 Carbon (High)'
 FAMILY = 'Gemini 4 Carbon'
@@ -58,10 +59,11 @@ def world(tmp_path):
         shape.end('hello')
         (seat.trusted / 'record').write_text(f'{shape.path}\n')
 
-    def use_screen(family, effort):
+    def use_screen(family, effort=None):
         (seat.trusted / 'record').unlink(missing_ok=True)
         rule = '─' * 80
-        tmux.text = f'{rule}\n>\n{rule}\n  {family} · {effort}\n'
+        footer = f'{family} · {effort}' if effort else family
+        tmux.text = f'{rule}\n>\n{rule}\n? for shortcuts  {footer}\n'
 
     def start_service():
         service = object.__new__(Service)
@@ -100,8 +102,10 @@ def start_with_legacy_record(world, model, monkeypatch):
     world.service = world.start_service()
 
 
+@pytest.mark.parametrize(('version', 'screen_effort'), [(VERSION, 'high'), (TIERLESS_VERSION, None)])
 @pytest.mark.parametrize('source', ['record', 'screen'])
-def test_native_pair_clears_existing_alarm_in_each_service_context(world, source, monkeypatch):
+def test_native_pair_clears_existing_alarm_in_each_service_context(world, version, screen_effort, source, monkeypatch):
+    world.launch(version)
     start_with_legacy_record(world, HIGH, monkeypatch)
     prior = journal(world)
     reports = world.service.store.all()
@@ -109,9 +113,10 @@ def test_native_pair_clears_existing_alarm_in_each_service_context(world, source
     assert len(reports) == 1
 
     if source == 'screen':
-        world.screen(FAMILY, 'high')
+        world.screen(FAMILY, screen_effort)
     reading = model_mismatch.observe(world.seat)
-    assert (reading.status, reading.source, reading.running) == ('match', source, HIGH)
+    running = FAMILY if source == 'screen' and screen_effort is None else HIGH
+    assert (reading.status, reading.source, reading.running) == ('match', source, running)
     world.service.model_differences()
     assert journal(world) == {**prior, 'active': False}
     assert world.service.store.all() == reports
@@ -120,13 +125,15 @@ def test_native_pair_clears_existing_alarm_in_each_service_context(world, source
     assert 'model mismatch' not in text and f'(ship file: {MODEL_ID})' not in text
 
 
+@pytest.mark.parametrize('version', [VERSION, TIERLESS_VERSION])
 @pytest.mark.parametrize(('source', 'model', 'effort', 'shown'), [
     ('record', ARGON_LOW, None, ARGON_LOW),
     ('record', MEDIUM, None, MEDIUM),
     ('screen', ARGON, 'low', ARGON),
     ('screen', FAMILY, 'medium', FAMILY),
 ])
-def test_distinct_family_and_tier_alert_from_record_and_screen(world, source, model, effort, shown):
+def test_distinct_family_and_tier_alert_from_record_and_screen(world, version, source, model, effort, shown):
+    world.launch(version)
     if source == 'record':
         world.record(model)
     else:
@@ -169,22 +176,78 @@ def test_pending_control_still_uses_the_request_owners_existing_identity(world):
     assert not journal(world)['active'] and world.service.store.all() == []
 
 
-def test_tierless_record_does_not_borrow_effort_from_screen(world):
-    world.screen(FAMILY, 'high')
+@pytest.mark.parametrize(('version', 'screen_effort'), [(VERSION, 'high'), (TIERLESS_VERSION, 'high'),
+                                                      (TIERLESS_VERSION, None)])
+def test_tierless_record_does_not_borrow_model_evidence_from_screen(world, version, screen_effort):
+    world.launch(version)
+    world.screen(FAMILY, screen_effort)
     world.record(FAMILY)
     world.service.model_differences()
     assert journal(world)['active'] and journal(world)['source'] == 'record'
-    row, _ = status_text(world)
-    assert row.effort == 'high' and row.model_screen_effort is None
+    report, = world.service.store.all()
+    assert f'program reports {FAMILY} in its record' in report.body
+    row, status = status_text(world)
+    assert row.model_source == 'record'
+    assert row.effort == screen_effort and row.model_screen_effort is None
     assert row.model_text == f'{FAMILY} (ship file: {MODEL_ID})'
+    assert f'model mismatch {FAMILY} / declared {HIGH}' in status
 
 
-@pytest.mark.parametrize('version', ['1.5.17', '1.5.19', None])
+@pytest.mark.parametrize('source', ['record', 'screen'])
+def test_1524_measured_names_create_no_notice(world, source):
+    world.launch(TIERLESS_VERSION)
+    world.screen(FAMILY)
+    if source == 'record':
+        world.record(HIGH)
+    else:
+        assert watch.running_settings(world.seat) == {}  # quota's model evidence is unchanged
+    expected_model = HIGH if source == 'record' else FAMILY
+    world.service.model_differences()
+    assert world.service.store.all() == []
+    reading = model_mismatch.observe(world.seat)
+    assert (reading.status, reading.source, reading.running) == ('match', source, expected_model)
+    assert not journal(world)['active']
+    row, status = status_text(world)
+    assert (row.model_text, row.model_source, row.effort) == (expected_model, source, None)
+    assert 'model mismatch' not in status and f'(ship file: {MODEL_ID})' not in status
+
+
+def test_1524_record_wins_over_disagreeing_footer(world):
+    world.launch(TIERLESS_VERSION)
+    world.screen(ARGON, 'low')
+    world.record(HIGH)
+    world.service.model_differences()
+    assert world.service.store.all() == [] and not journal(world)['active']
+    row, status = status_text(world)
+    assert (row.model_text, row.model_source, row.model_screen_effort) == (HIGH, 'record', None)
+    assert 'model mismatch' not in status
+
+
+@pytest.mark.parametrize(('version', 'model'), [(VERSION, FAMILY), ('1.5.25', FAMILY),
+                                                (TIERLESS_VERSION, 'Gemini-4-Carbon')])
+def test_unmeasured_tierless_footer_does_not_supply_a_model(world, version, model):
+    world.launch(version)
+    world.screen(model)
+    assert model_mismatch.observe(world.seat).status == 'unknown'
+    row, _ = status_text(world)
+    assert row.model is None and row.model_source is None
+
+
+def test_tierless_model_text_without_a_composer_is_not_footer_evidence(world):
+    world.launch(TIERLESS_VERSION)
+    world.tmux.text = f'{"─" * 80}\n  {FAMILY}\n'
+    assert model_mismatch.observe(world.seat).status == 'unknown'
+    row, _ = status_text(world)
+    assert row.model is None and row.model_source is None
+
+
+@pytest.mark.parametrize('version', ['1.5.17', '1.5.19', '1.5.23', '1.5.25', None])
 def test_carbon_pair_and_footer_are_only_equivalent_in_the_measured_version(version):
     harness = AntigravityHarness()
     assert model_mismatch.compare(harness, MODEL_ID, HIGH, version=version).status == 'mismatch'
     assert model_mismatch.compare(harness, MODEL_ID, FAMILY, version=version, source='screen',
                                   screen_effort='high').status == 'mismatch'
+    assert model_mismatch.compare(harness, MODEL_ID, FAMILY, version=version, source='screen').status == 'mismatch'
 
 
 def test_catalogue_lookup_preserves_legacy_pairs_unknown_names_and_quota_scope():
@@ -195,6 +258,8 @@ def test_catalogue_lookup_preserves_legacy_pairs_unknown_names_and_quota_scope()
     assert compare(harness, MODEL_ID, FAMILY, version=VERSION, source='record', screen_effort='high').status == 'mismatch'
     assert compare(harness, MODEL_ID, 'Gemini-4-Carbon', version=VERSION, source='screen',
                    screen_effort='high').status == 'mismatch'
+    assert compare(harness, MODEL_ID, 'Gemini-4-Carbon', version=TIERLESS_VERSION, source='screen').status == 'mismatch'
+    assert compare(harness, 'gemini-4-argon-low', FAMILY, version=TIERLESS_VERSION, source='screen').status == 'mismatch'
     assert harness.model_matches(MODEL_ID, HIGH) is None
     for group in ('Gemini Models', 'Gemini 4 Argon', 'Claude and GPT models'):
         assert harness.usage_scope(group, MODEL_ID) is None

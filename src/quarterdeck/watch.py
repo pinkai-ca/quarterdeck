@@ -164,6 +164,7 @@ class SeatReading:
     selection_warning: str | None = None
     model_screen_effort: str | None = None  # only from the same footer as the observed model
     scratch: scratchmod.Reading | None = None
+    model_source: str | None = None  # record or screen that supplied the observed model
 
     @property
     def selection_text(self) -> str | None:
@@ -186,7 +187,7 @@ class SeatReading:
         from .model_mismatch import compare
         try:
             if compare(get(self.harness), self.declared_model, self.model, version=self.version,
-                       source='screen' if self.model_screen_effort else None,
+                       source=self.model_source,
                        screen_effort=self.model_screen_effort).status == 'match':
                 return self.model
         except (ShipError, ValueError, TypeError):
@@ -248,10 +249,10 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None, *, sum
         # row says so first, whatever its record reads (an unreadable hold holds the same).
         act = Activity('screening', f"a pull request · {act}")
         door = Reading(False, pr_screen.SCREENING, "the screen's release")
-    observed = running_settings(seat, model_footer=True) if act.state != "off" else {}
-    running = observed.get("model")
     launched = seat.launched()
     version = launched.version if launched else None
+    observed = running_settings(seat, model_footer=True, version=version) if act.state != "off" else {}
+    running = observed.get("model")
     pool = launched.pool if launched and launched.pool in seat.ship.pools else seat.pool.name
     provider = configured.provider if (configured := seat.ship.pools.get(pool)) is not None else None
     from .compaction import status as compaction_status
@@ -264,6 +265,7 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None, *, sum
                        effort=observed.get('effort'), declared_effort=seat.spec.effort,
                        model_mode=seat.spec.model_mode, effort_mode=seat.spec.effort_mode, wake=wake,
                        selection_warning=observed.get('selection_warning'),
+                       model_source=observed.get('model_source'),
                        model_screen_effort=observed.get('model_screen_effort'),
                        person_quiet=person_quiet(seat, detail=not summary) if seat.session.human else None,
                        scratch=scratchmod.reading(seat.folder, seat.trusted))
@@ -379,8 +381,11 @@ def setting_sources(seat: Seat, record, *, screen=None):
     return state, screen if screen is not None else Door(seat).screen()
 
 
-def running_settings(seat: Seat, *, screen=None, record=..., model_footer=False) -> dict[str, str]:
-    """The model and effort the program reports, from its record first and its screen second (law: record-first)."""
+def running_settings(seat: Seat, *, screen=None, record=..., model_footer=False, version=None) -> dict[str, str]:
+    """The model and effort the program reports, from its record first and its screen second (law: record-first).
+
+    Watch also asks for the model's source and release-scoped footer evidence with ``model_footer``.
+    """
     found: dict[str, str] = {}
     if record is ...:
         record = seat.record()
@@ -391,9 +396,13 @@ def running_settings(seat: Seat, *, screen=None, record=..., model_footer=False)
             found[key] = value
     if screen and (warning := screen.shows.get('selection_warning')):
         found['selection_warning'] = warning
-    if model_footer and screen and (effort := operational_models.footer_effort(
-            seat.harness.name, getattr(state, 'model', None), screen.shows)):
-        found['model_screen_effort'] = effort
+    if model_footer:
+        if getattr(state, 'model', None):
+            found['model_source'] = 'record'
+        elif screen and (model := operational_models.screen_model(seat.harness.name, screen, version=version)):
+            found.update(model=model, model_source='screen')
+            if seat.harness.name in operational_models.SPLIT_FOOTER and (effort := screen.shows.get('effort')):
+                found['model_screen_effort'] = effort
     return found
 
 

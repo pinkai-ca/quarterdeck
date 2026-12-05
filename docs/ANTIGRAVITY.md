@@ -59,6 +59,8 @@ The book keeps one complete reading per window, replacing fraction, reset and re
 
 `qd check antigravity --model <id>` selects the throwaway seat's model without editing pools or another seat. Requested-model confirmation uses the owned record first and the screen as a startup fallback, then requires a confirming owned-record model at completion. An absent screen model supplies no contrary evidence; an explicit screen model must agree with the requested identity. Only exact equality or an adapter-proved native identity can confirm it. 1.5.5's footer shows the family and the tier apart (`Gemini 3.8 Flash · low`) where the record names `Gemini 3.8 Flash (Low)`: a shown family is consistent when it is the requested model's measured family and a shown tier, if any, is its tier. It never confirms the tier: with no record model the check fails. Another family or another tier contradicts. The proof names requested, launched and record-observed models. This source change supplies no new installed proof or proven mark.
 
+On 1.5.24, Antigravity records `gemini-4-carbon-high` as `Gemini 4 Carbon (High)` and can show `Gemini 4 Carbon` alone in the footer. Watch and model-mismatch notices treat that footer as compatible with the declaration when the record supplies no model. The footer leaves effort unknown. A record that reports only the family remains a mismatch, as does an explicitly different footer tier. These observations are scoped to the measured release and are used only for operational comparison.
+
 
 ## Version evidence
 
