@@ -54,12 +54,59 @@ def args(kind="shuttle", name="mission", *extra, tending=("--untended",)):
     return cli.build_parser().parse_args(["raise", kind, name, *mapping, *tending, *extra])
 
 
-@pytest.mark.parametrize("kind", ["forum", "design-forum"])
-def test_shipped_forum_reviewers_and_lead_start_fresh_after_an_order(kind):
-    template = ship.load(standing.project_dir() / "ships" / kind)
-    reviewers = template.groups["reviewers"]
-    for name in (reviewers.lead, *reviewers.members):
-        assert template.seat(name).fresh == "after-order", (kind, name)
+def _check_shipped_group_freshness(root):
+    tracked = ship._git(root, "ls-files", "-z", "--", ":(top,glob)ships/*/ship.toml")
+    checked = set()
+    for path in filter(None, tracked.split("\0")):
+        template = ship.load((root / path).parent)
+        for group in template.groups.values():
+            for name in (group.lead, *group.members):
+                fresh = template.seat(name).fresh
+                assert fresh == "after-order", (
+                    f"{path}: group {group.name}, seat {name}: expected fresh = 'after-order', got {fresh!r}"
+                )
+            checked.add(template.folder.name)
+    return checked
+
+
+def test_shipped_group_seats_start_fresh_after_an_order():
+    missing = {"forum", "design-forum"} - _check_shipped_group_freshness(standing.project_dir())
+    assert not missing, f"No groups checked in shipped templates: {sorted(missing)}"
+
+
+def test_shipped_group_freshness_checks_an_additional_tracked_template(tmp_path):
+    ship._git(tmp_path, "init", "--quiet")
+    folder = add_ship(tmp_path, "extra-review", '''
+[pools.fake]
+provider = "synthetic"
+
+[sessions.review]
+
+[groups.panel]
+lead = "lead"
+members = ["reader"]
+
+[seats.lead]
+session = "review"
+role = "lead"
+harness = "fake"
+pool = "fake"
+fresh = "after-order"
+
+[seats.reader]
+session = "review"
+role = "reviewer"
+harness = "fake"
+pool = "fake"
+''')
+    declaration = (folder / "ship.toml").relative_to(tmp_path).as_posix()
+    assert _check_shipped_group_freshness(tmp_path) == set()
+    ship._git(tmp_path, "add", "--", declaration)
+    with pytest.raises(AssertionError) as failure:
+        _check_shipped_group_freshness(tmp_path)
+    assert str(failure.value).splitlines()[0] == (
+        f"{declaration}: group panel, seat reader: expected fresh = 'after-order', got None"
+    )
 
 
 @pytest.mark.parametrize("kind", raise_ship.KINDS)
