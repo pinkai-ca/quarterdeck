@@ -746,7 +746,7 @@ def test_a_proved_later_turn_is_still_a_stale_handoff(ship, tmux, monkeypatch):
     assert 'not proved complete' not in said
 
 
-@pytest.mark.parametrize('later', [None, 'queue', 'open-turn', 'completed-turn'])
+@pytest.mark.parametrize('later', [None, 'queue', 'open-turn', 'completed-turn', 'program-turn'])
 def test_linked_reminder_turn_counts_and_ordinary_later_work_still_refuses(ship, tmux, monkeypatch, later):
     from quarterdeck import door
     from quarterdeck.harness import claude
@@ -756,7 +756,10 @@ def test_linked_reminder_turn_counts_and_ordinary_later_work_still_refuses(ship,
     session = 'synthetic-linked-reminder'
     record = ship.runtime / f'{session}.jsonl'
     rows = claude_reminder_turn(case.order.at, session, blocks=True)
-    if later is not None:
+    if later == 'program-turn':
+        rows.append(dict(rows[2], uuid='later-reminder', parentUuid=rows[-1]['uuid'],
+                         timestamp=(case.order.at + timedelta(seconds=6)).isoformat()))
+    elif later is not None:
         at = case.order.at + timedelta(seconds=6)
         rows.append(dict(type='queue-operation', operation='enqueue', content='Synthetic later task',
                          timestamp=at.isoformat(), sessionId=session))
@@ -784,5 +787,6 @@ def test_linked_reminder_turn_counts_and_ordinary_later_work_still_refuses(ship,
     if later is None:
         assert handoff == case.handoff and reason is None
     else:
-        expected = {'queue': 'later record row', 'open-turn': 'turn is open', 'completed-turn': 'handoff is stale'}
+        expected = {'queue': 'later record row', 'open-turn': 'turn is open', 'completed-turn': 'handoff is stale',
+                    'program-turn': 'turn is open'}
         assert handoff is None and expected[later] in reason, reason

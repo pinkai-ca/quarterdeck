@@ -33,6 +33,33 @@ def test_meta_text_between_ends_preserves_the_original_turn_and_receipt(tmp_path
     assert close.input_at == AT and close.turn == turns[0] and close.tail_clear
 
 
+@pytest.mark.parametrize('blocks', [False, True])
+def test_a_lone_meta_reminder_opens_an_accountable_program_turn_without_input(tmp_path, blocks):
+    session = 'synthetic-reminder'
+    rows = claude_reminder_turn(AT, session, blocks=blocks)
+    reminder = dict(rows[2], parentUuid=None)
+    path, state = read(tmp_path, [reminder], name=f'{session}.jsonl')
+    assert state.turn_open is True
+    assert state.last_input_at is None and not state.completed_turns
+    assert claude.person_inputs(path, ()) == [] and list(claude.inputs(path)) == []
+
+    with path.open('a') as stream:
+        stream.writelines(json.dumps(row) + '\n' for row in rows[3:])
+    state, turns = claude.read(path)
+    assert state.turn_open is False and len(turns) == 1 and list(state.completed_turns) == turns
+    assert turns[0].input == '' and state.last_input_at is None
+    assert claude.ClaudeHarness.closed_for_refresh(state, LINKED_VERSION) is None
+
+    at = AT + timedelta(seconds=len(rows))
+    later = dict(rows[0], uuid='later-person-input', parentUuid=rows[-1]['uuid'], timestamp=at.isoformat(),
+                 message=dict(role='user', content='Synthetic later person input'))
+    with path.open('a') as stream:
+        stream.write(json.dumps(later) + '\n')
+    assert claude.state(path).last_input_at == at and claude.state(path).turn_open is True
+    assert claude.person_inputs(path, ()) == [at]
+    assert [item.text for item in claude.inputs(path)] == ['Synthetic later person input']
+
+
 @pytest.mark.parametrize('before_duration', [True, False])
 def test_a_reminder_without_a_later_end_is_in_progress_or_unproved(tmp_path, before_duration):
     session = 'synthetic-reminder'

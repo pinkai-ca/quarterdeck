@@ -2205,12 +2205,14 @@ class _Reader(JsonLinesReader):
         if message.get('role', 'user') != 'user' or not self.content_known(message.get('content'), 'user'):
             self.tools_known = False
         if _meta_user_text(entry):
-            if self.open is not None:
+            at = when(entry.get('timestamp'))
+            if self.open is None:
+                self.start_notice_turn(at)
+            else:
                 self.open['reminder_unanswered'] = True
                 self.open.pop('refresh_answer', None)
                 # Only a complete, dated reminder linked to the preceding answer can keep this refresh input.
                 previous = self.open.pop('refresh_end_marker', None)
-                at = when(entry.get('timestamp'))
                 if ('refresh_input' in self.open and (previous is None or not self.refresh_root(entry, at, meta=True)
                         or entry.get('parentUuid') != previous[0] or entry['uuid'] == previous[0] or at < previous[1])):
                     del self.open['refresh_input']
