@@ -177,6 +177,19 @@ AGENT_BODY = re.compile(r'\s*<note>([^<>]*)</note>\s*<result>.*?</result>\s*'
                         r'<duration_ms>\d+</duration_ms></usage>\s*', re.S)
 NOTICE_ENVELOPE = re.compile(r'\s*<task-notification>(.*?)<summary>.*?</summary>(.*)</task-notification>\s*', re.S)
 FAILED_BASH = re.compile(r'Background command "(.+)" failed with exit code (-?(?:0|[1-9][0-9]*))')
+# Measured on 2.1.331 (five witnesses): a Bash call with no description is named in its completion notice's summary
+# by its command, with & < > written as XML entities and quotes and line breaks kept as they are. No longer than the
+# longest witness, since a shortened form is not measured.
+UNDESCRIBED_COMMAND_LIMIT = 491
+# Measured on 2.1.331, once: an owned, timed-out Bash whose command exited 1 completes with the program's own reading.
+NO_MATCHES = 'completed (exit code 1: No matches found)'
+
+
+def command_summary_name(command):
+    """The name a completion notice gives a Bash call made with no description, or None outside the measured length."""
+    if not isinstance(command, str) or not command or len(command) > UNDESCRIBED_COMMAND_LIMIT:
+        return None
+    return command.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
 
 @dataclass(frozen=True)
@@ -1436,6 +1449,7 @@ class BashAcknowledgement:
     output: str
     prompt: str | None
     result: str | None = None
+    named_by_command: bool = False  # no description: its completion notice names the escaped command
 
 
 def watch_output(block, task):
@@ -1578,6 +1592,7 @@ class BackgroundBash:
         self.compact_at, self.compact_trigger = None, None  # the root compaction a running attachment may restore
         self.calls = {}
         self.bash_calls = []
+        self.named_by_command = set()  # Bash calls with no description, named by their escaped command
         self.tasks = {}  # includes terminal identities so later duplicate carriers can be joined
         self.carrier_of = None  # the task queue's lookup: the provisional carrier turn a row was written in
         self.call_carriers = {}
@@ -1653,6 +1668,10 @@ class BackgroundBash:
             # summary as everywhere else. Only the seat's own absolute watch command is read so; any other command,
             # the bare form and an empty or other description keep every rule they had.
             description = command
+        elif (name == 'Bash' and not watch and version == LINKED_VERSION and 'description' not in arguments
+              and (named := command_summary_name(command)) is not None):
+            description = named  # read only in its completion notice (shell_notice_text)
+            self.named_by_command.add(call)
         self.calls[call] = name, wanted, at, version, watch, linked, command, description, row_uuid
         if self.carrier_of is not None and (carrier := self.carrier_of(row_uuid)) is not None:
             self.call_carriers[call] = carrier
@@ -1694,7 +1713,8 @@ class BackgroundBash:
                     and wanted is False and not watch and native_task_id(task)
                     and isinstance(command, str) and command
                     and called_at is not None and dated_row(at, entry) is not None and called_at < at):
-                timeout_ack = bash_timeout_acknowledgement(entry, block, task, call_row, description)
+                timeout_ack = self._named(call, bash_timeout_acknowledgement(entry, block, task, call_row,
+                                                                             description))
             if (not supported or not isinstance(task, str) or not task or block.get('is_error', False)
                     or version in LINKED_REMEASURED and (not native_task_id(task)
                                                          or wanted is not True and timeout_ack is None)
@@ -1713,10 +1733,11 @@ class BackgroundBash:
                                      cwd if isinstance(cwd, str) else None)
             ack = absorption_ack = None
             if version in BASH_NOTICE_VERSIONS and not watch and own_call and linked and called_at < at:
-                ack = bash_acknowledgement(entry, block, task, call, call_row, command, description)
+                ack = self._named(call, bash_acknowledgement(entry, block, task, call, call_row, command,
+                                                             description))
                 if ack is None and version == LINKED_VERSION:  # the absorbed forms are measured on it alone
-                    absorption_ack = bash_acknowledgement(entry, block, task, call, call_row, command, description,
-                                                          with_cwd_hint=True)
+                    absorption_ack = self._named(call, bash_acknowledgement(
+                        entry, block, task, call, call_row, command, description, with_cwd_hint=True))
             self.tasks[call] = Task(call, task, at, at, other_evidence_at=at, version=version, called_at=called_at,
                                     acknowledged_at=at, inbox_watch_started=called_at if watch else None,
                                     watch=origin, bash_ack=ack, absorption_ack=absorption_ack, timeout_ack=timeout_ack,
@@ -1807,7 +1828,8 @@ class BackgroundBash:
 
     def failed_notice_task(self, pending):
         task = self.tasks.get(pending.notice.call)
-        if task is None or not self.owns_notice(task, pending, task.timeout_ack):
+        if (task is None or not self.owns_notice(task, pending, task.timeout_ack)
+                or task.timeout_ack.named_by_command):  # its failed form is not measured
             return None
         ack = task.timeout_ack
         summary = FAILED_BASH.fullmatch(pending.text.partition('<summary>')[2].partition('</summary>')[0])
@@ -1815,14 +1837,24 @@ class BackgroundBash:
             expected = shell_notice_text(task, 'failed', ack, exit_code=summary[2])
             return task if pending.text == expected else None
 
+    def _named(self, call, acknowledgement):
+        if acknowledgement is None or call not in self.named_by_command:
+            return acknowledgement
+        return replace(acknowledgement, named_by_command=True)
+
     def complete_dequeued_notice(self, pending):
         task = self.tasks.get(pending.notice.call)
         if task is None:
             return False
         acknowledgement = task.watch or task.bash_ack or task.absorption_ack or task.timeout_ack
         # Dequeued at its turn's end, the one form measured again on a later release, on its notice's own version.
+        no_matches = (acknowledgement is not None and acknowledgement is task.timeout_ack
+                      and not acknowledgement.named_by_command and task.version == LINKED_VERSION
+                      and self.owns_notice(task, pending, acknowledgement, DEQUEUE_VERSIONS)
+                      and pending.text == shell_notice_text(task, 'completed', acknowledgement,
+                                                            disposition=NO_MATCHES))
         if (task.version != (pending.version or task.version)
-                or not self.owns_completion(task, pending, acknowledgement, DEQUEUE_VERSIONS)):
+                or not (no_matches or self.owns_completion(task, pending, acknowledgement, DEQUEUE_VERSIONS))):
             return False
         self.end(task, 'completed', pending.at)
         return True
@@ -2108,13 +2140,18 @@ def bridge_link_event(row, *, snapshot=False):
     return None
 
 
-def shell_notice_text(task, status, acknowledgement=None, *, exit_code=None):
+def shell_notice_text(task, status, acknowledgement=None, *, exit_code=None, disposition=None):
+    """The notice text the program writes for an owned shell task, or None for a form that is not measured."""
+    if getattr(acknowledgement, 'named_by_command', False) and (
+            status in ('killed', 'failed') or disposition is not None):
+        return None  # a call named by its command: only its exit-0 completion is measured
     header = (f'<task-notification>\n<task-id>{task.task}</task-id>\n'
               f'<tool-use-id>{task.call}</tool-use-id>\n')
     if status == 'stopped':
         return (header + f'<status>stopped</status>\n<summary>{RESUME_SUMMARY}</summary>\n'
                 f'<note>{RESUME_WATCH_NOTE}</note>\n</task-notification>')
-    disposition = 'was stopped' if status == 'killed' else 'completed (exit code 0)'
+    if disposition is None:
+        disposition = 'was stopped' if status == 'killed' else 'completed (exit code 0)'
     if status == 'failed':
         disposition = f'failed with exit code {exit_code}'
     source = task.watch if acknowledgement is None else acknowledgement
