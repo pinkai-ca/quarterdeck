@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sys
 
-from . import clean, resources, run, selection_check, socket_roots
+from . import clean, resources, run, schedule, selection_check, socket_roots
 from .layout import Refused
 
 
@@ -48,6 +48,12 @@ def parser() -> argparse.ArgumentParser:
                                'tests/unit/test_repository.py')
     p.add_argument('run', help='the exact saved run id')
     p.add_argument('files', nargs='+', metavar='FILE', help='repository-relative test files to check')
+    p = verbs.add_parser('catalogue', help='write the duration catalogue that orders a run\'s tests, from one saved run',
+                        description='Seconds per test file, from a whole run of the ordinary lane that passed with '
+                                    'complete evidence. Runs start the longest known files first; files it does not '
+                                    'know start before them, in collection order.')
+    p.add_argument('run', help='the exact saved run id')
+    p.add_argument('--output', required=True, help='where to write it (the tool\'s own: tests/testrunner/durations.json)')
     p = verbs.add_parser('clean', help='retire a registered change that is merged, or deliberately dropped')
     p.add_argument('--change', required=True, help='the change: its branch name')
     p.add_argument('--drop', action='store_true', help='discard the unmerged branch; needs --reason')
@@ -83,6 +89,8 @@ def main(argv: list[str] | None, runner_files: list[Path]) -> int:
             if not math.isfinite(args.timeout) or args.timeout <= 0:
                 raise Refused('--timeout must be finite and greater than zero')
             return run.Runner(args, runner_files).main()
+        if args.verb == 'catalogue':
+            return schedule.write(args.run, args.output)
         if args.verb == 'check-selection':
             return selection_check.check(args.run, args.files)
         if args.verb == 'clean':

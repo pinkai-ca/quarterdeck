@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE))  # -I leaves the script's own folder off the path
 
 from testrunner import cli  # noqa: E402
 
-FILES = [HERE / 'testrun.py', *sorted((HERE / 'testrunner').glob('*.py'))]
+FILES = [HERE / 'testrun.py', *sorted((HERE / 'testrunner').glob('*.py')), HERE / 'testrunner' / 'durations.json']
 
 if __name__ == '__main__':
     sys.exit(cli.main(sys.argv[1:], FILES))

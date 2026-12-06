@@ -8,6 +8,7 @@ recorded collection is taken as complete. Versions that differ or are missing le
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -101,6 +102,36 @@ def start_summaries(starts: list[dict]) -> tuple[list, list, list[str]]:
     # Missing optional tools remain null; a null and a measured version can both occur across processes.
     ordered_tools = sorted(tools, key=lambda row: tuple((value is not None, value or '') for value in row))
     return ordered_tools, sorted(plugins), list(dict.fromkeys(problems))
+
+
+def timing(main: list[dict]) -> dict:
+    """Each worker's busy seconds (its reports' durations), tests and last report, and seconds per test file.
+
+    Times are the reports the controller received, in seconds from the controller's own start. Evidence that lacks
+    a field still analyses: a missing duration counts nothing, a missing time leaves the last report unknown."""
+    def number(value):
+        return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+
+    start = next((number(event.get('at')) for event in main if event.get('kind') == 'start'), None)
+    workers, groups = {}, {}
+    for event in main:
+        if event.get('kind') != 'report':
+            continue
+        seconds = number(event.get('duration')) or 0.0
+        node = event.get('node') if isinstance(event.get('node'), str) else 'main'
+        row = workers.setdefault(node, {'busy': 0.0, 'tests': 0, 'last': None})
+        row['busy'] += seconds
+        if event.get('when') == 'teardown':
+            row['tests'] += 1
+        if start is not None and (at := number(event.get('at'))) is not None:
+            row['last'] = round(at - start, 3)
+        if isinstance(event.get('nodeid'), str):
+            name = event['nodeid'].split('::', 1)[0]
+            groups[name] = groups.get(name, 0.0) + seconds
+    for row in workers.values():
+        row['busy'] = round(row['busy'], 3)
+    return {'workers': dict(sorted(workers.items())),
+            'groups': {name: round(seconds, 3) for name, seconds in sorted(groups.items())}}
 
 
 def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None) -> dict:
@@ -210,6 +241,7 @@ def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None) -> dict:
             causes.append(f'session exit status {status} disagrees with the recorded reports')
     complete = not causes
     return {
+        'timing': timing(main),
         'complete': complete,
         'causes': causes,
         'xdist': xdist,

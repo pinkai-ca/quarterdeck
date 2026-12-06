@@ -41,10 +41,21 @@ def test_ci_pytest_command_uses_workflow_distribution_and_no_forced_basetemp(wor
     assert not any(str(item).startswith('--basetemp') for item in command)
 
 
-def test_normal_pytest_command_retains_worksteal_and_owned_basetemp():
+def test_ci_layout_schedules_its_workers_as_the_workflow_does():
+    workflow = Path(__file__).resolve().parents[2] / '.github' / 'workflows' / 'ci.yml'
+    lines = [line.split() for line in workflow.read_text().splitlines() if ' -m pytest ' in line]
+    assert len(lines) == 1, 'one pytest invocation in ci.yml'
+    words = lines[0][lines[0].index('pytest') + 1:]
+    workers = int(words[words.index('-n') + 1])
+    command = run.pytest_argv(Path('python'), Path('scratch'), workers, ['tests'], ci_layout=True)
+    assert command[command.index('pytest') + 1:-1] == ['-q', '-rs', '-p', 'qd_testrun_evidence', *words[2:]]
+
+
+def test_normal_pytest_command_uses_the_shared_queue_and_owned_basetemp():
     command = run.pytest_argv(Path('python'), Path('scratch'), 8, ['tests'])
     assert '--basetemp=scratch/tmp/b' in command
-    assert command[command.index('--dist') + 1] == 'worksteal'
+    assert command[command.index('-n'):-1] == ['-n', '8', '-p', 'qd_testrun_order', '--dist', 'load',
+                                               '--maxschedchunk', '1']
 
 
 def test_ci_environment_declares_disk_layout_without_the_run_layout_flag(tmp_path):

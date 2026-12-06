@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 
-from . import clean, environment, evidence, gitops, jail, owned, procs, report, resources, scratch as storage, services, sessions, socket_paths, socket_roots, usersite
+from . import clean, environment, evidence, gitops, jail, owned, procs, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, usersite
 from .layout import RESULTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, Slot, git_environment, identity, remove_empty_run, reserve_run_id, write_json
 
 GRACE = 15.0
@@ -739,6 +739,8 @@ class Runner:
         plugin = Path(__file__).with_name('evidence_plugin.py')
         shutil.copyfile(plugin, purelib / 'qd_testrun_evidence.py')
         result['tools']['evidence_plugin'] = {'source': str(plugin), 'blob': gitops.blob_sha(plugin.read_bytes())}
+        if self.args.workers and not self.ci_layout:
+            result['tools']['schedule'] = schedule.install(purelib)  # one shared queue, longest known groups first
         if self.ci_layout:
             support = purelib / '_qd_testrun_ci_support'
             support.mkdir()
@@ -824,10 +826,10 @@ def pytest_argv(vpython: Path, scratch: Path, workers: int, targets: list[str], 
             f'--basetemp={scratch / "tmp" / "b"}']
     if ci_layout:
         argv = [vpython, '-m', 'pytest', '-q', '-rs', '-p', 'qd_testrun_evidence']
-    if workers:
-        argv += ['-n', str(workers)]
-        if not ci_layout:
-            argv += ['--dist', 'worksteal']
+        if workers:
+            argv += ['-n', str(workers)]  # as ci.yml distributes its workers
+    elif workers:
+        argv += ['-n', str(workers), *schedule.ARGS]
     return argv + targets
 
 

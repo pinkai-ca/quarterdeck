@@ -42,7 +42,7 @@ def test_worker_override_is_recorded_and_preserved_in_pytest_arguments(lane, wor
     assert argv[-len(selected['targets']):] == selected['targets']
     if workers:
         assert argv[argv.index('-n') + 1] == str(workers)
-        assert argv[argv.index('--dist') + 1] == 'worksteal'
+        assert argv[argv.index('--dist') + 1:argv.index('--dist') + 4] == ['load', '--maxschedchunk', '1']
     else:
         assert '-n' not in argv
 
@@ -135,7 +135,7 @@ def test_a_project_with_neither_standard_directory_uses_whole_discovery(tmp_path
     }
     assert report.selection_label(selected) == 'whole (no tests/unit or tests/contract)'
     argv = run.pytest_argv(Path('python'), Path('scratch'), selected['workers'], selected['targets'])
-    assert argv[-2:] == ['--dist', 'worksteal']
+    assert argv[-4:] == ['--dist', 'load', '--maxschedchunk', '1']
 
 
 def test_fallback_reason_is_the_first_line_and_in_the_recorded_selection(tmp_path, monkeypatch, capsys):
