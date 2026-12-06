@@ -331,6 +331,31 @@ def test_cpu_rollups_preserve_measured_zero_and_unknown_across_schema_upgrade(tm
         assert '0.0+' in render(data)[1] and '1/3' in render(data)[1]
 
 
+@pytest.mark.parametrize(("samples", "cells", "notes"), [
+    ([(None,)], [("-", "0/1")], ["- means no measured CPU."]),
+    ([(0, None)], [("0.0+", "1/2")], ["CPU totals with + have partial turn coverage."]),
+    ([(0, None), (None,)], [("0.0+", "1/2"), ("-", "0/1")],
+     ["CPU totals with + have partial turn coverage. - means no measured CPU."]),
+    ([(0, 2.5)], [("2.5", "2/2")], []),
+], ids=["unknown", "partial", "both", "full"])
+def test_cpu_footnotes_match_displayed_totals(tmp_path, samples, cells, notes):
+    from quarterdeck.harness.types import Tokens, Turn
+
+    store = Store(tmp_path)
+    at = datetime(2032, 1, 1, tzinfo=timezone.utc)
+    with Ledger(tmp_path / "ledger.sqlite") as book:
+        for n, readings in enumerate(samples):
+            seat = f"seat-{n}"
+            turns = [Turn(i, at, at + timedelta(seconds=1), "in", "out", "fake", Tokens())
+                     for i in range(len(readings))]
+            figures = {i: Machine(cpu, cpu_measured=True) for i, cpu in enumerate(readings) if cpu is not None}
+            book.ingest(seat, "fake", tmp_path / seat, turns, store, figures)
+        lines = ledgermod.table(book, "seat")
+
+    assert [tuple(line.split()[-3:-1]) for line in lines[1:1 + len(samples)]] == cells
+    assert [line for line in lines if line.startswith(("CPU totals", "- means no measured CPU."))] == notes
+
+
 def test_late_metadata_refreshes_tools_and_times_without_moving_pool_or_machine(tmp_path):
     from dataclasses import replace
     from quarterdeck.harness.base import ToolCall, Tokens, Turn
