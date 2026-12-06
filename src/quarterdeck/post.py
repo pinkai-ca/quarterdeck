@@ -44,36 +44,47 @@ class _Reading:
     attempts: dict = field(default_factory=dict)
     values: dict = field(default_factory=dict)
     delivery_candidates: bool = False
+    delivery_attempts: _DeliveryAttemptPass | None = None
     observe_store: tuple[Path, Callable] | None = None
     names_complete: bool = True
 
 
 @contextmanager
 def reader_scope(*, store=None, attempts=None, delivery_candidates=False):
-    """Reuse readers across readings. Delivery can opt in to rechecking its attempt results."""
-    if _READERS.get() is not None:
-        yield
+    """Reuse readers across readings, with optional candidates scoped to one delivery pass."""
+    readers = _READERS.get()
+    if readers is not None:
+        yield readers
         return
-    readers = _Reading(delivery_candidates=delivery_candidates)
+    readers = _Reading()
     if store is not None and isinstance(getattr(store, 'dir', None), Path) and callable(getattr(store, '_load_current', None)):
         readers.stores[store.dir.absolute()] = store
     if attempts is not None and isinstance(getattr(attempts, 'dir', None), Path) and callable(getattr(attempts, '_all_current', None)):
         readers.attempts[attempts.dir.absolute()] = attempts
+        if delivery_candidates and isinstance(attempts, Attempts):
+            readers.delivery_attempts = _DeliveryAttemptPass(attempts)
     token = _READERS.set(readers)
     try:
-        yield
+        yield readers
     finally:
         _READERS.reset(token)
+        if readers.delivery_attempts is not None:
+            readers.delivery_attempts.close()
+
+
+def delivery_attempt_pass(runtime):
+    readers = _READERS.get()
+    if readers is not None and readers.delivery_attempts is not None:
+        candidates = readers.delivery_attempts
+        if candidates.attempts.dir.absolute() == (runtime / 'post' / 'attempts').absolute():
+            return candidates
+    return None
 
 
 def delivery_candidate_results(runtime):
-    """Presentation-only results for the delivery duty, rechecked against current attempt files."""
-    readers = _READERS.get()
-    if readers is not None and readers.delivery_candidates:
-        reader = readers.attempts.get((runtime / 'post' / 'attempts').absolute())
-        if reader is not None:
-            return reader.delivery_results()
-    return None
+    """Selection and observation only. Delivery admission reads current attempts."""
+    candidates = delivery_attempt_pass(runtime)
+    return candidates.results() if candidates is not None else None
 
 
 @contextmanager
@@ -1947,6 +1958,10 @@ UNSETTLED = ("unacted", "uncertain")
 HELD = (*ACCEPTED, "blind", None, "pending", "abandoned", "uncertain", "not-in-closed-record")
 
 
+def attempt_holds_delivery(result, *, for_launch=False):
+    return result in HELD or result == 'unacted' and not for_launch  # law: one-door
+
+
 @dataclass(frozen=True)
 class Attempt:
     """One delivery attempt, written before the door types; its result written after."""
@@ -2202,7 +2217,8 @@ class Attempts:
 
     @staticmethod
     def _inventory_stamp(info):
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                info.st_mode, info.st_nlink)
 
     @staticmethod
     def _inventory_children(folder, *, on_missing=None):
@@ -2362,6 +2378,14 @@ class Attempts:
         self._delivery_results = self.inventory_snapshot(records), results
         return results
 
+    def delivery_inventory_watchable(self):
+        """Single-link regular publications can be observed through their directory."""
+        if not self._inventory_complete or self._delivery_results is None:
+            return False
+        _, active, retired, _ = self._delivery_results[0]
+        return all(stat.S_ISREG(stamp[-2]) and stamp[-1] == 1
+                   for stamps in (active, retired) for stamp in stamps.values())
+
     def last_results(self, seat: str) -> dict[str, str | None]:
         return self.latest(seat)
 
@@ -2388,14 +2412,10 @@ class Attempts:
         never wakes, so it is never delivered at all (law: open-until-closed).
         """
         results = self.latest() if results is None else results
-        held = HELD
 
         def skipped(identifier: str) -> bool:
-            # Only a message with an attempt is judged by its latest result; one never attempted is not held.
-            if identifier not in results:
-                return False
-            result = results[identifier]
-            return result in held or result == "unacted" and not for_launch  # law: one-door
+            # No attempt and an unfinished attempt are distinct observations.
+            return identifier in results and attempt_holds_delivery(results[identifier], for_launch=for_launch)
 
         reserved = set()
         read = store.read_ids(seat)  # messages this seat has already read whole are not delivered again
@@ -2425,6 +2445,77 @@ class Attempts:
             return waiting
         settled = store.settled_notices(seat)
         return [m for m in waiting if m.id not in settled]
+
+
+class _DeliveryAttemptPass:
+    """Reuse a complete metadata reading only within one covered delivery pass."""
+
+    def __init__(self, attempts):
+        self.attempts = attempts
+        self._folders = (attempts.dir, attempts.dir.parent / 'retired/index')
+        self._watches = {}
+        self._results = None
+
+    def close(self):
+        self._results = None
+        for _, watch in self._watches.values():
+            if watch is not None:
+                watch.close()
+        self._watches.clear()
+
+    @contextmanager
+    def _directory(self, folder):
+        try:
+            fd = post_dir.open_directory(folder, create=False)
+        except FileNotFoundError:
+            yield None, None
+            return
+        try:
+            info = os.fstat(fd)
+            yield fd, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        finally:
+            os.close(fd)
+
+    def _arm(self):
+        from .post_index import DirectoryChanges
+
+        for folder in self._folders:
+            with self._directory(folder) as (fd, stamp):
+                watch = DirectoryChanges(fd, stamp[:2]) if fd is not None else None
+                self._watches[folder] = stamp, watch
+                if watch is not None and watch.fd is None:
+                    return False
+        return True
+
+    def _quiet(self):
+        # A current path must still name the watched directory. The watch
+        # covers changes to JSON children even when directory times are equal.
+        for folder, (stamp, watch) in self._watches.items():
+            with self._directory(folder) as (_, current):
+                if current != stamp or (watch is not None and watch.names() != set()):
+                    return False
+        return True
+
+    def results(self):
+        try:
+            if self._results is not None and self.attempts.inventory_complete() and self._quiet():
+                return self._results
+        except (OSError, ShipError):
+            pass  # the ordinary attempt reader still owns its errors and holds
+        self.close()
+        try:
+            armed = self._arm()
+        except (OSError, ShipError):
+            armed = False
+        results = self.attempts.delivery_results()
+        try:
+            if armed and self.attempts.delivery_inventory_watchable() and self._quiet():
+                self._results = results
+        except (OSError, ShipError):
+            pass
+        if self._results is None:
+            self.close()
+        return results
 
 
 WAIT_RESCAN_SECONDS = 60.0  # a waiting watch reads every attempt in full at least this often

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import auth_failure, human_wake, post, recovery, service, turn_failure
+from quarterdeck import auth_failure, human_wake, post, post_index, recovery, service, turn_failure
 from quarterdeck.service import Service
 
 
@@ -260,13 +260,14 @@ def test_human_wake_stays_outside_the_crew_reading_scope(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def human_delivery(tmp_path):
+def human_delivery(tmp_path, request):
     from quarterdeck import ship, trusted_files
     from quarterdeck.harness.synthetic_record import PiShape
     from quarterdeck.seat import Launched
     from quarterdeck.tmux import Pane
 
-    (tmp_path / 'ship.toml').write_text('''
+    human = 'true' if getattr(request, 'param', True) else 'false'
+    (tmp_path / 'ship.toml').write_text(f'''
 [ship]
 name = "fictional"
 operator = "operator"
@@ -275,9 +276,17 @@ code = "checkout"
 provider = "synthetic"
 [sessions.office]
 title = "Generated"
-human = true
+human = {human}
+[sessions.crew]
+title = "Generated crew"
 [seats.reader]
 session = "office"
+role = "reviewer"
+harness = "fake"
+pool = "fake"
+model = "synthetic"
+[seats.worker]
+session = "crew"
 role = "reviewer"
 harness = "fake"
 pool = "fake"
@@ -296,7 +305,9 @@ model = "synthetic"
             return self.current_pane if identifier == pane.id else None
 
         def capture(self, identifier, **options):
-            draft = f'  {self.box}\n' if self.box else ''
+            lines = self.box.count('\n')
+            shown = f'[Pasted text #1 +{lines} lines]' if lines else self.box
+            draft = f'  {shown}\n' if shown else ''
             return f'────────\n{draft}────────\nfake pi · model synthetic · effort high · idle'
 
         def paste(self, identifier, text):
@@ -313,6 +324,7 @@ model = "synthetic"
     terminal = Terminal()
     svc = Service(ship.load(tmp_path), terminal)
     seat = svc.seat('reader')
+    svc.resolved_seats = lambda: [seat]
     now = post.now() - timedelta(hours=1)
     Launched(pane.id, pane.pid, now.isoformat(), 'fake', None, ['fake'], 'fake', harness='fake').write(
         seat.trusted / trusted_files.LAUNCH)
@@ -327,9 +339,21 @@ model = "synthetic"
     svc.ledger.close()
 
 
-def test_a_quiet_human_pass_shares_one_full_attempt_inventory(human_delivery, monkeypatch):
+def test_stable_pass_shares_one_inventory_across_crew_wake_and_alarm(human_delivery, monkeypatch):
     w = human_delivery
-    complete_reads, metadata_reads, folds = [], [], []
+    crew = w.svc.seat('worker')
+    w.svc.resolved_seats = lambda: [crew, w.seat]
+    (w.svc.runtime / 'post/retired/index').mkdir(parents=True)
+    alarm = w.svc.needs_human
+    alarms = []
+
+    def observe(seat):
+        alarms.append(seat.name)
+        if seat is w.seat:
+            alarm(seat)
+
+    monkeypatch.setattr(w.svc, 'needs_human', observe)
+    complete_reads, metadata_reads, folds, selections = [], [], [], []
     full, metadata, fold = w.svc.attempts._all_current, w.svc.attempts._inventory_metadata, w.svc.attempts.latest
 
     def full_read(**kwargs):
@@ -344,31 +368,74 @@ def test_a_quiet_human_pass_shares_one_full_attempt_inventory(human_delivery, mo
         folds.append(True)
         return fold(**kwargs)
 
+    undelivered = post.Attempts.undelivered
+
+    def selected(self, store, seat, **kwargs):
+        selections.append((seat, kwargs.get('results')))
+        return undelivered(self, store, seat, **kwargs)
+
     monkeypatch.setattr(w.svc.attempts, '_all_current', full_read)
     monkeypatch.setattr(w.svc.attempts, '_inventory_metadata', inventory)
     monkeypatch.setattr(w.svc.attempts, 'latest', latest)
-    w.svc.deliveries()
-    assert len(complete_reads) == len(folds) == 1
-    assert len(metadata_reads) == 3  # crew selection, initial human observation, and the alarm recheck
-    w.svc.deliveries()
-    assert len(complete_reads) == len(folds) == 1
-    assert len(metadata_reads) == 6
+    monkeypatch.setattr(post.Attempts, 'undelivered', selected)
+    for count in (1, 2):
+        selections.clear()
+        w.svc.deliveries()
+        assert len(complete_reads) == len(folds) == 1
+        assert len(metadata_reads) == count
+        assert [seat for seat, _ in selections] == [crew.name, w.seat.name, w.seat.name]
+        first = selections[0][1]
+        assert first is not None and all(results is first for _, results in selections)
+    assert alarms == [crew.name, w.seat.name] * 2
     assert not w.terminal.typed and not w.svc.wake_errors
+
+
+def change_result_in_place(path):
+    original = path.read_text()
+    status, directory = path.stat(), path.parent.stat()
+    replacement = original.replace('"delivered"', '"withheld" ')
+    assert len(replacement) == len(original) and replacement != original
+    path.write_text(replacement)
+    os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns))
+    assert path.stat().st_ino == status.st_ino and path.stat().st_mtime_ns == status.st_mtime_ns
+    assert path.parent.stat().st_mtime_ns == directory.st_mtime_ns
+
+
+@pytest.mark.parametrize('archived', [False, True])
+def test_delivery_sees_edit_between_crew_lanes(tmp_path, archived):
+    w = world(tmp_path)
+    other = SimpleNamespace(name='other', session=w.seat.session, is_up=True,
+                            ship=w.seat.ship, launched=w.seat.launched)
+    w.svc.resolved_seats = lambda: [w.seat, other]
+    message = w.svc.store.new('order', 'operator', other.name, 'Second seat task')
+    attempt = w.svc.attempts.open(message, other.name, '%1', 123, other.launched().at)
+    w.svc.attempts.close(attempt, 'delivered')
+    path = attempt.path
+    if archived:
+        folder = w.seat.ship.runtime / 'post/retired/index'
+        folder.mkdir(parents=True)
+        batch = folder / 'batch.json'
+        batch.write_text(json.dumps({'format': 1, 'attempts': {path.name: json.loads(path.read_text())}}))
+        path.unlink()
+        path = batch
+
+    alarm = w.svc.needs_human
+
+    def between_lanes(seat):
+        alarm(seat)
+        if seat is w.seat:
+            change_result_in_place(path)
+
+    w.svc.needs_human = between_lanes
+    w.svc.deliveries()
+    assert w.delivered == [message.id] and w.alarms == [w.seat.name, other.name]
 
 
 def test_human_alarm_sees_an_attempt_edited_between_its_two_readings(human_delivery):
     w = human_delivery
     with post.reader_scope(store=w.svc.store, attempts=w.svc.attempts, delivery_candidates=True):
         assert not human_wake.metadata_context(w.seat, reuse_candidates=True)[1]
-        path = w.attempt.path
-        original = path.read_text()
-        status, directory = path.stat(), path.parent.stat()
-        replacement = original.replace('"delivered"', '"withheld" ')
-        assert len(replacement) == len(original) and replacement != original
-        path.write_text(replacement)
-        os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns))
-        assert path.stat().st_ino == status.st_ino and path.stat().st_mtime_ns == status.st_mtime_ns
-        assert path.parent.stat().st_mtime_ns == directory.st_mtime_ns
+        change_result_in_place(w.attempt.path)
         assert human_wake.status(w.seat) == 'human wake awaiting service observation'
 
 
@@ -396,6 +463,92 @@ def test_an_uncertain_human_observation_rereads_the_attempts(human_delivery, mon
         assert not w.svc.attempts.inventory_complete()
         assert human_wake.status(w.seat) is None
     assert len(complete_reads) == 2
+
+
+def test_incomplete_intervening_read_forces_validation_even_with_quiet_watches(human_delivery, monkeypatch):
+    w = human_delivery
+    inventories = []
+    inventory = w.svc.attempts._inventory_metadata
+
+    def incomplete_once():
+        active, retired, complete = inventory()
+        inventories.append(True)
+        return active, retired, complete and len(inventories) != 2
+
+    monkeypatch.setattr(w.svc.attempts, '_inventory_metadata', incomplete_once)
+    with post.reader_scope(store=w.svc.store, attempts=w.svc.attempts, delivery_candidates=True):
+        assert not human_wake.metadata_context(w.seat, reuse_candidates=True)[1]
+        assert w.svc.attempts.inventory_complete()
+        w.svc.attempts.all()
+        assert not w.svc.attempts.inventory_complete()
+        assert human_wake.status(w.seat) is None
+        assert w.svc.attempts.inventory_complete()
+    assert len(inventories) == 3
+
+
+@pytest.mark.parametrize('loss', ['setup', 'drain', 'missing', 'alias'])
+def test_uncertain_watch_uses_ordinary_inventory(human_delivery, monkeypatch, tmp_path, loss):
+    w = human_delivery
+    inventories = []
+    inventory = w.svc.attempts._inventory_metadata
+
+    def read():
+        inventories.append(True)
+        return inventory()
+
+    monkeypatch.setattr(w.svc.attempts, '_inventory_metadata', read)
+    if loss == 'setup':
+        monkeypatch.setattr(post_index.DirectoryChanges, '__init__',
+                            lambda self, *_: setattr(self, 'fd', None))
+    alias = tmp_path / 'alternate'
+    if loss == 'alias':
+        os.link(w.attempt.path, alias)
+    with post.reader_scope(store=w.svc.store, attempts=w.svc.attempts, delivery_candidates=True):
+        assert not human_wake.metadata_context(w.seat, reuse_candidates=True)[1]
+        if loss == 'drain':
+            monkeypatch.setattr(post_index.DirectoryChanges, 'names', lambda self: None)
+        elif loss == 'missing':
+            w.attempt.path.parent.rename(w.attempt.path.parent.with_name('moved'))
+        if loss == 'alias':
+            change_result_in_place(alias)
+        elif loss != 'missing':
+            change_result_in_place(w.attempt.path)
+        assert human_wake.status(w.seat) == 'human wake awaiting service observation'
+    assert len(inventories) == 2
+
+
+@pytest.mark.parametrize('human_delivery', [False], indirect=True)
+@pytest.mark.parametrize('late_result', [None, 'delivered'])
+def test_generated_crew_send_reads_current_attempts_before_opening(human_delivery, monkeypatch, late_result):
+    w = human_delivery
+    w.svc.attempts.close(w.attempt, 'withheld')
+    deliver = w.svc.deliver
+    history = w.svc.attempts.for_message
+    candidates, current = [], []
+
+    def selected(seat, messages):
+        candidates.extend(message.id for message in messages)
+        if late_result is not None:
+            w.svc.attempts.close(w.attempt, late_result)
+        return deliver(seat, messages)
+
+    def read(identifier):
+        assert post._READING.get() is None
+        rows = history(identifier)
+        current.append(rows[-1].result)
+        return rows
+
+    monkeypatch.setattr(w.svc, 'deliver', selected)
+    monkeypatch.setattr(w.svc.attempts, 'for_message', read)
+    w.svc.deliveries()
+    assert candidates == [w.message.id]
+    assert current == [late_result or 'withheld']
+    if late_result is None:
+        assert w.terminal.typed == w.terminal.entered == [post.typed([w.message])]
+        assert w.svc.attempts.latest()[w.message.id] == 'delivered'
+    else:
+        assert w.terminal.typed == w.terminal.entered == []
+        assert len(history(w.message.id)) == 1
 
 
 @pytest.mark.parametrize('late', ['none', 'attempt', 'record', 'box', 'pane', 'watch', 'receipt', 'after-paste'])

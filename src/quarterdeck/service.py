@@ -1286,8 +1286,10 @@ class Service:
     def deliveries(self) -> None:
         from . import program_rollout
 
-        with post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True):
-            select_results = getattr(self.attempts, 'delivery_results', self.attempts.latest)
+        with post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers:
+            candidates = readers.delivery_attempts
+            select_results = candidates.results if candidates is not None else getattr(
+                self.attempts, 'delivery_results', self.attempts.latest)
             results = select_results()
             if not getattr(self.attempts, 'inventory_complete', lambda: False)():
                 service_wait.defer(self)
@@ -1322,6 +1324,10 @@ class Service:
                             self.human_wake_error(seat, 'alarm', error)
                         continue
                     with post.reading_pass(store=self.store, attempts=self.attempts, delivery_candidates=True):
+                        if candidates is not None:
+                            results = candidates.results()
+                            if not self.attempts.inventory_complete():
+                                service_wait.defer(self)
                         pending = [m for m in self.attempts.undelivered(self.store, seat.name, results=results) if self._due(m, seat)]
                     if pending and seat.is_up:
                         service_wait.defer(self)
@@ -1585,6 +1591,11 @@ class Service:
                 # Read mutable history before the first delivery write, while TERM
                 # may still exit immediately. Keep attempt creation through submit together.
                 history = self.attempts.for_message(message.id)
+                if not resend and post.delivery_attempt_pass(self.runtime) is not None:
+                    if not self.attempts.inventory_complete():
+                        return f'{message.short} to {seat.name} · current attempt inventory incomplete; delivery waits'
+                    if history and post.attempt_holds_delivery(history[-1].result):
+                        return f'{message.short} to {seat.name} · current attempt holds delivery'
                 delivery_scope.enter_context(shutdown.transaction_scope(self))
                 attempt = self.attempts.open(message, seat.name, bound['pane'], bound['pid'], bound['launch'])
                 text = post.typed([message], second=(message.id,) if resend else ())  # a resend says it is one
