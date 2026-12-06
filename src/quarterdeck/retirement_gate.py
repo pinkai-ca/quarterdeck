@@ -103,6 +103,19 @@ class Sweep:
     reading: Reading
     names: frozenset | None = None
     visited: set = field(default_factory=set)
+    preliminary: tuple | None = None
+
+    def covered(self, visited):
+        if visited is None:
+            return True
+        inventory, start, end = visited
+        size = len(inventory.finished)
+        previous, following, count = self.preliminary or (None, 0, 0)
+        if previous is not inventory or following != start:
+            count = 0
+        count = min(size, count + end - start)
+        self.preliminary = inventory, (0 if end == size else end), count
+        return count == size
 
 
 class Gate:
@@ -154,12 +167,12 @@ class Gate:
             return
         if progress.names is None:
             return  # a recovery, not a whole eligibility sweep
-        if (getattr(progress, 'expired_negatives', False)
-                or self.sweep.names is not None and self.sweep.names != progress.names):
+        if getattr(progress, 'expired_negatives', False):
             self.sweep = Sweep(after)
-        self.sweep.names = progress.names
+        self.sweep.names = (self.sweep.names or frozenset()) | progress.names
         self.sweep.visited.update(progress.visited)
-        if (not result.get('paused') and not getattr(progress, 'watch_pending', False)
+        covered = self.sweep.covered(getattr(progress, 'preliminary', None))
+        if (covered and not result.get('paused') and not getattr(progress, 'watch_pending', False)
                 and self.sweep.visited >= self.sweep.names):
             self.certificate = after
             self.until = finished + interval

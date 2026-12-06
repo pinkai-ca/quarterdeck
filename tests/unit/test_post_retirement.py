@@ -3,6 +3,7 @@
 from collections import Counter
 from types import SimpleNamespace
 import json
+import time
 
 import pytest
 
@@ -425,22 +426,64 @@ def test_slow_preliminary_pass_yields_work_to_later_seats(tmp_path, monkeypatch,
 
 
 def test_preliminary_limit_rotates_over_the_unchanged_inventory(tmp_path, monkeypatch):
-    s = service(tmp_path)
-    attempts = [delivery(s, closed=False)[1] for _ in range(6)]
-    visits = []
-    old_decision = retirement._Eligibility.decision
+    time_ns = time.time_ns
+    monkeypatch.setattr(time, 'time_ns', lambda: time_ns() + 10 * post.POST_TIMESTAMP_TICK_NS)
+    s = service(tmp_path / 'runtime')
+
+    def open_attempt(name):
+        message, attempt, journal = delivery(s, name=name, closed=False)
+        journal.unlink()
+        journal.parent.rmdir()
+        return message, attempt
+
+    names = ('first', 'second', 'third')
+    attempts = [open_attempt(name)[1] for name in names for _ in range(2)]
+    paths = {attempt.path.name: tmp_path / (attempt.path.name + '.jsonl') for attempt in attempts}
+    visited, locked = [], []
+    decide, select = retirement._Eligibility.decision, retirement.select_seat
 
     def decision(eligibility, attempt):
         if eligibility.preliminary:
-            visits.append(attempt.path.name)
-        return old_decision(eligibility, attempt)
+            visited.append(attempt.path.name)
+            if attempt.path.name in paths:
+                eligibility.evidence.paths.add(paths[attempt.path.name])
+        return decide(eligibility, attempt)
+
+    def select_seat(service, name, *args, **kwargs):
+        locked.append(name)
+        return select(service, name, *args, **kwargs)
+
+    def sweep(deferred, selected):
+        locked.clear()
+        assert retirement.run(s, complete_reads=True) == dict(attempts=0, journals=0)
+        assert s.post_retirement_observation['preliminary_deferred'] == deferred
+        assert sorted(locked) == list(selected)
 
     monkeypatch.setattr(retirement, 'PRELIMINARY_LIMIT', 2)
     monkeypatch.setattr(retirement._Eligibility, 'decision', decision)
-    for _ in range(3):
-        assert retirement.run(s, complete_reads=True) == dict(attempts=0, journals=0)
-        assert s.post_retirement_observation['preliminary_deferred'] == 4
-    assert visits == [attempt.path.name for attempt in attempts]
+    monkeypatch.setattr(retirement, 'select_seat', select_seat)
+
+    sweep(4, names)
+    sweep(2, names)
+    sweep(0, ())
+    assert visited == [attempt.path.name for attempt in attempts]
+    assert s._post_retirement_reads.records == set(paths.values())
+    sweep(0, ())
+
+    last, _ = open_attempt('first')
+    for deferred in (5, 3, 1, 0):
+        sweep(deferred, names if deferred else ())
+    sweep(0, ())
+
+    s.store.new('report', last.to, 'ship', 'Late closure', re=last.id)
+    for _ in range(4):
+        locked.clear()
+        result = retirement.run(s, complete_reads=True)
+        if result['attempts']:
+            break
+        assert locked == []
+    assert result == dict(attempts=1, journals=0)
+    assert locked == ['first']
 
 
 def test_batch_never_syncs_and_publishes_index_before_moves_and_completion_after(tmp_path, monkeypatch):

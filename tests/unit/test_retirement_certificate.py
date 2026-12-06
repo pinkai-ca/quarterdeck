@@ -125,6 +125,39 @@ def test_zero_move_slices_carry_cursor_but_certify_only_after_complete_sweep(tmp
     assert s.post_retirement_gate.certificate is not None
 
 
+@pytest.mark.parametrize('late_closure', [False, True])
+def test_bounded_preliminary_coverage_only_certifies_one_stable_reading(tmp_path, clock, monkeypatch, late_closure):
+    s = service(tmp_path, ('alpha', 'beta', 'omega'))
+    orders = []
+    for name in s.ship.seats:
+        (s.runtime / 'post' / 'pending' / name).rmdir()
+        for _ in range(2):
+            message = s.store.new('order', 'lead', name, 'Synthetic open task')
+            attempt = s.attempts.open(message, name, '%1', 100, '2000-01-01T00:00:00+00:00')
+            s.attempts.close(attempt, 'delivered')
+            orders.append((message, attempt))
+    first, attempt = orders[0]
+    monkeypatch.setattr(retirement, 'PRELIMINARY_LIMIT', 2)
+
+    for _ in range(2):
+        retirement.due(s, idle=True)
+        assert s.post_retirement_gate.certificate is None
+
+    if late_closure:
+        s.store.new('report', first.to, 'ship', 'Late closure', re=first.id)
+
+    retirement.due(s, idle=True)
+    if late_closure:
+        assert s.post_retirement_gate.certificate is None
+        assert attempt.path.is_file()  # the later positions still got their turn
+        retirement.due(s, idle=True)
+        assert s.logs[-1][1]['attempts'] == 1
+        assert retirement.retired(attempt.path, s.runtime).is_file()
+    else:
+        assert s.post_retirement_gate.certificate is not None
+        assert attempt.path.is_file()
+
+
 @pytest.mark.parametrize('problem', ['failed', 'blocked', 'partial', 'young', 'unreadable', 'clock-backward'])
 def test_uncertain_sweeps_never_certify(tmp_path, clock, monkeypatch, problem):
     s = service(tmp_path)

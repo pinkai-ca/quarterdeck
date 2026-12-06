@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import hashlib
 from pathlib import Path
@@ -533,6 +533,9 @@ def _selection(service, records, messages, progress):
     complete = service.store.inventory_complete() and inventory.stamped
     if not complete:
         progress.blocked = True
+        inventory.next_candidate = 0
+        inventory.covered = False
+        inventory.record_paths.clear()
     unfinished = inventory.unfinished
     if complete:
         skipped = len(unfinished) if cache.unfinished is unfinished else sum(
@@ -549,17 +552,20 @@ def _selection(service, records, messages, progress):
     candidates, pinned, pinned_seats = set(), {}, set()
     count = 0
     progress.phase = 'eligibility'
-    # Leave half the available work time for seat locks and moves. If the
-    # filter cannot finish, the full inventory still tells us which seats to try.
+    # Leave half the available work time for seat locks and moves.
     stop = (time.monotonic() + progress.deadline) / 2
     size = len(inventory.finished)
     offset = inventory.next_candidate
-    for index in range(size):
-        position = (offset + index) % size
+    for position in range(offset, size):
+        index = position - offset
         if index >= PRELIMINARY_LIMIT or time.monotonic() >= stop:
             inventory.next_candidate = position
-            progress.preliminary_deferred = size - index
-            candidates.update(inventory.by_seat)
+            progress.preliminary = inventory, offset, position
+            if complete:
+                inventory.record_paths.update(eligibility.evidence.paths)
+            if not inventory.covered:
+                progress.preliminary_deferred = size - position
+                candidates.update(inventory.by_seat)
             return candidates, pinned, pinned_seats, count + progress.preliminary_deferred
         if index % 32 == 0:
             progress()
@@ -611,8 +617,12 @@ def _selection(service, records, messages, progress):
         elif complete:
             progress.reasons[reason] += 1
             cache.remember(name, stamp, reason, witness, progress.start)
+    progress.preliminary = inventory, offset, size
     if complete:
-        progress.reads.retain(eligibility.evidence.paths)
+        inventory.covered = True
+        inventory.record_paths.update(eligibility.evidence.paths)
+        progress.reads.retain(inventory.record_paths)
+        inventory.record_paths.clear()
     inventory.next_candidate = 0
     return candidates, pinned, pinned_seats, count
 
@@ -627,6 +637,8 @@ class _AttemptView:
     finished: list
     by_seat: dict
     next_candidate: int = 0  # where to resume filtering an unchanged inventory
+    covered: bool = False
+    record_paths: set = field(default_factory=set)
 
 
 def _attempt_view(records, reader, progress):
@@ -727,6 +739,7 @@ class _Progress:
         self.selection_incomplete = False
         self.examined = self.skipped = self.locked_examined = 0
         self.preliminary_deferred = 0
+        self.preliminary = None
         self.reasons = dict.fromkeys(NEGATIVE_REASONS, 0)
 
     def attempts(self):
