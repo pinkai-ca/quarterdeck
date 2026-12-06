@@ -30,13 +30,16 @@ KINDS = ('provider refusal', 'provider error', 'program error', AUTHENTICATION)
 REFUSAL = 'provider refusal'
 
 
-def metadata(path: Path) -> str:
+def metadata(path: Path, *, expected=None) -> str:
     """Read only a bounded regular operational file, with a stable opened identity."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > MAX_BYTES:
             raise ValueError('unproved operational metadata')
+        if expected is not None and expected != (
+                before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+            raise ValueError('operational metadata replaced before opening')
         raw = bytearray()
         while len(raw) <= MAX_BYTES:
             part = os.read(fd, min(4096, MAX_BYTES + 1 - len(raw)))

@@ -5,12 +5,18 @@ covers native screens, expiring grants, disk space and changes outside these hin
 No Facts, record state or screen is reused by this scheduler.
 """
 
+from datetime import datetime
+import json
+from pathlib import Path
+import re
 import stat
 
-from . import stalled_turn, trusted_files
+from . import compaction, human_wake, pending, post, stalled_turn, trusted_files, turn_failure
 from .harness.scratch import BINDINGS as SCRATCH_BINDINGS
 from .move_hold import WALL_MOVE
 from .service_timing import StatusMetadataFamily, StatusMetadataSource, StatusTrustedInputKind
+from .ship import ShipError
+from .tmux import TmuxError
 
 
 def fingerprint(path):
@@ -160,6 +166,149 @@ def alert_change(ship, before, after):
             return False
         changed = True
     return changed
+
+
+QUIET_FILES = {trusted_files.HUMAN_WAKE_STATUS, trusted_files.TURN_FAILURE, stalled_turn.FACT}
+FACT_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, ShipError, TmuxError)
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('duplicate observation field')
+    return fields
+
+
+def _timed(value):
+    return isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None
+
+
+def _identity_matches(observed, current, time_key):
+    return (current is not None and isinstance(observed, dict) and observed == current
+            and type(observed['pid']) is int and observed['pid'] > 0
+            and isinstance(observed['pane'], str) and bool(observed['pane'])
+            and isinstance(observed['harness'], str) and bool(observed['harness'])
+            and _timed(observed[time_key]))
+
+
+def _same_record_source(seat, source):
+    if not isinstance(source, dict) or source.keys() != {'record', 'fingerprint'}:
+        return False
+    stamp = source['fingerprint']
+    return (isinstance(source['record'], str) and bool(source['record'])
+            and isinstance(stamp, list) and len(stamp) == 2
+            and all(isinstance(part, list) and len(part) == 6 and type(part[0]) is bool
+                    and all(type(number) is int for number in part[1:]) for part in stamp)
+            and stamp[0][0] is True and human_wake.record_stamp(seat) == source)
+
+
+def _quiet_watch(service, seat):
+    watch = post.watch_reading(seat.ship.runtime, seat.name)
+    if watch.reason or watch.armed is None:
+        return None
+    if watch.armed:
+        # A live watch owns delivery. With its generation proved, no waking line is due.
+        if watch.generation is None:
+            return None
+        proof = human_wake.load(seat)
+    else:
+        checked, waiting, proof, reason = human_wake.metadata_context(seat)
+        if (watch != checked or waiting or reason or not service.store.inventory_complete()
+                or not service.attempts.inventory_complete()):
+            return None
+    if proof is not None and proof.data['phase'] != 'cancelled':
+        return None
+    return watch
+
+
+def _quiet_fact(service, seat, name, row):
+    if name == stalled_turn.FACT:
+        if (row.keys() == {'version', 'launch', 'open', 'evidence', 'since'}
+                and type(row['version']) is int and row['version'] == stalled_turn.VERSION
+                and row['open'] is False and isinstance(row['evidence'], str)
+                and re.fullmatch('[0-9a-f]{64}', row['evidence']) and _timed(row['since'])
+                and _identity_matches(row['launch'], compaction.key_for(seat.launched()), 'at')):
+            return row['launch']
+        return None
+
+    if type(row.get('format')) is not int or row['format'] != 1:
+        return None
+    if name == trusted_files.TURN_FAILURE:
+        if (row.keys() == {'format', 'identity', 'record', 'fingerprint', 'failure'}
+                and row['failure'] is None and _identity_matches(row['identity'], turn_failure.identity(seat), 'at')
+                and _same_record_source(seat, {'record': row['record'], 'fingerprint': row['fingerprint']})):
+            return row['identity'], row['record']
+        return None
+
+    if (row.keys() != {'format', 'identity', 'source', 'reason'} or row['reason'] is not None
+            or not _identity_matches(row['identity'], pending.current_identity(seat), 'launch')
+            or not _same_record_source(seat, row['source'])):
+        return None
+    watch = _quiet_watch(service, seat)
+    if watch is not None:
+        return row['identity'], row['source']['record'], watch
+    return None
+
+
+def _read_quiet(service, seat, path, stamp):
+    try:
+        if not isinstance(stamp, tuple) or len(stamp) != 6 or not stat.S_ISREG(stamp[2]):
+            return None
+        row = json.loads(turn_failure.metadata(path, expected=stamp), object_pairs_hook=_unique_fields)
+        key = _quiet_fact(service, seat, path.name, row)
+        return key if fingerprint(path) == stamp else None
+    except FACT_ERRORS:
+        return None
+
+
+class QuietFacts:
+    """At most one sampled and one accepted row per known fact path."""
+
+    def __init__(self):
+        self.sampled = {}
+        self.accepted = {}
+
+    def before(self, service, prior, current):
+        """Return prior raw inputs with only proved quiet replacements advanced."""
+        prefix = str(service.ship.runtime / trusted_files.TRUSTED) + '/'
+        samples = {}
+        seats = {}
+        with post.reading_pass(store=service.store, attempts=service.attempts, delivery_candidates=True, fresh=True):
+            for path, stamp in current:
+                if not path.startswith(prefix):
+                    continue
+                name, _, file = path[len(prefix):].partition('/')
+                spec = service.ship.seats.get(name)
+                if file not in QUIET_FILES or spec is None or not service.ship.session_of(spec).human:
+                    continue
+                cached = self.sampled.get(path)
+                if cached is not None and cached[0] == stamp:
+                    samples[path] = cached
+                    continue
+                if name not in seats:
+                    try:
+                        seats[name] = service.seat(name)
+                    except FACT_ERRORS:
+                        seats[name] = None
+                seat = seats[name]
+                samples[path] = stamp, _read_quiet(service, seat, Path(path), stamp) if seat is not None else None
+        self.sampled = samples
+        if not isinstance(prior, tuple):
+            return prior
+
+        def compared(path, stamp):
+            old, new = self.accepted.get(path), samples.get(path)
+            if old is not None and new is not None and old[0] == stamp and old[1] is not None and old[1] == new[1]:
+                return path, new[0]
+            return path, stamp
+
+        return tuple(compared(path, stamp) for path, stamp in prior)
+
+    def accept(self):
+        self.accepted = self.sampled
+
+    def clear(self):
+        self.accepted = self.sampled = {}
 
 
 def _metadata_source(ship, path):

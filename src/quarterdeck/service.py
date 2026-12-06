@@ -185,6 +185,7 @@ class Service:
         self.next_status = 0.0
         self.status_checked: float | None = None
         self.status_inputs = None
+        self.status_facts = service_status.QuietFacts()
         self.status_refresh = 0.0
         self.status_full_after = 0.0  # a non-post change waits until then for its reading
         self.status_kept = None  # the last full collection, which a post refresh reuses (watch.Collection)
@@ -712,7 +713,11 @@ class Service:
             # (A post refresh with no kept collection collects in full: publish_status falls back.)
             periodic_due = now >= getattr(self, 'status_refresh', 0.0)
             forced = profile is not None or whole_owed or reversed_clock or files is None or last is None or periodic_due
-            other_due = last is not None and other_now != last[1] and now >= getattr(self, 'status_full_after', 0.0)
+            before = last[1] if last is not None else None
+            facts = getattr(self, 'status_facts', None)
+            if isinstance(other_now, tuple) and (last is None or before != other_now) and facts is not None:
+                before = facts.before(self, before, other_now)
+            other_due = last is not None and other_now != before and now >= getattr(self, 'status_full_after', 0.0)
             post_changed = last is not None and (post_now != last[0] or accounting != last[2])
             if forced or other_due:
                 request = ('full', frozenset())
@@ -728,7 +733,7 @@ class Service:
                 mode = service_timing.StatusMode.FULL
                 if not forced:
                     try:
-                        alerts = service_status.alert_change(self.ship, last[1], other_now)
+                        alerts = service_status.alert_change(self.ship, before, other_now)
                     except (OSError, TypeError, ValueError, AttributeError, ShipError):
                         alerts = False
                     if alerts and not (status_snapshot.requested(self.ship) if requested is None else requested):
@@ -739,6 +744,9 @@ class Service:
                 trigger = service_timing.StatusTrigger.POST
                 mode = service_timing.StatusMode.POST
             else:
+                if before == other_now and before != last[1]:
+                    self.status_inputs = (last[0], before, last[2])
+                    facts.accept()
                 return
             self.heartbeat()
             self.status_request, self.status_done = request, None
@@ -747,7 +755,7 @@ class Service:
             if trigger is service_timing.StatusTrigger.METADATA:
                 (sample.metadata_sources, sample.metadata_unknown_families,
                  sample.metadata_trusted_other_kinds) = service_status.metadata_attribution(
-                    self.ship, last[1], other_now)
+                    self.ship, before, other_now)
             duty = {'full': 'status', 'post': 'status_post', 'metadata': 'status_metadata'}[request[0]]
             with self.timings().measure(duty, status=sample):
                 if profile is not None and request[0] == 'full':
@@ -770,6 +778,11 @@ class Service:
             if done in ('full', 'metadata'):
                 self.status_whole_stale = done == 'metadata'
                 self.status_full_after = finished + FULL_STATUS_INTERVAL
+            if done != 'post' and facts is not None:
+                if isinstance(other_now, tuple):
+                    facts.accept()
+                else:
+                    facts.clear()
             self.status_inputs = (post_now, last[1] if done == 'post' else other_now, accounting)
         except Exception as error:
             self.log('error', step='publish_status', error=repr(error), trace=traceback.format_exc())
