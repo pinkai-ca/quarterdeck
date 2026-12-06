@@ -90,9 +90,9 @@ def test_metadata_directory_inventory_is_local_to_the_presentation(tmp_path, mon
     runtime = tmp_path / 'runtime'
     listings, reads = [], []
     listing, stable = post_dir.list_children, fleet_post.stable_bytes
-    def listed(folder):
+    def listed(folder, **kwargs):
         listings.append(Path(folder))
-        return listing(folder)
+        return listing(folder, **kwargs)
     def read(path):
         reads.append(Path(path))
         return stable(path)

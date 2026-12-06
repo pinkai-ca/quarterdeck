@@ -732,9 +732,11 @@ class Service:
         if getattr(self, 'status_readings', None) is None:
             from .watch import HeldReadings
             self.status_readings = HeldReadings()
+        from .fleet_post import status_worklist
         from .watch import held_readings
         # An unchanged native record is read once across collections, not again in each (watch.HeldReadings).
-        with held_readings(self.status_readings), pending_delivery.journal_reading(self.journal_reader):
+        with (held_readings(self.status_readings), pending_delivery.journal_reading(self.journal_reader),
+              status_worklist(getattr(self, 'fleet_exports', None))):
             if mode != 'full' and kept is not None:
                 options = dict(kept=kept, door_seats=door_seats, observed=sample)
                 if mode == 'metadata':

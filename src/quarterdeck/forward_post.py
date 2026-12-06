@@ -97,10 +97,15 @@ def projected(runtime, message, *, open_obligation=False, imported=_UNREAD):
     return replace(message, to=target) if target else message
 
 
-def stamp(runtime):
-    """A route/declaration change invalidates an existing Store's derived views."""
+def stamp(runtime, *, canonical=False):
+    """Inputs to Store's projected addresses and reply index."""
+    paths = [runtime.parent / 'ship.toml', runtime / 'post' / 'forwarded']
+    if canonical:
+        from .compaction import path
+        paths.append(runtime / 'post' / 'imports')
+        paths.extend(path(runtime, name) for name in sorted(declared(runtime)))
     result = []
-    for item in (runtime.parent / 'ship.toml', runtime / 'post' / 'forwarded'):
+    for item in paths:
         try:
             s = item.stat()
             result.append((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))

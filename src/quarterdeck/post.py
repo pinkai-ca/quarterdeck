@@ -45,6 +45,7 @@ class _Reading:
     values: dict = field(default_factory=dict)
     delivery_candidates: bool = False
     observe_store: tuple[Path, Callable] | None = None
+    names_complete: bool = True
 
 
 @contextmanager
@@ -107,14 +108,27 @@ def store_observation(runtime):
 
 def reading_names(folder):
     """A presentation's directory inventory; None outside a read-only view."""
-    if _READING.get() is None:
+    reading = _READING.get()
+    if reading is None:
         return None
+    key = folder.absolute()
+
+    def missed(name):
+        if name.endswith('.json'):
+            reading.names_complete = False
+
     def read():
         try:
-            return frozenset(name for name, _ in post_dir.list_children(folder))
+            return frozenset(name for name, _ in post_dir.list_children(folder, on_missing=missed))
         except FileNotFoundError:
             return frozenset()
-    return reading_value('names', folder.absolute(), read)
+    return reading_value('names', key, read)
+
+
+def reading_names_complete():
+    """Whether the current pass's name inventories lost any listed post files."""
+    reading = _READING.get()
+    return reading is None or reading.names_complete
 
 
 def reading_missing(folder, name):
@@ -524,6 +538,7 @@ class Store:
                     continue
                 post_dir._link_held(path)
             if not stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                complete = False
                 continue
             record = None if local is not None and local(path.stem) else provenance(runtime, path.stem)
             imports[path.stem] = record
@@ -569,6 +584,8 @@ class Store:
                     validated[path.name] = (key, record, message, certified)
                 else:
                     complete = False  # changed while read: never reused, and the listing stays untrusted
+            if path.name != f'{message.id}.json':
+                complete = False
             messages.append(message)
         self._validated, self._validated_complete = validated, complete
         return messages
@@ -585,9 +602,9 @@ class Store:
                 self._cache = None
                 return [], {}
             checked = time.time_ns()
-            from .forward_post import stamp as forwarding_stamp
+            from .forward_post import stamp as projection_stamp
             stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns,
-                     forwarding_stamp(self.dir.parent.parent))
+                     projection_stamp(self.dir.parent.parent))
             if (self._cache is None or self._cache[0] != stamp or cached_at is None
                     or not cached_at <= started <= checked):
                 with os.scandir(self.dir) as entries:
@@ -651,9 +668,9 @@ class Store:
         try:
             info = os.fstat(descriptor)
             checked = time.time_ns()
-            from .forward_post import stamp as forwarding_stamp
+            from .forward_post import stamp as projection_stamp
             stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns,
-                     forwarding_stamp(self.dir.parent.parent))
+                     projection_stamp(self.dir.parent.parent, canonical=True))
             if (self._cache is None or self._cache[0] != stamp or cached_at is None
                     or not cached_at <= started <= checked):
                 listed = True
@@ -669,7 +686,7 @@ class Store:
                     children = []
                     listed = False
                 messages = self._refresh_messages(children, (stamp[0], stamp[1], stamp[4]), started)
-                self._validated_complete = listed and self._validated_complete
+                self._validated_complete = listed and self._validated_complete and reading_names_complete()
                 imports = self._imports
                 messages.sort(key=lambda m: (m.at, m.id))
                 replies: dict[str, list[Message]] = {}
@@ -695,9 +712,10 @@ class Store:
                 finished = time.time_ns()
                 # Certify only a listing begun after the entire timestamp bucket.
                 # An unsafe listing must be refreshed even when its stamp has aged.
+                projection_times = (max(item[-2:]) for item in stamp[4] if item is not None)
+                newest = max(info.st_mtime_ns, info.st_ctime_ns, max(projection_times, default=0))
                 if (self._validated_complete and all(entry[3] is not None for entry in self._validated.values())
-                        and max(info.st_mtime_ns, info.st_ctime_ns) + POST_TIMESTAMP_TICK_NS
-                        < started <= checked <= finished):
+                        and newest + POST_TIMESTAMP_TICK_NS < started <= checked <= finished):
                     self._cache_at = started
             else:
                 self._cache_at = cached_at
@@ -708,6 +726,13 @@ class Store:
     def all(self) -> list[Message]:
         """Every message, oldest first."""
         return list(self._loaded()[0])
+
+    def certified_inventory_stamp(self, messages):
+        """The complete, aged inventory that supplied this reading, if it has one."""
+        if (self._validated_complete and self._cache_at is not None and self._cache is not None
+                and self._cache[1] == messages):
+            return self._cache[0]
+        return None
 
     def canonical_inventory(self) -> list[Message]:
         """Read afresh, keeping the reader-owned list's identity while its proof holds."""

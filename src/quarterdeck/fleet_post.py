@@ -7,6 +7,8 @@ receipt stands in for the local door/watch's receipt.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 import ctypes
 import errno
@@ -18,11 +20,26 @@ import secrets
 import shlex
 import stat
 import time
+from typing import NamedTuple
 
 from . import trusted_files
 from . import post_dir, ship_locks
 from .fleet import peers, transport_declarations
 from .ship import ShipError
+
+
+_STATUS_WORKLIST = ContextVar('quarterdeck_fleet_status_worklist', default=None)
+_CLASSIFICATION_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, ShipError)
+
+
+@contextmanager
+def status_worklist(worklist):
+    """Use a service's export classification during one status publication."""
+    token = _STATUS_WORKLIST.set(worklist)
+    try:
+        yield
+    finally:
+        _STATUS_WORKLIST.reset(token)
 
 
 def component(value):
@@ -475,7 +492,7 @@ class _LocalReports:
     A no-re report has only its own address. Otherwise require an addressee's
     report on an order, then prove its entire ancestry local. Unknown, missing
     or cyclic history stays a candidate. The one no-follow directory descriptor
-    and memoized reads last only this build; export's before/after directory key
+    and memoized reads last only this build; the before/after directory key
     must still match before any excluded report can be skipped on another pass.
     """
 
@@ -485,6 +502,7 @@ class _LocalReports:
         self.local = {}
         self.forwards = None
         self.directory = None
+        self.complete = True
 
     def __enter__(self):
         return self
@@ -509,16 +527,19 @@ class _LocalReports:
     def proves(self, message):
         try:
             if owner(self.ship.runtime) != self.ship.folder.name:
+                self.complete = False
                 return False
             original = self.source(message.id)
             if original.kind != 'report':
+                self.complete = False
                 return False
             if original.re:
                 parent = self.source(original.re)
                 if parent.kind != 'order' or original.sender != parent.to:
                     return False
             return self._chain_local(original.id)
-        except (OSError, ValueError, KeyError, TypeError, ShipError):
+        except _CLASSIFICATION_ERRORS:
+            self.complete = False
             return False
 
     def _chain_local(self, identifier):
@@ -528,6 +549,7 @@ class _LocalReports:
         current, trail, seen = identifier, [], set()
         while current not in self.local:
             if current in seen:
+                self.complete = False
                 result = False
                 break
             seen.add(current)
@@ -552,12 +574,18 @@ class _LocalReports:
         return result
 
 
+class _CandidateStamp(NamedTuple):
+    declarations: tuple
+    inputs: tuple
+    store: tuple
+
+
 class ExportWorklist:
     """Only the local-message classification is reusable; transport evidence is not.
 
     Local reports prove their original-byte re-chain (or their own no-re
-    address) in one read-only classification. Post, import and forwarding files
-    are immutable, so their directory stamps cover that whole proof. Mutable declarations and compaction reservations
+    address) in one read-only classification. The directories cover immutable
+    posts and routing evidence. Mutable declarations and compaction reservations
     have their own identities. A recent observation never ages into a certificate.
     """
 
@@ -566,13 +594,16 @@ class ExportWorklist:
         self.messages = ()
 
     def stamp(self, ship):
+        from .forward_post import declared, stamp as projection_stamp
+
         result = []
         folders = [ship.runtime / 'post' / name
                    for name in ('', 'store', 'imports', 'forwarded', 'addressed')]
-        files = [ship.folder / 'ship.toml']
-        files += [trusted_files.path(ship.runtime, name, trusted_files.COMPACTION)
-                  for name in getattr(ship, 'forward', {})]
         try:
+            forwarding = set(getattr(ship, 'forward', {})) | set(declared(ship.runtime))
+            files = [ship.folder / 'ship.toml']
+            files += [trusted_files.path(ship.runtime, name, trusted_files.COMPACTION)
+                      for name in sorted(forwarding)]
             for path in folders + files:
                 try:
                     if path in folders:
@@ -590,12 +621,95 @@ class ExportWorklist:
                     continue
                 result.append((info.st_dev, info.st_ino, info.st_mode, info.st_size,
                                info.st_mtime_ns, info.st_ctime_ns))
-        except (OSError, ShipError):
+            _, store, _, _, _, declaration, *_ = result
+            if store is None or declaration is None:
+                return None
+            device, inode, _, _, modified, changed = store
+            projection = projection_stamp(ship.runtime, canonical=True)
+        except _CLASSIFICATION_ERRORS:
             return None
         # Also cover declarations supplied in memory (including service test ships).
         declarations = (str(ship.folder), repr(getattr(ship, 'forward', {})),
                         repr(getattr(ship, 'groups', {})))
-        return declarations, tuple(result)
+        return _CandidateStamp(declarations, tuple(result), (device, inode, modified, changed, projection))
+
+    @contextmanager
+    def read(self, ship, store):
+        """Yield candidates, then certify only an unchanged source reading."""
+        from . import post
+
+        started = time.time_ns()
+        before = self.stamp(ship)
+        certificate, self.certificate = self.certificate, None
+        source = isinstance(store, post.Store) and store.dir == ship.runtime / 'post' / 'store'
+        aged = source and before is not None and all(
+            max(entry[-2:]) + post.POST_TIMESTAMP_TICK_NS < started
+            for entry in before.inputs if entry is not None)
+        if aged and certificate is not None and certificate[0] == before and certificate[1] <= started:
+            candidates, proved = self.messages, True
+        else:
+            # Status may already hold an older Store, import or forwarding view.
+            # No observations from that view are admissible for this proof.
+            with post.reading_pass(store=store, fresh=True):
+                messages = store.all()
+                candidates, complete = self.classify(ship, messages)
+                proved = (aged and complete and self._inputs_valid(ship)
+                          and post.reading_names_complete()
+                          and store.certified_inventory_stamp(messages) == before.store)
+        yield candidates
+        if proved and self.stamp(ship) == before and time.time_ns() >= started:
+            self.messages = tuple(candidates)
+            self.certificate = before, started
+
+    def classify(self, ship, messages):
+        candidates = []
+        with _LocalReports(ship) as reports:
+            for message in messages:
+                try:
+                    keep = self.retained(ship, message, provenance(ship.runtime, message.id), reports)
+                except _CLASSIFICATION_ERRORS:
+                    reports.complete = False
+                    keep = True  # uncertainty keeps work for the ordinary reader
+                if keep:
+                    candidates.append(message)
+            return candidates, reports.complete
+
+    @staticmethod
+    def _inputs_valid(ship):
+        """Read evidence whose ordinary projection may conservatively ignore it."""
+        from . import compaction, post
+        from .forward_post import declared, recorded
+
+        runtime = ship.runtime
+        try:
+            for folder in ('imports', 'forwarded', 'addressed'):
+                directory = runtime / 'post' / folder
+                for name in post.reading_names(directory):
+                    if not name.endswith('.json'):
+                        continue
+                    identifier = name[:-5]
+                    if folder == 'imports':
+                        value = provenance(runtime, identifier)
+                        if (not _evidence(value) or not component(value.get('origin'))
+                                or type(value.get('context')) is not bool):
+                            return False
+                    elif folder == 'forwarded':
+                        value = recorded(runtime, identifier, imported=None)
+                        if (not _evidence(value) or value.get('id') != identifier
+                                or not isinstance(value.get('via'), list) or len(value['via']) < 2
+                                or value['via'][0] != value.get('from') or value['via'][-1] != value.get('to')):
+                            return False
+                        for party in value['via']:
+                            address(party, ship.folder.name)
+                    else:
+                        value = json.loads(stable_bytes(directory / name))
+                        if not _evidence(value) or value.get('id') != identifier:
+                            return False
+            for name in set(getattr(ship, 'forward', {})) | set(declared(runtime)):
+                compaction.load(runtime, name)
+        except _CLASSIFICATION_ERRORS:
+            return False
+        return True
 
     def retained(self, ship, message, imported, reports=None):
         from .forward_post import recorded
@@ -618,30 +732,26 @@ def export(ship, store, *, worklist=None):
     worklist; no receipt, offer, peer or transport observation is cached here.
     The retained list bounds offer reads on the classifying pass too.
     """
-    from . import post
-    started = time.time_ns()
-    busy = False
-    before = worklist.stamp(ship) if worklist is not None else None
-    certificate = worklist.certificate if worklist is not None else None
-    reuse = (before is not None and certificate is not None
-             and certificate[0] == before and certificate[1] <= started)
-    if worklist is not None:
-        worklist.certificate = None  # any failure, including an exception, certifies nothing
     if worklist is None:
-        retained = store.all()
-    elif reuse:
-        retained = list(worklist.messages)
-    else:
-        with post.reading_pass(store=store), _LocalReports(ship) as reports:
-            messages = store.all()
-            retained = []
-            for message in messages:
-                try:
-                    keep = worklist.retained(ship, message, provenance(ship.runtime, message.id), reports)
-                except (OSError, ValueError, KeyError, TypeError, ShipError):
-                    keep = True  # uncertainty cannot remove work; ordinary export reads afresh below
-                if keep:
-                    retained.append(message)
+        errors, _ = _export(ship, store, store.all())
+        return errors
+    with worklist.read(ship, store) as candidates:
+        errors, busy = _export(ship, store, candidates)
+    if errors or busy:
+        worklist.certificate = None
+    return errors
+
+
+def _evidence(value):
+    return (isinstance(value, dict) and type(value.get('format')) is int and value['format'] == 1
+            and isinstance(value.get('sha256'), str) and len(value['sha256']) == 64
+            and all(digit in '0123456789abcdef' for digit in value['sha256']))
+
+
+def _export(ship, store, retained):
+    from . import post
+
+    busy = False
     errors = []
     for message in retained:
         # Imported posts produce offers only through this ship's declared forward.
@@ -660,15 +770,7 @@ def export(ship, store, *, worklist=None):
             busy = True  # a party's post is busy: offered on a later pass, with no hold; nothing is certified
         except (OSError, ValueError, KeyError, ShipError) as error:
             errors.append(_hold_line(f'{post.short_of(message.id)}: outbound held', error))
-    if worklist is not None and not errors and not busy and before is not None:
-        after = worklist.stamp(ship)
-        finished = time.time_ns()
-        times = [max(s[-2:]) for s in before[1] if s is not None]
-        if (before == after and started <= finished
-                and (not times or max(times) + post.POST_TIMESTAMP_TICK_NS < started)):
-            worklist.messages = tuple(retained)
-            worklist.certificate = before, started
-    return errors
+    return errors, busy
 
 
 def destinations(ship, store, message):
@@ -860,19 +962,23 @@ def waiting(ship, store=None, *, reports=None):
         return []
     from . import post
     store = store or post.Store(ship.runtime)
+    worklist = _STATUS_WORKLIST.get()
+    if worklist is None or not isinstance(store, post.Store):
+        if worklist is not None:
+            worklist.certificate = None
+        candidates, _ = ExportWorklist().classify(ship, store.all())
+        return _waiting(ship, store, candidates, reports)
+    # Keep live destination and transport observations out of both the source
+    # proof and the outer status view, which may already have read this Store.
+    with worklist.read(ship, store) as candidates:
+        with post.reading_pass(store=store, fresh=True):
+            return _waiting(ship, store, candidates, reports)
+
+
+def _waiting(ship, store, candidates, reports):
+    from . import post
+
     fleet, pending, latest_reports = peers(ship), {}, {}
-    # Only what export's worklist keeps can have an offer: an imported message, a report not proved local, '@' in the
-    # sender or the addressee, a declared or recorded forward. Every other local message is skipped unread, so a
-    # store's size costs the status line nothing. Uncertainty keeps a message, as export keeps it.
-    worklist, candidates = ExportWorklist(), []
-    with _LocalReports(ship) as local_reports:
-        for message in store.all():
-            try:
-                keep = worklist.retained(ship, message, provenance(ship.runtime, message.id), local_reports)
-            except (OSError, ValueError, KeyError, TypeError, ShipError):
-                keep = True
-            if keep:
-                candidates.append(message)
     for message in candidates:
         imported = provenance(ship.runtime, message.id)
         if imported:

@@ -14,7 +14,9 @@ from tests.unit.test_post_forwarding import forward
 @pytest.fixture
 def clock(monkeypatch):
     clock = SimpleNamespace(now=time.time_ns() + 10 * post.POST_TIMESTAMP_TICK_NS)
-    monkeypatch.setattr(fleet, 'time', SimpleNamespace(time_ns=lambda: clock.now))
+    observed = SimpleNamespace(time_ns=lambda: clock.now, monotonic=time.monotonic, time=time.time)
+    monkeypatch.setattr(fleet, 'time', observed)
+    monkeypatch.setattr(post, 'time', observed)
     return clock
 
 
@@ -277,3 +279,139 @@ def test_report_rechain_and_imported_ancestry_survive_cached_round_trip(pair, cl
     assert wire(left, order) == wire(right, order)
     assert wire(left, report) == wire(right, report)
     assert len([m for m in source.all() if m.id == report.id]) == 1
+
+
+def observation(ship, store, worklist=None):
+    reports = []
+    with fleet.status_worklist(worklist):
+        lines = fleet.status(ship, store, reports=reports)
+    return lines, reports
+
+
+def test_status_fills_export_worklist_and_never_caches_receipts(pair, clock, monkeypatch):
+    left, right, source, destination = pair
+    local_order = source.new('order', 'captain', 'writer', 'Synthetic local order.')
+    source.new('report', 'writer', 'ship', 'Synthetic local report.', re=local_order.id)
+    message = source.new('report', 'ship', 'captain@beta', 'Generated fleet report.')
+    holds = left.runtime / 'post/transport-holds.json'
+    holds.write_text('[]')
+    worklist = fleet.ExportWorklist()
+    before = observation(left, post.Store(left.runtime))
+    assert before[1] == ['ship report to captain@beta: queued']
+    assert observation(left, source, worklist) == before
+    assert worklist.certificate is not None and worklist.messages == (message,)
+
+    fleet.prepare_outbound(left.runtime)
+    (left.runtime / 'post/outbound/beta').mkdir(exist_ok=True)
+
+    def unexpected(*args):
+        pytest.fail('warm status or transport reclassified the store')
+
+    monkeypatch.setattr(worklist, 'classify', unexpected)
+    assert fleet.run(left, source, worklist=worklist) == []
+    assert observation(left, source, worklist) == before
+    stamp = worklist.stamp(left)
+    assert fleet.run(right, destination) == []
+    after = observation(left, post.Store(left.runtime))
+    assert after == ([], ['ship report to captain@beta: fetched by destination ship'])
+    assert worklist.stamp(left) == stamp
+    assert observation(left, source, worklist) == after
+    assert worklist.certificate is not None
+
+    holds.write_text(json.dumps(['beta: generated incoming post held']))
+    assert observation(left, source, worklist) == (['beta: generated incoming post held'], after[1])
+    holds.write_text('malformed')
+    assert observation(left, source, worklist) == (
+        ['cross-ship post state unreadable; messages retained'], after[1])
+
+
+@pytest.mark.parametrize('change', ['append', 'replace', 'declare'])
+def test_status_source_view_is_independent_of_the_held_status_view(pair, clock, change):
+    import shutil
+
+    left, source, message = local(pair)
+    fleet.prepare_outbound(left.runtime)
+    worklist = fleet.ExportWorklist()
+    assert observation(left, source, worklist) == ([], [])
+    assert worklist.certificate is not None
+
+    with post.reading_pass(store=source):
+        assert source.all() == [message]
+        if change == 'replace':
+            previous = source.dir.with_name('previous-store')
+            source.dir.rename(previous)
+            shutil.copytree(previous, source.dir)
+        if change == 'declare':
+            left = forward(left)
+        else:
+            source.new('question', 'writer', 'captain@beta', 'Generated cross-ship arrival.')
+        # The changed input is too recent to certify even though status can read it.
+        clock.now = max(max(item[-2:]) for item in worklist.stamp(left)[1] if item is not None)
+        rows, _ = observation(left, source, worklist)
+        assert rows == ['post to beta: 1 waiting to be fetched, oldest 0m']
+        assert source.all() == [message]
+        assert worklist.certificate is None
+
+    clock.now += post.POST_TIMESTAMP_TICK_NS + 1
+    assert observation(left, source, worklist) == observation(left, post.Store(left.runtime))
+    assert worklist.certificate is not None
+
+
+@pytest.mark.parametrize('evidence', ['incomplete', 'forwarded', 'addressed', 'compaction', 'unreadable'])
+def test_aged_ambiguous_candidate_evidence_never_certifies(pair, clock, monkeypatch, evidence):
+    left, store, message = local(pair)
+    fleet.prepare_outbound(left.runtime)
+    worklist = fleet.ExportWorklist()
+    assert observation(left, store, worklist) == ([], [])
+    assert worklist.certificate is not None
+
+    if evidence == 'incomplete':
+        from quarterdeck import post_dir
+        read = post_dir.list_children
+
+        def incomplete(path, **kwargs):
+            if path == store.dir and (missed := kwargs.get('on_missing')):
+                missed('gone.json')
+            return read(path, **kwargs)
+        monkeypatch.setattr(post_dir, 'list_children', incomplete)
+        (store.dir / 'inventory-change.txt').touch()
+    elif evidence == 'compaction':
+        left = forward(left, 'retired')
+        path = left.runtime / 'trusted/retired/compaction.json'
+        path.parent.mkdir(parents=True)
+        path.write_text('{}')
+    elif evidence == 'unreadable':
+        marker = left.runtime / 'post/addressed'
+        marker.write_text('Generated non-directory evidence.')
+    else:
+        path = left.runtime / 'post' / evidence / (message.id + '.json')
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('{}')
+
+    assert observation(left, store, worklist) == observation(left, post.Store(left.runtime))
+    assert worklist.certificate is None
+
+
+def test_compaction_projection_is_read_again_inside_a_held_status_view(pair, clock):
+    from quarterdeck import compaction
+
+    left, source, message = local(pair)
+    left = forward(left)
+    fleet.prepare_outbound(left.runtime)
+    worklist = fleet.ExportWorklist()
+    assert observation(left, source, worklist)[0]
+    assert worklist.certificate is not None
+    assert worklist.messages[0].to == 'writer@beta'
+    before = worklist.stamp(left)
+
+    with post.reading_pass(store=source):
+        assert source.all()[0].to == 'writer@beta'
+        journal = compaction.new()
+        journal['reserved'] = message.id
+        compaction.save(left.runtime, message.to, journal)
+        current = observation(left, source, worklist)
+        assert worklist.certificate is not None
+        assert worklist.stamp(left) != before
+        assert worklist.messages[0].to == 'captain'
+        assert source.all()[0].to == 'writer@beta'
+    assert current == observation(left, post.Store(left.runtime))

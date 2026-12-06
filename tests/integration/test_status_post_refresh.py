@@ -2,12 +2,16 @@
 
 
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import accounting_health, headlines, post, presentation, servicectl, ship as shipmod, watch
+from quarterdeck import accounting_health, fleet_post, headlines, post, presentation, servicectl, ship as shipmod, watch
+from quarterdeck.service import Service
+from tests.unit.test_fleet_export_worklist import clock  # noqa: F401
+from tests.unit.test_fleet_post import pair  # noqa: F401
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
@@ -85,3 +89,53 @@ def test_waiting_headline_uses_the_oldest_destination_in_full_and_post_only_publ
         assert (facts.waiting, facts.oldest, facts.oldest_waiting_seat) == (1, 8, worker.to)
         assert f'1 waiting, oldest 8m ({worker.to})' in facts.line().split(headlines.SEPARATOR)
         assert presentation.published_line(ship.folder) == facts.line()
+
+
+def test_service_fleet_worklist_preserves_line_alerts_and_summary_in_each_mode(pair, clock, tmux, monkeypatch):
+    left, right, source, destination = pair
+    actor = Service(left, tmux)
+    monkeypatch.setattr(servicectl, 'read_heartbeat', lambda *args, **kwargs: (os.getpid(), 0))
+    monkeypatch.setattr(servicectl, 'read_pass', lambda *args, **kwargs: (os.getpid(), 0, 'pass'))
+    facts_seen = []
+    original = watch._post_fields
+
+    def fields(*args, **kwargs):
+        values = original(*args, **kwargs)
+        facts_seen.append(values['fleet_reports'])
+        return values
+    monkeypatch.setattr(watch, '_post_fields', fields)
+
+    def check(mode, summary):
+        cold = watch.facts(left, tmux, store=post.Store(left.runtime), attempts=post.Attempts(left.runtime))
+        assert cold.fleet_reports == summary
+        actor.status_request = mode, frozenset()
+        assert actor.publish_status()
+        assert actor.status_done == mode
+        cache = json.loads((left.runtime / presentation.NAME).read_text())
+        assert cache['line'] == cold.line()
+        assert cache['alerts'] == headlines.details(cold)
+        assert facts_seen[-1] == summary
+
+    try:
+        with servicectl.acquire_lock(left.runtime):
+            accounting_health.publish(left.runtime, accounting_health.Health(checked=True))
+            order = source.new('order', 'writer', 'captain', 'Generated local history.')
+            source.new('report', 'captain', 'ship', 'Generated local closure.', re=order.id)
+            report = source.new('report', 'ship', 'captain@beta', 'Generated ship-to-ship report.')
+            for _ in range(2):
+                actor.fleet_post()
+            assert actor.fleet_exports.certificate is not None
+
+            def unexpected(*args):
+                pytest.fail('warm service publication reclassified the candidate history')
+
+            monkeypatch.setattr(actor.fleet_exports, 'classify', unexpected)
+            check('full', ['ship report to captain@beta: queued'])
+            check('metadata', ['ship report to captain@beta: queued'])
+            stamp = actor.fleet_exports.stamp(left)
+            assert fleet_post.run(right, destination) == []
+            assert destination.get(report.id).kind == 'report'
+            assert actor.fleet_exports.stamp(left) == stamp
+            check('post', ['ship report to captain@beta: fetched by destination ship'])
+    finally:
+        actor.ledger.close()

@@ -167,7 +167,7 @@ The modules that the framework table does not list, the module of each part amon
 | `durable.py` | a file replaced whole without forcing the write to storage; three fixed records keep a forced write: a delivery's first attempt, a refusal's quarantine and a compaction's transition; in a seat's folder, through `seat_files` |
 | `endpoint_relay.py` | a jailed seat's one way out: the seat's model endpoint, relayed over a Unix socket into a jail that has no network of its own |
 | `fleet.py` | the fleet: an index of the project's declarations, never another configuration |
-| `fleet_post.py` | posts between ships: offered by the sender and fetched by the receiver, each writer in its own runtime |
+| `fleet_post.py` | posts between ships: offered by the sender and fetched by the receiver, each writer in its own runtime. Export and service status share the candidate worklist while the complete Store and its routing evidence still match. Offers, receipts, refusals and holds are read each time. |
 | `tended_access.py` | a crew seat's commands on a ship its own ship tends: the verbs each role may call, the route that clears the seat's own selection and hands the command to the tended ship's own copy, the qualified actor that copy and its service prove again from the tender's declaration, and the tender's alert for a relation it cannot prove |
 | `forward_post.py` | recorded forwarding routes from an old address; the original posts stay as they are |
 | `fresh_handoff.py` | durable crew order, report and idle-break proof for a new conversation; an immediate start on a chosen pool only when the current pool is walled, and the same handoff staged on that pool when the current pool is open |
