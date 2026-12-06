@@ -16,6 +16,7 @@ PROGRAM = textwrap.dedent("""
     from pathlib import Path
     import signal
     import sys
+    from threading import Event
     from types import SimpleNamespace
 
     import quarterdeck
@@ -66,6 +67,24 @@ PROGRAM = textwrap.dedent("""
         shutdown._append = fail
     elif mode == 'ledger-error':
         service.Ledger.close = fail
+        # Put the synchronous ledger error ahead of the queued stop observations.
+        ledger_error_written = Event()
+        append = shutdown._append
+        log = service.Service.log
+
+        def append_after_ledger_error(path, data):
+            ledger_error_written.wait()
+            append(path, data)
+
+        def log_and_release_writer(self, event, **data):
+            log(self, event, **data)
+            if event == 'error' and data.get('step') == 'ledger_close':
+                ledger_error_written.set()
+
+        shutdown._append = append_after_ledger_error
+        service.Service.log = log_and_release_writer
+        # Wait for the generated schedule to drain, bounded by the subprocess timeout.
+        shutdown._wait = lambda event, seconds: event.wait()
     elif mode == 'startup-error':
         def refuse(*args):
             raise ShipError('generated startup refusal')
@@ -164,7 +183,8 @@ def test_only_a_clean_standalone_service_uses_process_exit(tmp_path, mode, statu
             assert [row["event"] for row in rows if row["event"].startswith("stop-")] == events
             assert rows[-1]["event"] == "stop-unwound" and type(rows[-1]["ledger_close_ms"]) is int
             if mode == "ledger-error":
-                assert rows[-2]["step"] == "ledger_close"
+                assert any(row["event"] == "error" and row.get("step") == "ledger_close"
+                           and row.get("error") == "OSError" for row in rows)
         if mode == "delivery-pointer":
             assert (runtime / "service.delivery").read_text() == "retained"
         if mode == "request-claim":
