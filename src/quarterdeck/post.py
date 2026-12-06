@@ -49,12 +49,12 @@ class _Reading:
 
 
 @contextmanager
-def reader_scope(*, store=None, attempts=None):
-    """Reuse validated readers, never their snapshots, across separate readings."""
+def reader_scope(*, store=None, attempts=None, delivery_candidates=False):
+    """Reuse readers across readings. Delivery can opt in to rechecking its attempt results."""
     if _READERS.get() is not None:
         yield
         return
-    readers = _Reading()
+    readers = _Reading(delivery_candidates=delivery_candidates)
     if store is not None and isinstance(getattr(store, 'dir', None), Path) and callable(getattr(store, '_load_current', None)):
         readers.stores[store.dir.absolute()] = store
     if attempts is not None and isinstance(getattr(attempts, 'dir', None), Path) and callable(getattr(attempts, '_all_current', None)):
@@ -64,6 +64,16 @@ def reader_scope(*, store=None, attempts=None):
         yield
     finally:
         _READERS.reset(token)
+
+
+def delivery_candidate_results(runtime):
+    """Presentation-only results for the delivery duty, rechecked against current attempt files."""
+    readers = _READERS.get()
+    if readers is not None and readers.delivery_candidates:
+        reader = readers.attempts.get((runtime / 'post' / 'attempts').absolute())
+        if reader is not None:
+            return reader.delivery_results()
+    return None
 
 
 @contextmanager

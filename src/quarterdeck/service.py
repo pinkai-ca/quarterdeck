@@ -1192,7 +1192,7 @@ class Service:
     def deliveries(self) -> None:
         from . import program_rollout
 
-        with post.reader_scope(store=self.store, attempts=self.attempts):
+        with post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True):
             select_results = getattr(self.attempts, 'delivery_results', self.attempts.latest)
             results = select_results()
             for seat in self.resolved_seats():

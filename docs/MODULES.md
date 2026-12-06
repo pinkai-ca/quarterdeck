@@ -174,7 +174,7 @@ The modules that the framework table does not list, the module of each part amon
 | `group_journal.py` | a group journal read for its terminal marker: one bounded regular file, reached without following a link, the same identity before and after |
 | `group_post.py` | declared groups: a fixed fanout to the members, and one terminal notice |
 | `handoff_refresh.py` | `qd refresh SEAT ORDER`, through the service: one fresh start of a seat on the handoff it posted in answer to the request ORDER, run once for a request and its handoff, each use recorded and shown in status. A refusal before start releases the matching delivery hold when the act can prove that it still owns the transition. |
-| `human_wake.py` | the one fixed waking line for a human seat, through the door, once per watch |
+| `human_wake.py` | the one fixed waking line for a human seat, through the door, once per watch. The delivery duty shares rechecked attempt results for the initial observation and its alarm. Wake admission reads the candidates afresh. |
 | `idle.py` | the one live idle proof that relaunch, failover and selection share |
 | `inbox_watch.py` | a seat's own inbox watch, its retained generation, native binding, and attempt and print evidence |
 | `jail_end.py` | a seat's sandbox ends whole: its tree and orphans at the stop, a hold where they do not end, and the sweep of a stray sandbox |

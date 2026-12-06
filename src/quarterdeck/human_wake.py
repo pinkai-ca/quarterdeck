@@ -253,7 +253,7 @@ def status(seat) -> str | None:
             return reason
         if current_episode:
             return failure or current_episode
-        waiting = post.Attempts(seat.ship.runtime).undelivered(post.Store(seat.ship.runtime), seat.name)
+        waiting = waiting_messages(seat, reuse_candidates=True)
         if watch.armed or not waiting:
             return failure
         try:
@@ -336,11 +336,17 @@ def prior_receipt(seat, record, since, proof=None) -> str | None:
     return None
 
 
+def waiting_messages(seat, *, reuse_candidates):
+    runtime = seat.ship.runtime
+    results = post.delivery_candidate_results(runtime) if reuse_candidates else None
+    return bool(post.Attempts(runtime).undelivered(post.Store(runtime), seat.name, results=results))
+
+
 @post.reading_pass()
-def metadata_context(seat):
+def metadata_context(seat, *, reuse_candidates=False):
     """No native state/input/capture is allowed before every shared hold passes."""
     watch = post.watch_reading(seat.ship.runtime, seat.name)
-    waiting = bool(post.Attempts(seat.ship.runtime).undelivered(post.Store(seat.ship.runtime), seat.name))
+    waiting = waiting_messages(seat, reuse_candidates=reuse_candidates)
     if watch.armed is None:
         return watch, waiting, None, watch.reason
     if recovery.held(seat):
@@ -361,6 +367,7 @@ def metadata_context(seat):
 
 
 def candidate_hold(seat, proof=None) -> str | None:
+    # Wake admission reads the current candidates, including at the door.
     watch, waiting, saved, reason = metadata_context(seat)
     if reason:
         return reason
@@ -576,7 +583,7 @@ def _run(seat, *, observe_delivery=None) -> str | None:
         info = None
     if info is not None and stat.S_ISREG(info.st_mode) and _held_episode(seat, wake, relative):
         return 'human wake receipt uncertain; never resent; inspect human-wake.json'
-    watch, waiting, proof, reason = metadata_context(seat)
+    watch, waiting, proof, reason = metadata_context(seat, reuse_candidates=True)
     if reason:
         return reason
     if proof is not None and proof.data['phase'] != 'cancelled' and changed_launch(seat, proof):

@@ -257,3 +257,210 @@ def test_human_wake_stays_outside_the_crew_reading_scope(tmp_path, monkeypatch):
     w.svc.deliveries()
     assert wakes == [w.seat.name] and not w.delivered
     assert w.alarms == [w.seat.name]
+
+
+@pytest.fixture
+def human_delivery(tmp_path):
+    from quarterdeck import ship, trusted_files
+    from quarterdeck.harness.synthetic_record import PiShape
+    from quarterdeck.seat import Launched
+    from quarterdeck.tmux import Pane
+
+    (tmp_path / 'ship.toml').write_text('''
+[ship]
+name = "fictional"
+operator = "operator"
+code = "checkout"
+[pools.fake]
+provider = "synthetic"
+[sessions.office]
+title = "Generated"
+human = true
+[seats.reader]
+session = "office"
+role = "reviewer"
+harness = "fake"
+pool = "fake"
+model = "synthetic"
+''')
+    pane = Pane('%1', 'office', 'reader', 5001, 100, 24, False, False, None)
+
+    class Terminal:
+        def __init__(self):
+            self.box = ''
+            self.current_pane = pane
+            self.typed = []
+            self.entered = []
+
+        def pane(self, identifier):
+            return self.current_pane if identifier == pane.id else None
+
+        def capture(self, identifier, **options):
+            draft = f'  {self.box}\n' if self.box else ''
+            return f'────────\n{draft}────────\nfake pi · model synthetic · effort high · idle'
+
+        def paste(self, identifier, text):
+            assert identifier == pane.id and self.box == ''
+            self.typed.append(text)
+            self.box = text
+
+        def keys(self, identifier, key):
+            assert identifier == pane.id and key == 'Enter' and self.box
+            self.entered.append(self.box)
+            record.begin(self.box, 'synthetic', 'high')
+            self.box = ''
+
+    terminal = Terminal()
+    svc = Service(ship.load(tmp_path), terminal)
+    seat = svc.seat('reader')
+    now = post.now() - timedelta(hours=1)
+    Launched(pane.id, pane.pid, now.isoformat(), 'fake', None, ['fake'], 'fake', harness='fake').write(
+        seat.trusted / trusted_files.LAUNCH)
+    record = PiShape(seat.home, svc.ship.folder, 'synthetic-session', 'synthetic')
+    record.begin('Earlier synthetic work', 'synthetic', 'high')
+    record.end('Done.')
+    assert seat.record() == record.path
+    message = svc.store.new('order', 'operator', seat.name, 'Synthetic work')
+    attempt = svc.attempts.open(message, seat.name, pane.id, pane.pid, now.isoformat())
+    svc.attempts.close(attempt, 'delivered')
+    yield SimpleNamespace(svc=svc, seat=seat, terminal=terminal, record=record, message=message, attempt=attempt)
+    svc.ledger.close()
+
+
+def test_a_quiet_human_pass_shares_one_full_attempt_inventory(human_delivery, monkeypatch):
+    w = human_delivery
+    complete_reads, metadata_reads, folds = [], [], []
+    full, metadata, fold = w.svc.attempts._all_current, w.svc.attempts._inventory_metadata, w.svc.attempts.latest
+
+    def full_read(**kwargs):
+        complete_reads.append(True)
+        return full(**kwargs)
+
+    def inventory():
+        metadata_reads.append(True)
+        return metadata()
+
+    def latest(**kwargs):
+        folds.append(True)
+        return fold(**kwargs)
+
+    monkeypatch.setattr(w.svc.attempts, '_all_current', full_read)
+    monkeypatch.setattr(w.svc.attempts, '_inventory_metadata', inventory)
+    monkeypatch.setattr(w.svc.attempts, 'latest', latest)
+    w.svc.deliveries()
+    assert len(complete_reads) == len(folds) == 1
+    assert len(metadata_reads) == 3  # crew selection, initial human observation, and the alarm recheck
+    w.svc.deliveries()
+    assert len(complete_reads) == len(folds) == 1
+    assert len(metadata_reads) == 6
+    assert not w.terminal.typed and not w.svc.wake_errors
+
+
+def test_human_alarm_sees_an_attempt_edited_between_its_two_readings(human_delivery):
+    w = human_delivery
+    with post.reader_scope(store=w.svc.store, attempts=w.svc.attempts, delivery_candidates=True):
+        assert not human_wake.metadata_context(w.seat, reuse_candidates=True)[1]
+        path = w.attempt.path
+        original = path.read_text()
+        status, directory = path.stat(), path.parent.stat()
+        replacement = original.replace('"delivered"', '"withheld" ')
+        assert len(replacement) == len(original) and replacement != original
+        path.write_text(replacement)
+        os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns))
+        assert path.stat().st_ino == status.st_ino and path.stat().st_mtime_ns == status.st_mtime_ns
+        assert path.parent.stat().st_mtime_ns == directory.st_mtime_ns
+        assert human_wake.status(w.seat) == 'human wake awaiting service observation'
+
+
+def test_an_uncertain_human_observation_rereads_the_attempts(human_delivery, monkeypatch):
+    w = human_delivery
+    complete_reads = []
+    full, metadata = w.svc.attempts._all_current, w.svc.attempts._inventory_metadata
+
+    def full_read(**kwargs):
+        complete_reads.append(True)
+        return full(**kwargs)
+
+    listings = []
+
+    def missing_once():
+        active, retired, complete = metadata()
+        assert complete
+        listings.append(True)
+        return active, retired, len(listings) > 1
+
+    monkeypatch.setattr(w.svc.attempts, '_all_current', full_read)
+    monkeypatch.setattr(w.svc.attempts, '_inventory_metadata', missing_once)
+    with post.reader_scope(store=w.svc.store, attempts=w.svc.attempts, delivery_candidates=True):
+        assert not human_wake.metadata_context(w.seat, reuse_candidates=True)[1]
+        assert not w.svc.attempts.inventory_complete()
+        assert human_wake.status(w.seat) is None
+    assert len(complete_reads) == 2
+
+
+@pytest.mark.parametrize('late', ['none', 'attempt', 'record', 'box', 'pane', 'watch', 'receipt', 'after-paste'])
+def test_a_generated_wake_checks_current_admission_record_and_composer(human_delivery, monkeypatch, late):
+    from quarterdeck.door import Door
+
+    w = human_delivery
+    w.svc.attempts.close(w.attempt, 'withheld')
+    original_deliver = Door.deliver
+    observed = []
+    final_waits = []
+    original_undelivered = post.Attempts.undelivered
+
+    def undelivered(self, store, seat, **kwargs):
+        proof = human_wake.load(w.seat)
+        if proof is not None and proof.data['phase'] in ('prepared', 'submitting'):
+            final_waits.append((proof.data['phase'], kwargs.get('results')))
+        return original_undelivered(self, store, seat, **kwargs)
+
+    def deliver(door, text, **kwargs):
+        assert kwargs['human_wake'] and kwargs['proof'].data['phase'] == 'prepared'
+        if late == 'attempt':
+            w.svc.attempts.close(w.attempt, 'delivered')
+        elif late == 'record':
+            w.record.begin('New synthetic input', 'synthetic', 'high')
+        elif late == 'box':
+            w.terminal.box = 'Synthetic draft'
+        elif late == 'pane':
+            w.terminal.current_pane = replace(w.terminal.current_pane, in_mode=True)
+        elif late == 'watch':
+            post.watch_file(w.svc.runtime, w.seat.name).with_name('watch-generation').write_text('f' * 32)
+        elif late == 'receipt':
+            w.record.begin(human_wake.LINE, 'synthetic', 'high')
+            w.record.end('Done.')
+        outcome = original_deliver(door, text, **kwargs)
+        observed.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(post.Attempts, 'undelivered', undelivered)
+    monkeypatch.setattr(Door, 'deliver', deliver)
+    if late == 'after-paste':
+        paste = w.terminal.paste
+
+        def settle_during_paste(identifier, text):
+            paste(identifier, text)
+            w.svc.attempts.close(w.attempt, 'delivered')
+
+        monkeypatch.setattr(w.terminal, 'paste', settle_during_paste)
+    w.svc.deliveries()
+    assert not w.svc.wake_errors
+    outcome, = observed
+    if late == 'none':
+        assert w.terminal.typed == w.terminal.entered == [human_wake.LINE]
+        assert outcome.result == 'delivered'
+        assert human_wake.load(w.seat).data['phase'] == 'delivered'
+        assert sum(phase == 'prepared' for phase, _ in final_waits) >= 3
+        assert any(phase == 'submitting' for phase, _ in final_waits)
+    elif late == 'after-paste':
+        assert w.terminal.typed == [human_wake.LINE] and w.terminal.entered == []
+        assert outcome.result == 'blind' and 'waiting message changed after waking paste' in outcome.detail
+    else:
+        assert w.terminal.typed == w.terminal.entered == []
+        assert outcome.result == 'withheld'
+        reasons = {'attempt': 'no waiting message', 'record': 'waiting for recorded work', 'box': 'box not empty',
+                   'pane': 'launch/pane identity unavailable', 'watch': 'inbox watch rearmed',
+                   'receipt': 'receipt-time boundary ambiguous'}
+        assert reasons[late] in outcome.detail
+    assert final_waits and all(results is None for _, results in final_waits)
