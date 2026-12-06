@@ -9,6 +9,9 @@ from . import fleet_post, forward_post, post, post_dir, post_notices, trusted_fi
 from .ship import ShipError
 
 
+FULL_INTERVAL = 600  # seconds between complete inbox renders
+
+
 @dataclass(frozen=True)
 class Stamp:
     ancestors: tuple
@@ -150,6 +153,7 @@ def affected(runtime, before, after):
 
 
 def refresh(service):
+    monotonic = time.monotonic()
     started, clock = time.time_ns(), post.now()
     previous = getattr(service, 'inbox_certificate', None)
     service.inbox_certificate = None  # exceptions and partial passes certify nothing
@@ -164,7 +168,8 @@ def refresh(service):
             or not all(item.aged(started) for item in before.projection)):
         service.store = post.Store(service.runtime)
 
-    reuse = previous is not None and before is not None and previous.usable(before, started, clock)
+    reuse = (monotonic < getattr(service, 'inbox_full_due', 0)
+             and previous is not None and before is not None and previous.usable(before, started, clock))
     if reuse and before == previous.inputs and not previous.dependent:
         service.inbox_projection = projection
         service.inbox_certificate = previous
@@ -212,6 +217,8 @@ def refresh(service):
     if all(end_clock < deadline for deadline in deadlines.values()):
         service.inbox_certificate = Certificate(after, started, clock, inventory, deadlines,
                                                 frozenset(rendered.dependent))
+        if names == service.ship.seats.keys():
+            service.inbox_full_due = monotonic + FULL_INTERVAL
 
 
 def checked_outputs(service, before, after, written):

@@ -52,6 +52,53 @@ def test_quiet_warm_pass_does_no_rendering_reading_or_writing(inboxes, monkeypat
     assert svc.inbox_certificate is not None
 
 
+def test_full_render_deadline_is_independent_of_wall_time_and_partial_passes(inboxes, monkeypatch):
+    svc, _, clock = inboxes
+    started = monotonic = svc.inbox_full_due
+    monkeypatch.setattr(service_inbox.time, 'monotonic', lambda: monotonic)
+    service.Service.inboxes(svc)
+    assert not svc.inbox_certificate.deadlines
+    assert svc.inbox_full_due == started + 600
+
+    calls = []
+    fail = False
+    original = post.inbox_reading
+
+    def reading(store, name, **options):
+        calls.append(name)
+        if fail and name == 'worker':
+            raise ShipError('synthetic inbox read failure')
+        return original(store, name, **options)
+
+    monkeypatch.setattr(post, 'inbox_reading', reading)
+    monotonic = started + 300
+    (svc.runtime / 'post' / 'inbox' / 'worker.md').unlink()
+    service.Service.inboxes(svc)
+    assert calls == ['worker']
+    assert svc.inbox_full_due == started + 600
+
+    calls.clear()
+    monotonic = started + 599.999
+    clock.at += timedelta(days=1)
+    previous = svc.inbox_certificate
+    service.Service.inboxes(svc)
+    assert svc.inbox_certificate is previous and calls == []
+
+    monotonic = started + 600
+    fail = True
+    service.Service.inboxes(svc)
+    assert calls == ['worker', 'issuer']
+    assert svc.inbox_certificate is None
+    assert svc.inbox_full_due == started + 600
+
+    calls.clear()
+    monotonic = started + 601
+    fail = False
+    service.Service.inboxes(svc)
+    assert calls == ['worker', 'issuer']
+    assert svc.inbox_certificate is not None and svc.inbox_full_due == started + 1201
+
+
 @pytest.mark.parametrize('target', [
     'post/store', 'post/imports', 'post/addressed', 'post/forwarded',
     'trusted/worker/refusal.json', 'trusted/worker/compaction.json',
