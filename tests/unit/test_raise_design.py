@@ -103,7 +103,8 @@ def project(tmp_path, monkeypatch):
     (folder / "ship.toml").write_text(tender_text())
     stage_origin(folder)
     calls = []
-    monkeypatch.setattr(setup.Operations, "up", lambda _, current: calls.append(current) or ["synthetic crew up"])
+    monkeypatch.setattr(setup.Operations, "up",
+                        lambda _, current, **start: calls.append(current) or ["synthetic crew up"])
     monkeypatch.setattr(raise_ship, "approving_terminal", lambda project: "/dev/pts/synthetic")
     return tmp_path, folder, calls
 

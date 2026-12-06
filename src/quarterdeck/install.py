@@ -1204,7 +1204,7 @@ def prepare_up(ship: Ship) -> tuple[list[str], bool]:
 
 
 def delegate_up(ship: Ship, *, seat: str | None, fresh: bool, reload_required: bool = False,
-                pool: str | None = None) -> list[str] | None:
+                pool: str | None = None, environment: dict[str, str] | None = None) -> list[str] | None:
     selected = copy_state.select(ship.folder, mode=ship.code, mode_known=True)
     if selected.checkout:
         return None
@@ -1224,7 +1224,9 @@ def delegate_up(ship: Ship, *, seat: str | None, fresh: bool, reload_required: b
     if pool:
         argv += ['--pool', pool]  # a copy that predates --pool refuses it: never dropped silently
     try:
-        done = subprocess.run(argv, capture_output=True, text=True)
+        # A raise's own start adds its grant's digest for this child alone (raise_desk.starting).
+        extra = dict(env={**os.environ, **environment}) if environment else {}
+        done = subprocess.run(argv, capture_output=True, text=True, **extra)
     except OSError:
         raise ShipError('installed up could not start; no fallback or retry made; inspect qd doctor') from None
     if done.returncode:

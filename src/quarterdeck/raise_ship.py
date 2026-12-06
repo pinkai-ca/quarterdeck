@@ -585,9 +585,15 @@ def run(args: argparse.Namespace, *, operations: setup.Operations | None = None,
             lines.append(f"{draft.name} created at {folder} · committed {commit} · runtime ignored")
         if owned:  # each bound pin staged and verified before anything starts
             lines += raise_design.stage(office, current, draft.pins)
-        if word:  # the desk's authority, read once more before any seat starts
+        if word:  # the desk's authority, and the folder against the approved proposal, read once more before any start
+            if not matches(draft):
+                raise ShipError(f"{folder} differs from the approved proposal after staging; no seat started")
             raise_desk.recheck(office, desk, office.folder.parent.parent, proof)
         told = tell_desk(office, draft, answer, raiser=proof.desk if word else None)
         lines.append(f"the desk is told on {told}; its report on that order clears it from the status line")
-        result = operations.up(current)
+        if word:  # the desk may not start seats on a tended ship: this start alone, under the raise's own grant
+            with raise_desk.starting(office, draft, records, proof) as environment:
+                result = operations.up(current, environment=environment)
+        else:
+            result = operations.up(current)
         return lines + ([result] if isinstance(result, str) else result) + [f"Fleet address: {draft.name}"]

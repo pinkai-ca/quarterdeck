@@ -19,20 +19,37 @@ process and its ancestry, and the UTC time; never the operator's words. It is wr
 pools, the commissioner and the tender's bound pins are checked, between two proofs that must agree; a change between
 them publishes nothing. It is reused only to resume the same digest whose ship folder already exists and matches; a
 fresh raise under an old digest takes a new decision on a new proof. The proof is read once more before any seat starts.
+
+The raise then starts the crew of the ship it has just declared, through that ship's own installed copy, as every start
+is made. The desk may not start seats on a tended ship (tended_access), so the raise holds a start grant while that
+start runs, and only then: ``<digest>.start.json`` beside the decision, naming the digest, the ship's folder, the desk,
+its proved launch, the raise's own process and a hash of each file as the approved proposal holds it, written after the
+folder is checked against the proposal once more, after staging; removed when the start returns or fails. The raise
+passes the digest to its child alone (START_ENV). The copy that runs the start admits the desk for that one call, a
+whole-ship ``qd up`` with no seat, pool or ``--fresh``, only where the grant names this ship, this desk and this child's
+own parent; the kernel's lock table shows that parent holding the raise's lock for this ship's name; a decision for
+that digest names the same desk; the ship's files hash as the approved proposal does; and the desk's launch, proved
+again from this child, is the one the grant names (admit_start). The invoking copy proves it (tended_access.route), and
+the copy that runs it proves it again (tended_access.admit). Without a grant's digest, the desk's qd up on a tended ship
+is refused as before.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 
 from . import ship as ships, trusted_files
 from .ship import ShipError
 
 SWITCH = "--on-operator-word"
 BY = "the desk on the operator's word"
+START_ENV = "QD_RAISE_START"  # the digest whose start a raise holds a grant for: set for that raise's child alone
 
 
 @dataclass(frozen=True)
@@ -196,3 +213,98 @@ def decide(tender: ships.Ship, desk: str, draft, records: Path, *, resumes: bool
     finally:
         staged.unlink(missing_ok=True)
     return path, proof, False
+
+
+def _hash(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _lock(tender: ships.Ship, name: str) -> Path:
+    """The raise's lock for this ship's name (raise_ship.locked), which the raise holds through its start."""
+    from . import ship_locks
+    return ship_locks.path(tender.runtime, "raise", f"{name}.lock")
+
+
+def _grant(records: Path, digest: str) -> Path:
+    return records / f"{digest}.start.json"
+
+
+@contextmanager
+def starting(tender: ships.Ship, draft, records: Path, proof: Proof):
+    """While the raise starts the ship it declared: the grant for that one start, and the environment of the child
+    that makes it. Written under the name's lock after the last recheck; removed however the start ends."""
+    from .raise_ship import process_ancestry
+    me = process_ancestry(os.getpid())[0]
+    grant = {"format": 1, "digest": draft.digest, "folder": str(draft.folder), "desk": proof.desk,
+             "launch": {"pane": proof.pane, "pid": proof.pid, "start": proof.start},
+             "process": {"pid": me[0], "start": me[1]},
+             "files": {name: _hash(text.encode()) for name, text in sorted(draft.files.items())}}  # the approved bytes
+    path = _grant(records, draft.digest)
+    ships._write_atomically(path, json.dumps(grant, sort_keys=True, indent=2) + "\n")
+    try:
+        yield {START_ENV: draft.digest}
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def claims_start(args) -> str | None:
+    """The digest a raise's child names (START_ENV) when this command is that raise's own start of a whole ship: qd up,
+    no seat, no pool, no --fresh; else None. admit_start proves it; nothing else does."""
+    from .cli import cmd_up
+    digest = os.environ.get(START_ENV)
+    whole = (getattr(args, "run", None) is cmd_up and not getattr(args, "seat", None)
+             and not getattr(args, "fresh", False) and not getattr(args, "pool", None))
+    return digest if digest and whole else None
+
+
+def admit_start(target: Path, tender_folder: Path, seat: str, digest: str) -> str:
+    """The qualified desk this child starts ``target`` for, under its raise's grant; else refused (see the module)."""
+    from . import raise_design
+    from .raise_ship import process_ancestry
+    name = tender_folder.name
+
+    def refused(why: str) -> ShipError:
+        return ShipError(f"{seat}@{name}'s start of {target.name} was refused: {why}; no seat started")
+
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise refused(f"{START_ENV} names no proposal digest")
+    tender = ships.load(tender_folder)
+    if raise_design.only_desk(tender) != seat:
+        raise refused(f"{seat} is not {name}'s one desk")
+    desk = f"{seat}@{name}"
+    records = tender.runtime / "raise" / target.name
+    try:
+        grant = json.loads(_grant(records, digest).read_text())
+    except (OSError, UnicodeError, ValueError):
+        raise refused("no raise holds a start grant for this proposal") from None
+    if not (isinstance(grant, dict) and grant.get("format") == 1 and grant.get("digest") == digest
+            and grant.get("folder") == str(target) and grant.get("desk") == desk):
+        raise refused("the start grant names another ship, proposal or desk")
+    decided = sorted(records.glob(f"{digest}.desk-*.json"))
+    if not decided or readable(decided[-1], _Digest(digest)).get("desk") != desk:
+        raise refused("no decision of this desk for this proposal")
+    ancestry = process_ancestry(os.getpid())
+    process = grant.get("process") or {}
+    if len(ancestry) < 2 or [process.get("pid"), process.get("start")] != list(ancestry[1][:2]):
+        raise refused("this process is not the start of the raise that holds the grant")
+    from . import lock_holders
+    if lock_holders.reading(_lock(tender, target.name)) != (True, ancestry[1][0]):  # the kernel's word, not the grant's
+        raise refused(f"its parent does not hold the raise's lock for {target.name}")
+    files = grant.get("files")
+    try:
+        same = (isinstance(files, dict) and bool(files)
+                and all(_hash((target / name).read_bytes()) == files[name] for name in files))
+    except OSError:
+        same = False
+    if not same:
+        raise refused("its files differ from the approved proposal")
+    proof = prove(tender, seat, tender.folder.parent.parent)
+    launch = grant.get("launch") or {}
+    if (proof.desk, list(proof.launch)) != (desk, [launch.get("pane"), launch.get("pid"), launch.get("start")]):
+        raise refused(f"{seat}'s launch changed since the raise proved it")
+    return desk
+
+
+@dataclass(frozen=True)
+class _Digest:
+    digest: str

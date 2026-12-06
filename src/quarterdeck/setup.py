@@ -186,9 +186,10 @@ class Operations:
         from .cli import set_seat
         return set_seat(ship, name, changes, declaration_edit=True)
 
-    def up(self, ship: Ship):
+    def up(self, ship: Ship, *, environment: dict[str, str] | None = None):
+        """The whole ship's start; ``environment`` is added for an installed copy's start alone (raise_desk)."""
         from .cli import cmd_up
-        return cmd_up(argparse.Namespace(ship=str(ship.folder), seat=None, fresh=False))
+        return cmd_up(argparse.Namespace(ship=str(ship.folder), seat=None, fresh=False, environment=environment))
 
     def up_desk(self, ship: Ship):
         from .cli import cmd_up, seat_of

@@ -188,6 +188,7 @@ def test_a_person_shell_is_never_routed(fleet_pair, monkeypatch):
     ('nobody', ('status',), 'no declared seat'),
     ('spock', ('post', 'order', 'x', '--to', 'worker1'), 'may call only these on a tended ship'),
     ('spock', ('up',), 'may call only these on a tended ship'),
+    ('desk', ('up',), 'may call only these on a tended ship'),
     ('spock', ('set', 'worker1', 'model=x'), 'may call only these on a tended ship'),
     ('spock', ('status', '--public', '/policy.json'), 'takes no its public projection'),
     ('spock', ('watch', 'worker1', '--save-screen'), 'takes no a saved screen'),
@@ -280,6 +281,7 @@ def test_the_running_copy_proves_the_actor_and_takes_it_out_of_the_environment(f
     ('worker1@tender', ('fresh', 'worker1'), 'a worker seat; qd fresh on a tended ship is for systems'),
     ('spock', ('status',), 'QD_ACTOR must name seat@ship; nothing ran'),
     ('spock@tender', ('up',), 'may call only these on a tended ship'),
+    ('desk@tender', ('up',), 'may call only these on a tended ship'),
 ])
 def test_the_running_copy_refuses_an_actor_it_cannot_prove(fleet_pair, monkeypatch, named, words, refusal):
     monkeypatch.setenv(tended_access.ACTOR_ENV, named)

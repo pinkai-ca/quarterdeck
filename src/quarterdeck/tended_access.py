@@ -214,7 +214,11 @@ def route(args, target: Path) -> None:
     except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
         raise ShipError(f"{source.name}'s own declaration could not be read; nothing ran on {target.name}") from None
     verb = verb_of(args)
-    _allowed(verb, _role(own, seat), args, seat=seat, ship=source.name, target=target)
+    from . import raise_desk
+    if verb is None and (start := raise_desk.claims_start(args)):  # a raise's own start, proved here and in admit
+        raise_desk.admit_start(target, source, seat, start)
+    else:
+        _allowed(verb, _role(own, seat), args, seat=seat, ship=source.name, target=target)
     if inside_jail():
         raise ShipError(JAILED.format(seat=seat, target=target.name))
     if verb in ACTS:
@@ -243,7 +247,10 @@ def admit(args, target: Path) -> None:
     """In the copy that runs the command: take a qualified actor out of the environment and prove it here, by this
     ship's own declaration and its tender's, for the verb asked. Without QD_ACTOR, or with QD_SEAT set, nothing."""
     global _actor
+    from . import raise_desk
     named = os.environ.pop(ACTOR_ENV, None)
+    start = raise_desk.claims_start(args)
+    os.environ.pop(raise_desk.START_ENV, None)  # nothing this command starts inherits a raise's grant
     if named is None or os.environ.get('QD_SEAT'):
         return
     if not qualified(named):
@@ -260,6 +267,9 @@ def admit(args, target: Path) -> None:
     if proved is None:
         raise ShipError(f'{target.name} is not tended by {ship}; nothing ran')
     verb = verb_of(args)
+    if verb is None and start:  # the raise's own start of the ship it declared, under its grant (raise_desk)
+        _actor = raise_desk.admit_start(target, proved.folder, seat, start)
+        return
     _allowed(verb, _role(proved, seat), args, seat=seat, ship=ship, target=target)
     if verb in ACTS:
         found = protocols(target / 'runtime')

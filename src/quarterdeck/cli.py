@@ -232,7 +232,16 @@ def tended_route(args: argparse.Namespace) -> str | None:
 
 
 def tended_admit(args: argparse.Namespace) -> str | None:
-    """In the copy that runs the command: prove a tended ship's qualified actor here, or refuse before the verb."""
+    """In the copy that runs the command: prove a tended ship's qualified actor here, or refuse before the verb.
+    A raise's start grant (raise_desk.START_ENV) is read here alone, and nothing this command starts inherits it."""
+    from . import raise_desk
+    try:
+        return _tended_admit(args)
+    finally:
+        os.environ.pop(raise_desk.START_ENV, None)
+
+
+def _tended_admit(args: argparse.Namespace) -> str | None:
     from . import tended_access
     tended_access.forget()
     if not os.environ.get(tended_access.ACTOR_ENV):
@@ -617,8 +626,9 @@ def cmd_up(args: argparse.Namespace) -> list[str] | str:
     elif getattr(args, 'pool', None):
         raise ShipError('--pool names one launch: give the seat, as in qd up <seat> --pool <choice>')
     proofs, reload_required = install.prepare_up(ship)
+    start = {'environment': args.environment} if getattr(args, 'environment', None) else {}  # a raise's own start
     delegated = install.delegate_up(ship, seat=args.seat, fresh=args.fresh, reload_required=reload_required,
-                                    pool=getattr(args, 'pool', None))
+                                    pool=getattr(args, 'pool', None), **start)
     if delegated is not None:
         return proofs + delegated
     if args.seat:
