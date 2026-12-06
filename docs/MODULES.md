@@ -236,7 +236,7 @@ The modules that the framework table does not list, the module of each part amon
 | `service_inbox.py` | selects inboxes affected by a proved post change and verifies the projection, outputs and received-tail deadlines |
 | `service_status.py` | cheap change hints and narrow wake and stall classification for status publication; the ship file sets unchanged refresh, thirty seconds by default; never delivery evidence |
 | `service_timing.py` | one numeric summary per minute: pass count, duty totals/maxima, status modes, resting time and export worklist reuse and classification deltas by caller |
-| `service_wait.py` | directory arrival notifications during service rest and drill settlement, with bounded fallback checks |
+| `service_wait.py` | directory arrival notifications for service rest and drill settlement, a ten-second quiet pass floor, and ship-tick fallback while pending or watcher coverage is unproved |
 | `setup.py` | guided setup, which asks Git for a usable identity before it writes anything, with one replaceable boundary for every machine, account and live operation |
 | `setup_answers.py` | one answer resolver for setup's conversation, flags, file and summary edits |
 | `setup_proposal.py` | read-only setup discovery, and the one renderer of a proposed ship |

@@ -56,7 +56,14 @@ def arrival_paths(runtime, *, kinds=None):
     dispatch/error path in the full request step.
     """
     ordered, unranked = [], []
-    for path in (runtime / 'requests').glob('*.json'):
+    folder = runtime / 'requests'
+    try:
+        paths = list(folder.iterdir()) if kinds is None else folder.glob('*.json')
+    except FileNotFoundError:
+        return  # the queue is created on demand
+    for path in paths:
+        if not path.name.endswith('.json'):
+            continue
         try:
             if kinds is None or load(path).get('kind') in kinds:
                 try:

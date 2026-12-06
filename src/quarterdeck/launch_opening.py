@@ -10,7 +10,7 @@ import hashlib
 import json
 import time
 
-from . import durable, pending, trusted_files
+from . import durable, pending, service_wait, trusted_files
 from .ship import ShipError
 
 
@@ -94,7 +94,7 @@ def delivered(seat, text):
         return False
 
 
-def deliver(seat, launched, *, wait=True, readiness=None):
+def deliver(seat, launched, *, wait=True, readiness=None, service=None):
     from .door import Door
 
     owner = Owner(seat, launched)
@@ -117,8 +117,11 @@ def deliver(seat, launched, *, wait=True, readiness=None):
             if ready is not None and screen is not None and not screen.starting:
                 raise ShipError(reason)
             if not wait:
-                if datetime.now(timezone.utc) >= launched.when + timedelta(seconds=seat.harness.start_seconds):
+                remaining = (launched.when + timedelta(seconds=seat.harness.start_seconds)
+                             - datetime.now(timezone.utc)).total_seconds()
+                if remaining <= 0:
                     raise ShipError(reason)
+                service_wait.defer(service, at=time.monotonic() + remaining)
                 return launched  # untouched reservation; another pass observes readiness
             time.sleep(0.05)
         else:
@@ -166,7 +169,7 @@ def settle_carried(owner):
     owner.save(carried_closed=True)
 
 
-def advance(seat):
+def advance(seat, *, service=None):
     """One service observation, using the one existing owner; never poll or resend."""
     from .door import Door, CONFIRM_SECONDS
     launched = seat.launched()
@@ -175,7 +178,8 @@ def advance(seat):
     owner = Owner(seat, launched, phases=('prepared', 'submitted', 'delivered', 'held', 'delivering'))
     phase = owner.data['phase']
     if phase == 'prepared':
-        return deliver(seat, launched, wait=False)
+        service_wait.defer(service)
+        return deliver(seat, launched, wait=False, service=service)
     if phase == 'delivered':
         if not owner.data.get('carried_closed'):
             settle_carried(owner)
@@ -190,5 +194,10 @@ def advance(seat):
     if result.result == 'delivered':
         owner.save(phase='delivered', reason='exact opening confirmed by its owned record')
         settle_carried(owner)
-    elif datetime.now(timezone.utc) >= door.since + timedelta(seconds=CONFIRM_SECONDS):
-        owner.save(phase='held', reason='opening submitted once; record confirmation expired; never resent')
+    else:
+        remaining = (door.since + timedelta(seconds=CONFIRM_SECONDS) - datetime.now(timezone.utc)).total_seconds()
+        if remaining <= 0:
+            owner.save(phase='held', reason='opening submitted once; record confirmation expired; never resent')
+        else:
+            service_wait.defer(service)
+            service_wait.defer(service, at=time.monotonic() + remaining)

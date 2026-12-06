@@ -232,6 +232,9 @@ class Service:
         arrivals = service_wait.Arrivals(self.runtime)
         arrival_status = file_watch.Publication(self.runtime, file_watch.SERVICE)
         watch_status = getattr(arrivals, 'status', None)
+        coverage = getattr(arrivals, 'coverage', None)
+        if coverage is not None:
+            arrivals.pace()
         stop = Stop(self.runtime, self.lock)
         if (observe := getattr(stop, 'observe', None)) is not None:
             observe(getattr(self, 'log_path', None))  # its stop's rows go to this log, by a writer of their own
@@ -248,6 +251,9 @@ class Service:
                     pass  # no published start: legacy claims stay held; the service loop still runs
                 self.settle_stale_claims()
                 while True:
+                    covered = coverage() if coverage is not None else None
+                    started = time.monotonic()
+                    self.rest = service_wait.Rest()
                     self.loop_stamp('pass')
                     self.tick()
                     self.loop_stamp('drain_accounting')
@@ -259,9 +265,7 @@ class Service:
                         arrivals.refresh(self.ship.seats, extra=(follow_windows.directory,))
                     else:
                         arrivals.refresh(self.ship.seats)
-                    self.loop_stamp('rest')
-                    with self.timings().measure('sleep'):
-                        arrivals.wait(self.ship.tick)  # arrival or one tick; no full status work in this rest
+                    self._rest(arrivals, started, covered)
                     if watch_status is not None:
                         arrival_status.update(watch_status())
                     self.timings().publish(self.log)
@@ -282,6 +286,52 @@ class Service:
                 self.shutdown_complete = (
                     observations_closed is True and accounting_closed and ledger_closed
                     and shutdown.journals_clear(self.runtime))
+
+    def _rest(self, arrivals, started, covered):
+        """One absolute rest. Only the status reader can run without ending it."""
+        tick = time.monotonic() + self.ship.tick
+        paced = covered is not None and covered == arrivals.coverage()
+        rest = self.rest
+        driver = getattr(self, 'account_driver', None)
+        if (getattr(self, 'pass_had_work', True)
+                or getattr(self, 'quick_request_scan', None) is not None
+                or getattr(self, 'stale_claims_pending', False)
+                or getattr(getattr(self, 'drop_filer', None), 'steps', None) is not None
+                or driver is not None and (driver.active is not False or driver.events or driver.retry_seats)):
+            rest.pending = True
+        if not paced:
+            self.loop_stamp('rest')
+            with self.timings().measure('sleep'):
+                arrivals.wait(max(0, min(self.ship.tick, rest.deadline - time.monotonic())))
+            return
+        target = max(tick, started + service_wait.PACE)
+        while True:
+            # Unknown coverage and pending work keep the original tick. A known
+            # earlier duty still wins, even if the pass is using the tick.
+            quiet = paced and not rest.pending and not self.pass_had_work
+            end = min(target if quiet else tick, rest.deadline)
+            now = time.monotonic()
+            self.loop_stamp('rest')
+            if now >= end:
+                return
+            status_at = self.next_status
+            wait_until = min(end, status_at)
+            with self.timings().measure('sleep'):
+                seconds = max(0, wait_until - time.monotonic())
+                arrived = (arrivals.wait(seconds, paced=True) if quiet
+                           else arrivals.wait(seconds))
+            if arrived:
+                return
+            if arrivals.coverage() != covered:
+                return
+            now = time.monotonic()
+            if now >= min(end, rest.deadline):
+                return
+            if now >= status_at:
+                self.loop_stamp('status')
+                self.status_due()
+                if quiet and (rest.pending or self.pass_had_work):
+                    return  # the status reading discovered work for its ordinary owner
 
     def _close_writable_ledger(self) -> tuple[int, bool]:
         started = time.monotonic_ns()
@@ -359,6 +409,7 @@ class Service:
             self.log("error", step="load", error=str(error))
         from . import pool_fence
         if refused := pool_fence.refusals(self.ship):
+            service_wait.defer(self)
             # A disposable ship whose declaration no longer names its staged pools does nothing of a pass:
             # no reseed, usage read, launch or delivery falls back to ordinary behavior.
             if getattr(self, 'fence_logged', None) != refused:
@@ -370,6 +421,7 @@ class Service:
         try:
             disposable_lease.require_armed(self.ship, "service pass")
         except ShipError as error:
+            service_wait.defer(self)
             # A throwaway past its life does nothing of a pass; its timer ends this service.
             if getattr(self, 'lease_logged', None) != str(error):
                 self.lease_logged = str(error)
@@ -474,7 +526,8 @@ class Service:
             self.timings().publish(self.log)
 
     def update_follow_windows(self) -> None:
-        self.follow_windows.tick(self.ship, self.tmux, self.attempts)
+        if self.follow_windows.tick(self.ship, self.tmux, self.attempts):
+            service_wait.defer(self)
 
     # The duties whose ledger rows may be counted apart from the accounting gate's other writers, and the tables
     # those rows may touch: usage refresh writes its cache, pacing and receipt tables. No record accounting reads
@@ -648,6 +701,8 @@ class Service:
                     and now < getattr(self, 'status_refresh', 0.0)):
                 return
             files = service_status.inputs(self.ship)
+            if files is None:
+                service_wait.defer(self)
             # Accounting transitions are post refreshes. Non-post changes keep their own guard;
             # the periodic deadline is renewed only by a full collection.
             accounting = accounting_health.visible(self).shown()
@@ -702,7 +757,10 @@ class Service:
                     published = self.publish_status()
                 sample.failed = published is False
             if published is False:
+                service_wait.defer(self)
                 return
+            if getattr(getattr(self, 'status_kept', None), 'pending_work', False):
+                service_wait.defer(self)
             # Remember the inputs observed before collection. A post refresh still owes all metadata changes.
             done = self.status_done or request[0]
             finished = time.monotonic()
@@ -896,13 +954,22 @@ class Service:
         """Whether ``error`` is G1 for a start that is a wait (seat.start_waits): read again on the next pass, with no
         G line and no alarm. Past the gate's bound, or unproved, it is G1 as ever."""
         from .seat import start_waits
-        return start_waits(self.ship.runtime, name, error)
+        waiting = start_waits(self.ship.runtime, name, error)
+        if waiting and getattr(self, 'rest', None) is not None:
+            from . import start_attempt, trusted_files
+            service_wait.defer(self)
+            remaining = start_attempt.undecided_wait(trusted_files.folder(self.runtime, name), name, error.undecided)
+            if remaining is not None:
+                service_wait.defer(self, at=time.monotonic() + remaining)
+        return waiting
 
     def hold_selection(self, error: SelectionError) -> None:
         if isinstance(error, SelectionChanging):
+            service_wait.defer(self)
             return  # a moving launch is read again on the next service pass
         if Service.start_waits(self, error.seat, error):
             return  # a start inside its gate's bound: read again on the next pass, its alarm left as it stands
+        service_wait.defer(self)
         from . import alarms
         reason = str(error)
         if self.told.get(error.seat) != reason:
@@ -942,6 +1009,7 @@ class Service:
         if error is None:
             holds.pop(key, None)
         else:
+            service_wait.defer(self)
             text = error if isinstance(error, str) else f'{type(error).__name__}: {str(error)[:200]}'
             if holds.get(key) != text:
                 holds[key] = text
@@ -994,6 +1062,9 @@ class Service:
         inputs = (Service._relaunch_inputs(seat), destination, returning)
         retry = retries.get(key)
         if retry is not None and not retry.down and retry.inputs == inputs and time.monotonic() < retry.after:
+            service_wait.defer(self, at=retry.after)
+            if key in getattr(self, 'seat_holds', {}):
+                service_wait.defer(self)
             return
         name = (f'return to {target}' if returning else f'move to {target}') if target else step
         category = None
@@ -1039,6 +1110,10 @@ class Service:
             reason, wait = 'seat is down after the failed transition; needs a human', float('inf')
             inputs = (Service._relaunch_inputs(seat), destination, returning)
         retries[key] = RelaunchRetry(inputs, time.monotonic() + wait, down)
+        if wait > 0:
+            service_wait.defer(self, at=retries[key].after)
+        else:
+            service_wait.defer(self)  # zero cooldown still belongs to the next pass
         Service.seat_hold(self, step, seat, f'{name} held: {reason}')
         if target is not None and not returning:
             move_hold.publish_wall(seat, move_hold.generation(seat), seat.pool.name, category, target=target)
@@ -1067,8 +1142,10 @@ class Service:
         from . import server_recovery
         with post.ordinary_waits():  # main's full wait: its attempt is counted before any start (its own review)
             done = server_recovery.pass_once(self)
-        if done and not done.startswith('unknown'):
-            self.log('server-recovery', outcome=done)
+        if done:
+            service_wait.defer(self)
+            if not done.startswith('unknown'):
+                self.log('server-recovery', outcome=done)
 
     def relaunch_intents(self) -> None:
         """A relaunch a stopped service left between its down and its up: finished once, here, before anything else
@@ -1096,9 +1173,15 @@ class Service:
         self._reconcile_attempt_inventory = None
         records = self.attempts.recheck_inventory(snapshot) if snapshot is not None else self.attempts.all()
         self.loaded_attempts = records
+        if not getattr(self.attempts, 'inventory_complete', lambda: False)():
+            service_wait.defer(self)
         latest = self.attempts.latest(attempts=records)
         queued = {message for message, result in latest.items() if result == 'queued'}
         blind = {message for message, result in latest.items() if result == 'blind'}
+        if queued or retry_blind and blind:
+            service_wait.defer(self)
+        elif blind:
+            service_wait.defer(self, at=self.blind_checked + BLIND_INTERVAL)
         from . import watch_broker
         offered = watch_broker.offered(self.runtime)  # a jailed watch's attempts close on the broker's next pass
         for index, attempt in enumerate(records):
@@ -1112,11 +1195,15 @@ class Service:
                 if held_path(self.runtime, attempt.path):
                     self.attempts.judge(attempt, "uncertain", HOLD_DETAIL)
                     continue
-                if time.time() < attempt.when.timestamp() + CONFIRM_SECONDS:
+                service_wait.defer(self)
+                remaining = attempt.when.timestamp() + CONFIRM_SECONDS - time.time()
+                if remaining > 0:
+                    service_wait.defer(self, at=time.monotonic() + remaining)
                     continue
                 if attempt.pane is None:
-                    if (attempt.path.name in offered
-                            and time.time() < attempt.when.timestamp() + watch_broker.OFFER_SECONDS):
+                    remaining = attempt.when.timestamp() + watch_broker.OFFER_SECONDS - time.time()
+                    if attempt.path.name in offered and remaining > 0:
+                        service_wait.defer(self, at=time.monotonic() + remaining)
                         continue  # offered to a jailed watch: its receipt is settled by the broker, which runs later
                     self.attempts.judge(attempt, "blind", "a watch opened it and never reported printing it; qd post resend")
                     continue
@@ -1148,6 +1235,8 @@ class Service:
         """A crew seat whose provider refused its conversation starts fresh, once, without the refused message."""
         from . import refusal
         refusal.run(self)
+        if getattr(self, 'refusal_errors', None):
+            service_wait.defer(self)
 
     def set_asides(self) -> None:
         """A message whose journal a systems seat set aside: marked and its sender told once, a cut completed."""
@@ -1185,8 +1274,11 @@ class Service:
             try:
                 with lifecycle.claim(self.runtime, seat.name):
                     if program_rollout.launch_held(seat) is None:
-                        launch_opening.advance(seat)
+                        launch_opening.advance(seat, service=self)
+                    else:
+                        service_wait.defer(self)
             except lifecycle.Busy:
+                service_wait.defer(self)
                 continue
             except (ShipError, OSError, TmuxError) as error:
                 self.log('opening held', seat=seat.name, reason=str(error))
@@ -1197,11 +1289,14 @@ class Service:
         with post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True):
             select_results = getattr(self.attempts, 'delivery_results', self.attempts.latest)
             results = select_results()
+            if not getattr(self.attempts, 'inventory_complete', lambda: False)():
+                service_wait.defer(self)
             for seat in self.resolved_seats():
                 with Service.seat_guard(self, 'deliveries', seat):
                     if seat.name in getattr(self.ship, 'forward', {}):
                         continue  # the old address cannot take delivery
                     if program_rollout.launch_held(seat):
+                        service_wait.defer(self)
                         if reason := program_rollout.launch_held(seat, alarm=True):
                             self.needs_human(seat, release_hold=reason)
                         continue  # an unproved launch cannot take delivery
@@ -1222,13 +1317,14 @@ class Service:
                         except alarms.JournalError:
                             raise  # the delivery hold is visible even without a human wake launch
                         except ship_locks.Busy:
-                            pass  # its post is busy: the alarm's journal is unchanged and the next pass raises it
+                            service_wait.defer(self)  # its post is busy: the alarm's journal is unchanged and the next pass raises it
                         except Exception as error:
                             self.human_wake_error(seat, 'alarm', error)
                         continue
                     with post.reading_pass(store=self.store, attempts=self.attempts, delivery_candidates=True):
                         pending = [m for m in self.attempts.undelivered(self.store, seat.name, results=results) if self._due(m, seat)]
                     if pending and seat.is_up:
+                        service_wait.defer(self)
                         self.deliver(seat, pending)
                     self.needs_human(seat)
 
@@ -1277,6 +1373,7 @@ class Service:
         last = self.withheld.get((message.id, seat.name))
         if last is None:
             return True
+        service_wait.defer(self)  # withheld input still needs its one-tick screen-change check
         screen = Door(seat).screen()
         return screen is None or screen.text != last  # law: events-not-clocks
 
@@ -1294,6 +1391,8 @@ class Service:
             reason = None if renewing else authentication or reason
             if not reason:
                 detached = pending_delivery.detached(seat)
+                if detached:
+                    service_wait.defer(self)
                 unconfirmed_alert.step(self, seat, detached)
                 reason = next(iter(detached), None)
         # A door obstruction masks the detached observation; it does not clear
@@ -1302,6 +1401,8 @@ class Service:
             from . import human_wake
             with post.reading_pass(store=getattr(self, 'store', None), attempts=getattr(self, 'attempts', None)):
                 wake = human_wake.status(seat)
+            if wake is not None:
+                service_wait.defer(self)
             reason = reason or (wake if human_wake.action_required(seat, wake) else None)
         if reason != self.told.get(seat.name):
             self.told[seat.name] = reason
@@ -1718,7 +1819,16 @@ class Service:
         """
         from . import request_queue
         Service.prune_request_notices(self)
-        self._requests(path for path in request_queue.arrival_paths(self.runtime) if path is not None)
+        paths = [path for path in request_queue.arrival_paths(self.runtime) if path is not None]
+        self._requests(paths)
+        if getattr(self, 'rest', None) is not None:
+            for path in paths:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                service_wait.defer(self)
+                break  # an unreadable path raises to the ordinary duty error handler
 
     def _requests(self, paths, *, kinds=None) -> bool:
         """The one claim/dispatch/settlement path; False defers a busy quick candidate."""
@@ -1756,6 +1866,11 @@ class Service:
                     data = request_queue.load(path)
                     if kinds is not None and data.get('kind') not in kinds:
                         continue
+                    if data.get('kind') == 'refresh' and getattr(self, 'rest', None) is not None:
+                        from . import handoff_refresh
+                        remaining = handoff_refresh.remaining(meta.get('created_at'))
+                        if remaining is not None and remaining > 0:
+                            service_wait.defer(self, at=time.monotonic() + remaining)
                     if (kinds is not None and data.get('kind') in ('refresh', 'relaunch')
                             and (ahead := request_queue.earlier_waiting(self.runtime, path, data))):
                         # This pause saw it and left it. A refresh is refused when next reached (handoff_refresh.act),
@@ -2671,6 +2786,7 @@ class Service:
         for seat in self.resolved_seats():
             if seat.name not in waiting:
                 continue
+            service_wait.defer(self)
             try:
                 for line in pending_delivery.one_look(self, seat, records):
                     self.log("look", seat=seat.name, proof=line)
@@ -2867,6 +2983,7 @@ class Service:
             if self.credential_ready(seat):
                 ready.append(seat)
                 continue
+            service_wait.defer(self)  # the main pass still owns this lifecycle retirement
             try:
                 if proof := seat.finish_retirement():
                     self.log("retired", seat=seat.name, proof=proof)
@@ -3287,6 +3404,7 @@ class Service:
         held = resting_failover.hold_state(seat)
         attempt = resting_failover.current_attempt(seat)
         if held is not resting_failover.Hold.CLEAR:
+            service_wait.defer(self)
             Service._clear_relaunch_retry(self, seat, 'pool move')
             if (attempt is not None and attempt.phase == 'launched' and seat.is_up
                     and (started := seat.launched()) is not None and started.at == attempt.destination):

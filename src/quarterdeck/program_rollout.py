@@ -1950,6 +1950,7 @@ def settle(service, seat, *, proof, move, side, reason, command, fresh=False):
 
 def recover(service):
     """Resolve interrupted release intents from their exact saved scope."""
+    from . import service_wait
     for program in _programs(service.ship):
         try:
             # This exclusive claim ends before the next program’s step.
@@ -1972,6 +1973,7 @@ def recover(service):
                     if state.get('closed') or state.get('ready_to_close') != ready or participants != state['participants']:
                         _save(service.ship, program, state)
                     continue
+                service_wait.defer(service)
                 if not state.get('closed'):
                     _observe_participants(service, state)
                 if participants != state['participants']:
@@ -2029,6 +2031,7 @@ def recover(service):
                     else:
                         _clear_intent(seat, intent)
         except (OSError, ValueError, KeyError, TypeError, TmuxError, shipmod.ShipError):
+            service_wait.defer(service)
             continue  # a damaged or busy scope grants no transition
 
 

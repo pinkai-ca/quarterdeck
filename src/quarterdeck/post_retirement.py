@@ -1230,6 +1230,8 @@ def due(service, *, idle=False):
         if expired:
             gate.reject()
         if not gate.begin(service, now):
+            from . import service_wait
+            service_wait.defer(service, at=gate.until)
             return
     elif not idle and not expired and now < getattr(service, 'post_retirement_due', 0):
         return
@@ -1253,6 +1255,11 @@ def due(service, *, idle=False):
         if gate is not None:
             gate.finish(service, result, getattr(service, '_post_retirement_progress', None), INTERVAL,
                         recheck_at=recheck_at)
+        from . import service_wait
+        if result.get('paused') or result.get('failed') or gate is not None and gate.sweep is not None:
+            service_wait.defer(service)
+        elif gate is not None and gate.until is not None:
+            service_wait.defer(service, at=gate.until)
         _status(service, result, observation, now)
         # Catch-up gates retirement before any inventory/pass can begin.
         # Actual passes, including failures and zero moves, always have a line.

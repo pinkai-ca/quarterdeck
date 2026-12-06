@@ -614,6 +614,9 @@ def due(service):
     finally:
         again = result is not None and result['paused'] and result['examined'] > 0
         service.watch_marker_due = now if again else time.monotonic() + INTERVAL
+        if again:
+            from . import service_wait
+            service_wait.defer(service)
         if result is not None and (result['moved'] or result['held'] != getattr(service, 'watch_marker_held', {})):
             service.watch_marker_held = result['held']
             service.log('watch-markers-retired', **result)

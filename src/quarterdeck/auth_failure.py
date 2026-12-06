@@ -15,8 +15,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import stat
+import time
 
-from . import credential, durable, post_dir, resting_failover, turn_failure
+from . import credential, durable, post_dir, resting_failover, service_wait, turn_failure
 from .harness.types import AUTHENTICATION
 from .ship import ShipError
 
@@ -276,12 +277,24 @@ def run(service):
             step = "the pool's sign-in reading"
             observation = pool_observation(seat, now)
             if first_failure(seat, state, now, observation=observation):
+                service_wait.defer(service, at=time.monotonic() + WINDOW_SECONDS - (now - failure.at).total_seconds())
                 continue  # the next delivery comes first; a second sign-in failure brings the resume
             decision = _decision(seat, failure, attempt, observation, now)
             if decision == 'attention':
                 service.needs_human(seat)
                 continue
-            if decision == 'wait' or not seat.is_up or state.turn_open is not False:
+            if decision == 'wait':
+                service_wait.defer(service)
+                first = failure.at if attempt is None else datetime.fromisoformat(attempt['attempts'][0]['at'])
+                clock = time.monotonic()
+                service_wait.defer(service, at=clock + WINDOW_SECONDS - (now - first).total_seconds())
+                if (attempt is not None and len(attempt['attempts']) < MAX_ATTEMPTS
+                        and observation[1] != attempt['credential']):
+                    last = datetime.fromisoformat(attempt['attempts'][-1]['at'])
+                    service_wait.defer(service, at=clock + RETRY_SECONDS - (now - last).total_seconds())
+                continue
+            if not seat.is_up or state.turn_open is not False:
+                service_wait.defer(service)
                 continue
             _, stamp, _ = observation
             step = 'the resume journal write'

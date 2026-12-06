@@ -1177,6 +1177,7 @@ class Collection:
     suffix: dict  # list name -> what comes after them
     slow: dict  # every other Facts field from the slow part, as collected
     request_rows: list | None = None
+    pending_work: bool = False
 
 
 def _held_line(name: str, error: Exception) -> str:
@@ -1414,6 +1415,8 @@ def _facts(reading: Collection, lists: dict, fields: dict) -> Facts:
     for name in _SEAT_LISTS:
         if name != 'waiting':
             values[name] = lists[name]
+    reading.pending_work = any(values.get(key) for key in (
+        'queued', 'unsettled', 'pending', 'request_waits', 'delivery_holds', 'unknown'))
     return Facts(**values)
 
 

@@ -770,8 +770,7 @@ def _explicit_destination(data, pool):
 
 
 def _finish(service) -> None:
-    from . import lifecycle, resting_failover
-    from . import post
+    from . import lifecycle, post, resting_failover, service_wait
     from .seat import TransitionBusy
 
     runtime = service.ship.runtime
@@ -780,6 +779,7 @@ def _finish(service) -> None:
         refused = service.relaunch_refused = set()
     own = getattr(_controller(runtime), 'owner', None)
     for name, data, refusal in _entries(runtime, lambda: service.ship.seats):
+        service_wait.defer(service)
         if refusal is not None:
             if refusal not in refused:  # once per service; the status line keeps saying it
                 refused.add(refusal)

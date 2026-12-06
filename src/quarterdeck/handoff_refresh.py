@@ -619,6 +619,14 @@ def _release_refused(service, name, order_id) -> None:
         pass  # no hold is guessed or replaced when its state cannot be read or saved
 
 
+def remaining(created):
+    try:
+        age = (post.now() - datetime.fromisoformat(created)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+    return WAIT_SECONDS - age if age >= 0 else None
+
+
 def act(service, data) -> str:
     """The service's one fresh start for this request. 'refused:' means nothing was ended, 'failed:' that the start
     began and failed, 'unknown:' that its result could not be saved; a start begins with started_line()."""
@@ -638,11 +646,8 @@ def act(service, data) -> str:
         return refused_early(f'refused: {name}: not started fresh on request {order_id}: no reason was given with it '
                              '(compactions, plan-spent or asked); nothing was ended')
     created = (getattr(service, 'request_metadata', None) or {}).get('created_at')
-    try:
-        age = (post.now() - datetime.fromisoformat(created)).total_seconds()
-    except (TypeError, ValueError):
-        age = None
-    if age is None or not 0 <= age <= WAIT_SECONDS:
+    left = remaining(created)
+    if left is None or left < 0:
         return refused_early(f'refused: {name}: the service did not take up this refresh within {WAIT_SECONDS:.0f} s; '
                              'it is never applied later; nothing was ended')
     # A pause between duties that saw this request and left it (service._requests) passed it over, for what stood

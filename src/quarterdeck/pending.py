@@ -789,12 +789,16 @@ def reconcile(service: Service) -> set[Path]:
     records = service.attempts.all()  # the original first inventory site
     snapshot = (service.attempts.inventory_snapshot(records)
                 if hasattr(service.attempts, 'inventory_snapshot') else None)
+    if not getattr(service.attempts, 'inventory_complete', lambda: False)():
+        from . import service_wait
+        service_wait.defer(service)
     paths = _reconcile_inventory(service, records)
     service._reconcile_attempt_inventory = snapshot
     return paths
 
 
 def _reconcile_inventory(service, records):
+    from . import service_wait
     from .seat import SelectionError
 
     paths = set()
@@ -827,6 +831,7 @@ def _reconcile_inventory(service, records):
             with lifecycle.claim(service.runtime, name):
                 paths.update(_reconcile_claimed(service, seat, attempts, latest=latest))
         except (lifecycle.Busy, ship_locks.Busy):
+            service_wait.defer(service)
             # A busy post is met at the start of one operation, before its writes: this seat's attempts are kept as
             # they are, as for a busy lifecycle, and the other seats are reconciled in this pass.
             paths.update(a.path for a in by_seat.get(name, ()))
@@ -862,6 +867,7 @@ def _reconcile_claimed(service: Service, seat: Seat, attempts: dict[str, post.At
     turning terminal during planning; record receipts and attempt write owners
     retain their existing fresh checks, with no read-only scope around actions.
     """
+    from . import service_wait
     name, paths = seat.name, set()
     if latest is None:
         latest = {a.message: a for a in sorted(attempts.values(), key=lambda a: (a.at, a.path.name))}
@@ -881,6 +887,7 @@ def _reconcile_claimed(service: Service, seat: Seat, attempts: dict[str, post.At
         if _settled_terminal(proof.data, attempts, latest):
             paths.update(attempts[n].path for n in proof.data['attempts'])
             continue
+        service_wait.defer(service)  # a journal still needs the existing receipt/recovery owner
         try:
             data = json.loads(post_dir.read_text(proof.path))
             validate(data, name)

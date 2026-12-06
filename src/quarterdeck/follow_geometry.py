@@ -400,7 +400,7 @@ class ServiceWindows:
             owner = dict(pid=intent.pid, start=intent.start)
             gone = shutdown.process_gone(owner)
             if not gone and shutdown.process_start(intent.pid) != intent.start:
-                return  # an unproved owner supplies no resize or cleanup authority
+                return True  # an unproved owner supplies no resize or cleanup authority
         else:
             gone = False
         active = intent is not None and not (intent.closing or gone)
@@ -408,7 +408,7 @@ class ServiceWindows:
         self.first += 1
         if resize.original and (not active or resize.owner != intent.token):
             if resize.restore(deadline=deadline, first=self.first):
-                return
+                return True
         if not active:
             if intent is not None:
                 self._settled(ship.runtime, intent, gone)
@@ -425,6 +425,8 @@ class ServiceWindows:
             ordered = wanted[offset:] + wanted[:offset]
             resize.apply({name: (width, height) for name, _, width, height in ordered},
                          expected={name: binding for name, binding, _, _ in ordered}, deadline=deadline)
+            return any(resize.applied.get(name) != (binding, width, height)
+                       for name, binding, width, height in wanted)
 
     @staticmethod
     def _settled(runtime, intent, gone):

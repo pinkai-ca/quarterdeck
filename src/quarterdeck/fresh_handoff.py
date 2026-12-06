@@ -380,6 +380,7 @@ def _ready(service, seat, data, order, launched):
 
 @resting_failover.reading_pass()
 def tick(service, seat):
+    from . import service_wait
     runtime, name = seat.ship.runtime, seat.name
     data = None if seat.session.human else load(runtime, name)
     if data is None:
@@ -392,6 +393,7 @@ def tick(service, seat):
         if data['phase'] == 'failed' and 'problem' in data and data['failed_launch'] == compaction.launch_key(seat):
             raise ShipError(data['problem'])  # keep the hold until another launch establishes a new outcome
         return
+    service_wait.defer(service)
     if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
         return
     observed, readiness, destination = data, None, None

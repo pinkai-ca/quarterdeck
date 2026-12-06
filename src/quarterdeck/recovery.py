@@ -301,11 +301,13 @@ def _unproved(service, seat, detail):
 
 
 def _seat(service, seat, pending):
+    from . import service_wait
     proofs, errors = pending.journals(seat)
     if errors or seat.session.human:
         return
     active = [p for p in proofs if 'recovery' in p.data and p.data['recovery']['mode'] != 'done']
     if active:
+        service_wait.defer(service)
         for proof in active:
             _advance(service, seat, proof)
         return

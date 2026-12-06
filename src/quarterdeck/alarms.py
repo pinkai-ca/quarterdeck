@@ -2,10 +2,11 @@
 
 from contextlib import ExitStack
 from datetime import datetime, timezone
+import time
 import json
 import re
 
-from . import compaction, durable, post, post_dir
+from . import compaction, durable, post, post_dir, service_wait
 from .ship import ShipError
 
 
@@ -287,7 +288,9 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
         if up and elapsed >= ESCALATE_SECONDS and not prior['taken']:
             eligible += [desk for desk in desks if desk not in eligible]
     else:
-        eligible = (list(up) if human is None and up is not None else
+        supplied = up is not None
+        up = systems(service, name, ship=ship) if up is None else up
+        eligible = (list(up) if human is None and supplied else
                     recipients(service, name, human, elapsed=elapsed, taken=prior['taken'] is not None,
                                ship=ship, up=up, desk_now=desk_now))
     names = {name, *eligible, *(compaction.decode(intent).to for intent in prior['reports'])}
@@ -295,6 +298,10 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
         for recipient in sorted(names):
             held.enter_context(post.admission(runtime, recipient))
         told = {compaction.decode(intent).to for intent in prior['reports']}
+        if (key is not None and not prior['taken'] and elapsed < ESCALATE_SECONDS
+                and (initial is not None or human is not None) and up
+                and set(desks).difference(told, eligible)):
+            service_wait.defer(service, at=time.monotonic() + ESCALATE_SECONDS - elapsed)
         planned = {compaction.decode(intent).short for intent in prior['reports']}
         for recipient in eligible:
             if recipient not in told:
