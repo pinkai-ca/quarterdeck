@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import replace
 import json
+import os
 
 import pytest
 
@@ -114,6 +115,142 @@ def test_unchanged_inventory_reuses_order_and_fold_but_rechecks_under_locks(tmp_
     assert calls == dict(build=1, recheck=9, closure=2, view=2)
 
 
+def edit_in_place(path, value):
+    before, parent = path.stat(), path.parent.stat()
+    raw = path.read_bytes()
+    changed = json.dumps(value).encode()
+    assert len(changed) <= len(raw)
+    path.write_bytes(changed.ljust(len(raw)))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    assert path.parent.stat().st_mtime_ns == parent.st_mtime_ns
+
+
+def test_service_rechecks_a_relevant_in_place_edit(tmp_path, monkeypatch):
+    actor = service(tmp_path / 'runtime')
+    _, attempt, journal = delivery(actor, result='withheld')
+    monkeypatch.setattr(post.time, 'time_ns', lambda: 2**62)
+    revised = retirement.row(replace(attempt, result='delivered'))
+    before_admission(monkeypatch, actor, attempt.seat, lambda: edit_in_place(attempt.path, revised))
+
+    assert retirement.run(actor, complete_reads=True) == dict(attempts=1, journals=1)
+    assert not journal.exists()
+    assert json.loads(retirement.retired(attempt.path, actor.runtime).read_bytes()) == revised
+
+
+@pytest.mark.parametrize('archived', [False, True])
+def test_service_rechecks_a_relevant_sibling_from_another_seat(tmp_path, monkeypatch, archived):
+    actor = service(tmp_path / 'runtime')
+    message, attempt, journal = delivery(actor)
+    sibling = actor.attempts.open(message, 'other', None, None, None)
+    sibling = actor.attempts.close(sibling, 'queued')
+    revised = retirement.row(replace(sibling, result='delivered'))
+    if archived:
+        index = actor.runtime / 'post/retired/index/batch.json'
+        put(index, dict(format=1, attempts={sibling.path.name: retirement.row(sibling)}))
+        index.write_bytes(index.read_bytes() + b'   ')
+        sibling.path.unlink()
+
+        def edit():
+            edit_in_place(index, dict(format=1, attempts={sibling.path.name: revised}))
+    else:
+        def edit():
+            edit_in_place(sibling.path, revised)
+
+    monkeypatch.setattr(post.time, 'time_ns', lambda: 2**62)
+    before_admission(monkeypatch, actor, attempt.seat, edit)
+    assert retirement.run(actor, complete_reads=True) == dict(attempts=1, journals=1)
+    assert not attempt.path.exists() and not journal.exists()
+
+
+def test_service_quiet_selection_does_not_list_unrelated_attempts_again(tmp_path, monkeypatch):
+    actor = service(tmp_path / 'runtime')
+    _, held, journal = delivery(actor, name='alpha', result='withheld', phase='queued')
+    waiting = actor.store.new('order', 'lead', 'beta', 'Still-open synthetic task')
+    other = actor.attempts.close(actor.attempts.open(waiting, 'beta', None, None, None), 'withheld')
+    # Keep the edited row the same size even though the new result is one character longer.
+    other.path.write_bytes(other.path.read_bytes() + b' ')
+    monkeypatch.setattr(post.time, 'time_ns', lambda: 2**62)
+    revised = retirement.row(replace(other, result='delivered'))
+    before_admission(monkeypatch, actor, held.seat, lambda: edit_in_place(other.path, revised))
+    lists = []
+    inventory = actor.attempts._inventory_metadata
+
+    def listed():
+        lists.append(True)
+        return inventory()
+
+    monkeypatch.setattr(actor.attempts, '_inventory_metadata', listed)
+    assert retirement.run(actor, complete_reads=True) == dict(attempts=0, journals=0)
+    assert len(lists) == 1
+    assert json.loads(other.path.read_bytes())['result'] == 'delivered'
+    assert held.path.exists() and journal.exists()
+
+
+def test_service_move_rechecks_the_whole_inventory_under_all_locks(tmp_path, monkeypatch):
+    actor = service(tmp_path / 'runtime')
+    message, attempt, journal = delivery(actor, closed=False)
+    monkeypatch.setattr(post.time, 'time_ns', lambda: 2**62)
+    writer = post.Store(actor.runtime)
+    report = writer.prepare('report', attempt.seat, 'lead', 'Done', re=message.id)
+    before_admission(monkeypatch, actor, attempt.seat, lambda: writer.write(report))
+    locks, listings = [], []
+
+    def observe(owner, attr, name):
+        original = getattr(owner, attr)
+
+        @contextmanager
+        def held(*args, **kwargs):
+            with original(*args, **kwargs):
+                locks.append(name)
+                try:
+                    yield
+                finally:
+                    locks.pop()
+
+        monkeypatch.setattr(owner, attr, held)
+
+    observe(lifecycle, 'claim', 'lifecycle')
+    observe(post, 'admission', 'admission')
+    observe(actor.attempts, '_locked', 'attempts')
+    inventory = actor.attempts._inventory_metadata
+    move = retirement.move
+
+    def listed():
+        listings.append(tuple(locks))
+        return inventory()
+
+    def moved(source, destination):
+        assert listings == [(), ('lifecycle', 'admission', 'attempts')]
+        assert tuple(locks) == listings[-1]
+        return move(source, destination)
+
+    monkeypatch.setattr(actor.attempts, '_inventory_metadata', listed)
+    monkeypatch.setattr(retirement, 'move', moved)
+    assert retirement.run(actor, complete_reads=True) == dict(attempts=1, journals=1)
+    assert not attempt.path.exists() and not journal.exists()
+
+
+def test_a_new_sibling_and_journal_binding_are_read_under_the_service_scope(tmp_path, monkeypatch):
+    actor = service(tmp_path / 'runtime')
+    message, attempt, journal = delivery(actor, result='withheld')
+    monkeypatch.setattr(post.time, 'time_ns', lambda: 2**62)
+
+    def add_binding():
+        sibling = actor.attempts.open(message, attempt.seat, None, None, None)
+        actor.attempts.close(sibling, 'delivered')
+        data = json.loads(journal.read_bytes())
+        data['attempts'].append(sibling.path.name)
+        put(journal, data)
+
+    before_admission(monkeypatch, actor, attempt.seat, add_binding)
+    assert retirement.run(actor, complete_reads=True) == dict(attempts=2, journals=1)
+    retained = retirement.retired(journal, actor.runtime)
+    assert len(json.loads(retained.read_bytes())['attempts']) == 2
+    assert not attempt.path.exists() and not journal.exists()
+
+
 def test_retained_reads_recheck_edits_and_late_closure(tmp_path, monkeypatch):
     actor = service(tmp_path / 'runtime')
     monkeypatch.setattr(post.time, 'time_ns', lambda: 2**62)
@@ -197,8 +334,10 @@ def test_locked_read_ignores_an_enclosing_presentation_snapshot(tmp_path, monkey
 
 
 @pytest.mark.parametrize('change', ['index edit', 'active to archive'])
-def test_locked_selection_observes_archive_changes(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize('complete_reads', [False, True])
+def test_locked_selection_observes_archive_changes(tmp_path, monkeypatch, change, complete_reads):
     actor = service(tmp_path / 'runtime')
+    monkeypatch.setattr(post.time, 'time_ns', lambda: 2**62)
     message, attempt, journal = delivery(actor)
     batch = actor.runtime / 'post/retired/index/batch.json'
     archived = retirement.retired(attempt.path, actor.runtime)
@@ -217,7 +356,7 @@ def test_locked_selection_observes_archive_changes(tmp_path, monkeypatch, change
 
     before_admission(monkeypatch, actor, attempt.seat, update)
     expected_journals = int(change == 'active to archive')
-    assert retirement.run(actor) == dict(attempts=0, journals=expected_journals)
+    assert retirement.run(actor, complete_reads=complete_reads) == dict(attempts=0, journals=expected_journals)
     assert journal.exists() == attempt.path.exists() == (change == 'index edit')
     assert archived.exists() == (change == 'active to archive')
 

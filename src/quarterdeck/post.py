@@ -2239,6 +2239,11 @@ class Attempts:
         return (records, {name: item[0] for name, item in self._cache.items()},
                 {name: item[0] for name, item in self._retired_cache.items()}, self._inventory_complete)
 
+    def archived_batches(self):
+        """Batch identities and their receipt names at the latest whole attempt inventory."""
+        for filename, (stamp, rows) in self._retired_cache.items():
+            yield filename, stamp, rows.keys()
+
     def active_stamp(self, attempt):
         """No-follow file identity paired with this exact active inventory row."""
         cached = self._cache.get(attempt.path.name)

@@ -13,6 +13,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 import json
 import hashlib
+import os
 from pathlib import Path
 import secrets
 import stat
@@ -636,6 +637,8 @@ class _AttemptView:
     unfinished: dict
     finished: list
     by_seat: dict
+    active_by_seat: dict
+    archived_batches: dict
     next_candidate: int = 0  # where to resume filtering an unchanged inventory
     covered: bool = False
     record_paths: set = field(default_factory=set)
@@ -643,6 +646,7 @@ class _AttemptView:
 
 def _attempt_view(records, reader, progress):
     known, groups, stamps, unfinished, by_seat = {}, {}, {}, {}, {}
+    active_by_seat, archived_batches = {}, {}
     finished = []
     for index, attempt in enumerate(records):
         if index % 200 == 0:
@@ -652,12 +656,95 @@ def _attempt_view(records, reader, progress):
         groups.setdefault(attempt.message, []).append(attempt)
         if attempt.path.parent == reader.dir:
             stamps[name] = reader.active_stamp(attempt)
+            active_by_seat.setdefault(attempt.seat, []).append(attempt)
             if attempt.result in FINISHED:
                 finished.append(attempt)
                 by_seat.setdefault(attempt.seat, []).append(attempt)
             else:
                 unfinished[name] = stamps[name]
-    return _AttemptView(known, groups, stamps, all(stamps.values()), unfinished, finished, by_seat)
+    for filename, stamp, names in reader.archived_batches():
+        progress()
+        for name in names:
+            archived_batches.setdefault(name, []).append((filename, stamp))
+    return _AttemptView(known, groups, stamps, all(stamps.values()), unfinished, finished,
+                        by_seat, active_by_seat, archived_batches)
+
+
+def _selection_membership(folders, reader):
+    """Observe directory identity without listing either inventory."""
+    stamps = []
+    try:
+        for folder in folders:
+            info = post_dir.metadata(folder)
+            if info is not None and not stat.S_ISDIR(info.st_mode):
+                return None
+            stamps.append(reader._inventory_stamp(info) if info is not None else None)
+    except (OSError, ShipError):
+        return None
+    return tuple(stamps)
+
+
+class _SelectionChanged(Exception):
+    """The quiet selection needs the ordinary lock-held inventory."""
+
+
+@dataclass(frozen=True)
+class _SelectionScope:
+    folders: tuple
+    membership: tuple
+    started: int
+
+    def current(self, reader, inventory, name, journals, progress):
+        from . import post
+
+        checked = post.time.time_ns()
+        if checked < self.started or _selection_membership(self.folders, reader) != self.membership:
+            return False
+        cited = {filename for journal in journals for filename in journal.data['attempts']}
+        if not cited <= inventory.known.keys() or any(inventory.known[n].seat != name for n in cited):
+            return False
+        messages = {attempt.message for attempt in inventory.active_by_seat.get(name, ())}
+        messages.update(inventory.known[filename].message for filename in cited)
+        active, archived = {}, {}
+        for identifier in messages:
+            for sibling in inventory.groups[identifier]:
+                filename = sibling.path.name
+                if filename in inventory.stamps:
+                    active[filename] = inventory.stamps[filename]
+                archived.update(inventory.archived_batches.get(filename, ()))
+        try:
+            for folder, files in zip(self.folders, (active, archived), strict=True):
+                if not files:
+                    continue
+                descriptor = post_dir.open_directory(folder, create=False)
+                try:
+                    for index, (filename, stamp) in enumerate(files.items()):
+                        if index % 200 == 0:
+                            progress()
+                        info = os.stat(filename, dir_fd=descriptor, follow_symlinks=False)
+                        if stamp is None or reader._inventory_stamp(info) != stamp:
+                            return False
+                finally:
+                    os.close(descriptor)
+        except (OSError, ShipError):
+            return False
+        return _selection_membership(self.folders, reader) == self.membership and post.time.time_ns() >= checked
+
+
+def _read_selection_inventory(progress):
+    from . import post
+
+    reader = progress.service.attempts
+    folders = (reader.dir, reader.dir.parent / 'retired' / 'index')
+    started = post.time.time_ns()
+    before = _selection_membership(folders, reader) if progress.complete_reads else None
+    records = progress.attempts()
+    if (before is not None and reader.inventory_complete()
+            and all(max(stamp[3:5]) + post.POST_TIMESTAMP_TICK_NS < started
+                    for stamp in before if stamp is not None)
+            and _selection_membership(folders, reader) == before and post.time.time_ns() >= started):
+        return records, _SelectionScope(folders, before, started)
+    return records, None
 
 
 @dataclass
@@ -857,7 +944,7 @@ def _run(service, limit, counts, progress):
     recovered = _recover(service, progress, counts, limit)
     if recovered is not None:
         return recovered
-    records = progress.attempts()
+    records, scope = _read_selection_inventory(progress)
     messages = progress.messages()
     candidates, pinned, pinned_seats, progress.candidates = _selection(service, records, messages, progress)
     progress.phase = 'seat selection'
@@ -892,9 +979,20 @@ def _run(service, limit, counts, progress):
                 with service.attempts._locked():
                     if service.ledger.catching_up():
                         return {**counts, 'held': 'ledger catch-up'}
-                    current = progress.attempts()
-                    messages = progress.messages()
-                    selection = select_seat(service, name, current, messages, pinned, progress)
+                    selection = None
+                    if scope is not None and name not in candidates:
+                        messages = progress.messages()
+                        try:
+                            selection = select_seat(service, name, records, messages, pinned, progress, scope=scope)
+                        except _SelectionChanged:
+                            scope = None
+                    # A likely move goes directly to the whole proof. A scoped
+                    # reading can only finish a quiet selection.
+                    if (scope is None or name in candidates
+                            or (selection is not None and (selection.attempts or selection.journals))):
+                        records, scope = _read_selection_inventory(progress)
+                        messages = progress.messages()
+                        selection = select_seat(service, name, records, messages, pinned, progress)
                     if selection is None:
                         continue
                     if progress.selection_unproved:
@@ -908,7 +1006,7 @@ def _run(service, limit, counts, progress):
                         progress.phase = 'batch'
                         _batch(service, name, mine, selected, progress, counts, selection.known,
                                attempt_proofs=selection.proofs)
-                        return _prune_watch_evidence(service, counts, progress, limit, records=current)
+                        return _prune_watch_evidence(service, counts, progress, limit, records=records)
         except (lifecycle.Busy, ship_locks.Busy):  # a busy post blocks as a busy lifecycle does: tried later
             progress.blocked = True
             continue
@@ -930,7 +1028,7 @@ class SeatSelection:
     eligibility: _Eligibility
 
 
-def select_seat(service, name, records, messages, pinned, progress, *, targets=None, legacy=False):
+def select_seat(service, name, records, messages, pinned, progress, *, targets=None, legacy=False, scope=None):
     """Apply production move predicates without taking locks or writing anything."""
     from . import pending, receipt_refresh
 
@@ -957,6 +1055,12 @@ def select_seat(service, name, records, messages, pinned, progress, *, targets=N
     if not inventory.stamped:
         progress.blocked = True
         return None
+    journals = None
+    if scope is not None:
+        journals, errors = progress.read('journals read', pending._journals, service.runtime, name, progress=progress)
+        if errors or not progress.read('attempts read', scope.current, service.attempts, inventory, name, journals,
+                                       progress):
+            raise _SelectionChanged()
     known, groups = inventory.known, inventory.groups
     eligibility = _Eligibility(service, groups, progress.closure(messages), progress, legacy=legacy)
     current = inventory.by_seat.get(name, ()) if targets is None else sorted(
@@ -982,11 +1086,12 @@ def select_seat(service, name, records, messages, pinned, progress, *, targets=N
                 progress.reasons['current_launch'] += 1
                 progress.negatives.remember(attempt.path.name, stamp, 'current_launch',
                                             (launch_stamp, sibling), progress.start)
-    journals, errors = progress.read('journals read', pending._journals, service.runtime, name, progress=progress)
+    if journals is None:
+        journals, errors = progress.read('journals read', pending._journals, service.runtime, name, progress=progress)
+        if errors:
+            progress.blocked = True
+            return None
     progress.phase = 'eligibility'
-    if errors:
-        progress.blocked = True
-        return None
     blocked, finished = set(), []
     for journal in journals:
         progress()
