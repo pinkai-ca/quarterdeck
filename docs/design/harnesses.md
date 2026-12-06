@@ -174,6 +174,13 @@ minutes before the old sweep is due. The pass reads the declared systemd
 user timer and its target without changing either unit. A stop after the claim leaves the
 digest taken, including after an interrupted process. The private seat
 uses the ordinary subscription selection, pin and temporary-seat paths.
+Its baseline keeps the origin's own form, a flat file or a release-directory
+bundle, staged and verified as any pin is; the private ship declares no
+admission and no candidate of the origin's, and stages the verified candidate
+flat beside it (`claude_qualification.private_declaration`). That choice, and
+the subscription it signs in with, read the declaration alone and are made
+before the claim: a declaration the private ship cannot carry holds at
+preflight, names its form and spends no attempt.
 Its conversation and workspace belong to the disposable check. Its private
 tmux server gets a fresh mode-0700 socket directory directly under the runtime
 that owns the attempt. The attempt records the endpoint in `socket.json`

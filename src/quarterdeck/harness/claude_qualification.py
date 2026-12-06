@@ -15,6 +15,7 @@ import shlex
 import shutil
 import sys
 import threading
+from types import SimpleNamespace
 import time
 from typing import Callable
 
@@ -438,6 +439,11 @@ def qualify(origin, *, digest: str, sweep, clock, transport, prior=None) -> Resu
             return Result('held', 'preflight', ('candidate must be newer than the baseline and have a different digest',))
         if os.path.lexists(forms.location(origin.runtime, digest) / 'started.json'):
             return Result('already attempted', 'preflight', ('consult the saved qualification',))
+        # Before the claim: a declaration whose form the private ship cannot carry spends no attempt.
+        try:
+            private_declaration(origin, candidate, forms.location(origin.runtime, digest) / 'private')
+        except PrivateForm as refusal:
+            return Result('held', 'preflight', (str(refusal),))
         if reason := _blocked(sweep, clock):
             return Result('deferred', 'preflight', (reason,))
         with releases._directory(origin.runtime) as root, releases._state_folder(root) as source:
@@ -472,35 +478,67 @@ def ordinary_statusline(pool_name: str) -> list[str]:
             f'{claude_statusline.LAUNCH_POOL}{pool_name}']
 
 
+class PrivateForm(ValueError):
+    """The ship declares its program in a form the private ship cannot carry; named before any attempt is claimed."""
+
+
+NO_PRIVATE_POOL = 'no Claude subscription pool with a sign-in folder declared'
+
+
+def private_declaration(origin, candidate, folder: Path):
+    """The private ship's baseline pin, the candidate's staging path and its pool, from the declaration alone.
+
+    The baseline keeps the origin's own form, a flat file or a release-directory bundle, at the same path below
+    runtime/programs. The private ship declares no admission and no candidate of the origin's: it runs the
+    baseline artifact, then the verified candidate staged flat beside it. Its pool is the first compatible
+    subscription with a sign-in folder. A form it cannot carry raises PrivateForm; qualify asks before the claim.
+    """
+    from .. import check
+    from .claude import ClaudeHarness
+
+    baseline = origin.program_pins.get(forms.PROGRAM)
+    if baseline is None:
+        raise PrivateForm('no baseline program pin declared')
+    pin = replace(baseline.for_ship(folder), admission_sha256=None)
+    target = folder / 'runtime' / 'programs' / f'{forms.PROGRAM}-{candidate.version}'
+    if target in (pin.path, pin.bundle):
+        raise PrivateForm("baseline pin is declared at the candidate's staging path")
+    subscriptions = {name: pool for name, pool in getattr(origin, 'pools', {}).items()
+                     if pool.kind == 'subscription' and pool.config_dir is not None}
+    pool, _ = check.check_pool(SimpleNamespace(pools=subscriptions), ClaudeHarness())
+    if pool is None:
+        raise PrivateForm(NO_PRIVATE_POOL)
+    return pin, target, pool
+
+
 @contextmanager
 def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=None):
     """Prepare the seat for a separately authorized collector.
 
     The caller owns the private server and the disposable folder and calls
     the ordinary seat/door operations with each ticket. This helper never
-    starts a program or submits input. Both pins have ordinary flat filenames
-    inside the private ship. The baseline uses the shared pin-copy path.
+    starts a program or submits input. The baseline keeps the origin's form,
+    a file or a bundle, through the shared staging path; the candidate has a
+    flat filename (private_declaration).
     """
-    from .. import check, pool_fence, ship as shipmod
+    from .. import pool_fence, ship as shipmod
     from ..seat import temporary_seat
-    from .claude import ClaudeHarness
 
     private_runtime = forms.location(origin.runtime, candidate.sha256)
     within_origin = folder.resolve().is_relative_to(origin.folder.resolve())
     if (not tmux._private or tmux._owned is None or tmux._closed
             or within_origin and not folder.resolve().is_relative_to(private_runtime)):
         raise ValueError('qualification needs a creator-owned private server and a disposable folder')
+    try:
+        pin, target, pool = private_declaration(origin, candidate, folder)
+    except PrivateForm as refusal:
+        # Only a declaration changed since qualify's check before the claim reaches here.
+        if str(refusal) == NO_PRIVATE_POOL:
+            raise Stop('sign-in required') from None
+        raise
     folder.mkdir(mode=0o700)
-    baseline = origin.program_pins[forms.PROGRAM]
-    old_path = folder / 'runtime' / 'programs' / baseline.path.name
-    pin = replace(baseline, path=old_path, admission_sha256=None)
     workspace = folder / 'workspace'
     workspace.mkdir(mode=0o700)
-    subscriptions = {name: pool for name, pool in origin.pools.items()
-                     if pool.kind == 'subscription' and pool.config_dir is not None}
-    pool, _ = check.check_pool(replace(origin, pools=subscriptions), ClaudeHarness())
-    if pool is None:
-        raise Stop('sign-in required')
     # A fenced origin's pool is its staged folder: the private ship shares it as written, and is bound below.
     fenced = pool_fence.root_of(origin.folder) is not None
     config_dir = os.path.abspath(pool.config_dir) if fenced else str(pool.config_dir.resolve())
@@ -508,7 +546,7 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
     for table, values in (
         ('ship', {'name': folder.name, 'workspace': str(workspace)}),
         (f'pools.{pool.name}', {'provider': pool.provider, 'config_dir': config_dir}),
-        (f'programs.{forms.PROGRAM}', {'path': str(old_path.relative_to(folder)), 'sha256': pin.sha256}),
+        (f'programs.{forms.PROGRAM}', {'path': str(pin.path.relative_to(folder)), 'sha256': pin.sha256}),
     ):
         for key, value in values.items():
             declaration = shipmod.edit(declaration, table, key, value)
@@ -518,8 +556,7 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
         # ends this ship's private server and seat programs too.
         pool_fence.bind_nested(origin.folder, folder, [pool.name], socket=tmux.socket)
     copied = shipmod.load(folder)
-    shipmod.stage_program_pin(origin, copied, forms.PROGRAM)
-    target = old_path.parent / f'{forms.PROGRAM}-{candidate.version}'
+    shipmod.stage_program_artifact(origin, copied, forms.PROGRAM)
     with target.open('xb') as out:
         shutil.copyfileobj(executable, out)
         os.fchmod(out.fileno(), 0o500)

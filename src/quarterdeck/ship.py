@@ -160,6 +160,17 @@ def stage_program_pin(origin: Ship, copied: Ship, program: str) -> None:
         _stage_program_pin(copied, program, pin, staged)
 
 
+def stage_program_artifact(origin: Ship, copied: Ship, program: str) -> None:
+    """Stage the origin's stable artifact, file or bundle, where another ship declares that same artifact.
+
+    Only the artifact is compared: an admission or a candidate the origin declares is not part of it, and the other
+    ship's own declaration says whether it carries one. Verification is the same as stage_program_pin's."""
+    pin, staged = origin.program_pins.get(program), copied.program_pins.get(program)
+    if pin is not None and staged is not None:
+        pin = replace(pin, admission_sha256=staged.admission_sha256)
+    _stage_program_pin(copied, program, pin, staged)
+
+
 def _stage_program_pin(copied, program, pin, staged):
     if pin is None and staged is None:
         return

@@ -130,7 +130,8 @@ def test_the_private_ship_of_a_fenced_origin_carries_a_renewal_to_the_live_sign_
     seen = {}
 
     @contextmanager
-    def temporary(copied, tmux, spec, orders, purpose):
+    def temporary(copied, tmux, spec, orders, purpose, *, check_inbox=False, check_watch=False):
+        assert check_inbox and check_watch
         pool = copied.pools["claude-x"]
         seen["fence"] = (pool_fence.refusal(pool), pool_fence.approved_source(pool))
         seen["entry"] = pool_fence.ship_entry(copied.folder)[1]

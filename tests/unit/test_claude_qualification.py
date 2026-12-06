@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import check, harness, post, provenance, seat, ship, trusted_files, unit_hold, watch
+from quarterdeck import check, harness, post, program_bundle, provenance, seat, ship, trusted_files, unit_hold, watch
 from quarterdeck.door import Delivery, Door
 from quarterdeck.service import Service
 from quarterdeck.tmux import SOCKET_LIMIT, TmuxError, socket_bytes
@@ -68,8 +68,9 @@ def staged_world(folder):
         release._write_state(source, release.State(result='staged', version=candidate.version, pending=candidate.receipt()))
         # As discovery leaves it: its poll lock beside the saved state (status reads both).
         os.close(release._owned_file(source.path / 'poll.lock', os.O_RDWR | os.O_CREAT, 0o600))
+    pools = {'subscription': ship.Pool('subscription', 'anthropic', config_dir=folder / 'subscription-config')}
     origin = SimpleNamespace(name='origin', folder=folder, runtime=runtime, program_pins={forms.PROGRAM: pin},
-                             release_sources=(forms.PROGRAM,))
+                             release_sources=(forms.PROGRAM,), pools=pools)
     return SimpleNamespace(origin=origin, pin=pin, candidate=candidate, staged=staged, body=body,
                            folder=forms.location(runtime, candidate.sha256), now=1000, sweep=qualification.Sweep(False, 4000))
 
@@ -731,13 +732,43 @@ def test_admission_snapshot_survives_pruning_and_changes_only_claude_keys(world)
     assert admission_keys.snapshot(origin) != selected
 
 
-def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(world, tmp_path, monkeypatch):
+def declared_form(world, form):
+    """The baseline pin as each declaration form writes it: a flat file, a release-directory bundle, a pin carrying
+    its admission, or a flat file beside a declared Claude candidate."""
+    pin, candidates, programs = world.pin, {}, world.origin.runtime / 'programs'
+    if form == 'bundle':
+        directory = programs / f'claude-2.1.317-linux-x64-{"d" * 64}'
+        for folder in (directory, directory / 'vendor'):
+            folder.mkdir(mode=0o700)
+        for path, body in ((directory / 'claude', b'bundled baseline fixture'),
+                           (directory / 'vendor' / 'companion', b'bundled companion fixture')):
+            path.write_bytes(body)
+            path.chmod(0o500)
+        pin = ship.ProgramPin(forms.PROGRAM, directory / 'claude',
+                              program_bundle.bundle_digest(directory, Path('claude')), directory)
+    elif form == 'admission':
+        pin = replace(pin, admission_sha256='a' * 64)
+    elif form == 'candidate':
+        # The origin's declared candidate has the very flat name the private ship stages its candidate under.
+        path = programs / f'claude-{world.candidate.version}'
+        path.write_bytes(world.body)
+        path.chmod(0o500)
+        candidates = {forms.PROGRAM: ship.ProgramPin(forms.PROGRAM, path, world.candidate.sha256)}
+    return {forms.PROGRAM: pin}, candidates
+
+
+PIN_FORMS = ('file', 'bundle', 'admission', 'candidate')
+
+
+@pytest.mark.parametrize('form', PIN_FORMS)
+def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(world, tmp_path, monkeypatch, form):
     configuration = tmp_path / 'empty-subscription-config'
     configuration.mkdir()
+    pins, candidates = declared_form(world, form)
     origin = ship.Ship(world.origin.folder, 'origin', 'operator', world.origin.folder, {
         'subscription': ship.Pool('subscription', 'anthropic', config_dir=configuration),
         'paid-key': ship.Pool('paid-key', 'anthropic', api_key='synthetic-key-reference'),
-    }, {}, {}, program_pins=world.origin.program_pins)
+    }, {}, {}, program_pins=pins, program_candidates=candidates)
     selected = []
     lifecycle = []
 
@@ -748,10 +779,15 @@ def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(wo
     private = SimpleNamespace(_private=True, _owned=object(), _closed=False)
 
     @contextmanager
-    def temporary(copied, tmux, spec, orders, purpose):
+    def temporary(copied, tmux, spec, orders, purpose, *, check_inbox=False, check_watch=False):
+        assert check_inbox and check_watch  # the private seat registers its own inbox and its watch
         assert tmux is private and spec.remote_control and spec.pools == ('subscription',)
         assert copied.folder != origin.folder and copied.workspace.is_relative_to(copied.folder)
-        assert copied.program_pins[forms.PROGRAM].verified().read_bytes() == world.pin.path.read_bytes()
+        # The same artifact in the origin's own form, verified as staged; no admission or candidate comes with it.
+        staged, declared = copied.program_pins[forms.PROGRAM], pins[forms.PROGRAM]
+        assert staged.verified().read_bytes() == declared.path.read_bytes()
+        assert staged == replace(declared.for_ship(copied.folder), admission_sha256=None)
+        assert (staged.bundle is not None) == (form == 'bundle') and copied.program_candidates == {}
         assert orders == [] and purpose == 'release qualification'
         def up(*, resume):
             lifecycle.append(('up', resume))
@@ -782,6 +818,25 @@ def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(wo
     assert len(selected) == 1
     assert lifecycle == [('up', False), ('restart', private_seat.baseline.name, (forms.PROGRAM, world.candidate.sha256))]
 
+
+
+@pytest.mark.parametrize('form', PIN_FORMS)
+def test_each_declared_pin_form_claims_and_completes_its_one_attempt(world, form):
+    world.origin.program_pins, world.origin.program_candidates = declared_form(world, form)
+    world.pin = world.origin.program_pins[forms.PROGRAM]  # the generated evidence names the declared baseline
+    transport = Transport(world)
+    assert run(world, transport).state == EVIDENCE_STATE and transport.opened == 1
+
+
+def test_a_declaration_the_private_ship_cannot_carry_is_refused_before_the_claim(world):
+    pools = world.origin.pools
+    world.origin.pools = {'paid-key': ship.Pool('paid-key', 'anthropic', api_key='synthetic-key-reference')}
+    transport = Transport(world)
+    assert run(world, transport) == qualification.Result('held', 'preflight', (qualification.NO_PRIVATE_POOL,))
+    assert transport.opened == 0 and not (world.folder / 'started.json').exists()
+    # The attempt was not spent: the corrected declaration claims it.
+    world.origin.pools = pools
+    assert run(world, transport).state == EVIDENCE_STATE and transport.opened == 1
 
 
 def test_configured_admission_rereads_only_claude_records_and_attribution_evidence(world, tmp_path, monkeypatch):
@@ -1222,7 +1277,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                 stream.write(jsonl(rows))
 
     @contextmanager
-    def temporary(copied, tmux, spec, orders, purpose):
+    def temporary(copied, tmux, spec, orders, purpose, *, check_inbox=False, check_watch=False):
+        assert check_inbox and check_watch
         assert tmux is private
         assert spec.remote_control and spec.pools == ('subscription',)
         assert 'PreToolUse' in spec.settings['hooks']
@@ -1844,7 +1900,8 @@ def test_a_record_read_is_bounded_apart_from_the_saved_evidence():
 RECORD_EVIDENCE = {
     'baseline-turn', 'candidate-ready', 'remote-resume', 'mixed-resume', 'wrapped-paste', 'root-turn', 'working-queue',
     'queue-settlement', 'bash-timed', 'background-stop', 'child', 'manual-compact', 'reactive-compact',
-    'terminal-overload', 'usage-refusal', 'remote-cleanup', 'effort', 'model',
+    'terminal-overload', 'usage-refusal', 'remote-cleanup', 'effort', 'model', 'busy-watch', 'own-watch',
+    'bash-restart',
 }
 
 
@@ -1909,6 +1966,12 @@ def where(world, name, *uids):
     return [index for index, row in enumerate(rows) if row.get('uuid') in uids]
 
 
+def where_in(raw, *uids):
+    """The indexes of the named rows in the evidence as changed, the record a failing check read."""
+    rows = [json.loads(line) for line in json.loads(raw)['record'].splitlines()]
+    return [index for index, row in enumerate(rows) if row.get('uuid') in uids]
+
+
 BASELINE = forms.Artifact('2.1.317', '0' * 64)
 
 
@@ -1940,8 +2003,9 @@ def working_frame(data, rows):
 
 
 @pytest.mark.parametrize(('name', 'change', 'predicate', 'uids'), [
+    # A rejected turn keeps every user row its chain read: the queued prompt that ends it and the later summary.
     ('root-turn', drop('wrapped-end'), 'turn duration',
-     ('wrapped', 'foreground', 'foreground-result', 'wrapped-reply')),
+     ('wrapped', 'foreground', 'foreground-result', 'wrapped-reply', 'queued', 'summary')),
     ('manual-compact', unflag_summary, 'compact summary', ('compact',)),
     ('working-queue', other_enqueue, 'literal enqueue', ()),
     ('candidate-ready', working_frame, 'ready screen', ()),
@@ -1955,7 +2019,7 @@ def test_a_failing_case_names_its_check_and_the_rows_it_read(world, name, change
         rows = [json.loads(line) for line in json.loads(raw)['record'].splitlines()]
         assert read == [index for index, row in enumerate(rows) if row.get('type') == 'queue-operation']
     else:
-        assert read == where(world, name, *uids)
+        assert read == where_in(raw, *uids)
 
 
 def test_a_wrong_baseline_version_is_named(world):
@@ -1974,10 +2038,12 @@ def test_the_collector_keeps_a_failure_as_shapes_alone(world):
     assert collector.Collector.capture(instance, 'root-turn', data) is None
     kept = instance.failures['root-turn']
     assert (kept['predicate'], kept['attempts'], kept['read']) == (
-        'turn duration', 2, where(world, 'root-turn', 'wrapped', 'foreground', 'foreground-result', 'wrapped-reply'))
+        'turn duration', 2, where_in(raw, 'wrapped', 'foreground', 'foreground-result', 'wrapped-reply', 'queued',
+                                     'summary'))
     trace = record_shapes.diagnostics(failures=instance.failures)
     shown = trace['failures']['root-turn']
-    assert shown['read_rows'] == [index + 1 for index in kept['read']] and len(shown['rows']) == 4
+    assert shown['read_rows'] == [index + 1 for index in kept['read']]
+    assert len(shown['rows']) == collector.FAILURE_SHAPES
     assert shown['rows'][0]['shape']['keys']['type']['enum'] == 'user'
     text = json.dumps(trace)
     for value in ('Synthetic reply', native.FOREGROUND, 'QD-FOREGROUND', 'TAB-LED LINE', SESSION + '"'):
@@ -2214,7 +2280,7 @@ def busy_record():
 def test_busy_watch_reads_the_measured_absorption_and_close(monkeypatch):
     rows = busy_record()
     # The busy turn's typed root stands in for the wrapped input, whose chain finds it.
-    monkeypatch.setattr(native, 'wrapped_chain', lambda found, data, launch: [r for r in found
+    monkeypatch.setattr(native, 'wrapped_chain', lambda found, data, launch, j=None: [r for r in found
                                                                              if r.get('promptId') == 'prompt-busy'][:1])
     data = dict(launch=measured_launch(-1), session=own_watch.SESSION, record=jsonl(rows),
                 submission=dict(length=1, sha256='0' * 64))
