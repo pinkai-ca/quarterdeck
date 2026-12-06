@@ -1,5 +1,6 @@
 """A completed inbox reading is reused only while every input and its tail stand."""
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -29,13 +30,13 @@ def inboxes(tmp_path, monkeypatch):
     svc = SimpleNamespace(runtime=runtime, store=store,
                           ship=SimpleNamespace(seats={'worker': None, 'issuer': None}),
                           log=lambda *a, **kw: None)
+    clock = SimpleNamespace(ns=time.time_ns() + 10_000_000_000, at=datetime(2032, 1, 1, tzinfo=timezone.utc))
+    monkeypatch.setattr(service_inbox.time, 'time_ns', lambda: clock.ns)
+    monkeypatch.setattr(post, 'now', lambda: clock.at)
     order = store.new('order', 'issuer', 'worker', 'synthetic', due='literal due time')
     for name in svc.ship.seats:
         refusal.path(runtime, name).parent.mkdir(parents=True, exist_ok=True)
         post.render_inbox(runtime, store, name)
-    clock = SimpleNamespace(ns=time.time_ns() + 10_000_000_000, at=post.now())
-    monkeypatch.setattr(service_inbox.time, 'time_ns', lambda: clock.ns)
-    monkeypatch.setattr(post, 'now', lambda: clock.at)
     service.Service.inboxes(svc)
     assert svc.inbox_certificate is not None
     return svc, order, clock
@@ -336,44 +337,74 @@ def test_each_observation_stats_shared_ancestors_once(inboxes, monkeypatch):
     assert paths[:count] == paths[count:]
 
 
-def test_appends_select_direct_recipients_and_closure_including_late_replies(inboxes, monkeypatch):
+def test_incremental_inboxes_match_full_render_bytes(inboxes, monkeypatch):
     svc, order, clock = inboxes
+    monkeypatch.setattr(service_inbox, 'time', SimpleNamespace(monotonic=lambda: 1000, time_ns=lambda: clock.ns))
     svc.ship.seats['other'] = None
     svc.ship.seats['helper'] = SimpleNamespace(role='hand')
+    paths = {name: svc.runtime / 'post/inbox' / f'{name}.md' for name in svc.ship.seats}
     for name in svc.ship.seats:
         refusal.path(svc.runtime, name).parent.mkdir(parents=True, exist_ok=True)
         post.render_inbox(svc.runtime, svc.store, name, open_only=name == 'helper')
     service.Service.inboxes(svc)
     assert svc.inbox_certificate is not None
-    calls = rendered_seats(monkeypatch)
 
-    def check(expected):
-        calls.clear()
-        service.Service.inboxes(svc)
+    def read_pass():
+        with monkeypatch.context() as trace:
+            calls = rendered_seats(trace)
+            service.Service.inboxes(svc)
+        return calls
+
+    def check(step, expected):
+        calls = read_pass()
+        reference = post.Store(svc.runtime)
+        for name, path in paths.items():
+            fresh = post.inbox_text(reference, name, open_only=name == 'helper').encode('utf-8')
+            assert path.read_bytes() == fresh, f'{step}: stale inbox bytes for {name}'
         assert calls == expected
         assert svc.inbox_certificate is not None
-        calls.clear()
-        service.Service.inboxes(svc)
-        assert calls == []
+        assert read_pass() == []
 
-    svc.store.new('order', 'issuer', 'helper', 'Hand work')
-    check(['helper'])
+    check('warm baseline', [])
+    hand_order = svc.store.new('order', 'issuer', 'helper', 'Check the café menu')
+    check('new hand order', ['helper'])
+    assert hand_order.body in paths['helper'].read_text()
     svc.store.new('report', 'issuer', 'worker', 'Amendment addressed to the worker', re=order.id)
-    check(['worker'])
-    question = svc.store.new('question', 'issuer', 'worker', 'Which?')
-    check(['worker'])
-    svc.store.new('answer', 'worker', 'other', 'This one', re=question.id)
-    check(['worker', 'other'])
-    svc.store.new('report', 'worker', 'ship', 'Finished', re=order.id)
-    check(['worker'])
+    check('amend order', ['worker'])
+    report = svc.store.new('report', 'worker', 'ship', 'Finished', re=order.id)
+    check('close worker order with a report to ship', ['worker'])
+    assert f'closed by {report.short}' in paths['worker'].read_text()
     # A later arrival can carry an earlier timestamp and become the closing report.
     late = post.Message('rep-late', 'report', 'worker', 'other', clock.at - timedelta(seconds=1),
                         'Earlier closing report', re=order.id)
     svc.store.write(late)
-    check(['worker', 'other'])
-    inbox = (svc.runtime / 'post/inbox/worker.md').read_text()
+    check('replace the chosen closure with a late reply', ['worker', 'other'])
+    inbox = paths['worker'].read_text()
     assert f'closed by {late.short}' in inbox and 'Amendment addressed to the worker' in inbox
-    assert '## Received' not in (svc.runtime / 'post/inbox/helper.md').read_text()
+
+    question = svc.store.new('question', 'issuer', 'worker', 'Which?')
+    check('ask question', ['worker'])
+    svc.store.new('answer', 'worker', 'other', 'This one', re=question.id)
+    check('answer question across seats', ['worker', 'other'])
+
+    svc.store.new('report', 'helper', 'other', 'Menu checked', re=hand_order.id)
+    check('close hand order', ['other', 'helper'])
+    hand_inbox = paths['helper'].read_text()
+    assert '## Open (0)' in hand_inbox and '## Received' not in hand_inbox
+    assert hand_order.body not in hand_inbox
+
+    refused = svc.store.new('order', 'issuer', 'worker', 'Body to withhold')
+    check('new worker order', ['worker'])
+    assert refused.body in paths['worker'].read_text()
+    event = dict(stage='claimed', launch={}, turn=None, quarantined=[dict(message=refused.id)], notices=[])
+    refusal.save(svc.runtime, 'worker', [event])
+    check('refuse worker order', ['worker'])
+    inbox = paths['worker'].read_text()
+    assert 'withheld: refused by the provider' in inbox and refused.body not in inbox
+
+    path = svc.store.dir / f'{order.id}.json'
+    durable.replace_file(path, replace(order, to='issuer').to_json())
+    check('atomically replace an order', list(svc.ship.seats))
 
 
 def test_refusal_redaction_and_malformed_journal_fallback(inboxes, monkeypatch):
