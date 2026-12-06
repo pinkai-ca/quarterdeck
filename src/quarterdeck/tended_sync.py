@@ -115,8 +115,12 @@ def _seat_quiet(peer, spec, tmux, attempts) -> tuple[str, str] | None:
         state = seat.harness.state(record) if record is not None else None
     except OSError:
         return 'uncertain', f'{spec.name}: its record is unreadable'
-    hold = idle.check(state, seat=seat if state is None else None) if state is None else idle.check(
-        idle.execution(seat, state))
+    if state is not None:
+        state = idle.execution(seat, state)
+    hold = idle.check(state, seat=seat if state is None else None)
+    tools_unknown = hold is not None and hold.dimension == 'tools-unknown'
+    if tools_unknown:
+        _, hold, _ = idle.second(seat, state, hold)
     if hold is not None:
         kind = 'busy' if hold.dimension in ('turn-open', 'queue-pending', 'tools-pending') else 'uncertain'
         return kind, f'{spec.name}: {hold.reason}'
@@ -125,6 +129,8 @@ def _seat_quiet(peer, spec, tmux, attempts) -> tuple[str, str] | None:
             return 'busy', f'{spec.name}: a delivery to it is not confirmed'
     except (OSError, ValueError, TypeError):
         return 'uncertain', f'{spec.name}: its deliveries could not be read'
+    if tools_unknown:
+        return None  # idle.second cleared the hold using the same empty, resting composer required below
     try:
         screen = Door(seat).screen()
     except (OSError, ShipError, TmuxError):
@@ -141,8 +147,9 @@ def quiet(peer, tmux) -> tuple[str, str | None]:
     this command filed, while it is proved unclaimed, waits for its own seat and does not count; claimed or of
     unknown claim, it is work in flight), no group round without a valid terminal notice, and
     for every seat with a live pane a closed turn with a timed end after its latest input, nothing queued in the
-    program, no tool pending, every delivery confirmed and the box read empty and at rest. Open orders are shown,
-    never waited for.
+    program, no tool pending, every delivery confirmed and the box read empty and at rest. If the record cannot
+    say whether tools are pending, the same measured background reading as watch can settle that hold and prove
+    the box at rest. Open orders are shown, never waited for.
     """
     from .post import Attempts
 

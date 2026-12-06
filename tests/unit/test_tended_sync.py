@@ -438,6 +438,92 @@ def command(pair, monkeypatch):
                            restarts=restarts)
 
 
+def codex_sync_record(path, *, exec_call=True, with_input=True, unmeasured_item=False):
+    rows = [('session_meta', {'cli_version': '0.166.0'}), ('event_msg', {'type': 'task_started'})]
+    if with_input:
+        rows.append(('response_item', {'type': 'message', 'role': 'user',
+                                       'content': [{'type': 'input_text', 'text': 'Synthetic question'}]}))
+    if exec_call:
+        rows.extend([
+            ('response_item', {'type': 'function_call', 'name': 'functions.exec',
+                               'call_id': 'generated-call', 'arguments': '{}'}),
+            ('response_item', {'type': 'function_call_output', 'call_id': 'generated-call', 'output': 'Synthetic result'}),
+        ])
+    rows.append(('event_msg', {'type': 'task_complete', 'last_agent_message': 'Synthetic answer'}))
+    if unmeasured_item:
+        rows.append(('event_msg', {'type': 'item_completed', 'thread_id': 'thread-example',
+                                   'turn_id': 'turn-example', 'started_at_ms': 10, 'completed_at_ms': 20,
+                                   'item': {'type': 'Unmeasured', 'id': 'native-example'}}))
+    path.write_text(''.join(json.dumps(dict(type=kind, payload=payload,
+                                            timestamp=(T0 + timedelta(seconds=n)).isoformat())) + '\n'
+                            for n, (kind, payload) in enumerate(rows)))
+    return path
+
+
+@pytest.mark.parametrize(('case', 'version', 'frame', 'expected', 'captures'), [
+    ('at-rest', '0.166.0', 'background-none', ('synced', None), 2),
+    ('background', '0.166.0', 'background-one',
+     ('busy', 'worker: tools pending: its screen shows 1 terminal in the background'), 1),
+    ('unmeasured-version', '0.166.1', 'background-none', ('uncertain', 'worker: tool state unknown'), 0),
+    ('record-known', '0.166.1', 'background-none', ('synced', None), 2),
+    ('no-input-completion', '0.166.0', 'background-none', ('uncertain', 'worker: tool state unknown'), 0),
+    ('unsettled-delivery', '0.166.0', 'background-none', ('busy', 'worker: a delivery to it is not confirmed'), 1),
+    ('draft', '0.166.0', 'background-none',
+     ('uncertain', 'worker: tool state unknown: its screen is not the composer at rest'), 1),
+], ids=['at-rest', 'background', 'unmeasured-version', 'record-known', 'no-input-completion', 'unsettled-delivery',
+        'draft'])
+def test_sync_uses_codex_quiet_evidence(pair, command, monkeypatch, tmp_path, case, version, frame, expected, captures):
+    from quarterdeck.harness.codex import CodexHarness
+
+    spec_file = pair.peer.folder / 'ship.toml'
+    spec_file.write_text(spec_file.read_text().replace('provider = "anthropic"', 'provider = "openai"')
+                         .replace('harness = "claude"', 'harness = "codex"'))
+    record = codex_sync_record(tmp_path / 'generated.jsonl', exec_call=case != 'record-known',
+                               with_input=case != 'no-input-completion')
+    harness = CodexHarness()
+    saved = SimpleNamespace(version=version)
+    pane = SimpleNamespace(id='%1', pid=4242)
+    text = (Path(__file__).parents[1] / 'fixtures' / 'codex' / '0.166.0' / (frame + '.txt')).read_text()
+    if case == 'draft':
+        text = text.replace('Ask Codex to do anything', 'Synthetic unsent draft')
+    read_panes = []
+
+    def read_pane():
+        read_panes.append(pane)
+        return pane, text
+
+    def seat(peer, spec, tmux):
+        assert spec.harness == 'codex'
+        return SimpleNamespace(harness=harness, tmux=tmux, record=lambda: record, launched=lambda: saved, read_pane=read_pane)
+
+    monkeypatch.setattr('quarterdeck.seat.Seat', seat)
+    monkeypatch.setattr(tended_sync, 'seat_live', lambda seat: ('live', None))
+    if case == 'unsettled-delivery':
+        monkeypatch.setattr('quarterdeck.post.Attempts.latest', lambda self, name: {'synthetic-message': 'pending'})
+    state = harness.state(record)
+    assert state.turn_open is False and state.queued == ()
+    assert state.pending_tools == (() if case == 'record-known' else None)
+    command.doctor['now'] = dict(ok=True, failed=[], reason=None)
+    command.restarts['now'] = []
+    result = tended_sync.run(pair.tender, wait=0)
+    row, = result['ships']
+    assert (row['disposition'], row['reason']) == expected
+    assert command.upgrades == ([(Path('/repo'), B)] if expected[0] == 'synced' else [])
+    assert len(read_panes) == captures
+
+
+@pytest.mark.parametrize('exec_call', [False, True])
+def test_unmeasured_item_adds_only_tool_uncertainty_to_a_generated_codex_record(tmp_path, exec_call):
+    from dataclasses import replace
+    from quarterdeck.harness.codex import CodexHarness
+
+    harness = CodexHarness()
+    before = harness.state(codex_sync_record(tmp_path / 'before.jsonl', exec_call=exec_call))
+    after = harness.state(codex_sync_record(tmp_path / 'after.jsonl', exec_call=exec_call, unmeasured_item=True))
+    assert before.pending_tools == (None if exec_call else ())
+    assert after == replace(before, pending_tools=None, last_write=after.last_write)
+
+
 def test_a_busy_ship_is_left_undisturbed_then_synced_at_a_later_quiet_moment(pair, command, monkeypatch):
     mark(pair.tender)
     readings = iter([('busy', 'worker: a turn is open')] * 3)
