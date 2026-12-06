@@ -16,7 +16,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `cost_evidence.py` | a turn's cost evidence, kept beside the Ledger's turns |
 | `credential.py` | the one link a seat shares with its pool, reseeded and relinked on the tick, never from a jailed seat, a seat on an endpoint pool, or a launch naming a pool not declared for the seat. Directory locking for subscription refreshes across ships. Metadata-only review holds and their audited release |
 | `daily_live.py` | daily live checks and disposable qualification setup, including staging an exact promoted artifact for a named route |
-| `delivery_hold.py` | the per-seat hold of ordinary deliveries between a qualifying handoff and the seat's fresh start: the drop-time proof `qd post` writes beside a self-handoff (the posting process's descent and its open turn), consumed once under the seat's admission; the hold armed only once the handoff is published, one per request and per handoff, bound to its launch and boot for ten minutes; the gate the door, a resend, the inbox watch and its wake consult, which ship messages, alarms and the operator's own posts pass; the held posts carried in the successor's index; the takeover by a fresh start under the admission it owns; and its end by the deadline, a new boot or launch, an unusable request or `qd fresh --cancel` |
+| `delivery_hold.py` | the per-seat hold of ordinary deliveries between a qualifying handoff and the seat's fresh start: the drop-time proof `qd post` writes beside a self-handoff (the posting process's descent and its open turn), consumed once under the seat's admission; the hold armed only once the handoff is published, one per request and per handoff, bound to its launch and boot for ten minutes; the gate the door, a resend, the inbox watch and its wake consult, which ship messages, alarms and the operator's own posts pass; the held posts carried in the successor's index; the takeover by a fresh start under the admission it owns; and its end by the deadline, a new boot or launch, the matching refusal before start, another unusable request or `qd fresh --cancel` |
 | `desk_request.py` | parses terminal requests, resolves the desk, reads bounded UTF-8 input, and finds and receipts replies |
 | `doctor.py` | `qd doctor`, the installation checked and handed to a seat to fix |
 | `endpoint.py` | endpoint pools: what a server serves, the model a seat takes from it, the key beside it |
@@ -158,7 +158,7 @@ The modules that the framework table does not list, the module of each part amon
 | `carriage_plan.py` | the thread index pages, bounded by `carry_bytes`, and a fresh seat's whole handoff to itself |
 | `check_outcome.py` | a check's bounded outcome, kept beside the proven marks |
 | `cli.py` | the `qd` command: one verb per act, a proof line after every act, every reading as JSON |
-| `compaction.py` | fresh starts after compaction: the threshold, the handoff, readiness and the transition journal |
+| `compaction.py` | fresh starts after compaction: the threshold, the handoff, readiness and the transition journal. The journal preserves the seat's 24-hour refusal re-ask allowance across a proved successor. |
 | `control_confirmation.py` | a consumed control's continuation, kept by the request owner |
 | `copy_state.py` | which installed copy runs a ship, read-only, for the CLI and the status path |
 | `door.py` | the door: the one typing path, which clears, types, checks, submits and confirms at each speed; the wall the door reads |
@@ -173,7 +173,7 @@ The modules that the framework table does not list, the module of each part amon
 | `fresh_handoff.py` | durable crew order, report and idle-break proof for a new conversation; an immediate start on a chosen pool only when the current pool is walled, and the same handoff staged on that pool when the current pool is open |
 | `group_journal.py` | a group journal read for its terminal marker: one bounded regular file, reached without following a link, the same identity before and after |
 | `group_post.py` | declared groups: a fixed fanout to the members, and one terminal notice |
-| `handoff_refresh.py` | `qd refresh SEAT ORDER`, through the service: one fresh start of a seat on the handoff it posted in answer to the request ORDER, run once for a request and its handoff, each use recorded and shown in status |
+| `handoff_refresh.py` | `qd refresh SEAT ORDER`, through the service: one fresh start of a seat on the handoff it posted in answer to the request ORDER, run once for a request and its handoff, each use recorded and shown in status. A refusal before start releases the matching delivery hold when the act can prove that it still owns the transition. |
 | `human_wake.py` | the one fixed waking line for a human seat, through the door, once per watch |
 | `idle.py` | the one live idle proof that relaunch, failover and selection share |
 | `inbox_watch.py` | a seat's own inbox watch, its retained generation, native binding, and attempt and print evidence |

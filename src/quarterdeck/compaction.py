@@ -409,6 +409,8 @@ def observe(seat, data, record, reading, launched):
         from . import auto_refresh  # the old receipt's filed acts, whose answers go once their outcome is kept
         if acts := auto_refresh.carried(seat.ship.runtime, data):
             replacement['auto_acts'] = acts
+        if auto_refresh.REFUSAL_REASK_AT in data:
+            replacement[auto_refresh.REFUSAL_REASK_AT] = data[auto_refresh.REFUSAL_REASK_AT]
         data.clear()
         data.update(replacement)
     elif prior:

@@ -16,6 +16,7 @@ from quarterdeck import write_bound
 from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.harness.types import State, Turn
 from quarterdeck.service import Service
+from tests.compaction_shapes import claude_reminder_turn
 
 from .waiting import wait_for
 
@@ -40,7 +41,7 @@ class Case:
     """One seat with its request, handoff and report, and a stand-in record whose last turn covers the report."""
 
     def __init__(self, ship, tmux, monkeypatch, name='worker-1', statement=None, why='compactions', written=None,
-                 **state):
+                 request_sender='operator', **state):
         self.ship, self.name, self.why = ship, name, why
         self.seat = seatmod.Seat(ship, ship.seat(name), tmux)
         self.seat.up()
@@ -48,7 +49,7 @@ class Case:
         self.service = Service(ship, tmux)
         self.store = self.service.store
         person = self.seat.session.human
-        self.order = self.store.new('order', 'operator', name, handoff_refresh.request_text(person),
+        self.order = self.store.new('order', request_sender, name, handoff_refresh.request_text(person),
                                     subject=handoff_refresh.SUBJECT)
         self.handoff = self.store.new('order', name, name, 'synthetic handoff: next steps', re=self.order.id)
         statement = statement if statement is not None else (OFFICE if person else CREW)
@@ -743,3 +744,45 @@ def test_a_proved_later_turn_is_still_a_stale_handoff(ship, tmux, monkeypatch):
     said = case.act()
     refused(case, said, 'its handoff is stale')
     assert 'not proved complete' not in said
+
+
+@pytest.mark.parametrize('later', [None, 'queue', 'open-turn', 'completed-turn'])
+def test_linked_reminder_turn_counts_and_ordinary_later_work_still_refuses(ship, tmux, monkeypatch, later):
+    from quarterdeck import door
+    from quarterdeck.harness import claude
+    from quarterdeck.harness.claude_background import LINKED_VERSION
+
+    case = Case(ship, tmux, monkeypatch)
+    session = 'synthetic-linked-reminder'
+    record = ship.runtime / f'{session}.jsonl'
+    rows = claude_reminder_turn(case.order.at, session, blocks=True)
+    if later is not None:
+        at = case.order.at + timedelta(seconds=6)
+        rows.append(dict(type='queue-operation', operation='enqueue', content='Synthetic later task',
+                         timestamp=at.isoformat(), sessionId=session))
+        if later != 'queue':
+            root = dict(version=LINKED_VERSION, isSidechain=False, sessionId=session)
+            rows.append(dict(root, type='user', uuid='later-user', parentUuid=rows[-2]['uuid'],
+                             timestamp=(at + timedelta(seconds=1)).isoformat(),
+                             message=dict(role='user', content='Synthetic later task')))
+            if later == 'completed-turn':
+                rows.append(dict(root, type='assistant', uuid='later-answer', parentUuid='later-user',
+                                 timestamp=(at + timedelta(seconds=2)).isoformat(), message=dict(
+                                     role='assistant', model='synthetic', stop_reason='end_turn',
+                                     content=[dict(type='text', text='Synthetic later answer')])))
+                rows.append(dict(root, type='system', uuid='later-end', parentUuid='later-answer',
+                                 timestamp=(at + timedelta(seconds=3)).isoformat(),
+                                 subtype='turn_duration', durationMs=1000))
+    record.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    case.seat.harness = claude.ClaudeHarness()
+    launched = replace(case.seat.launched(), version=LINKED_VERSION)
+    monkeypatch.setattr(case.seat, 'launched', lambda: launched)
+    monkeypatch.setattr(case.seat, 'record', lambda: record)
+    screen = door.Door(case.now()).screen()  # the private fake program supplies the same idle screen as Case
+    monkeypatch.setattr(door.Door, 'screen', lambda self: screen)
+    handoff, reason = handoff_refresh.check(case.service, case.seat, case.order.id, case.store)
+    if later is None:
+        assert handoff == case.handoff and reason is None
+    else:
+        expected = {'queue': 'later record row', 'open-turn': 'turn is open', 'completed-turn': 'handoff is stale'}
+        assert handoff is None and expected[later] in reason, reason

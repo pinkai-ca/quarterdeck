@@ -414,6 +414,22 @@ def cancel(runtime, seat) -> dict | None:
         return None
 
 
+def release_refused_refresh(runtime, seat, order, *, now) -> None:
+    """End only this unclaimed hold, under the refused refresh's lifecycle claim and recipient admission."""
+    from . import handoff_refresh, post
+
+    data = load(runtime, seat)
+    if data is None or data['owner'] != 'refresh' or data['state'] != 'holding' or not _current(runtime, data, now=now):
+        return
+    identity = post.Store(runtime).get(order).id
+    if identity != data['request']:
+        return
+    if any(use.get('order') in (order, identity) and use['phase'] != 'refused'
+           for use in handoff_refresh.records(runtime)):
+        return  # an earlier use is in flight, failed or indeterminate
+    end(runtime, seat, 'cancelled', handoff=data['handoff'])
+
+
 def take_over(runtime, store, seat, *, now) -> dict | None:
     """A fresh start, under the seat's admission, takes a running hold into its launch: it holds until that start
     records its successor (done) or fails (failed), past the deadline, so that no gap opens between the two."""

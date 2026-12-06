@@ -101,3 +101,54 @@ def test_the_cap_is_told_once_after_the_admission_and_stays_on_the_status_line(p
     compaction.tick(person.seat)
     assert told == [f'office stayed on its current conversation: {auto_refresh.CAP}. Nothing is tried again by itself.']
     assert compaction.status(person.seat, alerts_only=True) == f'compactions 2/2: {auto_refresh.CAP}'
+
+
+def test_a_refused_refresh_reasks_at_the_first_quiet_break_with_no_queued_or_lifecycle_work(person):
+    person.native.compact()
+    person.native.compact()
+    compaction.tick(person.seat)
+    [asked] = ship_requests(person)
+    runtime = person.ship.runtime
+    attempts = post.Attempts(runtime)
+    attempts.close(attempts.open(asked, 'office', None, None, None), 'delivered')
+    person.store.new('report', 'office', post.SHIP, 'Handoff: ord-synthetic-handoff', re=asked.id)
+    compaction.tick(person.seat)
+    [path] = (runtime / 'requests').glob('*.json')
+    request_queue.answer(path, 'refused: office: a synthetic check refused it; nothing was ended')
+    request_queue.retire(path)
+    person.native.add('queue-operation', operation='enqueue', content='Synthetic queued work')
+
+    compaction.tick(person.seat)
+    assert len(ship_requests(person)) == 1
+    assert 'waiting for a natural break' in compaction.status(person.seat, alerts_only=True)
+    assert 'queue' in compaction.status(person.seat, alerts_only=True)
+
+    person.native.begin('Synthetic queued work')
+    person.native.finish()
+    lifecycle = request_queue.enqueue(runtime, 'stop', {'seat': 'office'})
+    compaction.tick(person.seat)
+    assert len(ship_requests(person)) == 1
+    assert 'a request that could change it is pending' in compaction.status(person.seat, alerts_only=True)
+    request_queue.retire(lifecycle)
+
+    compaction.tick(person.seat)
+    assert len(ship_requests(person)) == 2
+    data = compaction.load(runtime, 'office')
+    first, second = data['auto']['requests']
+    assert first['id'] == asked.id and first['outcome'] == 'refused' and first['filed'] is not None
+    assert second['id'] != first['id'] and second['filed'] is None
+    assert 'asked for its handoff' in compaction.status(person.seat, alerts_only=True)
+    compaction.tick(person.seat)
+    assert len(ship_requests(person)) == 2
+
+
+def test_refusal_reask_counts_a_registered_own_watch_as_infrastructure(person, monkeypatch):
+    from quarterdeck import inbox_watch
+    from quarterdeck.harness.types import ActiveTool
+
+    _, reading, _ = compaction.current(person.seat)
+    state = replace(reading.state, pending_tools=('Bash',), active_tools=(ActiveTool('Bash', AT, AT),))
+    reading = replace(reading, state=state)
+    assert 'tools pending' in auto_refresh._reask_hold(person.seat, reading, person.store)
+    monkeypatch.setattr(inbox_watch, 'current', lambda seat, at: seat is person.seat and at == AT)
+    assert auto_refresh._reask_hold(person.seat, reading, person.store) is None

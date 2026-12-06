@@ -6,6 +6,35 @@ import json
 AT = datetime(2030, 1, 1, tzinfo=timezone.utc)
 
 
+def claude_reminder_turn(at, session, *, parent=None, blocks=False, thinking=True, prefix=False, input_row=True):
+    """Generated linked turn with two more assistant ends after a native meta user row."""
+    from quarterdeck.harness.claude_background import LINKED_VERSION
+
+    rows = []
+
+    def add(kind, **fields):
+        offset = len(rows)
+        row = dict(type=kind, timestamp=(at + timedelta(seconds=offset)).isoformat(), version=LINKED_VERSION,
+                   isSidechain=False, sessionId=session, uuid=f'reminder-{offset}',
+                   parentUuid=rows[-1]['uuid'] if rows else parent, **fields)
+        rows.append(row)
+
+    def answer(block):
+        add('assistant', message=dict(role='assistant', model='synthetic', stop_reason='end_turn', content=[block]))
+
+    if input_row:
+        add('user', message=dict(role='user', content='Synthetic handoff request'))
+    answer(dict(type='thinking', thinking='Synthetic first end') if thinking
+           else dict(type='text', text='Synthetic first end'))
+    reminder = 'Synthetic native reminder'
+    add('user', isMeta=True, message=dict(role='user', content=[dict(type='text', text=reminder)] if blocks else reminder))
+    if not prefix:
+        answer(dict(type='thinking', thinking='Synthetic response thought'))
+        answer(dict(type='text', text='Synthetic handoff response'))
+    add('system', subtype='turn_duration', durationMs=1000)
+    return rows
+
+
 class Native:
     BOUNDARY_VERSION = '2.1.317'  # an automatic boundary's own version: one before 2.1.331, counted as ever
     def __init__(self, path, program, conversation='synthetic-conversation'):

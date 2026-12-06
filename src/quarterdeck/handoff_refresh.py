@@ -386,10 +386,36 @@ def _later_input(seat, launched, record, handoff_at, store, attempts) -> str | N
     return None
 
 
+def lifecycle_hold(seat) -> str | None:
+    from . import compaction, fresh_handoff, recovery, refusal, relaunch_intent, write_bound
+
+    runtime, name = seat.ship.runtime, seat.name
+    return (recovery.held(seat) or (write_bound.path(runtime, name).exists() and 'its write bound')
+            or (relaunch_intent.pending(seat) and 'a relaunch of it is pending')
+            or (compaction.lifecycle_pending(runtime, name)
+                and 'a request that could change it is pending, or a request cannot be read')
+            or compaction_hold(runtime, name)
+            or (fresh_handoff.active(runtime, name) and 'a conversation handoff of it is staged')
+            or (refusal.launch_key(seat) in [event.get('launch') for event in refusal.load(runtime, name)]
+                and 'its provider refused this conversation'))
+
+
+def open_caller_request(runtime, name) -> str | None:
+    from . import request_queue
+
+    for path in sorted((runtime / 'requests').glob('*.json')):
+        try:
+            if request_queue.load(path).get('caller') == name:
+                return 'a request it filed is still open'
+        except (OSError, ValueError, ShipError):
+            return 'the open requests cannot all be read'
+    return None
+
+
 def check(service, seat, order_id, store, *, own=None):
     """(handoff, why) for this request: why is None only when every check passes. ``own`` is this act's own saved
     use, which its last check does not count against itself."""
-    from . import compaction, fresh_handoff, pending, recovery, refusal, relaunch_intent, resting_failover, write_bound
+    from . import pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
     if not seat.spec.refresh:
@@ -483,24 +509,11 @@ def check(service, seat, order_id, store, *, own=None):
         return None, 'a delivery to it is in progress or not confirmed'
     if pending.active(seat):
         return None, 'a delivery to it is in progress'
-    held = (recovery.held(seat) or (write_bound.path(service.runtime, seat.name).exists() and 'its write bound')
-            or (relaunch_intent.pending(seat) and 'a relaunch of it is pending')
-            or (compaction.lifecycle_pending(service.runtime, seat.name)
-                and 'a request that could change it is pending, or a request cannot be read')
-            or compaction_hold(service.runtime, seat.name)
-            or (fresh_handoff.active(service.runtime, seat.name) and 'a conversation handoff of it is staged')
-            or (refusal.launch_key(seat) in [event.get('launch') for event in refusal.load(service.runtime, seat.name)]
-                and 'its provider refused this conversation'))
-    if held:
+    if held := lifecycle_hold(seat):
         return None, f'it is held: {held}'
     resting_failover.require_clear(seat)
-    from . import request_queue
-    for path in sorted((service.runtime / 'requests').glob('*.json')):
-        try:
-            if request_queue.load(path).get('caller') == seat.name:
-                return None, 'a request it filed is still open'
-        except (OSError, ValueError, ShipError):
-            return None, 'the open requests cannot all be read'
+    if why := open_caller_request(service.runtime, seat.name):
+        return None, why
     if close is not NotImplemented:
         try:
             if why := _later_input(seat, launched, record, handoff.at, store, current):
@@ -566,10 +579,14 @@ def started_received(name, at, sent=None) -> str:
 def stayed_line(name, why, *, automatic=False, final=False) -> str:
     """Nothing was ended; NEXT says what happens. A stale handoff of the ship's own asking is asked for anew, unless
     its request was the last the ship makes in this conversation (FINAL True: the allowance is spent), and where that
-    cannot be read (FINAL None) no next step is claimed."""
+    cannot be read (FINAL None) no next step is claimed. Other automatic refusals have a separate seat-wide limit."""
     from .auto_refresh import CAP
     if automatic and 'stale' in why:
         nxt = STALE_NEXT if final is False else f'It was {CAP}.' if final else STALE_UNREAD
+    elif automatic and final is False:
+        nxt = 'The ship can ask for a new handoff at a quiet natural break if its refusal re-ask limit allows it.'
+    elif automatic and final is True:
+        nxt = f'It was {CAP}.'
     else:
         nxt = NO_RETRY
     return f'{name} stayed on its current conversation: {why}. {nxt}'
@@ -591,38 +608,60 @@ def started_line(name, order_id) -> str:
     return f'{name} started fresh on request {order_id}.'
 
 
+def _release_refused(service, name, order_id) -> None:
+    """The refused act still owns the lifecycle claim. Leave an unresolved admission as it was."""
+    from . import delivery_hold
+
+    try:
+        with post.admission(service.runtime, name):
+            delivery_hold.release_refused_refresh(service.runtime, name, order_id, now=post.now())
+    except (OSError, ShipError):
+        pass  # no hold is guessed or replaced when its state cannot be read or saved
+
+
 def act(service, data) -> str:
     """The service's one fresh start for this request. 'refused:' means nothing was ended, 'failed:' that the start
     began and failed, 'unknown:' that its result could not be saved; a start begins with started_line()."""
     name, order_id, why = data['seat'], data['order'], data.get('why')
+    from . import lifecycle
+
+    def refused_early(words):
+        # These checks run before the act takes its usual claim. A concurrent transition keeps its hold.
+        try:
+            with lifecycle.claim(service.runtime, name):
+                _release_refused(service, name, order_id)
+        except ShipError:
+            pass
+        return words
+
     if not isinstance(why, str) or why not in REASONS:
-        return (f'refused: {name}: not started fresh on request {order_id}: no reason was given with it (compactions, '
-                'plan-spent or asked); nothing was ended')
+        return refused_early(f'refused: {name}: not started fresh on request {order_id}: no reason was given with it '
+                             '(compactions, plan-spent or asked); nothing was ended')
     created = (getattr(service, 'request_metadata', None) or {}).get('created_at')
     try:
         age = (post.now() - datetime.fromisoformat(created)).total_seconds()
     except (TypeError, ValueError):
         age = None
     if age is None or not 0 <= age <= WAIT_SECONDS:
-        return (f'refused: {name}: the service did not take up this refresh within {WAIT_SECONDS:.0f} s; it is never '
-                'applied later; nothing was ended')
+        return refused_early(f'refused: {name}: the service did not take up this refresh within {WAIT_SECONDS:.0f} s; '
+                             'it is never applied later; nothing was ended')
     # A pause between duties that saw this request and left it (service._requests) passed it over, for what stood
     # before it: request_queue.earlier_waiting's 'earlier' or 'unknown'.
     path = getattr(service, 'request_path', None)
     ahead = (service.__dict__.get('refresh_passed_over') or {}).pop(path.name, None) if path is not None else None
     if ahead == 'earlier':
-        return (f'refused: {name}: an earlier request for it stood before this refresh, so the service did not take it; '
-                'it is never applied later; nothing was ended')
+        return refused_early(f'refused: {name}: an earlier request for it stood before this refresh, so the service '
+                             'did not take it; it is never applied later; nothing was ended')
     if ahead is not None:
-        return (f'refused: {name}: the service passed this refresh over at a pause between duties; it is never '
-                'applied later; nothing was ended')
+        return refused_early(f'refused: {name}: the service passed this refresh over at a pause between duties; '
+                             'it is never applied later; nothing was ended')
     seat = service.seat(name)
     store = service.store
     desks = [spec.name for spec in seat.ship.seats.values() if spec.role == 'desk']
     if len(desks) != 1:
-        return f'refused: {name}: the ship has {len(desks)} desk seats, and its notices need exactly one; nothing was ended'
+        return refused_early(f'refused: {name}: the ship has {len(desks)} desk seats, and its notices need exactly '
+                             'one; nothing was ended')
     desk = desks[0]
-    from . import lifecycle
     # The ordinary 30 s wait for the act's post admissions, never a later pass: a refresh is never applied later.
     # The automatic claim waits for no other transition and disarms nothing; compaction is disarmed only once every
     # check has passed, just before the stop.
@@ -630,7 +669,10 @@ def act(service, data) -> str:
         try:
             with seat._lifecycle(automatic=True):
                 asked = dict(count=data.get('count')) if data.get('asker') == post.SHIP else {}  # the ship's own asking
-                return _claimed(service, seat, store, desk, name, order_id, why, **asked)
+                result = _claimed(service, seat, store, desk, name, order_id, why, **asked)
+                if result.startswith('refused:'):
+                    _release_refused(service, name, order_id)
+                return result
         except lifecycle.Busy:
             return (f'refused: {name}: not started fresh on request {order_id}: another change of it is under way; '
                     'nothing was ended')
@@ -733,8 +775,9 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
     def not_started(why, *, earlier=False):
         extra = ' '.join(filter(None, [earlier_steps if earlier else '', settled(why)]))
         from .auto_refresh import last_allowed
-        final = last_allowed(service.runtime, name, order_id) if automatic and 'stale' in why else False
-        tell(f'{stayed_line(name, why, automatic=automatic, final=final)} Request {order_id} ({words}) cannot be used '
+        recorded = automatic and use['phase'] == 'refused'
+        final = last_allowed(service.runtime, name, order_id) if recorded else None
+        tell(f'{stayed_line(name, why, automatic=recorded, final=final)} Request {order_id} ({words}) cannot be used '
              'again.'
              + (f' {extra}' if extra else ''))
         return (f'refused: {name}: not started fresh on request {order_id}: {why}; nothing was ended; {used_up}'

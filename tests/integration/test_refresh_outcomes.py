@@ -51,7 +51,7 @@ def test_a_refusal_of_the_desks_own_start_after_its_use_is_saved_stays_refused(s
     lines = handoff_refresh.status(ship, case_seat(ship, tmux))
     assert lines == [notice], 'its settled line, never a start under way or cut short'
     assert not any(m.sender == post.SHIP and m.to == 'desk' for m in case.store.all()), 'no post to its old watch'
-    assert outcome(case) == 'refused', 'settled: the ship stops asking, it never waits for a start under way'
+    assert outcome(case) == 'refused-before-stop', 'settled, with no start still under way'
 
 
 def test_a_stale_refusal_of_the_desks_own_start_is_stale_and_gets_its_one_retry(ship, tmux, monkeypatch):

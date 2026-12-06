@@ -10,10 +10,9 @@ The person's quiet gates it. The ship asks only after the seat's kept quiet-time
 minutes without his input on its current launch, and asks again where that cannot be read, never: the status line
 says why. The same twenty minutes are read again before the act is filed.
 
-At most two requests per compaction mark (the journal's generation): the first, and one more only if the first went
-stale (a later turn or input, or a refusal of the act as stale) and the seat has since been quiet for a new twenty
-minutes. A 'Not ready' report counts as a request answered. Any other refusal, a failed start and an unknown outcome
-are never tried again by themselves.
+At most two requests per compaction mark: the first, and one more after a stale handoff, a 'Not ready' report or
+a refusal before the start. The seat must have a new twenty minutes of quiet. A refusal also needs a natural
+break and spends the seat's one refusal re-ask per rolling 24 hours. A failed start or unknown outcome is terminal.
 
 The receipt lives in the seat's compaction journal (key 'auto'), bound to the journal's generation, its launch and its
 conversation; another of any of them starts a new receipt. Each request's id and prepared message are saved before it
@@ -26,8 +25,11 @@ from datetime import datetime, timedelta, timezone
 import os
 
 from . import post
+from .ship import ShipError
 
 LIMIT = 2  # requests per compaction mark
+REFUSAL_INTERVAL = timedelta(hours=24)  # across receipt and conversation changes for this seat
+REFUSAL_REASK_AT = 'auto_refusal_reask_at'
 LOST = timedelta(minutes=3)  # twice the act's 90 s bound: a filed act neither waiting nor answered by then is lost
 AGE_ACTIVE = False  # conversation age as a cause: the Admiral's open decision; it decides nothing while False
 QUIET_UNKNOWN = 'quiet time unknown: {reason}; not asked for a handoff'
@@ -83,7 +85,7 @@ def _outcome(runtime, store, seat, request, now) -> str | None:
             if phase == 'done':
                 return 'done'
             if phase == 'refused':
-                return 'stale' if 'stale' in str(use.get('state', '')) else 'refused'
+                return 'stale' if 'stale' in str(use.get('state', '')) else 'refused-before-stop'
             if phase in ('failed', 'unknown'):
                 return phase
             return None  # starting: the act is under way
@@ -113,24 +115,66 @@ def _act_answer(runtime, request, now) -> str | None:
         return None
     folder = runtime / 'requests'
     try:
+        if any(os.path.lexists(folder / f'{name}{suffix}') for suffix in ('.json', '.claimed')):
+            return None
         text = (folder / f'{name}.done').read_text()
     except FileNotFoundError:
         try:
             filed = datetime.fromisoformat(request['filed'])
         except (KeyError, TypeError, ValueError):
             return None
-        if any(os.path.lexists(folder / f'{name}{suffix}') for suffix in ('.json', '.claimed')) or now - filed < LOST:
+        if now - filed < LOST:
             return None
         return 'unknown'
     except (OSError, UnicodeDecodeError):
         return None
     if text.startswith('refused:'):
-        return 'stale' if 'its handoff is stale' in text else 'refused'
+        if 'its handoff is stale' in text:
+            return 'stale'
+        return 'refused-before-stop' if '; nothing was ended' in text else 'refused'
     if text.startswith('failed:'):
         return 'failed'
     if text.startswith('unknown:'):
         return 'unknown'
     return None
+
+
+def _legacy_refusal(seat, data, request, now) -> bool:
+    """An older settled receipt can outlive its answer, but only its original launch can use it."""
+    from . import handoff_refresh, request_queue
+
+    runtime, launch = seat.ship.runtime, data.get('source_launch')
+    if not launch or not all(launch.get(key) for key in ('pane', 'pid', 'at', 'harness')):
+        return False
+    try:
+        filed = datetime.fromisoformat(request['filed'])
+        settled = datetime.fromisoformat(request['settled_at'])
+        order = request['id']
+        name = request['act']
+        if (not filed <= settled <= now or name != _act_name(filed, order)
+                or not request.get('message')):
+            return False
+        path = runtime / 'requests' / f'{name}.json'
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        if request_queue.claimed(path) is not False:
+            return False
+        uses = [use for use in handoff_refresh.records(runtime) if use.get('order') == order]
+        if uses:
+            return (len(uses) == 1 and uses[0].get('phase') == 'refused' and uses[0].get('seat') == seat.name
+                    and uses[0].get('launch') == launch and 'stale' not in uses[0].get('state', ''))
+        try:
+            path.with_suffix('.done').lstat()
+        except FileNotFoundError:
+            # Main kept 'refused' only from an explicit refusal. Starting, failed and unknown were separate.
+            return True
+        return _act_answer(runtime, request, now) == 'refused-before-stop'
+    except (OSError, ValueError, TypeError, KeyError, ShipError):
+        return False
 
 
 def _starting(runtime, order_id) -> bool:
@@ -275,6 +319,11 @@ def step(seat, data, reading, *, now=None, store=None) -> tuple[str, str] | None
     last = requests[-1] if requests else None
     if last is not None and last.get('outcome') in (None, 'answered'):
         outcome = _outcome(runtime, store, seat, last, now)
+        if outcome == 'refused-before-stop':
+            last['refused_before_stop'] = True
+            outcome = 'refused'
+        elif outcome == 'refused':
+            last['refused_before_stop'] = False
         if outcome is not None and outcome != last.get('outcome'):
             last['outcome'] = outcome
             last['settled_at'] = now.isoformat()
@@ -288,7 +337,12 @@ def step(seat, data, reading, *, now=None, store=None) -> tuple[str, str] | None
         if last.get('outcome') is None:
             data['reason'] = f"asked for its handoff (request {post.short_of(last['id'])}); waiting for its reply"
             return None
-    if last is not None and last.get('outcome') not in ('stale', 'not-ready'):
+    reask = False
+    if last is not None and last.get('outcome') == 'refused' and last.get('filed') is not None:
+        if 'refused_before_stop' not in last and _legacy_refusal(seat, data, last, now):
+            last['refused_before_stop'] = True
+        reask = last.get('refused_before_stop') is True
+    if last is not None and not reask and last.get('outcome') not in ('stale', 'not-ready'):
         data['reason'] = {
             'done': 'started fresh on its handoff',
             'refused': f'its fresh start was refused. {NO_RETRY}',
@@ -305,43 +359,98 @@ def step(seat, data, reading, *, now=None, store=None) -> tuple[str, str] | None
     if len(requests) >= LIMIT:
         auto['state'] = 'capped'
         data['reason'] = CAP_STALE if all(request.get('outcome') == 'stale' for request in requests) else CAP
-        if last is not None and last.get('outcome') == 'stale' and _used(runtime, last['id']):
+        if last is not None and (reask or last.get('outcome') == 'stale') and _used(runtime, last['id']):
             auto['told'] = True  # its act told the desk that the allowance is spent (handoff_refresh.stayed_line)
             return None
         return _stopped(auto, seat, data['reason'])
+    notice = None
+    if reask:
+        if not last.get('refusal_told') and not _used(runtime, last['id']):
+            from .handoff_refresh import stayed_line
+            last['refusal_told'] = True
+            why = _refusal(runtime, last, seat.name) or 'its fresh start was refused'
+            notice = ('tell', stayed_line(seat.name, why, automatic=True))
+        if (reason := _refusal_limit(data, now)) is not None:
+            auto['state'] = 'refusal-capped'
+            data['reason'] = reason
+            return notice
     span, unknown, last_input = quiet(seat, now)
     if span is None:
         auto['state'] = 'quiet-unknown'
         data['reason'] = QUIET_UNKNOWN.format(reason=unknown)
-        return None
+        return notice
     from .person_quiet import QUIET
-    since = datetime.fromisoformat(last['settled_at']) if last is not None and last.get('settled_at') else None
+    since = datetime.fromisoformat(last['settled_at']) if not reask and last and last.get('settled_at') else None
     if span < QUIET or (since is not None and last_input is not None and last_input < since and now - since < QUIET):
-        # A second request needs a NEW quiet interval, begun after the first went stale.
+        # A second request needs a new quiet interval after the first settled.
         auto['state'] = 'waiting-quiet'
         data['reason'] = 'waiting for twenty minutes of quiet before asking for its handoff'
-        return None
+        return notice
+    if reask and (hold := _reask_hold(seat, reading, store)):
+        auto['state'] = 'waiting-break'
+        data['reason'] = f'its fresh start was refused; waiting for a natural break to ask for a new handoff: {hold}'
+        return notice
     from .handoff_refresh import SUBJECT, request_text
     message = store.prepare('order', post.SHIP, seat.name, request_text(True), subject=SUBJECT)
     requests.append(dict(id=message.id, message=message.to_json(), at=now.isoformat(), outcome=None, filed=None,
                          count=data.get('count')))
     data['protocol_requests'].append(message.id)
     data['intents'].append(message.to_json())
+    if reask:
+        # Save the seat-wide charge in the same write as the new request identity, before publication.
+        data[REFUSAL_REASK_AT] = now.isoformat()
     auto['state'] = 'asked'
     data['reason'] = f'asked for its handoff (request {post.short_of(message.id)})'
     compaction.save(runtime, seat.name, data)  # its id and message saved before it is published
     compaction.publish(runtime, message.to_json(), name=seat.name, data=data)
-    return ('publish', None)
+    return notice or ('publish', None)
+
+
+def _refusal_limit(data, now) -> str | None:
+    if REFUSAL_REASK_AT not in data:
+        return None
+    try:
+        next_ask = datetime.fromisoformat(data[REFUSAL_REASK_AT]) + REFUSAL_INTERVAL
+        if now < next_ask:
+            return f'refusal re-ask limit reached; waiting until {next_ask.isoformat()} to ask for a new handoff'
+    except (TypeError, ValueError, OverflowError):
+        return 'refusal re-ask limit unknown; waiting to ask for a new handoff'
+    return None
+
+
+def _natural_break(seat) -> bool:
+    """A natural break needs a record whose last turn is visibly closed."""
+    try:  # a natural break: the seat's record shows its turn ended; the act refuses an open turn for good
+        record = seat.record()
+        return record is not None and seat.harness.state(record).turn_open is False
+    except Exception:
+        return False
+
+
+def _reask_hold(seat, reading, store) -> str | None:
+    """The current record and the same ship work that can hold a refresh still govern a new request."""
+    from . import compaction, delivery_hold, handoff_refresh, idle, pending
+
+    runtime, name = seat.ship.runtime, seat.name
+    try:
+        state = getattr(reading, 'state', None)
+        if state is None:
+            return 'its record cannot be read'
+        if hold := idle.check(state, seat=seat):
+            return hold.reason
+        if pending.active(seat) or delivery_hold.active(runtime, store, name, now=post.now()):
+            return 'post delivery is still in progress or held'
+        if post.Attempts(runtime).undelivered(store, name):
+            return 'ship messages are waiting for delivery'
+        return (handoff_refresh.lifecycle_hold(seat) or compaction.refresh_hold(seat)
+                or handoff_refresh.open_caller_request(runtime, name))
+    except (OSError, ValueError, TypeError, ShipError):
+        return 'whether its work is settled cannot be read'
 
 
 def _file_if_quiet(seat, data, auto, request, reading, now):
     """At a natural break, with the person still quiet, the one refresh act for this request is filed."""
-    try:  # a natural break: the seat's record shows its turn ended; the act refuses an open turn for good
-        record = seat.record()
-        turn_open = seat.harness.state(record).turn_open if record is not None else None
-    except Exception:
-        turn_open = None
-    if turn_open is not False:
+    if not _natural_break(seat):
         data['reason'] = 'its handoff is posted; waiting for a natural break before its fresh start'
         return None
     span, unknown, _ = quiet(seat, now)
@@ -354,9 +463,13 @@ def _file_if_quiet(seat, data, auto, request, reading, now):
         return None
     request['filed'] = now.isoformat()  # saved before the request is filed: it is filed once, never again
     # Its file's name too, so the act's own answer can be read where the act saved no use (a refusal by its checks).
-    request['act'] = f"{now.astimezone(timezone.utc):%H%M%S}-refresh-{request['id'].rsplit('-', 1)[1]}"
+    request['act'] = _act_name(now, request['id'])
     data['reason'] = f"its handoff is posted; its fresh start is filed (request {post.short_of(request['id'])})"
     return ('file', request['id'])
+
+
+def _act_name(filed, order_id) -> str:
+    return f"{filed.astimezone(timezone.utc):%H%M%S}-refresh-{order_id.rsplit('-', 1)[1]}"
 
 
 def file(seat, order_id: str, count, *, name=None) -> None:

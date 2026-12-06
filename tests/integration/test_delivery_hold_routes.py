@@ -3,9 +3,11 @@ that takes it over and carries every held post once. A drydock copy, the fake pr
 The hold is armed on the case's own handoff (its drop-time proof is tested in tests/unit/test_delivery_hold.py)."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
-from quarterdeck import delivery_hold, handoff_refresh, post
+from quarterdeck import compaction, delivery_hold, handoff_refresh, post, request_queue, watch
 
 from .test_handoff_refresh import Case, ship  # noqa: F401  (the fixture: refresh = true for worker-1 and desk)
 from .test_refresh_handoff_held import opening
@@ -68,3 +70,54 @@ def test_a_persons_watch_prints_nothing_held_and_resumes_after_cancel(ship, tmux
     assert 'synthetic person work' in text and 'synthetic handoff' not in text
     assert later.id in [attempt.message for attempt in opened]
     post.printed(ship.runtime, opened)
+
+
+def queue_refresh(case, order, *, automatic=False):
+    fields = dict(seat=case.name, order=order, why='compactions' if automatic else 'asked')
+    if automatic:
+        fields.update(asker=post.SHIP, count=2)
+    path = request_queue.enqueue(case.ship.runtime, 'refresh', fields)
+    assert case.service._requests([path])
+    assert not path.exists() and not path.with_suffix('.claimed').exists()
+    return path.with_suffix('.done').read_text()
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_a_terminal_refusal_before_use_releases_only_the_held_request(ship, tmux, monkeypatch, automatic):
+    case = Case(ship, tmux, monkeypatch, request_sender=post.SHIP if automatic else 'operator')
+    case.service.attempts.close(case.service.attempts.open(case.order, case.name, None, None, None), 'delivered')
+    armed(case)
+    later = case.store.new('order', 'synthetic-sender', case.name, 'Synthetic waiting work')
+    assert watch.facts(ship, tmux).delivery_holds == [delivery_hold.LINE.format(seat=case.name)]
+    assert attempted(case, later) is None
+
+    case.state = replace(case.state, turn_open=True)
+    answer = queue_refresh(case, case.order.id, automatic=automatic)
+    assert answer.startswith('refused:') and 'nothing was ended' in answer
+    assert not case.uses() and case.now().launched().pid == case.pid
+    assert watch.facts(ship, tmux).delivery_holds == []
+    pending = case.service.attempts.undelivered(case.store, case.name)
+    assert later in pending and case.handoff not in pending
+    assert delivery_hold.load(ship.runtime, case.name)['state'] == 'cancelled'
+    assert attempted(case, later) is None  # the hold releases through the ordinary door, not by opening an attempt
+
+
+@pytest.mark.parametrize('other', ['another-request', 'taken', 'starting'])
+def test_a_refusal_leaves_other_or_running_delivery_holds_unchanged(ship, tmux, monkeypatch, other):
+    case = Case(ship, tmux, monkeypatch)
+    data = armed(case)
+    order = case.order
+    if other == 'another-request':
+        order = case.store.new('order', 'operator', case.name, handoff_refresh.request_text(False),
+                               subject=handoff_refresh.SUBJECT)
+    elif other == 'taken':
+        with post.admission(ship.runtime, case.name):
+            data = delivery_hold.take_over(ship.runtime, case.store, case.name, now=post.now())
+    else:
+        handoff_refresh._save(ship.runtime, dict(version=1, why='asked', seat=case.name, order=order.id,
+                                                handoff=case.handoff.id, phase='starting', at=post.now().isoformat(),
+                                                launch=compaction.key_for(case.seat.launched())))
+    case.state = replace(case.state, turn_open=True)
+    assert queue_refresh(case, order.id).startswith('refused:')
+    assert delivery_hold.load(ship.runtime, case.name) == data
+    assert watch.facts(ship, tmux).delivery_holds == [delivery_hold.LINE.format(seat=case.name)]

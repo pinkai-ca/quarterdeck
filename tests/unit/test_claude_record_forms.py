@@ -6,7 +6,9 @@ from pathlib import Path
 import pytest
 
 from quarterdeck.harness import claude
-from quarterdeck.harness.claude_background import RESUME_STOPPED
+from quarterdeck.harness.claude_background import LINKED_VERSION, RESUME_STOPPED
+from tests.compaction_shapes import claude_reminder_turn
+from tests.contract import test_claude_own_watch as watch_shape
 from tests.unit.test_claude_background_ordinary import AT, CALL, TASK, call, ended, initial, notice, prompt, read, result, row, text
 from tests.unit.test_claude_monitor_notice import MONITOR_TASK, monitor_started
 
@@ -14,6 +16,52 @@ from tests.unit.test_claude_monitor_notice import MONITOR_TASK, monitor_started
 def load(name):
     path = Path(__file__).parents[1] / 'fixtures/claude/2.1.317/record-forms.json'
     return json.loads(path.read_text())[name]
+
+
+@pytest.mark.parametrize('blocks', [False, True])
+def test_meta_text_between_ends_preserves_the_original_turn_and_receipt(tmp_path, blocks):
+    session = 'synthetic-reminder'
+    rows = claude_reminder_turn(AT, session, blocks=blocks)
+    path, _ = read(tmp_path, rows, name=f'{session}.jsonl')
+    state, turns = claude.read(path)
+    assert state.turn_open is False and len(turns) == 1
+    assert list(state.completed_turns) == turns
+    assert state.last_input_at == AT
+    assert [item.text for item in claude.inputs(path)] == ['Synthetic handoff request']
+    assert claude.person_inputs(path, ()) == [AT]
+    close = claude.ClaudeHarness.closed_for_refresh(state, LINKED_VERSION)
+    assert close.input_at == AT and close.turn == turns[0] and close.tail_clear
+
+
+@pytest.mark.parametrize('before_duration', [True, False])
+def test_a_reminder_without_a_later_end_is_in_progress_or_unproved(tmp_path, before_duration):
+    session = 'synthetic-reminder'
+    rows = claude_reminder_turn(AT, session, thinking=False, prefix=True)
+    path, state = read(tmp_path, rows[:-1] if before_duration else rows, name=f'{session}.jsonl')
+    assert state.turn_open is before_duration and not state.completed_turns
+    assert claude.ClaudeHarness.closed_for_refresh(state, LINKED_VERSION) is None
+
+
+@pytest.mark.parametrize('fault', [None, 'other-parent', 'earlier-time', 'premature-duration'])
+def test_watch_callback_requires_its_own_later_end_after_a_linked_reminder(tmp_path, fault):
+    prefix = watch_shape.started_watch() + watch_shape.standalone_watch_callback()[:-2]
+    parent = prefix[-1]
+    at = datetime.fromisoformat(parent['timestamp']) + timedelta(milliseconds=1)
+    rows = claude_reminder_turn(at, watch_shape.SESSION, parent=parent['uuid'], input_row=False,
+                                prefix=fault == 'premature-duration')
+    if fault == 'other-parent':
+        rows[1]['parentUuid'] = parent['uuid']
+    elif fault == 'earlier-time':
+        rows[1]['timestamp'] = (at - timedelta(milliseconds=1)).isoformat()
+    path = watch_shape.record(tmp_path, prefix + rows)
+    state, turns = claude.read(path)
+    assert state.last_input_at.isoformat() == watch_shape.stamp(4.1)
+    assert len(turns) == 2 and state.turn_open is False
+    if fault is None:
+        assert state.completed_turns[-1] == turns[-1]
+    else:
+        assert turns[-1] not in state.completed_turns
+        assert claude.ClaudeHarness.closed_for_refresh(state, LINKED_VERSION) is None
 
 
 def test_textless_dequeue_consumes_the_adjacent_timed_notice_and_preserves_receipt(tmp_path):

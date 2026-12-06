@@ -208,8 +208,7 @@ def test_a_stale_refusal_known_only_from_the_acts_answer_asks_again_after_a_new_
 
 
 @pytest.mark.parametrize('answer, words', [
-    (f'refused: {NAME}: the service did not take up this refresh within 90 s; it is never applied later; nothing was '
-     'ended', 'refused'),
+    (f'refused: {NAME}: the service cannot prove what happened', 'refused'),
     (f'failed: {NAME}: synthetic', 'failed'), (f'unknown: {NAME}: synthetic', 'unknown')])
 def test_any_other_answer_of_the_act_is_final(world, answer, words):
     step(world)
@@ -386,7 +385,8 @@ def test_a_refusal_no_act_told_the_desk_of_is_told_once_with_its_own_reason(worl
     answered_act(world, 1, f'refused: {NAME}: not started fresh on request {order}: its screen cannot be read, or '
                            'shows a turn; nothing was ended')
     assert step(world, 2) == ('tell', f'{NAME} stayed on its current conversation: its screen cannot be read, or '
-                                      'shows a turn. Nothing is tried again by itself.')
+                                      'shows a turn. The ship can ask for a new handoff at a quiet natural break if '
+                                      'its refusal re-ask limit allows it.')
     assert step(world, 3) is None
 
 
@@ -527,3 +527,58 @@ def test_an_answer_whose_outcome_only_it_keeps_survives_the_successor(world, mon
     successor(world, monkeypatch)
     auto_refresh.retire_answers(world.seat, world.data)
     assert done.exists(), 'no use record keeps its outcome: the answer is the only place it is kept'
+
+
+def test_the_refusal_reask_rate_survives_a_restart_and_fresh_successor(world, monkeypatch):
+    monkeypatch.setattr(auto_refresh, '_reask_hold', lambda *args: None)  # the natural break is tested through tick
+    step(world)
+    reply(world, 'Handoff: ord-synthetic-handoff')
+    refused = f'refused: {NAME}: a synthetic check refused it; nothing was ended'
+    first = answered_act(world, 1, refused)
+    assert step(world, 2)[0] == 'tell'
+    second = requests(world)[-1]['id']
+    assert first != second and len(requests(world)) == 2
+    charged = world.data[auto_refresh.REFUSAL_REASK_AT]
+    world.data = compaction.load(world.runtime, NAME)
+    assert step(world, 3) is None and len(requests(world)) == 2
+
+    successor(world, monkeypatch)
+    assert world.data[auto_refresh.REFUSAL_REASK_AT] == charged
+    world.data['count'] = 2
+    assert step(world, 4) == ('publish', None), 'the rate is for re-asks after a refusal only'
+    reply(world, 'Handoff: ord-synthetic-other-handoff')
+    asked = answered_act(world, 5, refused)
+    assert step(world, 6)[0] == 'tell'
+    assert len(requests(world)) == 1 and world.data['auto']['state'] == 'refusal-capped'
+    assert 'refusal re-ask limit reached' in world.data['reason']
+    compaction.save(world.runtime, NAME, world.data)
+    world.data = compaction.load(world.runtime, NAME)
+    auto_refresh.retire_answers(world.seat, world.data)
+
+    assert step(world, 24 * 60 + 1) is None and len(requests(world)) == 1
+    assert step(world, 24 * 60 + 2) == ('publish', None)
+    assert len(requests(world)) == 2 and requests(world)[-1]['id'] != asked
+    assert step(world, 24 * 60 + 3) is None and len(requests(world)) == 2
+
+
+@pytest.mark.parametrize('remaining', [None, 'refused', 'failed', 'starting', 'unknown'])
+def test_an_old_refusal_receipt_with_a_retired_answer_can_reask_on_its_original_launch(world, monkeypatch, remaining):
+    monkeypatch.setattr(auto_refresh, '_reask_hold', lambda *args: None)
+    launch = dict(pane='%1', pid=1, at=T0.isoformat(), harness='claude')
+    world.data['source_launch'] = launch
+    step(world)
+    reply(world, 'Handoff: ord-synthetic-handoff')
+    order = answered_act(world, 1, f'refused: {NAME}: synthetic; nothing was ended')
+    requests(world)[0].update(outcome='refused', settled_at=(T0 + timedelta(minutes=2)).isoformat())
+    if remaining is not None:
+        world.reading.uses = [dict(order=order, seat=NAME, phase=remaining, launch=launch)]
+    compaction.save(world.runtime, NAME, world.data)
+    auto_refresh.retire_answers(world.seat, world.data)
+    assert not list((world.runtime / 'requests').glob('*.done'))
+    world.data = compaction.load(world.runtime, NAME)
+    assert 'refused_before_stop' not in requests(world)[0]
+
+    step(world, 3)
+    proved = remaining in (None, 'refused')
+    assert len(requests(world)) == (2 if proved else 1)
+    assert (auto_refresh.REFUSAL_REASK_AT in world.data) is proved

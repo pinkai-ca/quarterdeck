@@ -538,6 +538,22 @@ def session_id(record: Path) -> str | None:
     return next((e["sessionId"] for e in inspect_entries(record) if e.get("sessionId")), None)
 
 
+def _meta_user_text(entry: dict) -> bool:
+    """Recognize a native root meta user row carrying only text, without reading its words as input."""
+    if (entry.get('type') != 'user' or entry.get('isMeta') is not True or entry.get('isSidechain') is not False
+            or entry.get('isCompactSummary', False) is not False or entry.get('isVirtual', False) is not False
+            or linked_notice_origin(entry, DEQUEUE_VERSIONS) or user_notice(entry)):
+        return False
+    message = entry.get('message')
+    if not isinstance(message, dict) or message.get('role') != 'user':
+        return False
+    content = message.get('content')
+    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
+        block = content[0]
+        content = block.get('text') if block.get('type') == 'text' else None
+    return isinstance(content, str) and bool(content.strip()) and not content.startswith(LOCAL_TAGS)
+
+
 def prompt_text(entry: dict) -> str | None:
     """Typed text, excluding tool results, local echoes, compaction and measured native notices.
 
@@ -545,7 +561,8 @@ def prompt_text(entry: dict) -> str | None:
     and an idle compaction is followed by no reply, so counting it would open a turn nothing closes.
     """
     if (entry.get("type") != "user" or entry.get("isSidechain")
-            or entry.get("isCompactSummary") is True or linked_notice_origin(entry) or user_notice(entry)):
+            or entry.get("isCompactSummary") is True or linked_notice_origin(entry) or user_notice(entry)
+            or _meta_user_text(entry)):
         return None
     content = entry.get("message", {}).get("content")
     if isinstance(content, list):
@@ -1390,7 +1407,7 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
             if isinstance(content, list) and any(isinstance(block, dict) and block.get('type') == 'tool_result'
                                                  for block in content):
                 continue  # a tool's result, not an input
-            if row.get('isCompactSummary') is True:
+            if row.get('isCompactSummary') is True or _meta_user_text(row):
                 continue
             origin = row.get('origin')
             if isinstance(origin, dict) and origin.get('kind') in NOTICE_ORIGINS:
@@ -1643,6 +1660,8 @@ class _WatchTurn:
     pending: dict = field(default_factory=dict)  # a calling row's uuid -> [its message id, its calls not answered]
     early: datetime | None = None  # after a deferred-tools record: the earliest its assistant child may be stamped
     version: str = TYPED_PASTE_VERSION  # the callback's own version: every row of its lineage carries it
+    answer_ended: bool = False
+    awaiting_reminder_end: bool = False
 
     def linked(self, row, at, session, *, parent=None):
         parent = self.parent if parent is None else parent
@@ -1668,11 +1687,13 @@ class _WatchTurn:
             if not self.pending[call][1]:
                 del self.pending[call]
             self.parent, self.latest, self.early = row['uuid'], at, None
+            self.answer_ended = False
             return
         message = row.get('message') if isinstance(row.get('message'), dict) else {}
+        reminder = kind == 'user' and self.answer_ended and not self.pending and _meta_user_text(row)
         if (not self.linked(row, at, session)
-                or kind == 'user' and (root_tool_result(row) is None or row.get('promptId') != self.prompt
-                                       or row.get('sourceToolAssistantUUID') != self.parent)
+                or kind == 'user' and not reminder and (root_tool_result(row) is None
+                    or row.get('promptId') != self.prompt or row.get('sourceToolAssistantUUID') != self.parent)
                 or kind == 'assistant' and any(owner != message.get('id') for owner, _ in self.pending.values())):
             self.parent = None
             return
@@ -1680,6 +1701,9 @@ class _WatchTurn:
         self.latest = at
         self.early = at - DEFERRED_TOOLS_SKEW if deferred_tools_record(row) else None
         self.answered |= kind == 'assistant'
+        self.answer_ended = kind == 'assistant' and message.get('stop_reason') == 'end_turn'
+        if reminder or self.answer_ended:
+            self.awaiting_reminder_end = reminder
         content = message.get('content') if kind == 'assistant' else None
         calls = sum(1 for block in content if isinstance(block, dict) and block.get('type') == 'tool_use') \
             if isinstance(content, list) else 0
@@ -1687,7 +1711,7 @@ class _WatchTurn:
             self.pending[row['uuid']] = [message.get('id'), calls]
 
     def ends(self, row, at, session):
-        return (self.answered and not self.pending and self.linked(row, at, session)
+        return (self.answered and not self.awaiting_reminder_end and not self.pending and self.linked(row, at, session)
                 and type(row.get('durationMs')) is int and row['durationMs'] > 0)
 
 
@@ -2003,6 +2027,7 @@ class _Reader(JsonLinesReader):
                 else:
                     proved = (callback_end if task_callback else
                               watch_turn is None or watch_turn.ends(entry, at, self.record.stem))
+                proved = proved and not self.open.get('reminder_unanswered')
                 refresh_input = self.refresh_end_input(entry, at)
                 self.end(at, completed=proved, native_end=proved)
                 if slot is not None:
@@ -2036,10 +2061,10 @@ class _Reader(JsonLinesReader):
         else:
             self.tools_known = False  # this native notice belongs to a separate root turn
 
-    def refresh_root(self, row, at) -> bool:
+    def refresh_root(self, row, at, *, meta=False) -> bool:
         return (row is not self.unterminated and row.get('version') == LINKED_VERSION
                 and linked_root(row, self.record.stem) and row.get('session_id', self.record.stem) == self.record.stem
-                and row.get('isMeta', False) is False and row.get('isVirtual', False) is False
+                and row.get('isMeta', False) is meta and row.get('isVirtual', False) is False
                 and native_task_id(row.get('uuid')) and dated_row(at, row) is not None)
 
     def refresh_input(self, row, at) -> None:
@@ -2179,6 +2204,17 @@ class _Reader(JsonLinesReader):
         message = entry.get('message', {})
         if message.get('role', 'user') != 'user' or not self.content_known(message.get('content'), 'user'):
             self.tools_known = False
+        if _meta_user_text(entry):
+            if self.open is not None:
+                self.open['reminder_unanswered'] = True
+                self.open.pop('refresh_answer', None)
+                # Only a complete, dated reminder linked to the preceding answer can keep this refresh input.
+                previous = self.open.pop('refresh_end_marker', None)
+                at = when(entry.get('timestamp'))
+                if ('refresh_input' in self.open and (previous is None or not self.refresh_root(entry, at, meta=True)
+                        or entry.get('parentUuid') != previous[0] or entry['uuid'] == previous[0] or at < previous[1])):
+                    del self.open['refresh_input']
+            return
         text = prompt_text(entry)
         content = entry.get("message", {}).get("content")
         if user_notice(entry):
@@ -2287,14 +2323,19 @@ class _Reader(JsonLinesReader):
             if any(block.get('type') == 'tool_use' for block in message.get('content') or []):
                 self.tools_known = False  # an out-of-turn call is not absent execution
             return
+        answer_end = (message.get('stop_reason') == 'end_turn' and message.get('role') == 'assistant'
+                      and entry.get('error') is None and self.content_known(content, 'assistant'))
+        if answer_end:
+            self.open.pop('reminder_unanswered', None)
         if 'refresh_input' in self.open:
             self.open.pop('refresh_answer', None)
+            self.open.pop('refresh_end_marker', None)
             stamp = when(entry.get('timestamp'))
-            if (self.refresh_root(entry, stamp) and entry.get('error') is None
-                    and message.get('stop_reason') == 'end_turn' and message.get('role') == 'assistant'
-                    and self.content_known(content, 'assistant')
-                    and any(block.get('type') == 'text' and block.get('text', '').strip() for block in content)):
-                self.open['refresh_answer'] = entry['uuid'], stamp
+            if answer_end and self.refresh_root(entry, stamp):
+                marker = entry['uuid'], stamp
+                self.open['refresh_end_marker'] = marker  # a thinking-only end can parent a reminder
+                if any(block.get('type') == 'text' and block.get('text', '').strip() for block in content):
+                    self.open['refresh_answer'] = marker  # only outward text can own the final duration
         terminal_at = self._terminal_error_end(entry, message)
         self.open["model"] = self.model
         key = message.get("id") or entry.get("requestId") or entry.get("uuid") or len(self.open["usage"])
