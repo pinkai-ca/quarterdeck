@@ -147,12 +147,15 @@ def render(data: dict) -> list[str]:
 
 def render_rollup(data: dict) -> list[str]:
     by, rows = data["by"], data["rows"]
-    lines = [f"{by:<30} {'turns':>5} {'cached':>10} {'uncached':>9} {'cache-w':>9} {'written':>8} {'cost':>8} {'tools':>7} {'fail':>7} {'min':>7} {'cpu-s':>7} {'written-MB':>10}"]
+    lines = [f"{by:<30} {'turns':>5} {'cached':>10} {'uncached':>9} {'cache-w':>9} {'written':>8} {'cost':>8} {'tools':>7} {'fail':>7} {'min':>7} {'cpu-s':>7} {'cpu turns':>10} {'written-MB':>10}"]
     for r in rows:
         cost = figure(r.cost, r.unpriced, ".2f") if r.cost is not None else "-"
+        cpu = figure(r.cpu_seconds, r.turns - r.cpu_measured_turns, ".1f") if r.cpu_seconds is not None else "-"
+        cpu_turns = f"{r.cpu_measured_turns}/{r.turns}" if r.turns else "-"
         lines.append(f"{r.key:<30} {r.turns:>5} {figure(r.read_cached, r.unmeasured):>10} {figure(r.read_uncached, r.unmeasured):>9} "
                      f"{figure(r.cache_written, r.unmeasured):>9} {figure(r.written, r.unmeasured):>8} {cost:>8} {r.tool_calls:>7} "
-                     f"{figure(r.tool_failures, r.unjudged):>7} {figure(r.minutes, r.untimed, '.1f'):>7} {r.cpu_seconds:>7.1f} {r.write_bytes / 1e6:>10.1f}")
+                     f"{figure(r.tool_failures, r.unjudged):>7} {figure(r.minutes, r.untimed, '.1f'):>7} "
+                     f"{cpu:>7} {cpu_turns:>10} {r.write_bytes / 1e6:>10.1f}")
     if by == "order":
         lines.append(f"{UNATTRIBUTED!r}: no association; [shared]: several changes counted once; [unresolved]: evidence gap; pending: service replay needed")
         for item in data.get("attribution", []):
@@ -165,6 +168,8 @@ def render_rollup(data: dict) -> list[str]:
     if any(r.unpriced for r in rows):
         partial = "cost with + is a partial total; " if any(r.unpriced and r.cost is not None for r in rows) else ""
         lines.append(partial + "- means no established cost; unpriced turns are counted in JSON")
+    if any(r.turns > r.cpu_measured_turns for r in rows):
+        lines.append("CPU totals with + have partial turn coverage. - means no measured CPU.")
     return lines
 
 

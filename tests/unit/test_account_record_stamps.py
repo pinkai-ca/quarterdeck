@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck.ledger import Ledger
-from quarterdeck import pane_death, record_owner, watch
+from quarterdeck import machine, pane_death, record_owner, watch
 from quarterdeck.harness import reader_stamp
 from quarterdeck.post import Message
 from quarterdeck.tmux import Pane
@@ -43,6 +43,39 @@ def test_second_start_reads_no_unchanged_turns_and_writes_nothing(tmp_path, monk
 def _launch(at, pool='synthetic-pool-q'):
     return SimpleNamespace(at=at, pool=pool, harness='fake', price=None, pane='%1', pid=1,
                            resume=None, argv=['fake'], version=None)
+
+
+@pytest.mark.parametrize('second_sample, extra_turn, expected', [
+    (False, False, [(None, 0, 1)]),
+    (True, False, [(0, 1, 1)]),
+    (True, True, [(None, 0, 0), (None, 0, 1)]),
+])
+def test_a_job_snapshot_cannot_measure_twice_or_split_coalesced_cpu(tmp_path, monkeypatch, second_sample,
+                                                                extra_turn, expected):
+    from quarterdeck.harness.types import State
+
+    w = world(tmp_path, monkeypatch, records=('current-q', 'older-q'))
+    current, older = w.paths
+    launch = _launch((AT - timedelta(minutes=1)).isoformat())
+    launch.start = '10'
+    w.seat.launched = lambda: launch
+    w.seat.pane = lambda: SimpleNamespace(pid=launch.pid, dead=False)
+    book = w.svc.ledger
+    process = machine.Process(launch.pid, 0, 4.0, 100, 0, launch.start, 1)
+    first = {launch.pid: process}
+    # As in the planning child: two records get a shared snapshot and pass through separate accounting reads.
+    w.svc.account_records(source_records={w.seat.name: [w.owned[older]]}, replay=False, process_table=first)
+    if second_sample:
+        first = {launch.pid: replace(process, observed=2)}
+    completed = [turn(0), turn(1)] if extra_turn else [turn(0)]
+    w.sources[current] = State(turns=len(completed), turn_open=False), completed
+    w.svc.account_records(source_records={w.seat.name: [w.owned[current]]}, replay=False, process_table=first)
+
+    sql = """SELECT t.cpu_seconds, c.record IS NOT NULL, t.max_processes FROM turns t
+             LEFT JOIN turn_cpu_samples c USING (record, turn) WHERE t.record = ? ORDER BY t.turn"""
+    assert book.db.execute(sql, (str(current),)).fetchall() == expected
+    assert book.db.execute(sql, (str(older),)).fetchall() == [(None, 0, 0)]
+    book.close()
 
 
 def test_failed_pane_death_marker_keeps_accounting_and_retries(tmp_path, monkeypatch):

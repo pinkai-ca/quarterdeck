@@ -381,7 +381,8 @@ class Driver:
                              human=seat.session.human, record=str(record) if record else None,
                              pane=dict(pid=pane.pid, dead=False) if pane else None,
                              launch=dict(at=launch.at, pool=pool, harness=record_owner.launch_reader(launch),
-                                         price=getattr(launch, 'price', None)) if launch else None,
+                                         price=getattr(launch, 'price', None), start=getattr(launch, 'start', None))
+                             if launch else None,
                              sources=sources)
                 collected = True
             if not collected:

@@ -102,6 +102,8 @@ class PrepaidBudget(Budget):
         return datetime.combine(date.fromisoformat(self.start), time.min, tzinfo=now.tzinfo)
 
 
+# Existing writers reuse the machine columns on source refresh. Retain a same-turn sample across
+# INSERT OR REPLACE and discard a copied reading when the replacement changes its identity.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (
     record TEXT NOT NULL, turn INTEGER NOT NULL, seat TEXT NOT NULL, pool TEXT NOT NULL, order_id TEXT NOT NULL,
@@ -112,6 +114,33 @@ CREATE TABLE IF NOT EXISTS turns (
     unmeasured INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (record, turn)
 );
+CREATE TABLE IF NOT EXISTS turn_cpu_samples (
+    record TEXT NOT NULL, turn INTEGER NOT NULL, seat TEXT NOT NULL, started TEXT, cpu_seconds REAL NOT NULL,
+    PRIMARY KEY (record, turn)
+);
+CREATE TRIGGER IF NOT EXISTS turn_cpu_after_delete AFTER DELETE ON turns
+BEGIN
+    DELETE FROM turn_cpu_samples WHERE record=OLD.record AND turn=OLD.turn;
+END;
+CREATE TRIGGER IF NOT EXISTS turn_cpu_after_insert AFTER INSERT ON turns
+BEGIN
+    UPDATE turns SET cpu_seconds=NULL WHERE record=NEW.record AND turn=NEW.turn AND NEW.cpu_seconds > 0
+        AND EXISTS (SELECT 1 FROM turn_cpu_samples c WHERE c.record=NEW.record AND c.turn=NEW.turn
+                    AND c.cpu_seconds IS NEW.cpu_seconds AND NOT (c.seat IS NEW.seat AND c.started IS NEW.started));
+    DELETE FROM turn_cpu_samples WHERE record=NEW.record AND turn=NEW.turn
+        AND NOT (seat IS NEW.seat AND started IS NEW.started AND cpu_seconds IS NEW.cpu_seconds);
+END;
+CREATE TRIGGER IF NOT EXISTS turn_cpu_after_identity_change
+AFTER UPDATE OF record, turn, seat, started, cpu_seconds ON turns
+WHEN NOT (OLD.record IS NEW.record AND OLD.turn IS NEW.turn AND OLD.seat IS NEW.seat
+    AND OLD.started IS NEW.started AND OLD.cpu_seconds IS NEW.cpu_seconds)
+BEGIN
+    UPDATE turns SET cpu_seconds=NULL WHERE record=NEW.record AND turn=NEW.turn
+        AND NEW.cpu_seconds > 0 AND NEW.cpu_seconds IS OLD.cpu_seconds
+        AND EXISTS (SELECT 1 FROM turn_cpu_samples c WHERE c.record=OLD.record AND c.turn=OLD.turn
+                    AND c.cpu_seconds IS OLD.cpu_seconds AND c.seat IS OLD.seat AND c.started IS OLD.started);
+    DELETE FROM turn_cpu_samples WHERE record=OLD.record AND turn=OLD.turn;
+END;
 CREATE TABLE IF NOT EXISTS tool_calls (
     record TEXT NOT NULL, turn INTEGER NOT NULL, name TEXT NOT NULL, seconds REAL, failed INTEGER
 );
@@ -164,10 +193,11 @@ TOOL_COLUMNS = ("record", "turn", "name", "seconds", "failed")
 class Machine:
     """What a turn cost the machine, from its seat's process tree."""
 
-    cpu_seconds: float = 0.0
+    cpu_seconds: float | None = None
     peak_rss: int = 0
     max_processes: int = 0
     write_bytes: int = 0
+    cpu_measured: bool | None = None  # None leaves historic zeroes ambiguous
 
 
 @dataclass(frozen=True)
@@ -201,12 +231,13 @@ class Row:
     tool_calls: int
     tool_failures: int
     minutes: float
-    cpu_seconds: float
+    cpu_seconds: float | None
     write_bytes: int
     unmeasured: int = 0  # turns with tokens the record did not hold, and records that could not be read
     untimed: int = 0  # turns without a duration
     unjudged: int = 0  # turns with a tool call whose failure is unknown
     unpriced: int = 0  # turns whose cost is not established, plus unreadable records
+    cpu_measured_turns: int = 0
 
 
 def figure(value, flagged: int, form: str = "") -> str:
@@ -596,12 +627,17 @@ class Ledger:
                 for s, p in self.provenance.owners(r, seat, pool)]
 
     def ingest(self, seat: str, pool: str, record: Path, turns: list[Turn], store: Store,
-               machine: dict[int, Machine] | None = None, *, commit: bool = True) -> int:
+               machine: dict[int, Machine] | Machine | None = None, *, commit: bool = True) -> int:
         """Write the turns of a record not yet written, or changed since; the count written. Reading twice counts once."""
         stored = self.db.cursor()
         stored.row_factory = sqlite3.Row  # only stored source rows use names; public query tuples stay unchanged
         known = {row["turn"]: dict(row) for row in stored.execute(
             f"SELECT {', '.join(TURN_COLUMNS)} FROM turns WHERE record = ?", (str(record),))}
+        if isinstance(machine, Machine):
+            # The service meter covers the interval since the last ingest. It cannot split CPU among coalesced turns.
+            if sum(turn.index not in known for turn in turns) > 1:
+                machine = replace(machine, cpu_seconds=None, cpu_measured=False)
+            machine = {turns[-1].index: machine} if turns else {}
         changed = 0
         for turn in turns:
             previous = known.get(turn.index)
@@ -613,8 +649,9 @@ class Ledger:
                                    self.provenance.resolve(record, turn.started, turn.ended, seat, pool))
             if previous:
                 owner = previous["seat"]  # an unknown pool does not undo an established seat identity
-            used = (Machine(previous["cpu_seconds"], previous["peak_rss"], previous["max_processes"], previous["write_bytes"])
-                    if previous else (machine or {}).get(turn.index, Machine()))
+            used = (Machine(previous["cpu_seconds"], previous["peak_rss"], previous["max_processes"],
+                            previous["write_bytes"])
+                    if previous else (machine or {}).get(turn.index, Machine(cpu_measured=False)))
             started = turn.started.astimezone().isoformat() if turn.started else None
             ended = turn.ended.astimezone().isoformat() if turn.ended else None
             failures = sum(bool(t.failed) for t in turn.tools) if all(t.failed is not None for t in turn.tools) else None
@@ -632,7 +669,8 @@ class Ledger:
                        seconds=turn.seconds, model=turn.model, read_cached=turn.tokens.read_cached,
                        read_uncached=turn.tokens.read_uncached, cache_written=turn.tokens.cache_written,
                        written=turn.tokens.written, cost=cost, tool_calls=len(turn.tools), tool_failures=failures,
-                       subagent_turns=turn.subagent_turns, cpu_seconds=used.cpu_seconds, peak_rss=used.peak_rss,
+                       subagent_turns=turn.subagent_turns,
+                       cpu_seconds=None if used.cpu_measured is False else used.cpu_seconds, peak_rss=used.peak_rss,
                        max_processes=used.max_processes, write_bytes=used.write_bytes, unmeasured=turn.tokens.unmeasured)
             tool_rows = [dict(record=str(record), turn=turn.index, name=t.name, seconds=t.seconds, failed=t.failed)
                          for t in turn.tools]
@@ -644,6 +682,10 @@ class Ledger:
             changed += 1
             self.db.execute(f"INSERT OR REPLACE INTO turns ({', '.join(TURN_COLUMNS)}) "
                             f"VALUES ({', '.join(':' + name for name in TURN_COLUMNS)})", row)
+            if used.cpu_measured is True and row['cpu_seconds'] is not None:
+                # Only new turn measurements write proof. A same-identity refresh keeps it, including on rollback.
+                self.db.execute("""INSERT INTO turn_cpu_samples (record, turn, seat, started, cpu_seconds)
+                                   VALUES (:record, :turn, :seat, :started, :cpu_seconds)""", row)
             self.costs.put(record, turn.index, recorded, basis, unpriced, steps)
             self.db.execute("DELETE FROM tool_calls WHERE record = ? AND turn = ?", (str(record), turn.index))
             self.db.executemany(f"INSERT INTO tool_calls ({', '.join(TOOL_COLUMNS)}) "
@@ -656,18 +698,23 @@ class Ledger:
         """Turns summed by ``seat``, ``order`` (order_id) or ``pool``, each sum with the count of turns it could not measure."""
         column = {"seat": "seat", "order": self.attributions.grouping(), "pool": "pool"}[by]
         known_cost = self.known_cost()
+        measured_cpu = "cpu_seconds > 0"
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_cpu_samples'").fetchone():
+            measured_cpu += """ OR (cpu_seconds = 0 AND EXISTS (
+                SELECT 1 FROM turn_cpu_samples c WHERE c.record=turns.record AND c.turn=turns.turn
+                    AND c.seat=turns.seat AND c.started IS turns.started AND c.cpu_seconds=turns.cpu_seconds))"""
+        cpu = f"CASE WHEN {measured_cpu} THEN cpu_seconds END"
         rows = self.db.execute(
             f"SELECT {column}, COUNT(*), SUM(COALESCE(read_cached, 0)), SUM(COALESCE(read_uncached, 0)), "
             f"SUM(COALESCE(cache_written, 0)), SUM(COALESCE(written, 0)), SUM(CASE WHEN {known_cost} THEN cost END), SUM(tool_calls), "
-            f"SUM(COALESCE(tool_failures, 0)), SUM(COALESCE(seconds, 0)) / 60.0, SUM(cpu_seconds), SUM(write_bytes), "
+            f"SUM(COALESCE(tool_failures, 0)), SUM(COALESCE(seconds, 0)) / 60.0, SUM({cpu}), SUM(write_bytes), "
             f"SUM(CASE WHEN {PARTLY_UNMEASURED} THEN 1 ELSE 0 END), SUM(seconds IS NULL), SUM(tool_failures IS NULL), "
-            f"SUM(CASE WHEN {self.costs.complete()} THEN 0 ELSE 1 END) "
+            f"SUM(CASE WHEN {self.costs.complete()} THEN 0 ELSE 1 END), COUNT({cpu}) "
             f"FROM turns GROUP BY {column} ORDER BY {column}"
         ).fetchall()
-        by_key = {r[0]: Row(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10] or 0.0, r[11] or 0,
-                            r[12], r[13], r[14], r[15]) for r in rows}
+        by_key = {r[0]: Row(*r[:11], r[11] or 0, *r[12:]) for r in rows}
         for key in self.affected(by):  # a record that could not be read: its figures are at least what was read
-            prev = by_key.get(key) or Row(key, 0, 0, 0, 0, 0, None, 0, 0, 0.0, 0.0, 0)
+            prev = by_key.get(key) or Row(key, 0, 0, 0, 0, 0, None, 0, 0, 0.0, None, 0)
             by_key[key] = replace(prev, unmeasured=prev.unmeasured + 1, untimed=prev.untimed + 1, unjudged=prev.unjudged + 1, unpriced=prev.unpriced + 1)
         return [by_key[k] for k in sorted(by_key)]
 

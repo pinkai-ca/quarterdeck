@@ -231,7 +231,7 @@ def test_the_json_reading_carries_the_default_ship_as_a_field(project, capsys):
     ((), "pool fake · provider Synthetic · subscription · native harness fake"),
     (("--by", "seat"),
      "seat                           turns     cached  uncached   cache-w  written     cost   tools    fail"
-     "     min   cpu-s written-MB"),
+     "     min   cpu-s  cpu turns written-MB"),
     (("--tools",), "tool                      calls   seconds failed"),
 ], ids=["pools", "rollup", "tools"])
 def test_default_ledger_tables_put_the_declared_ship_name_above_the_table(

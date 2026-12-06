@@ -268,6 +268,69 @@ def test_the_meter_charges_a_turn_with_its_tree(tmp_path: Path):
     assert machine.tree(me)[0].pid == me
 
 
+def test_cpu_needs_distinct_observations_of_the_same_process():
+    from copy import deepcopy
+    from dataclasses import replace
+
+    root = machine.Process(100, 1, 4, 500, 11, '20', 1)
+    helper = machine.Process(101, 100, 3, 300, 5, '30', 1)
+    meter = machine.Meter(100, launch_start='20')
+    sample = {100: root, 101: helper}
+    meter.sample(sample)
+    meter = deepcopy(meter)  # service passes copy the meter before they can commit it
+    meter.sample(sample)
+    assert meter.result() == Machine(None, 800, 2, 0, cpu_measured=False)
+    meter.sample({100: replace(root, observed=2), 101: replace(helper, observed=2)})
+    assert meter.result() == Machine(0, 800, 2, 0, cpu_measured=True)
+    meter.sample({100: replace(root, observed=3, cpu_seconds=6.5),
+                  101: replace(helper, observed=3, cpu_seconds=50, started='40')})
+    assert meter.result() == Machine(2.5, 800, 2, 0, cpu_measured=True)
+    meter.sample({100: replace(root, observed=4, started='50')})
+    assert meter.result() == Machine(None, 800, 2, 0, cpu_measured=False)
+
+
+def test_cpu_rollups_preserve_measured_zero_and_unknown_across_schema_upgrade(tmp_path):
+    import sqlite3
+    from quarterdeck.ledger_reading import collect, render
+
+    path = tmp_path / 'ledger.sqlite'
+    store = Store(tmp_path)
+    record = worked_record(tmp_path, store, ['first', 'second', 'third'])
+    legacy, zero, missing = claude.turns(record)
+    with sqlite3.connect(path) as raw:
+        raw.executescript(ledgermod.SCHEMA)
+        for trigger in ('turn_cpu_after_delete', 'turn_cpu_after_insert', 'turn_cpu_after_identity_change'):
+            raw.execute(f'DROP TRIGGER {trigger}')
+        raw.execute('DROP TABLE turn_cpu_samples')
+        raw.execute("""INSERT INTO turns(record, turn, seat, pool, order_id, cpu_seconds, max_processes, tool_calls)
+                       VALUES (?, ?, 'captain', 'fake', '-', 0, 2, 0)""", (str(record), legacy.index))
+
+    with Ledger(path, readonly=True) as legacy_book:
+        row, = legacy_book.rollup('seat')
+        assert (row.cpu_seconds, row.cpu_measured_turns) == (None, 0)
+
+    with Ledger(path) as book:
+        with pytest.raises(RuntimeError, match='abandon sample'):
+            with book.record_pass() as staged:
+                staged.ingest('captain', 'fake', record, [zero], store, {zero.index: Machine(0, cpu_measured=True)},
+                              commit=False)
+                assert staged.db.execute('SELECT COUNT(*) FROM turn_cpu_samples').fetchone() == (1,)
+                raise RuntimeError('abandon sample')
+        assert book.db.execute('SELECT COUNT(*) FROM turn_cpu_samples').fetchone() == (0,)
+        assert book.db.execute('SELECT COUNT(*) FROM turns').fetchone() == (1,)
+
+        book.ingest('captain', 'fake', record, [legacy, zero, missing], store,
+                    {legacy.index: Machine(21), zero.index: Machine(0, cpu_measured=True)})
+        rows = book.db.execute("""SELECT t.cpu_seconds, c.record IS NOT NULL FROM turns t
+                               LEFT JOIN turn_cpu_samples c USING (record, turn) ORDER BY t.turn""").fetchall()
+        assert rows == [(0, 0), (0, 1), (None, 0)]
+    with Ledger(path, readonly=True) as book:
+        data = collect(book, by='seat')
+        row, = data['rows']
+        assert (row.cpu_seconds, row.cpu_measured_turns, row.turns) == (0, 1, 3)
+        assert '0.0+' in render(data)[1] and '1/3' in render(data)[1]
+
+
 def test_late_metadata_refreshes_tools_and_times_without_moving_pool_or_machine(tmp_path):
     from dataclasses import replace
     from quarterdeck.harness.base import ToolCall, Tokens, Turn

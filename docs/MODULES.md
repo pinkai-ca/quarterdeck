@@ -29,9 +29,9 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `install.py` | `qd sync`: the framework at one commit installed as the ship's own copy, which every `qd` then hands off to |
 | `launch_opening.py` | a deferred opening bound to one published launch, its startup proof and one ordinary Door delivery; the service advances it without polling and held openings are never resent |
 | `ledger_recovery.py` | preserves malformed accounting databases, starts fresh replay and keeps named recovery alarms until acknowledged |
-| `ledger_reading.py` | the Ledger's rows and usage windows as a reading takes them, and their tables |
+| `ledger_reading.py` | the Ledger's rows and usage windows as a reading takes them, and their tables, including measured CPU totals and turn coverage |
 | `lock_holders.py` | who holds a file's exclusive flock, read from the kernel's lock table and, where the table shows no row, confirmed from the holders' own descriptors; never takes the lock. The one reader for the service's lock and the installer's |
-| `machine.py` | a seat's process tree, sampled for the Ledger |
+| `machine.py` | a seat's process tree, sampled for the Ledger. CPU needs two distinct observations of the same root process. |
 | `inventory_processes.py` | the machine inventory’s same-user process identity, Quarterdeck scope and command grammar, exact seat markers and kernel socket ownership |
 | `ship_inventory.py` | `qd ls`: running ships and positively identified orphans, lifetime timers, project declarations and retired-seat names |
 | `ship_selection.py` | which ship a name on the command line means. A bare word must match exactly one declared name in the invoking copy's own ship or its project's direct non-template ships and declared office, with a refusal if lookup is incomplete. A path stays a folder. When a person names none, ordinary ship-specific commands can use the installed copy's own ship. A handoff to an installed copy carries the selected folder's full path. |
@@ -182,7 +182,7 @@ The modules that the framework table does not list, the module of each part amon
 | `key_launch.py` | the launcher that puts a pool's key into its program, on no process's command line |
 | `key_proof.py` | qd doctor's proof that a key works, by one call to the provider that spends nothing |
 | `keyfile.py` | the one file of API keys: where it is, whether it may be read, and what a pool's key is |
-| `ledger.py` | the Ledger: turns, tokens, tool calls and machine use, by pool, seat and order; the service writes the Ledger, and every reading opens the Ledger read-only |
+| `ledger.py` | the Ledger: turns, tokens, tool calls and machine use, by pool, seat and order; the service writes the Ledger, and every reading opens the Ledger read-only. CPU sampling evidence is stored atomically in a companion table tied to the same turn and reading. |
 | `lifecycle.py` | the seat-transition claim that lifecycle acts and ordinary delivery share: an explicit act waits a bounded time for it, a delivery never waits |
 | `model_mismatch.py` | differences between a seat's observed model and the ship file, and one fixed notice to the systems seats for each |
 | `move_hold.py` | expiring idle observations and the service's decision stage at a wall, kept for display only |

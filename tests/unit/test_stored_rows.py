@@ -118,3 +118,52 @@ with Ledger(p/'ledger.sqlite') as book:
     assert book.ingest('worker', 'pool-b', p/'record', [refresh, zero], Store(p)) == 0
 print('preceding read and write passed')
 """
+
+
+@pytest.mark.parametrize("old", [
+    "d841c6f03381d9114f2bfcb50195c3984b6a7c67",
+    "9e8e0e40851129b5f40a64da92ac8275ca5dcdfb",
+], indirect=True, ids=["base", "preceding-rollback"])
+@pytest.mark.parametrize("operation", ["refresh", "replace", "update", "delete-and-recreate"])
+@pytest.mark.parametrize("sample", [0, 2], ids=["zero", "positive"])
+def test_cpu_proof_survives_only_the_same_turn_in_an_old_writer(tmp_path, old, operation, sample):
+    at = datetime(2032, 1, 1, tzinfo=timezone.utc)
+    record = tmp_path / "record"
+    path = tmp_path / "ledger.sqlite"
+    initial = Turn(8, at, at + timedelta(seconds=3), "in", "out", "m", Tokens(written=1))
+    with ledger.Ledger(path) as book:
+        book.ingest("worker", "pool-a", record, [initial], Store(tmp_path),
+                    {8: ledger.Machine(sample, cpu_measured=True)})
+
+    old("""
+import sys
+from datetime import datetime, timedelta, timezone
+from quarterdeck.ledger import Ledger
+from quarterdeck.harness.types import Tokens, Turn
+from quarterdeck.post import Store
+p = Path(sys.argv[1])
+operation = sys.argv[2]
+at = datetime(2032, 1, 1, tzinfo=timezone.utc)
+with Ledger(p/'ledger.sqlite') as book:
+    if operation == 'delete-and-recreate':
+        book.db.execute('DELETE FROM turns')
+        book.db.commit()
+    if operation == 'replace':
+        other = Turn(8, at + timedelta(seconds=1), at + timedelta(seconds=5), 'in', 'out', 'm', Tokens(written=2))
+        assert book.ingest('worker', 'pool-a', p/'record', [other], Store(p)) == 1
+    if operation == 'update':
+        book.db.execute('UPDATE turns SET started = ?', ('2032-01-01T00:00:01+00:00',))
+        book.db.commit()
+    refreshed = Turn(8, at, at + timedelta(seconds=5), 'in', 'out', 'm', Tokens(written=3))
+    assert book.ingest('worker', 'pool-a', p/'record', [refreshed], Store(p)) == 1
+""", tmp_path, operation)
+
+    with ledger.Ledger(path, readonly=True) as book:
+        row, = book.rollup("seat")
+        raw_cpu = sample if operation == "refresh" else 0 if operation == "delete-and-recreate" or sample == 0 else None
+        assert book.db.execute("SELECT written, cpu_seconds FROM turns").fetchone() == (3, raw_cpu)
+        if operation == "refresh":
+            assert (row.cpu_seconds, row.cpu_measured_turns) == (sample, 1)
+        else:
+            assert (row.cpu_seconds, row.cpu_measured_turns) == (None, 0)
+            assert book.db.execute("SELECT COUNT(*) FROM turn_cpu_samples").fetchone() == (0,)

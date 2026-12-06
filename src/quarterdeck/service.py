@@ -3070,8 +3070,9 @@ class Service:
             prepared = self.ledger.provenance.prepare(seat, current, launched)
             meter = meters.get(seat.name)
             if live:
+                launch_start = getattr(launched, 'start', None)
                 if meter is None or meter.root != pane.pid:
-                    meter = meters[seat.name] = machine.Meter(pane.pid)
+                    meter = meters[seat.name] = machine.Meter(pane.pid, launch_start=launch_start)
                 meter.sample(table)
             reads = []
             for owned in (source_records[seat.name] if source_records is not None else record_owner.records(seat)):  # law: every-turn-accounted
@@ -3197,11 +3198,11 @@ class Service:
                         from .harness import key_prices
                         launch_prices = [book.provenance.price(record, t.started, t.ended) for t in turns]
                         turns = [key_prices.priced(qualify(t, price), price) for t, price in zip(turns, launch_prices)]
-                        figures = {turns[-1].index: meter.result()} if live and record == current and meter and state.turn_open is False else {}
+                        figures = meter.result() if live and record == current and meter and state.turn_open is False else None
                         written = book.ingest(seat.name, UNKNOWN, record, turns, self.store, figures, commit=False)
                         if written:
                             if live and record == current:
-                                meters[seat.name] = machine.Meter(pane.pid)
+                                meters[seat.name] = machine.Meter(pane.pid, launch_start=getattr(launched, 'start', None))
                             notices.append(("ledger", dict(seat=seat.name, record=record.name, turns=written)))
                     if incomplete or not span_remains:
                         book.mark_record(record, seat.name, pool, incomplete, commit=False)
