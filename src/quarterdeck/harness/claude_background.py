@@ -432,6 +432,7 @@ class PendingNotice:
     assistant_parent: tuple[str, str, datetime] | None = None
     slot: 'QueueSlot | None' = None  # the native enqueue this notice was read from
     version: str | None = None  # the program version the queue read at its enqueue
+    companion: tuple[str, tuple[str, str], datetime] | None = None  # an input removed just before: text, ids, time
 
 
 @dataclass(frozen=True)
@@ -559,6 +560,7 @@ class QueueLedger:
         self.calls = {}  # root assistant row -> its tool-use IDs
         self.results = {}  # root tool-result row -> (index, prompt), or None where its links are not exact
         self.attachments = {}  # bound attachment row in this turn -> (root result, its own slot)
+        self.input_hops = {}  # an absorbed input's attachment on an exact result -> the input's slot
         self.row_links = {}  # measured root assistant or attachment UUID -> (parent, index), None if repeated
         self.requests = {}  # own-session request ID -> observed request, or None without an ordered native request
         self.prompts = defaultdict(int)  # root input rows per prompt
@@ -750,8 +752,20 @@ class QueueLedger:
             return
         result, through = self.attachments.get(parent, (self.results.get(parent), None))
         removal = attachment.get('source_uuid'), attachment.get('delivery_id')
+        hop = self.input_hops.get(parent) if parent in self.attachments else None
         for slot in self.by_text.get(attachment['prompt'], ()):
             if slot.position != 'removed' or slot.removal != removal:
+                continue
+            if (through is None and result is not None and absorbed_input_attachment(row, slot.text, removal,
+                                                                                     self.session)):
+                # Measured on 2.1.331: an ordinary input absorbed with a notice in one batch. Its own consumption is
+                # the ordinary reader's; here its attachment only carries the result to the notice's, at that instant.
+                if (len(self.by_text[slot.text]) == 1 and result[0] > slot.index and result[1] == slot.turn
+                        and self.open_turn == slot.turn and self.prompts[slot.turn] == 1):
+                    self.attachments[uuid], self.input_hops[uuid] = (result, None), slot
+                continue
+            if hop is not None and (hop.moved_at != slot.moved_at or hop.index >= slot.index):
+                slot.invalid = True  # the input must be removed in the same instant and queued before the notice
                 continue
             recorded = self._recorded_attachment(slot, row, at)
             if not recorded and (through is not None or at < slot.moved_at):
@@ -1159,6 +1173,10 @@ class TaskNoticeQueue:
                 return True, None
             self._unknown('removed-carrier-unproved')
             pending = None
+        if (pending is not None and pending.companion is not None and pending.completion is None
+                and not (kind == 'queue-operation' and entry.get('operation') == 'remove')):
+            self._unknown('queue-disposition-unproved')  # the notice's own remove must come next
+            pending = None
         if pending is not None:
             pending.read += 1  # the late-bound form may begin only on the first row after the enqueue
             pending.unmeasured = pending.unmeasured or not self._window_row(entry)
@@ -1307,8 +1325,15 @@ class TaskNoticeQueue:
                 and pending.text == text):
             self.pending = None
             return True, TakenTaskNotice(pending.notice, pending.at)
+        if (operation == 'remove' and complete and pending.companion is None
+                and (companion := self._absorbed_input(entry, at, pending)) is not None):
+            pending.companion = companion
+            return False, None  # the ordinary queue reader settles the input itself
         if (operation == 'remove' and complete and pending.notice.kind != 'monitor'
+                and (pending.companion is None or at == pending.companion[2])
                 and self._absorb_completion(entry, at, pending, 'private')):
+            if pending.companion is not None:
+                pending.completion.companion = pending.companion[:2]
             return True, None
         self._unknown('queue-disposition-unproved')
         # A different queue operation stays with the ordinary queue reader.
@@ -1349,6 +1374,24 @@ class TaskNoticeQueue:
         if kind in ('assistant', 'user'):
             return entry.get('isSidechain') is not True
         return kind == 'queue-operation' or TaskNoticeAbsorption.bookkeeping(entry, self.session)
+
+    def _absorbed_input(self, entry, at, pending):
+        """Measured on 2.1.331 (three witnesses on a person's seat): one ordinary queued input and an owned Bash notice
+        removed into the running turn at one instant, the input's remove written just before the notice's. The input
+        is the ledger's own: one exact enqueue of its text before the notice's, in the same turn, removed with these
+        ids. Its (text, ids, time), or None."""
+        if (pending.notice.kind != 'bash' or pending.version != LINKED_VERSION or pending.slot is None
+                or pending.dequeued_at is not None or pending.absorption is not None or pending.completion is not None
+                or pending.early is not None or pending.unmeasured):
+            return None
+        text = entry.get('content')
+        removal = absorbed_input_removal(entry, at, pending, self.session)
+        slot = self.ledger.unique(text)
+        if (removal is None or slot is None or not slot.exact or slot.position != 'removed'
+                or slot.removal != removal or slot.index >= pending.slot.index
+                or slot.turn is None or slot.turn != pending.slot.turn):
+            return None
+        return text, removal, at
 
     def _absorb_completion(self, entry, at, pending, expected):
         """Open the measured absorption of an owned completion on the row that begins it."""
@@ -2820,6 +2863,52 @@ def absorbed_removal(row, at, pending, session):
     return None
 
 
+def absorbed_input_removal(row, at, pending, session):
+    """The measured remove of an ordinary queued input absorbed with a pending notice: its ids, or None. Its text is
+    neither the notice's nor any task notice or Monitor event."""
+    text = row.get('content')
+    if (row.get('type') == 'queue-operation' and at is not None and at > pending.at and isinstance(text, str)
+            and row.keys() == QUEUE_KEYS | {'content', 'reason', 'commandUuid', 'deliveryId'}
+            and row['sessionId'] == session and row['operation'] == 'remove'
+            and row['reason'] == 'absorbed_mid_turn' and text != pending.text
+            and queued_task_notice(text) is None and queued_monitor_event(text) is None
+            and '<task-notification>' not in text
+            and native_task_id(row['commandUuid']) and native_task_id(row['deliveryId'])
+            and row['commandUuid'] != row['deliveryId']):
+        return row['commandUuid'], row['deliveryId']
+    return None
+
+
+# The row of an ordinary queued input's attachment, measured on 2.1.331 beside an absorbed notice's: it renders once.
+ABSORBED_INPUT_ATTACHMENT_KEYS = frozenset({
+    'type', 'attachment', 'parentUuid', 'uuid', 'timestamp', 'isSidechain', 'rendered', 'renderedRole',
+    'session_id', 'sessionId', 'userType', 'entrypoint', 'cwd', 'version', 'gitBranch', 'dataFlowOn',
+})
+
+
+def absorbed_input_attachment(row, text, removal, session):
+    """The measured queued_command attachment of an ordinary input absorbed beside a notice, named by its remove: a
+    person's prompt (humanTurn, a human origin), its row the root's, dated by its own timestamp. Its parent is the
+    caller's."""
+    value, slug = row.get('attachment'), row.get('slug')
+    rendered = row.get('rendered')
+    return (row.get('type') == 'attachment' and native_task_id(row.get('uuid'))
+            and row.keys() in (ABSORBED_INPUT_ATTACHMENT_KEYS, ABSORBED_INPUT_ATTACHMENT_KEYS | {'slug'})
+            and ('slug' not in row or isinstance(slug, str) and bool(slug))
+            and BashAbsorption.root(row, session) and row['uuid'] != row['parentUuid']
+            and row.get('dataFlowOn') is True and row.get('renderedRole') == 'system'
+            and row.get('userType') == 'external' and row.get('entrypoint') == 'cli'
+            and all(isinstance(row.get(key), str) for key in ('cwd', 'gitBranch'))
+            and isinstance(rendered, list) and len(rendered) == 1 and isinstance(rendered[0], dict)
+            and rendered[0].keys() == {'content'} and isinstance(rendered[0]['content'], str)
+            and isinstance(value, dict) and value.keys() == {'type', 'prompt', 'source_uuid', 'delivery_id',
+                                                           'commandMode', 'humanTurn', 'origin', 'timestamp'}
+            and value['type'] == 'queued_command' and value['commandMode'] == 'prompt'
+            and value['humanTurn'] is True and value['origin'] == {'kind': 'human'} and value['prompt'] == text
+            and (value['source_uuid'], value['delivery_id']) == removal
+            and when(value['timestamp']) is not None and value['timestamp'] == row.get('timestamp'))
+
+
 def absorbed_attachment(row, text, removal):
     """The measured queued_command attachment that renders an absorbed notice in its turn, named by its remove.
 
@@ -2891,6 +2980,8 @@ class TaskNoticeAbsorption:
     late: bool = False  # the late-bound form measured two more bookkeeping rows in its metadata run
     shell: BashAcknowledgement | None = None
     assistant: tuple[str, str] | None = None  # row and request reference of the last model block
+    companion: tuple[str, tuple[str, str]] | None = None  # an input removed just before the notice: text and ids
+    companion_attached: bool = False
 
     @classmethod
     def start(cls, pending, background, last_call, turn, *, prior_call, remove_first):
@@ -2953,6 +3044,13 @@ class TaskNoticeAbsorption:
             return None
         value = row.get('attachment')
         if kind == 'attachment' and isinstance(value, dict) and value.get('type') == 'queued_command':
+            if self.companion is not None and not self.companion_attached:
+                # The input's attachment comes first, on the turn's result; the notice's is then parented on it.
+                if (self.removal is not None and self.result is not None and row.get('parentUuid') == self.result
+                        and absorbed_input_attachment(row, *self.companion, background.session)):
+                    self.companion_attached, self.result = True, row['uuid']
+                    return 'ordinary'
+                return None
             return 'settled' if self.attachment(row, at, pending, background.session) else None
         return None  # any other row is not a measured form: the turn ended, a prompt came, or it is unread
 
