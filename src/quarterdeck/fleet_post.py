@@ -975,6 +975,7 @@ def waiting(ship, store=None, *, reports=None):
             return _waiting(ship, store, candidates, reports)
 
 
+@transport_declarations()
 def _waiting(ship, store, candidates, reports):
     from . import post
 

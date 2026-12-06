@@ -2,13 +2,14 @@
 
 
 from datetime import datetime, timedelta, timezone
+from inspect import unwrap
 import json
 import os
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import accounting_health, fleet_post, headlines, post, presentation, servicectl, ship as shipmod, watch
+from quarterdeck import accounting_health, fleet, fleet_post, headlines, post, presentation, servicectl, ship as shipmod, watch
 from quarterdeck.service import Service
 from tests.unit.test_fleet_export_worklist import clock  # noqa: F401
 from tests.unit.test_fleet_post import pair  # noqa: F401
@@ -91,29 +92,45 @@ def test_waiting_headline_uses_the_oldest_destination_in_full_and_post_only_publ
         assert presentation.published_line(ship.folder) == facts.line()
 
 
-def test_service_fleet_worklist_preserves_line_alerts_and_summary_in_each_mode(pair, clock, tmux, monkeypatch):
+def test_service_fleet_reading_preserves_line_alerts_and_summary_in_each_mode(pair, clock, tmux, monkeypatch):
     left, right, source, destination = pair
     actor = Service(left, tmux)
     monkeypatch.setattr(servicectl, 'read_heartbeat', lambda *args, **kwargs: (os.getpid(), 0))
     monkeypatch.setattr(servicectl, 'read_pass', lambda *args, **kwargs: (os.getpid(), 0, 'pass'))
     facts_seen = []
     original = watch._post_fields
+    discover = fleet._discover_peers
+    unscoped = unwrap(fleet_post._waiting)
+    discoveries = []
+
+    def discover_peers(ship):
+        discoveries.append(ship.folder)
+        return discover(ship)
 
     def fields(*args, **kwargs):
         values = original(*args, **kwargs)
         facts_seen.append(values['fleet_reports'])
         return values
+
+    monkeypatch.setattr(fleet, '_discover_peers', discover_peers)
     monkeypatch.setattr(watch, '_post_fields', fields)
 
     def check(mode, summary):
-        cold = watch.facts(left, tmux, store=post.Store(left.runtime), attempts=post.Attempts(left.runtime))
-        assert cold.fleet_reports == summary
+        discoveries.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(fleet_post, '_waiting', unscoped)
+            reference = watch.facts(left, tmux, store=post.Store(left.runtime), attempts=post.Attempts(left.runtime))
+        assert len(discoveries) > 1
+        assert reference.fleet_reports == summary
+
+        discoveries.clear()
         actor.status_request = mode, frozenset()
         assert actor.publish_status()
         assert actor.status_done == mode
+        assert discoveries == [left.folder]
         cache = json.loads((left.runtime / presentation.NAME).read_text())
-        assert cache['line'] == cold.line()
-        assert cache['alerts'] == headlines.details(cold)
+        assert cache['line'] == reference.line()
+        assert cache['alerts'] == headlines.details(reference)
         assert facts_seen[-1] == summary
 
     try:
@@ -136,6 +153,11 @@ def test_service_fleet_worklist_preserves_line_alerts_and_summary_in_each_mode(p
             assert fleet_post.run(right, destination) == []
             assert destination.get(report.id).kind == 'report'
             assert actor.fleet_exports.stamp(left) == stamp
+            check('post', ['ship report to captain@beta: fetched by destination ship'])
+
+            held_declaration = right.file.rename(right.file.with_suffix('.held'))
+            check('metadata', ['ship report to captain@beta: queued'])
+            held_declaration.rename(right.file)
             check('post', ['ship report to captain@beta: fetched by destination ship'])
     finally:
         actor.ledger.close()
