@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import accounting_health, fleet, fleet_post, headlines, post, presentation, servicectl, ship as shipmod, watch
+from quarterdeck import service_timing
 from quarterdeck.service import Service
 from tests.unit.test_fleet_export_worklist import clock  # noqa: F401
 from tests.unit.test_fleet_post import pair  # noqa: F401
@@ -149,6 +150,25 @@ def test_service_fleet_reading_preserves_line_alerts_and_summary_in_each_mode(pa
             monkeypatch.setattr(actor.fleet_exports, 'classify', unexpected)
             check('full', ['ship report to captain@beta: queued'])
             check('metadata', ['ship report to captain@beta: queued'])
+
+            timing = actor.timings()
+            now, summaries = [timing.since], []
+            monkeypatch.setattr(service_timing, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+
+            def log(event, **row):
+                assert event == 'service-timing'
+                summaries.append(row['export_worklist'])
+
+            timing.publish(log)
+            assert summaries == []
+            now[0] += service_timing.INTERVAL
+            timing.publish(log)
+            assert summaries == [{
+                'total': dict(reuse=3, classification=1),
+                'transport': dict(reuse=1, classification=1),
+                'status': dict(reuse=2, classification=0),
+            }]
+
             stamp = actor.fleet_exports.stamp(left)
             assert fleet_post.run(right, destination) == []
             assert destination.get(report.id).kind == 'report'
@@ -159,5 +179,27 @@ def test_service_fleet_reading_preserves_line_alerts_and_summary_in_each_mode(pa
             check('metadata', ['ship report to captain@beta: queued'])
             held_declaration.rename(right.file)
             check('post', ['ship report to captain@beta: fetched by destination ship'])
+
+            now[0] += service_timing.INTERVAL
+
+            def unavailable(event, **row):
+                raise OSError('synthetic log write failed')
+
+            with pytest.raises(OSError, match='synthetic log write failed'):
+                timing.publish(unavailable)
+            actor.fleet_post()
+            timing.publish(log)
+            assert len(summaries) == 2
+            assert summaries[-1] == {
+                'total': dict(reuse=4, classification=0),
+                'transport': dict(reuse=1, classification=0),
+                'status': dict(reuse=3, classification=0),
+            }
+            timing.publish(log)
+            assert len(summaries) == 2
+            now[0] += service_timing.INTERVAL
+            timing.publish(log)
+            assert len(summaries) == 3
+            assert summaries[-1] == dict.fromkeys(('total', 'transport', 'status'), dict(reuse=0, classification=0))
     finally:
         actor.ledger.close()

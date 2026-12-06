@@ -94,12 +94,14 @@ def duty_name(name):
 
 
 class Timings:
-    def __init__(self, changes=None):
+    def __init__(self, changes=None, *, export_counts=None):
         """``changes``: the service's ledger write count (its connection's total_changes). Each duty's row then counts
         the ledger rows it wrote, a number under its fixed name: which duties write the ledger outside the accounting
         job, read before any narrowing of the accounting gate's other-writers barrier is built on them."""
         self.since = time.monotonic()
         self.changes = changes
+        self.export_counts = export_counts
+        self.published_export_counts = {}
         self.rows = {}
         self.status_checks = 0
         self.status_requests = {}
@@ -187,9 +189,18 @@ class Timings:
         extra = {} if self.parse_cache is None else {'parse_cache': self.parse_cache}
         if self.status_requests:
             extra['status_requests'] = self.status_requests
+        exports = self.export_counts() if self.export_counts is not None else None
+        if exports is not None:
+            extra['export_worklist'] = {
+                source: {kind: count - self.published_export_counts.get(source, {}).get(kind, 0)
+                         for kind, count in row.items()}
+                for source, row in exports.items()
+            }
         log('service-timing', seconds=now - self.since,
             passes=self.rows.get('pass', {}).get('calls', 0), status_checks=self.status_checks,
             duties=duties, **extra)
+        if exports is not None:
+            self.published_export_counts = exports
         self.rows.clear()
         self.parse_cache = None
         self.status_checks = 0

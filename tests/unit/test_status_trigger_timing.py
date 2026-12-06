@@ -131,7 +131,8 @@ def summary(actor):
     timing.publish(actor.service.log)
     event, row = actor.logs[-1]
     assert event == 'service-timing'
-    assert set(row) == {'seconds', 'passes', 'status_checks', 'duties', 'status_requests'}
+    assert set(row) == {'seconds', 'passes', 'status_checks', 'duties', 'status_requests', 'export_worklist'}
+    assert row['export_worklist'] == dict.fromkeys(('total', 'transport', 'status'), dict(reuse=0, classification=0))
     return row
 
 

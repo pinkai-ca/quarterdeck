@@ -49,6 +49,35 @@ def test_quiet_second_service_pass_skips_local_walk_and_all_mutations(pair, cloc
     Service.fleet_post(duty)
 
 
+def test_direct_read_counts_branch_entry_without_choosing_a_service_split(pair, clock, monkeypatch):
+    ship, store, _ = local(pair)
+    worklist = fleet.ExportWorklist()
+
+    with worklist.read(ship, store) as candidates:
+        assert not candidates
+        assert worklist.counts()['total'] == dict(reuse=0, classification=1)
+    assert worklist.certificate is not None
+    with worklist.read(ship, store) as candidates:
+        assert not candidates
+        assert worklist.counts()['total'] == dict(reuse=1, classification=1)
+
+    worklist.certificate = None
+
+    def unreadable():
+        raise OSError('synthetic store read failed')
+
+    monkeypatch.setattr(store, 'all', unreadable)
+    with pytest.raises(OSError, match='synthetic store read failed'):
+        with worklist.read(ship, store):
+            pytest.fail('a failed store read cannot yield candidates')
+    assert worklist.certificate is None
+    assert worklist.counts() == {
+        'total': dict(reuse=1, classification=2),
+        'transport': dict(reuse=0, classification=0),
+        'status': dict(reuse=0, classification=0),
+    }
+
+
 def test_classifying_pass_walks_only_retained_messages_outside_reading(pair, clock, monkeypatch):
     ship, store, order = local(pair)
     store.new('report', 'captain', 'ship', 'Local completion.', re=order.id)
@@ -390,6 +419,11 @@ def test_aged_ambiguous_candidate_evidence_never_certifies(pair, clock, monkeypa
 
     assert observation(left, store, worklist) == observation(left, post.Store(left.runtime))
     assert worklist.certificate is None
+    assert worklist.counts() == {
+        'total': dict(reuse=0, classification=2),
+        'transport': dict(reuse=0, classification=0),
+        'status': dict(reuse=0, classification=2),
+    }
 
 
 def test_compaction_projection_is_read_again_inside_a_held_status_view(pair, clock):

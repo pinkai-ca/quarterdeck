@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 import ctypes
 import errno
+from enum import Enum
 import hashlib
 import json
 import os
@@ -580,6 +581,11 @@ class _CandidateStamp(NamedTuple):
     store: tuple
 
 
+class ExportSource(Enum):
+    TRANSPORT = 'transport'
+    STATUS = 'status'
+
+
 class ExportWorklist:
     """Only the local-message classification is reusable; transport evidence is not.
 
@@ -592,6 +598,17 @@ class ExportWorklist:
     def __init__(self):
         self.certificate = None
         self.messages = ()
+        self._total = dict(reuse=0, classification=0)
+        self._splits = {source: self._total.copy() for source in ExportSource}
+
+    def counts(self):
+        """An independent snapshot of the two branch totals and fixed service splits."""
+        return {'total': self._total.copy(), **{source.value: row.copy() for source, row in self._splits.items()}}
+
+    def _count(self, kind, source):
+        self._total[kind] += 1
+        if source is not None:
+            self._splits[source][kind] += 1
 
     def stamp(self, ship):
         from .forward_post import declared, stamp as projection_stamp
@@ -634,20 +651,22 @@ class ExportWorklist:
         return _CandidateStamp(declarations, tuple(result), (device, inode, modified, changed, projection))
 
     @contextmanager
-    def read(self, ship, store):
+    def read(self, ship, store, *, source: ExportSource | None = None):
         """Yield candidates, then certify only an unchanged source reading."""
         from . import post
 
         started = time.time_ns()
         before = self.stamp(ship)
         certificate, self.certificate = self.certificate, None
-        source = isinstance(store, post.Store) and store.dir == ship.runtime / 'post' / 'store'
-        aged = source and before is not None and all(
+        own_store = isinstance(store, post.Store) and store.dir == ship.runtime / 'post' / 'store'
+        aged = own_store and before is not None and all(
             max(entry[-2:]) + post.POST_TIMESTAMP_TICK_NS < started
             for entry in before.inputs if entry is not None)
         if aged and certificate is not None and certificate[0] == before and certificate[1] <= started:
+            self._count('reuse', source)
             candidates, proved = self.messages, True
         else:
+            self._count('classification', source)
             # Status may already hold an older Store, import or forwarding view.
             # No observations from that view are admissible for this proof.
             with post.reading_pass(store=store, fresh=True):
@@ -735,7 +754,7 @@ def export(ship, store, *, worklist=None):
     if worklist is None:
         errors, _ = _export(ship, store, store.all())
         return errors
-    with worklist.read(ship, store) as candidates:
+    with worklist.read(ship, store, source=ExportSource.TRANSPORT) as candidates:
         errors, busy = _export(ship, store, candidates)
     if errors or busy:
         worklist.certificate = None
@@ -970,7 +989,7 @@ def waiting(ship, store=None, *, reports=None):
         return _waiting(ship, store, candidates, reports)
     # Keep live destination and transport observations out of both the source
     # proof and the outer status view, which may already have read this Store.
-    with worklist.read(ship, store) as candidates:
+    with worklist.read(ship, store, source=ExportSource.STATUS) as candidates:
         with post.reading_pass(store=store, fresh=True):
             return _waiting(ship, store, candidates, reports)
 
