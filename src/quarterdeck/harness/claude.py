@@ -554,6 +554,47 @@ def _meta_user_text(entry: dict) -> bool:
     return isinstance(content, str) and bool(content.strip()) and not content.startswith(LOCAL_TAGS)
 
 
+def _meta_text(entry: dict) -> str | None:
+    content = entry.get('message', {}).get('content') if isinstance(entry.get('message'), dict) else None
+    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
+        content = content[0].get('text') if content[0].get('type') == 'text' else None
+    return content if isinstance(content, str) else None
+
+
+class _ScheduledFire:
+    """A scheduled task's prompt, measured twice on 2.1.331: its text is enqueued, a textless dequeue takes it at the
+    head, the task's scheduled_task_fire follows, then the meta prompt parented on that fire, naming its task and a
+    fire. Each row directly after the one before. take() returns the prompt's text where the whole sequence holds and
+    it is the very item the dequeue took, so that prompt settles that item and opens its turn as typed input does.
+    Every other meta row stays the program's own reminder."""
+
+    def __init__(self, session):
+        self.session = session
+        self.step = None
+
+    def take(self, row, head):
+        """head: the text of the item at the queue's head before this row, or None. Called for every complete row."""
+        step, self.step = self.step, None
+        kind = row.get('type')
+        if kind == 'queue-operation' and row.get('operation') == 'dequeue' and 'content' not in row:
+            if head is not None and row.get('sessionId') == self.session:
+                self.step = 'dequeued', head
+        elif kind == 'system' and row.get('subtype') == 'scheduled_task_fire':
+            if (step is not None and step[0] == 'dequeued' and row.get('sessionId') == self.session
+                    and row.get('isSidechain') is False and native_task_id(row.get('uuid'))
+                    and native_task_id(row.get('taskId'))):
+                self.step = 'fired', step[1], row['uuid'], row['taskId']
+        elif kind == 'user' and step is not None and step[0] == 'fired':
+            _, head, fire, task = step
+            text = _meta_text(row)
+            if (_meta_user_text(row) and row.get('version') == LINKED_VERSION and row.get('sessionId') == self.session
+                    and native_task_id(row.get('uuid')) and row.get('parentUuid') == fire != row['uuid']
+                    and row.get('scheduledTaskId') == task and native_task_id(row.get('scheduledFireId'))
+                    and text is not None and unwrap(text).strip() == head.strip()):
+                return unwrap(text)
+        return None
+
+
 def prompt_text(entry: dict) -> str | None:
     """Typed text, excluding tool results, local echoes, compaction and measured native notices.
 
@@ -1126,6 +1167,7 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
     watch_completion = WatchCompletionQueue(background)
     startup = _RemoteControlStartup(record.stem)
     remote_input = _RemoteTypedInput(record.stem)
+    scheduled_fire = _ScheduledFire(record.stem)
     remote_line = None
     for line, row in input_rows(record, _Reader.kinds, _Reader.label, found, parse=lambda _: snapshot):
         complete = snapshot.ends_newline or line != snapshot.line_count
@@ -1135,8 +1177,10 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
             continue  # a partially appended row cannot finish a join
         kind = row.get('type')
         at = when(row.get('timestamp'))
+        scheduled = None
         if complete:
             task_queue.ledger.observe(row, at)  # every complete row, before any reader takes it
+            scheduled = scheduled_fire.take(row, next((item.text for item, phase in queued if phase == 'queued'), None))
         if task_queue.callback is not None:
             task_queue.advance_callback(row, at, complete=complete,
                                         metadata=row.get('sessionId') == record.stem and data_flow_metadata(row)
@@ -1197,7 +1241,7 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
                 if isinstance(content, list) and any(block.get('type') == 'text' and not isinstance(block.get('text'), str) for block in content):
                     raise TypeError
             notice = user_notice(row)
-            text = row['message']['content'] if notice else prompt_text(row)
+            text = row['message']['content'] if notice else scheduled if scheduled is not None else prompt_text(row)
             if text is not None:
                 matching = next((i for i, (item, _) in enumerate(queued) if item.text.strip() == text.strip()), None)
                 if matching is None:
@@ -1769,6 +1813,8 @@ class _Reader(JsonLinesReader):
         self.sidechain_ends = set()
         self.subagent_turns = 0
         self.textless_dequeue = _TextlessDequeue()
+        self.scheduled_fire = _ScheduledFire(Path(record).stem)
+        self.scheduled_text = None  # this row's text where it is a scheduled task's measured prompt
         self.queue_slots = []  # FIFO, including returned drafts and consumed echo identities
         self.queue_version = None
         self.background = BackgroundBash(record)
@@ -1917,8 +1963,11 @@ class _Reader(JsonLinesReader):
             return
         kind = entry.get("type")
         at = when(entry.get('timestamp'))
+        self.scheduled_text = None
         if entry is not self.unterminated:
             self.task_queue.ledger.observe(entry, at)  # every complete row, before any reader takes it
+            head = next((slot.text for slot in self.queue_slots if slot.phase == 'queued'), None)
+            self.scheduled_text = self.scheduled_fire.take(entry, head)
         duration = kind == 'system' and entry.get('subtype') == 'turn_duration'
         callback_end = False
         if self.task_queue.callback is not None:
@@ -2204,7 +2253,8 @@ class _Reader(JsonLinesReader):
         message = entry.get('message', {})
         if message.get('role', 'user') != 'user' or not self.content_known(message.get('content'), 'user'):
             self.tools_known = False
-        if _meta_user_text(entry):
+        scheduled = self.scheduled_text
+        if _meta_user_text(entry) and scheduled is None:
             at = when(entry.get('timestamp'))
             if self.open is None:
                 self.start_notice_turn(at)
@@ -2217,7 +2267,7 @@ class _Reader(JsonLinesReader):
                         or entry.get('parentUuid') != previous[0] or entry['uuid'] == previous[0] or at < previous[1])):
                     del self.open['refresh_input']
             return
-        text = prompt_text(entry)
+        text = scheduled if scheduled is not None else prompt_text(entry)
         content = entry.get("message", {}).get("content")
         if user_notice(entry):
             self.consume_queued(content)
