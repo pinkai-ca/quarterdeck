@@ -116,6 +116,45 @@ def test_the_desk_presses_the_measured_permission_prompt_on_a_crew_seat_recorded
     assert told(crew) == [], "the desk's own press tells nobody"
 
 
+LASTING = ("  Bash command\n\n    rm -f \"$FIRST\"\n    Remove a generated file\n\n  Do you want to proceed?\n"
+           "  ❯ 1. Yes\n    2. Yes, and don't ask again for rm commands in\n       /generated/folder\n"
+           "    3. Yes, allow all edits during this session (shift+tab)\n    4. Yes, and don't\n       ask again\n"
+           "    5. No, and tell the program what to do differently (esc)\n")
+NOT_ITS_OWN = ("refused: desk is a desk seat; it presses only the measured permission prompt on a crew seat, "
+               "and crew's screen is not that; nothing is pressed")
+
+
+@pytest.mark.parametrize("choice", ["2. Yes", "Yes, and don't ask again", "2. Yes, and don't ask again for rm commands",
+                                    "/generated/folder", "3. Yes", "allow all edits", "4. Yes",
+                                    "Remove a generated file", "Do you want to proceed?"])
+def test_the_desk_is_refused_on_a_choice_that_outlasts_the_prompt_or_is_no_yes_or_no(ship, choice):
+    svc, live = ship
+    live["screen"] = LASTING
+    live["mouse"] = {"sgr": True, "button": True}  # a row with no label of its own would be clicked, were it allowed
+    _, screen = acts._frame(doormod.Door(svc.seat("crew")))
+    assert screen.interruption is PERMISSION_QUESTION, "the desk's own screen: the choice alone refuses it"
+    line = press(svc, choice, "desk")
+    assert line == NOT_ITS_OWN, "the same words as a screen not the desk's own"
+    assert live["sent"] == [] and acts_of(svc.seat("crew")) == [] and told(svc.seat("crew")) == []
+
+
+@pytest.mark.parametrize("choice, key", [("1. Yes", "1"), ("5. No", "5")])
+def test_the_desk_presses_a_one_time_answer_beside_lasting_ones(ship, choice, key):
+    svc, live = ship
+    live["screen"] = LASTING
+    live["after"] = lambda kind, value: live.update(screen=WORKING)
+    line = press(svc, choice, "desk")
+    assert live["sent"] == [("keys", (key,))] and live["record_at_send"][0] == 1
+    assert line.startswith(f"crew: pressed {choice!r} by key {key}")
+
+
+def test_a_one_time_answer_is_read_from_the_whole_option():
+    assert acts.one_time(LASTING, "1. Yes") and acts.one_time(LASTING, "5. No")
+    assert acts.option(LASTING, "4. Yes") == "    4. Yes, and don't        ask again"
+    for choice in ("2. Yes", "3. Yes", "4. Yes", "/generated/folder", "Remove a generated file", "absent"):
+        assert not acts.one_time(LASTING, choice), choice
+
+
 @pytest.mark.parametrize("screen", [TRUST, LOGIN, BENIGN_DIALOG, WORDS_ONLY])
 def test_the_desk_is_refused_on_any_other_screen_of_a_crew_seat(ship, screen):
     svc, live = ship

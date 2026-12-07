@@ -4,11 +4,11 @@ The door itself never guesses. Where it holds a seat at a screen it does not kno
 it, visibly, through this same path, in the service: press a named choice of a dialog as the screen shows it,
 or type one line into a stalled seat's empty box. Only a caller whose seat the ship file declares with the role
 ``systems`` may act, and never into a seat in a session marked human, whoever asks. The one exception is the
-desk's: the guard sends a measured permission prompt to the desk, so a declared desk seat may press a choice of
-exactly that screen (its adapter's ``desk_screens``) on a crew seat, through this same path, and nothing else.
-Each act is written to ``runtime/seats/<seat>/acts.jsonl`` before a key is sent, with the screen as shown
-(bounded), the choice or line, the caller and the time, then once more with its outcome; nothing is sent when
-that record cannot be written. ``qd watch`` shows the last act.
+desk's: the guard sends a measured permission prompt to the desk, so a declared desk seat may press a one-time
+Yes or No of exactly that screen (its adapter's ``desk_screens``) on a crew seat, through this same path, and
+nothing else. Each act is written to ``runtime/seats/<seat>/acts.jsonl`` before a key is sent, with the screen as
+shown (bounded), the choice or line, the caller and the time, then once more with its outcome; nothing is sent
+when that record cannot be written. ``qd watch`` shows the last act.
 """
 
 from __future__ import annotations
@@ -179,6 +179,36 @@ def desk_screen(screen, program: str | None) -> bool:
     from .harness.capabilities import desk_screens
     return (screen is not None and screen.interruption is not None and program is not None
             and screen.interruption in desk_screens(program))
+
+
+# The desk answers the permission prompt it is sent once, never for the prompts that follow: of that prompt's
+# choices it presses only a one-time Yes or No. A choice whose words also change the seat's standing permissions
+# (don't ask again, for this session, always and the like: the guard's own "allows a command always" words) is not
+# the desk's, nor is a row that is no Yes or No at all.
+ONE_TIME = re.compile(r"^(?:yes|no)\b", re.I)
+OPTION_START = re.compile(r"^[\s>❯›▶►*•-]*(?:\[\w\]|\(\w\)|\w[.)])\s")
+
+
+def option(text: str, choice: str) -> str:
+    """The whole option ``choice`` names on the screen: its row, and the rows it wraps onto until a blank row or
+    the next labelled option."""
+    rows = text.split("\n")
+    at = next((y for y, row in enumerate(rows) if choice in row), None)
+    if at is None:
+        return ""
+    own = [rows[at]]
+    for row in rows[at + 1:]:
+        if not row.strip() or OPTION_START.match(row):
+            break
+        own.append(row)
+    return " ".join(own)
+
+
+def one_time(text: str, choice: str) -> bool:
+    """The option ``choice`` names, its pointer and label set aside, is a one-time Yes or No: nothing in its words
+    persists an approval or suppresses a later prompt."""
+    words = POINTER.sub("", normalised(option(text, choice)))
+    return bool(ONE_TIME.match(words)) and dict(KINDS)["allows a command always"].search(words) is None
 
 
 def notices(seat) -> Path:
@@ -392,7 +422,8 @@ def press(service, seat, choice: str, caller: str | None) -> str:
     if screen.box is not None and screen.box.strip():
         return f"refused: {seat.name}'s box holds text; a key pressed now could submit it; nothing is pressed"
     if as_desk:
-        if not desk_screen(screen, seat.harness.name):  # the desk's one screen; any other is refused and tells nobody
+        # the desk's one screen and only its one-time answers; anything else is refused and tells nobody
+        if not desk_screen(screen, seat.harness.name) or not one_time(screen.text, choice):
             return (f"refused: {caller} is a desk seat; it presses only the measured permission prompt on a crew "
                     f"seat, and {seat.name}'s screen is not that; nothing is pressed")
     elif reason := guard(screen, choice=choice, program=seat.harness.name):
