@@ -294,11 +294,44 @@ def test_the_request_words_are_fixed_and_short(ship, tmux, capsys, name):
     assert 'nothing private' in text
 
 
-def test_a_refused_conversation_holds(ship, tmux, monkeypatch):
-    case = Case(ship, tmux, monkeypatch)
+def journal(case, *stages, quarantined=()):
+    """The seat's refusal journal, one generated event per stage under its current launch, as refusal.step writes it."""
     from quarterdeck import refusal
-    monkeypatch.setattr(refusal, 'load', lambda runtime, name: [dict(launch=refusal.launch_key(case.now()), quarantined=[])])
+    launch = refusal.launch_key(case.now())
+    refusal.save(case.ship.runtime, case.name, [
+        dict(launch=launch, record='stand-in', turn=f'2026-12-07T0{index}:00:00+00:00', code='cyber_policy',
+             words='synthetic', quarantined=[dict(message=m.id, sender=m.sender, kind=m.kind) for m in quarantined],
+             notices=[], stage=stage, reason=None, successor=None)
+        for index, stage in enumerate(stages)])
+
+
+@pytest.mark.parametrize('stages', [('held',), ('claimed',), ('launched',), ('noted', 'held'), ('held', 'noted')])
+def test_a_refused_conversation_holds(ship, tmux, monkeypatch, stages):
+    case = Case(ship, tmux, monkeypatch)
+    journal(case, *stages)
+    assert handoff_refresh.lifecycle_hold(case.now()) == 'its provider refused this conversation'
     refused(case, case.act(), 'provider refused this conversation')
+
+
+@pytest.mark.parametrize('turns', [1, 2])
+def test_a_refused_turn_alone_never_holds_the_handoff_fresh_start(ship, tmux, monkeypatch, turns):
+    """One refused turn is noted: the seat is still up in its conversation, so its refresh proceeds, before the launch
+    (lifecycle_hold, as the automatic refresh reads it) and at it (the act's own check)."""
+    case = Case(ship, tmux, monkeypatch)
+    journal(case, *('noted',) * turns)
+    assert not handoff_refresh.lifecycle_hold(case.now())
+    said = case.act()
+    assert 'refused' not in said and case.now().launched().pid != case.pid, said
+    [use] = case.uses()
+    assert (use['phase'], use['handoff']) == ('done', case.handoff.id)
+
+
+def test_a_handoff_a_refused_turn_took_is_withheld_and_never_carried(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch)
+    journal(case, 'noted', quarantined=[case.handoff])
+    said = case.act()
+    refused(case, said, f'{case.handoff.id} is not its newest open order to itself')  # the carriage's refused rule
+    assert 'conversation' not in said
 
 
 def test_a_second_caller_during_the_start_never_starts_it_again(ship, tmux, monkeypatch):

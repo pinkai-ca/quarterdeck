@@ -2111,7 +2111,7 @@ class Service:
                     return delivery_hold.RESEND_HELD.format(short=message.short, seat=seat.name)
                 from . import refusal
                 if message.id in refusal.excluded(self.runtime, seat.name):
-                    return (f"{message.short}: {seat.name}'s provider refused its conversation at this message; "
+                    return (f"{message.short}: {seat.name}'s provider refused the turn that took this message; "
                             f"it is not typed again (law: one-door); send a reworded message instead")
                 if seat.session.human:  # the Office is reached by its watch alone: the message is offered to it again
                     with post.admission(self.runtime, seat.name):  # the hold's own admission decides

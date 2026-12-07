@@ -287,8 +287,16 @@ def served(ship):
     return served_result(ship)[0]
 
 
+def _public_activity(state):
+    """A seat's activity as the public reading shows it. A refused turn is one turn a provider refused; the seat is
+    still up in its conversation, so it shows as any ended turn does, and the provider's refusal is never named
+    there. The private status keeps its own state."""
+    from .watch import REFUSED_TURN
+    return 'idle' if state == REFUSED_TURN else state
+
+
 def _projection(full, wall, titles, coverage):
-    seats = [dict(name=row['name'], activity=row['activity']['state'], harness=row['harness'],
+    seats = [dict(name=row['name'], activity=_public_activity(row['activity']['state']), harness=row['harness'],
                   model=row['model'], pool=row['pool'],
                   order=row['order'] if _order_origin(row['order']) is not None else None)
              for row in full['seats']]

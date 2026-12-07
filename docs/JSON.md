@@ -85,7 +85,7 @@ A successful document has exactly these fields.
 | `service` | Service health as a string |
 | `observed_at` | The service snapshot's observation time, in ISO 8601 UTC |
 | `open_orders` | The number of open orders |
-| `seats` | Rows with `name`, `activity` (the state string), `harness`, `model` (string or null), `pool`, and, where allowed, `order` |
+| `seats` | Rows with `name`, `activity` (the state string; a seat whose provider refused one turn shows `idle`, as after any ended turn), `harness`, `model` (string or null), `pool`, and, where allowed, `order` |
 | `programs` | Aggregate rows with `harness`, `working_now` (boolean or null), and `last_turn_ended` (ISO 8601 string or null) |
 | `withheld_titles` | A sorted list of canonical order IDs in threads involving the ship's Security seats, or null when no current title proof is available |
 | `title_coverage` | An object with `observed_at` (ISO 8601 UTC) and `order_hashes` (sorted unique lowercase SHA-256 hex digests), or null together with `withheld_titles` |

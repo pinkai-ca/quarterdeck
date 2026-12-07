@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from quarterdeck import post, refusal, turn_failure, watch
+from quarterdeck import handoff_refresh, post, refusal, turn_failure, watch
 from quarterdeck.door import Door
 from quarterdeck.seat import Seat
 from tests.unit.refusal_ship import REFUSED, World
@@ -56,6 +56,7 @@ def test_a_first_refused_turn_withholds_its_message_tells_its_sender_and_holds_n
     assert event['stage'] == 'noted' and event['reason'] is None
     assert event['quarantined'] == [{'message': refused.id, 'sender': 'tester', 'kind': 'order'}]
     assert turn_failure.obstruction(seat) is None, 'the conversation goes on'
+    assert not handoff_refresh.lifecycle_hold(seat), 'a noted turn never holds a fresh start on a handoff'
     reading = Door(seat)._reading(None)
     assert reading.clears != 'needs a human'
     [told] = notices(world, 'tester')
@@ -108,6 +109,7 @@ def test_a_second_refusal_in_a_row_is_the_refused_conversation_and_starts_fresh_
     assert len(world.fresh) == 1
     events = refusal.load(world.svc.runtime, 'worker')
     assert [e['stage'] for e in events] == ['noted', 'launched']
+    assert [e['stage'] for e in refusal.conversations(events)] == ['launched']
     assert {first.id, second.id} <= refusal.excluded(world.svc.runtime, 'worker'), 'neither typed again'
     _, opening, carried = world.fresh[0]
     assert first.id not in carried and second.id not in carried and first.body not in opening
@@ -167,3 +169,40 @@ def test_an_unreadable_journal_holds_the_refused_turn(world):
     world.turn('worker', world.order('worker'), error=REFUSED)
     refusal.path(world.svc.runtime, 'worker').write_text('not json')
     assert 'cannot be withheld' in turn_failure.obstruction(seat)
+
+
+def test_a_refused_conversation_the_service_holds_still_holds_the_handoff_fresh_start(world):
+    """Two refused turns in a row of input no door typed: the first is noted and holds nothing; the second is the
+    refused conversation, held for a person, and its event holds a fresh start on a handoff as before."""
+    seat = world.launch('worker')
+    world.order('worker', 'An open invented order.')
+    stages = []
+    for _ in range(2):
+        world.event('worker', {'type': 'task_started'})
+        world.human_input('worker', 'Something no door typed.')
+        world.event('worker', {'type': 'task_complete', 'error': REFUSED, 'last_agent_message': None})
+        world.svc.refusals()
+        stages.append([e['stage'] for e in refusal.load(world.svc.runtime, 'worker')])
+        if len(stages) == 1:
+            assert not handoff_refresh.lifecycle_hold(seat), 'the first refused turn holds nothing'
+    assert stages == [['noted'], ['noted', 'held']] and world.fresh == []
+    assert handoff_refresh.lifecycle_hold(seat) == 'its provider refused this conversation'
+
+
+def test_the_state_note_never_reads_a_noted_turn_as_a_conversation_claim(world, monkeypatch):
+    """Should the same turn later read as the refused conversation, its noted event still keeps the step from
+    handling it twice, and the note says what the journal holds: one refused turn, noted, with no fresh start
+    claimed."""
+    from dataclasses import replace
+    seat = world.launch('worker')
+    refused = world.order('worker', 'The invented order whose turn the provider refused.')
+    world.turn('worker', refused, error=REFUSED)
+    world.svc.refusals()
+    failure = turn_failure.current(seat)
+    monkeypatch.setattr(refusal, 'current', lambda seat: replace(failure, kind=turn_failure.REFUSAL))
+    note = refusal.state_note(seat)
+    assert note == ('this turn was noted as one refused turn, so no automatic fresh start follows it; '
+                    'inspect, then qd fresh worker'), note
+    world.svc.refusals()
+    assert world.fresh == [] and [e['stage'] for e in refusal.load(world.svc.runtime, 'worker')] == ['noted']
+    assert len(notices(world, 'tester')) == 1, 'the noted event still prevents handling the turn twice'

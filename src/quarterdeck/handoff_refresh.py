@@ -400,7 +400,8 @@ def lifecycle_hold(seat, *, acting=None) -> str | None:
                 and 'a request that could change it is pending, or a request cannot be read')
             or compaction_hold(runtime, name)
             or (fresh_handoff.active(runtime, name) and 'a conversation handoff of it is staged')
-            or (refusal.launch_key(seat) in [event.get('launch') for event in refusal.load(runtime, name)]
+            or (refusal.launch_key(seat) in [event.get('launch')
+                                             for event in refusal.conversations(refusal.load(runtime, name))]
                 and 'its provider refused this conversation'))
 
 
@@ -462,7 +463,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None):
     if any(use.get('handoff') == handoff_id for use in uses):
         return None, f'handoff {handoff_id} was already used'
     if handoff_id in refusal.excluded(service.runtime, seat.name):
-        return None, f'its provider refused its conversation at {handoff_id}'
+        return None, f'its provider refused the turn that took {handoff_id}; it is withheld'
     launched = seat.launched()
     if launched is None or not seat.is_up or datetime.fromisoformat(launched.at) > order.at:
         return None, 'the request is not addressed to the launch that runs now'

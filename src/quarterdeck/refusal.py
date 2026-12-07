@@ -37,7 +37,8 @@ if TYPE_CHECKING:
 
 FILE = 'refusal.json'
 FORMAT = 1
-STAGES = ('claimed', 'launched', 'held', 'noted')  # noted: a refused turn, withheld and told, never started fresh
+NOTED = 'noted'  # a refused turn, withheld and told, never started fresh: never a refusal of the conversation
+STAGES = ('claimed', 'launched', 'held', NOTED)
 FRESH_STEP = 'refusal fresh start'
 
 
@@ -83,6 +84,12 @@ def save(runtime: Path, seat: str, events: list[dict]) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     # law: context-is-cache -- retain the quarantine/claim so refused text is not typed again.
     durable._replace_law_record(target, json.dumps({'format': FORMAT, 'seat': seat, 'events': events}, indent=2) + '\n')
+
+
+def conversations(events: list[dict]) -> list[dict]:
+    """The events of refused conversations. A noted event is one refused turn: it keeps its quarantine and its
+    notice, but it never reads as a refusal of the conversation, and so never holds a seat."""
+    return [event for event in events if event['stage'] != NOTED]
 
 
 def excluded(runtime: Path, seat: str) -> frozenset[str]:
@@ -155,8 +162,13 @@ def state_note(seat: Seat) -> str:
     except JournalError as error:
         return f'{error}; no automatic fresh'
     failure, launch = current(seat), launch_key(seat)
-    event = _event_for(events, launch, failure) if failure and launch else None
+    # A noted event is one refused turn, never a claim of the conversation's fresh start; it still keeps the step
+    # from handling the same turn twice (step's own lookup), so it is named here as what it is.
+    event = _event_for(conversations(events), launch, failure) if failure and launch else None
     if event is None:
+        if failure and launch and _event_for(events, launch, failure) is not None:
+            return (f'this turn was noted as one refused turn, so no automatic fresh start follows it; '
+                    f'inspect, then qd fresh {seat.name}')
         return 'automatic fresh pending'
     if event['stage'] == 'held' and not event['quarantined']:
         return (f"held: {event['reason']}; the refused message is not identified and must be kept out by hand "

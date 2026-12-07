@@ -34,6 +34,7 @@ from .tmux import Pane, Tmux, TmuxError
 from .usage_cache import LAST_KNOWN, MAX_AGE, MISSING, parse, skipped_access_read
 
 STALL_SECONDS = 600
+REFUSED_TURN = "refused turn"  # private status only: the public reading shows it as any ended turn (status_snapshot)
 DISK_WARN = 0.90
 NO_RECORD_YET = "no record yet"
 
@@ -104,7 +105,7 @@ def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activi
             return Activity(AUTHENTICATION, detail(seat, state.failure))
         from .turn_failure import REFUSAL, TURN_REFUSAL, describe
         queued = f"{len(state.queued)} queued" if state.queued else ""
-        shown = {REFUSAL: "refused", TURN_REFUSAL: "refused turn"}.get(state.failure.kind, "failed")
+        shown = {REFUSAL: "refused", TURN_REFUSAL: REFUSED_TURN}.get(state.failure.kind, "failed")
         return Activity(shown,
                         " · ".join(filter(None, (describe(state.failure), queue_detail or queued))))
     if state.turn_open is None:

@@ -716,3 +716,23 @@ def test_unwritable_demand_leaves_the_dashboard_unavailable(fleet, monkeypatch, 
     result = capsys.readouterr()
     assert result.out == ''
     assert result.err == 'qd: public status unavailable\n'
+
+
+def test_a_refused_turn_publishes_the_neutral_ended_turn_state_and_stays_private(fleet, monkeypatch, capsys):
+    """One refused turn leaves the seat up in its conversation: the public reading is still published, and shows it
+    as any ended turn ('idle'), never naming the provider's refusal. The private status keeps its own state."""
+    make, policy = fleet
+    states = {'crew': watch.REFUSED_TURN, 'desk': 'idle', 'unassigned': 'refused'}
+    monkeypatch.setattr(watch, 'activity',
+                        lambda seat: watch.Activity(states.get(seat.name, 'off'), ACTIVITY_DETAIL))
+    ship, actor, _, _ = make('enterprise', 'Enterprise')
+    ordinary = status_snapshot.served(ship)
+    assert {row['name']: row['activity']['state'] for row in ordinary['seats']}['crew'] == 'refused turn'
+    no_fallback(monkeypatch)
+    assert public(ship, policy) == 0
+    captured = capsys.readouterr()
+    rows = {row['name']: row['activity'] for row in json.loads(captured.out)['seats']}
+    assert rows['crew'] == rows['desk'] == 'idle', 'a refused turn shows as an ordinary ended turn'
+    assert rows['unassigned'] == 'refused', 'a refused conversation keeps its existing public state'
+    published = status_snapshot.path(ship.runtime, status_snapshot.PUBLIC).read_text()
+    assert 'refused turn' not in captured.out and 'refused turn' not in published
