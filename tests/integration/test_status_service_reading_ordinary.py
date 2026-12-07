@@ -26,8 +26,22 @@ WATCH_ISSUES = (('requests', file_watch.reason('removed')),)
 LIMIT_FILE = 'generated-watch-limit'
 
 
+@contextmanager
+def synthetic_disk_room():
+    """The fixture's synthetic disk room, in a process the test starts. A monkeypatch reaches only the test's own
+    process: the service and the timing clients read the machine's real disks, and a disk the ship writes to that is
+    nearly full appears in their reading alone (a run with its files on a full disk, 6 December)."""
+    with patch.object(watch, 'disks', lambda paths: []):
+        yield
+
+
 
 def run_service(folder, release_fd):
+    with synthetic_disk_room():
+        serve(folder, release_fd)
+
+
+def serve(folder, release_fd):
     from quarterdeck.tmux import Tmux
     class TickOnly:
         def __init__(self, runtime):
@@ -97,7 +111,7 @@ def read_status(folder):
 
 
 def status_command(folder, cold, wall, monotonic):
-    with at_publication(wall, monotonic):
+    with synthetic_disk_room(), at_publication(wall, monotonic):
         if cold:
             status_snapshot.request = lambda ship: False
         cpu, started = time.process_time(), time.perf_counter()
