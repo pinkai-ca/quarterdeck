@@ -203,7 +203,6 @@ def test_cross_program_move_verifies_the_pin_at_first_launch(pinned, monkeypatch
     monkeypatch.setattr(candidate, '_survives', lambda *args: None)
     monkeypatch.setattr(candidate, '_relaunch_down', lambda: 'earlier synthetic program stopped')
     monkeypatch.setattr(candidate, '_off_wall_destination', lambda: ('example', 'synthetic destination'))
-    monkeypatch.setattr(candidate, '_path', lambda: os.environ['PATH'])
     actions = {
         'failover': lambda: candidate.failover_to('example'),
         'up': lambda: candidate.up(resume=False, pool='example'),

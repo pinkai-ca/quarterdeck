@@ -224,14 +224,16 @@ def test_the_version_is_read_from_the_error_stream_where_pi_prints_it(monkeypatc
     """Probed 7 November 2026: ``pi --version`` prints 0.74.2 on stderr and nothing on stdout; the first live check missed it."""
     import subprocess
 
+    from quarterdeck import version_reading
     from quarterdeck.harness import base
 
     def run(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="0.74.2\n")
 
-    monkeypatch.setattr(base.subprocess, "run", run)
+    # The version command runs in version_reading; every adapter's version() and base.program_version read through it.
+    monkeypatch.setattr(version_reading.subprocess, "run", run)
     assert PiHarness().version() == "0.74.2"
-    monkeypatch.setattr(base.subprocess, "run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="2.1.317 (Claude Code)\n", stderr="warning 3\n"))
+    monkeypatch.setattr(version_reading.subprocess, "run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="2.1.317 (Claude Code)\n", stderr="warning 3\n"))
     assert base.program_version(("claude", "--version")) == "2.1.317", "the standard output is read first"
 
 

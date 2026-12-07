@@ -179,8 +179,11 @@ def test_pi_native_off_footer_is_known_without_accepting_an_unknown_effort_dialo
 
 @pytest.mark.parametrize('token', ['1.19.5', '1.19.5-beta.1', '1.19.5.1', '0.74.2-beta.1', '0.74.2.1'])
 def test_native_version_token_is_not_truncated_into_a_supported_client(monkeypatch, token):
+    from quarterdeck import version_reading
     from quarterdeck.harness import base
-    monkeypatch.setattr(base.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout='Native ' + token + '\n', stderr='9.9.9\n'))
+    # The version command runs in version_reading; base.program_version reads through it.
+    monkeypatch.setattr(version_reading.subprocess, 'run',
+                        lambda *a, **k: SimpleNamespace(stdout='Native ' + token + '\n', stderr='9.9.9\n'))
     assert base.program_version(('synthetic', '--version')) == token
 
 

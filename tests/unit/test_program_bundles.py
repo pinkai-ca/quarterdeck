@@ -95,7 +95,10 @@ def test_verified_bundle_selects_the_same_entry_and_companions_on_a_disposable(b
     assert resumed.argv[-2:] == ('--session', 'session-fresh')
     assert resumed.env['XDG_DATA_HOME'] == str(home / 'data-001')
 
-    monkeypatch.setattr(seat, 'prepare_program_path', lambda *a, **k: '/ship/bin:/host/bin')
+    # The one layout both the version probe and the launch read (seat._program_path_layout): the ship's commands, then
+    # the caller's PATH. The stand-in fixes it, so only the bundle's companions are this test's to place.
+    layout = Path('/source'), Path('/ship/bin'), '/ship/bin:/host/bin'
+    monkeypatch.setattr(seat, '_program_path_layout', lambda *a, **k: layout)
     standin = Mock(harness=adapter, ship=copied)
     assert seat.Seat._path(standin) == f'/ship/bin:{selected.path.parent}:/host/bin'
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -310,7 +311,13 @@ def test_restart_rebuilds_generated_policy_before_opening_the_program(tmp_path, 
     monkeypatch.setattr(seat, '_resume_target', lambda: target)
     monkeypatch.setattr(seat,'_survives',lambda *args:None)
     monkeypatch.setattr(seat.harness,'version',lambda:'synthetic-version')
-    monkeypatch.setattr(seatmod.shutil,'which',lambda *args,**kwargs:'/synthetic/codex')
+    # A generated codex on the PATH qd runs with: the launch proves the entry it selects (start_gate.program_identity,
+    # a real lookup and stat), so the program must exist as a file, not only as a name a lookup reports.
+    programs = tmp_path / 'programs'
+    programs.mkdir()
+    (programs / 'codex').write_text('#!/bin/sh\nexit 0\n')
+    (programs / 'codex').chmod(0o755)
+    monkeypatch.setenv('PATH', f"{programs}{os.pathsep}{os.environ.get('PATH', '')}")
     launches = []
 
     def open_window(argv,env,path, attempt=None):
