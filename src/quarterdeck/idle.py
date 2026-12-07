@@ -222,6 +222,40 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None):
     return state, Hold('tools-pending', f'tools pending: its screen shows {saw}'), saw
 
 
+OWN_WATCH_NOTICE = 'task notification queue unresolved'
+
+
+def move_reading(seat) -> Reading:
+    """The shared proof, for a move of a person's seat between its pools, by hand (qd set pool) or at a limit.
+
+    One hold more is read past, there alone: the seat's own inbox watch has completed and the program's notice of
+    that completion waits in its queue. The notice carries only the ship's own messages, which stay files and come
+    again with the moved seat's index. The record must name that form exactly (own_watch_completion, measured on
+    2.1.331) and show everything else at rest; the watch's own registration must prove the call was this launch's
+    latest arm, now ended (inbox_watch.completed). A crew seat, any other queue, a person's queued typing, a second
+    shell or notice, another version or any doubt keeps the hold as it was. A watch still armed is already
+    infrastructure in every reading (execution)."""
+    proved = reading(seat)
+    if proved.hold is None or not getattr(getattr(seat, 'session', None), 'human', False):
+        return proved
+    rest = own_watch_rest(seat, proved.state, proved.hold)
+    return proved if rest is None else Reading(rest, None, proved.witness)
+
+
+def own_watch_rest(seat, state: State | None, hold: Hold) -> State | None:
+    """The state without its own completed watch and that watch's waiting notice, or None where it is not exactly
+    that."""
+    called = getattr(state, 'own_watch_completion', None)
+    if (state is None or called is None or hold.dimension != 'queue-unknown'
+            or state.queue_error != OWN_WATCH_NOTICE or state.queued != ()):
+        return None
+    rest = replace(state, queue_error=None, pending_tools=(), active_tools=())
+    if check(rest) is not None:
+        return None
+    from . import inbox_watch
+    return rest if inbox_watch.completed(seat, called) else None
+
+
 def at_rest(screen) -> bool:
     """The door's own reading of a composer at rest: its box read and empty, and nothing else on the screen."""
     return not (screen is None or screen.box != '' or screen.working is not False or screen.queued

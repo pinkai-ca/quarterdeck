@@ -3721,9 +3721,10 @@ class Service:
         good (its own notices of background commands are queued so). When its only hold is that queue, its turn
         is ended and nothing else is pending, and its pool is walled, it may move: the framework's own queued
         deliveries are carried into the new launch, as every relaunch carries them. Never in a person's session,
-        where a queued input may be the person's own typing, which no carriage brings back.
+        where a queued input may be the person's own typing, which no carriage brings back. A person's seat whose
+        own inbox watch completed with its notice waiting may move (idle.move_reading).
         """
-        state, hold = idle.reading(seat)
+        state, hold = idle.move_reading(seat)
         if hold is None:
             return None
         if (hold.dimension == 'queue-pending' and state is not None and not seat.session.human
@@ -3764,7 +3765,7 @@ class Service:
                 raise ShipError(f'{seat.name}: {reason}')
             try:
                 record = seat.record()
-                _, hold = idle.reading(seat)
+                _, hold = idle.move_reading(seat)
                 if hold is not None:
                     return wait(hold.dimension, hold.reason)
                 if pending_delivery.active(seat):

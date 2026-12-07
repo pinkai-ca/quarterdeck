@@ -177,7 +177,7 @@ The modules that the framework table does not list, the module of each part amon
 | `group_post.py` | declared groups: a fixed fanout to the members, and one terminal notice |
 | `handoff_refresh.py` | `qd refresh SEAT ORDER`, through the service: one fresh start of a seat on the handoff it posted in answer to the request ORDER, run once for a request and its handoff, each use recorded and shown in status. A refusal before start releases the matching delivery hold when the act can prove that it still owns the transition. |
 | `human_wake.py` | the one fixed waking line for a human seat, through the door, once per watch. The delivery duty shares rechecked attempt results for the initial observation and its alarm. Wake admission reads the candidates afresh. |
-| `idle.py` | the one live idle proof that relaunch, failover and selection share |
+| `idle.py` | the one live idle proof that relaunch, failover and selection share, and the move reading that lets a person's seat move past its own completed watch's waiting notice |
 | `inbox_watch.py` | a seat's own inbox watch, its retained generation, native binding, and attempt and print evidence |
 | `jail_end.py` | a seat's sandbox ends whole: its tree and orphans at the stop, a hold where they do not end, and the sweep of a stray sandbox |
 | `jail_environment.py` | what an environment may hold, named once: the jail's allowlist, the unjailed panes' and the service's declared lists, the names of the proxy settings that an unjailed seat's launch carries, the pattern of names that look secret, and the launcher that starts each jail from bwrap's `--clearenv` |

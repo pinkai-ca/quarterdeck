@@ -42,7 +42,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
                                 bridge_link_event, bridge_pointer, bridge_status, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
-                                valid_request_hash)
+                                shell_notice_text, valid_request_hash)
 from .claude_children import Children, fingerprint as children_fingerprint
 
 from .. import durable, seat_files
@@ -1679,6 +1679,40 @@ class _ClaudeState(State):
     queue_holds: tuple[str, ...] = ()  # presentation details for the fixed queue reason
     input_hold: str | None = None  # an input the record holds by name, of unknown time; no screen lifts it
     error_hold: str | None = None  # API_ERROR_UNMEASURED while the error's turn is open
+    # The call time of the seat's own inbox watch whose exit-0 completion notice alone leaves the queue unresolved
+    # (own_watch_completion); None for every other reading.
+    own_watch_completion: datetime | None = None
+
+
+def own_watch_completion(state, task_queue, background) -> datetime | None:
+    """The one queue form a pool move of a person's seat may read past: its own inbox watch completed, and the
+    program's notice of that completion waits, enqueued and not yet taken, measured on 2.1.331 alone.
+
+    Returns the watch call's time, for the registration's own proof (inbox_watch.completed), or None. ``state`` is
+    the reading before the notice queue overrides it: it must already know everything else, its queue empty and
+    error-free and its tools exactly that watch's one task. The notice must be the only thing the queue holds:
+    nothing else held, no callback, an enqueue with no dequeue, absorption or early binding and no unmeasured row
+    since, of exactly the text the program writes when that very task completes with exit code 0. The task must be
+    the seat's exact acknowledged watch command, still read as pending, on the same version. Anything else, a
+    second shell, another notice, a stopped or failed watch or another version, returns None and holds as before.
+    """
+    pending = task_queue.pending
+    if (pending is None or task_queue.causes or task_queue.callback is not None
+            or pending.dequeued_at is not None or pending.absorption is not None or pending.completion is not None
+            or pending.early is not None or pending.unmeasured or pending.companion is not None
+            or pending.notice.kind != 'bash' or pending.version != LINKED_VERSION):
+        return None
+    task = background.tasks.get(pending.notice.call)
+    if (task is None or task.task != pending.notice.task or task.invalid or task.undated_evidence
+            or task.call in background.unknown_calls or background.unbound or background.early
+            or task.phase != 'pending' or task.version != LINKED_VERSION
+            or task.watch is None or not task.watch.exact_acknowledgement or task.inbox_watch_started is None
+            or pending.text != shell_notice_text(task, 'completed')):
+        return None
+    if (state.queue_error is not None or state.queued != () or state.pending_tools != ('Bash',)
+            or len(state.active_tools) != 1 or state.active_tools[0].inbox_watch_started != task.inbox_watch_started):
+        return None
+    return task.inbox_watch_started
 
 
 # 2.1.331 sometimes stamps its deferred-tools record (claude_background.deferred_tools_record) after the assistant
@@ -1901,6 +1935,9 @@ class _Reader(JsonLinesReader):
                         or self.task_queue.callback is not None or monitor_held or owner_failed)
         other_queue = (other_notice or self.bash_relaunch.pending or bash_unknown
                        or self.watch_completion.waiting or self.watch_completion.unknown)
+        own_completion = (None if stopped or self.bash_relaunch.pending or bash_unknown or monitor_held or owner_failed
+                          or self.watch_completion.waiting or self.watch_completion.unknown
+                          else own_watch_completion(state, self.task_queue, self.background))
         if stopped or other_queue:
             named = stopped and not other_queue
             monitor = (not stopped and not self.bash_relaunch.pending and not bash_unknown
@@ -1922,7 +1959,8 @@ class _Reader(JsonLinesReader):
         error_hold = self.open.get('error_hold') if self.open is not None else None
         if self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold:
             return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
-                                input_hold=held, queue_holds=queue_holds, error_hold=error_hold)
+                                input_hold=held, queue_holds=queue_holds, error_hold=error_hold,
+                                own_watch_completion=own_completion)
         return state
 
     def retire_consumed(self, state):

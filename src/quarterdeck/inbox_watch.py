@@ -318,6 +318,39 @@ def alone(seat):
     return _live(seat, lambda launched, registered: launched <= registered, shell_of_its_own=True)
 
 
+def completed(seat, called_at):
+    """This seat's latest watch generation was registered by the call made at ``called_at`` in its current launch,
+    and has since ended and retired cleanly: the watch reads not armed, with no retirement warning, and the process
+    that registered it is gone. Proved from the generation's own registration marker, bound to this launch by its
+    hash and identity, and read twice unchanged. A generation of an earlier launch, a newer arm, a watch still
+    running, a warning or any unreadable evidence proves nothing."""
+    if called_at is None or called_at.tzinfo is None:
+        return False
+    runtime, name = seat.ship.runtime, seat.name
+    try:
+        reading = post.watch_reading(runtime, name)
+        token = generation(runtime, name)
+        if reading.armed is not False or reading.generation != token or reading.reason:
+            return False
+        marker = _attempt_marker(runtime, token)
+        source = launch(runtime, name)
+        fields = marker['watch'].split()
+        if (source is None or marker['seat'] != name or marker['generation'] != token
+                or marker['launch'] != source[2] or any(marker[key] != value for key, value in source[3].items())
+                or len(fields) != 2):
+            return False
+        pid, registered = int(fields[0]), datetime.fromisoformat(fields[1])
+        if registered.tzinfo is None or not source[1] <= called_at <= registered <= post.now():
+            return False
+        observed = process(pid)
+        if observed is not None and observed[1] == marker['process_start']:
+            return False  # the registering process still runs
+        return (post.watch_reading(runtime, name) == reading and generation(runtime, name) == token
+                and _attempt_marker(runtime, token) == marker and launch(runtime, name) == source)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, UnicodeError, RecursionError, ShipError):
+        return False
+
+
 def retain_binding(seat):
     """Retain the native acknowledgement's join to the current, live watch. Called under post admission."""
     adapter = seat.harness
