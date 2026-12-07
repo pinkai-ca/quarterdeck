@@ -235,8 +235,9 @@ def record_launch_times(record):
     return None
 
 
-def joined_launches(record):
-    """Read the exact saved launch and its retained joins to this record, newest last."""
+def joined_launches(record, binding=None, gate=None):
+    """Read the exact saved launch and its retained joins to this record, newest last. A GATE of BINDING lets the
+    admitted release's launch count as its measured one."""
     from .claude_background import CALL_VERSIONS
     from .claude_children import launch_folder
     from .. import trusted_files
@@ -247,7 +248,8 @@ def joined_launches(record):
     try:
         raw = _metadata(folder / trusted_files.LAUNCH, LAUNCH_BOUND)
         launch = json.loads(raw)
-        if (launch['harness'] != 'claude' or launch['version'] not in CALL_VERSIONS
+        versions = binding.versions(gate, CALL_VERSIONS) if binding is not None and gate is not None else CALL_VERSIONS
+        if (launch['harness'] != 'claude' or launch['version'] not in versions
                 or launch['resume'] not in (None, record.stem)
                 or type(launch['pid']) is not int or launch['pid'] <= 0
                 or re.fullmatch(r'%[0-9]+', launch['pane']) is None

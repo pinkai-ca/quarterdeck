@@ -18,7 +18,8 @@ COMMON = (
     'harness/reading_scope.py', 'harness/compactions.py', 'record_location.py', 'harness/record_file.py',
 )
 CODEX = ('harness/codex.py', 'harness/codex_usage.py', 'harness/failures.py')
-CLAUDE = ('harness/claude.py', 'harness/claude_background.py', 'harness/claude_children.py',
+CLAUDE = ('harness/claude.py', 'harness/claude_admission.py', 'harness/claude_background.py',
+          'harness/claude_children.py', 'harness/claude_eligibility.py',
           'harness/claude_limits.py', 'harness/claude_watch.py', 'harness/claude_record.py',
           'harness/failures.py', 'seat_command.py')
 PI = ('harness/pi.py', 'harness/endpoint.py', 'harness/costs.py',
@@ -67,6 +68,10 @@ _CONTROL_SHARED = (
 _CHECK = (
     ('harness/check_evidence.py', "qd check's tool evidence; turns are read by the record parser"),
 )
+_ADMISSION_REFERENCE = (
+    ('harness/admission_keys.py', "the Claude pin's admission reference; every Claude reader key already carries it "
+                                  "(admission_keys.readers), and claude_admission reads the admission itself"),
+)
 _ENDPOINT = (
     ('endpoint.py', 'endpoint choice and key used to start the program'),
 )
@@ -105,7 +110,7 @@ LAUNCH_ONLY = {
 }
 CONTROL_ONLY = {
     'codex': _CONTROL_SHARED + _CHECK,
-    'claude': _CONTROL_SHARED + _CHECK,
+    'claude': _CONTROL_SHARED + _CHECK + _ADMISSION_REFERENCE,
     'pi': _CONTROL_SHARED + _CHECK,
     'opencode': _CONTROL_SHARED + _CHECK,
     'antigravity': _CONTROL_SHARED,
@@ -118,7 +123,7 @@ CONTROL_ONLY = {
         ('harness/muse_screen.py', 'styled composer and input obstruction for the door; records are read by muse_record'),
         ('harness/muse_usage.py', 'explicit check allowance snapshots, separate from record interpretation'),
     ),
-    'fake': _CONTROL_SHARED + _CHECK + (
+    'fake': _CONTROL_SHARED + _CHECK + _ADMISSION_REFERENCE + (
         ('request_queue.py', 'synthetic control origin; the fake record reader delegates to the native parsers'),
     ),
 }

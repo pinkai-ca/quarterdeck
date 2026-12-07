@@ -99,6 +99,9 @@ def launch_event(record: Path, launched) -> dict:
         event['provider_route'] = route
     if (artifact := getattr(launched, 'release_artifact', None)) is not None:
         event['release_artifact'] = artifact
+    from .harness import admission_keys
+    if (evidence := admission_keys.journal_evidence(launched)) is not None:  # only an admitted pin's launch has any
+        event[admission_keys.journal_field()] = evidence
     return event
 
 
@@ -162,7 +165,13 @@ def retained_launch(folder: Path, record: Path, launched) -> bool:
     except FileNotFoundError:
         return False
     event = launch_event(record, launched)
-    return event in [json.loads(line) for line in text.splitlines() if line.strip()]
+    events = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if event in events:
+        return True
+    # A join journaled before launches kept their executable evidence names the same launch without it.
+    from .harness.admission_keys import journal_field
+    older = {key: value for key, value in event.items() if key != journal_field()}
+    return older != event and older in events
 
 
 def remember_launch(folder: Path, record: Path, launched) -> None:
@@ -181,7 +190,9 @@ def remember_launch(folder: Path, record: Path, launched) -> None:
             seat_files.open_append(folder / trusted_files.LAUNCHES, "a+") as stream:  # never through a link
         stream.seek(0)
         events = [json.loads(line) for line in stream if line.strip()]
-        if event not in events:
+        from .harness.admission_keys import journal_field
+        older = {key: value for key, value in event.items() if key != journal_field()}
+        if event not in events and older not in events:  # one line per launch, in the form it was first joined
             stream.write(json.dumps(event) + "\n")
 
 

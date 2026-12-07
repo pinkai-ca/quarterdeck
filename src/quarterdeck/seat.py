@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import io
 import json
+import weakref
 import os
 import re
 import secrets
@@ -216,6 +217,18 @@ def qd_bin() -> Path:
         return beside
     found = shutil.which("qd")
     return Path(found).parent if found else beside
+
+
+def binding_reader(seat, name: str, adapter: Harness) -> Harness:
+    """The adapter reading this seat's records under the admitted release its launches prove (admission_keys); every
+    other adapter, and a seat with no admitted pin, reads as ever."""
+    from .harness import admission_keys
+    owner = weakref.ref(seat)
+
+    def binder(record):
+        found = owner()
+        return admission_keys.bind(found, record) if found is not None else admission_keys.unbound()
+    return admission_keys.reading_adapter(name, adapter, binder)
 
 
 def program_path() -> str:
@@ -643,7 +656,8 @@ class Seat:
             if self.fresh_only_reason():
                 return spec, pool if pool is not None else self.pool
 
-        return shipmod.program_adapter(self.ship, harnesses.get(spec.harness), seat=self.name, fresh_route=fresh_route)
+        adapter = shipmod.program_adapter(self.ship, harnesses.get(spec.harness), seat=self.name, fresh_route=fresh_route)
+        return binding_reader(self, spec.harness, adapter)
 
     @property
     def session(self) -> shipmod.Session:

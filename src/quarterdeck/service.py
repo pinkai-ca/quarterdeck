@@ -3402,7 +3402,9 @@ class Service:
                 book.attributions.replay(self.store, self.runtime, commit=False, retry_interval=ACCOUNT_RETRY,
                                          framework=getattr(self, 'status_framework', None),
                                          reader_keys=admission_keys.attributions(admission)
-                                         if getattr(self, 'status_framework', None) is not None else None)
+                                         if getattr(self, 'status_framework', None) is not None else None,
+                                         release=admission_keys.service_attribution_release(
+                                             getattr(self, 'ship', None), self.resolved_seats()))
                 book.finish_catchup(getattr(self, 'accounting_epoch', None))
 
         self.read_marks, self.account_errors, self.meters = marks, errors, meters

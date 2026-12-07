@@ -27,7 +27,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from . import claude_record, claude_watch, json_record, record_file
+from . import claude_eligibility as eligibility, claude_record, claude_watch, json_record, record_file
+from .claude_eligibility import UNBOUND
 from .claude_limits import REFUSED_WINDOWS, WEEKLY_ALL
 from .json_record import JsonLinesReader, _held, input_reader, records_matching
 from .claude_record import entries as entries
@@ -39,8 +40,9 @@ from .claude_background import (notification as background_notification, Backgro
                                 BRIDGE_VERSIONS, DEQUEUE_VERSIONS, MANUAL_COMPACT_VERSIONS, TYPED_PROMPT_VERSIONS,
                                 UNMEASURED_WAKE,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
-                                ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
-                                bridge_link_event, bridge_pointer, bridge_status, cost_checkpoint, dated_row, linked_notice_origin,
+                                ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue,
+                                WatchCompletionQueue, bridge_link_event, bridge_pointer, bridge_status,
+                                cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
                                 shell_notice_text, valid_request_hash)
 from .claude_children import Children, fingerprint as children_fingerprint
@@ -390,8 +392,9 @@ _BRIDGE_STARTUP_METADATA = ('custom-title', 'agent-name', 'mode', 'permission-mo
 class _RemoteControlStartup:
     """The 2.1.331 interactive bridge's root link event, before any conversational rows."""
 
-    def __init__(self, session):
+    def __init__(self, session, binding=UNBOUND):
         self.phase = 'metadata'
+        self.binding = binding
         self.session = session
         self.linked = False
 
@@ -407,7 +410,8 @@ class _RemoteControlStartup:
                 self.phase = phase
             elif bridge_pointer(row):
                 self.phase = 'status'
-        elif phase == 'status' and bridge_status(row, None, BRIDGE_VERSIONS):
+        elif phase == 'status' and bridge_status(row, None,
+                                                 self.binding.versions('remote-resume', BRIDGE_VERSIONS)):
             self.phase = 'snapshot'
         elif phase == 'snapshot':
             self.linked = bridge_link_event(row, snapshot=True) is not None
@@ -424,8 +428,9 @@ _REMOTE_INPUT_ATTACHMENTS = (
 class _RemoteTypedInput:
     """Join the .331 undated input delta to a typed root and its contiguous request write."""
 
-    def __init__(self, session):
+    def __init__(self, session, binding=UNBOUND):
         self.session = session
+        self.binding = binding
         self.at = None
         self.chain = []
         self.blobs = {}
@@ -454,7 +459,8 @@ class _RemoteTypedInput:
 
     def typed(self, row, at):
         if (row.get('type') != 'user' or not linked_root(row, self.session)
-                or row.get('version') != LINKED_VERSION or row.get('dataFlowOn') is not True
+                or self.binding.measured('remote-wake', row.get('version')) != LINKED_VERSION
+                or row.get('dataFlowOn') is not True
                 or row.get('origin') != {'kind': 'human'} or row.get('promptSource') != 'typed'
                 or row.get('turnOrigin') != 'human' or row.keys() & {'isMeta', 'isCompactSummary', 'agentId'}
                 or at is None or not native_task_id(row.get('uuid')) or not native_task_id(row.get('promptId'))
@@ -469,8 +475,9 @@ class _RemoteTypedInput:
         detail = row.get('attachment')
         return (index < len(_REMOTE_INPUT_ATTACHMENTS) and row.get('type') == 'attachment'
                 and linked_root(row, self.session) and 'agentId' not in row
-                and row.get('version') == LINKED_VERSION and row.get('dataFlowOn') is True
-                and row.get('parentUuid') == self.chain[-1] and native_task_id(row.get('uuid'))
+                and self.binding.measured('remote-wake', row.get('version')) == LINKED_VERSION
+                and row.get('dataFlowOn') is True and row.get('parentUuid') == self.chain[-1]
+                and native_task_id(row.get('uuid'))
                 and row['uuid'] not in self.chain and at is not None and at >= self.at
                 and isinstance(detail, dict) and detail.get('type') == _REMOTE_INPUT_ATTACHMENTS[index]
                 and (index != len(_REMOTE_INPUT_ATTACHMENTS) - 1 or row.get('session_id') == self.session))
@@ -496,7 +503,8 @@ class _RemoteTypedInput:
                 and isinstance(message.get('content'), list))
 
     def request(self, row, at):
-        if at is None or at < self.at or not main_thread_request(row, self.session):
+        if (at is None or at < self.at
+                or not main_thread_request(row, self.session, self.binding.versions('remote-wake', (LINKED_VERSION,)))):
             return False
         # The writer emits only uncached blobs, in the same order as its request's changed wire messages.
         hashes = iter(row['tail'])
@@ -538,11 +546,11 @@ def session_id(record: Path) -> str | None:
     return next((e["sessionId"] for e in inspect_entries(record) if e.get("sessionId")), None)
 
 
-def _meta_user_text(entry: dict) -> bool:
+def _meta_user_text(entry: dict, binding=UNBOUND) -> bool:
     """Recognize a native root meta user row carrying only text, without reading its words as input."""
     if (entry.get('type') != 'user' or entry.get('isMeta') is not True or entry.get('isSidechain') is not False
             or entry.get('isCompactSummary', False) is not False or entry.get('isVirtual', False) is not False
-            or linked_notice_origin(entry, DEQUEUE_VERSIONS) or user_notice(entry)):
+            or linked_notice_origin(entry, binding.versions('watch', DEQUEUE_VERSIONS)) or user_notice(entry, binding)):
         return False
     message = entry.get('message')
     if not isinstance(message, dict) or message.get('role') != 'user':
@@ -595,15 +603,16 @@ class _ScheduledFire:
         return None
 
 
-def prompt_text(entry: dict) -> str | None:
+def prompt_text(entry: dict, binding=UNBOUND) -> str | None:
     """Typed text, excluding tool results, local echoes, compaction and measured native notices.
 
     A compaction writes its summary as a user row marked ``isCompactSummary``; nothing typed it,
     and an idle compaction is followed by no reply, so counting it would open a turn nothing closes.
     """
     if (entry.get("type") != "user" or entry.get("isSidechain")
-            or entry.get("isCompactSummary") is True or linked_notice_origin(entry) or user_notice(entry)
-            or _meta_user_text(entry)):
+            or entry.get("isCompactSummary") is True
+            or linked_notice_origin(entry, binding.versions('watch', (LINKED_VERSION,))) or user_notice(entry, binding)
+            or _meta_user_text(entry, binding)):
         return None
     content = entry.get("message", {}).get("content")
     if isinstance(content, list):
@@ -633,8 +642,8 @@ def typed_paste_shape(row: dict) -> bool:
             and TYPED_PASTE.fullmatch(content) is not None)
 
 
-def _accepted_input(row: dict, text: str, stamp: datetime | None) -> Input:
-    if row.get('version') == TYPED_PASTE_VERSION and typed_paste_shape(row):
+def _accepted_input(row: dict, text: str, stamp: datetime | None, binding=UNBOUND) -> Input:
+    if binding.measured('root-turn', row.get('version')) == TYPED_PASTE_VERSION and typed_paste_shape(row):
         return TypedPaste(text, stamp)
     return Input(text, stamp)
 
@@ -664,7 +673,8 @@ def reactive_auto_boundary_shape(row: dict, metadata: dict, *, qualification=Fal
     return _auto_boundary_check(row, metadata, qualification=qualification, versioned=False) is None
 
 
-def _auto_boundary_check(row: dict, metadata: dict, *, qualification=False, versioned=True) -> str | None:
+def _auto_boundary_check(row: dict, metadata: dict, *, qualification=False, versioned=True,
+                         binding=UNBOUND) -> str | None:
     """The measured automatic boundary forms saved by the interactive 2.1.331 writer: the first check that ROW fails,
     in fixed words
     (AUTO_BOUNDARY_CHECKS), or None for a measured form. It names a check, never a value. QUALIFICATION and VERSIONED
@@ -675,7 +685,7 @@ def _auto_boundary_check(row: dict, metadata: dict, *, qualification=False, vers
     covered_form = not qualification and row.keys() == row_fields | {'isMeta'} and row['isMeta'] is False
     if row.keys() != row_fields and not covered_form:
         return 'row fields'
-    if versioned and row['version'] != '2.1.331':
+    if versioned and binding.measured('reactive-compact', row['version']) != '2.1.331':
         return 'program version'
     if (row['content'] != 'Conversation compacted' or row['level'] != 'info' or row['parentUuid'] is not None
             or row['isSidechain'] is not False or row['dataFlowOn'] is not True or row['userType'] != 'external'
@@ -936,7 +946,7 @@ def _data_flow_server(items) -> bool:
             and sum(map(_listed_response, items)) == 1)
 
 
-def compactions(record: Path):
+def compactions(record: Path, binding=UNBOUND):
     from .compactions import History, read
 
     class Interpret:
@@ -948,6 +958,7 @@ def compactions(record: Path):
             self.refusal = None  # the refused row's type and check, in fixed words (_history_refusal)
             self.metadata_session = None
             self.version = None
+            self.binding = binding
             self.bridge = None  # the leading Remote Control status row's id, where the conversation began with one
             self.bridge_session = None
 
@@ -974,7 +985,8 @@ def compactions(record: Path):
             kind = row.get('type')
             if kind in DATA_FLOW_ROWS:
                 if not (data_flow_metadata(row)
-                        or self.version == LINKED_VERSION and _compaction_remote_input(row)):
+                        or self.binding.measured('remote-wake', self.version) == LINKED_VERSION
+                        and _compaction_remote_input(row)):
                     raise ValueError('unknown native data-flow metadata')
                 session = row['sessionId']
                 if not isinstance(session, str) or not session:
@@ -1006,12 +1018,13 @@ def compactions(record: Path):
                 if parent is not None and parent not in self.seen:
                     raise ValueError('missing native parent history')
                 if self.history.conversation is None:
-                    if self.bridge is None and kind == 'system' and bridge_status(row, None, BRIDGE_VERSIONS):
+                    if (self.bridge is None and kind == 'system'
+                            and bridge_status(row, None, self.binding.versions('remote-resume', BRIDGE_VERSIONS))):
                         # 2.1.331 with Remote Control on can write its bridge status before the first prompt, with
                         # no parent; the prompt is then parented to it. Bookkeeping: one, leading, measured.
                         self.bridge, self.bridge_session, self.seen[key] = key, row['sessionId'], None
                         return
-                    if (kind != 'user' or prompt_text(row) is None or 'parentUuid' not in row
+                    if (kind != 'user' or prompt_text(row, self.binding) is None or 'parentUuid' not in row
                             or row['parentUuid'] != self.bridge
                             or self.bridge is not None and row.get('sessionId') != self.bridge_session):
                         raise ValueError('native origin missing')
@@ -1038,8 +1051,8 @@ def compactions(record: Path):
                     own = row['version'] if 'version' in row else self.version
                     if 'version' in row and not (isinstance(own, str) and own):
                         raise ValueError('unknown automatic compaction boundary (program version)')
-                    if own == '2.1.331':
-                        if (check := _auto_boundary_check(row, metadata)) is not None:
+                    if self.binding.measured('reactive-compact', own) == '2.1.331':
+                        if (check := _auto_boundary_check(row, metadata, binding=self.binding)) is not None:
                             raise ValueError(f'unknown automatic compaction boundary ({check})')
                     elif not _auto_boundary_measured(own):
                         # A later release's automatic boundary was never measured: the count is not guessed.
@@ -1051,8 +1064,9 @@ def compactions(record: Path):
                 while ancestor is not None and ancestor != self.native_turn:
                     ancestor = self.seen.get(ancestor)
                 self.history.complete = self.native_turn is not None and ancestor == self.native_turn
-            elif (kind == 'user' and prompt_text(row) is not None
-                  and not linked_notice_origin(row, DEQUEUE_VERSIONS)):  # a notice's callback is no typed turn
+            elif (kind == 'user' and prompt_text(row, self.binding) is not None
+                  and not linked_notice_origin(row, self.binding.versions('watch', DEQUEUE_VERSIONS))):
+                # a notice's callback is no typed turn
                 self.work(row, turn=True)
                 self.native_turn = key
             elif kind == 'queue-operation' and row.get('operation') == 'enqueue':
@@ -1077,9 +1091,10 @@ def compactions(record: Path):
     # The shared reader keeps the refused interpreter with the record (and an append carries it), and says only its
     # own fixed words. Under the same lock, the refusal's row type and check are read from that same observation.
     with json_record._read_lock:
-        reading = read(record, interpreter, _Reader, parse=parse, bound=record_file.bound_of(record, 'claude'))
+        owner = _BoundOwner(binding) if binding.key else _Reader  # a bound history is kept beside the unbound one
+        reading = read(record, interpreter, owner, parse=parse, bound=record_file.bound_of(record, 'claude'))
         if reading.reason and snapshot is not None and snapshot.ends_newline and not snapshot.skipped:
-            kept = snapshot.interpreters.get(_Reader)
+            kept = snapshot.interpreters.get(owner)
             refusal = getattr(kept[0] if kept is not None else created, 'refusal', None)
             if isinstance(refusal, str) and refusal.startswith(HISTORY_REFUSED):
                 return replace(reading, reason=refusal)
@@ -1145,29 +1160,66 @@ class _ClaudeInputs(Inputs):
         return result
 
 
-@input_reader(lambda row: (row.get('type') not in ('assistant', 'system', *INPUT_IGNORED)
-                           and not data_flow_metadata(row))
-              or row.get('type') == 'derived-from'
-              or (row.get('type') == 'api-request' and (native_task_id(row.get('id'))
-                  or row.get('version') == LINKED_VERSION and row.get('querySource') == 'repl_main_thread'))
-              or row.get('type') == 'ai-title' and not ai_title(row)
-              or (row.get('type') in ('assistant', 'attachment') and row.get('version') == LINKED_VERSION
-                  and row.get('isSidechain') is False)
-              or (row.get('type') == 'attachment' and isinstance(row.get('attachment'), dict)
-                  and row['attachment'].get('type') == 'queued_command')
-              or (row.get('type') == 'system' and row.get('subtype') in ('turn_duration', 'bridge_status',
-                                                                      'compact_boundary')
-                  and row.get('version') == LINKED_VERSION), parse=claude_record.parse)
+def _input_relevant(row) -> bool:
+    """Which appended rows can change the recorded inputs."""
+    return ((row.get('type') not in ('assistant', 'system', *INPUT_IGNORED) and not data_flow_metadata(row))
+            or row.get('type') == 'derived-from'
+            or (row.get('type') == 'api-request' and (native_task_id(row.get('id'))
+                or row.get('version') == LINKED_VERSION and row.get('querySource') == 'repl_main_thread'))
+            or row.get('type') == 'ai-title' and not ai_title(row)
+            or (row.get('type') in ('assistant', 'attachment') and row.get('version') == LINKED_VERSION
+                and row.get('isSidechain') is False)
+            or (row.get('type') == 'attachment' and isinstance(row.get('attachment'), dict)
+                and row['attachment'].get('type') == 'queued_command')
+            or (row.get('type') == 'system' and row.get('subtype') in ('turn_duration', 'bridge_status',
+                                                                  'compact_boundary')
+                and row.get('version') == LINKED_VERSION))
+
+
+@input_reader(_input_relevant, parse=claude_record.parse)
 def recorded_inputs(record: Path, snapshot) -> list[Input]:
+    return _recorded_inputs(record, snapshot)
+
+
+def _bound_relevant(binding):
+    """recorded_inputs' relevance on a bound reading: every row of the admitted version as well (a wider set only
+    reads again more often)."""
+    return lambda row: _input_relevant(row) or row.get('version') == binding.version
+
+
+def bound_recorded_inputs(record: Path, binding) -> list[Input]:
+    """recorded_inputs on a bound reading, cached beside the unbound one under its binding (json_record.input_reader's
+    own rule, keyed here so that the shared module is unchanged)."""
+    if not binding.key:
+        return recorded_inputs(record)
+    with json_record._read_lock:
+        snapshot = claude_record.parse(record)
+        key = (_recorded_inputs, binding.key)
+        old = snapshot.inputs.get(key)
+        if (old is not None and old[2] == len(snapshot.skipped)
+                and not any(old[3](row) for _, row in snapshot.rows[old[1]:])):
+            result = old[0]
+        else:
+            result = _recorded_inputs(record, snapshot, binding)
+        if _held(record, snapshot) and snapshot.ends_newline:
+            snapshot.inputs[key] = result, len(snapshot.rows), len(snapshot.skipped), _bound_relevant(binding)
+        result = copy.deepcopy(result)
+        last = snapshot.line_count
+        if last and not snapshot.ends_newline and not any(line == last for line, _, _ in snapshot.skipped):
+            result.skip(last, 'record', 'unterminated final row')
+        return result
+
+
+def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     found, queued = _ClaudeInputs(), []
     dequeue = _TextlessDequeue()
-    background = BackgroundBash(record)
+    background = BackgroundBash(record, binding)
     task_queue = TaskNoticeQueue(background)
     task_queue.ledger.launches = claude_watch.record_launch_times(record)
     bash_relaunch = BashRelaunchQueue(background)
     watch_completion = WatchCompletionQueue(background)
-    startup = _RemoteControlStartup(record.stem)
-    remote_input = _RemoteTypedInput(record.stem)
+    startup = _RemoteControlStartup(record.stem, binding)
+    remote_input = _RemoteTypedInput(record.stem, binding)
     scheduled_fire = _ScheduledFire(record.stem)
     remote_line = None
     for line, row in input_rows(record, _Reader.kinds, _Reader.label, found, parse=lambda _: snapshot):
@@ -1241,13 +1293,14 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
                     continue
                 if isinstance(content, list) and any(block.get('type') == 'text' and not isinstance(block.get('text'), str) for block in content):
                     raise TypeError
-            notice = user_notice(row)
-            text = row['message']['content'] if notice else scheduled if scheduled is not None else prompt_text(row)
+            notice = user_notice(row, binding)
+            text = (row['message']['content'] if notice else scheduled if scheduled is not None
+                    else prompt_text(row, binding))
             if text is not None:
                 matching = next((i for i, (item, _) in enumerate(queued) if item.text.strip() == text.strip()), None)
                 if matching is None:
                     if not notice:
-                        found.append(_accepted_input(row, text, stamp))
+                        found.append(_accepted_input(row, text, stamp, binding))
                 else:
                     entry, phase = queued[matching]
                     if stamp is not None and (entry.at is None or stamp >= entry.at):
@@ -1316,9 +1369,9 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
     return found
 
 
-def inputs(record: Path) -> list[Input]:
+def inputs(record: Path, binding=UNBOUND) -> list[Input]:
     """The receipts, with any Monitor callback's launch proof read fresh from the saved launch beside the record."""
-    found = recorded_inputs(record)
+    found = bound_recorded_inputs(record, binding) if binding.key else recorded_inputs(record)
     if found.monitor is not None:
         named, active, spans, expired, causes = found.monitor
         scope = monitor_launch_scope(record) if spans or expired else None
@@ -1363,7 +1416,7 @@ def _row_text(content) -> str | None:
     return None
 
 
-def person_inputs(record: Path, excluded: tuple[str, ...], *, snapshot=None) -> list[datetime]:
+def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, snapshot=None) -> list[datetime]:
     """When the person typed, from the record alone, oldest first.
 
     Every input row counts as the person's but the program's declared notices, a compaction summary
@@ -1393,7 +1446,7 @@ def person_inputs(record: Path, excluded: tuple[str, ...], *, snapshot=None) -> 
     found = []
     session = Path(record).stem
     version = None  # the versionless data-flow rows inherit the record's last explicit root version
-    startup = _RemoteControlStartup(session)
+    startup = _RemoteControlStartup(session, binding)
     remote_events = None
     undated_remote = False
     phone = flow_row = None  # (line, event id) of a Remote Control input waiting for its queued row, and its row
@@ -1425,9 +1478,9 @@ def person_inputs(record: Path, excluded: tuple[str, ...], *, snapshot=None) -> 
         if kind in DATA_FLOW_ROWS and not data_flow_metadata(row):
             if remote_events is None:
                 # Use the receipt reader's exact same row and task joins on this observation.
-                remote_events = recorded_inputs.__wrapped__(record, snapshot).remote_events
+                remote_events = _recorded_inputs(record, snapshot, binding).remote_events
             if line not in remote_events:
-                if version == LINKED_VERSION:
+                if binding.measured('remote-wake', version) == LINKED_VERSION:
                     event = _remote_input_event(row, session)
                     if event is not None:
                         phone, flow_row = (line, event), row
@@ -1453,7 +1506,7 @@ def person_inputs(record: Path, excluded: tuple[str, ...], *, snapshot=None) -> 
             if isinstance(content, list) and any(isinstance(block, dict) and block.get('type') == 'tool_result'
                                                  for block in content):
                 continue  # a tool's result, not an input
-            if row.get('isCompactSummary') is True or _meta_user_text(row):
+            if row.get('isCompactSummary') is True or _meta_user_text(row, binding):
                 continue
             origin = row.get('origin')
             if isinstance(origin, dict) and origin.get('kind') in NOTICE_ORIGINS:
@@ -1535,8 +1588,17 @@ def _synthetic_model(entry: dict, message: dict) -> bool:
             and entry.get('madeBy') == 'other' and content[0]['text'] == RESUME_PLACEHOLDER)
 
 
-def _terminal_api_error(entry: dict, message: dict) -> bool:
-    return entry.get('version') == TERMINAL_ERROR_VERSION and terminal_api_error_shape(entry, message)
+ERROR_GATES = {529: 'terminal-overload', 429: 'usage-refusal'}  # each measured terminal error, by its status
+
+
+def _error_version(entry: dict, binding=UNBOUND):
+    """A terminal error row's version as its gate reads it: the admitted one only for that status's own gate."""
+    gate = ERROR_GATES.get(entry.get('apiErrorStatus'))
+    return binding.measured(gate, entry.get('version')) if gate is not None else entry.get('version')
+
+
+def _terminal_api_error(entry: dict, message: dict, binding=UNBOUND) -> bool:
+    return _error_version(entry, binding) == TERMINAL_ERROR_VERSION and terminal_api_error_shape(entry, message)
 
 
 def terminal_api_error_shape(entry: dict, message: dict) -> bool:
@@ -2390,13 +2452,15 @@ class _Reader(JsonLinesReader):
                 else cls(record, snapshot))
 
     @classmethod
-    def read_snapshot(cls, record, snapshot):
+    def read_snapshot(cls, record, snapshot, binding=UNBOUND):
         """JsonLinesReader.read_snapshot's own walk and cache, with each Monitor callback turn's completion and
-        success standing only where this reading proves its owner and launch again."""
-        previous = snapshot.readers.get(cls)
+        success standing only where this reading proves its owner and launch again. A bound reading keeps a reader
+        of its own beside the unbound one, keyed by its binding."""
+        key = (cls, binding.key) if binding.key else cls
+        previous = snapshot.readers.get(key)
         rows = snapshot.rows
         if previous is None:
-            reader = cls(record, snapshot)
+            reader = cls(record, snapshot, binding)
             if not isinstance(rows, list):
                 rows = rows[:]
         else:
@@ -2415,12 +2479,14 @@ class _Reader(JsonLinesReader):
             reader.task_queue.bind_snapshot(snapshot)
         tail_clear = reader.refresh_tail(snapshot, rows)
         if _held(record, snapshot) and snapshot.ends_newline:
-            snapshot.readers[cls] = reader, len(snapshot.rows), len(snapshot.skipped)
+            snapshot.readers[key] = reader, len(snapshot.rows), len(snapshot.skipped)
         state = replace(reader.state(), projection_usage=claude_record.projection_usage(snapshot))
         if reader.refresh_closed is not None and not reader.mixed_remote:
             turn, given, _ = reader.refresh_closed
             # Keep this evidence out of normal state serialization and comparisons.
             object.__setattr__(state, '_refresh_close', _RefreshClose(turn, given, tail_clear))
+            if 'root-turn' in binding.gates:  # the reading's admitted release proves its closes as the measured one's
+                object.__setattr__(state, '_refresh_version', binding.version)
         turns = [replace(turn, successful=None) if turn.index in reader.unproved_turns else turn
                  for turn in reader.turns]
         if state.completed_turns and state.completed_turns[-1].index == len(reader.turns):
@@ -2439,9 +2505,10 @@ class _Reader(JsonLinesReader):
         self.unproved_turns = frozenset(span.turn for span in launch + owner if span.turn is not None) | carriers
         return bool(launch), bool(owner)
 
-    def __init__(self, record: Path, snapshot=None):
+    def __init__(self, record: Path, snapshot=None, binding=UNBOUND):
         if snapshot is None:
             snapshot = self.parse_snapshot(record)
+        self.binding = binding  # the reading's admitted release: one immutable value, never looked up again
         self.unterminated = snapshot.last_row[1] if not snapshot.ends_newline and snapshot.last_row else None
         self.ends_newline = snapshot.ends_newline
         self.plan_limit_at = None
@@ -2465,7 +2532,7 @@ class _Reader(JsonLinesReader):
         self.pending_skips = []  # skipped lines not yet placed among the rows: their numbers, or None where unknown
         self.skips_known = len(snapshot.skipped)
         self.batch = 0  # each call of take_rows: a full read, an append, a follower's feed
-        self.background = BackgroundBash(record)
+        self.background = BackgroundBash(record, binding)
         self.task_queue = TaskNoticeQueue(self.background)
         self.task_queue.ledger.launches = claude_watch.record_launch_times(record)
         self.task_queue.bind_snapshot(snapshot)
@@ -2476,10 +2543,10 @@ class _Reader(JsonLinesReader):
         self.refresh_history_note = False  # tool evidence may read a measured history note as inert for this gate
         self.bash_relaunch = BashRelaunchQueue(self.background)
         self.watch_completion = WatchCompletionQueue(self.background)
-        self.children = Children(record)
+        self.children = Children(record, binding)
         self.metadata_session = None
-        self.remote_control_startup = _RemoteControlStartup(record.stem)
-        self.remote_input = _RemoteTypedInput(record.stem)
+        self.remote_control_startup = _RemoteControlStartup(record.stem, binding)
+        self.remote_input = _RemoteTypedInput(record.stem, binding)
         self.mixed_remote = False  # the measured mixed Remote Control input row: a named hold for the record's life
         self.walls = []
         self.extra_usage = []
@@ -2514,14 +2581,17 @@ class _Reader(JsonLinesReader):
 
     def state(self, *, launched_at=None, read_history_note=False):
         notices = self.task_queue.stopped
-        scope = claude_watch.joined_launches(self.record) if notices or self.bash_relaunch.unknown else None
+        def joined():
+            return (claude_watch.joined_launches(self.record, self.binding, 'bash-restart') if self.binding.key
+                    else claude_watch.joined_launches(self.record))
+        scope = joined() if notices or self.bash_relaunch.unknown else None
         boundary, settled, settled_calls = None, set(), set()
         if scope is not None:
             launch, history = scope
             if launch['resume'] == self.record.stem and len(history) >= 2:
                 boundary = history[-1][0]
                 settled, settled_calls = claude_watch.scoped_stops(self.record, self.background, notices, history)
-                if claude_watch.joined_launches(self.record) != scope:
+                if joined() != scope:
                     boundary, settled, settled_calls = None, set(), set()
         unsettled_stops = len(notices) - len(settled)
         stopped = unsettled_stops != 0
@@ -2727,7 +2797,10 @@ class _Reader(JsonLinesReader):
                             self.refresh_watch_receipt = entry.get('uuid'), task, enqueued_at
                         self.start_notice_turn(at, watch=entry if evidence.watch else None, refresh_input=entry)
                     else:
-                        self.background.delivered_to_child(notice, enqueued_at, self.children.compacted_at)
+                        carrier = entry.get('version')  # the carrier's own: the admitted release where child binds
+                        self.background.delivered_to_child(
+                            notice, enqueued_at, self.children.compacted_at,
+                            carrier if self.binding.admits('child', carrier) else LINKED_VERSION)
                 elif notice.kind in ('failed-bash', 'monitor'):
                     self.start_notice_turn(at, task_callback=True, refresh_input=entry)
                 elif notice.kind == 'carrier':
@@ -2815,7 +2888,8 @@ class _Reader(JsonLinesReader):
                     and dated_row(at, watch) is not None):
                 self.last_input, self.last_input_at = '', at
                 self.watch_input_id = watch['promptId']
-                version = watch.get('version') if watch.get('version') in DEQUEUE_VERSIONS else TYPED_PASTE_VERSION
+                dequeued = watch.get('version') in self.binding.versions('watch', DEQUEUE_VERSIONS)
+                version = watch.get('version') if dequeued else TYPED_PASTE_VERSION
                 self.open['watch_turn'] = _WatchTurn(self.watch_input_id, watch['uuid'], at, version=version)
                 self.open['watch_notice'] = watch['uuid']
             elif self.watch_input_id is not None:
@@ -2824,7 +2898,8 @@ class _Reader(JsonLinesReader):
             self.tools_known = False  # this native notice belongs to a separate root turn
 
     def refresh_root(self, row, at, *, meta=False) -> bool:
-        return (row is not self.unterminated and row.get('version') == LINKED_VERSION
+        version = self.binding.measured('root-turn', row.get('version'))
+        return (row is not self.unterminated and version == LINKED_VERSION
                 and linked_root(row, self.record.stem) and row.get('session_id', self.record.stem) == self.record.stem
                 and row.get('isMeta', False) is meta and row.get('isVirtual', False) is False
                 and native_task_id(row.get('uuid')) and dated_row(at, row) is not None)
@@ -3236,7 +3311,7 @@ class _Reader(JsonLinesReader):
         if message.get('role', 'user') != 'user' or not self.content_known(message.get('content'), 'user'):
             self.tools_known = False
         scheduled = self.scheduled_text
-        if _meta_user_text(entry) and scheduled is None:
+        if _meta_user_text(entry, self.binding) and scheduled is None:
             at = when(entry.get('timestamp'))
             if self.open is None:
                 self.start_notice_turn(at)
@@ -3249,16 +3324,16 @@ class _Reader(JsonLinesReader):
                         or entry.get('parentUuid') != previous[0] or entry['uuid'] == previous[0] or at < previous[1])):
                     del self.open['refresh_input']
             return
-        text = scheduled if scheduled is not None else prompt_text(entry)
+        text = scheduled if scheduled is not None else prompt_text(entry, self.binding)
         content = entry.get("message", {}).get("content")
-        if user_notice(entry):
+        if user_notice(entry, self.binding):
             self.consume_queued(content)
             if self.open is None:
                 self.notice_input = content
                 self.notice_unanswered, self.notice_at = True, when(entry.get('timestamp'))
             return
         if isinstance(content, str) and content.startswith("<local-command-stdout>"):
-            if match := set_model_match(content, entry.get('version')):
+            if match := set_model_match(content, self.binding.measured('model', entry.get('version'))):
                 self.model = match.group(1)  # the display name, until the next assistant entry names the id
             if match := SET_EFFORT.search(content):
                 self.effort = match.group(1)
@@ -3280,7 +3355,11 @@ class _Reader(JsonLinesReader):
                          "reply": "", "model": None, "subagents": self.subagent_turns})
             self.refresh_input(entry, self.last_input_at)
             session = entry.get('sessionId')
-            if (entry.get('version') == TERMINAL_ERROR_VERSION and entry.get('isSidechain') is False
+            version = entry.get('version')
+            # The typed root an error may end: its version as either error gate reads it.
+            if ((TERMINAL_ERROR_VERSION in (self.binding.measured('terminal-overload', version),
+                                            self.binding.measured('usage-refusal', version)))
+                    and entry.get('isSidechain') is False
                     and entry.get('isMeta', False) is False and message.get('role') == 'user'
                     and self.last_input_at is not None and isinstance(session, str) and session):
                 self.open['terminal_error_session'] = session
@@ -3302,7 +3381,7 @@ class _Reader(JsonLinesReader):
         """Extend the bounded lineage from a typed root through measured context rows."""
         if self.open is None or not (chain := self.open.get('usage_refusal_chain')):
             return
-        if (entry.get('version') == TERMINAL_ERROR_VERSION
+        if (self.binding.measured('usage-refusal', entry.get('version')) == TERMINAL_ERROR_VERSION
                 and entry.get('sessionId') == self.open['terminal_error_session']
                 and usage_refusal_attachment_shape(entry, chain)):
             chain.append(entry['uuid'])
@@ -3335,7 +3414,7 @@ class _Reader(JsonLinesReader):
                 if failure is not None:
                     self.provider_error = failure, entry['uuid']
             self.open['api_error'] = True
-            if entry.get('version') != TERMINAL_ERROR_VERSION and linked_root(entry, self.record.stem):
+            if _error_version(entry, self.binding) != TERMINAL_ERROR_VERSION and linked_root(entry, self.record.stem):
                 self.open['error_hold'] = API_ERROR_UNMEASURED
         content = message.get('content')
         if self.open is not None:
@@ -3449,7 +3528,7 @@ class _Reader(JsonLinesReader):
         session = self.open.get('terminal_error_session')
         if (session is None or entry.get('sessionId') != session
                 or self.open['usage'] or self.open['tools'] or self.live_tools
-                or not _terminal_api_error(entry, message)):
+                or not _terminal_api_error(entry, message, self.binding)):
             return None
         if not _overload_error(entry) and (entry is self.unterminated
                                           or not _usage_limit_refusal(entry, self.open.get('usage_refusal_chain', []))):
@@ -3502,6 +3581,41 @@ class _Reader(JsonLinesReader):
 state = _Reader.read_state
 turns = _Reader.read_turns
 read = _Reader.read
+
+
+@dataclass(frozen=True)
+class _BoundOwner:
+    """A bound reading's own reader, beside the unbound one: its key in a reading pass (reading_scope) and in the
+    compaction cache, which also reads the state through it (compactions.read)."""
+
+    binding: eligibility.Binding
+    reading_fingerprint = staticmethod(children_fingerprint)
+
+    def read_snapshot(self, record, snapshot):
+        return _Reader.read_snapshot(record, snapshot, self.binding)
+
+
+def read_bound(record: Path, binding=UNBOUND):
+    """The state and turns of one reading under its binding; an unbound one is the ordinary read."""
+    if not binding.key:
+        return read(record)
+    from . import reading_scope
+    with json_record._read_lock:
+        return reading_scope.read(_BoundOwner(binding), record,
+                                  lambda: _Reader.read_snapshot(record, _Reader.parse_snapshot(record), binding))
+
+
+class _Reading:
+    """A reading method on the class, unbound as ever, or on a seat's adapter, bound where its binder proves it."""
+
+    def __init__(self, function):
+        self.function = function
+
+    def __get__(self, instance, owner):
+        def call(record, *args, **kwargs):
+            binding = instance.binding(record) if instance is not None else UNBOUND
+            return self.function(owner, record, binding, *args, **kwargs)
+        return call
 
 
 
@@ -3706,7 +3820,7 @@ def command_model_result(record: Path, origin: dict, value: str, display: str) -
 
 
 def command_result(record: Path, origin: dict, name: str, value: str, display: str,
-                   *, version: str | None = None) -> str | None:
+                   *, version: str | None = None, binding=UNBOUND) -> str | None:
     """A new exact local command/result triple linked by native parents."""
     try:
         before = record.stat()
@@ -3748,7 +3862,8 @@ def command_result(record: Path, origin: dict, name: str, value: str, display: s
                            f'            <command-args>{value}</command-args>')
                 if (session != record.stem or content != command
                         or any(item.get('type') in ('user', 'queue-operation') for item in rows[:index - 1])
-                        or any(item.get('sessionId') != session or item.get('version') != version
+                        or any(item.get('sessionId') != session
+                               or binding.measured(name, item.get('version')) != version
                                or item['message'].get('role') != 'user' for item in group)
                         or not introduction.endswith('</local-command-caveat>')
                         or not candidate_control_output(output, name, display)):
@@ -3919,11 +4034,41 @@ def zai_settings(template, settings) -> dict:
 
 
 class ClaudeHarness(Harness):
-    def __init__(self, program_pin: ProgramPin | None = None):
+    def __init__(self, program_pin: ProgramPin | None = None, binder: Callable | None = None):
         self.program_pin = program_pin
+        self._binder = binder  # record -> claude_eligibility.Binding: a seat's own launch evidence (Seat._adapter_for)
 
     def with_program_pin(self, pin: ProgramPin) -> ClaudeHarness:
-        return type(self)(pin)
+        return type(self)(pin, self._binder)
+
+    def with_reading_binding(self, binder: Callable) -> ClaudeHarness:
+        """This adapter, reading a seat's records under the admitted release its launches prove."""
+        return type(self)(self.program_pin, binder)
+
+    def binding(self, record) -> eligibility.Binding:
+        if self._binder is None or record is None:
+            return UNBOUND
+        return self._binder(Path(record))
+
+    @_Reading
+    def read(cls, record, binding):
+        return read_bound(Path(record), binding) if binding.key else Harness.read.__func__(cls, record)
+
+    @_Reading
+    def state(cls, record, binding):
+        return (read_bound(Path(record), binding) if binding.key else Harness.read.__func__(cls, record))[0]
+
+    @_Reading
+    def turns(cls, record, binding):
+        return (read_bound(Path(record), binding) if binding.key else Harness.read.__func__(cls, record))[1]
+
+    @_Reading
+    def inputs(cls, record, binding):
+        return inputs(Path(record), binding)
+
+    @_Reading
+    def compactions(cls, record, binding):
+        return compactions(Path(record), binding)
 
     def selected_program(self) -> Path | None:
         """The verified runtime copy, if declared. Otherwise Claude resolves through PATH."""
@@ -3939,12 +4084,12 @@ class ClaudeHarness(Harness):
 
     def state_for_relaunch(self, record, launched_at):
         # This rare lifecycle read uses a fresh reader, never changes the cached record state.
-        return _Reader(record).state(launched_at=launched_at)
+        return _Reader(record, binding=self.binding(record)).state(launched_at=launched_at)
 
     @staticmethod
     def closed_for_refresh(state: State, version: str | None):
         """The measured writer requires independent proof. Older writers keep the ordinary check."""
-        if version != LINKED_VERSION:
+        if version != LINKED_VERSION and (version is None or getattr(state, '_refresh_version', None) != version):
             return NotImplemented
         return getattr(state, '_refresh_close', None)
 
@@ -4044,6 +4189,7 @@ class ClaudeHarness(Harness):
         # like a native ID is not identity evidence. Only the next main assistant's model field is.
         before = record_fingerprint(record)
         self.state(record)  # validate this adapter's current native record envelope before walking it
+        binding = self.binding(record)
         model = None
         for row in inspect_entries(record):
             if row.get('isSidechain') or row.get('isCompactSummary') is True:
@@ -4051,20 +4197,31 @@ class ClaudeHarness(Harness):
             message = row.get('message')
             if not isinstance(message, dict):
                 continue
+            version = binding.measured('model', row.get('version'))
             if row.get('type') == 'assistant' and message.get('model') is not None:
-                model = self.model_identity(message['model'], version=row.get('version'))
+                model = self.model_identity(message['model'], version=version)
             elif row.get('type') == 'user':
                 content = message.get('content')
                 if (isinstance(content, str) and content.startswith('<local-command-stdout>')
-                        and set_model_match(content, row.get('version'))):
+                        and set_model_match(content, version)):
                     model = None
         return model if record_fingerprint(record) == before else None
+
+    def _control_launch(self, seat, record, gate, launched):
+        """The launch as a control's measured forms read it: an admitted release's as the measured one, for its gate."""
+        if launched is None or self._binder is None:
+            return launched
+        try:
+            binding = self.binding(record if record is not None else seat.lookup_record())
+        except (OSError, ValueError, AttributeError, ShipError):
+            return launched  # unproved: the launch reads on its own version, and an unmeasured one holds
+        return replace(launched, version=CONTROL_VERSION) if binding.admits(gate, launched.version) else launched
 
     def model_control_origin(self, seat, record: Path | None, value: str) -> dict | None:
         if record is None:
             return None
         try:
-            launched = seat.launched()
+            launched = self._control_launch(seat, record, 'model', seat.launched())
         except (OSError, ValueError):
             return None
         if launched is None or self.model_identity(value, version=launched.version) is None:
@@ -4073,7 +4230,7 @@ class ClaudeHarness(Harness):
         return control_origin(record, display) if display is not None else None
 
     def model_control_result(self, seat, record: Path, value: str, origin: dict) -> str | None:
-        launched = seat.launched()
+        launched = self._control_launch(seat, record, 'model', seat.launched())
         if launched is None or self.model_identity(value, version=launched.version) is None:
             return None
         if launched.version == CONTROL_VERSION:
@@ -4082,7 +4239,8 @@ class ClaudeHarness(Harness):
             if display.get('version') == CONTROL_VERSION and display.get('target') == value and isinstance(label, str):
                 # The native command can save the model and invalidate its catalog cache. The
                 # admission-time display remains the binding for the exact appended result.
-                return command_result(record, origin, 'model', value, label, version=CONTROL_VERSION)
+                return command_result(record, origin, 'model', value, label, version=CONTROL_VERSION,
+                                      binding=self.binding(record))
             return None
         current_display = model_display(seat, value, launched)
         if current_display is None or current_display != origin.get('display'):
@@ -4112,10 +4270,11 @@ class ClaudeHarness(Harness):
     def effort_control_result(self, seat, record: Path, value: str, origin: dict) -> str | None:
         if origin.get('display') != dict(version=CONTROL_VERSION, target=value):
             return None
-        return command_result(record, origin, 'effort', value, value, version=CONTROL_VERSION)
+        return command_result(record, origin, 'effort', value, value, version=CONTROL_VERSION,
+                              binding=self.binding(record))
 
     def bound_control_current(self, seat, record: Path, control: Control, value: str, origin: dict) -> bool | None:
-        launch = seat.launched()
+        launch = self._control_launch(seat, record, control.name, seat.launched())
         if launch is None:
             return None
         if launch.version == CONTROL_VERSION:
@@ -4128,10 +4287,15 @@ class ClaudeHarness(Harness):
     def control_context(self, seat, control: Control, value: str, screen: Screen,
                         *, version: str | None = None, question: str | None = None) -> ControlContext | None:
         target = self.control_target(control, value, version)
-        if target is None or question is None:
+        if question is None or target is None and self._binder is None:
             return None
         launch = seat.launched()
         if launch is None or launch.version != version:
+            return None
+        launch = self._control_launch(seat, None, control.name, launch)  # an admitted release: its measured dialog
+        version = launch.version
+        target = self.control_target(control, value, version)
+        if target is None:
             return None
         display = model_display(seat, value, launch)
         if display is None or (frame := seat.read_control_frame()) is None:
@@ -4241,7 +4405,6 @@ class ClaudeHarness(Harness):
         return ControlAnswer(control.name, value, label, ('Enter',))
 
     reads_queue_error = True
-    compactions = staticmethod(compactions)
     """Claude Code, proven on 2.1.317."""
 
     efforts = EffortCapability()  # CLI vocabulary is not measured
@@ -4331,7 +4494,7 @@ class ClaudeHarness(Harness):
 
     def person_inputs(self, record: Path, excluded: tuple[str, ...]) -> list[datetime]:
         try:
-            return person_inputs(record, excluded)
+            return person_inputs(record, excluded, self.binding(record))
         except UnknownDataFlow as error:  # the desk's words, with the row's fixed label where it has one
             failure = ValueError(UNKNOWN_ROW if error.label is None else f'{UNKNOWN_ROW} [{error.label}]')
             failure.items = error.items  # its shape and item kinds, for qd watch's detail alone (person_quiet)
@@ -4356,9 +4519,11 @@ class ClaudeHarness(Harness):
         return claude_watch.bindings_path(record)
 
     def inbox_watch_acknowledgement(self, record, launch, registered, previous):
-        if launch.version != LINKED_VERSION:
+        binding = self.binding(record)
+        if binding.measured('watch', launch.version) != LINKED_VERSION:
             return None
-        scope = claude_watch.joined_launches(record)
+        scope = (claude_watch.joined_launches(record, binding, 'watch') if binding.key
+                 else claude_watch.joined_launches(record))
         if scope is None or any(scope[0][key] != getattr(launch, key)
                                 for key in ('at', 'pid', 'pane', 'pool', 'version')):
             return None
@@ -4366,15 +4531,17 @@ class ClaudeHarness(Harness):
             snapshot = claude_record.parse(record)
             if not snapshot.ends_newline or snapshot.skipped:
                 return None
-            kept = snapshot.readers.get(_Reader)
-            reader = kept[0] if kept is not None and kept[1] == len(snapshot.rows) else _Reader(record, snapshot)
+            kept = snapshot.readers.get((_Reader, binding.key) if binding.key else _Reader)
+            reader = (kept[0] if kept is not None and kept[1] == len(snapshot.rows)
+                      else _Reader(record, snapshot, binding))
             return reader.background.watch_acknowledgement(launch.when, registered, previous)
 
     def inbox_watch_absorption(self, record, cwd, launch, state, proof, attempted_at):
         from .claude_watch import artifact_matches
 
         absorption = getattr(state, 'absorbed_watch', None)
-        return (launch.version == LINKED_VERSION and absorption is not None and launch.when <= absorption.called_at
+        return (self.binding(record).measured('watch', launch.version) == LINKED_VERSION and absorption is not None
+                and launch.when <= absorption.called_at
                 and all(absorption.acknowledged_at <= at <= absorption.enqueued_at for at in attempted_at)
                 and artifact_matches(cwd, record, absorption, proof))
 
@@ -4473,11 +4640,10 @@ class ClaudeHarness(Harness):
                        CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL='1')
         return Launch(tuple(argv), env)
 
-    inputs = staticmethod(inputs)
     records = staticmethod(records)
     first_timestamp = staticmethod(first_timestamp)
     session_id = staticmethod(session_id)
-    reader = staticmethod(read)
+    reader = staticmethod(_Reader.read)
 
     def startup_ready(self, home: Path | None) -> bool:
         if home is None:

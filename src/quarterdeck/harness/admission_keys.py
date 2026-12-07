@@ -177,3 +177,46 @@ def receipt_reader(seat, reader, record, *, same_launch=True):
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ShipError):
         pass
     return ReceiptReader(reader, rows, stamp)
+
+
+# The release binding, for consumers outside the adapters (claude_eligibility holds the program's own rules).
+def journal_evidence(launched):
+    from .claude_eligibility import journal_evidence as evidence
+    return evidence(launched)
+
+
+def journal_field():
+    from .claude_eligibility import JOURNAL_FIELD
+    return JOURNAL_FIELD
+
+
+def unbound():
+    from .claude_eligibility import UNBOUND
+    return UNBOUND
+
+
+def bind(seat, record):
+    from .claude_eligibility import bind as binding
+    return binding(seat, record)
+
+
+def reading_adapter(name, adapter, binder):
+    """The adapter reading a seat's records under the admitted release its launches prove; any other unchanged."""
+    if binder is None or name != forms.PROGRAM or not hasattr(adapter, 'with_reading_binding'):
+        return adapter
+    return adapter.with_reading_binding(binder)
+
+
+def saved_binder(runtime, reference, trusted, live=None, target=None):
+    from .claude_eligibility import binder
+    return binder(runtime, reference, trusted, live, target)
+
+
+def attribution_release(runtime, reference, live):
+    from .claude_eligibility import Attribution
+    return Attribution(runtime, reference, live) if reference else None
+
+
+def service_attribution_release(ship, seats):
+    from .claude_eligibility import attribution_for
+    return attribution_for(ship, seats)

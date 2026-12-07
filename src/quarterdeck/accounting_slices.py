@@ -200,19 +200,28 @@ def worker():
                         service.read_marks.pop(Path(record), None)
                         service.account_errors.pop(Path(record), None)
                         attribution_errors.pop(record, None)
-            selected, sources = [], {}
+            selected, sources, live = [], {}, {}
             for item in job['seats']:
                 current = Path(item['record']) if item['record'] else None
                 pane = SimpleNamespace(**item['pane']) if item['pane'] else None
                 launch = SimpleNamespace(**item['launch']) if item['launch'] else None
+                # A record reads under the admitted release its journal proves (admission_keys), as in the
+                # service: the same pin reference, launch and journal, saved for this job.
+                bound = admission_keys.saved_binder(Path(job['runtime']), job.get('admission'), Path(item['trusted']),
+                                                    launch, current)
+                live[Path(item['trusted'])] = launch, current
+
+                def adapter(name, bound=bound):
+                    return admission_keys.reading_adapter(name, get(name), bound)
                 seat = SimpleNamespace(name=item['name'], home=Path(item['home']), trusted=Path(item['trusted']),
-                                       harness=get(item['harness']),
+                                       harness=adapter(item['harness']),
                                        spec=SimpleNamespace(role=item.get('role')),
                                        session=SimpleNamespace(human=item['human'], name=item.get('session')),
                                        pane=lambda pane=pane: pane,
                                        launched=lambda launch=launch: launch, record=lambda current=current: current)
                 selected.append(seat)
-                sources[seat.name] = [record_owner.Owned(Path(path), name, get(name) if name else None, reason, transient)
+                sources[seat.name] = [record_owner.Owned(Path(path), name, adapter(name) if name else None, reason,
+                                                         transient)
                                       for path, name, reason, transient in item['sources']]
             table = machine.processes()
             admission = admission_keys.resolve(service.runtime, job.get('admission'))
@@ -261,7 +270,9 @@ def worker():
                                                   seats=set(job['scope']) if job.get('scope') is not None else None,
                                                   records=owners, graph=graph,
                                                   reader_keys=admission_keys.attributions(admission)
-                                                  if job['epoch'] is not None else None)
+                                                  if job['epoch'] is not None else None,
+                                                  release=admission_keys.attribution_release(
+                                                      service.runtime, job.get('admission'), live))
                 context(None, [])
                 if job.get('scope') is None:
                     staged.finish_catchup(job['epoch'])

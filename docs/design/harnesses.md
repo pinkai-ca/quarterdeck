@@ -405,6 +405,37 @@ matching. Watch, accounting and attribution use the configured digest in
 their Claude cache identities. Accounting and attribution continue to
 interpret records under their existing rules.
 
+A reading binds the admission's release to the audited matchers only
+through `harness/claude_eligibility.py`. Its central check takes a complete
+admission alone: every case at its own executable identity. It then binds
+each audited gate whose cases were observed natively or by a same-digest
+witness. A partial, mixed or unreadable admission binds nothing. The four
+contract exclusions leave their gates unbound, with their named holds.
+Model and effort stay held even then: the control's answer and the
+request-bound effort check take a bare version, with no record to prove it
+by. A bound gate's checks take the admitted version only where the gate's
+measured set holds 2.1.331. Forms no case covers keep their exact versions
+and hold on the candidate: Monitor, failed-Bash callbacks, the scheduled
+prompt, the data-flow bookkeeping, the result-first watch notice, the
+timed-out foreground acknowledgement and a child's own background shell.
+
+The rows must be the verified launch's. An admitted pin's launch writes
+its executable evidence into its launch-journal event: the verified
+digest, the native version and, for a resume, the joined prefix's length
+and digest. Journal lines written before this keep matching their launch,
+and bind nothing. A reading binds only when every row of the admitted
+version lies inside the unbroken run of journaled launches that ends at the
+newest one. Each launch in that run must name its boundary, with the bytes
+before it unchanged, and the admitted launches' ranges must be the only
+ones holding that version. Overlapping, unordered or unproved boundaries
+bind nothing. A running launch binds only once it is joined. The seat's
+Claude adapter, the accounting child and attribution take the same proof.
+Attribution binds a record only through the one seat journal that names it.
+Every binding is part of its reader's cache identity, and the module is in
+the Claude reader stamp set. Qualification still reports "qualified as
+evidence; not eligible": admitting a release, declaring its admission in a
+pin and moving seats onto it are separate steps.
+
 ### Selections and explicit defaults
 
 `harness/capabilities.py` owns pure effort/default metadata. Capabilities distinguish levels, none, unknown and synthetic unrestricted text; complete vocabulary and exact-version measurement are separate. Pi's complete vocabulary is off/minimal/low/medium/high/xhigh, measured on 0.74.2; OpenCode has no seat effort control. Other CLI vocabularies remain unmeasured until established. Catalog/model support cannot be inferred from a level.

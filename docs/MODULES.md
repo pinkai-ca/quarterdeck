@@ -83,6 +83,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `antigravity_record.py` | the Antigravity record decoded from its snapshot |
 | `antigravity_wire.py` | the Antigravity record's wire format |
 | `claude_admission.py` | the versioned Claude Code case contract and the bounded reader for immutable, digest-bound qualifications |
+| `claude_eligibility.py` | the central all-gates check over an admission, and the binding that lets a reading of launches proved by their journal read the admitted release as the measured forms, gate by gate |
 | `claude_qualification.py` | once-per-digest qualification, sweep and input reservations, temporary seat preparation and visible case outcomes |
 | `claude_qualification_evidence.py` | the bounded screen and record observations checked against the qualification contract |
 | `claude_qualification_hook.py` | the disposable probe’s fixed tools and one child reservation |

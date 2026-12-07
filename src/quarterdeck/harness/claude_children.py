@@ -14,6 +14,7 @@ import stat
 
 from .. import trusted_files
 from .claude_background import BackgroundBash, LINKED_VERSION, linked_root
+from .claude_eligibility import UNBOUND
 from .claude_record import object_lines
 from .json_record import when
 from .types import ActiveTool
@@ -118,8 +119,10 @@ class Agent:
 
 
 class Leaf:
-    def __init__(self, path, session, ignored, title_valid):
+    def __init__(self, path, session, ignored, title_valid, binding=UNBOUND):
+        # The child's own Bash forms are no part of the child case: its background stays unbound.
         self.background = BackgroundBash()
+        self.binding = binding
         self.call_times = {}
         self.live = {}
         self.known = True
@@ -139,14 +142,16 @@ class Leaf:
             if kind in ('assistant', 'user'):
                 version = row.get('version')
                 if (row.get('sessionId') != session or row.get('agentId') != agent
-                        or row.get('isSidechain') is not True or version not in (VERSION, LINKED_VERSION)
+                        or row.get('isSidechain') is not True
+                        or version not in binding.versions('child', (VERSION, LINKED_VERSION))
                         or self.version is not None and version != self.version
                         or not isinstance(row.get('message'), dict) or row['message'].get('role') != kind):
                     self.known = False
                     continue
                 self.version = version
             at = when(row.get('timestamp'))
-            if self.version == LINKED_VERSION and kind in ('user', 'assistant'):
+            linked_leaf = binding.measured('child', self.version) == LINKED_VERSION
+            if linked_leaf and kind in ('user', 'assistant'):
                 if (at is None or self.latest is not None and at < self.latest
                         or row.get('isApiErrorMessage') is True):
                     self.known = False
@@ -164,7 +169,7 @@ class Leaf:
                         self.known = False
                         continue
                     if (name in ('Agent', 'Task') or name != 'Bash' and args.get('run_in_background')
-                            or self.version == LINKED_VERSION and name != 'Bash'):
+                            or linked_leaf and name != 'Bash'):
                         self.known = False  # nested delegation is not a measured join
                     self.live[call] = ActiveTool(name, at)
                     self.call_times[call] = at
@@ -179,7 +184,7 @@ class Leaf:
                 self.started = self.started or at
                 for block in blocks(row, 'tool_result'):
                     call = block.get('tool_use_id')
-                    if self.version == LINKED_VERSION and (call not in self.live
+                    if linked_leaf and (call not in self.live
                             or type(block.get('is_error', False)) is not bool):
                         self.known = False
                     self.background.result(call, row, block, at)
@@ -196,7 +201,7 @@ class Leaf:
                 value = row.get('attachment')
                 if isinstance(value, dict) and value.get('type') == 'task_status' and value.get('taskType') == 'local_bash':
                     self.background.running(value, at, row.get('version'))
-            elif kind == 'data-flow-records' and self.version == LINKED_VERSION:
+            elif kind == 'data-flow-records' and linked_leaf:
                 if (type(row.get('v')) is not int or row != dict(type=kind, v=1, sessionId=session,
                                                                agentId=agent, records=[])):
                     self.known = False
@@ -209,8 +214,9 @@ class Leaf:
 
 
 class Children:
-    def __init__(self, record):
+    def __init__(self, record, binding=UNBOUND):
         self.record = Path(record)
+        self.binding = binding
         self.sessions = set()
         self.agents = {}
         self.compacted_at = None
@@ -222,7 +228,7 @@ class Children:
             session = row.get('sessionId')
             if isinstance(session, str) and session:
                 self.sessions.add(session)
-        if row.get('version') != LINKED_VERSION:
+        if self.binding.measured('child', row.get('version')) != LINKED_VERSION:
             return
         if (row.get('type') == 'system' and row.get('subtype') == 'compact_boundary'
                 and linked_root(row, self.record.stem)):
@@ -230,7 +236,7 @@ class Children:
             if self.compacted_at is None:
                 self.unknown = True
             for agent in self.agents.values():
-                if agent.version == LINKED_VERSION:
+                if self.binding.measured('child', agent.version) == LINKED_VERSION:
                     agent.compacted = True
         if row.get('type') == 'attachment':
             attachment = row.get('attachment')
@@ -242,7 +248,8 @@ class Children:
         if name not in ('Agent', 'Task'):
             return False
         # Agent's async form and child layout are measured here; older Task forms stay opaque.
-        supported = (name == 'Agent' and (version == VERSION or version == LINKED_VERSION and linked)
+        linked_form = self.binding.measured('child', version) == LINKED_VERSION
+        supported = (name == 'Agent' and (version == VERSION or linked_form and linked)
                      and isinstance(call, str) and bool(call)
                      and isinstance(args, dict) and at is not None and call not in self.agents)
         if supported:
@@ -261,7 +268,7 @@ class Children:
                 and value.get('status') == 'async_launched' and isinstance(child, str)
                 and re.fullmatch(r'[A-Za-z0-9_-]+', child) is not None and not block.get('is_error', False)
                 and at is not None and at >= agent.started and agent.child is None):
-            if agent.version == LINKED_VERSION:
+            if self.binding.measured('child', agent.version) == LINKED_VERSION:
                 output = value.get('outputFile')
                 if (not linked_root(row, self.record.stem) or not isinstance(output, str) or not 0 < len(output) <= 4096
                         or any(other.child == child for other in self.agents.values())):
@@ -278,7 +285,8 @@ class Children:
             self.unknown = True
             return
         call, agent = candidates[0]
-        if (agent.version != LINKED_VERSION or agent.compacted or agent.output != notice.output
+        if (self.binding.measured('child', agent.version) != LINKED_VERSION or agent.compacted
+                or agent.output != notice.output
                 or notice.call not in (None, call) or at < agent.acknowledged
                 or agent.finished_at is not None and at < agent.finished_at):
             self.unknown = True
@@ -294,7 +302,8 @@ class Children:
                 return background.state(state, launched_at=launched_at, settled_watches=settled_watches)
             if self.sessions != {self.record.stem}:
                 return replace(background.state(state, launched_at=launched_at, settled_watches=settled_watches), pending_tools=None)
-            leaves = {path.stem.removeprefix('agent-'): Leaf(path, self.record.stem, ignored, title_valid)
+            leaves = {path.stem.removeprefix('agent-'): Leaf(path, self.record.stem, ignored, title_valid,
+                                                             self.binding)
                       for path in paths}
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return replace(background.state(state, launched_at=launched_at, settled_watches=settled_watches), pending_tools=None)
@@ -333,11 +342,11 @@ class Children:
             leaf = leaves.get(agent.child)
             settled = (leaf is not None and leaf.known and leaf.open is False and not leaf.live
                        and not leaf.queued and leaf.ended_at is not None and leaf.ended_at >= agent.started)
-            if agent.version == LINKED_VERSION:
+            if self.binding.measured('child', agent.version) == LINKED_VERSION:
                 settled = (settled and leaf.version == agent.version and leaf.started is not None
                            and leaf.started >= agent.started and agent.finished_at is not None
                            and agent.finished_at >= max(leaf.ended_at, agent.acknowledged))
-            elif leaf is not None and leaf.version == LINKED_VERSION:
+            elif leaf is not None and self.binding.measured('child', leaf.version) == LINKED_VERSION:
                 settled = False
             if leaf is not None:
                 tasks = [task for key, task in view.tasks.items() if ownership.get(key) == agent.child]
@@ -349,7 +358,7 @@ class Children:
                 extra.append(ActiveTool(agent.name, agent.started))
         for identity, leaf in leaves.items():
             extra.extend(leaf.live.values())
-            if leaf.version == LINKED_VERSION and identity not in associated:
+            if self.binding.measured('child', leaf.version) == LINKED_VERSION and identity not in associated:
                 unknown = True
             if identity not in associated and (leaf.open is not False or leaf.queued):
                 extra.append(ActiveTool('Agent', leaf.started))

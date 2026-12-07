@@ -7,6 +7,7 @@ import json
 import time
 from os.path import abspath
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import trusted_files
 from . import harness, record_owner
@@ -106,6 +107,37 @@ class ReplayBounds:
         return cache[key]
 
 
+def _journals(runtime):
+    """Each record's seat folders whose launch journal names it: a record binds through one alone."""
+    found = defaultdict(set)
+    for folder in trusted_files.root(runtime).glob('*'):
+        try:
+            events = record_owner.events(folder / trusted_files.LAUNCHES)
+        except OSError:
+            continue
+        for event in events:
+            if isinstance(event.get('record'), str):
+                found[event['record']].add(folder)
+    return found
+
+
+_NO_BINDING = SimpleNamespace(key=())  # a reading with no release: its cache identity is unchanged
+
+
+def _bound(release, reader, record, journals):
+    """The record's binding under ``release`` (admission_keys.attribution_release); none without one."""
+    if release is None:
+        return _NO_BINDING
+    return release.binding(reader, Path(record), journals.get(record, ()))
+
+
+def _adapter(release, reader, record, journals):
+    adapter = harness.get(reader)
+    if release is None:
+        return adapter
+    return release.adapter(adapter, _bound(release, reader, record, journals))
+
+
 def input_scope(key):
     """The optional admission component of a native reader key, without the verdict engine."""
     return key[0][2] if key and isinstance(key[0], list) and len(key[0]) == 3 else None
@@ -171,7 +203,8 @@ class Attribution:
         self.db.execute('INSERT OR REPLACE INTO turn_attribution VALUES (?,?,?,?,?,?,?,?,?,?)', values)
         return 1
 
-    def replay(self, store, runtime, bindings=None, *, commit=True, retry_interval=0, framework=None, reader_keys=None):
+    def replay(self, store, runtime, bindings=None, *, commit=True, retry_interval=0, framework=None, reader_keys=None,
+               release=None):
         """All stored keys, including retired seats; called by the service, never a reading.
 
         Retained exact-envelope evidence survives a missing source if the stored
@@ -179,6 +212,7 @@ class Attribution:
         """
         previous = self.last
         self.last = None  # source-cache updates stay dirty through every pre-gate failure
+        journals = _journals(runtime) if release is not None else {}
         if bindings is None:
             bindings = defaultdict(set)
             for folder in trusted_files.root(runtime).glob('*'):
@@ -229,7 +263,9 @@ class Attribution:
                     # A record can contain several established seat identities.
                     seats = sorted({row['seat'] for row in by_record[record]})
                     scope = [(seat, bounds.key(seat, record), bounds.scope(seat, ended)) for seat in seats]
-                    evidence = hashlib.sha256(json.dumps([reader_keys[reader], stamp[:2], sorted(names), scope]).encode()).hexdigest()
+                    bound = _bound(release, reader, record, journals)
+                    evidence = hashlib.sha256(json.dumps([reader_keys[reader], stamp[:2], sorted(names), scope,
+                                                          *((list(bound.key),) if bound.key else ())]).encode()).hexdigest()
                     old = self.db.execute('SELECT evidence FROM attribution_records WHERE record=?', (record,)).fetchone()
                     if record not in invalid_records and old == (evidence,):
                         reused.add(record)
@@ -245,7 +281,7 @@ class Attribution:
                         continue
                 if reader not in harness.NAMES:
                     raise OSError('record reader unavailable or ambiguous')
-                inputs = harness.get(reader).attribution_inputs(Path(record))
+                inputs = _adapter(release, reader, record, journals).attribution_inputs(Path(record))
                 if record in certificates and stamp[:2] != (reader, record_fingerprint(Path(record))):
                     certificates.pop(record)
                 error = None
@@ -283,13 +319,14 @@ class Attribution:
         return written
 
     def replay_stream(self, store, runtime, framework, on_record, progress, errors=None, retry_interval=60,
-                      *, seats=None, records=(), graph=None, reader_keys=None):
+                      *, seats=None, records=(), graph=None, reader_keys=None, release=None):
         """The same verdicts, releasing each record's incoming text before the next.
 
         The child owns this context; only compact turn identities and the post graph
         span records. Certificates remain the durable cache, rather than all inputs.
         """
         errors = {} if errors is None else errors
+        journals = _journals(runtime) if release is not None else {}
         bindings = defaultdict(set)
         for folder in trusted_files.root(runtime).glob('*'):
             for name in (trusted_files.READERS, trusted_files.LAUNCHES):
@@ -338,7 +375,9 @@ class Attribution:
                 ended = max((end for end in ends if end is not None), default=None)
                 scope = [(seat, bounds.key(seat, record), bounds.scope(seat, ended)) for seat in owners]
                 if reader_keys.get(reader) is not None and stamp[1][0][0]:
-                    certificate = hashlib.sha256(json.dumps([reader_keys[reader], stamp[:2], sorted(names), scope]).encode()).hexdigest()
+                    bound = _bound(release, reader, record, journals)
+                    certificate = hashlib.sha256(json.dumps([reader_keys[reader], stamp[:2], sorted(names), scope,
+                                                             *((list(bound.key),) if bound.key else ())]).encode()).hexdigest()
                     old = self.db.execute('SELECT evidence FROM attribution_records WHERE record=?', (record,)).fetchone()
                     if record not in invalid and old == (certificate,):
                         continue
@@ -346,7 +385,7 @@ class Attribution:
                 if prior_error is not None and prior_error[0] == stamp and time.monotonic() < prior_error[2]:
                     error, certificate = prior_error[1], None
                 else:
-                    inputs = harness.get(reader).attribution_inputs(Path(record))
+                    inputs = _adapter(release, reader, record, journals).attribution_inputs(Path(record))
                     errors.pop(record, None)
                 if stamp[:2] != (reader, record_fingerprint(Path(record))):
                     certificate = None
