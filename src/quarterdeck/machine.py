@@ -117,9 +117,10 @@ class Meter:
             program = None
             if details:
                 previous = self.last.get(process.pid)
-                if previous and previous.observed == process.observed and previous.started == process.started:
+                same_process = previous is not None and previous.started == process.started
+                if same_process:
                     program = previous.program
-                else:
+                if not same_process or previous.observed != process.observed:
                     name = program_reader(process) if program_reader is not None else process.program
                     if name and PROGRAM_BASENAME.fullmatch(name):
                         program = name

@@ -302,6 +302,36 @@ def test_executable_basename_uses_generated_metadata_and_checks_process_identity
     assert machine.executable_basename(replace(process, started='21'), proc=tmp_path) is None
 
 
+@pytest.mark.parametrize('new_start, new_name, expected_name, total, expected_program_cpu', [
+    ('30', None, 'python3', 5, {'worker': 2, 'python3': 3}),
+    ('30', '/generated/path', 'python3', 5, {'worker': 2, 'python3': 3}),
+    ('30', 'ruby', 'ruby', 5, {'worker': 2}),
+    ('40', None, None, 2, {'worker': 2}),
+], ids=['failed-lookup', 'invalid-name', 'new-name', 'reused-pid'])
+def test_meter_keeps_a_valid_basename_for_the_same_process(new_start, new_name, expected_name,
+                                                          total, expected_program_cpu):
+    from dataclasses import replace
+
+    root = machine.Process(100, 1, 4, 500, 0, '20', 1)
+    child = machine.Process(101, root.pid, 3, 300, 0, '30', 1)
+    meter = machine.Meter(root.pid, launch_start=root.started, process_details=True)
+
+    def basename(process):
+        if process.pid == root.pid:
+            return 'worker'
+        return 'python3' if process.observed == 1 else new_name
+
+    meter.sample({root.pid: root, child.pid: child}, program_reader=basename)
+    meter.sample({root.pid: replace(root, cpu_seconds=6, observed=2),
+                  child.pid: replace(child, cpu_seconds=6, started=new_start, observed=2)},
+                 program_reader=basename)
+
+    use = meter.result()
+    assert use.cpu_measured and use.cpu_seconds == total
+    assert use.program_cpu == expected_program_cpu
+    assert meter.last[child.pid].program == expected_name
+
+
 @pytest.mark.parametrize('previous_start, earlier', [('31', True), ('32', False)])
 def test_child_note_survives_only_for_the_same_measured_process(previous_start, earlier):
     from dataclasses import replace
