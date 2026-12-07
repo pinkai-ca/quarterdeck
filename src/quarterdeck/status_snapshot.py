@@ -288,11 +288,9 @@ def served(ship):
 
 
 def _public_activity(state):
-    """A seat's activity as the public reading shows it. A refused turn is one turn a provider refused; the seat is
-    still up in its conversation, so it shows as any ended turn does, and the provider's refusal is never named
-    there. The private status keeps its own state."""
+    """Show a refused turn as idle and a refused conversation as failed in the public reading."""
     from .watch import REFUSED_TURN
-    return 'idle' if state == REFUSED_TURN else state
+    return {REFUSED_TURN: 'idle', 'refused': 'failed'}.get(state, state)
 
 
 def _projection(full, wall, titles, coverage):
