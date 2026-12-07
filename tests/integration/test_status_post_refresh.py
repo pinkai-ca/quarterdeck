@@ -95,6 +95,12 @@ def test_waiting_headline_uses_the_oldest_destination_in_full_and_post_only_publ
 
 def test_service_fleet_reading_preserves_line_alerts_and_summary_in_each_mode(pair, clock, tmux, monkeypatch):
     left, right, source, destination = pair
+    # Use exact interval boundaries starting before Timings reads the clock.
+    now = [0.0]
+    monkeypatch.setattr(
+        service_timing, 'time',
+        SimpleNamespace(monotonic=lambda: now[0], process_time=service_timing.time.process_time),
+    )
     actor = Service(left, tmux)
     monkeypatch.setattr(servicectl, 'read_heartbeat', lambda *args, **kwargs: (os.getpid(), 0))
     monkeypatch.setattr(servicectl, 'read_pass', lambda *args, **kwargs: (os.getpid(), 0, 'pass'))
@@ -152,8 +158,7 @@ def test_service_fleet_reading_preserves_line_alerts_and_summary_in_each_mode(pa
             check('metadata', ['ship report to captain@beta: queued'])
 
             timing = actor.timings()
-            now, summaries = [timing.since], []
-            monkeypatch.setattr(service_timing, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+            summaries = []
 
             def log(event, **row):
                 assert event == 'service-timing'
