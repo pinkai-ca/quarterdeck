@@ -264,6 +264,78 @@ def test_retry_words_stay_text_with_incomplete_evidence(after_overload, missing)
     assert w.door.screen().box == w.word
 
 
+def measured_overload(w, hint_row, styled_hint_row):
+    """The measured 2.1.331 form after a 529 in a named seat's 120 by 30 pane: the composer on row 11 below the
+    two-row error, the status line and the permission footer under it. The door's capture keeps each row's padding;
+    the styled capture ends each row at its last drawn cell. Generated words stand in for the conversation."""
+    pane = w.seat.pane()
+    width, label = pane.width, ' captain ─'
+    rule = '─' * width
+    top = rule[:width - _cells(label)] + label
+    above = ['  synthetic header one', '  synthetic header two', '  synthetic header three', '', '',
+             '❯ synthetic prompt', '',
+             '● API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment.',
+             '  synthetic second error row', '']
+    below = ['  synthetic status line', '  ⏵⏵ bypass permissions on (shift+tab to cycle)']
+    blank = [''] * (pane.height - len(above) - 3 - len(below))
+    plain = [*above, top, hint_row, rule, *below, *blank]
+    w.shown[0] = '\n'.join(row + ' ' * (width - _cells(row)) if row else row for row in plain) + '\n'
+    styled = [*above, f'\x1b[38;5;244m{top}', styled_hint_row, f'\x1b[38;5;244m{rule}',
+              f'\x1b[39m{below[0]}', below[1], *blank]
+    row = len(above) + 1
+    assert row == 11 and len(styled) == pane.height == 30
+    w.control[0] = ControlFrame(pane, '\n'.join(styled) + '\n', False, (2, row))
+
+
+MEASURED = [(120, 30, 'captain')]
+
+
+@pytest.mark.parametrize('after_overload', MEASURED, indirect=True)
+def test_measured_padded_retry_hint_reads_as_the_empty_box(after_overload):
+    w = after_overload
+    from quarterdeck.harness.claude_screen_forms import RETRY_HINT_ROW, STYLED_RETRY_HINT
+    measured_overload(w, RETRY_HINT_ROW, STYLED_RETRY_HINT)
+    assert w.seat.harness.screen(w.shown[0]).box == w.word + ' ' * (120 - _cells(RETRY_HINT_ROW))
+    assert w.door.screen().box == ''
+    w.state.write_text(json.dumps({'hasSeenAutoDefaultNudge': True}))
+    assert w.door.reading().open
+    assert w.calls == []
+
+
+@pytest.mark.parametrize('after_overload', MEASURED, indirect=True)
+@pytest.mark.parametrize('typed', ['x', ' now', '  again'])
+def test_measured_retry_hint_with_typed_text_after_it_stays_a_draft(after_overload, typed):
+    w = after_overload
+    from quarterdeck.harness.claude_screen_forms import RETRY_HINT_ROW, STYLED_RETRY_HINT
+    measured_overload(w, RETRY_HINT_ROW + typed, STYLED_RETRY_HINT + typed)
+    expected = w.seat.harness.screen(w.shown[0]).box
+    assert expected.startswith(w.word + typed)
+    assert w.door.screen().box == expected
+    assert w.door.reading().reason == 'text in the box'
+
+
+@pytest.mark.parametrize('after_overload', MEASURED, indirect=True)
+def test_measured_retry_hint_short_of_its_row_stays_a_draft(after_overload):
+    w = after_overload
+    from quarterdeck.harness.claude_screen_forms import RETRY_HINT_ROW, STYLED_RETRY_HINT
+    measured_overload(w, RETRY_HINT_ROW, STYLED_RETRY_HINT)
+    hint = RETRY_HINT_ROW + ' ' * (120 - _cells(RETRY_HINT_ROW))
+    w.shown[0] = w.shown[0].replace(hint, hint[:-1])
+    expected = w.seat.harness.screen(w.shown[0]).box
+    assert expected == w.word + ' ' * (119 - _cells(RETRY_HINT_ROW))
+    assert w.door.screen().box == expected
+
+
+@pytest.mark.parametrize('after_overload', MEASURED, indirect=True)
+@pytest.mark.parametrize('version', ['2.1.317', '2.1.332', '2.1.333'])
+def test_measured_retry_hint_on_an_unmeasured_version_stays_a_draft(after_overload, version):
+    w = after_overload
+    from quarterdeck.harness.claude_screen_forms import RETRY_HINT_ROW, STYLED_RETRY_HINT
+    measured_overload(w, RETRY_HINT_ROW, STYLED_RETRY_HINT)
+    w.launch.version = version
+    assert w.door.screen().box == w.seat.harness.screen(w.shown[0]).box != ''
+
+
 @pytest.mark.parametrize('working', [False, True])
 def test_fable_usage_warning_above_composer_leaves_box_and_activity_alone(startup, working):
     rule = '─' * 120

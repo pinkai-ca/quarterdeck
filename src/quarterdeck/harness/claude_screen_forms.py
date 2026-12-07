@@ -58,10 +58,15 @@ def interruption(screen: Screen, pane, read_launch) -> Interruption | None:
 
 
 def empty_box(screen: Screen, pane, read_launch, read_control) -> bool:
-    """The idle hint has a reverse first letter, dim remainder, and hidden cursor at the first cell."""
+    """The idle hint has a reverse first letter, dim remainder, and hidden cursor at the first cell.
+
+    The door's capture keeps the composer row's padding, so the box reads the hint followed by exactly the spaces
+    that fill its row to the pane's width (measured on the 120 by 30 pane of a named seat). Any other text or
+    padding after it stays a draft."""
     width, height = getattr(pane, 'width', None), getattr(pane, 'height', None)
-    if (screen.box != RETRY_HINT or screen.working is not False or screen.interruption is not None or screen.queued
-            or type(width) is not int or width < len(RETRY_HINT_ROW)):
+    if (type(width) is not int or width < len(RETRY_HINT_ROW)
+            or screen.box not in (RETRY_HINT, RETRY_HINT + ' ' * (width - _cells(RETRY_HINT_ROW)))
+            or screen.working is not False or screen.interruption is not None or screen.queued):
         return False
     launch = read_launch()
     if not _same_launch(launch, pane):
