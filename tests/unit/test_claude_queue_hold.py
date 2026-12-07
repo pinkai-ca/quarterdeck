@@ -53,6 +53,11 @@ def dequeue(second, text=None, **extra):
     return row('queue-operation', second, operation='dequeue', **({} if text is None else dict(content=text)), **extra)
 
 
+def on_2331(rows):
+    """The same rows as 2.1.331 wrote them, where the notice and absorbed forms were measured."""
+    return [dict(entry, version='2.1.331') if 'version' in entry else entry for entry in rows]
+
+
 @pytest.fixture(autouse=True)
 def launches(monkeypatch):
     """One ship launch joined to the record an hour before its rows: none while anything waited."""
@@ -130,11 +135,11 @@ def test_a_turn_open_when_the_last_departure_came_does_not_close_it_but_the_next
 def test_the_exact_absorbed_remove_counts_once_as_a_departure(tmp_path):
     remove = dict(content='Synthetic absorbed', reason='absorbed_mid_turn',
                   commandUuid='synthetic-command', deliveryId='synthetic-delivery')
-    rows = [*turn(0), prompt(10, 'Synthetic long work'), enqueue(11), enqueue(12, 'Synthetic absorbed'), dequeue(13),
-            row('queue-operation', 14, operation='remove', **remove), reply(15), end(16), *turn(20)]
+    rows = on_2331([*turn(0), prompt(10, 'Synthetic long work'), enqueue(11), enqueue(12, 'Synthetic absorbed'),
+                    dequeue(13), row('queue-operation', 14, operation='remove', **remove), reply(15), end(16), *turn(20)])
     state, _ = read(tmp_path, rows)
     assert empty(state)
-    twice = rows[:-3] + [row('queue-operation', 17, operation='remove', **remove), *turn(20)]
+    twice = rows[:-3] + on_2331([row('queue-operation', 17, operation='remove', **remove), *turn(20)])
     assert held(read(tmp_path, twice)[0]), 'the same pair of ids again is more than the items'
 
 
@@ -184,9 +189,6 @@ def notice_row(second):
     return row('user', second, origin=dict(kind='task-notification'), message=dict(role='user', content=NOTICE))
 
 
-def on_2331(rows):
-    """The same rows as 2.1.331 wrote them, where the notice form was measured."""
-    return [dict(entry, version='2.1.331') if 'version' in entry else entry for entry in rows]
 
 
 def test_a_notice_whose_own_row_follows_its_textless_dequeue_leaves_nothing_held(tmp_path):

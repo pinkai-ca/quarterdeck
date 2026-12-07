@@ -126,10 +126,11 @@ def check(state: State | None, seat=None, *, explicit=False) -> Hold | None:
     if state.queued is None:
         return Hold('queue-unknown', REASONS['queue-unknown'])
     if state.queued and getattr(state, 'unrecorded_queued', 0) == len(state.queued):
-        # Only queued input whose text the record does not hold: held as queued input is, but by name, so that the
-        # acts the orders start whatever waits (a fresh start on a counting handoff, a crew seat's move at its
-        # limit) can tell it apart.
-        return Hold('queue-unrecorded', REASONS['queue-unrecorded'])
+        # Only queued input whose text the record does not hold. Every other check is made first and keeps its own
+        # hold: it is named apart only where it is the one hold left, so that the acts the orders start whatever
+        # waits (a fresh start on a counting handoff, a crew seat's move at its limit) can drop exactly it.
+        other = check(replace(state, queued=()), explicit=explicit)
+        return other if other is not None else Hold('queue-unrecorded', REASONS['queue-unrecorded'])
     if state.queued:
         return Hold('queue-pending', REASONS['queue-pending'])
     if held := getattr(state, 'input_hold', None):
