@@ -3,10 +3,12 @@
 The door itself never guesses. Where it holds a seat at a screen it does not know, a systems seat may answer
 it, visibly, through this same path, in the service: press a named choice of a dialog as the screen shows it,
 or type one line into a stalled seat's empty box. Only a caller whose seat the ship file declares with the role
-``systems`` may act, and never into a seat in a session marked human, whoever asks. Each act is written to
-``runtime/seats/<seat>/acts.jsonl`` before a key is sent, with the screen as shown (bounded), the choice or
-line, the caller and the time, then once more with its outcome; nothing is sent when that record cannot be
-written. ``qd watch`` shows the last act.
+``systems`` may act, and never into a seat in a session marked human, whoever asks. The one exception is the
+desk's: the guard sends a measured permission prompt to the desk, so a declared desk seat may press a choice of
+exactly that screen (its adapter's ``desk_screens``) on a crew seat, through this same path, and nothing else.
+Each act is written to ``runtime/seats/<seat>/acts.jsonl`` before a key is sent, with the screen as shown
+(bounded), the choice or line, the caller and the time, then once more with its outcome; nothing is sent when
+that record cannot be written. ``qd watch`` shows the last act.
 """
 
 from __future__ import annotations
@@ -171,6 +173,14 @@ NOTICE_LINES = 20  # the screen's last lines in the desk's notice
 NOTICE_CHARS = 2000
 
 
+def desk_screen(screen, program: str | None) -> bool:
+    """The screen is, by its measured form, one the desk may press on a crew seat: a form its program's adapter
+    names (harness/capabilities.py, desk_screens)."""
+    from .harness.capabilities import desk_screens
+    return (screen is not None and screen.interruption is not None and program is not None
+            and screen.interruption in desk_screens(program))
+
+
 def notices(seat) -> Path:
     return seat.trusted / trusted_files.ACTS_NOTICES
 
@@ -222,8 +232,12 @@ def path(seat) -> Path:
     return seat.trusted / trusted_files.ACTS
 
 
-def authority(ship: Ship, caller: str | None, seat=None, *, action: str = "acts on a screen") -> str | None:
-    """Why ``caller`` cannot act as a systems seat, including the session check for screen acts."""
+def authority(ship: Ship, caller: str | None, seat=None, *, action: str = "acts on a screen",
+              desk: bool = False) -> str | None:
+    """Why ``caller`` cannot act as a systems seat, including the session check for screen acts.
+
+    ``desk``: the act is a press on ``seat``, a crew seat, so a declared desk seat passes here too; the press itself
+    then acts for the desk only on a screen its adapter's ``desk_screens`` names. No other act lets the desk through."""
     if seat is not None and seat.session.human:
         return f"refused: {seat.name} sits in a human's session; nothing is pressed or typed there, whoever asks"
     if not caller:
@@ -234,6 +248,8 @@ def authority(ship: Ship, caller: str | None, seat=None, *, action: str = "acts 
     spec = ship.seats.get(caller)
     if spec is None:
         return f"refused: {caller} is not a seat of {ship.name}; only a systems seat {action}"
+    if desk and seat is not None and spec.role == "desk":  # a person's seat was refused above, whoever asks
+        return None
     if spec.role != "systems":
         return f"refused: {caller} is a {spec.role} seat; only a systems seat {action}"
     return None
@@ -354,8 +370,10 @@ def label_key(text: str, choice: str) -> str | None:
 def press(service, seat, choice: str, caller: str | None) -> str:
     """qd press: a named choice of the dialog on the screen, recorded before it is pressed."""
     from .door import ANSWER_SECONDS, SETTLE_SECONDS, Door, choice_cell
-    if reason := authority(service.ship, caller, seat):
+    if reason := authority(service.ship, caller, seat, desk=True):
         return reason
+    spec = service.ship.seats.get(caller) if caller else None
+    as_desk = spec is not None and spec.role == "desk"  # authority passed it: a declared desk, on a crew seat
     if not choice or not choice.strip() or "\n" in choice:
         return "refused: name one choice as the screen shows it, on one line"
     launched = seat.launched()
@@ -373,7 +391,11 @@ def press(service, seat, choice: str, caller: str | None) -> str:
         return f"refused: the place of {choice!r} on {seat.name}'s screen cannot be measured; nothing is pressed"
     if screen.box is not None and screen.box.strip():
         return f"refused: {seat.name}'s box holds text; a key pressed now could submit it; nothing is pressed"
-    if reason := guard(screen, choice=choice, program=seat.harness.name):
+    if as_desk:
+        if not desk_screen(screen, seat.harness.name):  # the desk's one screen; any other is refused and tells nobody
+            return (f"refused: {caller} is a desk seat; it presses only the measured permission prompt on a crew "
+                    f"seat, and {seat.name}'s screen is not that; nothing is pressed")
+    elif reason := guard(screen, choice=choice, program=seat.harness.name):
         told = tell_desk(service, seat, launched, caller, f"press {choice!r}", reason, screen)
         return f"refused: {reason}; that is the desk's to answer, never a systems seat's; nothing is pressed; {told}"
     key = label_key(screen.text, choice) if screen.box is None else None  # a key into a drawn box would be typed

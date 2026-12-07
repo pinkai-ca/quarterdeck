@@ -1077,7 +1077,7 @@ def _act(args: argparse.Namespace, kind: str, **data) -> str:
     seat = seat_of(ship, args.seat)
     from . import tended_access
     caller = tended_access.caller() or None
-    if reason := acts.authority(ship, caller, seat):
+    if reason := acts.authority(ship, caller, seat, desk=kind == "press"):  # the service decides the desk's screen
         raise ShipError(reason)
     return service.request(ship.runtime, kind, seat=seat.name, caller=caller, **data)
 
