@@ -122,18 +122,25 @@ def test_alert_overflow_counts_held_seats_and_keeps_allowance_facts(tmp_path, mo
     assert len(many.usage) == 10 * len(rows) and many.walls == ['long wall reason' * 20]
 
 
-@pytest.mark.parametrize(('count', 'held_summary', 'waiting_summary'), [
-    (1, '1 update check held', '1 update waits for its test'),
-    (2, '2 update checks held', '2 updates wait for their test'),
+@pytest.mark.parametrize(('count', 'held_summary', 'waiting_summary', 'fallback'), [
+    (1, '1 update check held', '1 update waits for its test', '1 update untested'),
+    (2, '2 update checks held', '2 updates wait for their test', '2 updates untested'),
 ])
-def test_compact_release_groups_use_the_desk_words(count, held_summary, waiting_summary):
+def test_compact_release_groups_use_the_desk_words(count, held_summary, waiting_summary, fallback):
     holds = [f'synthetic release hold {i}' for i in range(count)]
     waits = [f'synthetic release wait {i}' for i in range(count)]
     facts = watch.Facts('ok', 0, 0, 0, release_failures=holds, release_waits=waits)
-    items = headlines.render(headlines.sections(facts), compact=True).split(headlines.SEPARATOR)
+    headline = headlines.cache_document(facts)
+    items = headlines.render(headline, compact=True).split(headlines.SEPARATOR)
     assert held_summary in items
     assert waiting_summary in items
     assert headlines.details(facts) == holds + waits
+
+    # Fill the line so the short label fits alongside the held check.
+    other = headlines.SEPARATOR.join((headline.lead, held_summary, fallback, headlines.POINTER))
+    padding = 'x' * (headlines.WIDTH - headlines.columns(other) - len(headlines.SEPARATOR))
+    line = headlines.render(headline, notes=(headlines.note(padding, padding),), compact=True)
+    assert line.split(headlines.SEPARATOR) == [headline.lead, padding, held_summary, fallback, headlines.POINTER]
 
 
 def test_a_short_resting_hold_keeps_the_desk_when_only_the_desk_may_release_it():

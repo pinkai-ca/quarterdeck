@@ -166,6 +166,7 @@ def sections(facts, *, detailed=False) -> Headline:
     forecasts = facts.pool_forecasts if detailed else facts.pool_forecast_headlines
     accounting = alert(facts.accounting)
     release_waits = _named(facts.release_waits, 'updates wait for their test', singular='update waits for its test')
+    untested = '1 update untested' if release_waits.count == 1 else f'{release_waits.count} updates untested'
     lower = (
         _named(facts.credential_recoveries, 'credential recoveries', singular='credential recovery'),
         _named(facts.pane_obstructions, 'pane holds', singular='pane hold'),
@@ -207,7 +208,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named((facts.cutover,) if facts.cutover else (), 'server changes needed', singular='server change needed'),
         _named(facts.operational_notices, 'tool notices', singular='tool notice'),
         _named(facts.release_notices, 'release notices', singular='release notice'),
-        release_waits._replace(fallback=f'{release_waits.count} updates untested'),
+        release_waits._replace(fallback=untested),
         _named(getattr(facts, 'tended_relations', ()), 'tended ships unproved', singular='tended ship unproved'),
     )
     return Headline(_plain(lead), tuple(group for group in immediate if group.count or group.summary == '0 waiting'),

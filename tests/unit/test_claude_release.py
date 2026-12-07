@@ -838,7 +838,7 @@ def test_wait_tracks_highest_and_first_date_across_rollback_intermediate_pin_and
     world.net.set(LATEST, status=503)
     releases.poll(world.runtime, pin)
     hold = 'claude release look held (publisher request failed) · next look from 12-06 09:00'
-    status_views(hold=hold, waiting=line, pin='9.8.9', compact_wait='1 updates untested')
+    status_views(hold=hold, waiting=line, pin='9.8.9', compact_wait='1 update untested')
     status_views(waiting=line, pin='9.8.9', off=True)
     assert path.read_bytes() == stamp
     assert releases.waiting(world.ship) == line
