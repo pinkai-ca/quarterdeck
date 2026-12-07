@@ -189,8 +189,11 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None):
     if hold.dimension != 'tools-unknown' or state is None or state.pending_tools is not None:
         return state, hold, None
     rest = replace(state, pending_tools=(), active_tools=())
-    if check(rest, explicit=explicit) is not None:
+    left = check(rest, explicit=explicit)
+    if left is not None and left.dimension != 'queue-unrecorded':
         return state, hold, None  # the record itself must show everything else at rest
+    # Unrecorded queued input alone stands beside the tool state: the screen settles the tools as it would without
+    # it, and the input stays held (left), whatever the screen says of the tools.
     from . import inbox_watch
     from .door import Door
     from .tmux import TmuxError
@@ -220,9 +223,9 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None):
         saw = f'{named(names)} in the background' if names else 'nothing in the background'
         return state, hold, saw
     if names == ():
-        return rest, None, 'nothing in the background'
+        return rest, left, 'nothing in the background'
     if names == WATCH_ALONE and own_watch_call(seat, state) and inbox_watch.alone(seat):
-        return rest, None, 'only its inbox watch in the background'
+        return rest, left, 'only its inbox watch in the background'
     saw = f'{named(names)} in the background'
     if names == WATCH_ALONE:
         saw += ', not proved to be its inbox watch alone'

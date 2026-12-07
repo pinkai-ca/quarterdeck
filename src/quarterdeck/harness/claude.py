@@ -1928,9 +1928,9 @@ class _Reader(JsonLinesReader):
             reader, count, skipped = previous
             if snapshot.skipped[skipped:]:
                 reader.tools_known = False
-            reader.row_lines.update((id(row), number) for number, row in rows[count:])
-            reader.skipped_lines = sorted(item[0] for item in snapshot.skipped)
             reader.take_rows(row for _, row in rows[count:])
+        if snapshot.skipped:
+            reader.unreadable_row()  # a complete line was skipped, read whole or appended (json_record._carry)
         tail_clear = reader.refresh_tail(snapshot, rows)
         if _held(record, snapshot) and snapshot.ends_newline:
             snapshot.readers[cls] = reader, len(snapshot.rows), len(snapshot.skipped)
@@ -1972,9 +1972,7 @@ class _Reader(JsonLinesReader):
         self.since_empty = [0, 0]  # enqueues and departures since the record last proved the queue empty
         self.after_dequeue = None  # a textless dequeue that the very next row may show was a notice's
         self.unaccounted = None  # a row the hold could not account for while none was open; any later hold keeps it
-        self.row_lines = {id(row): number for number, row in snapshot.rows}  # to place skipped lines among rows
-        self.skipped_lines = sorted(item[0] for item in snapshot.skipped)
-        self.last_line = 0
+        self.unreadable = False  # a complete line of the record could not be read or taken
         self.background = BackgroundBash(record)
         self.task_queue = TaskNoticeQueue(self.background)
         self.unproved_turns = frozenset()  # Monitor callback turns the latest state reading could not prove
@@ -2118,11 +2116,9 @@ class _Reader(JsonLinesReader):
         return (self.clock() - at).total_seconds() < NOTICE_GRACE_SECONDS
 
     def take(self, entry: dict) -> None:
-        line = self.row_lines.get(id(entry))  # read before anything here stands another object in for the row
-        if line is not None:
-            if any(self.last_line < skipped < line for skipped in self.skipped_lines):
-                self.unreadable_row()  # a complete line before this one could not be read
-            self.last_line = line
+        row, after_dequeue = entry, self.after_dequeue  # a textless dequeue counted before this row, if any
+        if entry.get('type') == 'queue-operation' and not entry.get('isSidechain'):
+            self.count_row(entry)  # before any reader, the ordinary queue or a private one, takes it
         watch_turn = self.open.get('watch_turn') if self.open is not None else None
         task_callback = self.open is not None and self.open.get('task_callback')
         if (entry is self.unterminated
@@ -2176,7 +2172,8 @@ class _Reader(JsonLinesReader):
         self.children.observe(entry)
         if not entry.get('isSidechain') and 'version' in entry:
             self.queue_version = entry['version']
-        after_dequeue, self.after_dequeue = self.after_dequeue, None
+        if self.after_dequeue is not row:
+            self.after_dequeue = None  # cleared here, as before: a data-flow row above does not break the adjacency
         if self.hold is not None and not entry.get('isSidechain'):
             if entry is self.unterminated:
                 self.hold.partial = True
@@ -2318,8 +2315,60 @@ class _Reader(JsonLinesReader):
         if self.hold is not None:
             turn['hold_departures'] = self.hold.departures  # a settling turn opens after the last departure
 
+    def count_row(self, entry: dict) -> None:
+        """Every queue row of the record, counted here, before any reader takes it, whichever one does (the ordinary
+        queue, or privately a Bash relaunch, a watch completion or the task-notice queue): so an enqueue and its
+        departure are always counted alike. Each dequeue is one departure, named or not; a popAll returns exactly
+        the one item its text names to the draft, one departure; a remove is one departure, and while a hold is open
+        only in the absorbed form measured on 2.1.331. Anything else cannot be accounted for."""
+        operation, hold = entry.get('operation'), self.hold
+        at = when(entry.get('timestamp'))
+        content = entry.get('content')
+        text = unwrap(content) if isinstance(content, str) else ''
+        if operation == 'enqueue':
+            self.since_empty[0] += 1
+            if hold is not None:
+                hold.items += 1
+        elif operation == 'dequeue':
+            self.since_empty[1] += 1
+            if hold is not None:
+                hold.depart(at)
+                if not text.strip():
+                    self.after_dequeue = entry
+        elif operation == 'remove':
+            self.since_empty[1] += 1
+            if hold is not None and not (hold.exact_removal(entry, native_id=native_task_id,
+                                                            version=self.queue_version, queued=self.queued)
+                                         or self.notice_delivered(entry, at)):
+                hold.stick('a remove of an unmeasured form')
+            elif hold is not None:
+                hold.depart(at)
+        elif operation == 'popAll' and text.strip():
+            self.since_empty[1] += 1
+            if hold is not None:
+                hold.depart(at)
+        else:
+            self.unaccountable('a popAll naming no item' if operation == 'popAll' else 'an unknown queue operation')
+
+    def notice_delivered(self, entry: dict, at) -> bool:
+        """The task-notice queue's own measured remove (claude_background): a Bash notice delivered to the agent, its
+        text the notice it holds pending, of this session, timed after the notice was enqueued."""
+        pending = self.task_queue.pending
+        return (pending is not None and pending.notice.kind == 'bash' and entry.get('reason') == 'delivered_to_agent'
+                and set(entry) == {'type', 'operation', 'timestamp', 'sessionId', 'content', 'reason'}
+                and entry.get('sessionId') == self.hold.session and entry.get('content') == pending.text
+                and at is not None and pending.at is not None and at > pending.at)
+
+    def unaccountable(self, why: str) -> None:
+        """A row the counts cannot take: an open hold can no longer close, and one opened later cannot either."""
+        if self.hold is not None:
+            self.hold.stick(why)
+        else:
+            self.unaccounted = self.unaccounted or why
+
     def queue(self, entry: dict) -> None:
-        """Every queue row: counted for the hold of unrecorded input, then read as before."""
+        """A queue row the ordinary reader takes (count_row has counted it): an unrecorded enqueue opens or joins the
+        hold; every other row is read as before."""
         if entry.get('isSidechain'):
             return
         operation, hold = entry.get('operation'), self.hold
@@ -2327,7 +2376,7 @@ class _Reader(JsonLinesReader):
         if operation == 'enqueue' and not unwrap(entry.get('content') or '').strip():
             # Its text is not recorded: no text can ever take it, and it waits until the hold settles.
             if hold is None:
-                self.hold = hold = QueueHold(self.since_empty[0] + 1, self.since_empty[1], entry.get('sessionId'),
+                self.hold = hold = QueueHold(self.since_empty[0], self.since_empty[1], entry.get('sessionId'),
                                              self.queue_version, at)
                 if at is None or at.tzinfo is None:
                     hold.stick('an enqueue without a time')
@@ -2338,29 +2387,9 @@ class _Reader(JsonLinesReader):
                 if self.unaccounted is not None:
                     hold.stick(self.unaccounted)
             else:
-                hold.items += 1
                 hold.unrecorded += 1
             self.queued.append(UNRECORDED)
             return
-        if operation == 'enqueue':
-            self.since_empty[0] += 1
-            if hold is not None:
-                hold.items += 1
-        elif operation == 'dequeue':
-            self.since_empty[1] += 1
-            if hold is not None:
-                hold.depart(at)
-                if not unwrap(entry.get('content') or '').strip():
-                    self.after_dequeue = entry
-        elif operation == 'remove':
-            self.since_empty[1] += 1
-            if hold is not None:
-                if hold.exact_removal(entry, native_id=native_task_id, version=self.queue_version, queued=self.queued):
-                    hold.depart(at)
-                else:
-                    hold.stick('a remove of an unmeasured form')
-        elif hold is not None:
-            hold.stick('a popAll' if operation == 'popAll' else 'an unknown queue operation')
         self.queue_known(entry)
         self.settle_empty()
 
@@ -2372,19 +2401,26 @@ class _Reader(JsonLinesReader):
                 self.tools_known = False
                 self.unreadable_row()  # a row this reader could not take
 
+    def unknown_tools(self, *diagnostic) -> None:
+        """A complete line of the record skipped as unreadable (json_record, and the follower's appends)."""
+        super().unknown_tools(*diagnostic)
+        self.unreadable_row()
+
     def unreadable_row(self) -> None:
-        """A complete row that could not be read, or not taken: it may have been an enqueue or a departure, so an open
-        hold can no longer close, and one opened later cannot either."""
-        if self.hold is not None:
-            self.hold.stick('an unreadable row')
-        else:
-            self.unaccounted = 'an unreadable row'
+        """A complete line of the record that could not be read, or a row not taken: it may have been an enqueue or a
+        departure, so an open hold can no longer close, and one opened later cannot either. Where it arrives with the
+        rows that settled a hold (an append read by a carried reader, json_record._carry, or the follower), its place
+        among them is not known, so no settlement in this record stands (held_unrecorded)."""
+        self.unreadable = True
+        self.unaccountable('an unreadable row')
 
     def settle_empty(self) -> None:
-        """Where the rows prove the queue empty, as many departures as enqueues since they last did, the counts start
-        again from here. A known item that left by its text alone (a user row, an echo, a turn's end) proves nothing:
+        """Where the reader's own queue is empty and the rows prove it, as many departures as enqueues since the
+        counts last started, every row counted alike (count_row), the counts start again from here. A known item
+        that left the reader's queue by its text alone (a user row, an echo, a turn's end) proves nothing by itself:
         the same text may have been typed directly, and the item may still wait."""
-        if self.hold is None and self.unaccounted is None and self.since_empty[0] == self.since_empty[1]:
+        if (self.hold is None and self.unaccounted is None and self.since_empty[0] == self.since_empty[1]
+                and not self.queued):
             self.since_empty = [0, 0]
 
     def notice_left(self) -> None:
@@ -2416,8 +2452,6 @@ class _Reader(JsonLinesReader):
     def held_unrecorded(self, state):
         """The reading with the hold applied: an open hold keeps its item queued, and a settled one stands only where
         the ship's launches of this record show none joined while it waited."""
-        if any(skipped > self.last_line for skipped in self.skipped_lines):
-            self.unreadable_row()  # a complete line after the last row read could not be read
         if self.hold is None and not self.closed_holds:
             return state, None
         scope = claude_watch.joined_launches(self.record)
@@ -2427,7 +2461,8 @@ class _Reader(JsonLinesReader):
                 stamp > self.hold.opened_at for stamp in joins):
             self.hold.stick('a launch joined while it waited')
         for opened, closed in self.closed_holds:
-            if joins is None or opened is None or closed is None or any(opened < stamp <= closed for stamp in joins):
+            if (self.unreadable or joins is None or opened is None or closed is None
+                    or any(opened < stamp <= closed for stamp in joins)):
                 held = True  # its settling cannot be checked against the launches, or a launch joined meanwhile
         if not held:
             return state, None
