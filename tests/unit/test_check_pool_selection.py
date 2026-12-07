@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from quarterdeck import version_reading
 from quarterdeck import check, check_capacity, cli, daily_live, disposable_lease, harness, install, keyfile, pool_fence
 from quarterdeck import seat, setup, ship
 from quarterdeck.ledger import Ledger
@@ -90,7 +91,7 @@ def test_direct_check_without_a_compatible_pool_uses_legacy_reason(monkeypatch, 
 
 def stand_in_check_launch(tmp_path, monkeypatch, *, passes):
     monkeypatch.setattr(ship, 'program_adapter', lambda origin, adapter: adapter)
-    monkeypatch.setattr(check, '_version_in_runtime', lambda *args: '9.0.0')
+    monkeypatch.setattr(version_reading, 'observe', lambda *args, **kwargs: version_reading.Observation('9.0.0'))
     monkeypatch.setattr(check, 'program_where', lambda adapter: None)
     monkeypatch.setattr(check, 'program_found', lambda *args: True)
     specs = []

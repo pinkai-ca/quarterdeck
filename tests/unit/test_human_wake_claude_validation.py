@@ -796,14 +796,17 @@ def checking(desk, monkeypatch):
     launched, version = [], {'value': 'synthetic'}
     # The real adapters, so any reason a program's waking step is not applicable comes from the adapter itself.
     monkeypatch.setattr(AntigravityHarness, 'accepts', lambda self, pool: None)
-    monkeypatch.setattr(checkmod, '_version_in_runtime', lambda harness, runtime: version['value'])
+    monkeypatch.setattr(checkmod.version_reading, 'observe',
+                        lambda *args, **kwargs: checkmod.version_reading.Observation(version['value']))
     normal = {'passed': True}
     monkeypatch.setattr(checkmod, 'probe', lambda ship, seat, orders: [drill.Check('normal contract', normal['passed'])])
 
     from contextlib import contextmanager
 
     @contextmanager
-    def temporary(ship, tmux, spec, orders, purpose, *, installed_version=None, human=False, check_inbox=False):
+    def temporary(ship, tmux, spec, orders, purpose, *, installed_version=None, human=False, check_inbox=False,
+                  program_observation=None):
+        assert program_observation.version == version['value']
         assert check_inbox is True, 'every check seat is admitted to its own inbox by the check alone'
         launched.append((spec.name, human))
         seat = SimpleNamespace(name=spec.name, ship=ship, folder=ship.runtime / 'seats' / spec.name, trusted=ship.runtime / 'seats' / spec.name)

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from quarterdeck import version_reading
 from quarterdeck import check, check_outcome, cli, launch_opening, pending, post, trusted_files
 from quarterdeck.door import Delivery
 from quarterdeck.harness import muse_home, muse_screen
@@ -83,7 +84,7 @@ def muse_check(tmp_path, monkeypatch):
     def version():
         return '1.4.25' if (state.screen or '').startswith('current-') else '1.4.20'
 
-    monkeypatch.setattr(check, '_version_in_runtime', lambda *args: version())
+    monkeypatch.setattr(version_reading, 'observe', lambda *args, **kwargs: version_reading.Observation(version()))
     monkeypatch.setattr(check, 'program_where', lambda *args: None)
     monkeypatch.setattr(cli, 'load_ship', lambda _: ship)
     monkeypatch.setattr(cli.Tmux, 'for_ship', lambda _: object())

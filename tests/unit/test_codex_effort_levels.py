@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from quarterdeck import endpoint, harness, seat as seatmod, ship as shipmod
+from quarterdeck import endpoint, harness, seat as seatmod, ship as shipmod, version_reading
 from quarterdeck.harness import base
 from quarterdeck.harness.capabilities import EffortCapability, effort_facts, validate_effort
 
@@ -42,8 +42,9 @@ effort = "{effort}"
 
 def launch_selection(ship, monkeypatch, version):
     seat = seatmod.Seat(ship, ship.seat("worker-example"), tmux=None)
-    monkeypatch.setattr(seatmod, "_version_in_runtime", lambda *args: version)
-    return seat._observe_selection()
+    monkeypatch.setattr(version_reading, "observe", lambda *args, **kwargs: version_reading.Observation(version))
+    observed, note = seat._observe_selection()
+    return observed.version, note
 
 
 def test_an_ultra_seat_on_installed_0166_launches_with_no_unchecked_note(tmp_path, no_programs, monkeypatch):

@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from quarterdeck import cli, output, post, post_threads, recovery, standing
+from quarterdeck import cli, output, post, post_threads, recovery, standing, version_reading
 from quarterdeck.harness import resume_target
 from quarterdeck.seat import Seat
 from quarterdeck.ship import Pool, SeatSpec, Session, Ship, ShipError
@@ -21,7 +21,7 @@ def prepared(tmp_path, monkeypatch, *, policy=6000):
     seat = Seat(declaration, spec, SimpleNamespace())
     monkeypatch.setattr(seat, '_accept_pool', lambda: None)
     monkeypatch.setattr(recovery, 'require_clear', lambda _seat: None)
-    monkeypatch.setattr(seat, '_observe_selection', lambda: ('fake', None))
+    monkeypatch.setattr(seat, '_observe_selection', lambda: (version_reading.Observation('fake'), None))
     monkeypatch.setattr(seat, '_survives', lambda *_args: None)
     brief = tmp_path / 'synthetic-brief.md'
     brief.write_text('Invented standing instructions.\n')

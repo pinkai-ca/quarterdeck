@@ -116,7 +116,8 @@ def _program_row(ship):
 def test_launch_doctor_check_and_billing_use_the_ship_pin(pinned, monkeypatch):
     ship, program, digest = pinned
     declared = seat.Seat(ship, ship.seats['example'], None)
-    version, _ = declared._observe_selection()
+    observed, _ = declared._observe_selection()
+    version = observed.version
     assert version == '8.6.4'
     launch = _launch(declared)
     assert launch.argv[0] == str(program)

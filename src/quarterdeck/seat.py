@@ -1628,7 +1628,6 @@ class Seat:
         note = validate_selection(selected, reader, version=observed.version, installed=True)
         return observed, note
 
-
     def migrate(self) -> dict[str, str]:
         """Consider this seat's files in its own folder once, before anything reads their new place (seat_migration)."""
         from . import seat_migration
@@ -2392,6 +2391,7 @@ class Seat:
         # name, so a link at the name is replaced, never followed.
         script = trusted_files.make(self.ship.runtime, self.name) / trusted_files.LAUNCH_SCRIPT
         if attempt is None:
+            prepare_program_path(self.ship, synthetic=self.harness.synthetic)
             words = self._launch_words(argv, env, path)
         else:  # the gate alone, which execs the words its attempt holds only on that attempt's exact 'go'
             attempt.write_command(gate_command(self._launch_words(argv, env, path),  # these words, these alone

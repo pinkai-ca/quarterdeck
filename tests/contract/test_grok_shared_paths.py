@@ -309,7 +309,7 @@ def test_seat_launch_reads_the_selected_version_in_a_fresh_runtime_home(tmp_path
     directory = tmp_path / "bin"
     directory.mkdir()
     program = directory / "grok-8.6.4-linux-x86_64"
-    program.write_text("Synthetic selected file; never executed.\n")
+    program.write_text('#!/bin/sh\nprintf "8.6.4\\n"\n')
     program.chmod(0o700)
     (directory / "grok").symlink_to(program.name)
     monkeypatch.setattr(seat_module, "program_path", lambda: str(directory))
@@ -320,6 +320,8 @@ def test_seat_launch_reads_the_selected_version_in_a_fresh_runtime_home(tmp_path
         opened.append((argv[0], path))
         return Pane("%7", "crew", "worker", 1007, 80, 24, False, False, None)
 
+    read_version = grok.program_version
+
     def version(argv):
         assert argv[:2] == ("env", "-i"), "nothing inherited beyond what the command names"
         environment = dict(value.split("=", 1) for value in argv[2:-2])
@@ -327,7 +329,7 @@ def test_seat_launch_reads_the_selected_version_in_a_fresh_runtime_home(tmp_path
         executions.append({"home": home, "grok_home": environment["GROK_HOME"], "program": argv[-2],
                            "empty": home.is_dir() and not home.is_symlink() and list(home.iterdir()) == [],
                            "opened": len(opened), "saved": seat.launched()})
-        return "8.6.4"
+        return read_version(argv)
 
     monkeypatch.setattr(grok, "program_version", version)
     monkeypatch.setattr(seat, "_open_window", open_window)

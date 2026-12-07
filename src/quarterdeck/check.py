@@ -220,6 +220,8 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
             return [ProbeCheck('pool', False, refused or f'no compatible declared pool for {name}', 'pool')], None
     harness = shipmod.program_adapter(ship, harness)
     pin = getattr(harness, 'program_pin', None)
+    if harness.private_version_home:
+        shipmod.fence(ship)
     try:
         observation = version_reading.observe(lambda: _version_in_runtime(harness, ship.runtime),
                                               seat_program_path(ship, harness), ship.workspace,

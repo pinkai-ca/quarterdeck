@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+from quarterdeck import version_reading
 from quarterdeck import check
 from quarterdeck.cli import build_parser
 from quarterdeck.drill import Check
@@ -35,7 +36,7 @@ def fake_check(monkeypatch, tmp_path, *, model=None, like=None):
         yield SimpleNamespace(ship=ship, spec=spec)
 
     monkeypatch.setattr(check, "temporary_seat", temporary)
-    monkeypatch.setattr(check, "_version_in_runtime", lambda harness, runtime: "version-synth")
+    monkeypatch.setattr(version_reading, "observe", lambda *args, **kwargs: version_reading.Observation("version-synth"))
     monkeypatch.setattr(check.secrets, "token_hex", lambda count: "run-synth")
 
     def probe(ship, seat, orders, **kwargs):

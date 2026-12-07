@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from quarterdeck import idle, pending, post, program_bundle, program_rollout as rollout, record_owner
-from quarterdeck import provenance, relaunch_intent, request_queue, resting_failover, seat as seats, ship, tended_sync
+from quarterdeck import provenance, relaunch_intent, request_queue, resting_failover, seat as seats, ship, tended_sync, version_reading
 from quarterdeck.harness import opencode_release, opencode_rollout, resume_target
 from quarterdeck.harness.types import Screen
 from quarterdeck.release_qualification import Release, State, _campaign
@@ -224,7 +224,7 @@ sandbox = false
             return target
 
         def _observe_selection(self, spec=None):
-            return self._adapter_for(self.spec).version(), None
+            return version_reading.Observation(self._adapter_for(self.spec).version()), None
 
         def _relaunch_down(self):
             state = rollout._state(origin, PROGRAM)
@@ -254,7 +254,7 @@ sandbox = false
                 self.path = self.home / 'data-002' / 'opencode' / 'opencode.db'
                 with database(self.path) as conn:
                     session(conn, 'fresh-root')
-            self._begin(pin, observation[0], target.id if target else None)
+            self._begin(pin, observation[0].version, target.id if target else None)
             events.append(('up', self.name, pin.sha256))
             if self.interruption == 'after launch':
                 raise KeyboardInterrupt
@@ -563,7 +563,7 @@ def test_exact_destination_is_checked_at_the_last_boundary_and_after_launch(worl
 
     def version(spec=None):
         if dimension == 'version' and broken():
-            return '9.9.9', None
+            return version_reading.Observation('9.9.9'), None
         return observe(spec)
 
     def target(expected=None):

@@ -11,6 +11,7 @@ from quarterdeck.seat import Seat, temporary_seat
 from quarterdeck.tmux import Pane
 
 from .test_claude_program_pin import executable, machines  # noqa: F401 -- shared stand-in install fixture
+from .test_grok_program_pin import pinned  # noqa: F401 -- shared stand-in Grok install fixture
 
 
 @pytest.fixture
@@ -73,6 +74,38 @@ def test_unreadable_version_of_a_changed_path_selection_is_unknown(machines, sim
     proof = seat.up(resume=False)
     assert seat.launched().version is None
     assert 'claude unknown' in proof
+
+
+def test_unpinned_grok_symlink_uses_the_resolved_files_version(pinned, simulated_launch, monkeypatch):
+    ship, _, _ = pinned
+    ship = replace(ship, program_pins={})
+    entry = ship.folder / 'bin/grok'
+    program = entry.with_name('grok-8.6.5-linux-x86_64')
+    program.write_text('#!/bin/sh\n[ "$GROK_DISABLE_AUTOUPDATER" = 1 ] || exit 1\nprintf "8.6.5\\n"\n')
+    program.chmod(0o700)
+    entry.unlink()
+    entry.symlink_to(program.name)
+    seat = Seat(ship, ship.seat('example'), simulated_launch)
+
+    proof = seat.up(resume=False)
+
+    assert seat.launched().argv[0] == str(entry)
+    assert seat.launched().version == '8.6.5'
+    assert 'grok 8.6.5' in proof
+
+    # A check on a freshly established ship needs a private version home too.
+    (ship.runtime / '.git').rmdir()
+    monkeypatch.setattr(Seat, '_path', lambda self: check.seat_program_path(self.ship, self.harness))
+
+    def probe(_ship, seat, orders, **kwargs):
+        seat.up(resume=False)
+        assert seat.launched().version == '8.6.5'
+        return [check.ProbeCheck('generated task', True)]
+
+    monkeypatch.setattr(check, 'probe', probe)
+    rows = check.check(ship, 'grok', simulated_launch, minimal=True)
+    assert all(row.passed for row in rows)
+    assert (ship.runtime / '.git').is_dir()
 
 
 def test_check_cannot_qualify_a_replacement_even_if_it_prints_the_same_version(

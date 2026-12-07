@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from quarterdeck import version_reading
 from quarterdeck import brief_change, check, check_outcome, cli, launch_opening, lifecycle, pending
 from quarterdeck import ship_locks, trusted_files
 from quarterdeck import seat as seats
@@ -35,7 +36,7 @@ def task_check(tmp_path, monkeypatch):
     monkeypatch.setattr(adapter, 'minimal_check_task', 'Write a synthetic proof.')
     monkeypatch.setattr(adapter, 'requires_deferred_opening', True)
     monkeypatch.setattr(seats.harnesses, 'get', lambda name: adapter)
-    monkeypatch.setattr(check, '_version_in_runtime', lambda *args: '1.0')
+    monkeypatch.setattr(version_reading, 'observe', lambda *args, **kwargs: version_reading.Observation('1.0'))
     monkeypatch.setattr(check, 'program_where', lambda *args: None)
     monkeypatch.setattr(check.secrets, 'token_hex', lambda size: 'c01d' if size == 2 else 'a' * (size * 2))
     session = set()

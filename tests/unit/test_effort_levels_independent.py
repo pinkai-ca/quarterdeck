@@ -12,7 +12,7 @@ import tomllib
 
 import pytest
 
-from quarterdeck import cli, doctor, endpoint, harness, seat as seatmod, ship as shipmod
+from quarterdeck import cli, doctor, endpoint, harness, seat as seatmod, ship as shipmod, version_reading
 from quarterdeck.ledger import Count
 from quarterdeck.harness import base, codex, grok
 from quarterdeck.harness.capabilities import EffortCapability, validate_effort, validate_selection
@@ -273,9 +273,9 @@ def test_launch_selection_returns_unchecked_note_without_translating(
     private_home = seat.harness.private_version_home
     if private_home:
         (ship.runtime / '.git').mkdir(parents=True)
-    monkeypatch.setattr(seatmod, "_version_in_runtime", lambda *args: version)
-    observed_version, note = seat._observe_selection()
-    assert observed_version == version and "'max' unchecked" in note
+    monkeypatch.setattr(version_reading, "observe", lambda *args, **kwargs: version_reading.Observation(version))
+    observed, note = seat._observe_selection()
+    assert observed.version == version and "'max' unchecked" in note
     assert (version or "version unknown") in note
     assert "not measured" in note and seat.spec.effort == "max"
     if private_home:
@@ -287,15 +287,17 @@ def test_launch_selection_returns_unchecked_note_without_translating(
 def test_launch_selection_passes_a_measured_allowed_level(tmp_path, no_programs, monkeypatch, fixture_vocabulary):
     ship = shipmod.load(write_ship(tmp_path, "fake", 'effort = "fixture-deep"'))
     seat = seatmod.Seat(ship, ship.seat("worker-example"), tmux=None)
-    monkeypatch.setattr(seatmod, "_version_in_runtime", lambda *args: "fixture-version")
-    assert seat._observe_selection() == ("fixture-version", None)
+    monkeypatch.setattr(version_reading, "observe",
+                        lambda *args, **kwargs: version_reading.Observation("fixture-version"))
+    assert seat._observe_selection() == (version_reading.Observation("fixture-version"), None)
     assert not ship.runtime.exists()
 
 
 def test_launch_selection_uses_measured_version_refusal(tmp_path, no_programs, monkeypatch, fixture_vocabulary):
     ship = shipmod.load(write_ship(tmp_path, "fake", 'effort = "max"'))
     seat = seatmod.Seat(ship, ship.seat("worker-example"), tmux=None)
-    monkeypatch.setattr(seatmod, "_version_in_runtime", lambda *args: "fixture-version")
+    monkeypatch.setattr(version_reading, "observe",
+                        lambda *args, **kwargs: version_reading.Observation("fixture-version"))
     with pytest.raises(shipmod.ShipError, match="fixture-light, fixture-deep"):
         seat._observe_selection()
     assert not ship.runtime.exists()
@@ -305,15 +307,17 @@ def test_launch_selection_uses_measured_version_refusal(tmp_path, no_programs, m
 def test_claude_331_launch_selection_accepts_canonical_levels(tmp_path, no_programs, monkeypatch, effort):
     ship = shipmod.load(write_ship(tmp_path, "claude", f'effort = "{effort}"'))
     seat = seatmod.Seat(ship, ship.seat("worker-example"), tmux=None)
-    monkeypatch.setattr(seatmod, "_version_in_runtime", lambda *args: "2.1.331")
-    assert seat._observe_selection() == ("2.1.331", None)
+    monkeypatch.setattr(version_reading, "observe",
+                        lambda *args, **kwargs: version_reading.Observation("2.1.331"))
+    assert seat._observe_selection() == (version_reading.Observation("2.1.331"), None)
 
 
 @pytest.mark.parametrize("effort", ("med", "ultracode", "other"))
 def test_claude_331_launch_selection_refuses_noncanonical_names(tmp_path, no_programs, monkeypatch, effort):
     ship = shipmod.load(write_ship(tmp_path, "claude", f'effort = "{effort}"'))
     seat = seatmod.Seat(ship, ship.seat("worker-example"), tmux=None)
-    monkeypatch.setattr(seatmod, "_version_in_runtime", lambda *args: "2.1.331")
+    monkeypatch.setattr(version_reading, "observe",
+                        lambda *args, **kwargs: version_reading.Observation("2.1.331"))
     with pytest.raises(shipmod.ShipError, match=f"effort '{effort}'.*low, medium, high, xhigh, max"):
         seat._observe_selection()
 
@@ -322,9 +326,9 @@ def test_claude_331_launch_selection_refuses_noncanonical_names(tmp_path, no_pro
 def test_claude_launch_selection_keeps_unmeasured_versions_unchecked(tmp_path, no_programs, monkeypatch, version):
     ship = shipmod.load(write_ship(tmp_path, "claude", 'effort = "med"'))
     seat = seatmod.Seat(ship, ship.seat("worker-example"), tmux=None)
-    monkeypatch.setattr(seatmod, "_version_in_runtime", lambda *args: version)
+    monkeypatch.setattr(version_reading, "observe", lambda *args, **kwargs: version_reading.Observation(version))
     assert seat._observe_selection() == (
-        version, f"levels of claude {version or 'version unknown'} not measured; 'med' unchecked",
+        version_reading.Observation(version), f"levels of claude {version or 'version unknown'} not measured; 'med' unchecked",
     )
 
 

@@ -28,10 +28,14 @@ class Observation:
     identity: tuple | None = None
 
     def guard(self, program: str, path: str, cwd: Path) -> dict | None:
-        if (self.identity is None or self.path != path
-                or program_identity(program, path, cwd) != self.identity):
+        if self.identity is None or self.path != path:
             return None
-        return dict(program=program, path=path, identity=self.identity)
+        selected = program_identity(program, path, cwd)
+        # A probe can name a resolved file while the launch names the symlink.
+        # Recheck the launch's own entry at exec so a later retarget is detected.
+        if selected is None or selected[1:] != self.identity[1:]:
+            return None
+        return dict(program=program, path=path, identity=selected)
 
 
 @dataclass
