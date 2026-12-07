@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from quarterdeck import doctor, keyfile, seat as seatmod, ship as shipmod, watch
+from quarterdeck import doctor, keyfile, seat as seatmod, ship as shipmod, start_attempt, watch
 from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.harness.types import Launch
 from quarterdeck.ship import KeyRefused, ShipError
@@ -117,9 +117,10 @@ def test_the_key_reaches_the_program_and_no_command_line(ship: shipmod.Ship, tmu
     launched = worker.launched()
     assert launched.pool == 'paid' and launched.argv[1:4] == ['-I', '-m', 'quarterdeck.key_launch']
     assert KEY not in ' '.join(launched.argv)
-    script = (ship.runtime / 'trusted' / 'worker-1' / 'launch.sh')
-    if script.exists():
-        assert KEY not in script.read_text()
+    trusted = ship.runtime / 'trusted' / 'worker-1'
+    script = start_attempt.latest(trusted).path / 'launch.sh'  # the start's own script, in its attempt's folder
+    assert KEY not in script.read_text()
+    assert not (trusted / 'launch.sh').exists() or KEY not in (trusted / 'launch.sh').read_text()
     worker.down()
 
 

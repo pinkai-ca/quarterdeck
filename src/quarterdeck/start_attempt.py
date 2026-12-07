@@ -1,7 +1,8 @@
 """One certain start (F1): an attempt with one decision, 'go' or 'cancel', the first made never replaced.
 
 A start makes a private attempt, ``runtime/trusted/<seat>/attempts/<id>/`` (no jail sees the trusted folder), with an
-id no one can guess. Its window runs only a small gate (start_gate), which waits. The launch record is written whole,
+id no one can guess. Its window runs only a small gate (start_gate), which waits, from a script of the attempt's own
+(``launch.sh`` in its folder), so a shell that reads it late runs no other attempt's gate. The launch record is written whole,
 as today; then exactly ONE decision is made: ``decision`` is created by link(), which fails if the name exists, so the
 first word made, 'go' or 'cancel', can never be replaced. 'go' names that launch record by its identity, the gate's
 exact pane, pid and start with the launch's time, which qd's own updates in place never change; with the boot, and
@@ -246,6 +247,12 @@ class Attempt:
         """The words the gate execs on this attempt's 'go': created once, 0600, whole and synced, before the window
         opens; a gate that finds none starts nothing."""
         _create(self.path / COMMAND, command)
+
+    def write_script(self, text: str) -> None:
+        """The script this attempt's window runs, which starts its gate: created once in this attempt's own folder,
+        before the window opens. A window whose shell reads it late, after the next start began, still runs this
+        attempt's gate, never the next one's."""
+        _create(self.path / trusted_files.LAUNCH_SCRIPT, text.encode())
 
 
 def begin(trusted: Path, seat: str, *, server: dict | None, copy: str | None, command: bytes | None = None) -> Attempt:

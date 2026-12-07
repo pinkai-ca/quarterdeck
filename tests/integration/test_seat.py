@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from quarterdeck import post, post_threads, seat as seatmod, ship as shipmod
+from quarterdeck import post, post_threads, seat as seatmod, ship as shipmod, start_attempt
 from quarterdeck.ship import ShipError
 from quarterdeck.tmux import Tmux
 
@@ -112,7 +112,7 @@ def test_a_launch_longer_than_tmux_allows_keeps_full_self_handoff_and_indexes_ot
     ordinary = store.new('order', 'desk', 'captain', 'A distinct long ordinary task.\n' + body)
     captain = seatmod.Seat(ship, ship.seat('captain'), tmux)
     assert captain.up(resume=False).endswith('2 threads indexed')
-    script = (ship.runtime / 'trusted' / 'captain' / 'launch.sh').read_text()
+    script = (start_attempt.latest(ship.runtime / 'trusted' / 'captain').path / 'launch.sh').read_text()  # its own
     # The script tmux runs starts only the gate (start_gate), with its attempt's folder and nothing of the seat: the
     # full words, handoff and index included, are its attempt's 0600 command, which the gate execs on 'go'.
     assert script.startswith('#!/bin/sh\n') and 'start_gate.py' in script and '\nexec ' in script
@@ -402,7 +402,8 @@ def test_a_screening_launch_carries_nothing_of_the_post_and_an_ordinary_one_stil
     assert hand.first_message() == (None, []), "no first message: the brief alone"
     proof = hand.up(resume=False)
     assert "0 threads indexed" in proof or "indexed" not in proof, proof
-    launched = (hand.trusted / "launch.sh").read_text() + json.dumps(json.loads((hand.trusted / "launch.json").read_text()))
+    launched = ((start_attempt.latest(hand.trusted).path / "launch.sh").read_text()
+                + json.dumps(json.loads((hand.trusted / "launch.json").read_text())))
     assert not any(ident in launched for ident in ids) and "ord-" not in launched, "no message id in what it was given"
     assert handoff.body not in launched and order.body not in launched and "Invented subject" not in launched
     assert not (hand.folder / "carried").exists() or not any(

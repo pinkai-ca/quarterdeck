@@ -2399,7 +2399,15 @@ class Seat:
                                                executable=getattr(self, '_launch_executable', None)))
             from . import start_gate
             words = [sys.executable, '-I', str(Path(start_gate.__file__).resolve()), str(attempt.path)]
-        durable.replace_file(script, launch_script(self.name, words))
+            # Each attempt's window runs a script only that attempt wrote, in its own new folder: a window whose shell
+            # reads its script late, after its start was cut and the next start began, still runs its own gate,
+            # which finds its own 'cancel'. One script for the seat would hand it the next attempt's gate instead,
+            # which refuses that attempt's 'go' and drops its command, so the new program never starts.
+            script = attempt.path / trusted_files.LAUNCH_SCRIPT
+        if attempt is None:
+            durable.replace_file(script, launch_script(self.name, words))
+        else:
+            attempt.write_script(launch_script(self.name, words))
         return self.tmux.new_window(session.title, self.spec.display, cwd, ["sh", str(script)], env,
                                     retain_clean_exit=not self.spec.temporary)
 

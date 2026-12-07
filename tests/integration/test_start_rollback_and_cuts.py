@@ -218,6 +218,72 @@ def test_a_cut_at_every_step_never_starts_two_programs(seat, tmux, monkeypatch, 
     assert fresh(seat).launched() is not None
 
 
+def gate_folder(pid):
+    """The attempt folder a pane's gate process runs, once its shell has exec'd the gate; None before or after."""
+    try:
+        words = [word.decode() for word in Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0') if word]
+    except OSError:
+        return None
+    gates = [index for index, word in enumerate(words) if word.endswith('start_gate.py')]
+    return words[gates[0] + 1] if gates and gates[0] + 1 < len(words) else None
+
+
+def test_a_cut_start_whose_shell_reads_its_script_late_runs_its_own_gate_and_the_next_start_gives_one(
+        seat, tmux, monkeypatch, tmp_path):
+    """The cut at 'open' under load (whole run 20261207-004353-10c8): the cut start's window read its script only after
+    the next start had written its own. Each attempt's window runs a script of its own attempt's folder, so the late
+    shell runs the cut start's gate, which meets that start's 'cancel'; never the next start's gate, which would refuse
+    the next start's 'go' and drop its command, so that its program exits at once. The late read is held by an event
+    here (a file the test makes once the next start's window is open), not by machine speed."""
+    release = tmp_path / 'release'
+    real_open, real_new_window = seatmod.Seat._open_window, type(tmux).new_window
+    cut_window = {}
+
+    def late(self, session, name, cwd, command, env=None, **kwargs):
+        held = ['sh', '-c', 'until [ -e "$1" ]; do sleep 0.01; done; shift; exec "$@"', 'late', str(release), *command]
+        cut_window['pane'] = real_new_window(self, session, name, cwd, held, env, **kwargs)
+        return cut_window['pane']
+
+    def cut_after_open(self, *args, **kwargs):
+        real_open(self, *args, **kwargs)
+        raise Killed('cut after open')
+
+    def no_cancel(self, word, facts=None):
+        raise Killed('a kill runs no cleanup')
+    with monkeypatch.context() as patch:
+        patch.setattr(sa.Attempt, 'decide', no_cancel)
+        patch.setattr(seatmod.Seat, '_open_window', cut_after_open)
+        patch.setattr(type(tmux), 'new_window', late)
+        with pytest.raises(Killed):
+            seat.up(resume=False)
+    cut = sa.latest(seat.trusted)
+    pane = cut_window['pane']
+    seen = {}
+
+    def ran_or_ended():
+        seen['folder'] = gate_folder(pane.pid) or seen.get('folder')
+        now = tmux.pane(pane.id)
+        return seen['folder'] is not None or now is None or now.dead
+
+    def open_then_release(self, *args, **kwargs):
+        opened = real_open(self, *args, **kwargs)
+        release.touch()  # the next start's script is written and its window open: the cut start's shell reads now
+        wait_for(ran_or_ended)
+        return opened
+    refused = None
+    with monkeypatch.context() as patch:
+        patch.setattr(seatmod.Seat, '_open_window', open_then_release)
+        try:
+            fresh(seat).up(resume=False)
+        except ShipError as error:
+            refused = error
+    assert seen.get('folder') in (None, str(cut.path)), "the cut start's window ran another start's gate"
+    assert refused is None, refused
+    wait_for(lambda: tmux.pane(pane.id) is None or tmux.pane(pane.id).dead)  # its own gate met its own 'cancel'
+    assert len(live_panes(tmux)) == 1, 'exactly one program'
+    assert fresh(seat).launched() is not None
+
+
 def test_a_window_closed_before_its_go_starts_nothing_and_the_next_start_gives_one(seat, tmux, monkeypatch):
     """The gate's window closes while qd, which opened it, lives on to its 'go': the 'go' finds no gate to read it,
     nothing starts, and the seat never reads as a running program."""
