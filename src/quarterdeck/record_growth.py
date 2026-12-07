@@ -13,6 +13,8 @@ from .ship import ShipError
 
 SAMPLE_SECONDS = 300
 MIN_SPAN = 15 * 60
+MIN_FORECAST_SPAN = 60 * 60
+MIN_FORECAST_FRACTION = 0.25
 MAX_SPAN = 2 * 60 * 60
 LEAD_HOURS = 12
 FOLDER = 'record-growth'
@@ -114,6 +116,9 @@ def _forecast(size, bound, first, last, now):
     if (not MIN_SPAN <= elapsed <= MAX_SPAN or now <= last[0] or now - last[0] > MAX_SPAN
             or size < last[1] or grew <= 0 or size >= bound):
         return None
+    if size < record_file.WARN_AT * bound:
+        if elapsed < MIN_FORECAST_SPAN or size < MIN_FORECAST_FRACTION * bound:
+            return None
     hours = (bound - size) * elapsed / grew / 3600
     if hours <= LEAD_HOURS:
         return grew / record_file.MiB * 3600 / elapsed, hours

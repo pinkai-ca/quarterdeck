@@ -19,7 +19,7 @@ def sized(path, mib):
     path.parent.mkdir(parents=True, exist_ok=True)
     # Forecasts need the apparent size; none of the fixture's body is allocated.
     with path.open('wb') as stream:
-        stream.truncate(mib * record_file.MiB)
+        stream.truncate(int(mib * record_file.MiB))
         assert os.fstat(stream.fileno()).st_blocks == 0
 
 
@@ -58,6 +58,41 @@ def world(tmp_path, monkeypatch):
 
     monkeypatch.setattr(record_file, 'open_record', lambda *a, **k: pytest.fail('metadata only'))
     return SimpleNamespace(make=make, service=service, logs=logs, calls=calls)
+
+
+@pytest.mark.parametrize(('mib', 'elapsed', 'warns'), [
+    (3.4, 15 * 60, False),
+    (40, 15 * 60, False),
+    (24, 60 * 60, False),
+    (40, 60 * 60, True),
+    (96, 15 * 60, True),
+], ids=['startup-burst', 'above-floor-too-young', 'old-enough-below-floor', 'measured-growth', 'near-bound'])
+def test_forecast_waits_for_time_and_size_unless_near_bound(world, mib, elapsed, warns):
+    seat, pointer = world.make('builder', False)
+    record = seat.home / 'synthetic.jsonl'
+    pointer.write_text(str(record))
+    service = world.service()
+    sized(record, mib - 10.9 * elapsed / 3600)
+    record_growth.observe(service, seat, AT + 60)
+    sized(record, mib)
+    record_growth.observe(service, seat, AT + 60 + elapsed)
+    reports = service.store.all()
+    assert bool(reports) is warns
+    assert bool(world.calls) is warns
+    if warns:
+        assert '10.9 MiB/h' in reports[0].body
+    assert bool(record_file.alarms([seat])) is (mib >= 96)
+
+
+def test_record_near_bound_is_visible_on_its_first_sample(world):
+    seat, pointer = world.make('builder', False)
+    record = seat.home / 'synthetic.jsonl'
+    pointer.write_text(str(record))
+    service = world.service()
+    sized(record, 96)
+    record_growth.observe(service, seat, AT)
+    facts = watch.Facts('ok', 0, 0, 0, record_bounds=record_file.alarms([seat]))
+    assert 'builder: record 96.0 MiB of its 128.0 MiB read bound' in facts.line()
 
 
 @pytest.mark.parametrize(('name', 'human', 'recipient'), [
