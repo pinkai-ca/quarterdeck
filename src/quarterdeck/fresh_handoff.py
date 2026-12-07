@@ -369,7 +369,9 @@ def _ready(service, seat, data, order, launched):
     if data['record'] is not None and _current_record(seat) != data['record']:
         return None
     state, hold = idle.reading(seat)
-    if hold is not None or service.handoff_quiet(seat, state, hold) is not None:
+    if hold is not None and hold.dimension == 'queue-unrecorded':
+        hold = None  # a fresh start on the seat's own handoff goes ahead whatever waits in its program (the orders)
+    if hold is not None or service.handoff_quiet(seat, state, hold, unrecorded=True) is not None:
         return None
     if state.completed_turns[-1].ended < report.at:
         return None  # the turn in which the seat reported has not yet proved its end

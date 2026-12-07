@@ -1497,6 +1497,7 @@ def usage_tokens(usage: dict) -> Tokens:
 
 
 QUEUE_COMPLETION_VERSIONS = frozenset({'2.1.317'})  # crew enqueue/receipt/turn_duration measurements
+HOLD_VERSIONS = frozenset({'2.1.317', TYPED_PASTE_VERSION})  # where the queue's rows were measured (QueueHold)
 
 # The 2.1.331 interactive finalizer omits turn_duration on simple terminal API failures.
 TERMINAL_ERROR_VERSION = '2.1.331'
@@ -1573,6 +1574,112 @@ def usage_refusal_attachment_shape(entry: dict, chain: list[str]) -> bool:
             and entry.get('isMeta', False) is False and entry.get('isVirtual', False) is False
             and entry.get('parentUuid') == chain[-1] and isinstance(uuid, str) and uuid and uuid not in chain
             and isinstance(attachment, dict) and attachment.get('type') in USAGE_REFUSAL_ATTACHMENTS)
+
+
+# -- queued input whose text is not recorded ------------------------------------------------------------------------
+# Claude Code can write an enqueue row with no text: 2.1.317 for some input ("activity, no text identity"), and
+# 2.1.331 for every background-task notice, whose text comes only with its own row after a textless dequeue. Such an
+# item can never be matched by text. A textless dequeue names no input either, so the reader once matched the two as
+# empty strings, removed the item and read an empty queue while typed input might still wait in the running program;
+# a restart or a fresh start would then end the program and lose it. The hold (QueueHold), the captain's
+# conservative rule:
+# - It counts from the last point the record proved the queue empty. When an unrecorded item arrives, it opens with
+#   every item enqueued since then as its items and every departure since then as its departures; every item
+#   enqueued until it closes joins it.
+# - Each dequeue row counts as one departure, named or not; a remove only in the exact measured absorbed form, once
+#   per pair of ids. Nothing leaves it by matching text, a user row, an echo or a turn's end, with one measured
+#   exception: a textless dequeue whose very next row is a background notice's own row (2.1.331) was that notice
+#   leaving, so one textless item and that departure leave together; where nothing is then left, the queue is
+#   proved empty.
+# - It closes only when its departures equal its items and a completed turn of the same session, one the reader
+#   proves completed and timed and that did not fail, a notice's turn included, opened after the last departure and
+#   ended; and only where the ship's launches of the record show none joined while it waited. An open, interrupted,
+#   failed, limited or refused turn never closes it.
+# - Anything it cannot account for keeps it held for the rest of the record: more departures than items, any other
+#   remove, a popAll, a row of another session or version, a compaction, an unmeasured version, or a launch joined
+#   while it waited. No person or seat releases it by hand.
+# While it is open the reader's queue keeps the unrecorded item (UNRECORDED), so every check that holds for queued
+# input holds for it, an explicit restart or fresh start included. With no unrecorded item the reading is unchanged.
+UNRECORDED = '(queued input whose text is not recorded)'
+ABSORBED = 'absorbed_mid_turn'
+REMOVE_KEYS = frozenset({'type', 'operation', 'sessionId', 'timestamp', 'content', 'reason', 'commandUuid',
+                         'deliveryId'})
+UNRECORDED_HOLD = 'unrecorded queued input; no restart, fresh start or move until it is taken'  # the desk's words
+UNRECORDED_DETAIL = ('queued input whose text the record does not hold waits in the program; it is taken only when the '
+                     'record shows every queued item taken and a completed turn after them')
+
+
+@dataclass
+class QueueHold:
+    items: int
+    departures: int
+    session: str | None
+    version: str | None
+    opened_at: datetime | None
+    unrecorded: int = 1
+    last_departure_at: datetime | None = None
+    stuck: str | None = None  # why it can no longer close in this record
+    partial: bool = False  # the record ends in a row still being written: this reading cannot close it
+    removals: set = field(default_factory=set)
+
+    def stick(self, why: str) -> None:
+        self.stuck = self.stuck or why
+
+    def depart(self, at: datetime | None) -> None:
+        self.departures += 1
+        self.last_departure_at = at
+        if self.departures > self.items:
+            self.stick('more departures than items')
+        if at is None or at.tzinfo is None:
+            self.stick('a departure without a time')
+
+    def watch(self, entry: dict, *, measured) -> None:
+        """Every complete row of the record while the hold is open: what would make it unaccountable."""
+        session, version = entry.get('sessionId'), entry.get('version')
+        if session is not None and session != self.session:
+            self.stick('a row of another session')
+        if version is not None and version != self.version:
+            self.stick('a row of another version')
+        if version is not None and version not in measured:
+            self.stick('a version the queue was not measured on')
+        if entry.get('type') == 'system' and entry.get('subtype') == 'compact_boundary':
+            self.stick('a compaction')
+
+    def exact_removal(self, entry: dict, *, native_id) -> bool:
+        """The measured absorbed remove, counted once per pair of ids."""
+        command, delivery = entry.get('commandUuid'), entry.get('deliveryId')
+        exact = (set(entry) == REMOVE_KEYS and entry.get('reason') == ABSORBED
+                 and isinstance(entry.get('content'), str) and bool(entry['content'].strip())
+                 and native_id(command) and native_id(delivery) and command != delivery
+                 and (command, delivery) not in self.removals)
+        if exact:
+            self.removals.add((command, delivery))
+        return exact
+
+    def notice_carrier(self, entry: dict, dequeue: dict) -> bool:
+        """Whether this row, the very next after a textless dequeue, is a notice's own row taking it (2.1.331's
+        measured form: a user row of the same session whose origin is a task notification). Only a textless item can
+        be the notice's, and only while one is held.
+
+        ASSUMPTION A4, read here and nowhere else: a notice's own row follows only its own dequeue, so this dequeue
+        took the notice and not an item waiting ahead of it. Nothing measured shows otherwise; a native case that
+        broke it would let one typed item leave the hold with the notice. Any row between the dequeue and the notice's
+        row breaks the adjacency, and the notice then takes nothing out."""
+        origin, message = entry.get('origin'), entry.get('message')
+        return (self.unrecorded > 0 and self.stuck is None and entry.get('type') == 'user'
+                and entry.get('sessionId') == self.session == dequeue.get('sessionId')
+                and isinstance(origin, dict) and origin.get('kind') == 'task-notification'
+                and isinstance(message, dict) and message.get('role') == 'user'
+                and isinstance(message.get('content'), str) and '<task-notification>' in message['content'])
+
+    def settles(self, turn, *, opened_departures, session) -> bool:
+        """Whether this ended turn closes the hold: every item has departed, and the turn is a normal completed one of
+        the same session that opened after the last departure, in the file and in time."""
+        return (self.stuck is None and not self.partial and self.departures == self.items
+                and opened_departures == self.departures and session == self.session
+                and turn is not None and turn.timed and turn.successful is not False and turn.failure is None
+                and turn.started is not None and turn.started.tzinfo is not None
+                and self.last_departure_at is not None and turn.started >= self.last_departure_at)
 
 
 @dataclass(frozen=True)
@@ -1682,6 +1789,8 @@ class _ClaudeState(State):
     # The call time of the seat's own inbox watch whose exit-0 completion notice alone leaves the queue unresolved
     # (own_watch_completion); None for every other reading.
     own_watch_completion: datetime | None = None
+    unrecorded_hold: str | None = None  # queued input whose text is not recorded waits (QueueHold)
+    unrecorded_queued: int = 0  # how many of queued are that input (idle: queue-unrecorded when they are all of it)
 
 
 def own_watch_completion(state, task_queue, background) -> datetime | None:
@@ -1851,6 +1960,10 @@ class _Reader(JsonLinesReader):
         self.scheduled_text = None  # this row's text where it is a scheduled task's measured prompt
         self.queue_slots = []  # FIFO, including returned drafts and consumed echo identities
         self.queue_version = None
+        self.hold = None  # the open QueueHold of queued input whose text is not recorded
+        self.closed_holds = []  # (opened, closed) of each hold a completed turn settled, checked against launches
+        self.since_empty = [0, 0]  # enqueues and departures since the record last proved the queue empty
+        self.after_dequeue = None  # a textless dequeue that the very next row may show was a notice's
         self.background = BackgroundBash(record)
         self.task_queue = TaskNoticeQueue(self.background)
         self.unproved_turns = frozenset()  # Monitor callback turns the latest state reading could not prove
@@ -1931,6 +2044,7 @@ class _Reader(JsonLinesReader):
             state = replace(state, completed_turns=tuple(turn for turn in state.completed_turns
                                                          if turn.index not in self.unproved_turns))
         state = self.retire_consumed(state)
+        state, unrecorded = self.held_unrecorded(state)
         other_notice = (self.task_queue.causes - {'stopped'} or self.task_queue.pending is not None
                         or self.task_queue.callback is not None or monitor_held or owner_failed)
         other_queue = (other_notice or self.bash_relaunch.pending or bash_unknown
@@ -1957,10 +2071,12 @@ class _Reader(JsonLinesReader):
                                           launch_checked=True, also=proof_causes)
                        if stopped or other_queue else ())
         error_hold = self.open.get('error_hold') if self.open is not None else None
-        if self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold:
+        if self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold or unrecorded:
             return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
                                 input_hold=held, queue_holds=queue_holds, error_hold=error_hold,
-                                own_watch_completion=own_completion)
+                                own_watch_completion=own_completion,
+                                unrecorded_hold=unrecorded,
+                                unrecorded_queued=(state.queued or ()).count(UNRECORDED) if unrecorded else 0)
         return state
 
     def retire_consumed(self, state):
@@ -2044,6 +2160,14 @@ class _Reader(JsonLinesReader):
         self.children.observe(entry)
         if not entry.get('isSidechain') and 'version' in entry:
             self.queue_version = entry['version']
+        after_dequeue, self.after_dequeue = self.after_dequeue, None
+        if self.hold is not None and not entry.get('isSidechain'):
+            if entry is self.unterminated:
+                self.hold.partial = True
+            else:
+                self.hold.watch(entry, measured=HOLD_VERSIONS)
+                if after_dequeue is not None and self.hold.notice_carrier(entry, after_dequeue):
+                    self.notice_left()
         if private_relaunch or watch_disposition != 'ordinary':
             if 'version' in entry:
                 self.background.version = self.task_queue.version = entry['version']
@@ -2115,6 +2239,7 @@ class _Reader(JsonLinesReader):
                     proved = (callback_end if task_callback else
                               watch_turn is None or watch_turn.ends(entry, at, self.record.stem))
                 proved = proved and not self.open.get('reminder_unanswered')
+                opened_departures = self.open.get('hold_departures')
                 refresh_input = self.refresh_end_input(entry, at)
                 self.end(at, completed=proved, native_end=proved)
                 if slot is not None:
@@ -2126,6 +2251,7 @@ class _Reader(JsonLinesReader):
                     spans[-1].turn = self.turns[-1].index  # its completion stands only where a reading proves it
                 if watch_turn is None and not task_callback:
                     self.complete_queue(entry)
+                self.settle_hold(entry, opened_departures)  # any completed turn, a notice's included
         elif kind not in ('system', *INPUT_IGNORED):
             self.tools_known = False
 
@@ -2171,10 +2297,109 @@ class _Reader(JsonLinesReader):
             return given
         return None
 
+    def start_turn(self, turn: dict) -> None:
+        super().start_turn(turn)
+        if self.hold is not None:
+            turn['hold_departures'] = self.hold.departures  # a settling turn opens after the last departure
+
     def queue(self, entry: dict) -> None:
-        """A message queued mid-turn; removed when the program takes it, often into the running turn itself."""
+        """Every queue row: counted for the hold of unrecorded input, then read as before."""
         if entry.get('isSidechain'):
             return
+        operation, hold = entry.get('operation'), self.hold
+        at = when(entry.get('timestamp'))
+        if operation == 'enqueue' and not unwrap(entry.get('content') or '').strip():
+            # Its text is not recorded: no text can ever take it, and it waits until the hold settles.
+            if hold is None:
+                self.hold = hold = QueueHold(self.since_empty[0] + 1, self.since_empty[1], entry.get('sessionId'),
+                                             self.queue_version, at)
+                if at is None or at.tzinfo is None:
+                    hold.stick('an enqueue without a time')
+                if self.queue_version not in HOLD_VERSIONS:
+                    hold.stick('a version the queue was not measured on')
+                if hold.departures > hold.items:
+                    hold.stick('more departures than items')
+            else:
+                hold.items += 1
+                hold.unrecorded += 1
+            self.queued.append(UNRECORDED)
+            return
+        if operation == 'enqueue':
+            self.since_empty[0] += 1
+            if hold is not None:
+                hold.items += 1
+        elif operation == 'dequeue':
+            self.since_empty[1] += 1
+            if hold is not None:
+                hold.depart(at)
+                if not unwrap(entry.get('content') or '').strip():
+                    self.after_dequeue = entry
+        elif operation == 'remove':
+            self.since_empty[1] += 1
+            if hold is not None:
+                if hold.exact_removal(entry, native_id=native_task_id):
+                    hold.depart(at)
+                else:
+                    hold.stick('a remove of an unmeasured form')
+        elif hold is not None:
+            hold.stick('a popAll' if operation == 'popAll' else 'an unknown queue operation')
+        self.queue_known(entry)
+        self.settle_empty()
+
+    def settle_empty(self) -> None:
+        """The record proves the queue empty: the counts start again from here."""
+        if self.hold is None and not self.queued:
+            self.since_empty = [0, 0]
+
+    def notice_left(self) -> None:
+        """The textless dequeue just read was a notice leaving with its own row: one textless item and its departure
+        leave the hold together. Where nothing is left in it, the record has proved the queue empty."""
+        hold = self.hold
+        hold.items, hold.departures, hold.unrecorded = hold.items - 1, hold.departures - 1, hold.unrecorded - 1
+        self.queued.remove(UNRECORDED)
+        if hold.items == 0 and hold.departures == 0 and hold.stuck is None:
+            self.hold = None
+            self.queued.clear()
+            self.queue_slots = [slot for slot in self.queue_slots if slot.phase not in ('queued', 'pending')]
+            self.since_empty = [0, 0]
+
+    def settle_hold(self, entry: dict, opened_departures) -> None:
+        """A completed turn ends: the hold closes where it settles every item it holds."""
+        hold = self.hold
+        turn = self.turns[-1] if self.turns else None
+        completed = bool(self.completed_turns) and self.completed_turns[-1] is turn
+        if hold is None or not completed or not hold.settles(turn, opened_departures=opened_departures,
+                                                             session=entry.get('sessionId')):
+            return
+        self.closed_holds.append((hold.opened_at, turn.ended))
+        self.queued.clear()  # every item since the queue was last empty has departed
+        self.queue_slots = [slot for slot in self.queue_slots if slot.phase not in ('queued', 'pending')]
+        self.hold = None
+        self.since_empty = [0, 0]
+
+    def held_unrecorded(self, state):
+        """The reading with the hold applied: an open hold keeps its item queued, and a settled one stands only where
+        the ship's launches of this record show none joined while it waited."""
+        if self.hold is None and not self.closed_holds:
+            return state, None
+        scope = claude_watch.joined_launches(self.record)
+        joins = None if scope is None else [stamp for stamp, _ in scope[1]]
+        held = self.hold is not None
+        if held and joins is not None and self.hold.opened_at is not None and any(
+                stamp > self.hold.opened_at for stamp in joins):
+            self.hold.stick('a launch joined while it waited')
+        for opened, closed in self.closed_holds:
+            if joins is None or opened is None or closed is None or any(opened < stamp <= closed for stamp in joins):
+                held = True  # its settling cannot be checked against the launches, or a launch joined meanwhile
+        if not held:
+            return state, None
+        queued = tuple(state.queued or ())
+        if UNRECORDED not in queued:
+            queued += (UNRECORDED,)
+        return replace(state, queued=queued), UNRECORDED_HOLD
+
+    def queue_known(self, entry: dict) -> None:
+        """A message queued mid-turn; removed when the program takes it, often into the running turn itself."""
         if entry.get('operation') == 'popAll':
             text = draft_return_text(entry)
             matching = draft_return_slot(((slot.text, slot.phase) for slot in self.queue_slots), text)
@@ -2231,6 +2456,7 @@ class _Reader(JsonLinesReader):
             else:
                 kept.append(slot)
         self.queue_slots = kept
+        self.settle_empty()
 
     def content_known(self, content, role: str) -> bool:
         """Classify native blocks for execution proof, independently of accounting."""
@@ -2286,6 +2512,7 @@ class _Reader(JsonLinesReader):
             slot = self.queue_slots.pop(matching)
             if slot.phase not in ('echo', 'draft') and slot.text in self.queued:
                 self.queued.remove(slot.text)
+        self.settle_empty()
 
     def user(self, entry: dict) -> None:
         message = entry.get('message', {})

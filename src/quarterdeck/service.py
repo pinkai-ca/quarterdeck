@@ -2430,14 +2430,18 @@ class Service:
             return f"refused: {seat.name} superseded by the person's later input; no deferred restart"
         meta['handoff'] = handoff.id
         state, hold = reading
-        self.request_wait = self.handoff_quiet(seat, state, hold)
+        self.request_wait = self.handoff_quiet(seat, state, hold, unrecorded=True)
         if self.request_wait is not None:
             return None  # a turn, a queued input, an unconfirmed delivery or the box: the next quiet moment
+        if hold is not None and hold.dimension == 'queue-unrecorded':
+            reading = (state, None)  # its own handoff: the orders start it whatever waits in its program
         return self.relaunch(seat, False, reading=reading, released=released)  # its own hold, if any, also waits
 
-    def handoff_quiet(self, seat: Seat, state, hold, *,
-                      action: str = 'own fresh start after its handoff') -> tuple[str, str] | None:
-        """Why this is not yet a quiet moment for the relaunch, or None."""
+    def handoff_quiet(self, seat: Seat, state, hold, *, action: str = 'own fresh start after its handoff',
+                      unrecorded: bool = False) -> tuple[str, str] | None:
+        """Why this is not yet a quiet moment for the relaunch, or None. ``unrecorded``: a fresh start on the seat's
+        own handoff, which the orders start whatever waits, so queued input whose text is not recorded does not hold
+        it (all other queued input still does)."""
         if state is None:
             return (hold.dimension, hold.reason) if hold is not None else ('record', 'turn state unknown')
         if state.turn_open is not False:
@@ -2447,7 +2451,8 @@ class Service:
         if (state.last_input_at is None or ending is None or not ending.timed or ending.ended is None
                 or state.last_input_at > ending.ended):
             return ('turn-end', 'no proved turn end after the latest input')
-        if state.queue_error or state.queued:
+        only_unrecorded = bool(state.queued) and getattr(state, 'unrecorded_queued', 0) == len(state.queued)
+        if state.queue_error or (state.queued and not (unrecorded and only_unrecorded)):
             return ('queued', 'an input is queued in the seat')
         if any(result in (None, 'pending', 'blind', 'queued')
                for result in Attempts(self.runtime).latest(seat.name).values()):
@@ -2496,6 +2501,10 @@ class Service:
         if pane is not None and not pane.dead:
             proved = reading if reading is not None else idle.reading(seat, explicit=True, relaunch=True)
             state, hold = proved
+            if hold is not None and hold.dimension == 'queue-unrecorded' and not resume:
+                from . import end_proof  # the orders start a seat on its counting handoff whatever waits in it
+                if end_proof.counting_handoff(seat, 'fresh', request=getattr(self, 'request_path', None)) is not None:
+                    hold = None
             if state is None or not seat.harness.waiting_for_human(state):
                 witness = getattr(proved, 'witness', idle.RECORD)
                 if hold is not None and released is not None:
@@ -3727,7 +3736,7 @@ class Service:
         state, hold = idle.move_reading(seat)
         if hold is None:
             return None
-        if (hold.dimension == 'queue-pending' and state is not None and not seat.session.human
+        if (hold.dimension in ('queue-pending', 'queue-unrecorded') and state is not None and not seat.session.human
                 and idle.check(replace(state, queued=())) is None
                 and quota.current_walled(seat, self.ledger)):
             return None

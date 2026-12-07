@@ -1287,6 +1287,8 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
                         ops.append(('seat_holds', f"{name}: {held}", 'append'))  # law: nothing-waits-silently
                     if holds := getattr(state, 'queue_holds', ()):
                         ops.append(('queue_diagnostics', dict(seat=name, holds=holds), 'append'))
+                    if unrecorded := getattr(state, 'unrecorded_hold', None):
+                        ops.append(('seat_holds', f"{name}: {unrecorded}", 'append'))  # law: nothing-waits-silently
         elif step == 'door':
             from .auth_failure import waiting as authentication_waiting
             door, obstruction = Door(seat).human_obstruction()

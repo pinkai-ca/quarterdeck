@@ -61,6 +61,7 @@ REASONS = {
     'turn-open': 'a turn is open',
     'queue-unknown': 'queue state unknown',
     'queue-pending': 'input is queued',
+    'queue-unrecorded': 'unrecorded queued input',
     'input-unknown': 'an input of unknown time is in its record',
     'tools-unknown': 'tool state unknown',
     'tools-pending': 'tools are pending',
@@ -124,6 +125,11 @@ def check(state: State | None, seat=None, *, explicit=False) -> Hold | None:
         return Hold('queue-unknown', f'queue unknown: {state.queue_error}')
     if state.queued is None:
         return Hold('queue-unknown', REASONS['queue-unknown'])
+    if state.queued and getattr(state, 'unrecorded_queued', 0) == len(state.queued):
+        # Only queued input whose text the record does not hold: held as queued input is, but by name, so that the
+        # acts the orders start whatever waits (a fresh start on a counting handoff, a crew seat's move at its
+        # limit) can tell it apart.
+        return Hold('queue-unrecorded', REASONS['queue-unrecorded'])
     if state.queued:
         return Hold('queue-pending', REASONS['queue-pending'])
     if held := getattr(state, 'input_hold', None):

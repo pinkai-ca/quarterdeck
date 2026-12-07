@@ -122,7 +122,7 @@ def _seat_quiet(peer, spec, tmux, attempts) -> tuple[str, str] | None:
     if tools_unknown:
         _, hold, _ = idle.second(seat, state, hold)
     if hold is not None:
-        kind = 'busy' if hold.dimension in ('turn-open', 'queue-pending', 'tools-pending') else 'uncertain'
+        kind = 'busy' if hold.dimension in ('turn-open', 'queue-pending', 'queue-unrecorded', 'tools-pending') else 'uncertain'
         return kind, f'{spec.name}: {hold.reason}'
     try:
         if any(result in UNSETTLED for result in attempts.latest(spec.name).values()):

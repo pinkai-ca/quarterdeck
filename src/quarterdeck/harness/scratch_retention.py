@@ -28,6 +28,7 @@ IDLE_HOLDS = {
     'turn-unknown': 'old turn state unknown',
     'queue-unknown': 'old input queue unknown',
     'queue-pending': 'old input queue pending',
+    'queue-unrecorded': 'old unrecorded input queued',
     'input-unknown': 'old input state unknown',
     'tools-unknown': 'old tool state unknown',
     'tools-pending': 'old tools pending',
