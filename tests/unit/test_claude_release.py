@@ -915,7 +915,7 @@ def test_missing_wait_record_uses_only_saved_completion_evidence(world, result, 
 
 
 @pytest.mark.parametrize('fault', ['broken', 'shape', 'mode', 'symlink', 'hardlink'])
-def test_damaged_wait_date_stays_unknown_through_a_newer_release(world, fault, status_views):
+def test_verified_look_repairs_wait_with_unknown_date(world, fault, status_views):
     world.poll()
     path = world.folder / 'waiting.json'
     if fault == 'broken':
@@ -934,16 +934,42 @@ def test_damaged_wait_date_stays_unknown_through_a_newer_release(world, fault, s
     fingerprint = (path.lstat().st_ino, path.lstat().st_mode, path.read_bytes())
     status_views(waiting=_waiting('9.8.7', 'date unknown'))
     world.advance()
-    _offer(world, '9.8.10')
+    world.net.set(LATEST, status=503)
     world.poll()
-    assert releases.waiting(world.ship) == _waiting('9.8.10', 'date unknown')
     assert (path.lstat().st_ino, path.lstat().st_mode, path.read_bytes()) == fingerprint
     world.advance()
     world.net.set(LATEST, b'9.8.5')
     world.poll()
-    status_views(notice='claude publisher rollback: latest 9.8.5, active 9.8.6',
-                 waiting='Claude Code: whether a newer release waits for its test is unknown')
+    rollback = 'claude publisher rollback: latest 9.8.5, active 9.8.6'
+    status_views(notice=rollback, waiting='Claude Code: whether a newer release waits for its test is unknown')
     assert (path.lstat().st_ino, path.lstat().st_mode, path.read_bytes()) == fingerprint
+    world.advance()
+    _offer(world, '9.8.10')
+    world.poll()
+    assert releases.waiting(world.ship) == _waiting('9.8.10', 'date unknown')
+    assert not path.is_symlink()
+    repaired = path.read_bytes()
+    assert json.loads(repaired) == {'version': '9.8.10', 'found_at': None}
+    if fault in ('symlink', 'hardlink'):
+        assert witness.read_bytes() == fingerprint[2]
+    world.advance()
+    world.net.set(LATEST, b'9.8.5')
+    world.poll()
+    status_views(notice=rollback, waiting=_waiting('9.8.10', 'date unknown'))
+    assert path.read_bytes() == repaired
+
+
+@pytest.mark.parametrize(('zone', 'found_at'), [
+    ('MST7', '0001-01-01T00:00:00+00:00'),
+    ('XST-10', '9999-12-31T23:59:59+00:00'),
+])
+def test_unrepresentable_local_wait_date_is_damaged(world, local_zone, zone, found_at):
+    world.poll()
+    local_zone(zone)
+    waiting = world.folder / 'waiting.json'
+    waiting.write_text(json.dumps({'version': VERSION, 'found_at': found_at}))
+    assert releases._read_waiting(world.folder) == releases.BAD_WAIT
+    assert releases.waiting(world.ship) == _waiting(VERSION, 'date unknown')
 
 
 @pytest.mark.parametrize('failure', ['crash', 'write failed'])

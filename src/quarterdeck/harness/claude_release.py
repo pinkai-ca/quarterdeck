@@ -232,10 +232,12 @@ def _read_waiting(folder: Path):
         version, at = row['version'], row['found_at']
         at = datetime.fromisoformat(at) if at is not None else None
         if set(row) == {'version', 'found_at'} and _version(version) and (at is None or at.utcoffset() == timedelta()):
+            if at is not None:
+                at.astimezone()  # The saved date must be representable in the status line's local time.
             return version, at
     except FileNotFoundError:
         return None
-    except (OSError, Held, ValueError, KeyError, TypeError, RecursionError):
+    except (OSError, Held, ValueError, OverflowError, KeyError, TypeError, RecursionError):
         pass
     return BAD_WAIT
 
@@ -253,15 +255,15 @@ def _record_waiting(folder, previous, saved, pin, clock):
     if not version or saved.result not in VERIFIED_RESULTS or saved.version != version:
         return
     old = _read_waiting(folder.path)
-    if old == BAD_WAIT:
-        return  # missing history here must not turn into a shorter known wait
     active = _version_parts(_active_version(pin))
     if _version_parts(version) <= active:
         return
     prior = _pending_version(previous)
     if prior and _version_parts(prior) > active:
         version = max(version, prior, key=_version_parts)
-    if old is not None and _version_parts(old[0]) > active:
+    if old == BAD_WAIT:
+        at = None  # A new observation cannot date a wait whose earlier history is damaged.
+    elif old is not None and _version_parts(old[0]) > active:
         if _version_parts(version) <= _version_parts(old[0]):
             return
         _, at = old
