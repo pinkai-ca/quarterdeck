@@ -22,6 +22,7 @@ from . import resources
 BOUND = 4 * 1024 ** 3
 MARGIN = 8 * 1024 ** 3
 INTERVAL = 1.0
+UNREADABLE_GRACE = 5 * INTERVAL
 METADATA_ALLOWANCE = 4096  # conservative inode/dentry allowance per directory entry, including empty files
 MEMORY_TYPES = {0x01021994: 'tmpfs', 0x858458f6: 'ramfs'}
 RECORD = 'storage.json'
@@ -306,6 +307,11 @@ def discard(root, run):
 
 
 def usage(path):
+    """Return a complete snapshot, or refuse if any part cannot be measured."""
+    return _usage(path)[0]
+
+
+def _usage(path, *, allow_unreadable=False):
     """Conservative working bytes, no followed links, hard-linked inodes counted once; tolerate removals.
 
     The walk is by descriptors: each folder is opened with O_NOFOLLOW from the held descriptor of
@@ -315,6 +321,7 @@ def usage(path):
     """
     total = {'bytes': 0, 'file_bytes': 0, 'allocated_bytes': 0, 'metadata_allowance_bytes': 0, 'files': 0, 'dirs': 0}
     seen = set()
+    incomplete = False
 
     def read(fd):
         """Charge one folder's entries; return the names of its folders, to be opened from fd."""
@@ -358,6 +365,11 @@ def usage(path):
                 child = os.open(name, DIRECTORY, dir_fd=parent)
             except (FileNotFoundError, NotADirectoryError):
                 continue
+            except PermissionError:
+                if not allow_unreadable:
+                    raise
+                incomplete = True
+                continue
             except OSError as error:
                 if error.errno != errno.ELOOP:
                     raise
@@ -366,6 +378,11 @@ def usage(path):
                 stack.append((child, iter(read(child))))
             except FileNotFoundError:
                 os.close(child)
+            except PermissionError:
+                os.close(child)
+                if not allow_unreadable:
+                    raise
+                incomplete = True
             except BaseException:
                 os.close(child)
                 raise
@@ -377,7 +394,7 @@ def usage(path):
         for fd, _ in stack:
             os.close(fd)
     total['bytes'] = total['file_bytes'] + total['metadata_allowance_bytes']
-    return total
+    return total, incomplete
 
 
 class Monitor:
@@ -390,19 +407,32 @@ class Monitor:
         self.peak = dict.fromkeys(('bytes', 'file_bytes', 'allocated_bytes', 'metadata_allowance_bytes', 'files', 'dirs'), 0)
         self.next = 0.0
         self.exceeded = False
+        self.unreadable_since = None
 
-    def check(self, *, force=False):
-        if not force and time.monotonic() < self.next:
+    def check(self, *, force=False, final=False):
+        if not (force or final) and time.monotonic() < self.next:
             return
         current = dict.fromkeys(self.peak, 0)
+        incomplete = False
         for path in self.paths:
-            for key, value in usage(path).items():
+            measured, unreadable = _usage(path, allow_unreadable=True)
+            incomplete = incomplete or unreadable
+            for key, value in measured.items():
                 current[key] += value
         self.peak = {key: max(value, self.peak[key]) for key, value in current.items()}
-        self.next = time.monotonic() + INTERVAL
+        sampled_at = time.monotonic()
+        self.next = sampled_at + INTERVAL
         self.exceeded = self.exceeded or current['bytes'] > self.bound
         if self.exceeded:
             raise Refused(f'working files exceeded the {self.bound} byte bound (4 GiB by default); run stopped')
+        if not incomplete:
+            self.unreadable_since = None
+            return
+        # A partial sample is a lower bound. Keep enforcing it while allowing a brief permission change.
+        if self.unreadable_since is None:
+            self.unreadable_since = sampled_at
+        if final or sampled_at - self.unreadable_since >= UNREADABLE_GRACE:
+            raise Refused(f'cannot measure all working files at {self.path}: a child directory is unreadable; run stopped')
 
 
 def diskstats(project):
@@ -533,7 +563,7 @@ def watch_plain():
             break
         ending = bool(select.select([sys.stdin], [], [], INTERVAL)[0])
         try:
-            monitor.check(force=True)
+            monitor.check(force=True, final=ending)
         except Refused as error:
             refusal = str(error)
             if not ending:

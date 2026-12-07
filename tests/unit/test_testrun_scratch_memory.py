@@ -155,6 +155,69 @@ def test_monitor_records_peak_and_refuses_after_small_synthetic_bound(tmp_path):
     assert monitor.peak['files'] == 1
 
 
+@pytest.fixture
+def temporarily_unreadable_scratch(tmp_path, monkeypatch):
+    child = tmp_path / 'temporarily-unreadable'
+    child.mkdir()
+    observation = SimpleNamespace(child=child, blocked=True, now=10.0)
+    opened = os.open
+
+    def open_child(path, flags, mode=0o777, *, dir_fd=None):
+        if observation.blocked and dir_fd is not None and path == child.name:
+            raise PermissionError('synthetic child permission change')
+        return opened(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(scratch.os, 'open', open_child)
+    monkeypatch.setattr(scratch, 'time', SimpleNamespace(monotonic=lambda: observation.now))
+    return observation
+
+
+def test_monitor_measures_again_after_a_brief_permission_change(tmp_path, temporarily_unreadable_scratch):
+    sample = temporarily_unreadable_scratch
+    (sample.child / 'inside').write_bytes(b'synthetic')
+    monitor = scratch.Monitor(tmp_path)
+    with pytest.raises(Refused, match='cannot measure'):
+        scratch.usage(tmp_path)
+    monitor.check()
+    assert monitor.peak['files'] == 0
+    sample.blocked = False
+    sample.now += scratch.INTERVAL
+    monitor.check()
+    assert monitor.peak['files'] == 1
+    monitor.check(final=True)
+
+
+@pytest.mark.parametrize('inside', [False, True], ids=['visible', 'revealed'])
+def test_monitor_enforces_the_bound_during_or_after_a_partial_sample(
+        tmp_path, temporarily_unreadable_scratch, inside):
+    sample = temporarily_unreadable_scratch
+    bound = 2 * scratch.METADATA_ALLOWANCE
+    parent = sample.child if inside else tmp_path
+    with (parent / 'oversized').open('wb') as stream:
+        stream.truncate(bound + 1)
+    monitor = scratch.Monitor(tmp_path, bound=bound)
+    if inside:
+        monitor.check()
+        sample.blocked = False
+        sample.now += scratch.INTERVAL
+    with pytest.raises(Refused, match='exceeded'):
+        monitor.check()
+    assert monitor.exceeded
+
+
+@pytest.mark.parametrize('final', [False, True], ids=['persistent', 'final'])
+def test_monitor_requires_a_complete_sample_at_finalization_or_after_grace(
+        tmp_path, temporarily_unreadable_scratch, final):
+    sample = temporarily_unreadable_scratch
+    monitor = scratch.Monitor(tmp_path)
+    monitor.check()
+    if not final:
+        sample.now += scratch.UNREADABLE_GRACE
+    with pytest.raises(Refused, match='child directory is unreadable'):
+        monitor.check(final=final)
+    assert not monitor.exceeded
+
+
 def test_plain_temp_is_project_owned_and_reused_by_direct_workers(project, monkeypatch):
     folder = scratch.plain(project.project)
     assert folder.name == 't'

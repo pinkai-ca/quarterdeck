@@ -483,7 +483,7 @@ class Runner:
         status = 'refused' if self.storage_refused else decide(found, self.timed_out, self.signal)
         if self.monitor is not None:
             try:
-                self.monitor.check(force=True)
+                self.monitor.check(force=True, final=True)
             except Refused as refused:
                 status = 'refused'
                 note = str(refused)
