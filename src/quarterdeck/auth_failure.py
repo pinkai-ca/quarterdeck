@@ -308,7 +308,9 @@ def run(service):
             step = 'the relaunch'
             service.request_wait = None
             try:
-                proof = service.relaunch(seat, True)
+                from . import end_proof
+                with end_proof.automatic():  # an automatic resume under its own rules, not the hand's input proof
+                    proof = service.relaunch(seat, True)
             except seat_busy():
                 # Its post was busy before anything began: nothing was ended, so the attempt was not made. The
                 # journal goes back as it was, and the next pass weighs the resume again; no alarm.

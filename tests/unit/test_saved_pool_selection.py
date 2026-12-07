@@ -88,6 +88,7 @@ def migrated(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('action', ['down-up', 'restart', 'fresh'])
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_plain_seat_gaining_choices_preserves_its_pool_before_stop(migrated, action):
     r = migrated
     store, attempts = post.Store(r.ship.runtime), post.Attempts(r.ship.runtime)

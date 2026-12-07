@@ -49,6 +49,7 @@ def windows(tmux):
 
 
 @pytest.mark.skipif(not namespaces_allowed(), reason='bubblewrap namespace unavailable')
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_repeated_fresh_and_down_end_program_jail_descendants_and_windows(drydock, tmux, tmp_path, monkeypatch):
     from quarterdeck import ship as shipmod
     workspace = tmp_path / 'workspace'

@@ -346,6 +346,7 @@ def test_resting_candidate_iterator_observes_a_new_hold(running, monkeypatch):
 
 
 @pytest.mark.parametrize('route', ['after-order', 'refusal', 'refresh', 'explicit'])
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_fresh_dispatch_uses_the_act_policy(running, monkeypatch, route):
     r = running
     command(r.svc, args())

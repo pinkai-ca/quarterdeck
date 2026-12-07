@@ -120,6 +120,7 @@ def test_the_bound_holds_for_a_large_rewrite():
     assert input_receipt.without_brief_head(head + message) == message
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_a_restart_clears_the_pending_change(migrated):  # noqa: F811
     r = migrated
     seat = r.worker

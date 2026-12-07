@@ -101,6 +101,7 @@ def test_fresh_up_uses_a_declared_choice_after_retiring_the_old_launch(withdrawn
 
 
 @pytest.mark.parametrize('withdrawn', ['plain'], indirect=True)
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_explicit_fresh_applies_the_new_plain_declaration(withdrawn):
     r = withdrawn
     assert 'up in' in cli.relaunch(r.ship, 'worker', False)
@@ -108,6 +109,7 @@ def test_explicit_fresh_applies_the_new_plain_declaration(withdrawn):
     assert (launch.pool, launch.harness, launch.resume) == ('second', 'claude', None)
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_explicit_fresh_ignores_a_marker_for_the_withdrawn_pool(withdrawn):
     r = withdrawn
     marker = r.worker.trusted / EXPLICIT

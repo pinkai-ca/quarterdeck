@@ -129,6 +129,7 @@ up=false
     seat().down()
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_legacy_and_fresh_resumes_keep_their_disposition(synthetic_claude, monkeypatch, capsys):
     seat, sample, shell_tmp, legacy_tmp = synthetic_claude
     with monkeypatch.context() as baseline:
@@ -231,6 +232,7 @@ def test_detailed_scratch_status_distinguishes_missing_zero_and_unknown_retentio
     assert status['scratch']['retired'] is None
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_retry_uses_only_the_conversation_that_actually_launches(synthetic_claude, monkeypatch):
     seat, sample, _, _ = synthetic_claude
     with monkeypatch.context() as interruption:
@@ -260,6 +262,7 @@ def append_closing_rows(record, block_size):
 
 
 @pytest.mark.parametrize('block_size', [None, 1, 6, 7])
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_retirement_needs_an_ended_owned_launch_and_a_joined_fresh_successor(
         synthetic_claude, monkeypatch, block_size):
     seat, sample, _, _ = synthetic_claude
@@ -298,6 +301,7 @@ def test_retirement_needs_an_ended_owned_launch_and_a_joined_fresh_successor(
     assert (Path(successor['scratch']) / 'stand-in-spill').is_file()
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_interrupted_old_work_keeps_managed_scratch(synthetic_claude):
     seat, sample, _, _ = synthetic_claude
     seat().up(resume=False)
@@ -316,6 +320,7 @@ def test_interrupted_old_work_keeps_managed_scratch(synthetic_claude):
 
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_fresh_successor_can_join_and_stop_between_ticks(synthetic_claude):
     seat, sample, _, _ = synthetic_claude
     seat().up(resume=False)
@@ -329,6 +334,7 @@ def test_fresh_successor_can_join_and_stop_between_ticks(synthetic_claude):
 
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_fresh_successor_does_not_retire_scratch_on_stale_stop_record(synthetic_claude):
     seat, sample, _, _ = synthetic_claude
     seat().up(resume=False)

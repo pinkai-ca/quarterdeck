@@ -10,7 +10,8 @@ from quarterdeck import post
 from .test_pending_lifecycle import SyntheticSeat, no_credentials, service_for  # noqa: F401
 
 
-def test_a_delivery_in_a_relaunchs_gap_arrives_once_through_the_new_launch(tmp_path, monkeypatch, no_credentials):
+def test_a_delivery_in_a_relaunchs_gap_arrives_once_through_the_new_launch(tmp_path, monkeypatch, no_credentials,
+                                                                          program_at_rest):  # not its subject
     seat = SyntheticSeat(tmp_path, "worker")
     service = service_for(tmp_path, seat)
     typed = []

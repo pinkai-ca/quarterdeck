@@ -2501,6 +2501,11 @@ class Seat:
     def _end_down(self, launched, pane, program, tree, relaunch: bool) -> str:
         """The rest of down, while the sweep leaves this seat's sandbox to it."""
         from . import jail_end
+        if (proving := getattr(self, '_end_proof', None)) is not None and not proving['ended']:
+            from . import end_proof
+            # the last step, after every other hold: nothing has ended yet
+            proving['blind'] = end_proof.require(self, proving['verb']).blind
+            proving['ended'] = True  # proved once, for this act's one old program; a later down is not its to prove
         self._retire_window(launched)
         if self.launched() != launched:
             raise ShipError(f"{self.name}: launch identity changed during retirement; launch retained")
@@ -2730,42 +2735,75 @@ class Seat:
 
         ``strict``, a (program, SHA-256) pair, is a pin rollout's restart: the conversation continues on that program,
         on that declared pin, or nothing happens. Its check (strict_resume) runs under the lifecycle claim, before any
-        down or selection write, and refuses with StrictResumeHeld what an ordinary restart would do instead."""
+        down or selection write, and refuses with StrictResumeHeld what an ordinary restart would do instead.
+
+        What waits in the program is read before anything of it ends, and read again as the last step before its window
+        is closed (end_proof). Only the automatic recoveries that keep their own rules are outside it (end_proof.automatic)."""
         with self._lifecycle(resting_clear=True):
             self._accept_pool()
             from .recovery import require_clear
             require_clear(self)
             self._admit_transition()  # before anything of the old launch is ended or a destination recorded
-            if strict is not None:
-                return self._strict_restart(*strict)
-            hand = self._never_resumed()
-            if moved := self._relaunch_off_wall(resume=not hand):
-                return moved
-            screened = self._screened()
-            resume = not (screened or hand)
-            target = self._require_resume() if resume else None
-            observation = self._observe_selection()
-            from . import relaunch_intent
-            relaunch_intent.record_destination(self, resume, target=target)
-            return (self._relaunch_down() + "\n" + self._up(resume=resume, observation=observation, target=target)
+            with self._input_proved('restart'):
+                if strict is not None:
+                    return self._proved_line('restart', self._strict_restart(*strict))
+                hand = self._never_resumed()
+                if moved := self._relaunch_off_wall(resume=not hand):
+                    return self._proved_line('restart', moved)
+                screened = self._screened()
+                resume = not (screened or hand)
+                target = self._require_resume() if resume else None
+                observation = self._observe_selection()
+                from . import relaunch_intent
+                relaunch_intent.record_destination(self, resume, target=target)
+                return self._proved_line('restart', (
+                    self._relaunch_down() + "\n" + self._up(resume=resume, observation=observation, target=target)
                     + (" · fresh: a hand starts fresh on every launch" if hand else
                        " · fresh: a record of a launch that screened a pull request is still in its home"
-                       if screened else ""))
+                       if screened else "")))
+
+    @contextmanager
+    def _input_proved(self, verb: str) -> Iterator[None]:
+        """A hand restart or fresh start, under the caller's lifecycle claim: what waits in the program is proved as
+        the last step before its window is closed (_end_down, end_proof.require). A reading that does not prove nothing
+        waits raises end_proof.Held there, before anything of the program ends, and the program runs on."""
+        from . import end_proof
+        if not end_proof.wanted() or getattr(self, '_end_proof', None) is not None:
+            yield  # an automatic recovery's own route, or this act's own proof already stands
+            return
+        self._end_proof = dict(verb=verb, ended=False)
+        try:
+            yield
+        finally:
+            self._end_proof = None
+
+    def _proved_line(self, verb: str, proof: str) -> str:
+        """The act's proof line, with what no reading could keep, once its own proof ended the old program."""
+        proving = getattr(self, '_end_proof', None)
+        if proving is None or not proving['ended']:
+            return proof
+        from . import end_proof
+        added = end_proof.note(self, verb, proving.get('blind'))
+        return proof + ("\n" + added if added else "")
 
     @resting_failover.reading_pass()
     @_transitional
     def fresh(self, *, explicit: bool = False, recheck=None) -> str:
-        """Relaunch without resume: a new conversation that begins with the brief and the open messages."""
+        """Relaunch without resume: a new conversation that begins with the brief and the open messages.
+
+        What waits in the program is proved as for restart (end_proof)."""
         with self._lifecycle(resting_clear=True):
             if recheck is not None and not recheck():
                 raise ShipError(f'{self.name}: the order or idle launch changed before its fresh start')
-            if explicit and self.withdrawn_pool is not None:
-                pool, _ = self.launch_choice()
-                if pool in _fallback_keys(self) and (waits := self._key_admission(pool, running=False)):
-                    raise ShipError(f'{self.name}: not started fresh on its key {pool}: {waits}')  # read again last
-                proof = self._fresh_on_pool(pool)
-            else:
-                proof = self._fresh()
+            with self._input_proved('fresh'):
+                if explicit and self.withdrawn_pool is not None:
+                    pool, _ = self.launch_choice()
+                    if pool in _fallback_keys(self) and (waits := self._key_admission(pool, running=False)):
+                        raise ShipError(f'{self.name}: not started fresh on its key {pool}: {waits}')  # read again last
+                    proof = self._fresh_on_pool(pool)
+                else:
+                    proof = self._fresh()
+                proof = self._proved_line('fresh', proof)
         if self.session.human and resume_target.NEW_CONVERSATION not in proof:
             proof = f'{self.name} {resume_target.NEW_CONVERSATION} on the explicit fresh request.\n{proof}'
         return proof

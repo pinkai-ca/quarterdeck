@@ -255,6 +255,7 @@ def walled_now(monkeypatch, *walled):
 
 
 @pytest.mark.parametrize('how', ['restart', 'fresh'])
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_a_relaunch_off_a_walled_pool_takes_the_first_declared_choice_with_room(migrated, monkeypatch, how):
     r = migrated
     walled_now(monkeypatch, 'first')
@@ -265,6 +266,7 @@ def test_a_relaunch_off_a_walled_pool_takes_the_first_declared_choice_with_room(
     assert after.pool.name == 'second' and after.launched().pool == 'second'
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_a_relaunch_on_a_pool_with_room_stays_where_it_is(migrated, monkeypatch):
     r = migrated
     walled_now(monkeypatch)  # nothing walled
@@ -273,6 +275,7 @@ def test_a_relaunch_on_a_pool_with_room_stays_where_it_is(migrated, monkeypatch)
     assert Seat(r.ship, r.ship.seat('worker'), r.tmux).launched().pool == 'first'
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_a_relaunch_with_every_choice_walled_stays_where_it_is(migrated, monkeypatch):
     r = migrated
     walled_now(monkeypatch, 'first', 'second')

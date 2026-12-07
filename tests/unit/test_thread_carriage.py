@@ -144,6 +144,7 @@ def test_unproved_resume_refuses_and_explicit_fresh_retains_amendment_index(runn
     assert answer.body in whole(r.svc.store, root, r.seat)
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_actual_fresh_carriage_retires_old_hold_without_confirming_old_submission(running):
     r = running
     root, question, answer = amendment(r.svc.store, r.seat)

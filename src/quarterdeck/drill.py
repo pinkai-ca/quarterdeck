@@ -21,7 +21,7 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 
 from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, pool_fence, post, seat as seatmod, seat_files, scratch_teardown, service, ship as shipmod, standing, watch
-from . import disposable_lease, drill_settlement, service_wait, shutdown
+from . import disposable_lease, drill_settlement, end_proof, service_wait, shutdown
 from .follow_geometry import mark_disposable
 from .post import Attempts, Store
 from .pending import DRILL_CAPTURE_MARKER, WAIT_SECONDS, current_identity, journals
@@ -488,7 +488,8 @@ class Drill:
             try:
                 # Seat.fresh's Busy is its entry claim refusing before the transition body.
                 # Recheck every condition on the next pass; no started fresh is retried.
-                proof = seat.fresh()
+                with end_proof.automatic():  # the drill's own automatic fresh, under its own delivery checks
+                    proof = seat.fresh()
             except lifecycle.Busy:
                 reason = "the delivery/lifecycle claim is still held"
                 return None

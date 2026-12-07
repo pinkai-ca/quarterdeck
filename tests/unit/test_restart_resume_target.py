@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from quarterdeck import alarms, cli, fresh_handoff, post, provenance, quota, relaunch_intent, ship_locks, shutdown, watch
-from quarterdeck.harness import get, record_file, resume_target, scratch
+from quarterdeck.harness import get, queue_witness, record_file, resume_target, scratch
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.limits import Usage, Window
 from quarterdeck.harness.synthetic_record import CodexShape
@@ -198,6 +198,7 @@ def test_unproved_restart_keeps_the_old_process_until_the_correct_next_step(runn
 
 @pytest.mark.parametrize('running', [False, True], indirect=True, ids=['crew', 'human'])
 @pytest.mark.parametrize('program', ['codex', 'claude'])
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_oversized_owned_record_supplies_resume_to_the_native_launch(running, monkeypatch, program, capsys):
     r = running
     seat = r.seat
@@ -256,6 +257,7 @@ def on_the_open_program(r):
     usage(r.svc, 'second', 1.0)
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_walled_restart_resumes_an_oversized_bound_claude_record(running, monkeypatch):
     r = running
     seat = r.seat
@@ -397,8 +399,18 @@ def test_human_refusal_requires_explicit_fresh_and_carries_open_handoff(running,
     assert 'start a new conversation carrying its handoff' in capsys.readouterr().err
     assert seat.launched() == before and seat.is_up is up and not r.launches
     assert fresh_handoff.active(seat.ship.runtime, seat.name) is None
+    if up:
+        # The input proof (end_proof) reads this live program as Codex 0.166.0 on its proved executable, at rest; its
+        # other forms are tested in test_restart_input_proof.py. A person's live seat whose record is gone rests on two
+        # agreeing screens at rest, and its line says what the record could not show.
+        monkeypatch.setattr(queue_witness, 'unread', lambda *a: None)
+        monkeypatch.setattr(queue_witness, 'preview', lambda *a: None)
+        monkeypatch.setattr(queue_witness, 'executables', lambda launched: ((4242, (1, 2, 3, 4, 5)),))
     assert qd(seat, 'fresh') == 0
-    assert 'started a new conversation' in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert 'started a new conversation' in out
+    if up:
+        assert 'its record could not be read (it has none), so only its screen showed nothing waiting' in out
     assert handoff.body in r.launches[-1][-1] and seat.launched().resume is None
 
 
@@ -478,6 +490,7 @@ def test_forecast_cannot_reopen_inactive_launch_but_actual_restart_can(running, 
     assert 'started a new conversation' in r.svc.store.for_seat('operator')[0].body
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_later_launch_supersedes_a_staged_handoff(running):
     r = running
     s = r.seat
@@ -853,6 +866,7 @@ def plain_claude(r, model):
 
 
 @pytest.mark.parametrize(('group', 'model'), [(None, None), ('sonnet', 'claude-sonnet-4-6')])
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_plain_list_relaunch_moves_from_proved_wall_with_oversized_identity(running, monkeypatch, group, model):
     r = running
     s, owned = plain_claude(r, model)

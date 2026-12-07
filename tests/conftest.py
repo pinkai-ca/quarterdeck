@@ -611,6 +611,24 @@ def key_file(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def program_at_rest(monkeypatch):
+    """Opt in when a hand restart or fresh start of a stand-in program is in a test whose subject is not what waits in
+    that program: the input proof (end_proof) reads one constant reading with nothing waiting, as a stand-in screen
+    and record that model none of it cannot. Every reading is recorded, (seat, verb), so a test can show its route
+    reached the proof. The proof itself is tested in test_restart_input_proof.py."""
+    from quarterdeck import end_proof
+
+    readings = []
+
+    def read(seat, verb):
+        readings.append((seat.name, verb))
+        return end_proof.Reading(('stand-in program at rest',), False)
+
+    monkeypatch.setattr(end_proof, 'read', read)
+    return readings
+
+
+@pytest.fixture
 def synthetic_disk_room(monkeypatch):
     """Opt in when disk pressure is outside the test's subject."""
     from quarterdeck import watch

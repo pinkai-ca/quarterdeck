@@ -2936,7 +2936,9 @@ class Service:
 
     def _fresh_closed_order(self, seat, recheck=None):
         from . import relaunch_intent
-        with relaunch_intent.section(self, seat, 'after-order', resume=False, automatic=True):
+        from . import end_proof
+        # An automatic fresh start under its own rules (hand_door, the closed order): not the hand's input proof.
+        with relaunch_intent.section(self, seat, 'after-order', resume=False, automatic=True), end_proof.automatic():
             proof = seat.fresh(recheck=recheck) if recheck is not None else seat.fresh()  # law: context-is-cache
         self.log('fresh', seat=seat.name, proof=proof)
 

@@ -1,0 +1,543 @@
+"""A hand restart or fresh start reads what waits in the seat's program before it ends it (end_proof).
+
+Generated stand-ins only: a synthetic ship, synthetic records and a stand-in tmux whose pane is a dictionary entry.
+No live seat, program, account or tmux server is touched. Each test names the route it drives and the state the
+program is in; where input waits or cannot be ruled out, the act holds, the old window is never closed, and the
+launch and the record are as they were.
+"""
+
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import cli, credential, end_proof, post, provenance, quota, seat as seatmod, service
+from quarterdeck.harness import queue_witness, record_file
+from quarterdeck.harness.claude import ClaudeHarness
+from quarterdeck.harness.codex import CodexHarness
+from quarterdeck.harness.synthetic_record import ClaudeShape, CodexShape
+from quarterdeck.harness.types import Screen
+from quarterdeck.seat import Launched, Seat
+from quarterdeck.service import Service
+from quarterdeck.ship import load
+from quarterdeck.tmux import Pane
+
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+FIXTURES = Path(__file__).resolve().parents[1] / 'fixtures' / 'codex' / '0.166.0'
+RESTING = Screen('', '', working=False)
+SESSION = 'synthetic-restart-input-session'
+
+
+def ship_with(tmp_path, harness, provider, human=False):
+    (tmp_path / 'ship.toml').write_text(f'''[ship]
+name="synthetic"
+[pools.only]
+provider="{provider}"
+[sessions.crew]
+human={'true' if human else 'false'}
+[seats.worker]
+session="crew"
+harness="{harness}"
+model="synthetic-model"
+pool="only"
+''')
+    return load(tmp_path)
+
+
+def stand_in(tmp_path, monkeypatch, *, harness='claude', human=False, version='synthetic', rows=24):
+    """A seat whose program runs in a stand-in pane, its record's last turn closed and its screen at rest."""
+    provider = 'anthropic' if harness == 'claude' else 'openai'
+    ship = ship_with(tmp_path, harness, provider, human=human)
+    live = {'pane': Pane('%1', 'crew', 'worker', 101, 80, rows, False, False, None), 'killed': [],
+            'screens': [RESTING], 'text': '', 'alive': False}
+
+    def kill_window(ident, *, expected_pid=None):
+        live['killed'].append(ident)
+        live['pane'] = None
+
+    def capture(*args, **kwargs):
+        return live['text']
+
+    tmux = SimpleNamespace(pane=lambda ident: live['pane'] if live['pane'] and live['pane'].id == ident else None,
+                           kill_window=kill_window, capture=capture)
+    seat = Seat(ship, ship.seat('worker'), tmux)
+    seat.home.mkdir(parents=True)
+    seat.trusted.mkdir(parents=True, exist_ok=True)
+    shape = ClaudeShape if harness == 'claude' else CodexShape
+    source = shape(seat.home, tmp_path, SESSION, 'synthetic-model')
+    source.begin('old synthetic input', 'synthetic-model', 'high')
+    source.end('old synthetic reply')
+    Launched('%1', 101, (post.now() - timedelta(minutes=1)).isoformat(), 'only', SESSION,
+             [harness], version, harness, start='1',
+             provider_route=provenance.provider_route(seat.pool)).write(seat.trusted / 'launch.json')
+    (seat.trusted / 'record').write_text(str(source.path))
+    seat.record()
+    launches = []
+
+    def open_window(argv, env, path, attempt=None):
+        launches.append(argv)
+        live['pane'] = Pane(f'%{len(launches) + 1}', 'crew', 'worker', 101 + len(launches), 80, rows,
+                            False, False, None)
+        live['screens'] = [RESTING]
+        if harness == 'claude' and '--session-id' in argv:
+            record = ClaudeShape(seat.home, tmp_path, argv[argv.index('--session-id') + 1], 'synthetic-model')
+        elif harness == 'codex' and 'resume' not in argv:
+            record = CodexShape(seat.home, tmp_path, f'synthetic-new-{len(launches)}', 'synthetic-model')
+        else:
+            record = source
+        bound = record_file.bound_of(record.path, harness)
+        if not record.path.exists() or record.path.stat().st_size <= bound:
+            record.begin('new synthetic input', 'synthetic-model', 'high')
+            record.end('new synthetic reply')
+        return live['pane']
+
+    def screen(adapter_self, text):
+        if live['text']:
+            return real_screen[harness](adapter_self, text)
+        shown = live['screens'][0]
+        if len(live['screens']) > 1:
+            live['screens'].pop(0)
+        return shown
+
+    real_screen = {'claude': ClaudeHarness.screen, 'codex': CodexHarness.screen}
+    monkeypatch.setattr(credential, 'reseed', lambda *a, **k: [])
+    monkeypatch.setattr(seat, '_open_window', open_window)
+    monkeypatch.setattr(seat, '_survives', lambda *a: None)
+    monkeypatch.setattr(seatmod.shutil, 'which', lambda *a, **k: '/usr/bin/sh')
+    monkeypatch.setattr(seatmod, 'process_start', lambda pid: str(pid))
+    monkeypatch.setattr(seatmod, 'process_alive', lambda pid, start: live['alive'])
+    for adapter in (ClaudeHarness, CodexHarness):
+        monkeypatch.setattr(adapter, 'version', lambda self: version)
+        monkeypatch.setattr(adapter, 'screen', screen)
+        monkeypatch.setattr(adapter, 'usage', lambda *a: pytest.fail('test queried a real provider'))
+    monkeypatch.setattr(service, 'seats', lambda *a: [seat])
+    monkeypatch.setattr(service, 'alive', lambda *a: False)
+    monkeypatch.setattr(service.machine, 'processes', lambda: {})
+    monkeypatch.setattr(quota, 'refresh', lambda *a: None)
+    monkeypatch.setattr(quota, 'refresh_declared', lambda *a: None)
+    monkeypatch.setattr(cli, 'seat_of', lambda ship_, name: seat)
+    return SimpleNamespace(seat=seat, ship=ship, source=source, live=live, launches=launches)
+
+
+@pytest.fixture
+def claude_seat(tmp_path, monkeypatch):
+    return stand_in(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def person_seat(tmp_path, monkeypatch):
+    return stand_in(tmp_path, monkeypatch, human=True)
+
+
+def held_unchanged(r, act, *words, appended=False):
+    """The act holds with its words; the old window was never closed; its launch and record are as they were
+    (``appended``: the test itself added to the record during the act, and nothing before that was changed)."""
+    launch = (r.seat.trusted / 'launch.json').read_bytes()
+    record = r.source.path.read_bytes()
+    with pytest.raises(end_proof.Held) as held:
+        act()
+    text = str(held.value)
+    assert 'it stays running and this request changed nothing' in text
+    for word in words:
+        assert word in text
+    assert 'qd down' not in text and 'qd up' not in text
+    assert r.live['killed'] == [] and r.launches == []
+    assert (r.seat.trusted / 'launch.json').read_bytes() == launch
+    after = r.source.path.read_bytes()
+    assert after.startswith(record) and len(after) > len(record) if appended else after == record
+    return text
+
+
+def direct_restart(r):
+    return lambda: cli.relaunch(r.ship, 'worker', resume=True)
+
+
+def direct_fresh(r):
+    return lambda: cli.relaunch(r.ship, 'worker', resume=False)
+
+
+ROUTES = {'qd restart': direct_restart, 'qd fresh': direct_fresh}
+
+
+# -- nothing waits: the act goes ahead as before ------------------------------------------------------------------
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_a_program_with_nothing_waiting_is_ended_and_relaunched(claude_seat, route):
+    r = claude_seat
+    proof = ROUTES[route](r)()
+    assert r.live['killed'] == ['%1'] and len(r.launches) == 1
+    assert 'could not be kept' not in proof  # a crew seat: no person's typing to warn of
+
+
+def test_a_person_seat_with_nothing_waiting_restarts_and_says_what_no_reading_keeps(person_seat):
+    r = person_seat
+    proof = r.seat.restart()
+    assert r.live['killed'] == ['%1']
+    assert 'typing in the instant before its program ended, a draft included, could not be kept' in proof
+
+
+def test_a_dead_program_relaunches_as_before(claude_seat):
+    r = claude_seat
+    r.source.queued('typed into a program that has since died')
+    r.live['pane'] = replace(r.live['pane'], dead=True)
+    r.seat.restart()
+    assert len(r.launches) == 1
+
+
+def test_a_program_alive_without_its_window_holds(claude_seat):
+    r = claude_seat
+    r.live['pane'] = None
+    r.live['alive'] = True
+    held_unchanged(r, r.seat.restart, 'window cannot be read')
+
+
+# -- input waits or cannot be ruled out: every hand route holds ------------------------------------------------------
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_a_typed_input_queued_in_the_record_holds(claude_seat, route):
+    r = claude_seat
+    r.source.queued('typed by a person after the turn ended')
+    held_unchanged(r, ROUTES[route](r), 'Input is waiting in its program', 'qd watch worker')
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_input_shown_only_on_the_screen_holds(claude_seat, route):
+    r = claude_seat
+    r.live['screens'] = [Screen('', '', working=False, queued=1)]
+    held_unchanged(r, ROUTES[route](r), 'Its screen shows input waiting')
+
+
+@pytest.mark.parametrize('route', ROUTES)
+def test_a_draft_in_the_box_holds(claude_seat, route):
+    r = claude_seat
+    r.live['screens'] = [Screen('', 'half a sentence', working=False)]
+    text = held_unchanged(r, ROUTES[route](r), 'A draft is in its box')
+    assert 'clear' not in text  # the draft may be a person's own: never told to clear it
+
+
+@pytest.mark.parametrize('screen, words', [
+    (Screen('', None), 'Its box cannot be read'),
+    (Screen('', '', unknown='an unmeasured frame'), 'cannot be read from its screen'),
+])
+def test_a_screen_that_cannot_be_read_holds(claude_seat, screen, words):
+    r = claude_seat
+    r.live['screens'] = [screen]
+    held_unchanged(r, direct_restart(r), words)
+
+
+def test_an_unresolved_queue_holds_with_its_reason(claude_seat, monkeypatch):
+    r = claude_seat
+    reader = ClaudeHarness.state
+    monkeypatch.setattr(ClaudeHarness, 'state', lambda self, record: replace(
+        reader(record), queue_error='task notification queue unresolved'))
+    held_unchanged(r, r.seat.restart, 'cannot be settled (task notification queue unresolved)', 'may be waiting')
+
+
+def test_a_missing_record_holds(claude_seat, monkeypatch):
+    r = claude_seat
+    monkeypatch.setattr(Seat, 'record', lambda self: None)
+    # a restart first needs its conversation, and that existing hold answers before this proof; a fresh start does not.
+    # A crew seat with no record has no word that starts it fresh on its screen alone: it holds.
+    held_unchanged(r, r.seat.fresh, 'no joined record')
+
+
+def past_bound(r, monkeypatch):
+    """The record grows one byte past its reader's bound: it is never read again."""
+    bound = r.source.path.stat().st_size
+    monkeypatch.setattr(record_file, 'CLAUDE_STREAM_BOUND', bound)
+    with r.source.path.open('r+b') as stream:
+        stream.truncate(bound + 1)
+
+
+SCREEN_SHOWS = {
+    'a queue': (Screen('', '', working=False, queued=1), 'Its screen shows input waiting'),
+    'a draft': (Screen('', 'half a sentence', working=False), 'A draft is in its box'),
+    'a dialog': (Screen('', None), 'Its box cannot be read'),
+    'working': (Screen('', '', working=True), 'not at rest'),
+    'an unknown frame': (Screen('', '', unknown='an unmeasured frame'), 'cannot be read from its screen'),
+}
+BLIND_LINE = 'so only its screen showed nothing waiting; input its program held without showing it could not be kept'
+
+
+@pytest.mark.parametrize('fixture', ['claude_seat', 'person_seat'])
+def test_a_fresh_start_past_its_readers_bound_rests_on_two_agreeing_screens_and_names_the_record(
+        fixture, request, monkeypatch):
+    """qd fresh is the word for a conversation that outgrew its reader, whose record never becomes readable: a fresh
+    start whose screen is read twice at rest, its box empty and nothing queued, goes ahead and says what the record
+    could not show. The ship's own fresh start of an oversized seat (fresh_handoff) is not this route and is unchanged."""
+    r = request.getfixturevalue(fixture)
+    past_bound(r, monkeypatch)
+    readings = []
+    real = end_proof.read
+    monkeypatch.setattr(end_proof, 'read', lambda seat, verb: readings.append(real(seat, verb)) or readings[-1])
+    proof = r.seat.fresh()
+    assert r.live['killed'] == ['%1'] and len(r.launches) == 1
+    assert f'worker: its record could not be read ({end_proof.PAST_BOUND}), {BLIND_LINE}' in proof
+    assert [reading.blind for reading in readings] == [end_proof.PAST_BOUND] * 2
+    assert all(reading.record is None and reading.state is None for reading in readings)
+
+
+@pytest.mark.parametrize('shows', SCREEN_SHOWS)
+def test_a_fresh_start_past_its_readers_bound_holds_what_its_screen_shows(claude_seat, monkeypatch, shows):
+    r = claude_seat
+    past_bound(r, monkeypatch)
+    screen, words = SCREEN_SHOWS[shows]
+    r.live['screens'] = [screen]
+    held_unchanged(r, r.seat.fresh, words)
+
+
+def test_a_fresh_start_past_its_readers_bound_holds_two_screens_that_differ(claude_seat, monkeypatch):
+    r = claude_seat
+    past_bound(r, monkeypatch)
+    r.live['screens'] = [RESTING, Screen('', 'x', working=False), RESTING]
+    held_unchanged(r, r.seat.fresh, 'changed while it was read')
+
+
+def test_a_restart_past_its_readers_bound_still_holds(claude_seat, monkeypatch):
+    """A restart keeps the conversation it cannot read: an oversized record holds it, whatever the screen shows."""
+    r = claude_seat
+    past_bound(r, monkeypatch)
+    held_unchanged(r, r.seat.restart, 'Its record cannot be read')
+
+
+@pytest.mark.parametrize('gone', ['unjoined', 'deleted'])
+def test_a_person_fresh_start_with_no_record_rests_on_two_agreeing_screens_and_names_it(
+        person_seat, monkeypatch, gone):
+    r = person_seat
+    if gone == 'unjoined':
+        monkeypatch.setattr(Seat, 'record', lambda self: None)
+    else:
+        r.source.path.unlink()
+    proof = r.seat.fresh()
+    assert r.live['killed'] == ['%1'] and len(r.launches) == 1
+    assert f'worker: its record could not be read ({end_proof.MISSING}), {BLIND_LINE}' in proof
+    assert 'typing in the instant before its program ended, a draft included, could not be kept' in proof
+
+
+@pytest.mark.parametrize('shows', SCREEN_SHOWS)
+def test_a_person_fresh_start_with_no_record_holds_what_its_screen_shows(person_seat, monkeypatch, shows):
+    r = person_seat
+    monkeypatch.setattr(Seat, 'record', lambda self: None)
+    screen, words = SCREEN_SHOWS[shows]
+    r.live['screens'] = [screen]
+    held_unchanged(r, r.seat.fresh, words)
+
+
+def test_a_person_restart_with_no_record_still_holds(person_seat, monkeypatch):
+    r = person_seat
+    monkeypatch.setattr(Seat, 'record', lambda self: None)
+    launch = (r.seat.trusted / 'launch.json').read_bytes()
+    with pytest.raises(seatmod.ShipError):
+        r.seat.restart()
+    assert r.live['killed'] == [] and r.launches == [] and (r.seat.trusted / 'launch.json').read_bytes() == launch
+
+
+def test_two_screen_captures_that_differ_hold(claude_seat):
+    r = claude_seat
+    r.live['screens'] = [RESTING, Screen('', 'x', working=False), RESTING]
+    held_unchanged(r, r.seat.restart, 'changed while it was read', 'Ask again when it has settled')
+
+
+def test_a_record_and_screen_that_disagree_hold(claude_seat):
+    r = claude_seat
+    r.live['screens'] = [Screen('', '', working=True)]
+    held_unchanged(r, r.seat.restart, 'disagree')
+
+
+def test_a_person_typed_input_survives_a_restart_and_a_fresh_start(person_seat):
+    r = person_seat
+    r.source.queued("the Admiral's own words, typed while the turn ended")
+    held_unchanged(r, r.seat.restart, 'Input is waiting')
+    held_unchanged(r, r.seat.fresh, 'Input is waiting', 'not started fresh')
+    assert "the Admiral's own words" in r.source.path.read_text()
+
+
+# -- the final proof: what changes while the act prepares, and between its two readings -------------------------------------------
+
+@pytest.mark.parametrize('verb', ['restart', 'fresh'])
+def test_input_queued_while_the_act_prepares_holds_at_the_last_step(claude_seat, monkeypatch, verb):
+    r = claude_seat
+    observe = Seat._observe_selection
+
+    def typed_meanwhile(self, *args, **kwargs):
+        r.source.queued('typed while the restart prepared its new launch')
+        return observe(self, *args, **kwargs)
+
+    monkeypatch.setattr(Seat, '_observe_selection', typed_meanwhile)
+    held_unchanged(r, getattr(r.seat, verb), 'Input is waiting in its program', appended=True)
+
+
+@pytest.mark.parametrize('verb', ['restart', 'fresh'])
+def test_a_turn_taken_between_the_two_readings_holds(claude_seat, monkeypatch, verb):
+    """Nothing waits at either reading, but the program took an input between them: they differ, so it holds."""
+    r = claude_seat
+    read = end_proof.read
+    calls = []
+
+    def answered_meanwhile(seat, verb_):
+        reading = read(seat, verb_)
+        if not calls:
+            r.source.begin('typed and taken between the readings', 'synthetic-model', 'high')
+            r.source.end('a reply between the readings')
+        calls.append(reading)
+        return reading
+
+    monkeypatch.setattr(end_proof, 'read', answered_meanwhile)
+    held_unchanged(r, getattr(r.seat, verb), 'changed while it was read', 'Ask again when it has settled',
+                   appended=True)
+    assert len(calls) == 2
+
+
+def test_a_draft_typed_just_before_the_end_holds(claude_seat, monkeypatch):
+    r = claude_seat
+    retire = Seat._retire_window
+    reached = []
+
+    def draft_then_retire(self, launched):
+        reached.append(True)
+        return retire(self, launched)
+
+    monkeypatch.setattr(Seat, '_retire_window', draft_then_retire)
+    link = seatmod.Seat._down
+
+    def draft_at_down(self, relaunch=False):
+        r.live['screens'] = [Screen('', 'typed at the last moment', working=False)]
+        return link(self, relaunch)
+
+    monkeypatch.setattr(Seat, '_down', draft_at_down)
+    held_unchanged(r, r.seat.restart, 'A draft is in its box')
+    assert reached == []  # the final proof runs before the window is retired
+
+
+def test_the_final_proof_runs_once_for_the_act_and_never_for_a_later_down(claude_seat):
+    r = claude_seat
+    r.seat.restart()
+    assert getattr(r.seat, '_end_proof', None) is None
+    r.live['screens'] = [Screen('', 'a draft in the new launch', working=False)]
+    assert 'down' in r.seat.down()  # qd down is not this change's route: unchanged
+
+
+# -- every hand route reaches the one final proof ----------------------------------------------------------------
+
+def test_the_pin_restart_branch_reaches_the_final_proof(claude_seat, monkeypatch):
+    r = claude_seat
+    monkeypatch.setattr(Seat, '_strict_restart', lambda self, program, digest: self._relaunch_down())
+    r.live['screens'] = [RESTING, RESTING, Screen('', '', working=False, queued=1)]
+    held_unchanged(r, lambda: r.seat.restart(strict=('claude', '0' * 64)), 'Its screen shows input waiting')
+
+
+def test_the_off_wall_move_inside_a_restart_reaches_the_final_proof(claude_seat, monkeypatch):
+    r = claude_seat
+    monkeypatch.setattr(Seat, '_relaunch_off_wall', lambda self, *, resume: self._relaunch_down())
+    r.live['screens'] = [RESTING, RESTING, Screen('', '', working=False, queued=1)]
+    held_unchanged(r, r.seat.restart, 'Its screen shows input waiting')
+
+
+def test_the_services_relaunch_holds_input_its_idle_reading_cannot_see(claude_seat, monkeypatch):
+    r = claude_seat
+    svc = Service(r.ship, r.seat.tmux)
+    try:
+        r.live['screens'] = [Screen('', '', working=False, queued=1)]
+        held_unchanged(r, lambda: svc.relaunch(r.seat, True), 'Its screen shows input waiting')
+        held_unchanged(r, lambda: svc.relaunch(r.seat, False), 'not started fresh')
+    finally:
+        svc.ledger.close()
+
+
+def test_automatic_recoveries_keep_their_own_rules(claude_seat):
+    """Refusal, the drill and the sign-in resume run under end_proof.automatic: Stage 1 leaves their routes as they are."""
+    r = claude_seat
+    r.live['screens'] = [Screen('', '', working=False, queued=1)]
+    with end_proof.automatic():
+        r.seat.fresh()
+    assert r.live['killed'] == ['%1']
+
+
+# -- programs whose queue the ship cannot read --------------------------------------------------------------------
+
+def test_a_program_that_does_not_show_its_queue_holds_and_says_the_risk_stays(claude_seat, monkeypatch):
+    r = claude_seat
+    launched = r.seat.launched()
+    monkeypatch.setattr(Seat, 'launched', lambda self: replace(launched, harness='antigravity'))
+    monkeypatch.setattr(type(r.seat.harness), 'name', 'antigravity')
+    text = held_unchanged(r, lambda: end_proof.require(r.seat, 'restart'), 'does not show whether input is waiting',
+                          'not closed for its program')
+    assert 'qd watch' not in text
+
+
+# -- Codex 0.166.0: its exact running executable, and its preview above the composer --------------------------------
+
+@pytest.fixture
+def codex_seat(tmp_path, monkeypatch):
+    r = stand_in(tmp_path, monkeypatch, harness='codex', version=queue_witness.CODEX_VERSION)
+    r.live['text'] = (FIXTURES / 'idle.txt').read_text()
+    monkeypatch.setattr(queue_witness, 'executables', lambda launched: ((4242, (1, 2, 3, 4, 5)),))
+    return r
+
+
+def test_codex_0_166_0_at_rest_on_its_proved_executable_restarts(codex_seat):
+    r = codex_seat
+    proof = r.seat.restart()
+    assert r.live['killed'] == ['%1']
+    assert 'input left in another Codex thread of the seat cannot be checked' in proof
+
+
+@pytest.mark.parametrize('fixture, words', [
+    ('model-picker.txt', 'Its box cannot be read'),
+    ('working.txt', 'may be waiting'),
+    ('paste-6-lines-shown.txt', 'A draft is in its box'),
+])
+def test_codex_screens_that_do_not_prove_nothing_waits_hold(codex_seat, fixture, words):
+    r = codex_seat
+    r.live['text'] = (FIXTURES / fixture).read_text()
+    held_unchanged(r, r.seat.restart, words)
+
+
+@pytest.mark.parametrize('header', queue_witness.CODEX_PREVIEW)
+def test_codex_preview_of_waiting_input_holds(codex_seat, header):
+    r = codex_seat
+    lines = (FIXTURES / 'idle.txt').read_text().rstrip('\n').split('\n')
+    at = len(lines) - 4  # the composer row: the preview is drawn just above it
+    r.live['text'] = '\n'.join(lines[:at - 3] + [f'• {header}', '  ↳ a synthetic queued line', ''] + lines[at:]) + '\n'
+    held_unchanged(r, r.seat.restart, 'Its screen shows input waiting')
+
+
+def test_codex_on_a_pane_shorter_than_measured_holds(tmp_path, monkeypatch):
+    r = stand_in(tmp_path, monkeypatch, harness='codex', version=queue_witness.CODEX_VERSION, rows=20)
+    r.live['text'] = (FIXTURES / 'idle.txt').read_text()
+    monkeypatch.setattr(queue_witness, 'executables', lambda launched: ((4242, (1, 2, 3, 4, 5)),))
+    held_unchanged(r, r.seat.restart, 'shorter than the 24 rows')
+
+
+def test_codex_whose_running_executable_is_not_proved_holds(codex_seat, monkeypatch):
+    r = codex_seat
+    monkeypatch.setattr(queue_witness, 'executables', lambda launched: None)
+    held_unchanged(r, r.seat.restart, 'not proved to be Codex 0.166.0')
+
+
+def test_codex_of_another_version_holds(tmp_path, monkeypatch):
+    r = stand_in(tmp_path, monkeypatch, harness='codex', version='0.172.0')
+    r.live['text'] = (FIXTURES / 'idle.txt').read_text()
+    held_unchanged(r, r.seat.restart, 'Codex 0.172.0', 'only Codex 0.166.0 has been read')
+
+
+def test_the_executable_proof_reads_the_bytes_the_process_runs(tmp_path, monkeypatch):
+    """A process whose executable is not the measured release's bytes is not proved; nor is one replaced since."""
+    from quarterdeck import jail_end
+    fake = tmp_path / 'codex'
+    fake.write_bytes(b'not the release')
+    monkeypatch.setattr(jail_end, 'snapshot', lambda launched: {7: '1'})
+    links = {'/proc/7/exe': str(fake)}
+    real_readlink, real_stat = queue_witness.os.readlink, queue_witness.os.stat
+    monkeypatch.setattr(queue_witness.os, 'readlink', lambda path: links.get(path) or real_readlink(path))
+    monkeypatch.setattr(queue_witness.os, 'stat', lambda path, *a, **k: real_stat(links.get(path, path), *a, **k))
+    monkeypatch.setattr(queue_witness, 'open', lambda path, mode: open(links.get(path, path), mode), raising=False)
+    assert queue_witness.executables(SimpleNamespace()) is None
+    links['/proc/7/exe'] = str(fake) + ' (deleted)'
+    assert queue_witness.executables(SimpleNamespace()) is None
+    links['/proc/7/exe'] = str(tmp_path / 'bwrap')
+    assert queue_witness.executables(SimpleNamespace()) is None  # no Codex process runs: nothing is proved

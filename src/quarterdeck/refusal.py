@@ -379,7 +379,9 @@ def _fresh(service: Service, seat: Seat, events: list[dict], event: dict) -> Non
 
     try:
         with relaunch_intent.section(service, seat, 'refusal', resume=False, automatic=True):
-            proof = seat.fresh()  # law: context-is-cache -- every open message but the refused one, in full
+            from . import end_proof  # an automatic recovery under its own rules: the hand's input proof is not its route
+            with end_proof.automatic():
+                proof = seat.fresh()  # law: context-is-cache -- every open message but the refused one, in full
     except (program_holds.Blocked, resting_failover.Held, relaunch_intent.Pending, TransitionBusy):
         raise  # the other lifecycle hold owns the outcome; a busy post ended nothing and the claim waits a pass
     except ShipError as error:

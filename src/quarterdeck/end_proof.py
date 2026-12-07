@@ -1,0 +1,251 @@
+"""What waits in a seat's program, read before a hand restart or fresh start ends it.
+
+A hand restart or fresh start (``qd restart``, ``qd fresh``, and the service's relaunch of a request or a pin) ends
+a running program and starts another. Input that waits in the old program, typed into its box, queued behind a turn
+or held by the program alone, ends with it. So the act reads the program's current input evidence as the last step
+before the old window is closed (Seat._end_down): after every other hold of the act has passed, with the lifecycle
+claim and the post admission both held, so that no delivery and no transition of the ship's own can type in between.
+
+Each reading is the launch's identity, its joined record and what the record says waits, and two captures of the
+screen that must agree; two whole readings are taken, one after the other. Nothing waits, and they agree, or the act
+holds: its window is never closed, the program runs on, and nothing of the seat is ended. Where each program keeps
+what waits in it, and how its running version is proved, is its adapter's knowledge (harness/queue_witness.py); a
+program whose queue the ship cannot read holds while it runs.
+
+What this cannot show: input a person or a program's own notice gives the program in the instant between the final
+proof and the window's close (no ship lock reaches a keyboard, Remote Control or the program itself), an item a
+screen-only program holds without drawing it, an item held the same way by a program whose fresh start rests on its
+screen because its record cannot be read (named in its proof line), and what queue_witness names for its program. A dead program, its
+window gone and its process ended, holds nothing to read: it relaunches as before.
+"""
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+
+from .harness import queue_witness as witnesses, record_file
+from .ship import ShipError
+
+HUMAN = 'person'
+CREW = 'crew'
+
+
+class Held(ShipError):
+    """A hand restart or fresh start that did not end the program: input may be waiting in it."""
+
+
+_AUTOMATIC: ContextVar[bool] = ContextVar('end_proof_automatic', default=False)
+
+
+@contextmanager
+def automatic():
+    """An automatic recovery that keeps its own rules (a refusal's fresh start, the drill's, a sign-in resume): the
+    hand's input proof is not its route, and Stage 1 leaves it as it was. Named at each such call, never inferred."""
+    token = _AUTOMATIC.set(True)
+    try:
+        yield
+    finally:
+        _AUTOMATIC.reset(token)
+
+
+def wanted() -> bool:
+    """Whether the act in hand is a hand restart or fresh start, whose input this module proves."""
+    return not _AUTOMATIC.get()
+
+
+@dataclass(frozen=True)
+class Reading:
+    """What one read of the seat showed: the proof takes two, one after the other, and compares them whole."""
+
+    launch: tuple
+    ended: bool
+    record: tuple | None = None
+    state: tuple | None = None
+    screen: str | None = None
+    executables: tuple = ()
+    blind: str | None = None  # why the record could not be read, where the screen alone proved a fresh start
+
+
+# A fresh start whose record cannot be read may rest on its screen alone. ``qd fresh`` is the word that starts a new
+# conversation in a seat whose record has outgrown its reader, a record that never becomes readable again; a person's
+# live seat whose record is gone is read the same way. Two agreeing screen readings must show the program at rest, its
+# box empty and nothing queued; anything the screen shows still holds, and the proof line names what the record could
+# not show. A restart keeps the conversation it cannot read, and a crew seat with no record has no such word: both hold.
+PAST_BOUND = 'past its read bound'
+MISSING = 'it has none'
+
+
+def _missing_allowed(seat, verb: str) -> bool:
+    return verb == 'fresh' and kind(seat) == HUMAN
+
+
+def kind(seat) -> str:
+    return HUMAN if getattr(getattr(seat, 'session', None), 'human', False) else CREW
+
+
+def _undone(verb: str) -> str:
+    return 'not restarted' if verb == 'restart' else 'not started fresh'
+
+
+def _act(verb: str) -> str:
+    return 'a restart' if verb == 'restart' else 'a fresh start'
+
+
+def words(seat, verb: str, why: str, *, look: bool = True, settle: bool = False) -> str:
+    """The words of a hold: the seat stays running and nothing else changed; why; the safe next step."""
+    text = f'{seat.name}: {_undone(verb)}; it stays running and this request changed nothing. {why}.'
+    if settle:
+        text += ' Ask again when it has settled.'
+    elif look:
+        text += f' It needs you to look: qd watch {seat.name} shows what can be read.'
+    return text
+
+
+def _held(seat, verb, why, **options):
+    raise Held(words(seat, verb, why, **options))
+
+
+def _launch_identity(launched) -> tuple:
+    if launched is None:
+        return ()
+    return (launched.pane, launched.pid, launched.start, launched.at, launched.harness, launched.version)
+
+
+def _stamp(state) -> tuple:
+    """The record's reading of what waits and of the turn, as values: compared whole between the two readings."""
+    turns = state.completed_turns or ()
+    last = turns[-1] if turns else None
+    return (state.turn_open, None if state.queued is None else tuple(state.queued), state.queue_error,
+            getattr(state, 'input_hold', None), getattr(state, 'error_hold', None),
+            state.last_input_at.isoformat() if state.last_input_at is not None else None,
+            len(turns), last.ended.isoformat() if last is not None and last.ended is not None else None,
+            state.conversation, None if state.pending_tools is None else tuple(state.pending_tools))
+
+
+def read(seat, verb: str) -> Reading:
+    """One reading of the program's input evidence, or Held naming why it is not proved that nothing waits."""
+    from . import idle
+    from .door import Door
+    from .seat import process_alive
+    from .tmux import TmuxError
+
+    launched = seat.launched()
+    identity = _launch_identity(launched)
+    try:
+        pane = seat.pane()
+    except (OSError, TmuxError):
+        _held(seat, verb, 'Its window cannot be read, so input may be waiting in its program')
+    if pane is None or pane.dead:
+        if launched is not None and launched.start and process_alive(launched.pid, launched.start):
+            _held(seat, verb, 'Its program still runs but its window cannot be read, so input may be waiting in it')
+        return Reading(identity, True)
+    if launched is None or (pane.id, pane.pid) != (launched.pane, launched.pid):
+        _held(seat, verb, 'Its window is not the one its launch recorded, so what waits in it cannot be read')
+    program = launched.harness or seat.harness.name
+    if program != seat.harness.name:
+        _held(seat, verb, f'It runs {program}, not the program its seat now names, so what waits cannot be read')
+    witness = witnesses.witness(program)
+    if witness is None:
+        _held(seat, verb, witnesses.unknown(program, _act(verb)), look=False)
+    if (why := witnesses.unread(program, launched.version, _act(verb))) is not None:
+        _held(seat, verb, why, look=False)
+    both = witness == witnesses.RECORD_AND_SCREEN
+
+    # The record first (law: record-first).
+    blind = None  # why the record could not be read, where a fresh start may rest on its screen alone
+    record = state = info = None
+    try:
+        record = seat.record()
+        state = seat.harness.state(record) if record is not None else None
+        info = record.stat() if record is not None else None
+    except record_file.PastBound:
+        if verb != 'fresh':
+            _held(seat, verb, 'Its record cannot be read, so input may be waiting in its program')
+        blind, record, state, info = PAST_BOUND, None, None, None
+    except FileNotFoundError:
+        if not _missing_allowed(seat, verb):
+            _held(seat, verb, 'Its record cannot be read, so input may be waiting in its program')
+        blind, record, state, info = MISSING, None, None, None
+    except OSError:
+        _held(seat, verb, 'Its record cannot be read, so input may be waiting in its program')
+    if blind is None and state is None and not (both and idle.never_started(seat)):
+        if not _missing_allowed(seat, verb):
+            _held(seat, verb, 'It has no joined record, so input may be waiting in its program')
+        blind = MISSING
+    if state is not None:
+        if state.queue_error:
+            _held(seat, verb, f'What waits in its program cannot be settled ({state.queue_error}), '
+                  'so input may be waiting')
+        if state.queued is None:
+            _held(seat, verb, 'What waits in its program cannot be read, so input may be waiting')
+        if state.queued:
+            _held(seat, verb, f'Input is waiting in its program; {_act(verb)} now would lose it')
+        if (held := getattr(state, 'input_hold', None)):
+            _held(seat, verb, f'An input of unknown standing is in its record ({held}), so input may be waiting')
+        question = state.turn_open is True and seat.harness.waiting_for_human(state)
+        if state.turn_open is not False and not question:
+            _held(seat, verb, 'Its turn is open or cannot be read, so input may be waiting', settle=True, look=False)
+        if not both and state.turn_open is not False:
+            _held(seat, verb, 'Its record does not show its turn ended, so input may be waiting')
+    else:
+        question = False
+
+    # The screen second: two captures, the same, showing nothing waiting.
+    door = Door(seat)
+    first = door.screen()
+    first_text = door.captured_text
+    second = door.screen()
+    if first is None or second is None:
+        _held(seat, verb, 'Its screen cannot be read, so input may be waiting in its program')
+    if first_text != door.captured_text or first != second:
+        _held(seat, verb, 'What waits in its program changed while it was read, so input may be waiting',
+              settle=True, look=False)
+    screen = second
+    if screen.queued:
+        _held(seat, verb, f'Its screen shows input waiting in its program; {_act(verb)} now would lose it')
+    if screen.box is not None and screen.box != '':
+        _held(seat, verb, 'A draft is in its box')
+    if screen.unknown:
+        _held(seat, verb, 'What waits in its program cannot be read from its screen, so input may be waiting')
+    if screen.box is None and not question:
+        _held(seat, verb, 'Its box cannot be read, so a draft or input may be waiting in it')
+    if state is not None and state.turn_open is False and screen.working is True:
+        _held(seat, verb, 'Its record and its screen disagree about whether it is working, so input may be '
+              'waiting', settle=True, look=False)
+    if (blind is not None or not both) and not idle.at_rest(screen):
+        _held(seat, verb, 'Its screen is not at rest, so input may be waiting in its program')
+    proved = ()
+    if witness == witnesses.PREVIEW:
+        if (why := witnesses.preview(seat, screen, pane)) is not None:
+            _held(seat, verb, f'{why}, so input may be waiting')
+        proved = witnesses.executables(launched)
+        if proved is None:
+            _held(seat, verb, witnesses.unproved(_act(verb)), look=False)
+    return Reading(identity, False,
+                   None if record is None else (str(record), *witnesses.identity(info)),
+                   None if state is None else _stamp(state),
+                   door.captured_text, proved, blind)
+
+
+def require(seat, verb: str) -> Reading:
+    """The proof, as the last step before the old window is closed, after every other hold of the act has passed:
+    two whole readings, one after the other, must each show nothing waiting and must agree. Returns the reading, whose
+    ``blind`` names a record the fresh start could not read."""
+    first = read(seat, verb)
+    if read(seat, verb) != first:
+        _held(seat, verb, 'What waits in its program changed while it was read, so input may be waiting',
+              settle=True, look=False)
+    return first
+
+
+def note(seat, verb: str, blind: str | None = None) -> str:
+    """What the proof line adds once the old program has ended: what no reading could keep."""
+    parts = []
+    if blind is not None:
+        parts.append(f'its record could not be read ({blind}), so only its screen showed nothing waiting; '
+                     'input its program held without showing it could not be kept')
+    if kind(seat) == HUMAN:
+        parts.append('typing in the instant before its program ended, a draft included, could not be kept')
+    if (added := witnesses.note(getattr(seat.harness, 'name', None))) is not None:
+        parts.append(added)
+    return f'{seat.name}: ' + '; '.join(parts) if parts else ''

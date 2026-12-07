@@ -103,6 +103,7 @@ def record_starts(w, monkeypatch, *, previous=None):
     monkeypatch.setattr(seatmod, 'process_start', lambda _pid: 'new-start')
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_restart_after_an_order_fresh_start_waits_for_its_own_record(world, monkeypatch, capsys):
     w = world(role='reviewer', fresh='after-order')
     seat = w.seat

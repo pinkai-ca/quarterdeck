@@ -107,6 +107,7 @@ def install_door(monkeypatch, action):
     monkeypatch.setattr('quarterdeck.service.Door', Door)
 
 
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_relaunch_waits_only_for_its_own_delivery(tmp_path, monkeypatch, no_credentials):
     first, other = SyntheticSeat(tmp_path, 'first'), SyntheticSeat(tmp_path, 'other')
     service = service_for(tmp_path, first, other)
@@ -240,6 +241,7 @@ def legacy_journal(service, seat, *, extra=None, missing=('pane', 'pid', 'launch
 
 @pytest.mark.parametrize('act', ['restart', 'fresh'])
 @pytest.mark.parametrize('missing', [('pane',), ('pid',), ('launch',), ('pane', 'pid', 'launch')])
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_service_retires_legacy_identity_without_resend_or_lifecycle_hold(tmp_path, no_credentials, act, missing):
     seat = SyntheticSeat(tmp_path, 'worker')
     service = service_for(tmp_path, seat)
@@ -294,6 +296,7 @@ def test_malformed_or_separately_owned_evidence_stays_held(tmp_path, extra):
 
 
 @pytest.mark.parametrize('when', ['before-retire', 'at-retire'])
+@pytest.mark.usefixtures('program_at_rest')  # its subject is not what waits in the program
 def test_fresh_links_and_settles_submission_from_the_exact_old_record(tmp_path, monkeypatch, no_credentials, when):
     seat = SyntheticSeat(tmp_path, 'worker')
     service = service_for(tmp_path, seat)
