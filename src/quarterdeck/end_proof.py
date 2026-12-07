@@ -260,8 +260,8 @@ def note(seat, verb: str, blind: str | None = None, handoff: str | None = None) 
 
 def on_handoff(handoff_id: str) -> str:
     """What a fresh start that went ahead on the seat's counting handoff says it did not check."""
-    return (f'it went ahead on its handoff {handoff_id}, so what waited in its program was not checked: input in its '
-            'window or queued in its program, and a draft in its box, could not be kept')
+    return (f'started fresh on its handoff {handoff_id} without checking what waited in its program; any input in its '
+            'window or queued in its program, and any draft in its box, was not kept')
 
 
 def counting_handoff(seat, verb: str, *, request=None):

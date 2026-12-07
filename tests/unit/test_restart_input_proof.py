@@ -600,8 +600,8 @@ WAITING_WHY = {'a draft': DRAFT['fresh'],
 
 
 def went_ahead(handoff):
-    return (f'worker: it went ahead on its handoff {handoff.id}, so what waited in its program was not checked: '
-            'input in its window or queued in its program, and a draft in its box, could not be kept')
+    return (f'worker: started fresh on its handoff {handoff.id} without checking what waited in its program; '
+            'any input in its window or queued in its program, and any draft in its box, was not kept')
 
 
 @pytest.fixture(params=['crew', 'person'])
