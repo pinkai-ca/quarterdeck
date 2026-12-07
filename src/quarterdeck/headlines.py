@@ -165,6 +165,7 @@ def sections(facts, *, detailed=False) -> Headline:
 
     forecasts = facts.pool_forecasts if detailed else facts.pool_forecast_headlines
     accounting = alert(facts.accounting)
+    release_waits = _named(facts.release_waits, 'updates wait for their test', singular='update waits for its test')
     lower = (
         _named(facts.credential_recoveries, 'credential recoveries', singular='credential recovery'),
         _named(facts.pane_obstructions, 'pane holds', singular='pane hold'),
@@ -179,7 +180,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.output_limits, 'at output limit'),
         _named((facts.startup_delivery,) if facts.startup_delivery else (), 'startup holds', singular='startup hold'),
         _named(facts.ledger_recovery, 'ledger recovery alerts', singular='ledger recovery alert'),
-        _named(facts.release_failures, 'release looks held', singular='release look held'),
+        _named(facts.release_failures, 'update checks held', singular='update check held'),
         _named((accounting,) if accounting else (), 'accounting alerts', singular='accounting alert'),
         _named((facts.retirement,) if facts.retirement else (), 'retirement alerts', singular='retirement alert'),
         _named(barriers, 'service stop barriers', singular='service stop barrier'),
@@ -206,7 +207,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named((facts.cutover,) if facts.cutover else (), 'server changes needed', singular='server change needed'),
         _named(facts.operational_notices, 'tool notices', singular='tool notice'),
         _named(facts.release_notices, 'release notices', singular='release notice'),
-        _named(facts.release_waits, 'release test waits', singular='release test wait'),
+        release_waits._replace(fallback=f'{release_waits.count} updates untested'),
         _named(getattr(facts, 'tended_relations', ()), 'tended ships unproved', singular='tended ship unproved'),
     )
     return Headline(_plain(lead), tuple(group for group in immediate if group.count or group.summary == '0 waiting'),
@@ -303,7 +304,10 @@ def render(headline: Headline, *, lead=None, notes=(), extra=(), compact=False, 
         shown_alerts.update(item for items in choices[:local_count] for item in items)
     for group in later_groups:
         preferred = (group.summary,) if compact else _preferred(group)
-        for items in (preferred, (group.summary,)):
+        alternatives = (preferred, (group.summary,))
+        if group.fallback:
+            alternatives += ((group.fallback,),)
+        for items in alternatives:
             if _fits(line(later=(*after, *items), more=hidden - group.count)):
                 after.extend(items)
                 hidden -= group.count
@@ -332,7 +336,7 @@ def cache_document(facts):
                 short = tuple(short for _, short in variants)
                 group = group._replace(details=items, short_details=short)
             elif not _fits(group.details):
-                group = group._replace(details=(group.fallback,) if group.fallback else (), fallback="")
+                group = group._replace(details=(group.fallback,) if group.fallback else ())
             bounded_groups.append(group)
         return tuple(bounded_groups)
     return Headline(headline.lead, bounded(headline.immediate), bounded(headline.lower))

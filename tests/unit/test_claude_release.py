@@ -176,7 +176,8 @@ sha256 = "{world.pin.sha256}"
 """
     monkeypatch.delenv('QD_TMUX_SOCKET', raising=False)
 
-    def check(*, hold=None, notice=None, tended=False, waiting=None, off=False, pin=None):
+    def check(*, hold=None, notice=None, tended=False, waiting=None, off=False, pin=None,
+              compact_wait='1 update waits for its test'):
         words = base.replace(world.pin.path.name, f'claude-{pin}') if pin else base
         if off:
             words = words.replace('release_sources = ["claude"]', 'release_sources = []')
@@ -187,18 +188,18 @@ sha256 = "{world.pin.sha256}"
             output = capsys.readouterr().out
             if hold:
                 if options and hold not in output:
-                    assert output.count('1 release look held') == 1
+                    assert output.count('1 update check held') == 1
                 else:
                     assert output.count(hold) == 1
             elif notice:
                 assert output.count(notice) == 1
             elif not waiting:
-                assert all(word not in output for word in ('release look', 'release discovery', 'release notice',
+                assert all(word not in output for word in ('release look', 'update check', 'release notice',
                                                            'publisher rollback'))
             if waiting and (not options or waiting in output):
                 assert output.count(waiting) == 1
             elif waiting:
-                assert output.count('1 release test wait') == 1
+                assert output.count(compact_wait) == 1
             assert cli.main(['--json', *argv, *options]) == 0
             data = json.loads(capsys.readouterr().out)
             facts = data if options else data['facts']
@@ -809,7 +810,7 @@ def _pin(world, version):
 
 
 def _waiting(version, timing, pin='9.8.6'):
-    return f'claude {version} is waiting for its test ({timing}); pin is {pin}'
+    return f'Claude Code {version} waits for its test ({timing}); {pin} in use'
 
 
 def test_wait_tracks_highest_and_first_date_across_rollback_intermediate_pin_and_failure(world, status_views):
@@ -817,18 +818,18 @@ def test_wait_tracks_highest_and_first_date_across_rollback_intermediate_pin_and
     assert not path.exists()
     _offer(world, '9.8.9')
     world.poll()
-    assert releases.waiting(world.ship) == _waiting('9.8.9', 'found by 12-02')
+    assert releases.waiting(world.ship) == _waiting('9.8.9', 'known since 12-02')
     world.advance()
     _offer(world, '9.8.10')
     world.poll()
-    assert releases.waiting(world.ship) == _waiting('9.8.10', 'found by 12-02')
+    assert releases.waiting(world.ship) == _waiting('9.8.10', 'known since 12-02')
     stamp = path.read_bytes()
     pin = _pin(world, '9.8.9')
     world.advance()
     world.net.set(LATEST, b'9.8.5')
     releases.poll(world.runtime, pin)
     assert world.state().pending is None
-    line = _waiting('9.8.10', 'found by 12-02', '9.8.9')
+    line = _waiting('9.8.10', 'known since 12-02', '9.8.9')
     rollback = 'claude publisher rollback: latest 9.8.5, active 9.8.9'
     assert releases.status(world.ship) == ([], [rollback])
     assert releases.waiting(world.ship) == line and path.read_bytes() == stamp
@@ -837,7 +838,7 @@ def test_wait_tracks_highest_and_first_date_across_rollback_intermediate_pin_and
     world.net.set(LATEST, status=503)
     releases.poll(world.runtime, pin)
     hold = 'claude release look held (publisher request failed) · next look from 12-06 09:00'
-    status_views(hold=hold, waiting=line, pin='9.8.9')
+    status_views(hold=hold, waiting=line, pin='9.8.9', compact_wait='1 updates untested')
     status_views(waiting=line, pin='9.8.9', off=True)
     assert path.read_bytes() == stamp
     assert releases.waiting(world.ship) == line
@@ -852,14 +853,14 @@ def test_wait_tracks_highest_and_first_date_across_rollback_intermediate_pin_and
     world.advance()
     _offer(world, '9.8.11')
     releases.poll(world.runtime, caught_up)
-    assert releases.waiting(world.ship) == _waiting('9.8.11', 'found by 12-07', '9.8.10')
+    assert releases.waiting(world.ship) == _waiting('9.8.11', 'known since 12-07', '9.8.10')
 
 
 def test_wait_date_uses_the_local_day_and_keeps_the_higher_verified_release(world, local_zone):
     _offer(world, '9.8.10')
     world.poll()
     local_zone('XST-10')
-    line = _waiting('9.8.10', 'found by 12-03')
+    line = _waiting('9.8.10', 'known since 12-03')
     assert releases.waiting(world.ship) == line
     assert world.state().used_date == '2026-12-02'
     world.advance()
@@ -873,7 +874,10 @@ def test_wait_reports_unknown_pin_and_suppresses_the_tended_ship(world, monkeypa
     world.poll()
     for pins in ({}, {'claude': replace(world.pin, path=world.programs / 'unnumbered')}):
         world.ship.program_pins = pins
-        assert releases.waiting(world.ship) == 'claude 9.8.7 found by 12-02; pin unknown'
+        assert releases.waiting(world.ship) == 'Claude Code 9.8.7 known since 12-02; version in use unknown'
+        with monkeypatch.context() as undated:
+            undated.setattr(releases, '_read_waiting', lambda folder: (VERSION, None))
+            assert releases.waiting(world.ship) == 'Claude Code 9.8.7 known (date unknown); version in use unknown'
     monkeypatch.setattr(releases, '_read_waiting', lambda folder: pytest.fail('tended ship read a waiting record'))
     world.ship.tended_by = 'synthetic-tender'
     assert releases.waiting(world.ship) is None
@@ -882,7 +886,7 @@ def test_wait_reports_unknown_pin_and_suppresses_the_tended_ship(world, monkeypa
 
 @pytest.mark.parametrize(('result', 'day', 'timing'), [
     ('unchanged', None, 'date unknown'),  # hourly state
-    ('unchanged', '2026-12-01', 'found by 12-01'),  # completed daily state
+    ('unchanged', '2026-12-01', 'known since 12-01'),  # completed daily state
     ('staged', '2026-11-30', 'date unknown'),  # this save cannot prove the date the day was claimed
     ('deferred', '2026-12-01', 'date unknown'),
     ('attempting', '2026-12-01', 'date unknown'),
@@ -938,7 +942,7 @@ def test_damaged_wait_date_stays_unknown_through_a_newer_release(world, fault, s
     world.net.set(LATEST, b'9.8.5')
     world.poll()
     status_views(notice='claude publisher rollback: latest 9.8.5, active 9.8.6',
-                 waiting='claude release test wait unknown (date unknown)')
+                 waiting='Claude Code: whether a newer release waits for its test is unknown')
     assert (path.lstat().st_ino, path.lstat().st_mode, path.read_bytes()) == fingerprint
 
 
@@ -978,7 +982,7 @@ def test_interruption_after_primary_save_does_not_change_discovery(world, monkey
     world.advance()
     _offer(world, '9.8.10')
     world.poll()
-    assert releases.waiting(world.ship) == _waiting('9.8.10', 'found by 12-03')
+    assert releases.waiting(world.ship) == _waiting('9.8.10', 'known since 12-03')
 
 
 def test_failed_look_and_unsaved_primary_never_write_waiting(world, monkeypatch):

@@ -27,6 +27,7 @@ from ..release_discovery import (ATTEMPT_SECONDS, DAY, METADATA_BYTES, PROGRAM_B
                                  next_window as _next_window, used_day as _used_day, window as _window)
 
 SOURCE = 'claude'
+DISPLAY_NAME = 'Claude Code'
 ORIGIN = 'https://downloads.claude.ai'
 RELEASES = f'{ORIGIN}/claude-code-releases'
 KEY_URL = f'{ORIGIN}/keys/claude-code.asc'
@@ -284,7 +285,7 @@ def waiting(ship):
         return None
     pending = _pending_version(state)
     version = max(filter(None, (pending, record[0] if record else None)), key=_version_parts, default=None)
-    uncertain = f'{SOURCE} release test wait unknown (date unknown)' if record == BAD_WAIT else None
+    uncertain = f'{DISPLAY_NAME}: whether a newer release waits for its test is unknown' if record == BAD_WAIT else None
     if version is None:
         return uncertain
     try:
@@ -302,10 +303,10 @@ def waiting(ship):
             at = file_time[0]  # proof by the saved completion, not by the date of reservation
     day = at.astimezone().strftime('%m-%d') if at else None
     if pin:
-        timing = f'found by {day}' if day else 'date unknown'
-        return f'{SOURCE} {version} is waiting for its test ({timing}); pin is {pin}'
-    found = f'found by {day}' if day else 'was found (date unknown)'
-    return f'{SOURCE} {version} {found}; pin unknown'
+        timing = f'known since {day}' if day else 'date unknown'
+        return f'{DISPLAY_NAME} {version} waits for its test ({timing}); {pin} in use'
+    known = f'known since {day}' if day else 'known (date unknown)'
+    return f'{DISPLAY_NAME} {version} {known}; version in use unknown'
 
 
 def _audit(folder: Path, **receipt) -> None:
