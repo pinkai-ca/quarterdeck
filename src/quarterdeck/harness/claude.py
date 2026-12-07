@@ -1928,9 +1928,15 @@ class _Reader(JsonLinesReader):
             reader, count, skipped = previous
             if snapshot.skipped[skipped:]:
                 reader.tools_known = False
-            reader.take_rows(row for _, row in rows[count:])
-        if snapshot.skipped:
-            reader.unreadable_row()  # a complete line was skipped, read whole or appended (json_record._carry)
+            fresh = snapshot.skipped[reader.skips_known:]
+            reader.skips_known = len(snapshot.skipped)
+            if rows[count:]:  # this reading's own rows, with their places: each skipped line is placed among them
+                reader.row_lines.update((id(row), number) for number, row in rows[count:])
+                reader.pending_skips.extend(item[0] for item in fresh)
+                reader.take_rows(row for _, row in rows[count:])
+            elif fresh:  # skipped lines an append already brought (json_record._carry), its rows taken without places
+                reader.pending_skips.extend(None for _ in fresh)
+                reader.place_skips(batch=reader.batch)
         tail_clear = reader.refresh_tail(snapshot, rows)
         if _held(record, snapshot) and snapshot.ends_newline:
             snapshot.readers[cls] = reader, len(snapshot.rows), len(snapshot.skipped)
@@ -1972,7 +1978,10 @@ class _Reader(JsonLinesReader):
         self.since_empty = [0, 0]  # enqueues and departures since the record last proved the queue empty
         self.after_dequeue = None  # a textless dequeue that the very next row may show was a notice's
         self.unaccounted = None  # a row the hold could not account for while none was open; any later hold keeps it
-        self.unreadable = False  # a complete line of the record could not be read or taken
+        self.row_lines = {id(row): number for number, row in snapshot.rows}  # where each row stands in the record
+        self.pending_skips = []  # skipped lines not yet placed among the rows: their numbers, or None where unknown
+        self.skips_known = len(snapshot.skipped)
+        self.batch = 0  # each call of take_rows: a full read, an append, a follower's feed
         self.background = BackgroundBash(record)
         self.task_queue = TaskNoticeQueue(self.background)
         self.unproved_turns = frozenset()  # Monitor callback turns the latest state reading could not prove
@@ -2116,6 +2125,8 @@ class _Reader(JsonLinesReader):
         return (self.clock() - at).total_seconds() < NOTICE_GRACE_SECONDS
 
     def take(self, entry: dict) -> None:
+        if self.pending_skips and (line := self.row_lines.get(id(entry))) is not None:
+            self.place_skips(before=line)  # a skipped line before this row reaches the hold before the row does
         row, after_dequeue = entry, self.after_dequeue  # a textless dequeue counted before this row, if any
         if entry.get('type') == 'queue-operation' and not entry.get('isSidechain'):
             self.count_row(entry)  # before any reader, the ordinary queue or a private one, takes it
@@ -2339,7 +2350,7 @@ class _Reader(JsonLinesReader):
             self.since_empty[1] += 1
             if hold is not None and not (hold.exact_removal(entry, native_id=native_task_id,
                                                             version=self.queue_version, queued=self.queued)
-                                         or self.notice_delivered(entry, at)):
+                                         or self.notice_removed(entry, at)):
                 hold.stick('a remove of an unmeasured form')
             elif hold is not None:
                 hold.depart(at)
@@ -2350,14 +2361,27 @@ class _Reader(JsonLinesReader):
         else:
             self.unaccountable('a popAll naming no item' if operation == 'popAll' else 'an unknown queue operation')
 
-    def notice_delivered(self, entry: dict, at) -> bool:
-        """The task-notice queue's own measured remove (claude_background): a Bash notice delivered to the agent, its
-        text the notice it holds pending, of this session, timed after the notice was enqueued."""
-        pending = self.task_queue.pending
-        return (pending is not None and pending.notice.kind == 'bash' and entry.get('reason') == 'delivered_to_agent'
-                and set(entry) == {'type', 'operation', 'timestamp', 'sessionId', 'content', 'reason'}
-                and entry.get('sessionId') == self.hold.session and entry.get('content') == pending.text
-                and at is not None and pending.at is not None and at > pending.at)
+    def notice_removed(self, entry: dict, at) -> bool:
+        """A measured remove of the notice the task-notice queue took privately and holds pending (claude_background):
+        its text that notice's, of the hold's session, timed after the notice was enqueued, and in one of the two
+        forms that queue takes: a Bash notice delivered to the agent, or a notice other than a Monitor event absorbed
+        mid-turn in the form measured on 2.1.331, both ids native and distinct, once per pair. Any other remove of a
+        notice is none of these."""
+        pending, hold = self.task_queue.pending, self.hold
+        if (pending is None or entry.get('sessionId') != hold.session or entry.get('content') != pending.text
+                or at is None or pending.at is None or not at > pending.at):
+            return False
+        if entry.get('reason') == 'delivered_to_agent':
+            return (pending.notice.kind == 'bash'
+                    and set(entry) == {'type', 'operation', 'timestamp', 'sessionId', 'content', 'reason'})
+        command, delivery = entry.get('commandUuid'), entry.get('deliveryId')
+        measured = (entry.get('reason') == ABSORBED and pending.notice.kind != 'monitor'
+                    and self.queue_version == ABSORBED_VERSION and set(entry) == REMOVE_KEYS
+                    and native_task_id(command) and native_task_id(delivery) and command != delivery
+                    and (command, delivery) not in hold.removals)
+        if measured:
+            hold.removals.add((command, delivery))
+        return measured
 
     def unaccountable(self, why: str) -> None:
         """A row the counts cannot take: an open hold can no longer close, and one opened later cannot either."""
@@ -2394,24 +2418,45 @@ class _Reader(JsonLinesReader):
         self.settle_empty()
 
     def take_rows(self, rows):
+        """One batch of rows: a full read, an append, or a follower's feed. A skipped line is applied at its place
+        among the rows where their places are known; where they are not (an append carried by json_record._carry, a
+        follower's feed), it is applied after the batch, and voids any settlement made in that same batch."""
+        self.batch += 1
+        placed = True
         for entry in rows:
+            placed = placed and id(entry) in self.row_lines
             try:
                 self.take(entry)
             except (TypeError, ValueError, AttributeError, KeyError):
                 self.tools_known = False
                 self.unreadable_row()  # a row this reader could not take
+        self.place_skips(batch=None if placed else self.batch)
 
     def unknown_tools(self, *diagnostic) -> None:
-        """A complete line of the record skipped as unreadable (json_record, and the follower's appends)."""
+        """A complete line of the record skipped as unreadable (json_record, and the follower's appends): placed among
+        the rows by its number (take, take_rows)."""
         super().unknown_tools(*diagnostic)
-        self.unreadable_row()
+        self.pending_skips.append(diagnostic[0] if diagnostic and type(diagnostic[0]) is int else None)
+
+    def place_skips(self, *, before=None, batch=None) -> None:
+        """Apply the skipped lines placed before the row at line ``before`` (every one left, where None). ``batch``:
+        their places among that batch's rows are unknown, so a settlement made in that batch may have followed one, and
+        it is void. A settlement before a skipped line stands: the line could not have changed it."""
+        waiting = []
+        for line in self.pending_skips:
+            if before is not None and (line is None or line >= before):
+                waiting.append(line)
+                continue
+            if batch is not None:
+                for settled in self.closed_holds:
+                    if settled[2] == batch:
+                        settled[3] = True
+            self.unreadable_row()
+        self.pending_skips = waiting
 
     def unreadable_row(self) -> None:
         """A complete line of the record that could not be read, or a row not taken: it may have been an enqueue or a
-        departure, so an open hold can no longer close, and one opened later cannot either. Where it arrives with the
-        rows that settled a hold (an append read by a carried reader, json_record._carry, or the follower), its place
-        among them is not known, so no settlement in this record stands (held_unrecorded)."""
-        self.unreadable = True
+        departure, so an open hold can no longer close, and one opened later cannot either."""
         self.unaccountable('an unreadable row')
 
     def settle_empty(self) -> None:
@@ -2443,7 +2488,7 @@ class _Reader(JsonLinesReader):
         if hold is None or not completed or not hold.settles(turn, opened_departures=opened_departures,
                                                              session=entry.get('sessionId')):
             return
-        self.closed_holds.append((hold.opened_at, turn.ended))
+        self.closed_holds.append([hold.opened_at, turn.ended, self.batch, False])  # opened, closed, batch, void
         self.queued.clear()  # every item since the queue was last empty has departed
         self.queue_slots = [slot for slot in self.queue_slots if slot.phase not in ('queued', 'pending')]
         self.hold = None
@@ -2460,8 +2505,8 @@ class _Reader(JsonLinesReader):
         if held and joins is not None and self.hold.opened_at is not None and any(
                 stamp > self.hold.opened_at for stamp in joins):
             self.hold.stick('a launch joined while it waited')
-        for opened, closed in self.closed_holds:
-            if (self.unreadable or joins is None or opened is None or closed is None
+        for opened, closed, _, void in self.closed_holds:
+            if (void or joins is None or opened is None or closed is None
                     or any(opened < stamp <= closed for stamp in joins)):
                 held = True  # its settling cannot be checked against the launches, or a launch joined meanwhile
         if not held:
