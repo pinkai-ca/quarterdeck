@@ -91,6 +91,9 @@ def test_a_counting_handoff_starts_the_seat_fresh_once_with_that_handoff(ship, t
     case = Case(ship, tmux, monkeypatch, name)
     said = case.act()
     assert said.splitlines()[0] == handoff_refresh.started_line(name, case.order.id)
+    assert said.splitlines()[-1] == (f'{name}: it went ahead on its handoff {case.handoff.id}, so what waited in its '
+                                     'program was not checked: input in its window or queued in its program, and a '
+                                     'draft in its box, could not be kept')
     after = case.now()
     assert after.launched().pid != case.pid and 'refused' not in said
     [use] = case.uses()

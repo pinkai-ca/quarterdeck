@@ -2504,7 +2504,8 @@ class Seat:
         if (proving := getattr(self, '_end_proof', None)) is not None and not proving['ended']:
             from . import end_proof
             # the last step, after every other hold: nothing has ended yet
-            proving['blind'] = end_proof.require(self, proving['verb']).blind
+            if proving.get('handoff') is None:  # a counting handoff stands in for the proof (end_proof.counting_handoff)
+                proving['blind'] = end_proof.require(self, proving['verb']).blind
             proving['ended'] = True  # proved once, for this act's one old program; a later down is not its to prove
         self._retire_window(launched)
         if self.launched() != launched:
@@ -2777,13 +2778,24 @@ class Seat:
         finally:
             self._end_proof = None
 
+    def _on_counting_handoff(self) -> None:
+        """Where the seat's open handoff counts by the refresh rule's own check, this fresh start goes ahead on it
+        without the input proof, and its line says so (end_proof.counting_handoff). Checked under the act's lifecycle
+        claim before anything of the old launch ends, where the refresh act checks it; every other hold still runs."""
+        proving = getattr(self, '_end_proof', None)
+        if proving is None or proving['ended'] or proving['verb'] != 'fresh':
+            return
+        from . import end_proof
+        handoff = end_proof.counting_handoff(self, 'fresh', request=getattr(self, 'acting_request', None))
+        proving['handoff'] = None if handoff is None else handoff.id
+
     def _proved_line(self, verb: str, proof: str) -> str:
         """The act's proof line, with what no reading could keep, once its own proof ended the old program."""
         proving = getattr(self, '_end_proof', None)
         if proving is None or not proving['ended']:
             return proof
         from . import end_proof
-        added = end_proof.note(self, verb, proving.get('blind'))
+        added = end_proof.note(self, verb, proving.get('blind'), proving.get('handoff'))
         return proof + ("\n" + added if added else "")
 
     @resting_failover.reading_pass()
@@ -2796,6 +2808,7 @@ class Seat:
             if recheck is not None and not recheck():
                 raise ShipError(f'{self.name}: the order or idle launch changed before its fresh start')
             with self._input_proved('fresh'):
+                self._on_counting_handoff()
                 if explicit and self.withdrawn_pool is not None:
                     pool, _ = self.launch_choice()
                     if pool in _fallback_keys(self) and (waits := self._key_admission(pool, running=False)):

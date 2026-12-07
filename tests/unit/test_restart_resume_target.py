@@ -410,7 +410,8 @@ def test_human_refusal_requires_explicit_fresh_and_carries_open_handoff(running,
     out = capsys.readouterr().out
     assert 'started a new conversation' in out
     if up:
-        assert 'its record could not be read (it has none), so only its screen showed nothing waiting' in out
+        assert ('it had no conversation record, so only its screen could be checked, and it showed nothing '
+                'waiting; input its program held without showing it could not be kept') in out
     assert handoff.body in r.launches[-1][-1] and seat.launched().resume is None
 
 

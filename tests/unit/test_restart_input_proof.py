@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, credential, end_proof, post, provenance, quota, seat as seatmod, service
+from quarterdeck import cli, credential, end_proof, handoff_refresh, post, provenance, quota, seat as seatmod, service
 from quarterdeck.harness import queue_witness, record_file
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.codex import CodexHarness
@@ -31,8 +31,27 @@ FIXTURES = Path(__file__).resolve().parents[1] / 'fixtures' / 'codex' / '0.166.0
 RESTING = Screen('', '', working=False)
 SESSION = 'synthetic-restart-input-session'
 
+# The approved words, asserted exactly.
+HELD = 'worker: {undone}; it stays running and this request changed nothing. {why}.'
+LOOK = ' It needs you to look: qd watch worker shows what can be read.'
+SETTLE = ' Ask again when it has settled.'
+DRAFT = {'restart': 'A draft is in its box; a restart now would lose it',
+         'fresh': 'A draft is in its box; a fresh start now would lose it'}
+BUSY = 'It is busy with a turn, or the ship cannot tell whether it is, so input may be waiting'
+UNREAD = 'Its conversation record cannot be read, so input may be waiting in its program'
+INSTANT = 'worker: anything typed in the last instant before its program ended, a draft included, could not be kept'
+SCREEN_ONLY = ('so only its screen could be checked, and it showed nothing waiting; input its program held without '
+               'showing it could not be kept')
+TOO_LARGE = f'worker: its conversation had grown too large for the ship to read, {SCREEN_ONLY}'
+NO_RECORD = f'worker: it had no conversation record, {SCREEN_ONLY}'
+UNDONE = {'restart': 'not restarted', 'fresh': 'not started fresh'}
 
-def ship_with(tmp_path, harness, provider, human=False):
+
+def held_line(verb, why, tail=LOOK):
+    return HELD.format(undone=UNDONE[verb], why=why) + tail
+
+
+def ship_with(tmp_path, harness, provider, human=False, refresh=False):
     (tmp_path / 'ship.toml').write_text(f'''[ship]
 name="synthetic"
 [pools.only]
@@ -44,14 +63,15 @@ session="crew"
 harness="{harness}"
 model="synthetic-model"
 pool="only"
+{'refresh = true' if refresh else ''}
 ''')
     return load(tmp_path)
 
 
-def stand_in(tmp_path, monkeypatch, *, harness='claude', human=False, version='synthetic', rows=24):
+def stand_in(tmp_path, monkeypatch, *, harness='claude', human=False, version='synthetic', rows=24, refresh=False):
     """A seat whose program runs in a stand-in pane, its record's last turn closed and its screen at rest."""
     provider = 'anthropic' if harness == 'claude' else 'openai'
-    ship = ship_with(tmp_path, harness, provider, human=human)
+    ship = ship_with(tmp_path, harness, provider, human=human, refresh=refresh)
     live = {'pane': Pane('%1', 'crew', 'worker', 101, 80, rows, False, False, None), 'killed': [],
             'screens': [RESTING], 'text': '', 'alive': False}
 
@@ -177,7 +197,7 @@ def test_a_person_seat_with_nothing_waiting_restarts_and_says_what_no_reading_ke
     r = person_seat
     proof = r.seat.restart()
     assert r.live['killed'] == ['%1']
-    assert 'typing in the instant before its program ended, a draft included, could not be kept' in proof
+    assert INSTANT in proof.splitlines()
 
 
 def test_a_dead_program_relaunches_as_before(claude_seat):
@@ -215,7 +235,9 @@ def test_input_shown_only_on_the_screen_holds(claude_seat, route):
 def test_a_draft_in_the_box_holds(claude_seat, route):
     r = claude_seat
     r.live['screens'] = [Screen('', 'half a sentence', working=False)]
-    text = held_unchanged(r, ROUTES[route](r), 'A draft is in its box')
+    verb = 'restart' if route == 'qd restart' else 'fresh'
+    text = held_unchanged(r, ROUTES[route](r), DRAFT[verb])
+    assert text == held_line(verb, DRAFT[verb])
     assert 'clear' not in text  # the draft may be a person's own: never told to clear it
 
 
@@ -255,12 +277,11 @@ def past_bound(r, monkeypatch):
 
 SCREEN_SHOWS = {
     'a queue': (Screen('', '', working=False, queued=1), 'Its screen shows input waiting'),
-    'a draft': (Screen('', 'half a sentence', working=False), 'A draft is in its box'),
+    'a draft': (Screen('', 'half a sentence', working=False), DRAFT['fresh']),
     'a dialog': (Screen('', None), 'Its box cannot be read'),
     'working': (Screen('', '', working=True), 'not at rest'),
     'an unknown frame': (Screen('', '', unknown='an unmeasured frame'), 'cannot be read from its screen'),
 }
-BLIND_LINE = 'so only its screen showed nothing waiting; input its program held without showing it could not be kept'
 
 
 @pytest.mark.parametrize('fixture', ['claude_seat', 'person_seat'])
@@ -276,7 +297,7 @@ def test_a_fresh_start_past_its_readers_bound_rests_on_two_agreeing_screens_and_
     monkeypatch.setattr(end_proof, 'read', lambda seat, verb: readings.append(real(seat, verb)) or readings[-1])
     proof = r.seat.fresh()
     assert r.live['killed'] == ['%1'] and len(r.launches) == 1
-    assert f'worker: its record could not be read ({end_proof.PAST_BOUND}), {BLIND_LINE}' in proof
+    assert TOO_LARGE in proof.splitlines()
     assert [reading.blind for reading in readings] == [end_proof.PAST_BOUND] * 2
     assert all(reading.record is None and reading.state is None for reading in readings)
 
@@ -301,7 +322,7 @@ def test_a_restart_past_its_readers_bound_still_holds(claude_seat, monkeypatch):
     """A restart keeps the conversation it cannot read: an oversized record holds it, whatever the screen shows."""
     r = claude_seat
     past_bound(r, monkeypatch)
-    held_unchanged(r, r.seat.restart, 'Its record cannot be read')
+    assert held_unchanged(r, r.seat.restart, UNREAD) == held_line('restart', UNREAD)
 
 
 @pytest.mark.parametrize('gone', ['unjoined', 'deleted'])
@@ -314,8 +335,7 @@ def test_a_person_fresh_start_with_no_record_rests_on_two_agreeing_screens_and_n
         r.source.path.unlink()
     proof = r.seat.fresh()
     assert r.live['killed'] == ['%1'] and len(r.launches) == 1
-    assert f'worker: its record could not be read ({end_proof.MISSING}), {BLIND_LINE}' in proof
-    assert 'typing in the instant before its program ended, a draft included, could not be kept' in proof
+    assert NO_RECORD in proof.splitlines() and INSTANT in proof.splitlines()
 
 
 @pytest.mark.parametrize('shows', SCREEN_SHOWS)
@@ -409,7 +429,7 @@ def test_a_draft_typed_just_before_the_end_holds(claude_seat, monkeypatch):
         return link(self, relaunch)
 
     monkeypatch.setattr(Seat, '_down', draft_at_down)
-    held_unchanged(r, r.seat.restart, 'A draft is in its box')
+    held_unchanged(r, r.seat.restart, DRAFT['restart'])
     assert reached == []  # the final proof runs before the window is retired
 
 
@@ -541,3 +561,137 @@ def test_the_executable_proof_reads_the_bytes_the_process_runs(tmp_path, monkeyp
     assert queue_witness.executables(SimpleNamespace()) is None
     links['/proc/7/exe'] = str(tmp_path / 'bwrap')
     assert queue_witness.executables(SimpleNamespace()) is None  # no Codex process runs: nothing is proved
+
+
+# -- the approved words for an open turn ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('verb', ['restart', 'fresh'])
+def test_an_open_turn_holds_with_the_approved_words(claude_seat, verb):
+    r = claude_seat
+    r.source.begin('a turn still running', 'synthetic-model', 'high')
+    assert held_unchanged(r, getattr(r.seat, verb), BUSY) == held_line(verb, BUSY, SETTLE)
+
+
+# -- a fresh start on the seat's handoff that counts (the refresh rule's own check) ------------------------------------
+
+def handed_off(r, *, stale=False):
+    """The refresh request, and the seat's answer in one turn: its handoff to itself and its report to ship. ``stale``:
+    a later turn after them, which the refresh rule's own check calls stale."""
+    store = post.Store(r.ship.runtime)
+    person = r.seat.session.human
+    request = store.new('order', 'operator', 'worker', handoff_refresh.request_text(person),
+                        subject=handoff_refresh.SUBJECT)
+    r.source.begin(handoff_refresh.request_text(person), 'synthetic-model', 'high')
+    handoff = store.new('order', 'worker', 'worker', 'synthetic handoff: next steps', re=request.id)
+    statement = ('\n'.join(f'{kind}: none open' for kind in handoff_refresh.OFFICE) if person else
+                 'Protected work: none open\nHanded on: none')
+    store.new('report', 'worker', post.SHIP, f'Handoff: {handoff.id}\n{statement}', re=request.id)
+    r.source.end('handed off')
+    if stale:
+        r.source.begin('a later turn', 'synthetic-model', 'high')
+        r.source.end('a later reply')
+    return handoff
+
+
+WAITING = {'a draft': Screen('', 'half a sentence', working=False),
+           'a queue on its screen': Screen('', '', working=False, queued=1)}
+WAITING_WHY = {'a draft': DRAFT['fresh'],
+               'a queue on its screen': 'Its screen shows input waiting in its program; a fresh start now would lose it'}
+
+
+def went_ahead(handoff):
+    return (f'worker: it went ahead on its handoff {handoff.id}, so what waited in its program was not checked: '
+            'input in its window or queued in its program, and a draft in its box, could not be kept')
+
+
+@pytest.fixture(params=['crew', 'person'])
+def refresh_seat(request, tmp_path, monkeypatch):
+    return stand_in(tmp_path, monkeypatch, human=request.param == 'person', refresh=True)
+
+
+@pytest.mark.parametrize('route', ['qd fresh', 'Seat.fresh'])
+@pytest.mark.parametrize('waiting', WAITING)
+def test_a_counting_handoff_lets_a_fresh_start_go_ahead_over_waiting_input(refresh_seat, monkeypatch, route, waiting):
+    r = refresh_seat
+    handoff = handed_off(r)
+    r.live['screens'] = [WAITING[waiting]]
+    monkeypatch.setattr(end_proof, 'require', lambda *a: pytest.fail('the input proof ran on a counting handoff'))
+    proof = direct_fresh(r)() if route == 'qd fresh' else r.seat.fresh()
+    assert r.live['killed'] == ['%1'] and len(r.launches) == 1
+    lines = proof.splitlines()
+    assert went_ahead(handoff) in lines
+    assert (INSTANT in lines) is r.seat.session.human
+
+
+@pytest.mark.parametrize('waiting', WAITING)
+def test_a_stale_handoff_with_the_same_input_holds(refresh_seat, waiting):
+    r = refresh_seat
+    handed_off(r, stale=True)
+    r.live['screens'] = [WAITING[waiting]]
+    why = WAITING_WHY[waiting]
+    assert held_unchanged(r, r.seat.fresh, why) == held_line('fresh', why)
+
+
+def test_a_counting_handoff_does_not_lift_the_proof_from_a_restart(refresh_seat):
+    r = refresh_seat
+    handed_off(r)
+    r.live['screens'] = [WAITING['a draft']]
+    assert held_unchanged(r, r.seat.restart, DRAFT['restart']) == held_line('restart', DRAFT['restart'])
+
+
+def test_a_handoff_on_a_seat_without_refresh_does_not_count(person_seat):
+    """The refresh rule's own check: a seat whose declaration does not set refresh = true takes no refresh handoff."""
+    r = person_seat
+    handed_off(r)
+    r.live['screens'] = [WAITING['a draft']]
+    assert held_unchanged(r, r.seat.fresh, DRAFT['fresh']) == held_line('fresh', DRAFT['fresh'])
+
+
+def queued_request(r, name):
+    """A relaunch request of the seat as the service holds it while it runs: its file and its claim."""
+    folder = r.ship.runtime / 'requests'
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f'{name}.json'
+    for each in (path, path.with_suffix('.claimed')):
+        each.write_text('{"kind": "relaunch", "seat": "worker", "resume": false}')
+    return path
+
+
+@pytest.mark.parametrize('other', [False, True])
+def test_the_services_fresh_start_counts_the_handoff_without_its_own_request(refresh_seat, other):
+    """The service's relaunch runs with its own request still queued: that request is not another change of the seat.
+    Another request of the seat still is, and the proof then runs and holds."""
+    r = refresh_seat
+    handoff = handed_off(r)
+    r.live['screens'] = [WAITING['a draft']]
+    svc = Service(r.ship, r.seat.tmux)
+    try:
+        svc.request_path = queued_request(r, 'own-request')
+        if other:
+            queued_request(r, 'another-request')
+            assert held_unchanged(r, lambda: svc.relaunch(r.seat, False), DRAFT['fresh']) == held_line(
+                'fresh', DRAFT['fresh'])
+        else:
+            proof = svc.relaunch(r.seat, False)
+            assert r.live['killed'] == ['%1'] and went_ahead(handoff) in proof.splitlines()
+    finally:
+        svc.ledger.close()
+
+
+def test_only_the_acts_own_relaunch_intent_is_excused(refresh_seat, monkeypatch):
+    from quarterdeck import relaunch_intent
+    r = refresh_seat
+    intent = dict(owner='synthetic-owner', at='2026-12-06T00:00:00+00:00', kind='relaunch')
+    monkeypatch.setattr(relaunch_intent, 'pending', lambda seat: True)
+    acting = SimpleNamespace(request=None)
+    token = relaunch_intent._active.set((r.seat, intent))
+    try:
+        monkeypatch.setattr(relaunch_intent, 'read', lambda *a: dict(intent))
+        assert not handoff_refresh.lifecycle_hold(r.seat, acting=acting)
+        assert handoff_refresh.lifecycle_hold(r.seat) == 'a relaunch of it is pending'
+        monkeypatch.setattr(relaunch_intent, 'read', lambda *a: dict(intent, at='2026-12-06T00:00:01+00:00'))
+        assert handoff_refresh.lifecycle_hold(r.seat, acting=acting) == 'a relaunch of it is pending'
+    finally:
+        relaunch_intent._active.reset(token)
+    monkeypatch.setattr(relaunch_intent, 'read', lambda *a: dict(intent))
+    assert handoff_refresh.lifecycle_hold(r.seat, acting=acting) == 'a relaunch of it is pending'

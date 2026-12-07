@@ -17,6 +17,9 @@ proof and the window's close (no ship lock reaches a keyboard, Remote Control or
 screen-only program holds without drawing it, an item held the same way by a program whose fresh start rests on its
 screen because its record cannot be read (named in its proof line), and what queue_witness names for its program. A dead program, its
 window gone and its process ended, holds nothing to read: it relaunches as before.
+
+A hand fresh start of a seat whose open handoff counts by the refresh rule's own check (handoff_refresh.check) goes
+ahead on that handoff without this proof, as ``qd refresh`` does, and its line names what was not checked.
 """
 
 from contextlib import contextmanager
@@ -71,8 +74,9 @@ class Reading:
 # live seat whose record is gone is read the same way. Two agreeing screen readings must show the program at rest, its
 # box empty and nothing queued; anything the screen shows still holds, and the proof line names what the record could
 # not show. A restart keeps the conversation it cannot read, and a crew seat with no record has no such word: both hold.
-PAST_BOUND = 'past its read bound'
-MISSING = 'it has none'
+PAST_BOUND = 'its conversation had grown too large for the ship to read'
+MISSING = 'it had no conversation record'
+UNREAD_RECORD = 'Its conversation record cannot be read, so input may be waiting in its program'
 
 
 def _missing_allowed(seat, verb: str) -> bool:
@@ -160,14 +164,14 @@ def read(seat, verb: str) -> Reading:
         info = record.stat() if record is not None else None
     except record_file.PastBound:
         if verb != 'fresh':
-            _held(seat, verb, 'Its record cannot be read, so input may be waiting in its program')
+            _held(seat, verb, UNREAD_RECORD)
         blind, record, state, info = PAST_BOUND, None, None, None
     except FileNotFoundError:
         if not _missing_allowed(seat, verb):
-            _held(seat, verb, 'Its record cannot be read, so input may be waiting in its program')
+            _held(seat, verb, UNREAD_RECORD)
         blind, record, state, info = MISSING, None, None, None
     except OSError:
-        _held(seat, verb, 'Its record cannot be read, so input may be waiting in its program')
+        _held(seat, verb, UNREAD_RECORD)
     if blind is None and state is None and not (both and idle.never_started(seat)):
         if not _missing_allowed(seat, verb):
             _held(seat, verb, 'It has no joined record, so input may be waiting in its program')
@@ -184,7 +188,8 @@ def read(seat, verb: str) -> Reading:
             _held(seat, verb, f'An input of unknown standing is in its record ({held}), so input may be waiting')
         question = state.turn_open is True and seat.harness.waiting_for_human(state)
         if state.turn_open is not False and not question:
-            _held(seat, verb, 'Its turn is open or cannot be read, so input may be waiting', settle=True, look=False)
+            _held(seat, verb, 'It is busy with a turn, or the ship cannot tell whether it is, so input may be waiting',
+                  settle=True, look=False)
         if not both and state.turn_open is not False:
             _held(seat, verb, 'Its record does not show its turn ended, so input may be waiting')
     else:
@@ -204,7 +209,7 @@ def read(seat, verb: str) -> Reading:
     if screen.queued:
         _held(seat, verb, f'Its screen shows input waiting in its program; {_act(verb)} now would lose it')
     if screen.box is not None and screen.box != '':
-        _held(seat, verb, 'A draft is in its box')
+        _held(seat, verb, f'A draft is in its box; {_act(verb)} now would lose it')
     if screen.unknown:
         _held(seat, verb, 'What waits in its program cannot be read from its screen, so input may be waiting')
     if screen.box is None and not question:
@@ -238,14 +243,44 @@ def require(seat, verb: str) -> Reading:
     return first
 
 
-def note(seat, verb: str, blind: str | None = None) -> str:
-    """What the proof line adds once the old program has ended: what no reading could keep."""
+def note(seat, verb: str, blind: str | None = None, handoff: str | None = None) -> str:
+    """What the proof line adds once the old program has ended: what no reading could keep, one line each."""
     parts = []
+    if handoff is not None:
+        parts.append(on_handoff(handoff))
     if blind is not None:
-        parts.append(f'its record could not be read ({blind}), so only its screen showed nothing waiting; '
+        parts.append(f'{blind}, so only its screen could be checked, and it showed nothing waiting; '
                      'input its program held without showing it could not be kept')
     if kind(seat) == HUMAN:
-        parts.append('typing in the instant before its program ended, a draft included, could not be kept')
+        parts.append('anything typed in the last instant before its program ended, a draft included, could not be kept')
     if (added := witnesses.note(getattr(seat.harness, 'name', None))) is not None:
         parts.append(added)
-    return f'{seat.name}: ' + '; '.join(parts) if parts else ''
+    return '\n'.join(f'{seat.name}: {part}' for part in parts)
+
+
+def on_handoff(handoff_id: str) -> str:
+    """What a fresh start that went ahead on the seat's counting handoff says it did not check."""
+    return (f'it went ahead on its handoff {handoff_id}, so what waited in its program was not checked: input in its '
+            'window or queued in its program, and a draft in its box, could not be kept')
+
+
+def counting_handoff(seat, verb: str, *, request=None):
+    """The seat's open handoff, where handoff_refresh's own check says it counts for a fresh start: asked for with the
+    refresh request, posted from the conversation that is to end, with no turn or input after it. Then, and only then,
+    a hand fresh start goes ahead on it without this module's proof, as the refresh rule does. None otherwise, a check
+    that cannot be made included: the proof then runs as before. ``request`` is the act's own queued request, which
+    with the act's own relaunch intent does not count against it."""
+    if verb != 'fresh':
+        return None
+    from types import SimpleNamespace
+    from . import handoff_refresh, post
+    try:
+        store = post.Store(seat.ship.runtime)
+        newest = seat.newest_handoff(store)
+        if newest is None or not newest.re:
+            return None
+        acting = SimpleNamespace(runtime=seat.ship.runtime)
+        handoff, why = handoff_refresh.check(acting, seat, newest.re, store, acting=SimpleNamespace(request=request))
+    except Exception:
+        return None
+    return handoff if why is None and handoff is not None and handoff.id == newest.id else None

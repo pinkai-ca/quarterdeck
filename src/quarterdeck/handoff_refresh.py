@@ -386,13 +386,17 @@ def _later_input(seat, launched, record, handoff_at, store, attempts) -> str | N
     return None
 
 
-def lifecycle_hold(seat) -> str | None:
+def lifecycle_hold(seat, *, acting=None) -> str | None:
+    """Why the seat is held, or None. ``acting`` is a hand fresh start checking its own seat's handoff (end_proof):
+    its own relaunch intent and its own request (``acting.request``) are not another change of it."""
     from . import compaction, fresh_handoff, recovery, refusal, relaunch_intent, write_bound
 
     runtime, name = seat.ship.runtime, seat.name
+    own = getattr(acting, 'request', None)
     return (recovery.held(seat) or (write_bound.path(runtime, name).exists() and 'its write bound')
-            or (relaunch_intent.pending(seat) and 'a relaunch of it is pending')
-            or (compaction.lifecycle_pending(runtime, name)
+            or (relaunch_intent.pending(seat) and not (acting is not None and relaunch_intent.own(seat))
+                and 'a relaunch of it is pending')
+            or (compaction.lifecycle_pending(runtime, name, excluding=own)
                 and 'a request that could change it is pending, or a request cannot be read')
             or compaction_hold(runtime, name)
             or (fresh_handoff.active(runtime, name) and 'a conversation handoff of it is staged')
@@ -400,10 +404,12 @@ def lifecycle_hold(seat) -> str | None:
                 and 'its provider refused this conversation'))
 
 
-def open_caller_request(runtime, name) -> str | None:
+def open_caller_request(runtime, name, *, excluding=None) -> str | None:
     from . import request_queue
 
     for path in sorted((runtime / 'requests').glob('*.json')):
+        if excluding is not None and path == excluding:
+            continue  # the act's own request
         try:
             if request_queue.load(path).get('caller') == name:
                 return 'a request it filed is still open'
@@ -412,9 +418,10 @@ def open_caller_request(runtime, name) -> str | None:
     return None
 
 
-def check(service, seat, order_id, store, *, own=None):
+def check(service, seat, order_id, store, *, own=None, acting=None):
     """(handoff, why) for this request: why is None only when every check passes. ``own`` is this act's own saved
-    use, which its last check does not count against itself."""
+    use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
+    whose own relaunch intent and request (lifecycle_hold) do not count against it."""
     from . import pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
@@ -509,10 +516,10 @@ def check(service, seat, order_id, store, *, own=None):
         return None, 'a delivery to it is in progress or not confirmed'
     if pending.active(seat):
         return None, 'a delivery to it is in progress'
-    if held := lifecycle_hold(seat):
+    if held := lifecycle_hold(seat, acting=acting):
         return None, f'it is held: {held}'
     resting_failover.require_clear(seat)
-    if why := open_caller_request(service.runtime, seat.name):
+    if why := open_caller_request(service.runtime, seat.name, excluding=getattr(acting, 'request', None)):
         return None, why
     if close is not NotImplemented:
         try:
@@ -846,7 +853,8 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
     if not own:
         with post.shared_limit(POST_LIMIT):  # best effort, and never longer than the act's own limit
             _tell(store, desk, f'{after} (request {order_id}, {words}) {first}')
-    return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip()
+    from .end_proof import on_handoff  # the hand fresh start's own words for going ahead on a counting handoff
+    return f'{started_line(name, order_id)}\n{proof or ""}'.rstrip() + f'\n{name}: {on_handoff(handoff.id)}'
 
 
 def _state(seat, store, handoff) -> str:

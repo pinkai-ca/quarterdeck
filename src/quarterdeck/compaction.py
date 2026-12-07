@@ -735,12 +735,15 @@ def refresh_hold(seat) -> str | None:
     return None
 
 
-def lifecycle_pending(runtime, name, kinds=None):
-    """Read only request routing metadata under the same lock as control publication."""
+def lifecycle_pending(runtime, name, kinds=None, *, excluding=None):
+    """Read only request routing metadata under the same lock as control publication. ``excluding`` is the queued
+    request of the act that asks, whose own file and claim are not another request."""
     from .servicectl import LIFECYCLE_REQUESTS
     kinds = LIFECYCLE_REQUESTS if kinds is None else kinds
     folder = runtime / 'requests'
     for request in [*folder.glob('*.json'), *folder.glob('*.claimed')]:
+        if excluding is not None and request.with_suffix('.json') == excluding.with_suffix('.json'):
+            continue
         try:
             data = json.loads(request.read_text())
         except FileNotFoundError:

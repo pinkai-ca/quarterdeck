@@ -344,6 +344,19 @@ def pending(seat) -> bool:
         return True
 
 
+def own(seat) -> bool:
+    """Whether the seat's pending intent is the one this very section wrote for it, read again from its file."""
+    active = _active.get()
+    if active is None or active[0] is not seat:
+        return False
+    try:
+        current = read(seat.ship.runtime, path(seat.ship.runtime, seat.name).name, {seat.name})
+    except (OSError, ShipError, TypeError, ValueError, KeyError):
+        return False
+    return (current.get('owner'), current.get('at'), current.get('kind')) == (
+        active[1].get('owner'), active[1].get('at'), active[1].get('kind'))
+
+
 def pending_resting(runtime, name: str) -> bool:
     target = path(runtime, name)
     try:

@@ -2509,6 +2509,7 @@ class Service:
                     return None  # deferred-request answers/lifetime are separate; the reason is shared
         from . import relaunch_intent
         seat.defer_opening = True
+        seat.acting_request = getattr(self, 'request_path', None)  # its own request, for a counting handoff's check
         with relaunch_intent.section(self, seat, 'relaunch', resume=resume):
             if resume:
                 proof = seat.restart(strict=strict) if strict is not None else seat.restart()
