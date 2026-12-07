@@ -207,7 +207,9 @@ def worker():
                 launch = SimpleNamespace(**item['launch']) if item['launch'] else None
                 seat = SimpleNamespace(name=item['name'], home=Path(item['home']), trusted=Path(item['trusted']),
                                        harness=get(item['harness']),
-                                       session=SimpleNamespace(human=item['human']), pane=lambda pane=pane: pane,
+                                       spec=SimpleNamespace(role=item.get('role')),
+                                       session=SimpleNamespace(human=item['human'], name=item.get('session')),
+                                       pane=lambda pane=pane: pane,
                                        launched=lambda launch=launch: launch, record=lambda current=current: current)
                 selected.append(seat)
                 sources[seat.name] = [record_owner.Owned(Path(path), name, get(name) if name else None, reason, transient)
@@ -230,7 +232,8 @@ def worker():
                     context(item.path, sorted(names))
                     observations, notices, human = service.account_records(source_records={seat.name: [item]}, source_screens={},
                                                                source_walls=walls, replay=False, process_table=table,
-                                                               source_reader_keys=reader_keys)
+                                                               source_reader_keys=reader_keys,
+                                                               program_reader=machine.executable_basename)
                     for event, data in notices:
                         send(('notice', event, data))
                     if (packet := held_packet(service, seat.name, item.path)) is not None:
@@ -378,7 +381,9 @@ class Driver:
                 # law: every-turn-accounted -- a pool not declared for the seat is never charged; its turns count unattributed
                 pool = launch.pool if launch is not None and launch_pool_refusal(seat, launch) is None else UNKNOWN
                 entry = dict(name=seat.name, home=str(seat.home), trusted=str(seat.trusted), harness=seat.harness.name,
-                             human=seat.session.human, record=str(record) if record else None,
+                             human=seat.session.human, session=getattr(seat.session, 'name', None),
+                             role=getattr(getattr(seat, 'spec', None), 'role', None),
+                             record=str(record) if record else None,
                              pane=dict(pid=pane.pid, dead=False) if pane else None,
                              launch=dict(at=launch.at, pool=pool, harness=record_owner.launch_reader(launch),
                                          price=getattr(launch, 'price', None), start=getattr(launch, 'start', None))

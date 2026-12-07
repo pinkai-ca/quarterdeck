@@ -78,6 +78,60 @@ def test_a_job_snapshot_cannot_measure_twice_or_split_coalesced_cpu(tmp_path, mo
     book.close()
 
 
+@pytest.mark.parametrize('name, role, session, human, permitted', [
+    ('synthetic-seat-q', 'worker', 'crew', False, True),
+    ('synthetic-seat-q', 'worker', 'personal', True, False),
+    ('synthetic-seat-q', 'worker', 'office', False, False),
+    ('synthetic-seat-q', 'desk', 'crew', False, False),
+    ('synthetic-seat-q', 'counsel', 'crew', False, False),
+    ('counsel', 'worker', 'crew', False, False),
+])
+def test_service_keeps_process_details_only_for_crew(tmp_path, monkeypatch, name, role, session, human, permitted):
+    from quarterdeck.harness.types import State
+    from quarterdeck.ship import Session
+
+    w = world(tmp_path, monkeypatch, human=human)
+    w.seat.name = name
+    w.seat.spec = SimpleNamespace(role=role)
+    w.seat.session = Session(session, session, human)
+    record, = w.paths
+    launch = _launch((AT - timedelta(minutes=1)).isoformat())
+    launch.start = '10'
+    w.seat.launched = lambda: launch
+    w.seat.pane = lambda: SimpleNamespace(pid=launch.pid, dead=False)
+    root = machine.Process(launch.pid, 0, 4, 100, 0, launch.start, 1)
+    child = machine.Process(2, root.pid, 1, 200, 0, '15', 1, AT.timestamp() + 1)
+    names_read = []
+    book = w.svc.ledger
+
+    def sample(observed, total, count):
+        turns = [turn(i) for i in range(count)]
+        w.sources[record] = State(turns=count, turn_open=False), turns
+        record.write_text(f'generated sample {observed}')
+        table = {process.pid: replace(process, observed=observed, cpu_seconds=process.cpu_seconds + total)
+                 for process in (root, child)}
+        def basename(process):
+            names_read.append(process.pid)
+            return 'python3' if process.pid == child.pid else 'fixture'
+        w.svc.account_records(process_table=table, program_reader=basename)
+
+    try:
+        sample(1, 0, 0)
+        sample(2, 1, 1)
+        sample(3, 2, 1)
+        sample(4, 5, 2)
+        assert book.db.execute('SELECT cpu_seconds FROM turns ORDER BY turn').fetchall() == [(2.0,), (6.0,)]
+        rows = book.db.execute('SELECT program_cpu, earlier_child FROM turn_cpu_attribution ORDER BY turn').fetchall()
+        if permitted:
+            assert [pid for pid in names_read if pid == child.pid] == [child.pid] * 4
+            assert [(json.loads(programs), earlier) for programs, earlier in rows] == [
+                ({'fixture': 1.0, 'python3': 1.0}, 0), ({'fixture': 3.0, 'python3': 3.0}, 1)]
+        else:
+            assert not names_read and not rows
+    finally:
+        book.close()
+
+
 def test_failed_pane_death_marker_keeps_accounting_and_retries(tmp_path, monkeypatch):
     w = world(tmp_path, monkeypatch)
     launch = _launch(AT.isoformat())

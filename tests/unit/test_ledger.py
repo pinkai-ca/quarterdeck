@@ -289,6 +289,67 @@ def test_cpu_needs_distinct_observations_of_the_same_process():
     assert meter.result() == Machine(None, 800, 2, 0, cpu_measured=False)
 
 
+def test_executable_basename_uses_generated_metadata_and_checks_process_identity(tmp_path):
+    from dataclasses import replace
+
+    process = machine.Process(100, 1, 4, 500, 11, '20', 1)
+    entry = tmp_path / str(process.pid)
+    entry.mkdir()
+    (entry / 'exe').symlink_to('/private/generated/tools/python3.11')
+    (entry / 'cmdline').write_text('python3\0synthetic-argument\0')
+    (entry / 'stat').write_text('100 (ignored name) ' + ' '.join(['0'] * 19 + ['20']))
+    assert machine.executable_basename(process, proc=tmp_path) == 'python3.11'
+    assert machine.executable_basename(replace(process, started='21'), proc=tmp_path) is None
+
+
+@pytest.mark.parametrize('previous_start, earlier', [('31', True), ('32', False)])
+def test_child_note_survives_only_for_the_same_measured_process(previous_start, earlier):
+    from dataclasses import replace
+    from datetime import timedelta
+    from tests.unit.test_ledger_pass_boundaries import AT
+
+    root = machine.Process(100, 1, 4, 500, 11, '20', 1, program='worker')
+    child = machine.Process(101, 100, 3, 300, 5, '31', 1, AT.timestamp() + 1, 'python3')
+    prior = machine.Meter(100, launch_start='20', process_details=True)
+    prior.sample({100: root, 101: replace(child, started=previous_start)})
+    meter = prior.next_turn(AT, AT + timedelta(seconds=5))
+    current = machine.Process(102, 100, 2, 100, 0, '42', 2, AT.timestamp() + 6, 'find')
+    table = {100: root, 101: child, 102: current}
+    meter.sample(table)
+    meter.sample({pid: replace(p, observed=3, cpu_seconds=p.cpu_seconds + 2) for pid, p in table.items()})
+    use = meter.result(turn_started=AT + timedelta(seconds=6))
+    assert use.cpu_seconds == 6
+    assert use.program_cpu == {'worker': 2, 'python3': 2, 'find': 2}
+    assert use.earlier_child is earlier
+
+
+def test_legacy_turn_writes_keep_only_matching_cpu_attribution(tmp_path):
+    from dataclasses import replace
+    from datetime import timedelta
+    import sqlite3
+
+    path = tmp_path / 'ledger.sqlite'
+    store = Store(tmp_path)
+    record = worked_record(tmp_path, store, ['first'])
+    turn, = claude.turns(record)
+    sample = Machine(3, cpu_measured=True, program_cpu={'python3': 2}, earlier_child=True)
+    with Ledger(path) as book:
+        with pytest.raises(RuntimeError, match='abandon sample'):
+            with book.record_pass() as staged:
+                staged.ingest('captain', 'fake', record, [turn], store, sample, commit=False)
+                assert staged.db.execute('SELECT COUNT(*) FROM turn_cpu_attribution').fetchone() == (1,)
+                raise RuntimeError('abandon sample')
+        assert book.db.execute('SELECT COUNT(*) FROM turn_cpu_attribution').fetchone() == (0,)
+        book.ingest('captain', 'fake', record, [turn], store, sample)
+        book.ingest('captain', 'fake', record, [replace(turn, ended=turn.started + timedelta(seconds=42))], store)
+    with sqlite3.connect(path) as old_writer:
+        old_writer.execute('INSERT OR REPLACE INTO turns SELECT * FROM turns')
+        assert old_writer.execute('SELECT program_cpu, earlier_child FROM turn_cpu_attribution').fetchall() == [
+            ('{"python3": 2}', 1)]
+        old_writer.execute("UPDATE turns SET started='a different turn'")
+        assert old_writer.execute('SELECT COUNT(*) FROM turn_cpu_attribution').fetchone() == (0,)
+
+
 def test_cpu_rollups_preserve_measured_zero_and_unknown_across_schema_upgrade(tmp_path):
     import sqlite3
     from quarterdeck.ledger_reading import collect, render

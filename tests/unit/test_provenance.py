@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from quarterdeck import provenance, service
 from quarterdeck.harness.base import State, Tokens, ToolCall, Turn, Usage, Window
 from quarterdeck.harness.synthetic_record import CodexShape
-from quarterdeck.ledger import Ledger, Machine, table
+from quarterdeck.ledger import Ledger, table
 from quarterdeck.post import Store
 from quarterdeck.seat import Launched, Seat
 from quarterdeck.service import Service
@@ -63,10 +63,16 @@ def test_account_same_record_failover_restart_and_delayed_metadata(tmp_path, mon
     from quarterdeck import seat as seatmod
     monkeypatch.setattr(seatmod, 'process_start', lambda pid: str(pid))
     monkeypatch.setattr(seatmod, 'process_alive', lambda pid, start: False)
-    monkeypatch.setattr(service.machine, 'processes', lambda: {})
+    root = service.machine.Process(1001, 1, 4, 2048, 0, '1', 1)
+    child = service.machine.Process(1003, root.pid, 1, 2048, 0, '2', 1)
+    first = {process.pid: process for process in (root, child)}
+    second = {root.pid: replace(root, cpu_seconds=6, write_bytes=800, observed=2),
+              child.pid: replace(child, cpu_seconds=2.5, observed=2)}
+    monkeypatch.setattr(service.machine, 'processes', lambda: second if getattr(active['pane'], 'pid', None) == root.pid else {})
+    monkeypatch.setattr(service.machine, 'executable_basename', lambda process: None)
     svc = Service(ship, tmux)
-    svc.meters['worker'] = SimpleNamespace(root=1001, sample=lambda table: None,
-                                           result=lambda: Machine(3.5, 4096, 2, 800))
+    meter = svc.meters['worker'] = service.machine.Meter(root.pid, launch_start=root.started, process_details=True)
+    meter.sample(first)
     svc.account()
     svc.ledger.record_usage('pool-a', Usage((Window('synthetic', 1.0, datetime.now(timezone.utc) + timedelta(hours=1)),), datetime.now(timezone.utc)))
     svc.failover()  # real Service.failover -> move_to -> Seat.restart/down/up, with only the program open mocked

@@ -19,7 +19,7 @@ import json
 import secrets
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -118,6 +118,14 @@ CREATE TABLE IF NOT EXISTS turn_cpu_samples (
     record TEXT NOT NULL, turn INTEGER NOT NULL, seat TEXT NOT NULL, started TEXT, cpu_seconds REAL NOT NULL,
     PRIMARY KEY (record, turn)
 );
+CREATE TABLE IF NOT EXISTS turn_cpu_attribution (
+    record TEXT NOT NULL, turn INTEGER NOT NULL, program_cpu TEXT NOT NULL, earlier_child INTEGER NOT NULL,
+    PRIMARY KEY (record, turn)
+);
+CREATE TRIGGER IF NOT EXISTS turn_cpu_attribution_after_delete AFTER DELETE ON turn_cpu_samples
+BEGIN
+    DELETE FROM turn_cpu_attribution WHERE record=OLD.record AND turn=OLD.turn;
+END;
 CREATE TRIGGER IF NOT EXISTS turn_cpu_after_delete AFTER DELETE ON turns
 BEGIN
     DELETE FROM turn_cpu_samples WHERE record=OLD.record AND turn=OLD.turn;
@@ -198,6 +206,8 @@ class Machine:
     max_processes: int = 0
     write_bytes: int = 0
     cpu_measured: bool | None = None  # None leaves historic zeroes ambiguous
+    program_cpu: dict[str, float] = field(default_factory=dict)
+    earlier_child: bool = False
 
 
 @dataclass(frozen=True)
@@ -636,7 +646,7 @@ class Ledger:
         if isinstance(machine, Machine):
             # The service meter covers the interval since the last ingest. It cannot split CPU among coalesced turns.
             if sum(turn.index not in known for turn in turns) > 1:
-                machine = replace(machine, cpu_seconds=None, cpu_measured=False)
+                machine = replace(machine, cpu_seconds=None, cpu_measured=False, program_cpu={}, earlier_child=False)
             machine = {turns[-1].index: machine} if turns else {}
         changed = 0
         for turn in turns:
@@ -686,6 +696,10 @@ class Ledger:
                 # Only new turn measurements write proof. A same-identity refresh keeps it, including on rollback.
                 self.db.execute("""INSERT INTO turn_cpu_samples (record, turn, seat, started, cpu_seconds)
                                    VALUES (:record, :turn, :seat, :started, :cpu_seconds)""", row)
+                if owner == seat and (used.program_cpu or used.earlier_child):
+                    self.db.execute("""INSERT INTO turn_cpu_attribution (record, turn, program_cpu, earlier_child)
+                                       VALUES (?, ?, ?, ?)""",
+                                    (str(record), turn.index, json.dumps(used.program_cpu), used.earlier_child))
             self.costs.put(record, turn.index, recorded, basis, unpriced, steps)
             self.db.execute("DELETE FROM tool_calls WHERE record = ? AND turn = ?", (str(record), turn.index))
             self.db.executemany(f"INSERT INTO tool_calls ({', '.join(TOOL_COLUMNS)}) "

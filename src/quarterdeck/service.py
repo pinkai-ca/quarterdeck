@@ -3196,11 +3196,13 @@ class Service:
                 pass  # the ledger reported the rollback to this pass
 
     def account_records(self, *, source_records=None, source_screens=None, source_walls=None,
-                        replay=True, process_table=None, source_reader_keys=None):
+                        replay=True, process_table=None, source_reader_keys=None, program_reader=None):
         """Prepare and commit the pass; callers handle only its accounting outcome."""
         # Settle a standalone usage write before reading records. A failed settlement counts as a failed pass.
         self.ledger.prepare_usage()
-        table = machine.processes() if process_table is None else process_table
+        if process_table is None:
+            process_table = machine.processes()
+            program_reader = machine.executable_basename
         observations, notices, human_readings = [], [], []
         marks, errors = dict(self.read_marks), dict(self.account_errors)
         holds, held = dict(getattr(self, 'read_holds', {})), {}
@@ -3226,9 +3228,11 @@ class Service:
             meter = meters.get(seat.name)
             if live:
                 launch_start = getattr(launched, 'start', None)
-                if meter is None or meter.root != pane.pid:
-                    meter = meters[seat.name] = machine.Meter(pane.pid, launch_start=launch_start)
-                meter.sample(table)
+                details = machine.process_details_allowed(seat)
+                if (meter is None or meter.root != pane.pid or meter.launch_start != launch_start
+                        or meter.process_details != details):
+                    meter = meters[seat.name] = machine.Meter(pane.pid, launch_start=launch_start, process_details=details)
+                meter.sample(process_table, program_reader=program_reader)
             reads = []
             for owned in (source_records[seat.name] if source_records is not None else record_owner.records(seat)):  # law: every-turn-accounted
                 record = owned.path
@@ -3353,11 +3357,12 @@ class Service:
                         from .harness import key_prices
                         launch_prices = [book.provenance.price(record, t.started, t.ended) for t in turns]
                         turns = [key_prices.priced(qualify(t, price), price) for t, price in zip(turns, launch_prices)]
-                        figures = meter.result() if live and record == current and meter and state.turn_open is False else None
+                        measure = live and record == current and meter is not None and state.turn_open is False
+                        figures = meter.result(turn_started=turns[-1].started) if measure else None
                         written = book.ingest(seat.name, UNKNOWN, record, turns, self.store, figures, commit=False)
                         if written:
                             if live and record == current:
-                                meters[seat.name] = machine.Meter(pane.pid, launch_start=getattr(launched, 'start', None))
+                                meters[seat.name] = meter.next_turn(turns[-1].started, turns[-1].ended)
                             notices.append(("ledger", dict(seat=seat.name, record=record.name, turns=written)))
                     if incomplete or not span_remains:
                         book.mark_record(record, seat.name, pool, incomplete, commit=False)
