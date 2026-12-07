@@ -2,7 +2,8 @@
 
 Codex 0.166.0 ends such a turn with ``task_complete`` carrying ``error`` and a null
 ``last_agent_message``. Only the native refusal classification reads as a refusal; any other error is a
-provider error, and model output is proved absent only by complete known rows.
+provider error, and model output is proved absent only by complete known rows. One refused turn is a refused
+turn; the conversation is refused only by a second in a row, with no normally completed turn between.
 """
 from __future__ import annotations
 
@@ -64,7 +65,7 @@ def test_a_refusal_with_no_model_output_reads_refused_with_its_first_words_never
     state, turns = codex.read(record)
     failure = state.failure
     assert state.turn_open is False and failure is not None
-    assert failure.kind == 'provider refusal' and failure.code == 'cyber_policy'
+    assert failure.kind == 'provider turn refusal' and failure.code == 'cyber_policy', 'one refused turn, not the conversation'
     assert failure.model_output is False, 'complete known rows, null final message and no output: proved none'
     assert failure.message == ' '.join(MESSAGE.split()[:16])
     assert [i.text for i in failure.inputs] == [TEXT]
@@ -81,7 +82,7 @@ def test_a_refusal_with_no_model_output_reads_refused_with_its_first_words_never
 ], ids=['output-tokens', 'reasoning-tokens', 'reasoning-item', 'assistant-text', 'agent-reasoning'])
 def test_any_model_output_before_the_error_disqualifies_unacted(tmp_path, middle):
     failure = codex.state(write(tmp_path, refused_turn(*middle))).failure
-    assert failure.kind == 'provider refusal' and failure.model_output is True
+    assert failure.kind == 'provider turn refusal' and failure.model_output is True
 
 
 @pytest.mark.parametrize('turn', [
@@ -122,7 +123,7 @@ def test_a_later_normal_turn_clears_the_failure_and_the_history_keeps_it(tmp_pat
 def test_an_error_with_no_open_turn_is_shown_with_unknown_output(tmp_path):
     rows = [user(TEXT, 1), complete(2, REFUSED, None)]
     failure = codex.state(write(tmp_path, rows)).failure
-    assert failure.kind == 'provider refusal' and failure.model_output is None
+    assert failure.kind == 'provider turn refusal' and failure.model_output is None
     assert [i.text for i in failure.inputs] == [TEXT]
 
 
@@ -212,3 +213,81 @@ def test_an_opencode_interrupt_ends_the_turn_and_fails_nothing(tmp_path):
     """The pinned record names an interrupted step MessageAbortedError: the door's own interrupt must not hold it."""
     state, turns = opencode_error_turn(tmp_path, {'name': 'MessageAbortedError', 'data': {'message': 'Aborted'}})
     assert state.turn_open is False and state.failure is None and turns[-1].failure is None
+
+
+# The measured forms (worker1's measurement on Claude of 7 December, shape only; these rows are generated).
+# 7 December: one long turn of ordinary work ends in task_complete carrying the refusal code and a null final
+# message; nothing follows in that turn; hours later a new turn on a person's input runs normally in the same
+# thread. 11 November: refused turn after refused turn, each within seconds to minutes of the last.
+
+def measured_refused_end(at, turn='synthetic-turn-a'):
+    return row('event_msg', {'type': 'task_complete', 'root_turn_id': turn, 'turn_id': turn, 'last_agent_message': None,
+                             'error': REFUSED, 'started_at': 1, 'completed_at': 2, 'duration_ms': 1000,
+                             'time_to_first_token_ms': 10}, at)
+
+
+def measured_turn_of_work(at, turn='synthetic-turn-a'):
+    started = {'type': 'task_started', 'turn_attribution': {'turn_id': turn, 'turn_trigger': 'user', 'parent_turn_id': None,
+                                                           'initiating_agent_path': None, 'root_turn_id': turn},
+               'turn_id': turn, 'root_turn_id': turn, 'started_at': 1, 'model_context_window': 1000,
+               'collaboration_mode_kind': 'default'}
+    return [row('event_msg', started, at), user(TEXT, at + 1),
+            row('response_item', {'type': 'reasoning', 'summary': []}, at + 2), tokens(12, 3, at + 3)]
+
+
+def later_normal_turn(at):
+    return [row('event_msg', {'type': 'thread_settings_applied'}, at),
+            *measured_turn_of_work(at + 1, 'synthetic-turn-b'),
+            row('response_item', {'type': 'message', 'role': 'assistant',
+                                  'content': [{'type': 'output_text', 'text': 'Invented answer'}]}, at + 6),
+            complete(at + 7, last='Invented answer')]
+
+
+def test_the_measured_7_december_form_is_a_refused_turn_and_the_next_turn_clears_it(tmp_path):  # law: record-first
+    refused = measured_turn_of_work(1) + [measured_refused_end(1000)]
+    failure = codex.state(write(tmp_path, refused)).failure
+    assert failure.kind == 'provider turn refusal' and failure.code == 'cyber_policy'
+    assert failure.model_output is True, 'the turn worked before the provider ended it'
+    state = codex.state(write(tmp_path, refused + later_normal_turn(40000)))
+    assert state.failure is None and state.turn_open is False, 'the conversation took its next turn'
+
+
+@pytest.mark.parametrize('turns', [2, 3])
+def test_the_measured_11_november_form_refused_in_a_row_is_a_refused_conversation(tmp_path, turns):
+    rows = [r for n in range(turns) for r in refused_turn(at=1 + 30 * n)]
+    failure = codex.state(write(tmp_path, rows)).failure
+    assert failure.kind == 'provider refusal' and failure.code == 'cyber_policy'
+
+
+@pytest.mark.parametrize('between,kind', [
+    ('normal', 'provider turn refusal'),
+    ('other-error', 'provider refusal'),
+    ('aborted', 'provider refusal'),
+    ('open-only', 'provider refusal'),
+], ids=['normal-turn-clears', 'other-error-does-not-clear', 'aborted-turn-does-not-clear', 'started-turn-does-not-clear'])
+def test_only_a_normally_completed_turn_between_makes_the_next_refusal_a_first_again(tmp_path, between, kind):
+    middle = {
+        'normal': later_normal_turn(40),
+        'other-error': refused_turn(error={'message': 'Synthetic trouble', 'codex_error_info': 'internal_server_error'}, at=40),
+        'aborted': [row('event_msg', {'type': 'task_started'}, 40), user('Invented', 41),
+                    row('event_msg', {'type': 'turn_aborted', 'reason': 'interrupted'}, 42)],
+        'open-only': [row('event_msg', {'type': 'task_started'}, 40), user('Invented', 41)],
+    }[between]
+    rows = refused_turn(at=1) + middle + refused_turn(at=80)
+    assert codex.state(write(tmp_path, rows)).failure.kind == kind
+
+
+def test_an_error_with_no_open_turn_after_a_refused_turn_is_a_refused_conversation(tmp_path):
+    rows = refused_turn(at=1) + [user(TEXT, 30), complete(31, REFUSED, None)]
+    assert codex.state(write(tmp_path, rows)).failure.kind == 'provider refusal'
+
+
+def test_a_reader_fed_what_the_record_gained_keeps_the_refused_turn_before(tmp_path):
+    """The status line's follower feeds one reader only the rows a record gained since: the earlier refusal carries."""
+    from quarterdeck import record_follow
+    record = write(tmp_path, refused_turn(at=1))
+    followed = record_follow._start(codex._Reader, record, 'key', 'identity', record.read_bytes(), 0)
+    assert followed.reader.state().failure.kind == 'provider turn refusal'
+    more = ''.join(json.dumps(r) + '\n' for r in refused_turn(at=30)).encode()
+    followed = record_follow._feed(followed, more, followed.offset)
+    assert followed.reader.state().failure.kind == 'provider refusal'

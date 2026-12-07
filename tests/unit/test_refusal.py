@@ -42,7 +42,7 @@ def test_a_refused_seat_starts_fresh_once_without_the_refused_message_and_its_se
     world.launch('worker')
     other = world.order('worker', 'An earlier invented order that stays open.', sender='sentry')
     refused = world.order('worker', 'The invented order the provider refused.')
-    world.turn('worker', refused, error=REFUSED)
+    world.refuse('worker', refused)
     world.svc.refusals()
     assert len(world.fresh) == 1
     name, first, carried = world.fresh[0]
@@ -68,7 +68,7 @@ def test_a_refused_seat_starts_fresh_once_without_the_refused_message_and_its_se
 def test_the_refused_message_is_never_typed_again_by_a_tick_a_launch_or_a_resend(world):  # law: one-door
     world.launch('worker')
     refused = world.order('worker', 'The invented order the provider refused.')
-    world.turn('worker', refused, error=REFUSED)
+    world.refuse('worker', refused)
     world.svc.refusals()
     assert refused.id in refusal.excluded(world.svc.runtime, 'worker')
     assert refused.id not in {m.id for m in world.svc.attempts.undelivered(world.svc.store, 'worker')}
@@ -81,6 +81,7 @@ def test_the_refused_message_is_never_typed_again_by_a_tick_a_launch_or_a_resend
 @pytest.mark.parametrize('case', ['two-messages', 'unmatched-input', 'no-input'])
 def test_an_ambiguous_refused_input_is_held_and_shown_never_guessed(world, case):
     seat = world.launch('worker')
+    world.refused_before('worker')
     world.event('worker', {'type': 'task_started'})
     if case == 'two-messages':
         world.typed('worker', world.order('worker', 'First invented.'), world.order('worker', 'Second invented.'))
@@ -101,11 +102,11 @@ def test_an_ambiguous_refused_input_is_held_and_shown_never_guessed(world, case)
 
 def test_a_fresh_conversation_refused_again_before_a_normal_turn_is_held_not_started_fresh_twice(world):
     world.launch('worker')
-    world.turn('worker', world.order('worker', 'First invented refused order.'), error=REFUSED)
+    world.refuse('worker', world.order('worker', 'First invented refused order.'))
     world.svc.refusals()
     assert len(world.fresh) == 1
     second = world.order('worker', 'Second invented refused order.')
-    world.turn('worker', second, error=REFUSED)
+    world.refuse('worker', second)
     world.svc.refusals()
     assert len(world.fresh) == 1
     held = refusal.load(world.svc.runtime, 'worker')[-1]
@@ -116,10 +117,10 @@ def test_a_fresh_conversation_refused_again_before_a_normal_turn_is_held_not_sta
 
 def test_after_a_normal_turn_a_new_refusal_is_its_own_event(world):
     world.launch('worker')
-    world.turn('worker', world.order('worker', 'First invented refused order.'), error=REFUSED)
+    world.refuse('worker', world.order('worker', 'First invented refused order.'))
     world.svc.refusals()
     world.turn('worker', world.order('worker', kind='answer'), last='done')
-    world.turn('worker', world.order('worker', 'Later invented refused order.'), error=REFUSED)
+    world.refuse('worker', world.order('worker', 'Later invented refused order.'))
     world.svc.refusals()
     assert len(world.fresh) == 2
 
@@ -134,7 +135,7 @@ def test_no_automatic_fresh_for_another_error_or_a_human_session(world, seat_nam
 
 def test_an_open_turn_or_queued_input_waits(world):
     world.launch('worker')
-    world.turn('worker', world.order('worker'), error=REFUSED)
+    world.refuse('worker', world.order('worker'))
     world.event('worker', {'type': 'task_started'})
     world.svc.refusals()
     assert world.fresh == [] and refusal.load(world.svc.runtime, 'worker') == []
@@ -143,7 +144,7 @@ def test_an_open_turn_or_queued_input_waits(world):
 def test_a_claim_survives_a_crash_and_is_adopted_or_held_never_repeated(world, monkeypatch):
     world.launch('worker')
     refused = world.order('worker', 'The invented order the provider refused.')
-    world.turn('worker', refused, error=REFUSED)
+    world.refuse('worker', refused)
     monkeypatch.setattr(Seat, 'fresh', lambda seat: (_ for _ in ()).throw(RuntimeError('synthetic service death')))
     with pytest.raises(RuntimeError):
         world.svc.refusals()  # the service dies mid-relaunch, after its durable claim
@@ -158,7 +159,7 @@ def test_a_claim_survives_a_crash_and_is_adopted_or_held_never_repeated(world, m
 def test_a_failed_relaunch_is_held_once_shown_and_never_retried(world, monkeypatch):
     world.launch('worker')
     refused = world.order('worker', 'The invented order the provider refused.')
-    world.turn('worker', refused, error=REFUSED)
+    world.refuse('worker', refused)
     tried = []
 
     def failing(seat):
@@ -277,7 +278,7 @@ def test_an_unreadable_journal_holds_every_launch(world):
     refusal.path(world.svc.runtime, 'worker').write_text('{not json')
     with pytest.raises(ShipError, match='refusal journal unreadable'):
         seat.first_message()
-    world.turn('worker', world.order('worker'), error=REFUSED)
+    world.refuse('worker', world.order('worker'))
     world.svc.refusals()
     assert world.fresh == []
     assert 'no automatic fresh' in turn_failure.obstruction(seat)
@@ -287,7 +288,7 @@ def test_the_inbox_shows_the_refused_message_as_a_notice_and_the_store_keeps_its
     world.launch('worker')
     refused = world.order('worker', 'The invented order the provider refused.')
     kept = world.order('worker', 'Another invented order, shown whole.')
-    world.turn('worker', refused, error=REFUSED)
+    world.refuse('worker', refused)
     world.svc.refusals()
     text = post.inbox_text(world.svc.store, 'worker')
     assert refused.body not in text and refusal.WITHHELD in text and refused.short in text
@@ -301,6 +302,7 @@ def test_an_unknown_tool_set_holds_only_the_fresh_start_and_still_quarantines_an
     world.launch('worker')
     other = world.order('worker', 'An earlier invented order that stays open.', sender='sentry')
     refused = world.order('worker', 'The invented order the provider refused.')
+    world.refused_before('worker')
     world.event('worker', {'type': 'task_started'})
     world.typed('worker', refused)
     world.item('worker', {'type': 'future_execution_item'})
@@ -338,7 +340,7 @@ def test_a_held_refusal_survives_a_later_change_of_its_notices_words(world, monk
     """A notice already published is recognized by its id; republication never rebuilds its text."""
     world.launch('worker')
     refused = world.order('worker', 'The invented order the provider refused.')
-    world.turn('worker', refused, error=REFUSED)
+    world.refuse('worker', refused)
     monkeypatch.setattr(Seat, 'fresh', lambda seat: (_ for _ in ()).throw(ShipError('synthetic relaunch failure')))
     world.svc.refusals()
     events = refusal.load(world.svc.runtime, 'worker')
@@ -420,7 +422,7 @@ def test_a_refused_message_from_another_ships_seat_is_told_through_the_fleet_pos
     fleet.run(world.svc.ship, world.svc.store)
     [refused] = [m for m in world.svc.store.all() if m.body == sent.body]  # an imported id names its ship
     assert refused.sender == 'lead@other' and refused.to == 'worker'
-    world.turn('worker', refused, error=REFUSED)
+    world.refuse('worker', refused)
     world.svc.refusals()
     [told] = notices(world, 'lead@other')
     assert told.re == refused.id and told.kind == 'report' and refused.body not in told.body
@@ -440,7 +442,7 @@ def test_a_refused_message_from_no_seat_says_its_sender_was_not_told(world):
     world.launch('worker')
     refused = world.order('worker', 'An invented order the ship itself sent, which the provider refused.',
                           sender=post.SHIP)
-    world.turn('worker', refused, error=REFUSED)
+    world.refuse('worker', refused)
     world.svc.refusals()
     assert notices(world, post.SHIP) == [] and refusal.told(world.svc.runtime, 'worker') == frozenset()
     events = refusal.load(world.svc.runtime, 'worker')
@@ -513,7 +515,7 @@ def test_refusal_notifies_but_waits_for_an_intentless_resting_move(world, phase)
     world.launch('worker')
     seat = world.seat('worker')
     refused = world.order('worker', 'Invented work the provider refused.')
-    world.turn('worker', refused, error=REFUSED)
+    world.refuse('worker', refused)
     _, attempt = save_attempt(seat, phase)
     for _ in range(2):
         world.svc.refusals()

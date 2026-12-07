@@ -102,9 +102,10 @@ def activity(seat: Seat | UnresolvedSeat, now: datetime | None = None) -> Activi
         if state.failure.kind == AUTHENTICATION:
             from .auth_failure import detail
             return Activity(AUTHENTICATION, detail(seat, state.failure))
-        from .turn_failure import REFUSAL, describe
+        from .turn_failure import REFUSAL, TURN_REFUSAL, describe
         queued = f"{len(state.queued)} queued" if state.queued else ""
-        return Activity("refused" if state.failure.kind == REFUSAL else "failed",
+        shown = {REFUSAL: "refused", TURN_REFUSAL: "refused turn"}.get(state.failure.kind, "failed")
+        return Activity(shown,
                         " · ".join(filter(None, (describe(state.failure), queue_detail or queued))))
     if state.turn_open is None:
         return Activity("unknown", " · ".join(filter(None, ("turn state unknown in record", queue_detail))))

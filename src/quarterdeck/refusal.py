@@ -2,6 +2,11 @@
 
 The refusal is read from the seat's own record, in the one native form its adapter classifies as a
 refusal (law: record-first); an allowance wall, any other error or an unknown reading is never one.
+A provider that refused one turn has not refused the conversation: the record has shown both a conversation
+that took its next turn and one that refused every later turn, and the refused row alone cannot tell them
+apart. So a refused turn is ``noted``: its message is withheld and its sender told as below, and the seat is
+neither held nor started fresh; the conversation goes on with its next message. The adapter reads a second
+refused turn in a row, with no turn completed normally between, as the refused conversation.
 The refused message is the single ship message the refused turn took. It stays open and unchanged in
 the store, its sender is told, and it is never typed into the seat again: not by a tick, not at a
 launch and not by a resend. Every other open message is carried by the ordinary fresh start (law:
@@ -23,7 +28,7 @@ from . import durable, input_receipt, post, recovery, relaunch_intent, resting_f
 from .seat import TransitionBusy
 from .ship import ShipError
 from .tmux import TmuxError
-from .turn_failure import REFUSAL, current, describe
+from .turn_failure import REFUSAL, TURN_REFUSAL, current, describe
 
 if TYPE_CHECKING:
     from .harness.types import TurnFailure
@@ -32,7 +37,7 @@ if TYPE_CHECKING:
 
 FILE = 'refusal.json'
 FORMAT = 1
-STAGES = ('claimed', 'launched', 'held')
+STAGES = ('claimed', 'launched', 'held', 'noted')  # noted: a refused turn, withheld and told, never started fresh
 FRESH_STEP = 'refusal fresh start'
 
 
@@ -161,6 +166,22 @@ def state_note(seat: Seat) -> str:
     return 'automatic fresh claimed; waiting for the relaunch'
 
 
+def turn_hold(seat: Seat, failure: TurnFailure) -> str | None:
+    """Why the door holds after a refused turn: only until its event is in the journal, so the message that turn
+    took is withheld before the conversation takes the next. A person's seat, which the service does not step,
+    is never held for one."""
+    if seat.session.human:
+        return None
+    launch = launch_key(seat)
+    try:
+        events = load(seat.ship.runtime, seat.name)
+    except JournalError as error:
+        return f'{error}; the refused message cannot be withheld'
+    if launch is None or _event_for(events, launch, failure) is None:
+        return 'withholding the refused message before the next'
+    return None
+
+
 def culprit(seat: Seat, failure: TurnFailure, launch: dict, store: post.Store,
             attempts: post.Attempts, record: Path | None = None) -> tuple[post.Message | None, str | None]:
     """The one ship message the refused turn took, or why it cannot be named without guessing. Each message is read
@@ -197,10 +218,17 @@ def _after_auto_fresh(events: list[dict], launch: dict, state) -> bool:
 
 
 def notice(event: dict, entry: dict, seat: str, runtime: Path | None = None) -> post.Message:
-    body = (f"{seat}'s provider refused its conversation at your {entry['kind']} {post.short_of(entry['message'])} "
-            f"({event['code'] or 'refusal'}, {event['turn'] or 'time unknown'}). The ship will not type it to {seat} "
-            f"again: a fresh start of {seat} carries only a notice of it. It stays open: send a reworded message, "
-            f"or close it.")  # the same words at every stage, so a republication matches the published notice
+    if event['stage'] == 'noted':  # a stage that never changes, so its words never do
+        body = (f"{seat}'s provider refused the turn that took your {entry['kind']} "
+                f"{post.short_of(entry['message'])} ({event['code'] or 'refusal'}, {event['turn'] or 'time unknown'}). "
+                f"{seat} is still up in its conversation, and its next message is the test: a second refusal in a "
+                f"row would start it fresh. The ship will not type your {entry['kind']} to {seat} again. It stays "
+                f"open: send a reworded message, or close it.")
+    else:
+        body = (f"{seat}'s provider refused its conversation at your {entry['kind']} {post.short_of(entry['message'])} "
+                f"({event['code'] or 'refusal'}, {event['turn'] or 'time unknown'}). The ship will not type it to {seat} "
+                f"again: a fresh start of {seat} carries only a notice of it. It stays open: send a reworded message, "
+                f"or close it.")  # the same words at every stage, so a republication matches the published notice
     record = next(n for n in event['notices'] if n['message'] == entry['message'])
     sender, to = post.SHIP, entry['sender']
     if runtime is not None:  # a seat of another ship is told as the fleet post carries it: the wire form
@@ -249,7 +277,7 @@ def step(service: Service, seat: Seat) -> None:
     events = load(runtime, seat.name)
     launch = launch_key(seat)
     for event in events:
-        if event['stage'] == 'held':
+        if event['stage'] in ('held', 'noted'):
             _tell(service, seat, event)  # completes a notice a crash left between the durable hold and its publication
     claim = next((event for event in events if event['stage'] == 'claimed'), None)
     if claim is not None and launch == claim['launch']:
@@ -272,7 +300,8 @@ def step(service: Service, seat: Seat) -> None:
     if launch is None or not seat.is_up:
         return
     failure = current(seat)
-    if failure is None or failure.kind != REFUSAL or _event_for(events, launch, failure) is not None:
+    if (failure is None or failure.kind not in (REFUSAL, TURN_REFUSAL)
+            or _event_for(events, launch, failure) is not None):
         return
     record = seat.record()
     try:
@@ -292,7 +321,9 @@ def step(service: Service, seat: Seat) -> None:
         if sender_seat(service.ship, message.sender):  # this ship's seat, or another ship's by its address
             intent = service.store.prepare('report', post.SHIP, message.sender, '', re=message.id)
             event['notices'] = [{'message': message.id, 'id': intent.id, 'at': intent.at.isoformat()}]
-    if message is None:
+    if failure.kind == TURN_REFUSAL:
+        event['stage'], event['reason'] = 'noted', why  # the conversation goes on: no hold and no fresh start
+    elif message is None:
         event['reason'] = why
     elif state.queue_error or state.pending_tools is None:
         event['reason'] = 'its queue or tool set is unknown in the record; an empty one is not proved'

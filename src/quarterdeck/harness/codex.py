@@ -272,14 +272,20 @@ def inputs(record: Path) -> list[Input]:
 REFUSAL_CODES = {'cyber_policy'}  # law: record-first -- the one native refusal form these records are known to carry
 
 
-def _failure(error, at, inputs, output):
-    """A recorded turn error. Only a known refusal code is a refusal; a message alone is a provider error."""
+def _failure(error, at, inputs, output, refused_before):
+    """A recorded turn error. Only a known refusal code is a refusal; a message alone is a provider error.
+
+    The refusal form ends one turn, and it was measured both ways: some conversations refused every later turn,
+    and others took the next turn normally. The row alone cannot tell them apart. So a turn the provider refused
+    is a refused turn, and the conversation counts as refused only when the turn ended before it in this record,
+    with no normally completed turn between, was refused too."""
     from .failures import words
     from .types import TurnFailure
     known = isinstance(error, dict) and isinstance(error.get('message'), str) and bool(error['message'].strip())
     code = error.get('codex_error_info') if isinstance(error, dict) else None
     code = code if isinstance(code, str) and code.isidentifier() and len(code) <= 64 else None
-    kind = 'provider refusal' if code in REFUSAL_CODES and known else 'provider error'
+    refused = 'provider refusal' if refused_before else 'provider turn refusal'
+    kind = refused if code in REFUSAL_CODES and known else 'provider error'
     return TurnFailure(words(error.get('message') if isinstance(error, dict) else None), at, inputs,
                        output if known else None, kind, code)
 
@@ -401,6 +407,7 @@ class _Reader(JsonLinesReader):
         self.process_inputs = {}
         self.active_processes = {}
         self.orphan_failure = None  # an error ending no turn this record opened
+        self.refused_before = False  # the last refused turn has had no normally completed turn after it
         self.unbound_inputs = []
         self.synthetic_record = False
         self.record_version = None
@@ -478,10 +485,14 @@ class _Reader(JsonLinesReader):
                                            or not self.tools_known or at is None or self.open['started'] is None
                                            or at < self.open['started']):
                     output = None  # missing or odd fields are unknown, never zero output
-                self.open['failure'] = _failure(payload['error'], at, tuple(self.open['inputs']), output)
+                self.open['failure'] = self.refusal(_failure(payload['error'], at, tuple(self.open['inputs']), output,
+                                                             self.refused_before))
+            elif sub == 'task_complete':
+                self.refused_before = False  # a normally completed turn: the conversation took it
             self.end(at)
         elif sub == 'task_complete' and payload.get('error') is not None:
-            self.orphan_failure = _failure(payload['error'], at, tuple(self.unbound_inputs), None)  # no turn opened it
+            self.orphan_failure = self.refusal(_failure(payload['error'], at, tuple(self.unbound_inputs), None,
+                                                        self.refused_before))  # no turn opened it
         elif sub in ('agent_message', 'agent_reasoning', 'agent_reasoning_raw_content') and self.open is not None:
             self.open['model_output'] = True
         elif sub not in ('task_started', 'token_count', *ENDS_TURN, 'user_message', 'agent_message',
@@ -490,6 +501,13 @@ class _Reader(JsonLinesReader):
                          'model_verification', 'warning', 'deprecation_notice', 'plan_update',
                          'turn_diff', 'entered_review_mode', 'exited_review_mode'):
             self.tools_known = False
+
+    def refusal(self, failure):
+        """A refused turn makes the next refused turn, until a turn completes normally, a refused conversation.
+        Any other error or an aborted turn neither counts nor clears it."""
+        if failure.kind in ('provider refusal', 'provider turn refusal'):
+            self.refused_before = True
+        return failure
 
     def item(self, sub: str | None, payload: dict, at: datetime | None) -> None:
         if sub == 'message' and (payload.get('role') not in ('user', 'assistant', 'system', 'developer')

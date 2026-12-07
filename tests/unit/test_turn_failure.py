@@ -19,7 +19,7 @@ def world(tmp_path):
 
 def test_a_refused_turn_reads_refused_with_its_first_words_in_watch(world):  # law: record-first
     seat = world.launch('worker')
-    world.turn('worker', world.order('worker'), error=REFUSED)
+    world.refuse('worker', world.order('worker'))
     reading = watch.activity(seat)
     assert reading.state == 'refused' and reading.state != 'idle'
     assert 'provider refusal (cyber_policy): Synthetic refusal stand-in' in reading.detail
@@ -42,6 +42,8 @@ def test_any_other_error_reads_failed_and_never_idle(world):  # law: record-firs
 def test_the_door_holds_and_the_status_line_shows_it_while_an_obligation_is_open(world, error, open_kind, held):  # law: nothing-waits-silently
     seat = world.launch('worker')
     answered = world.order('worker', kind='answer')
+    if error is REFUSED:
+        world.refused_before('worker')  # a refused conversation; a refused turn alone: test_provider_turn_refusal
     world.turn('worker', answered, error=error)
     if open_kind:
         world.order('worker', kind=open_kind)
@@ -55,7 +57,7 @@ def test_the_door_holds_and_the_status_line_shows_it_while_an_obligation_is_open
 
 def test_a_held_door_types_nothing_and_withholds_before_any_key(world):  # law: one-door
     seat = world.launch('worker')
-    world.turn('worker', world.order('worker'), error=REFUSED)
+    world.refuse('worker', world.order('worker'))
     delivery = Door(seat).deliver(post.typed([world.order('worker', 'A later invented message.')]))
     assert delivery.result == 'withheld' and 'provider refusal' in delivery.detail
 
@@ -63,7 +65,7 @@ def test_a_held_door_types_nothing_and_withholds_before_any_key(world):  # law: 
 def test_the_alarm_goes_to_the_systems_seat_and_for_a_human_seat_to_the_desk_too(world):  # law: nothing-waits-silently
     world.launch('sentry')
     seat = world.launch('worker')
-    world.turn('worker', world.order('worker'), error=REFUSED)
+    world.refuse('worker', world.order('worker'))
     reason = turn_failure.obstruction(seat)
     assert world.svc.alarm_recipients(seat, reason) == ['sentry']
     aide = world.launch('aide')
@@ -129,7 +131,7 @@ def test_a_later_normal_turn_ends_the_hold(world):
 
 def test_a_human_seat_is_read_from_operational_metadata_only(world, monkeypatch):  # law: record-first
     seat = world.launch('aide')
-    world.turn('aide', world.order('aide', 'Invented private subject matter.'), error=REFUSED)
+    world.refuse('aide', world.order('aide', 'Invented private subject matter.'))
     record = seat.record()
     state, turns = seat.harness.read(record)
     turn_failure.publish(seat, record, state, turns)

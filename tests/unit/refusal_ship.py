@@ -131,6 +131,17 @@ class World:
         self.event(name, payload)
         return attempts
 
+    def refused_before(self, name):
+        """An earlier refused turn that took no input, as in the measured form of a refused conversation: each later
+        turn refused in a row, with no normally completed turn between."""
+        self.event(name, {'type': 'task_started'})
+        self.event(name, {'type': 'task_complete', 'error': REFUSED, 'last_agent_message': None})
+
+    def refuse(self, name, *messages, **kwargs):
+        """A refused conversation: a refused turn that takes these messages, after an earlier refused turn."""
+        self.refused_before(name)
+        return self.turn(name, *messages, error=REFUSED, **kwargs)
+
     def human_input(self, name, text):
         self.item(name, {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}]})
 

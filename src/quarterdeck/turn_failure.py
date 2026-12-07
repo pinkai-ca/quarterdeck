@@ -26,8 +26,9 @@ if TYPE_CHECKING:
 
 FILE = trusted_files.TURN_FAILURE
 MAX_BYTES = 8192
-KINDS = ('provider refusal', 'provider error', 'program error', AUTHENTICATION)
-REFUSAL = 'provider refusal'
+REFUSAL = 'provider refusal'  # the provider refused the conversation
+TURN_REFUSAL = 'provider turn refusal'  # it refused one turn; the conversation goes on
+KINDS = (REFUSAL, TURN_REFUSAL, 'provider error', 'program error', AUTHENTICATION)
 
 
 def metadata(path: Path, *, expected=None) -> str:
@@ -159,7 +160,9 @@ def obstruction(seat: Seat, store: post.Store | None = None) -> str | None:
     """Why the door holds after a recorded error, or None.
 
     A refused conversation holds the door whatever is open, since the next message would be typed into
-    the conversation its provider refused; any other error holds it only while an order or question is
+    the conversation its provider refused. A refused turn holds it only until the service has withheld the
+    message that turn took (refusal.turn_hold); the conversation then goes on with the next message, and a
+    person's seat is never held for one. Any other error holds it only while an order or question is
     open to the seat, so its alarm goes out (law: nothing-waits-silently). A first sign-in failure while
     the pool's sign-in reads valid holds nothing (auth_failure.first_failure; for the person's seat, whose door
     types only the fixed waking line, auth_failure.human_wakeable); a second in a row holds.
@@ -170,6 +173,10 @@ def obstruction(seat: Seat, store: post.Store | None = None) -> str | None:
     if failure.kind == REFUSAL:
         from . import refusal
         return f"{describe(failure)}; {refusal.state_note(seat)}"
+    if failure.kind == TURN_REFUSAL:
+        from . import refusal
+        note = refusal.turn_hold(seat, failure)
+        return f"{describe(failure)}; {note}" if note else None
     if failure.kind == AUTHENTICATION:
         from . import auth_failure
         if auth_failure.first_failure(seat) or auth_failure.human_wakeable(seat):
