@@ -33,7 +33,7 @@ from pathlib import Path
 from . import providers, durable, harness as harnesses, input_receipt, pending, post, provenance, record_owner, ship as shipmod, standing
 from . import carriage as carriagemod
 from . import resting_failover
-from . import key_launch, keyfile
+from . import key_launch, keyfile, version_reading
 from .harness.base import Harness, Join, Launch, _version_in_runtime
 from .harness.capabilities import validate_selection
 from .pricing import binding as price_binding, save_price
@@ -225,8 +225,7 @@ def program_path() -> str:
                            if not framework_bin or Path(entry).resolve() != framework_bin.resolve())
 
 
-def prepare_program_path(ship: Ship, *, bin_dir: Path | None = None, synthetic: bool = False) -> str:
-    """Publish only the framework commands in a ship-owned PATH folder, before launching."""
+def _program_path_layout(ship: Ship, bin_dir: Path | None) -> tuple[Path, Path, str]:
     source = bin_dir or qd_bin()
     # No import here: during an upgrade this runs while another copy's modules may be the ones on disk.
     elsewhere = next((folder for folder in (source.resolve(), *source.resolve().parents)
@@ -236,6 +235,26 @@ def prepare_program_path(ship: Ship, *, bin_dir: Path | None = None, synthetic: 
             and (own / 'qd').is_file() and os.access(own / 'qd', os.X_OK)):
         source = own  # raised from another ship's shell: this ship's seats run this ship's own installed qd
     commands = ship.runtime / 'bin'
+    excluded = {commands.resolve(), (ship.runtime / 'venv/bin').resolve()}
+    if (source.parent / 'pyvenv.cfg').is_file():
+        excluded.add(source.resolve())
+    entries = [entry for entry in program_path().split(os.pathsep) if Path(entry).resolve() not in excluded]
+    return source, commands, os.pathsep.join([str(commands), *entries])
+
+
+def seat_program_path(ship: Ship, harness) -> str:
+    """The native program's PATH, available to the version probe before launch files exist."""
+    _, _, path = _program_path_layout(ship, None)
+    pin = getattr(harness, 'program_pin', None)
+    if pin is None or pin.bundle is None:
+        return path
+    commands, _, external = path.partition(os.pathsep)
+    return os.pathsep.join((commands, pin.with_companions(external)))
+
+
+def prepare_program_path(ship: Ship, *, bin_dir: Path | None = None, synthetic: bool = False) -> str:
+    """Publish only the framework commands in a ship-owned PATH folder, before launching."""
+    source, commands, path = _program_path_layout(ship, bin_dir)
     commands.mkdir(parents=True, exist_ok=True)
     names = ['qd', *(['qd-fakeharness'] if synthetic else [])]
     for name in names:
@@ -253,11 +272,7 @@ def prepare_program_path(ship: Ship, *, bin_dir: Path | None = None, synthetic: 
             os.replace(temporary, link)
         finally:
             temporary.unlink(missing_ok=True)
-    excluded = {commands.resolve(), (ship.runtime / 'venv/bin').resolve()}
-    if (source.parent / 'pyvenv.cfg').is_file():
-        excluded.add(source.resolve())
-    entries = [entry for entry in program_path().split(os.pathsep) if Path(entry).resolve() not in excluded]
-    return os.pathsep.join([str(commands), *entries])
+    return path
 
 
 def launch_words(path: str, argv: list[str], *, socket: str | None, tmux_tmpdir: Path,
@@ -296,15 +311,20 @@ def refuse_secret_names(seat: str, env: dict[str, str], pool) -> None:
                         "secret-named variable reaches a seat by its launch, so nothing was started")
 
 
-def gate_command(words: list[str], *, jailed: bool, environ=None) -> bytes:
+def gate_command(words: list[str], *, jailed: bool, environ=None, executable=None) -> bytes:
     """The start gate's command file. A jailed seat's is its words alone, as ever. An unjailed seat's adds this
     launcher's proxy settings (jail_environment.proxy_snapshot), present ones set and absent ones removed, which the
     gate applies to its own environment just before the exec: they never pass through tmux, the launch script, a
     command line or the launch record, and the file goes at 'go', at 'cancel' and at the settling of a start cut short."""
-    if jailed:
+    if jailed and executable is None:
         return json.dumps(words).encode()
     from .jail_environment import proxy_snapshot
-    return json.dumps({'words': words, 'environment': proxy_snapshot(os.environ if environ is None else environ)}).encode()
+    command = {'words': words}
+    if not jailed:
+        command['environment'] = proxy_snapshot(os.environ if environ is None else environ)
+    if executable is not None:
+        command['executable'] = executable
+    return json.dumps(command).encode()
 
 
 def launch_script(seat: str, words: list[str]) -> str:
@@ -541,6 +561,10 @@ class UnresolvedSeat:
 EXPLICIT = trusted_files.EXPLICIT  # beside ``pool``: a person chose that pool for the next launch, which takes it
 
 
+class ProgramObservationChanged(ShipError):
+    """A check or pin could not use its earlier executable observation."""
+
+
 class Seat:
     _withdrawn_launch: Launched | None = None
     _check_opening_readiness = None  # set only by the temporary check that observes this launch
@@ -558,7 +582,7 @@ class Seat:
             except OSError:
                 pass  # a runtime that cannot be written: nothing is written there either
         self.home = self.folder / "home"
-        self._prepared_observation: tuple[str | None, str | None] | None = None
+        self._check_program: version_reading.Observation | None = None
         self._startup_input_bytes: int | None = None
         self._check_opening: str | None = None  # only temporary_seat's task-only check lifetime sets this
         try:
@@ -1593,12 +1617,17 @@ class Seat:
             self._adapter_for(selected))
         if reader.private_version_home:
             shipmod.fence(self.ship)
-        if self._prepared_observation is not None and spec is None:
-            observation, self._prepared_observation = self._prepared_observation, None
-            return observation
-        version = _version_in_runtime(reader, self.ship.runtime)
-        note = validate_selection(selected, reader, version=version, installed=True)
-        return version, note
+        observed = self._check_program
+        if observed is None:
+            same_program = (reader.name == self.harness.name
+                            and getattr(reader, 'program_pin', None) == getattr(self.harness, 'program_pin', None))
+            path = self._path() if same_program else seat_program_path(self.ship, reader)
+            observed = version_reading.observe(lambda: _version_in_runtime(reader, self.ship.runtime),
+                                               path, self.ship.cwd_of(selected),
+                                               synthetic=reader.synthetic)
+        note = validate_selection(selected, reader, version=observed.version, installed=True)
+        return observed, note
+
 
     def migrate(self) -> dict[str, str]:
         """Consider this seat's files in its own folder once, before anything reads their new place (seat_migration)."""
@@ -1694,7 +1723,7 @@ class Seat:
             # ship's own work/ (the forum's shape), as declared, never through a link, before anything of the launch is
             # made (law: one-folder).
             sandbox.check_own_work(self.ship, self.name, self.spec)
-        version, effort_note = observation if observation is not None else self._observe_selection()
+        observed, effort_note = observation if observation is not None else self._observe_selection()
         shipmod.fence(self.ship)
         self.folder.mkdir(parents=True, exist_ok=True)
         trusted_files.make(self.ship.runtime, self.name)
@@ -1748,12 +1777,15 @@ class Seat:
             if os.path.lexists(self.trusted / scratch_retention.JOURNAL):
                 previous_scratch = scratch_retention.predecessor(self)
             (self.trusted / trusted_files.RECORD).unlink(missing_ok=True)
+        prepare_program_path(self.ship, synthetic=self.harness.synthetic)
         path = self._path()
         jailed = self.ship.jailed(self.spec, pool)
         from .harness import scratch as scratchmod
         scratch = scratchmod.choose(self, resume_id)
 
-        def command(opening: str | None) -> tuple[Launch, list[str]]:
+        pin = getattr(self.harness, 'program_pin', None)
+
+        def command(opening: str | None):
             if self._check_opening is not None:
                 opening = self._check_opening
             if (self._startup_input_bytes is not None and opening is not None
@@ -1766,8 +1798,20 @@ class Seat:
                 launch = self.harness.launch(spec, pool, self.home, brief, resume_id, opening)
             if scratch is not None:
                 launch = scratch.apply(launch)
-            if shutil.which(launch.argv[0], path=path) is None:
-                raise ShipError(f"{self.name}: {launch.argv[0]} is not on the PATH qd runs with; install it, or put it on that PATH")
+            native = launch.argv[0]
+            effective_path = launch.env.get('PATH', path) if jailed else path
+            guard = observed.guard(native, effective_path, spec.cwd)
+            version = observed.version
+            note = effort_note
+            if guard is None and not self.harness.synthetic:
+                if (self._check_program is not None
+                        or pin is not None and (observed.identity is not None or self.spec.temporary
+                                                or observed.reason == version_reading.CHANGED)):
+                    raise ProgramObservationChanged(f'{self.name}: executable no longer matches its version observation; no launch')
+                version = None
+                note = validate_selection(spec, self.harness, version=None, installed=True)
+            if version_reading.program_identity(native, effective_path, spec.cwd) is None:
+                raise ShipError(f"{self.name}: {native} is not on the PATH qd runs with; install it, or put it on that PATH")
             if key_route is not None:  # the launcher fills it: a launch's environment reaches tmux's and bwrap's arguments
                 from .harness import key_prices
                 price = launch.price or key_prices.snapshot(self.harness.name, pool)
@@ -1781,7 +1825,6 @@ class Seat:
                 from . import sandbox  # the sandbox reads the ship and the standing orders, so it is imported here, not above
 
                 endpoint = pool.endpoint if pool.kind == 'endpoint' else None  # its one way out, relayed in
-                pin = getattr(self.harness, 'program_pin', None)
                 # The adapter verifies its pin when it selects the executable for this launch.
                 pinned_program = (pin.bundle or pin.path) if pin is not None and launch.argv[0] == str(pin.path) else None
                 jail = sandbox.plan(self.ship, self.name, self.folder, self.home, self.ship.cwd_of(self.spec), launch.argv[0], path,
@@ -1792,7 +1835,7 @@ class Seat:
             if key_route is not None:
                 argv = key_launch.command(key_file, pool, key_route, launch.argv[0], argv, home=self.home,
                                           private=self.trusted, jailed=jailed)
-            return launch, argv
+            return launch, argv, version, note, guard if version is not None else None
 
         self._launch_tmpdir = self._fresh_tmux_tmpdir()
 
@@ -1821,10 +1864,10 @@ class Seat:
                 raise ShipError(f'{self.name}: {error}; nothing was started or published') from None
 
         planned = plan()
-        launch, argv = command(planned.opening)
+        launch, argv, version, effort_note, executable = command(planned.opening)
         if misfit(launch, argv):
             planned = plan(force_files=True)
-            launch, argv = command(planned.opening)
+            launch, argv, version, effort_note, executable = command(planned.opening)
         carried_file = planned.index_path
         known = {**launch.env, "QD_SHIP": str(self.ship.folder), "QD_SEAT": self.name}  # a lower bound: tmux adds its own
         if reason := carriagemod.refused(words(argv, launch.env), known):  # refused only where exec surely would
@@ -1848,7 +1891,11 @@ class Seat:
         attempt = start_attempt.begin(self.trusted, self.name, server=None, copy=str(Path(__file__).resolve().parent))
         _IN_HAND.add(attempt.id)
         try:
-            pane = self._open_window(argv, launch.env, path, attempt=attempt)
+            self._launch_executable = executable
+            try:
+                pane = self._open_window(argv, launch.env, path, attempt=attempt)
+            finally:
+                self._launch_executable = None
             attempt.mark_opened(pane.id, pane.pid, process_start(pane.pid))
             launched = self._gated_launch(pane, at, pool, resume_id, argv, version, prior, launch, route,
                                           records_prefix, carried, program_evidence=program_evidence)
@@ -1901,7 +1948,7 @@ class Seat:
         unchecked_note = f" · {effort_note}" if effort_note else ""
         if started := getattr(self, "server_started", None):
             unchecked_note += f" · {started}"
-        return f"{self.name} up in {pane.id} · {self.harness.name} {launched.version or ''} · provider {providers.display(pool.provider)} · pool {pool.name} · {how}{carried_note}{jail_note}{notice_note}{unchecked_note}"
+        return f"{self.name} up in {pane.id} · {self.harness.name} {launched.version or 'unknown'} · provider {providers.display(pool.provider)} · pool {pool.name} · {how}{carried_note}{jail_note}{notice_note}{unchecked_note}"
 
     def _deliver_opening(self, launched):
         from . import launch_opening
@@ -2201,12 +2248,7 @@ class Seat:
         return unread
 
     def _path(self) -> str:
-        path = prepare_program_path(self.ship, synthetic=self.harness.synthetic)
-        pin = getattr(self.harness, 'program_pin', None)
-        if pin is None or pin.bundle is None:
-            return path
-        commands, _, external = path.partition(os.pathsep)
-        return os.pathsep.join((commands, pin.with_companions(external)))
+        return seat_program_path(self.ship, self.harness)
 
     @property
     def _tmux_tmpdirs(self) -> Path:
@@ -2353,7 +2395,8 @@ class Seat:
             words = self._launch_words(argv, env, path)
         else:  # the gate alone, which execs the words its attempt holds only on that attempt's exact 'go'
             attempt.write_command(gate_command(self._launch_words(argv, env, path),  # these words, these alone
-                                               jailed=self.ship.jailed(self.spec, self.pool)))
+                                               jailed=self.ship.jailed(self.spec, self.pool),
+                                               executable=getattr(self, '_launch_executable', None)))
             from . import start_gate
             words = [sys.executable, '-I', str(Path(start_gate.__file__).resolve()), str(attempt.path)]
         durable.replace_file(script, launch_script(self.name, words))
@@ -3013,7 +3056,8 @@ def collect_check_cleanup_notices(notices: list[str]) -> Iterator[None]:
 @contextmanager
 def temporary_seat(ship: Ship, tmux: Tmux, spec: SeatSpec, orders: list[post.Message], purpose: str,
                    *, installed_version: str | None = None, human: bool = False, check_inbox: bool = False,
-                   check_watch: bool = False, minimal_opening: str | None = None) -> Iterator[Seat]:
+                   check_watch: bool = False, minimal_opening: str | None = None,
+                   program_observation: version_reading.Observation | None = None) -> Iterator[Seat]:
     """Own a fresh temporary seat through transport retirement and every teardown stage.
 
     Callers register only orders this operation opened. Posts and receipts remain;
@@ -3030,9 +3074,9 @@ def temporary_seat(ship: Ship, tmux: Tmux, spec: SeatSpec, orders: list[post.Mes
                 or minimal_opening != seat.harness.minimal_check_task
                 or not seat.harness.requires_deferred_opening):
             raise ShipError('task-only opening requires the adapter-declared temporary check; no launch')
-    if installed_version is not None:
-        note = validate_selection(seat.spec, seat.harness, version=installed_version, installed=True)
-        seat._prepared_observation = installed_version, note
+    # A legacy bare version is a caller's hint. Only an executable observation
+    # can stand in for a new probe of this seat's adapter.
+    seat._check_program = program_observation
     store = post.Store(ship.runtime)
     storage_retired = False
     task_created = False

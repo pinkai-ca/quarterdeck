@@ -11,7 +11,6 @@ from __future__ import annotations
 import os
 import re
 import stat
-import subprocess
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -72,15 +71,8 @@ def program_version(argv: tuple[str, ...]) -> str | None:
 
     Read from the standard output first and the error stream second: pi 0.74.2 prints its version on the latter.
     """
-    try:
-        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    for stream in (done.stdout, done.stderr):
-        match = re.search(r"(?<![\d.])\d+\.\d+(?:\.\d+)?[A-Za-z0-9.+_-]*(?=\s|$)", stream)
-        if match:
-            return match.group(0)
-    return None
+    from .. import version_reading
+    return version_reading.program_version(argv)
 
 
 def program_where(harness) -> str | None:

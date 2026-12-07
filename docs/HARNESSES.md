@@ -92,7 +92,9 @@ reader reads the complete model field and leaves effort unset.
 
 Each harness proven live launched, took a long paste that the harness's own record confirmed, wrote a named file, posted a report with `qd post`, and had the turn read by Quarterdeck.
 
-Before it launches anything, a check reads the program's version. Its first row says `not found on the PATH` only when the program is not there: one that is there but gave no version is named as found, and its version as one that could not be read. A pinned program says `version could not be read from the pin`.
+Before it launches anything, a check reads the selected executable with the seat's PATH. If it finds the program but cannot read a version, the installed row gives a fixed reason. A check needs that observation for the executable it starts. A completed task proves what that launch could do, and an owned native record can show the version the program reported while running. For a pin, the hash verifies the staged file or bundle and the filename supplies its label.
+
+`qd up` shows the version from the selected executable's version command. It shows `unknown` when the version cannot be bound to the selected executable and the seat can still start. If an executable changes after a version has been recorded for the imminent start, the start gate stops that launch.
 
 Muse checks wait for this launch's contributor disclosure when its measured startup screen is still drawing. The check saves the frame used for its verdict, when available, in the owner-only `runtime/check/<check-seat>/startup/` directory. `styled.ansi` contains the original capture and `plain.txt` contains the same frame with styling removed.
 

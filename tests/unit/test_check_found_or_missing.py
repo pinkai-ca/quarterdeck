@@ -55,10 +55,10 @@ def installed_row(tmp_path, monkeypatch, version, *, program=None, pin=None) -> 
 def test_a_found_program_with_no_version_is_named_found(tmp_path, monkeypatch):
     failing = stand_in(tmp_path / 'bin', 'failing', f"print('{RAW}'); sys.exit(3)")
     detail = installed_row(tmp_path, monkeypatch, lambda: base.program_version((str(failing), '--version')))
-    assert detail.startswith('fake found, but its version could not be read · provider ')
+    assert detail.startswith('fake found, but its version could not be read: its version command exited with status 3 · provider ')
     assert 'not found' not in detail and RAW not in detail
     detail = installed_row(tmp_path / 'unrun', monkeypatch, lambda: None)
-    assert detail.startswith('fake found, but its version could not be read · provider ')
+    assert detail.startswith('fake found, but its version could not be read: its version command was not run · provider ')
 
 
 def test_not_found_is_only_for_a_program_that_is_not_there(tmp_path, monkeypatch):
@@ -70,8 +70,8 @@ def test_not_found_is_only_for_a_program_that_is_not_there(tmp_path, monkeypatch
 def test_a_pin_keeps_its_words(tmp_path, monkeypatch):
     program = stand_in(tmp_path / 'programs', 'synthetic-1.0', 'sys.exit(2)')
     detail = installed_row(tmp_path, monkeypatch, lambda: base.program_version((str(program), '--version')),
-                           pin=SimpleNamespace(path=program))
-    assert detail.startswith('fake version could not be read from the pin · provider ')
+                           pin=SimpleNamespace(path=program, bundle=None))
+    assert detail.startswith('fake version could not be read from the pin: its version command exited with status 2 · provider ')
     assert detail.endswith(f' · runs {program}')
 
 

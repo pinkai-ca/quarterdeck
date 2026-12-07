@@ -14,13 +14,16 @@ checks and goes, or exits.
 The command file holds the exec's words, a JSON list; or an object with those ``words`` and an ``environment``, which
 maps a variable's name to its value, set in this process before the exec, or to null, removed from it. That is how a
 launcher's own values reach its program without passing through tmux or any command line: an unjailed seat's proxy
-settings (jail_environment.PROXY), which may hold a user and password. The gate prints none of it.
+settings (jail_environment.PROXY), which may hold a user and password. The gate prints none of it. When the command carries executable evidence, the gate rechecks it
+against the launch PATH and directory just before exec.
 
 Standard library only, and no import of the framework: it runs before anything of the seat's program exists.
 """
 import json
 import os
 import secrets
+import shutil
+import stat
 import sys
 import time
 
@@ -86,10 +89,18 @@ def _command(raw):
     """The words and the environment of a command file, or None when it is not one of its two forms."""
     data = json.loads(raw)
     environment = {}
+    executable = None
     if isinstance(data, dict):
-        if set(data) != {'words', 'environment'} or not isinstance(data['environment'], dict):
+        if (set(data) - {'words', 'environment', 'executable'} or 'words' not in data
+                or not isinstance(data.get('environment', {}), dict)):
             return None
-        environment = data['environment']
+        environment = data.get('environment', {})
+        executable = data.get('executable')
+        if executable is not None and not (
+                isinstance(executable, dict) and set(executable) == {'program', 'path', 'identity'}
+                and isinstance(executable['program'], str) and isinstance(executable['path'], str)
+                and isinstance(executable['identity'], list) and len(executable['identity']) == 6):
+            return None
         if not all(isinstance(name, str) and name and '=' not in name and '\0' not in name
                    and (value is None or (isinstance(value, str) and '\0' not in value))
                    for name, value in environment.items()):
@@ -97,7 +108,27 @@ def _command(raw):
         data = data['words']
     if not isinstance(data, list) or not data or not all(isinstance(word, str) for word in data):
         return None
-    return data, environment
+    return data, environment, executable
+
+
+def program_identity(program, path, cwd):
+    """The selected entry and its resolved regular file, with stat identity."""
+    if os.sep in program:
+        candidate = shutil.which(os.path.join(cwd, program))
+    else:
+        search = os.pathsep.join(os.path.join(cwd, part) for part in path.split(os.pathsep))
+        candidate = shutil.which(program, path=search)
+    if candidate is None:
+        return None
+    try:
+        selected = os.path.abspath(candidate)
+        resolved = os.path.realpath(selected, strict=True)
+        info = os.stat(resolved)
+        if stat.S_ISREG(info.st_mode):
+            return selected, resolved, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def _start_ticks(pid):
@@ -146,7 +177,7 @@ def main(argv):
         command = _command(raw)
         if command is None:
             return 3
-        words, environment = command
+        words, environment, executable = command
     except Exception:
         _drop(folder)
         return 3  # anything it cannot read or check: it starts nothing
@@ -161,6 +192,10 @@ def main(argv):
         else:
             os.environ[name] = value
     try:
+        if executable is not None and program_identity(executable['program'], executable['path'], os.getcwd()
+                                                       ) != tuple(executable['identity']):
+            print('The executable changed after its version was read. The program did not start.', file=sys.stderr)
+            return 126
         os.execvp(words[0], words)
     except OSError:
         return 127  # the command could not be started: nothing else is tried

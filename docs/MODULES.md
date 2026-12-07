@@ -306,6 +306,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `grok_screen.py` | Grok's fullscreen composer, measured with and without color |
 | `grok_usage.py` | Grok's own ACP billing reader, with no provider HTTP client and no token handling |
 | `grok_workspace.py` | Grok's native folder trust for the whole repository |
+| `version_reading.py` | bounded program version commands and evidence tying their result to the selected executable |
 | `reader_stamp.py` | reader identities derived from files, independent of where Quarterdeck is installed |
 | `reading_scope.py` | one reading's own cache: a program's record that has not changed is read once within that reading, and nothing is kept beyond it |
 | `release_sources.py` | registry of adapters for release discovery, qualification and rollout |

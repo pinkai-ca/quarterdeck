@@ -30,14 +30,16 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 
-from . import first_install, trusted_files
+from . import first_install, trusted_files, version_reading
 from . import keyfile
 from . import check_outcome, harness as harnesses, durable, human_wake, pending, post, providers, record_owner, sandbox, standing
 from .door import Delivery, Door
 from .drill import Check, wait_for
 from .harness.base import _version_in_runtime, program_where, record_fingerprint
 from .harness.capabilities import screen_forms
-from .seat import Seat, collect_check_cleanup_notices, program_path, temporary_seat
+from .seat import (
+    ProgramObservationChanged, Seat, collect_check_cleanup_notices, program_path, seat_program_path, temporary_seat,
+)
 from .ship import Pool, SeatSpec, Ship, ShipError
 from . import ship as shipmod
 from .tmux import Tmux, TmuxError
@@ -219,17 +221,20 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
     harness = shipmod.program_adapter(ship, harness)
     pin = getattr(harness, 'program_pin', None)
     try:
-        version = _version_in_runtime(harness, ship.runtime)
+        observation = version_reading.observe(lambda: _version_in_runtime(harness, ship.runtime),
+                                              seat_program_path(ship, harness), ship.workspace,
+                                              synthetic=harness.synthetic)
     except shipmod.ProgramPinError as error:
         return [ProbeCheck("installed", False, str(error), 'installed')], None
+    version, unread = observation.version, observation.reason
     if pin is not None:
         where, selected = str(pin.path), pin.path
-        missing = "version could not be read from the pin"
+        missing = f"version could not be read from the pin: {unread}"
     else:
         where = program_where(harness)
         selected = harness.selected_program() if where is not None else None
-        missing = ("found, but its version could not be read" if program_found(harness, where)
-                   else "not found on the PATH")
+        missing = (f"found, but its version could not be read: {unread}" if
+                   observation.identity is not None or program_found(harness, where) else "not found on the PATH")
     checks = [ProbeCheck("installed", version is not None,
                     f"{name} {version or missing} · provider {providers.display(pool.provider)} · pool {pool.name}"
                     + (f" · runs {where}" if where else ""), 'installed')]
@@ -247,19 +252,23 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
     orders: list[post.Message] = []
     opening = getattr(harness, 'minimal_check_task', None) if minimal else None
     context = {'minimal_opening': opening} if opening is not None else {}
-    with temporary_seat(ship, tmux, spec, orders, "qd check", installed_version=version,
-                        check_inbox=True, **context) as seat:
-        options = {'requested_model': model} if model is not None else {}
-        if minimal:
-            options['minimal'] = True
-        checks += (_probe_task_opening(seat, opening, requested_model=model) if opening is not None
-                   else probe(seat.ship, seat, orders, **options))
-        if selected is not None:
-            launched = seat.launched()
-            recorded = launched.argv if launched is not None else ()
-            ran = str(selected) in (sandbox.program_argv(recorded)[:1] if pin is not None else recorded)
-            checks.append(ProbeCheck("the seat ran the program doctor shows", ran,
-                                     f"{selected} in launch.json" if ran else f"{selected} not in the seat's launch", 'program'))
+    try:
+        with temporary_seat(ship, tmux, spec, orders, "qd check", installed_version=version,
+                            check_inbox=True, program_observation=observation, **context) as seat:
+            options = {'requested_model': model} if model is not None else {}
+            if minimal:
+                options['minimal'] = True
+            checks += (_probe_task_opening(seat, opening, requested_model=model) if opening is not None
+                       else probe(seat.ship, seat, orders, **options))
+            if selected is not None:
+                launched = seat.launched()
+                recorded = launched.argv if launched is not None else ()
+                ran = sandbox.program_argv(recorded)[:1] == (str(selected),)
+                checks.append(ProbeCheck("the seat ran the program doctor shows", ran,
+                                         f"{selected} in launch.json" if ran else f"{selected} not in the seat's launch", 'program'))
+    except ProgramObservationChanged as error:
+        checks.append(ProbeCheck("launch version", False, str(error), 'launch'))
+        return checks, version
     if not all(c.passed is True for c in checks):
         return checks, version
     if minimal:
@@ -276,7 +285,8 @@ def _check(ship: Ship, name: str, tmux: Tmux, harness, model: str | None = None,
                               sandbox=like.sandbox if like else None)
         human_orders: list[post.Message] = []
         try:
-            with temporary_seat(ship, tmux, human_spec, human_orders, "qd check human wake", human=True, check_inbox=True) as human_seat:
+            with temporary_seat(ship, tmux, human_spec, human_orders, "qd check human wake", human=True,
+                                check_inbox=True, program_observation=observation) as human_seat:
                 try:
                     checks += [c if isinstance(c, ProbeCheck) else ProbeCheck(c.name, c.passed, c.detail, 'wake')
                                for c in probe_wake(human_seat, human_orders)]

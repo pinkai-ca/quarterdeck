@@ -54,6 +54,7 @@ _LAUNCH_SHARED = (
     ('ship.py', 'ship, pool and seat declaration; a reader takes the built spec and does not parse the ship file'),
     ('harness/home.py', 'credential home and program templates written at launch'),
     ('seat.py', 'seat launch and the program path; record ownership keeps the saved binding'),
+    ('version_reading.py', 'launch version commands and executable identity; no record interpretation'),
 )
 _CONTROL_SHARED = (
     ('__init__.py', 'package entry for the status line and the CLI; readers load it only as their package'),

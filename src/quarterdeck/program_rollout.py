@@ -1222,7 +1222,7 @@ def _check_destination(seat, pin, version, target):
     """Check the exact selected bundle, version and the destination adapter's resume."""
     pin.verified()
     observed, note = seat._observe_selection(seat.spec)
-    if observed != version:
+    if observed.version != version:
         raise Held('selected executable reports a different version')
     if target is not None and seat._require_resume(expected=target) != target:
         raise Held('selected executable could not prove the same resume target')
