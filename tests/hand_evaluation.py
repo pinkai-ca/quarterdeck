@@ -14,9 +14,11 @@ import re
 import secrets
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from urllib.parse import urlsplit
 import venv
 
@@ -25,9 +27,10 @@ if __name__ == '__main__':
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(SOURCE))
 
-from quarterdeck import disposable_lease, pool_fence, post, scratch_teardown, seat, service, ship  # noqa: E402
+from quarterdeck import disposable_lease, pool_fence, post, sandbox, scratch_teardown, seat, service, ship  # noqa: E402
 from quarterdeck.check import interruptible  # noqa: E402
 from quarterdeck.drill import wait_for  # noqa: E402
+from quarterdeck.harness.pi import THINKING_LEVELS  # noqa: E402
 from quarterdeck.tmux import Tmux, TmuxError  # noqa: E402
 
 PROGRAMS = {'pi', 'opencode'}
@@ -35,6 +38,7 @@ KINDS = {'test', 'search', 'inventory', 'log-triage', 'fixture', 'exact-edit', '
 FILE_LIMIT = 8 * 1024 * 1024
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 SHA256 = re.compile(r'[0-9a-f]{64}')
+COMMIT = re.compile(r'[0-9a-f]{40}')
 CASES = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
 
 
@@ -119,6 +123,19 @@ def checked_files(directory: Path, name: str, folder: str, files: dict[str, str]
 
 
 @dataclass(frozen=True)
+class HandSource:
+    commit: str
+    hand: str
+    pool: str
+
+    def __post_init__(self):
+        if not isinstance(self.commit, str) or not COMMIT.fullmatch(self.commit):
+            raise ValueError('hand declaration needs a full Git commit ID')
+        if any(not isinstance(name, str) or not CASES.fullmatch(name) for name in (self.hand, self.pool)):
+            raise ValueError('hand declaration needs a named hand and local pool')
+
+
+@dataclass(frozen=True)
 class Case:
     name: str
     program: str
@@ -128,7 +145,8 @@ class Case:
     inputs: dict[str, bytes]
     checker: Checker
     source_workspace: str | None
-    launch: dict[str, str | bool]
+    historical_source: HandSource | None
+    historical_model: str | None
 
     @classmethod
     def load(cls, directory: Path, name: str) -> Case:
@@ -138,13 +156,15 @@ class Case:
         program, kind = manifest['program'], manifest['kind']
         if program not in PROGRAMS or kind not in KINDS:
             raise ValueError('unsupported evaluation program or case kind')
-        launch = manifest.get('launch', {})
-        if not isinstance(launch, dict) or (launch and not (
-            (program == 'pi' and launch == {'effort': 'medium'})
-            or (program == 'opencode' and launch.keys() == {'enable_thinking'}
-                and launch['enable_thinking'] is True)
-        )):
-            raise ValueError('case launch must be empty, pi effort medium, or OpenCode thinking enabled')
+        provenance = manifest.get('provenance', {})
+        historical = None
+        model = None
+        if 'launch_declaration' in provenance:
+            reference = provenance['launch_declaration']
+            model = provenance['model']
+            if reference['path'] != 'ship.toml' or not isinstance(model, str) or not model:
+                raise ValueError('historical case needs a pinned ship.toml and a model')
+            historical = HandSource(reference['commit'], provenance['hand'], reference['declared_pool'])
         order = read_file(directory, f'{name}/order.txt').decode('utf-8')
         if not order.strip():
             raise ValueError('case order is empty')
@@ -161,8 +181,9 @@ class Case:
         expected = checked_files(directory, name, 'expected', checker.get('files', {}))
         if report is not None and not isinstance(report, str) or report is None and not expected:
             raise ValueError('case requires an exact report or expected file')
+        # Older manifests carry a hand-entered launch table. The declaration is the source of settings.
         return cls(name, program, kind, order, subject, fixtures,
-                   Checker(report, expected), source, launch)
+                   Checker(report, expected), source, historical, model)
 
     def stage(self, workspace: Path) -> WorkspaceRewrite:
         rewrite = WorkspaceRewrite(self.source_workspace, workspace)
@@ -182,17 +203,130 @@ class LocalEndpoint:
     model: str
 
     def __post_init__(self):
-        url = urlsplit(self.url)
+        try:
+            url = urlsplit(self.url)
+            port = url.port
+        except ValueError:
+            raise ValueError('endpoint must name an unkeyed loopback HTTP server with a port') from None
         if (not ship.valid_name(self.name) or url.scheme != 'http'
-                or url.hostname not in ('127.0.0.1', '::1') or not url.port
+                or url.hostname not in ('127.0.0.1', '::1') or not port
                 or url.username is not None or url.password is not None or url.query or url.fragment):
             raise ValueError('endpoint must name an unkeyed loopback HTTP server with a port')
         if not self.model or any(character.isspace() or not character.isprintable() for character in self.model):
             raise ValueError('select one nonempty model identifier')
 
 
-def declaration(name: str, case: Case, endpoint: LocalEndpoint) -> str:
+@dataclass(frozen=True)
+class HandProfile:
+    source: HandSource
+    declared: dict
+
+    def receipt(self, endpoint: LocalEndpoint) -> dict:
+        return dict(source={'path': 'ship.toml', **asdict(self.source)}, declared=self.declared, applied=None,
+                    adaptations=dict(seat='hand', sender='operator', session='crew', role='hand',
+                                     endpoint=endpoint.url, pool=endpoint.name, workspace='work/hand',
+                                     sandbox=True, remote_control=False, fresh='one new seat per case',
+                                     delivery='ordinary post after empty launch'))
+
+
+def read_hand_profile(repo: Path, source: HandSource, program: str, model: str) -> HandProfile:
+    """Project only the selected hand and route from the committed declaration."""
+    git = ['git', '--no-replace-objects', '-C', str(repo)]
+    try:
+        commit = subprocess.check_output([*git, 'rev-parse', '--verify', f'{source.commit}^{{commit}}'],
+                                         stderr=subprocess.DEVNULL, timeout=10).decode().strip()
+        if commit != source.commit:
+            raise ValueError
+        raw = subprocess.check_output([*git, 'cat-file', 'blob', f'{commit}:ship.toml'],
+                                      stderr=subprocess.DEVNULL, timeout=10)
+        declaration = tomllib.loads(raw.decode('utf-8'))
+        hand = declaration['seats'][source.hand]
+        pool = declaration['pools'][source.pool]
+        session = declaration['sessions'][hand['session']]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        raise ValueError('cannot read the named hand and pool at the pinned ship declaration') from None
+
+    routes = hand.get('pool', [])
+    routes = routes if isinstance(routes, list) else [routes]
+    selected = [route for route in routes if (route.get('pool') if isinstance(route, dict) else route) == source.pool]
+    if len(selected) != 1 or hand.get('role', source.hand) != 'hand' or session.get('human', False):
+        raise ValueError('source must name a declared non-human hand with one selected pool')
+    choice = selected[0] if isinstance(selected[0], dict) else hand
+    if choice.get('harness') != program or choice.get('model') != model:
+        raise ValueError('declared hand harness and model must match the requested case and model')
+    if pool.get('provider') != 'local' or 'api_key' in pool:
+        raise ValueError('declared hand must use an unkeyed local pool')
+    url = pool.get('endpoint')
+    if not isinstance(url, str):
+        raise ValueError('declared local pool needs a loopback endpoint')
+    LocalEndpoint(source.pool, url, model)
+    if urlsplit(url).path not in ('', '/', '/v1', '/v1/'):
+        raise ValueError('declared local pool needs a plain OpenAI-compatible endpoint URL')
+    limits = {key: pool.get(key) for key in ('context', 'output')}
+    if any(value is not None and (type(value) is not int or value <= 0) for value in limits.values()):
+        raise ValueError('declared context and output limits must be positive integers')
+    if all(limits.values()) and limits['output'] >= limits['context']:
+        raise ValueError('declared output limit must be smaller than context')
+
+    effort = choice.get('effort')
+    model_mode, effort_mode = choice.get('model_mode'), choice.get('effort_mode')
+    if (model_mode not in (None, 'named') or effort_mode not in (None, 'named', 'program-default')
+            or (effort is not None and (program != 'pi' or effort not in THINKING_LEVELS))
+            or (effort_mode == 'named' and effort is None)
+            or (effort_mode == 'program-default' and effort is not None)):
+        raise ValueError('unsupported declared model or effort selection for evaluation')
+    thinking = declared_thinking(choice.get('settings', {}), program, source.pool, model)
+    fresh = hand.get('fresh')
+    if fresh not in (None, 'after-order'):
+        raise ValueError('unsupported declared hand freshness policy')
+    launch = {key: hand.get(key, default) for key, default in
+              (('sandbox', None), ('up', True), ('remote_control', False))}
+    if any(value is not None and type(value) is not bool for value in launch.values()):
+        raise ValueError('invalid declared hand launch flags')
+    return HandProfile(source, dict(harness=program, model=model, model_mode=model_mode, effort=effort,
+                                    effort_mode=effort_mode, enable_thinking=thinking, endpoint=url,
+                                    provider='local', fresh=fresh, **limits, **launch))
+
+
+def declared_thinking(settings: dict, program: str, pool: str, model: str) -> bool | None:
+    if isinstance(settings, dict) and not settings:
+        return None
+    try:
+        if program != 'opencode' or settings.keys() != {'provider'}:
+            raise ValueError
+        provider = settings['provider'].get(pool, {})
+        models = provider.get('models', {})
+        selected = models.get(model, {})
+        if provider.keys() - {'models'} or selected.keys() - {'options'}:
+            raise ValueError
+        options = selected.get('options', {})
+        template = options.get('chat_template_kwargs', {})
+        if options.keys() - {'chat_template_kwargs'} or template.keys() - {'enable_thinking'}:
+            raise ValueError
+        thinking = template.get('enable_thinking')
+        if thinking is not None and type(thinking) is not bool:
+            raise ValueError
+        return thinking
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError('selected hand has unsupported model options for evaluation') from None
+
+
+def case_profile(case: Case, endpoint: LocalEndpoint, repo: Path, commit: str | None,
+                 hands: dict[str, str]) -> HandProfile:
+    if case.historical_source is not None and case.historical_model == endpoint.model:
+        source = case.historical_source
+    else:
+        hand = hands.get(case.program)
+        if not commit or not hand:
+            raise ValueError('select a pinned declaration and a named hand for this program and model')
+        source = HandSource(commit, hand, endpoint.name)
+    return read_hand_profile(repo, source, case.program, endpoint.model)
+
+
+def declaration(name: str, profile: HandProfile, endpoint: LocalEndpoint) -> str:
     quote = lambda value: json.dumps(value, ensure_ascii=False)
+    settings = profile.declared
+    limits = ''.join(f'{key} = {settings[key]}\n' for key in ('context', 'output') if settings[key] is not None)
     text = f"""[ship]
 name = {quote(name)}
 code = "checkout"
@@ -202,26 +336,76 @@ workspace = "work/hand"
 [pools.{quote(endpoint.name)}]
 provider = "local"
 endpoint = {quote(endpoint.url)}
-
+{limits}
 [sessions.crew]
 title = "Hand evaluation"
 
 [seats.hand]
 session = "crew"
 role = "hand"
-harness = {quote(case.program)}
+harness = {quote(settings['harness'])}
 pool = {quote(endpoint.name)}
 model = {quote(endpoint.model)}
 cwd = "work/hand"
 sandbox = true
 """
-    if 'effort' in case.launch:
-        text += f"effort = {quote(case.launch['effort'])}\n"
-    if 'enable_thinking' in case.launch:
+    for key in ('model_mode', 'effort', 'effort_mode'):
+        if settings[key] is not None:
+            text += f'{key} = {quote(settings[key])}\n'
+    if settings['enable_thinking'] is not None:
         text += (f"settings.provider.{quote(endpoint.name)}.models.{quote(endpoint.model)}."
-                 "options.chat_template_kwargs.enable_thinking = true\n")
+                 f"options.chat_template_kwargs.enable_thinking = {quote(settings['enable_thinking'])}\n")
     # Each case has its own fresh seat. There is no next order on this ship.
     return text
+
+
+def applied_profile(hand: seat.Seat, launched: seat.Launched, profile: HandProfile,
+                    endpoint: LocalEndpoint) -> dict:
+    """Verify the selected native launch and report only the options it actually got."""
+    settings = profile.declared
+    program = settings['harness']
+    argv = sandbox.program_argv(launched.argv)
+    spec = hand.ship.seat(hand.name)
+    applied = dict(harness=program, model=endpoint.model, pool=endpoint.name,
+                   endpoint=endpoint.url.rstrip('/'), model_mode=spec.model_mode, effort_mode=spec.effort_mode,
+                   effort=None, enable_thinking=None)
+    try:
+        native_model = endpoint.model if program == 'pi' else f'{endpoint.name}/{endpoint.model}'
+        if (launched.pool != endpoint.name or launched.resume is not None or launched.harness != program
+                or argv.count('--model') != 1 or argv[argv.index('--model') + 1] != native_model
+                or spec.model_mode != settings['model_mode'] or spec.effort_mode != settings['effort_mode']):
+            raise ValueError
+        if program == 'pi':
+            config = read_json(hand.home / 'agent/models.json')
+            provider = config['providers'][endpoint.name]
+            model, = (item for item in provider['models'] if item['id'] == endpoint.model)
+            effort = argv[argv.index('--thinking') + 1] if '--thinking' in argv else None
+            if (argv.count('--thinking') > 1 or effort != settings['effort']
+                    or argv[argv.index('--provider') + 1] != endpoint.name
+                    or provider['baseUrl'] != applied['endpoint']):
+                raise ValueError
+            reasoning = model.get('reasoning')
+            thinking_format = model.get('compat', {}).get('thinkingFormat')
+            if (reasoning is not None and type(reasoning) is not bool
+                    or thinking_format not in (None, 'qwen-chat-template')):
+                raise ValueError
+            applied.update(effort=effort, reasoning=reasoning, thinking_format=thinking_format,
+                           context=model['contextWindow'], output=model['maxTokens'])
+        else:
+            config = read_json(hand.home / 'config/opencode/opencode.json')
+            provider = config['provider'][endpoint.name]
+            model = provider['models'][endpoint.model]
+            thinking = model.get('options', {}).get('chat_template_kwargs', {}).get('enable_thinking')
+            if (thinking is not settings['enable_thinking'] or '--prompt' in argv
+                    or provider['options']['baseURL'] != applied['endpoint']):
+                raise ValueError
+            applied.update(enable_thinking=thinking, **{key: model['limit'][key] for key in ('context', 'output')})
+        if any(type(applied[key]) is not int or applied[key] <= 0 or
+               (settings[key] is not None and applied[key] != settings[key]) for key in ('context', 'output')):
+            raise ValueError
+    except (OSError, KeyError, IndexError, AttributeError, TypeError, ValueError):
+        raise ValueError('disposable adapter launch does not prove the declared hand profile') from None
+    return applied
 
 
 @dataclass
@@ -237,6 +421,7 @@ class Outcome:
     retained: str | None = None
     error: str | None = None
     workspace_rewrite: dict[str, str] | None = None
+    profile: dict | None = None
 
 
 def observe(hand: seat.Seat, store: post.Store, order: post.Message,
@@ -312,7 +497,7 @@ def client(folder: Path, socket: str):
                 os.environ[name] = value
 
 
-def run_case(case: Case, endpoint: LocalEndpoint, timeout: float, max_turns: int,
+def run_case(case: Case, profile: HandProfile, endpoint: LocalEndpoint, timeout: float, max_turns: int,
              result: Outcome) -> None:
     root = Path(tempfile.mkdtemp(prefix='qd-hand-eval-', dir='/tmp'))
     vm = None
@@ -324,7 +509,7 @@ def run_case(case: Case, endpoint: LocalEndpoint, timeout: float, max_turns: int
         rewrite = case.stage(workspace)
         if rewrite.source is not None:
             result.workspace_rewrite = {'source': rewrite.source, 'target': str(workspace)}
-        (folder / 'ship.toml').write_text(declaration(root.name, case, endpoint), encoding='utf-8')
+        (folder / 'ship.toml').write_text(declaration(root.name, profile, endpoint), encoding='utf-8')
         server = Tmux.private(root, use_environment=False)
         pool_fence.mark(root, life=max(1800, int(timeout) + 300))
         pool_fence.stage_copy(root, folder, folder, socket=server.socket)
@@ -340,6 +525,7 @@ def run_case(case: Case, endpoint: LocalEndpoint, timeout: float, max_turns: int
             if launched is None or not hand.is_up:
                 raise ship.ShipError('the disposable hand did not start')
             result.program_version = launched.version
+            result.profile['applied'] = applied_profile(hand, launched, profile, endpoint)
             # Match an order delivered by post to a running hand. An order already in the store
             # would become the hand's first input on its native launch command.
             order = store.new('order', vm.operator, hand.name, rewrite.text(case.order), subject=subject)
@@ -377,21 +563,25 @@ def finish(root: Path, vm: ship.Ship | None, server: Tmux | None, result: Outcom
         result.cleanup = 'removed'
 
 
-def run(directory: Path, names: list[str], endpoint: LocalEndpoint, output: Path,
-        timeout: float, max_turns: int) -> int:
+def run(directory: Path, names: list[str], endpoint: LocalEndpoint, output: Path, timeout: float,
+        max_turns: int, repo: Path, commit: str | None, hands: dict[str, str]) -> int:
     cases = [Case.load(directory, name) for name in names]
     if len(names) != len(set(names)):
         raise ValueError('select each case at most once per run')
+    profiles = [case_profile(case, endpoint, repo, commit, hands) for case in cases]
     output.mkdir(mode=0o700)
+    case_launch = {case.name: {key: profile.declared[key] for key in ('effort', 'enable_thinking')
+                               if profile.declared[key] is not None}
+                   for case, profile in zip(cases, profiles)}
     write_json(output / 'run.json', dict(endpoint=endpoint.name, url=endpoint.url, model=endpoint.model,
                                          cases=names, timeout_seconds=timeout, max_turns=max_turns,
-                                         case_launch={case.name: case.launch for case in cases}))
+                                         case_launch=case_launch))
     passed = True
-    for case in cases:
-        result = Outcome()
+    for case, profile in zip(cases, profiles):
+        result = Outcome(profile=profile.receipt(endpoint))
         try:
             with interruptible():
-                run_case(case, endpoint, timeout, max_turns, result)
+                run_case(case, profile, endpoint, timeout, max_turns, result)
         except KeyboardInterrupt:
             result.status = 'interrupted'
             raise
@@ -460,6 +650,11 @@ def main(argv=None) -> int:
     replay.add_argument('--endpoints', type=Path, required=True, help='JSON mapping endpoint names to loopback URLs')
     replay.add_argument('--endpoint', required=True)
     replay.add_argument('--model', required=True)
+    replay.add_argument('--declaration-repo', type=Path, required=True,
+                        help='local Git repository containing the committed ship.toml')
+    replay.add_argument('--declaration-commit', help='full ship declaration commit for cases by named hand')
+    replay.add_argument('--hand', action='append', default=[], metavar='PROGRAM=NAME',
+                        help='named hand on the selected pool and model for cases without a matching historical pin')
     replay.add_argument('--output', type=Path, required=True)
     replay.add_argument('--timeout', type=float, default=300)
     replay.add_argument('--max-turns', type=int, default=8)
@@ -476,7 +671,16 @@ def main(argv=None) -> int:
         if not isfinite(args.timeout) or not 0 < args.timeout <= 3600 or args.max_turns < 1:
             raise ValueError('require a timeout between 0 and 3600 seconds and a positive turn bound')
         endpoint = LocalEndpoint(args.endpoint, read_json(args.endpoints)[args.endpoint], args.model)
-        return run(args.cases, args.case, endpoint, args.output, args.timeout, args.max_turns)
+        hands = {}
+        for pair in args.hand:
+            program, _, hand = pair.partition('=')
+            if program not in PROGRAMS or program in hands or not CASES.fullmatch(hand):
+                raise ValueError('select one named hand per program using PROGRAM=NAME')
+            hands[program] = hand
+        if bool(hands) != bool(args.declaration_commit):
+            raise ValueError('supply the declaration commit and named hands together')
+        return run(args.cases, args.case, endpoint, args.output, args.timeout, args.max_turns,
+                   args.declaration_repo, args.declaration_commit, hands)
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f'hand evaluation: {error}', file=sys.stderr)
         return 2

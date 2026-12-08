@@ -22,6 +22,53 @@ SOURCE = '/example/work/hands/synthetic'
 CASE = 'copy-a-line'
 
 
+def committed_declaration(repo, program='pi', *, pool='local-a', model='qwen3.8-27b',
+                          effort=None, thinking=None, context=None, output=None):
+    repo.mkdir(exist_ok=True)
+    def git(*args):
+        return subprocess.check_output(['git', '-C', repo, *args], text=True).strip()
+
+    if not (repo / '.git').exists():
+        git('init', '-q')
+    text = f'''[ship]
+name = "generated"
+[sessions.crew]
+title = "Generated"
+[pools.{pool}]
+provider = "local"
+endpoint = "http://127.0.0.1:19/v1"
+config_dir = "generated-private-config"
+'''
+    for key, limit in (('context', context), ('output', output)):
+        if limit is not None:
+            text += f'{key} = {limit}\n'
+    text += f'''
+[seats.named]
+role = "hand"
+session = "crew"
+harness = "{program}"
+pool = "{pool}"
+model = "{model}"
+cwd = "generated-private-workspace"
+fresh = "after-order"
+'''
+    if effort is not None:
+        text += f'effort = "{effort}"\n'
+    if thinking is not None:
+        text += (f'settings.provider.{pool}.models."{model}".options.chat_template_kwargs.'
+                 f'enable_thinking = {json.dumps(thinking)}\n')
+        text += 'settings.provider.unrelated.options.apiKey = "generated-private-provider"\n'
+    text += '''
+[seats.other]
+settings.private = "generated-private-seat"
+'''
+    (repo / 'ship.toml').write_text(text)
+    git('add', 'ship.toml')
+    git('-c', 'user.name=Generated', '-c', 'user.email=generated@example.invalid',
+        'commit', '-qm', 'Generated hand declaration')
+    return git('rev-parse', 'HEAD')
+
+
 def make_case(root, name=CASE, program='pi', **metadata):
     folder = root / name
     input_bytes = f'workspace={SOURCE}\nsibling={SOURCE}-other\n'.encode()
@@ -80,14 +127,25 @@ def test_disposable_python_runs_the_real_isolated_launch_modules(tmp_path):
         assert relay.stderr.startswith('usage: python -m quarterdeck.endpoint_relay')
 
 
-@pytest.mark.parametrize('program,launch', [
-    ('pi', None), ('pi', {'effort': 'medium'}),
-    ('opencode', None), ('opencode', {'enable_thinking': True}),
+@pytest.mark.parametrize('program,model,effort,thinking,historical', [
+    ('pi', 'qwen3.8-27b', 'medium', None, True),
+    ('pi', 'generated-next-model', 'high', None, False),
+    ('opencode', 'qwen3.8-27b', None, None, True),
+    ('opencode', 'qwen3.8-27b', None, True, False),
+    ('opencode', 'generated-next-model', None, False, False),
 ])
-def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monkeypatch, program, launch):
+def test_replay_reads_the_declared_hand_and_records_the_real_adapter_options(
+    tmp_path, monkeypatch, program, model, effort, thinking, historical,
+):
     data = tmp_path / 'data'
-    body = make_case(data, program=program, **({'launch': launch} if launch else {}))
-    case = evaluation.Case.load(data, CASE)
+    repo = tmp_path / 'declarations'
+    original_pool = 'local-b' if historical else 'local-a'
+    ref = committed_declaration(repo, program, pool=original_pool, model=model,
+                                effort=effort, thinking=thinking, context=12000, output=2000)
+    provenance = {'hand': 'named', 'model': model,
+                  'launch_declaration': {'commit': ref, 'path': 'ship.toml', 'declared_pool': original_pool}}
+    body = make_case(data, program=program, provenance=provenance if historical else {},
+                     launch={'effort': 'wrong', 'enable_thinking': 'wrong'})
     root = tmp_path / 'qd-hand-eval-generated'
     root.mkdir(mode=0o700)
     events = []
@@ -97,9 +155,9 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
     monkeypatch.setattr(evaluation.Tmux, 'private', lambda path, **_: server if path == root else None)
     monkeypatch.setenv('QD_SHIP', 'ambient')
     monkeypatch.setenv('QD_SEAT', 'ambient-seat')
-    monkeypatch.setattr(model_endpoint, 'models', lambda url, *, api_key: [model_endpoint.Served('qwen3.8-27b')])
+    monkeypatch.setattr(model_endpoint, 'models', lambda url, *, api_key: [model_endpoint.Served(model)])
     interpreter = sys.executable
-    hand = SimpleNamespace(name='hand', is_up=True, launched=lambda: SimpleNamespace(version='test-build'),
+    hand = SimpleNamespace(name='hand', is_up=True,
                            harness=SimpleNamespace(state=lambda _: State(turns=1)))
 
     def bring_up(vm, transport):
@@ -116,27 +174,27 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
         empty = evaluation.seat.Seat(vm, spec, transport)
         assert empty.first_message() == (None, [])
         home = vm.runtime / 'seats/hand/home'
+        hand.home = home
         brief = vm.runtime / 'brief/hand.md'
         adapter = PiHarness() if program == 'pi' else OpenCodeHarness()
         adapter.build_home(home, spec, pool, None)
         argv = adapter.launch(spec, pool, home, brief, None, None).argv
+        hand.launched = lambda: SimpleNamespace(version='test-build', pool='local-a', harness=program,
+                                                resume=None, argv=argv)
         assert argv[argv.index('--model') + 1] == (
-            'qwen3.8-27b' if program == 'pi' else 'local-a/qwen3.8-27b'
+            model if program == 'pi' else f'local-a/{model}'
         )
         if program == 'pi':
             provider = evaluation.read_json(home / 'agent/models.json')['providers']['local-a']
             assert provider['baseUrl'] == pool.endpoint
-            assert provider['models'][0]['reasoning'] is bool(launch)
-            if launch:
-                assert argv[argv.index('--thinking') + 1] == 'medium'
-            else:
-                assert '--thinking' not in argv
+            assert provider['models'][0]['reasoning'] is True
+            assert argv[argv.index('--thinking') + 1] == effort
         else:
             provider = evaluation.read_json(home / 'config/opencode/opencode.json')['provider']['local-a']
             assert provider['options']['baseURL'] == pool.endpoint
-            selected = provider['models']['qwen3.8-27b']
+            selected = provider['models'][model]
             assert selected.get('options', {}) == (
-                {'chat_template_kwargs': {'enable_thinking': True}} if launch else {}
+                {'chat_template_kwargs': {'enable_thinking': thinking}} if thinking is not None else {}
             )
             assert '--prompt' not in argv
         events.append('seat started')
@@ -173,28 +231,59 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
     monkeypatch.setattr(evaluation.seat, 'bring_down', lambda *_: events.append('seat down'))
     monkeypatch.setattr(evaluation, 'wait_for', deliver_and_report)
 
-    result = evaluation.Outcome()
-    evaluation.run_case(case, evaluation.LocalEndpoint('local-a', 'http://127.0.0.1:9/v1', 'qwen3.8-27b'),
-                        10, 4, result)
-    assert result.status == 'reported' and result.turns == 1 and result.delivered, result.error
-    assert result.program_version == 'test-build'
-    assert result.verdict['passed'] and result.workspace_rewrite['source'] == SOURCE
-    assert result.cleanup == 'removed' and not root.exists()
+    output = tmp_path / 'run'
+    endpoint = evaluation.LocalEndpoint('local-a', 'http://127.0.0.1:9/v1', model)
+    assert evaluation.run(data, [CASE], endpoint, output, 10, 4, repo,
+                          None if historical else ref, {} if historical else {program: 'named'}) == 0
+    result = evaluation.read_json(output / f'{CASE}.json')
+    assert result['status'] == 'reported' and result['turns'] == 1 and result['delivered']
+    assert result['program_version'] == 'test-build'
+    assert result['verdict']['passed'] and result['workspace_rewrite']['source'] == SOURCE
+    assert result['cleanup'] == 'removed' and not root.exists()
+    receipt = result['profile']
+    assert receipt['source'] == dict(path='ship.toml', commit=ref, hand='named', pool=original_pool)
+    assert receipt['declared']['endpoint'] == 'http://127.0.0.1:19/v1'
+    assert receipt['declared']['fresh'] == 'after-order'
+    assert receipt['adaptations']['seat'] == 'hand' and receipt['adaptations']['workspace'] == 'work/hand'
+    assert receipt['adaptations']['sandbox'] is True and 'ordinary post' in receipt['adaptations']['delivery']
+    for key, value in dict(harness=program, model=model, effort=effort, enable_thinking=thinking,
+                           context=12000, output=2000).items():
+        assert receipt['declared'][key] == receipt['applied'][key] == value
+    assert receipt['applied']['endpoint'] == endpoint.url
+    assert 'generated-private' not in json.dumps(result)
     assert os.environ['QD_SHIP'] == 'ambient' and os.environ['QD_SEAT'] == 'ambient-seat'
     assert sys.executable == interpreter
     assert events == ['seat started', 'lease checked', 'service started', 'order delivered',
                       'service stopped', 'seat down', 'server closed']
 
 
-@pytest.mark.parametrize('program,launch', [
-    ('pi', None), ('pi', {'effort': 'high'}), ('pi', {'enable_thinking': True}),
-    ('opencode', {'effort': 'medium'}), ('opencode', {'enable_thinking': False}),
-    ('opencode', {'enable_thinking': 1}), ('opencode', {'enable_thinking': True, 'model': 'other'}),
-])
-def test_case_launch_accepts_only_the_measured_program_settings(tmp_path, program, launch):
-    make_case(tmp_path, program=program, launch=launch)
-    with pytest.raises(ValueError, match='case launch must be'):
-        evaluation.Case.load(tmp_path, CASE)
+def test_alternate_model_requires_its_own_declaration_and_historical_pin_wins(tmp_path):
+    repo = tmp_path / 'declarations'
+    historical = committed_declaration(repo, effort='medium')
+    current = committed_declaration(repo, model='generated-next-model', effort='high')
+    data = tmp_path / 'data'
+    make_case(data, provenance=dict(hand='named', model='qwen3.8-27b', launch_declaration={
+        'commit': historical, 'path': 'ship.toml', 'declared_pool': 'local-a',
+    }))
+    case = evaluation.Case.load(data, CASE)
+    qwen = evaluation.LocalEndpoint('local-a', 'http://127.0.0.1:9/v1', 'qwen3.8-27b')
+    alternate = evaluation.LocalEndpoint('local-a', qwen.url, 'generated-next-model')
+    old = evaluation.case_profile(case, qwen, repo, current, {'pi': 'named'})
+    assert old.source.commit == historical and old.declared['effort'] == 'medium'
+    with pytest.raises(ValueError, match='pinned declaration'):
+        evaluation.case_profile(case, alternate, repo, None, {})
+    with pytest.raises(ValueError, match='harness and model must match'):
+        evaluation.case_profile(case, alternate, repo, historical, {'pi': 'named'})
+    new = evaluation.case_profile(case, alternate, repo, current, {'pi': 'named'})
+    assert new.source.commit == current and new.declared['effort'] == 'high'
+
+
+def test_unsupported_selected_options_do_not_end_up_in_output():
+    with pytest.raises(ValueError, match='unsupported model options') as error:
+        evaluation.declared_thinking({'provider': {'local': {'models': {'model': {
+            'options': {'apiKey': 'generated-private-option'}
+        }}}}}, 'opencode', 'local', 'model')
+    assert 'generated-private' not in str(error.value)
 
 
 @pytest.mark.parametrize('mode,turns,status', [
@@ -224,21 +313,21 @@ def test_held_cleanup_stops_the_next_case(tmp_path, monkeypatch):
     make_case(data, 'second')
     seen = []
 
-    def run(case, endpoint, timeout, max_turns, result):
+    def run(case, profile, endpoint, timeout, max_turns, result):
         seen.append(case.name)
         evaluation.finish(tmp_path / 'held', None,
                           SimpleNamespace(close=lambda: False, held='exit unproved'), result)
 
     monkeypatch.setattr(evaluation, 'run_case', run)
     output = tmp_path / 'run'
-    endpoint = evaluation.LocalEndpoint('local', 'http://127.0.0.1:9/v1', 'model')
-    assert evaluation.run(data, [CASE, 'second'], endpoint, output, 10, 4) == 1
+    endpoint = evaluation.LocalEndpoint('local-a', 'http://127.0.0.1:9/v1', 'qwen3.8-27b')
+    repo = tmp_path / 'declarations'
+    ref = committed_declaration(repo, effort='medium')
+    assert evaluation.run(data, [CASE, 'second'], endpoint, output, 10, 4, repo, ref, {'pi': 'named'}) == 1
     assert seen == [CASE] and not (output / 'second.json').exists()
-    assert evaluation.read_json(output / 'run.json')['case_launch'] == {
-        CASE: {'effort': 'medium'}, 'second': {},
-    }
     saved = evaluation.read_json(output / f'{CASE}.json')
     assert saved['cleanup'] == 'held' and saved['error'] == 'exit unproved'
+    assert saved['profile']['declared']['effort'] == 'medium' and saved['profile']['applied'] is None
 
 
 def test_export_keeps_model_and_endpoint_identifiers_in_the_separate_label_key(tmp_path):
@@ -252,12 +341,13 @@ def test_export_keeps_model_and_endpoint_identifiers_in_the_separate_label_key(t
         run.mkdir()
         evaluation.write_json(run / 'run.json', dict(cases=[CASE], endpoint=endpoint, url=url, model=model))
         result = evaluation.Outcome(status='reported', report=f'{model.upper()} says {endpoint} at {url}',
-                                    verdict={'passed': True}, cleanup='removed')
+                                    verdict={'passed': True}, cleanup='removed',
+                                    profile={'source': {'hand': 'generated-profile-marker'}})
         evaluation.write_json(run / f'{CASE}.json', asdict(result))
     judge, key = tmp_path / 'judge', tmp_path / 'labels.json'
     evaluation.export(data, runs, judge, key)
     visible = (judge / 'results.json').read_text()
-    assert all(value not in visible.lower() for value in [*identifiers, endpoint, url])
+    assert all(value not in visible.lower() for value in [*identifiers, endpoint, url, 'generated-profile-marker'])
     package = json.loads(visible)
     mapping = evaluation.read_json(key)
     assert {row['label'] for row in package} == set(mapping) == {'Run 1', 'Run 2'}
