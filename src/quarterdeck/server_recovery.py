@@ -1,8 +1,14 @@
 """Bring a ship back when its own tmux server has gone: proved, bounded, and through qd up's own path.
 
-A seat counts as formerly up while its launch.json exists; qd down deletes it, so a deliberate down is never
-resurrected. The server counts as gone only when its explicit socket is absent or refuses a connection and every
-formerly-up launch's process is dead, so no second owner can exist. Anything else is unknown and starts nothing.
+A seat counts as formerly up while its launch.json exists; qd down deletes it, so a finished down is never
+resurrected. A down that is not finished yet keeps launch.json, so recovery leaves down every seat that today's own
+records show was being taken down (``down_hold``): a retirement record in any form, a refused relaunch, or a held
+sandbox. It uses no attempt for it and starts nothing; the ordinary retirement step settles it, and a restart's own
+intent finishes a restart once its old launch is retired (relaunch_intent). Two crash windows leave launch.json
+alone, as a real loss does, and recover as before: inside qd down after its pane closed and before its retirement
+record was written, and inside a retirement after that record was removed and before launch.json was. The server
+counts as gone only when its explicit socket is absent or refuses a connection and every formerly-up launch's
+process is dead, so no second owner can exist. Anything else is unknown and starts nothing.
 At most two attempts in an hour, each written durably before any effect: a crash counts, a clock that runs
 backwards counts as exhausted, and a third attempt or any bring-up that is not whole stops until a person runs
 qd up (law: nothing-waits-silently; law: context-is-cache).
@@ -36,7 +42,7 @@ def read(runtime: Path) -> dict:
     try:
         data = json.loads(state_path(runtime).read_text())
     except FileNotFoundError:
-        return dict(format=FORMAT, attempts=[], stopped=None, unknown=None)
+        return dict(format=FORMAT, attempts=[], stopped=None, unknown=None, held=[])
     except (OSError, ValueError, UnicodeError):
         raise ShipError('ship server recovery state unreadable; inspect runtime/recovery/ship-server.json') from None
     if (not isinstance(data, dict) or data.get('format') != FORMAT or not isinstance(data.get('attempts'), list)
@@ -44,6 +50,9 @@ def read(runtime: Path) -> dict:
         raise ShipError('ship server recovery state unreadable; inspect runtime/recovery/ship-server.json')
     data.setdefault('stopped', None)
     data.setdefault('unknown', None)
+    if not isinstance(data.get('held', []), list) or any(not isinstance(item, str) for item in data.get('held', [])):
+        raise ShipError('ship server recovery state unreadable; inspect runtime/recovery/ship-server.json')
+    data.setdefault('held', [])
     return data
 
 
@@ -111,6 +120,32 @@ def formerly_up(ship: Ship, tmux) -> tuple[list, list[str]]:
     return members, stray
 
 
+def down_hold(seat) -> str | None:
+    """Why recovery leaves this seat down, or None: one of today's records shows it was being taken down. Called only
+    once the seat's old launch process is proved gone. Each reading fails closed: a record that cannot be read holds."""
+    from . import jail_end
+    from .seat import REFUSED_RELAUNCH
+    name = seat.name
+    unreadable = (f'{name} stays down: the ship cannot tell whether it was being shut down, so nothing will start it '
+                  f'by itself; a person decides, with qd up {name}')
+    try:
+        sandbox = jail_end.held(seat.trusted)
+        if sandbox is not None:
+            return jail_end.words(name, sandbox)
+        if os.path.lexists(seat.trusted / REFUSED_RELAUNCH):
+            return (f'{name} stays down: it could not be started again while its old program was still ending; '
+                    f'nothing will start it until someone runs qd up {name}')
+        held = seat.retiring()
+    except Exception:
+        return unreadable
+    if held is None:
+        return None
+    if held['pid'] is None:
+        return unreadable
+    return (f'{name} stays down: it was being shut down when the ship\'s terminal server stopped; its program has '
+            'ended and the shutdown is finishing; nothing will start it by itself')
+
+
 def window(data: dict, moment: datetime) -> tuple[int, bool]:
     """Attempts within the last hour, and whether the clock is unknown (it reads earlier than an attempt)."""
     count, backwards = 0, False
@@ -167,11 +202,13 @@ def pass_once(service) -> str | None:
         # its sessions to its own, and the next pass recovers it there.
         return _settle_unknown(runtime, data, "the ship ran on tmux's default server; it is recovered on its own "
                                               "server once the service has followed it there")
-    eligible, choosing = [], []
+    eligible, choosing, held = [], [], []
     for seat, proved in launches:
         try:
             with seat._lifecycle(automatic=True):
-                if (relaunch_intent.pending_server_choice(ship, seat.name)
+                if reason := down_hold(seat):  # first: a seat being taken down is never recovery's to start
+                    held.append(reason)
+                elif (relaunch_intent.pending_server_choice(ship, seat.name)
                         or resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR):
                     choosing.append(seat.name)
                 else:
@@ -179,20 +216,23 @@ def pass_once(service) -> str | None:
         except ShipError:
             return _settle_unknown(runtime, data, f'{seat.name} lifecycle busy; waiting, no attempt used')
     if not eligible:
-        return _settle_unknown(runtime, data, None)  # the intent's own status names what holds these seats
+        told = _held(service, data, held)  # said once per change, never on every pass; an attempt's report says it
+        _settle_unknown(runtime, data, None, held)  # the intent's own status names what holds the choosing seats
+        return f'held: {"; ".join(held)}' if told else None
     moment = now()
     count, backwards = window(data, moment)
     if backwards or count >= LIMIT:
         data['stopped'] = ('the clock reads earlier than the last attempt' if backwards
                            else f'{count} attempts in the last hour')
-        data['unknown'] = None
+        data['unknown'], data['held'] = None, held
         save(runtime, data)
         relaunch_intent.clear_all(ship, 'ship server recovery stopped', keep_server_choices=True)
-        _report(service, f'ship tmux server gone; recovery stopped ({data["stopped"]}); needs a human: qd up')
+        _report(service, f'ship tmux server gone; recovery stopped ({data["stopped"]}); needs a human: qd up'
+                         + ''.join(f'; {reason}' for reason in held))
         return 'stopped'
     attempt = dict(at=moment.isoformat(), outcome='started', seats=[seat.name for seat, _ in eligible])
     data['attempts'].append(attempt)
-    data['unknown'] = None
+    data['unknown'], data['held'] = None, held
     save(runtime, data)  # consumed before any effect: a crash after this line still counts
     from . import fresh_handoff, ship as shipmod
     from .harness import resume_target
@@ -210,6 +250,10 @@ def pass_once(service) -> str | None:
                 with seat._lifecycle(automatic=True):
                     if seat.launched() != proved:
                         downed.append(seat.name)
+                        continue
+                    if reason := down_hold(seat):  # taken down since the first reading: left down, said with the rest
+                        held.append(reason)
+                        data['held'] = held
                         continue
                     if (relaunch_intent.pending_server_choice(ship, seat.name)
                             or resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR):
@@ -256,16 +300,27 @@ def pass_once(service) -> str | None:
     note += f'; not declared, left alone: {", ".join(stray)}' if stray else ''
     note += f'; taken down meanwhile, left down: {", ".join(downed)}' if downed else ''
     note += f'; unfinished pool choice, left down: {", ".join(choosing)}' if choosing else ''
+    note += ''.join(f'; {reason}' for reason in held)
     _report(service, f'ship tmux server was gone; recovered {len(brought)} seat(s) '
                      f'({", ".join(seat.name for seat in brought)}), attempt {k} of {LIMIT} this hour{note}')
     return 'recovered'
 
 
-def _settle_unknown(runtime: Path, data: dict, reason: str | None) -> str | None:
-    if data.get('unknown') != reason:
-        data['unknown'] = reason
+def _settle_unknown(runtime: Path, data: dict, reason: str | None, held: list[str] | None = None) -> str | None:
+    """Save the reading when it changed: an unknown server's reason, and the seats left down (none unless given)."""
+    held = held or []
+    if data.get('unknown') != reason or data.get('held', []) != held:
+        data['unknown'], data['held'] = reason, held
         save(runtime, data)
     return f'unknown: {reason}' if reason else None
+
+
+def _held(service, data: dict, held: list[str]) -> bool:
+    """Report the seats left down to the systems seats (or the desk) when that set changes: once, never each pass."""
+    if not held or data.get('held', []) == held:
+        return False
+    _report(service, 'ship tmux server gone; ' + '; '.join(held))
+    return True
 
 
 def _report(service, text: str) -> None:
@@ -287,6 +342,7 @@ def status(runtime: Path) -> list[str]:
         lines.append(f'ship server gone: recovery stopped ({data["stopped"]}); needs a human: qd up')
     elif data['unknown']:
         lines.append(f'ship server unknown: {data["unknown"]}')
+    lines += data['held']  # the desk's words as they are, each while it lasts
     return lines
 
 
