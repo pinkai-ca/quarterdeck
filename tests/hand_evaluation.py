@@ -40,6 +40,8 @@ DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 SHA256 = re.compile(r'[0-9a-f]{64}')
 COMMIT = re.compile(r'[0-9a-f]{40}')
 CASES = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
+# The crew's normal width with the same paste headroom as the daily private checks.
+EVALUATION_PANE_SIZE = f"{seat.CREW_DEFAULT_SIZE.split('x', 1)[0]}x50"
 
 
 def read_file(root: Path, name: str) -> bytes:
@@ -422,6 +424,7 @@ class Outcome:
     error: str | None = None
     workspace_rewrite: dict[str, str] | None = None
     profile: dict | None = None
+    pane_geometry: dict | None = None
 
 
 def observe(hand: seat.Seat, store: post.Store, order: post.Message,
@@ -463,6 +466,13 @@ class CheckoutEnvironment(venv.EnvBuilder):
     def post_setup(self, context):
         self.python = Path(context.env_exec_cmd)
         (Path(context.lib_path) / 'quarterdeck-checkout.pth').write_text(f'{SOURCE}\n', encoding='utf-8')
+
+
+class EvaluationTmux(Tmux):
+    """Set the session's size through Seat's normal window creation path."""
+
+    def new_session(self, name, env=None, *, default_size=EVALUATION_PANE_SIZE):
+        return super().new_session(name, env=env, default_size=default_size)
 
 
 @contextmanager
@@ -510,7 +520,7 @@ def run_case(case: Case, profile: HandProfile, endpoint: LocalEndpoint, timeout:
         if rewrite.source is not None:
             result.workspace_rewrite = {'source': rewrite.source, 'target': str(workspace)}
         (folder / 'ship.toml').write_text(declaration(root.name, profile, endpoint), encoding='utf-8')
-        server = Tmux.private(root, use_environment=False)
+        server = EvaluationTmux.private(root, use_environment=False)
         pool_fence.mark(root, life=max(1800, int(timeout) + 300))
         pool_fence.stage_copy(root, folder, folder, socket=server.socket)
         vm = ship.load(folder)
@@ -525,6 +535,10 @@ def run_case(case: Case, profile: HandProfile, endpoint: LocalEndpoint, timeout:
             if launched is None or not hand.is_up:
                 raise ship.ShipError('the disposable hand did not start')
             result.program_version = launched.version
+            pane = hand.pane()
+            result.pane_geometry = dict(requested=EVALUATION_PANE_SIZE,
+                                        width=None if pane is None else pane.width,
+                                        height=None if pane is None else pane.height)
             result.profile['applied'] = applied_profile(hand, launched, profile, endpoint)
             # Match an order delivered by post to a running hand. An order already in the store
             # would become the hand's first input on its native launch command.

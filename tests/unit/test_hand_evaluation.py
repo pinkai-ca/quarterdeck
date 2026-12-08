@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -127,6 +128,24 @@ def test_disposable_python_runs_the_real_isolated_launch_modules(tmp_path):
         assert relay.stderr.startswith('usage: python -m quarterdeck.endpoint_relay')
 
 
+def test_disposable_session_sizes_the_terminal_before_the_stand_in_starts(tmp_path):
+    with tempfile.TemporaryDirectory(prefix='qd-eval-size-', dir='/tmp') as folder:
+        server = evaluation.EvaluationTmux.private(Path(folder), use_environment=False)
+        try:
+            session = server.new_session('Hand evaluation', env={'QD_SHIP': str(tmp_path)})
+            assert server.run('show-options', '-v', '-t', session.id, 'default-size').strip() == '120x50'
+            pane = server.new_window('Hand evaluation', 'stand-in', tmp_path,
+                                     ['/bin/sh', '-c', 'stty size; exec cat'])
+            assert evaluation.wait_for(lambda: '50 120' in server.capture(pane.id).splitlines(), 3)
+            actual = server.pane(pane.id)
+            assert (actual.width, actual.height) == (120, 50)
+            payload = 'generated\n' * 9
+            needed = PiHarness().minimum_pane_rows(payload, actual.width, '0.79.0')
+            assert needed == 34 and needed <= actual.height
+        finally:
+            assert server.close(), server.held
+
+
 @pytest.mark.parametrize('program,model,effort,thinking,historical', [
     ('pi', 'qwen3.8-27b', 'medium', None, True),
     ('pi', 'generated-next-model', 'high', None, False),
@@ -152,7 +171,7 @@ def test_replay_reads_the_declared_hand_and_records_the_real_adapter_options(
     server = SimpleNamespace(socket=str(root / 'unused-socket'),
                              close=lambda: events.append('server closed') or True)
     monkeypatch.setattr(evaluation.tempfile, 'mkdtemp', lambda **_: str(root))
-    monkeypatch.setattr(evaluation.Tmux, 'private', lambda path, **_: server if path == root else None)
+    monkeypatch.setattr(evaluation.EvaluationTmux, 'private', lambda path, **_: server if path == root else None)
     monkeypatch.setenv('QD_SHIP', 'ambient')
     monkeypatch.setenv('QD_SEAT', 'ambient-seat')
     monkeypatch.setattr(model_endpoint, 'models', lambda url, *, api_key: [model_endpoint.Served(model)])
@@ -170,6 +189,7 @@ def test_replay_reads_the_declared_hand_and_records_the_real_adapter_options(
         assert vm.jailed(spec) and pool.endpoint == 'http://127.0.0.1:9/v1'
         hand.ship = vm
         hand.record = lambda: vm.runtime / 'generated-record'
+        hand.pane = read_geometry
         assert 'report' in standing.brief(vm, spec).text
         empty = evaluation.seat.Seat(vm, spec, transport)
         assert empty.first_message() == (None, [])
@@ -198,6 +218,11 @@ def test_replay_reads_the_declared_hand_and_records_the_real_adapter_options(
             )
             assert '--prompt' not in argv
         events.append('seat started')
+
+    def read_geometry():
+        assert post.Store(hand.ship.runtime).all() == []
+        events.append('geometry read')
+        return SimpleNamespace(width=120, height=49)
 
     def start(vm, *, qd):
         assert qd == vm.folder / 'commands/bin/qd' and os.access(qd, os.X_OK)
@@ -238,6 +263,7 @@ def test_replay_reads_the_declared_hand_and_records_the_real_adapter_options(
     result = evaluation.read_json(output / f'{CASE}.json')
     assert result['status'] == 'reported' and result['turns'] == 1 and result['delivered']
     assert result['program_version'] == 'test-build'
+    assert result['pane_geometry'] == dict(requested='120x50', width=120, height=49)
     assert result['verdict']['passed'] and result['workspace_rewrite']['source'] == SOURCE
     assert result['cleanup'] == 'removed' and not root.exists()
     receipt = result['profile']
@@ -253,7 +279,7 @@ def test_replay_reads_the_declared_hand_and_records_the_real_adapter_options(
     assert 'generated-private' not in json.dumps(result)
     assert os.environ['QD_SHIP'] == 'ambient' and os.environ['QD_SEAT'] == 'ambient-seat'
     assert sys.executable == interpreter
-    assert events == ['seat started', 'lease checked', 'service started', 'order delivered',
+    assert events == ['seat started', 'lease checked', 'service started', 'geometry read', 'order delivered',
                       'service stopped', 'seat down', 'server closed']
 
 
