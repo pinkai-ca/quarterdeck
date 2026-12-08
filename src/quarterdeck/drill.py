@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -21,13 +22,14 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 
 from . import harness as harnesses, human_wake, inbox_watch, input_receipt, lifecycle, pool_fence, post, seat as seatmod, seat_files, scratch_teardown, service, ship as shipmod, standing, watch
-from . import disposable_lease, drill_settlement, end_proof, service_wait, shutdown
+from . import disposable_lease, drill_settlement, end_proof, post_dir, service_wait, shutdown
 from .follow_geometry import mark_disposable
 from .post import Attempts, Store
 from .pending import DRILL_CAPTURE_MARKER, WAIT_SECONDS, current_identity, journals
 from .harness.synthetic_control import Rendezvous, events, is_evidence_file
 from .harness.types import Input
 from .seat import Seat
+from .ship import ShipError
 from .tmux import Tmux, TmuxError
 
 DRYDOCK = standing.PROJECT_DIR / "ships" / "drydock"
@@ -149,30 +151,80 @@ class Drill:
         # receipt. Wait for both observable facts, keeping the exact-once check.
         wait_for(lambda: all(not self.store.is_open(o) and any(a.accepted for a in self.attempts.for_message(o.id))
                              for o in orders.values()), self.patience * 2)
-        receipt_deadline = time.monotonic() + self.patience
-        for (sender, to), order in orders.items():
+        grace_deadline = time.monotonic() + self.patience
+        observations, waiting = {}, set()
+        for pair, order in orders.items():
             report = self.store.closing_report(order)
+            dropped = False
+            if report is None:
+                dropped = self._report_in_drop(order)
+                # Filing publishes before removing the drop. A report that moved
+                # during the scan is already canonical.
+                report = self.store.closing_report(order)
             attempts = self.attempts.for_message(order.id)
-            if report is not None and not any(a.accepted for a in attempts):
-                # The global wait may expire just before this report appears.
-                # Reported orders share one extra window, not one per order.
-                remaining = max(0.0, receipt_deadline - time.monotonic())
-                wait_for(lambda: any(a.accepted for a in self.attempts.for_message(order.id)), remaining)
+            observations[pair] = report, attempts, dropped
+            if (dropped or report is not None) and (report is None or not any(a.accepted for a in attempts)):
+                waiting.add(pair)
+        # Every eligible order shares one extra window from the end of the
+        # global wait. A drop can earn time, but only the store can close.
+        while waiting and (remaining := grace_deadline - time.monotonic()) > 0:
+            time.sleep(min(0.1, remaining))
+            for pair, order in orders.items():
+                if time.monotonic() > grace_deadline:
+                    break
+                report, _, dropped = observations[pair]
+                if pair in waiting:
+                    report = self.store.closing_report(order)
+                elif report is None:
+                    continue  # a missing report never gets another order's grace
+                # Even a closed order can gain a duplicate receipt while
+                # another order is still using the shared window.
                 attempts = self.attempts.for_message(order.id)
+                if time.monotonic() > grace_deadline:
+                    break
+                observations[pair] = report, attempts, dropped
+                if report is not None and any(a.accepted for a in attempts):
+                    waiting.discard(pair)
+        closed = 0
+        for (sender, to), (report, attempts, dropped) in observations.items():
+            closed += report is not None
             results = [a.result for a in attempts if a.accepted]
             ok = report is not None and len(results) == 1
             how = f"{results[0]}" if results else "never delivered"
             states = [a.result or 'unfinished' for a in attempts]
+            closure = report.short if report else 'nobody'
+            queued = '; matching report seen in drop' if dropped else ''
             self.check(f"{label}: {sender} → {to}", ok,
-                       f"delivered once by {how}; attempts {states}; closed by {report.short if report else 'nobody'}")
-        closed = all(not self.store.is_open(o) for o in orders.values())
-        self.check(f"{label}: every order closed", bool(closed), f"{sum(not self.store.is_open(o) for o in orders.values())} of {len(orders)}")
+                       f"delivered once by {how}; attempts {states}; closed by {closure}{queued}")
+        self.check(f"{label}: every order closed", closed == len(orders), f"{closed} of {len(orders)}")
         for seat in self.seats():
             if seat.session.human:
                 screen = seat.harness.screen(self.tmux.capture(seat.pane().id)) if seat.pane() else None
                 self.check(f"{label}: {seat.name} box has only permitted input",
                            screen is not None and screen.box in ('', human_wake.LINE),
                            f"box {screen.box!r}" if screen else "no screen")
+
+    def _report_in_drop(self, order: post.Message) -> bool:
+        """Read only the addressee's bounded filing window for this order."""
+        folder = post.drop_dir(self.ship.runtime, order.to)
+        try:
+            names = post_dir.list_children(folder, limit=post.DROP_MAX_FILES)
+        except (OSError, ShipError):
+            return False
+        for name, kind in names:
+            if not stat.S_ISREG(kind) or not name.startswith('rep-') or not name.endswith('.json'):
+                continue
+            path = folder / name
+            if post.id_sender(path.stem) != order.to:
+                continue
+            try:
+                report = post.Message.from_json(post_dir.read_text(path, limit=post.DROP_MAX_BYTES))
+            except (OSError, ShipError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                continue
+            if (report.id == path.stem and report.kind == 'report' and report.sender == order.to
+                    and report.re == order.id and isinstance(report.body, str) and isinstance(report.to, str)):
+                return True
+        return False
 
     def play_human_seat(self, name: str, orders: list[post.Message]) -> None:
         """Stand in for the agent at a human-session seat: its watch prints the orders, it reports on each.
