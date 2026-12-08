@@ -18,7 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
+
 import time
 from types import SimpleNamespace
 
@@ -43,11 +43,11 @@ def held(outcome, reason):
 
 
 @contextmanager
-def world(monkeypatch):
+def world(monkeypatch, short_test_folder):
     """A synthetic project with one run, its recorded session container, and the servers this test starts."""
     from quarterdeck.tmux import Tmux
 
-    with tempfile.TemporaryDirectory(prefix='qdo-', dir='/tmp') as temporary:
+    with short_test_folder() as temporary:
         project = Path(temporary)
         subprocess.run(['git', 'init', '-q', str(project)], check=True)
         (project / '.gitignore').write_text('.testruns/\n')

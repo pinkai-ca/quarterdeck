@@ -80,13 +80,13 @@ def test_mnt_is_empty_inside_when_nothing_under_it_is_given(drydock: Path, tmp_p
 
 
 @pytest.fixture
-def other_ship(tmp_path: Path):
+def other_ship(tmp_path: Path, short_test_folder):
     """A project holding another ship whose runtime has a stored post and a live listening socket.
 
     Under a short folder in /dev/shm: a unix socket's path is limited to about a hundred bytes, and a folder there
     that a PATH entry names is bound back into the jail, as a folder under the home is.
     """
-    short = Path(tempfile.mkdtemp(prefix='qdfr-', dir='/dev/shm'))
+    short = Path(short_test_folder().name)
     project = short / 'project'
     other = project / 'ships' / 'other'
     (other / 'runtime' / 'post' / 'store').mkdir(parents=True)
@@ -164,10 +164,10 @@ def test_a_seat_whose_qd_lives_in_another_ships_runtime_is_refused(drydock: Path
         sandbox.plan(ship, 'worker-1', own, own / 'home', tmp_path / 'work', sys.executable, path, home=HOME)
 
 
-def test_a_listening_socket_under_a_bound_folders_test_runs_is_unreachable(drydock: Path, tmp_path: Path):
+def test_a_listening_socket_under_a_bound_folders_test_runs_is_unreachable(drydock: Path, tmp_path: Path, short_test_folder):
     """A test run's live tmux server listens under a checkout's .testruns; a path socket ignores the jail's network.
     A folder bound into the jail that holds .testruns shows it empty."""
-    short = Path(tempfile.mkdtemp(prefix='qdtr-', dir='/dev/shm'))
+    short = Path(short_test_folder().name)
     checkout = short / 'checkout'
     run = checkout / '.testruns' / 'r' / 'u-1'
     run.mkdir(parents=True)
@@ -207,9 +207,9 @@ print(json.dumps(dict(reached=reached, runs=sorted(os.listdir(runs)) if os.path.
         shutil.rmtree(short, ignore_errors=True)
 
 
-def test_a_listening_socket_in_any_folder_bound_from_a_home_refuses_inside(drydock: Path, tmp_path: Path):
+def test_a_listening_socket_in_any_folder_bound_from_a_home_refuses_inside(drydock: Path, tmp_path: Path, short_test_folder):
     """Not only .testruns: a test server's socket anywhere in a folder bound back from the home is masked."""
-    short = Path(tempfile.mkdtemp(prefix='qdsm-', dir='/dev/shm'))
+    short = Path(short_test_folder().name)
     home = short / 'home'
     tools = home / 'tools'
     (tools / 'bin').mkdir(parents=True)
@@ -244,9 +244,9 @@ print(json.dumps(dict(reached=reached, there=os.path.exists(sys.argv[1]))))
         shutil.rmtree(short, ignore_errors=True)
 
 
-def test_a_socket_in_a_folder_bound_through_a_link_refuses_inside(drydock: Path, tmp_path: Path):
+def test_a_socket_in_a_folder_bound_through_a_link_refuses_inside(drydock: Path, tmp_path: Path, short_test_folder):
     """bwrap binds a link's target at the link's path: the socket shows there inside, and is masked there."""
-    short = Path(tempfile.mkdtemp(prefix='qdml-', dir='/dev/shm'))
+    short = Path(short_test_folder().name)
     real = short / 'real-tools'
     (real / 'bin').mkdir(parents=True)
     (real / 'bin' / 'stand-in').write_text('#!/bin/sh\n')

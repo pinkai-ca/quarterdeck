@@ -1,7 +1,6 @@
 """A link inside runtime/post is a hold that names the folder.
 
-The directories and symlinks are real files under /dev/shm. The tick is one
-fleet_post.run. Nothing is written through the link, and the link is left in place.
+The directories and symlinks are real files under the test socket anchor. The tick is one fleet_post.run. Nothing is written through the link, and the link is left in place.
 """
 from __future__ import annotations
 
@@ -9,7 +8,6 @@ import os
 from pathlib import Path
 import shutil
 import stat
-import tempfile
 
 import pytest
 
@@ -38,8 +36,8 @@ pool="fake"
 
 
 @pytest.fixture
-def root():
-    folder = Path(tempfile.mkdtemp(prefix='qd-post-link-', dir='/dev/shm'))
+def root(short_test_folder):
+    folder = Path(short_test_folder().name)
     try:
         yield folder
     finally:

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import signal
-import tempfile
+
 import shutil
 import subprocess
 import sys
@@ -271,9 +271,9 @@ def test_a_server_with_no_absolute_socket_is_never_read_as_gone(tmp_path):
         assert jail_end.server_state(SimpleNamespace(socket=socket)) == jail_end.UNKNOWN
 
 
-def test_every_tmux_server_of_this_user_is_found_by_its_process_name(tmp_path):
+def test_every_tmux_server_of_this_user_is_found_by_its_process_name(tmp_path, short_test_folder):
     from tests.own_tmux_servers import OwnServers
-    folder = Path(tempfile.mkdtemp(prefix='qdts-', dir='/tmp'))
+    folder = Path(short_test_folder().name)
     servers = OwnServers()  # this test's own server, ended by the pid it ran as (tests/own_tmux_servers.py)
     try:
         pid = servers.start(folder / 's', 'sleep 60')['pid']

@@ -16,7 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
+
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -145,8 +145,8 @@ def wait_for_adoption(orphan, relay_pid):
 
 
 @pytest.fixture
-def short():
-    folder = Path(tempfile.mkdtemp(prefix='qdjt-', dir='/tmp'))  # short: a relay's socket fits the Unix path limit
+def short(short_test_folder):
+    folder = Path(short_test_folder().name)  # short: a relay's socket fits the Unix path limit
     yield folder
     shutil.rmtree(folder, ignore_errors=True)
 

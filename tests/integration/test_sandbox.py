@@ -237,15 +237,14 @@ print(json.dumps(values))
 
 
 @pytest.mark.parametrize('cover', ['path-entry', 'install-prefix'])
-def test_a_resolved_folder_that_contains_the_home_never_shows_it_again(cover):
+def test_a_resolved_folder_that_contains_the_home_never_shows_it_again(cover, short_test_folder):
     """A folder bound back read-only after the home's tmpfs is laid over it: one that contains the home would show
     the home again. Under the jail's own /tmp, a PATH entry or an install prefix that contains the home is not
     bound back; a program installed there still runs from its own folder."""
     import json
     import subprocess
-    import tempfile
 
-    with tempfile.TemporaryDirectory(prefix='qdj-', dir='/tmp') as temporary:
+    with short_test_folder() as temporary:
         above = Path(temporary)/'tools'
         home = above/'nested'/'operator-home'
         workspace = Path(temporary)/'work'
@@ -277,14 +276,13 @@ def test_a_resolved_folder_that_contains_the_home_never_shows_it_again(cover):
 
 
 @pytest.mark.parametrize('kind', ['read-only', 'writable'])
-def test_an_ancestor_bound_into_the_jail_never_shows_or_reaches_the_home(kind):
+def test_an_ancestor_bound_into_the_jail_never_shows_or_reaches_the_home(kind, short_test_folder):
     """Built past plan's refusal, as a jail made by hand would be: the home's tmpfs follows any mount that contains
     it, so the home stays hidden, and a write to the home's path lands in that tmpfs, never in the home."""
     import json
     import subprocess
-    import tempfile
 
-    with tempfile.TemporaryDirectory(prefix='qdj-', dir='/tmp') as temporary:
+    with short_test_folder() as temporary:
         root = Path(temporary)
         above = root/'above'
         home = above/'operator-home'
@@ -318,14 +316,13 @@ def test_an_ancestor_bound_into_the_jail_never_shows_or_reaches_the_home(kind):
 
 
 @pytest.mark.parametrize('place', ['ships', 'office'])
-def test_a_home_inside_a_fleet_folder_is_refused_and_stays_hidden(place):
+def test_a_home_inside_a_fleet_folder_is_refused_and_stays_hidden(place, short_test_folder):
     """Real bwrap: covering refuses a home inside ships/ or office/. Past that refusal the home's tmpfs
     sorts with the fleet by depth, so it lands on that folder and the home stays hidden."""
     import json
     import subprocess
-    import tempfile
 
-    with tempfile.TemporaryDirectory(prefix='qdj-', dir='/tmp') as temporary:
+    with short_test_folder() as temporary:
         project = Path(temporary) / 'project'
         ship_folder = project / 'ships' / 'alpha'
         runtime = ship_folder / 'runtime'

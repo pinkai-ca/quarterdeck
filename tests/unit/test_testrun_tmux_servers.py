@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import tempfile
 
 import pytest
 
@@ -33,9 +32,9 @@ class Servers(OwnServers):
     """Private servers this test starts, in a short folder of its own, each ended in the end by the pid it kept (close,
     the shared helper's: tests/own_tmux_servers.py)."""
 
-    def __init__(self):
+    def __init__(self, short_test_folder):
         super().__init__()
-        self.folder = Path(tempfile.mkdtemp(prefix='qdts-', dir='/tmp'))  # a socket path must stay short
+        self.folder = Path(short_test_folder().name)  # a socket path must stay short
 
     @property
     def started(self) -> list[dict]:
@@ -52,8 +51,8 @@ class Servers(OwnServers):
 
 
 @pytest.fixture
-def servers():
-    owned = Servers()
+def servers(short_test_folder):
+    owned = Servers(short_test_folder)
     try:
         yield owned
     finally:
@@ -171,10 +170,10 @@ def test_a_held_server_holds_the_cleanup_by_name(tmp_path, monkeypatch):
 
 # Servers.close() itself: it ends each server by the pid it kept, while that pid is still the same process.
 
-def test_close_ends_a_server_whose_socket_never_reappears(tmp_path):
+def test_close_ends_a_server_whose_socket_never_reappears(tmp_path, short_test_folder):
     """The socket is gone and cannot be made again (its folder read-only), so the socket route finds nothing: the
     server must still end, by its own kept pid."""
-    owned = Servers()
+    owned = Servers(short_test_folder)
     server = owned.start('lost', tmp_path)
     try:
         os.unlink(server['socket'])
@@ -189,12 +188,12 @@ def test_close_ends_a_server_whose_socket_never_reappears(tmp_path):
         shutil.rmtree(owned.folder, ignore_errors=True)
 
 
-def test_close_kills_at_the_safety_bound_a_server_that_does_not_answer(tmp_path, monkeypatch):
+def test_close_kills_at_the_safety_bound_a_server_that_does_not_answer(tmp_path, monkeypatch, short_test_folder):
     """A server that never answers SIGTERM (here the SIGTERM is dropped) is killed once the safety bound passes; the
     stalled clock passes it at once, so there is no real waiting."""
     from tests.stalled_clock import stall
     import tests.own_tmux_servers as module  # close() is the shared helper's: its own os and clock
-    owned = Servers()
+    owned = Servers(short_test_folder)
     server = owned.start('deaf', tmp_path)
     real = os.kill
     monkeypatch.setattr(module.os, 'kill', lambda pid, sig: None if sig == signal.SIGTERM else real(pid, sig))
@@ -211,9 +210,9 @@ def test_close_kills_at_the_safety_bound_a_server_that_does_not_answer(tmp_path,
             os.kill(server['pid'], signal.SIGKILL)
 
 
-def test_close_never_signals_a_pid_that_is_now_another_process(monkeypatch):
+def test_close_never_signals_a_pid_that_is_now_another_process(monkeypatch, short_test_folder):
     """The kept pid names this test's own process with another start time: a reused pid. Nothing is signalled."""
-    owned = Servers()
+    owned = Servers(short_test_folder)
     owned.started.append({'pid': os.getpid(), 'start': 'not-this-start', 'socket': str(owned.folder / 'x')})
     sent = []
     import tests.own_tmux_servers as module

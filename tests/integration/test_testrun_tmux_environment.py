@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 import pytest
 
@@ -19,14 +18,14 @@ def tmux(args, env, *, check=True):
 
 
 @pytest.mark.parametrize("runner_prepared", [False, True], ids=["direct", "runner"])
-def test_pytest_cannot_query_inherited_parent_server(tmp_path, runner_prepared, monkeypatch):
-    # Only these socket anchors live outside the project; test data/output stay in tmp_path.
-    anchor = Path(tempfile.mkdtemp(prefix="qdi-", dir="/tmp"))
+def test_pytest_cannot_query_inherited_parent_server(tmp_path, runner_prepared, monkeypatch, short_test_folder):
+    # Test data and output stay in tmp_path. The nested socket anchor must stay short.
+    anchor = Path(short_test_folder().name)
     identity = anchor.stat()
     (tmp_path / "anchor.json").write_text(json.dumps({
         "anchor": str(anchor), "device": identity.st_dev, "inode": identity.st_ino}))
     socket = anchor / "parent.sock"
-    child_anchor = anchor / "child"
+    child_anchor = anchor / "c"
     child_anchor.mkdir()
     clean = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
     clean["TMUX_TMPDIR"] = str(anchor)

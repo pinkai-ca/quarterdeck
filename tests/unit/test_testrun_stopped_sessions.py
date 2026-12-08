@@ -6,7 +6,7 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
+
 import time
 from types import SimpleNamespace
 
@@ -71,7 +71,7 @@ time.sleep(120)
 
 @pytest.mark.parametrize('storage', STORAGE)
 @pytest.mark.parametrize('phase', ['running', 'dead', 'legacy'])
-def test_recorded_server_retires_and_memory_can_be_selected_again(monkeypatch, phase, storage):
+def test_recorded_server_retires_and_memory_can_be_selected_again(monkeypatch, phase, storage, short_test_folder):
     """A recorded server is retired whatever its phase, and the next run's storage is selected afresh: memory where
     there is memory, the disk fallback where there is none."""
     from quarterdeck.tmux import Tmux
@@ -80,7 +80,7 @@ def test_recorded_server_retires_and_memory_can_be_selected_again(monkeypatch, p
     if storage == 'disk':
         monkeypatch.setattr(scratch, 'choices', no_memory)
 
-    with tempfile.TemporaryDirectory(prefix='qds-', dir='/tmp') as temporary:
+    with short_test_folder() as temporary:
         project = Path(temporary)
         subprocess.run(['git', 'init', '-q', str(project)], check=True)
         (project / '.gitignore').write_text('.testruns/\n')
@@ -193,11 +193,11 @@ def tool_env(project):
 
 
 @pytest.mark.parametrize('storage', STORAGE)
-def test_tool_stopped_during_test_cleans_server_and_next_run_uses_memory(monkeypatch, storage):
+def test_tool_stopped_during_test_cleans_server_and_next_run_uses_memory(monkeypatch, storage, short_test_folder):
     """A tool stopped while its test holds a private server cleans the server and its scratch; the next run takes
     its storage afresh: memory where there is memory, the disk fallback where there is none."""
     needs_memory(storage)
-    with tempfile.TemporaryDirectory(prefix='qdi-', dir='/tmp') as temporary:
+    with short_test_folder() as temporary:
         project = Path(temporary)
         tests = tool_project(project)
         ready = project / 'ready'
@@ -261,14 +261,14 @@ def test_hold(tmux):
 
 
 @pytest.mark.parametrize('storage', STORAGE)
-def test_server_ownership_holds_with_several_runs_in_memory_at_once(storage):
+def test_server_ownership_holds_with_several_runs_in_memory_at_once(storage, short_test_folder):
     """Two runs of two changes of one project run at once, each test with its private tmux server under the
     project's one socket anchor: in memory together where there is room for both, each on the disk fallback where
     there is none. The first run's runner dies, leaving its test and server alive. Stopping the second run stops only
     its own server and retires only its own scratch, and in memory its own reservation; the first run's server, test,
     scratch and reservation stand until the first run is retired by name, which then ends its server."""
     needs_memory(storage, runs=2)
-    with tempfile.TemporaryDirectory(prefix='qdc-', dir='/tmp') as temporary:
+    with short_test_folder() as temporary:
         project = Path(temporary)
         tests = tool_project(project)
         ready = {name: project / f'ready-{name}' for name in 'ab'}

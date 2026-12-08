@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 
 import pytest
 
@@ -55,12 +54,12 @@ def test_an_exited_process_is_no_member_of_its_group_or_session(monkeypatch, sta
     assert procs.session_groups(77) == []
 
 
-def test_a_server_caught_as_it_is_reaped_is_retired_not_held(monkeypatch):
+def test_a_server_caught_as_it_is_reaped_is_retired_not_held(monkeypatch, short_test_folder):
     """The reproduction: the recorded server has ended and its endpoint is gone, but every read of its process lands
     in the reaping instant, X. The retire completes, as it does for a zombie or a vanished process."""
     from quarterdeck.tmux import Tmux
 
-    with tempfile.TemporaryDirectory(prefix='qdx-', dir='/tmp') as temporary:
+    with short_test_folder() as temporary:
         project = Path(temporary)
         subprocess.run(['git', 'init', '-q', str(project)], check=True)
         (project / '.gitignore').write_text('.testruns/\n')

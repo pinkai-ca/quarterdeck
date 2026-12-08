@@ -9,7 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
+
 import threading
 import time
 from pathlib import Path
@@ -23,8 +23,8 @@ JAIL = 'import os, sys, time\nwhile not os.path.exists(sys.argv[1]): time.sleep(
 
 
 @pytest.fixture
-def short(monkeypatch):
-    folder = Path(tempfile.mkdtemp(prefix='qdrl-', dir='/tmp'))
+def short(monkeypatch, short_test_folder):
+    folder = Path(short_test_folder().name)
     monkeypatch.setattr(endpoint_relay, 'RELAY_ROOT', folder, raising=False)
     yield folder
     shutil.rmtree(folder, ignore_errors=True)

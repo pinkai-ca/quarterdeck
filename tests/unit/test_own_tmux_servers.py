@@ -10,7 +10,6 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
-import tempfile
 
 import pytest
 
@@ -20,8 +19,8 @@ pytestmark = pytest.mark.skipif(shutil.which('tmux') is None, reason='no tmux')
 
 
 @pytest.fixture
-def folder():
-    made = Path(tempfile.mkdtemp(prefix='qdts-', dir='/tmp'))  # a socket path must stay short
+def folder(short_test_folder):
+    made = Path(short_test_folder().name)  # a socket path must stay short
     yield made
     shutil.rmtree(made, ignore_errors=True)
 

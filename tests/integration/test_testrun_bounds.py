@@ -6,11 +6,10 @@ import resource
 import socket
 import subprocess
 import sys
-import tempfile
 
 import pytest
 
-from tests.testrunner import procs, resources
+from tests.testrunner import procs, resources, socket_paths
 from tests.testrunner.layout import RESULTS, SOCKETS, Root
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +17,37 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def command(argv, *, cwd, env=None, timeout=90):
     return subprocess.run(argv, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout)
+
+
+@pytest.mark.parametrize('fails', [False, True], ids=['pass', 'fail'])
+def test_short_test_folder_is_removed_after_child_pytest(tmp_path, short_test_folder, fails):
+    anchor = Path(short_test_folder().name)
+    marker = tmp_path / 'folder.txt'
+    probe = tmp_path / 'test_socket_folder.py'
+    probe.write_text(f'''import os
+from pathlib import Path
+import socket
+
+def test_socket_folder(short_test_folder):
+    folder = Path(short_test_folder().name)
+    assert folder.parent == Path({str(anchor)!r})
+    endpoint = folder / ('s' * ({socket_paths.SOCKET_LIMIT} - len(os.fsencode(folder)) - 1))
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(endpoint))
+    Path({str(marker)!r}).write_text(str(folder))
+    assert not {fails!r}, 'generated test failure'
+''')
+    env = dict(os.environ, TMUX_TMPDIR=str(anchor))
+    env.pop('PYTEST_ADDOPTS', None)
+    result = command([sys.executable, '-m', 'pytest', '-q', '-p', 'tests.conftest',
+                      '--confcutdir=' + str(tmp_path), str(probe)], cwd=ROOT, env=env)
+    assert result.returncode == int(fails), result.stdout + result.stderr
+    assert ('1 failed' if fails else '1 passed') in result.stdout
+    folder = Path(marker.read_text())
+    assert folder.parent == anchor
+    assert list(anchor.iterdir()) == []  # both the generated socket and its container were removed
+    assert not os.path.lexists(Path('/tmp') / folder.name)
+    assert not os.path.lexists(Path('/dev/shm') / folder.name)
 
 
 @pytest.fixture
@@ -216,7 +246,7 @@ raise SystemExit(cli.main(["run", "--target", sys.argv[2], "-n", "0", "--timeout
 
 
 @pytest.mark.parametrize('workers', ['0', '2'])
-def test_direct_pytest_and_xdist_apply_the_shared_cap_before_collection(tmp_path, workers):
+def test_direct_pytest_and_xdist_apply_the_shared_cap_before_collection(tmp_path, workers, short_test_folder):
     folder = tmp_path / 'synthetic-pytest-zzzz'
     folder.mkdir()
     # Load the actual shared conftest as a plugin, without any inherited test body.
@@ -235,7 +265,7 @@ def test_actual_limits(case, pytestconfig):
 ''')
     env = {key: value for key, value in os.environ.items() if not key.startswith('PYTEST_') and key != 'TMUX'}
     env[resources.MEMORY_ENV] = '6144'
-    anchor = Path(tempfile.mkdtemp(prefix='qdb-', dir='/tmp'))
+    anchor = Path(short_test_folder().name)
     original = anchor.stat()
     env.update(TMUX_TMPDIR=str(anchor), QD_TMUX_SOCKET=str(anchor / 'socket'))
     try:

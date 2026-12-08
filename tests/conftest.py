@@ -577,6 +577,18 @@ def private_socket_root():
                 pass
 
 
+@pytest.fixture
+def short_test_folder(private_socket_root, request):
+    """Allocate on the socket anchor and clean up even if the caller's setup fails."""
+    def make():
+        # Use a sibling of the session directory to leave room for nested socket paths.
+        folder = tempfile.TemporaryDirectory(prefix='', dir=private_socket_root.parent)
+        request.addfinalizer(folder.cleanup)
+        return folder
+
+    return make
+
+
 @pytest.fixture(autouse=True)
 def no_default_tmux_server(monkeypatch):
     """A ship's search for tmux's default server, where it ran before it had its own, finds none in a test:
