@@ -333,6 +333,7 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `unit/`, `contract/`, `integration/` | the tests |
 | `fixtures/` | each program's native forms, ship files and the other fixed inputs the tests read |
 | `testrun.py`, `testrunner/` | the repository's own test tool, standard library only |
+| `hand_evaluation.py` | replays screened hand orders in disposable local-model seats, checks their results, and exports shuffled results for grading |
 | `testrunner/selection_check.py` | compares saved run selectors with reviewer-supplied test files |
 | `testrunner/run.py` | one run of a clean committed target, in fresh scratch the run owns |
 | `testrunner/gitops.py` | Git as the authority on what is tested |
