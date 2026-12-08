@@ -18,6 +18,15 @@ from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
 
 
+# Service.answer's explicit cases, including rebrief (which normally takes no claim), and its fallback.
+DISPATCH_KINDS = (
+    'control', 'fresh-ready', 'hold-program', 'press', 'profile-status', 'rebrief', 'refresh', 'relaunch',
+    'release-catch-up', 'release-depart', 'release-move', 'release-restart-canary', 'release-settle',
+    'release-supersede', 'release-unfreeze', 'resend', 'select', 'set-aside', 'stop', 'submit', 'type',
+    'unknown-kind',
+)
+
+
 def enqueue(runtime, name='old'):
     return request_queue.enqueue(runtime, 'relaunch', dict(seat='orchid', resume=True), name=name)
 
@@ -69,6 +78,72 @@ def mark_previous_start(path):
 
 def snapshot(path):
     return {p: p.read_bytes() for p in (path, path.with_suffix('.claimed'), request_queue.state_path(path))}
+
+
+@pytest.mark.parametrize('kind', DISPATCH_KINDS)
+@pytest.mark.parametrize('owner', ['dead', 'live', 'unproved'])
+def test_startup_settles_each_dispatch_kind_once_and_only_with_proof(tmp_path, kind, owner):
+    path = request_queue.enqueue(tmp_path, kind, {}, name='synthetic-request')
+    if owner == 'dead':
+        mark_previous_start(path)
+    else:
+        make_claim(path)
+    if owner == 'unproved':
+        meta = request_queue.metadata(path)
+        meta['claim_owner']['start'] = None
+        request_queue.save_metadata(path, meta)
+    before = snapshot(path)
+    runner = service(tmp_path, lambda data: pytest.fail(f'{kind} was dispatched again'))
+    assert runner.settle_stale_claims()
+    answer = path.with_suffix('.done')
+    first = answer.stat() if owner == 'dead' else None
+    runner.requests()
+    assert runner.settle_stale_claims()
+    runner.requests()
+    if owner == 'dead':
+        assert not any(file.exists() for file in before)
+        assert answer.read_text() == request_queue.RESTART_SETTLEMENT + '\n'
+        after = answer.stat()
+        assert (after.st_ino, after.st_mtime_ns) == (first.st_ino, first.st_mtime_ns)
+        [event] = [json.loads(line) for line in runner.log_path.read_text().splitlines()]
+        assert event['event'] == 'request-settled' and event['kind'] == kind
+        assert not event['prior_answer']
+    else:
+        assert snapshot(path) == before
+        assert not answer.exists()
+
+
+@pytest.mark.parametrize('kind', ['relaunch', 'fresh-ready', 'rebrief'])
+def test_a_published_answer_before_retirement_is_kept_byte_for_byte(tmp_path, kind):
+    path = request_queue.enqueue(tmp_path, kind, {}, name='synthetic-request')
+    mark_previous_start(path)
+    proof = ('synthetic result\n  with details' if kind != 'rebrief'
+             else json.dumps(dict(token='synthetic', status='complete', proof='synthetic result')))
+    request_queue.answer(path, proof)
+    answer = path.with_suffix('.done')
+    before = answer.stat()
+    runner = service(tmp_path, lambda data: pytest.fail('a completed request was dispatched again'))
+    assert runner.settle_stale_claims()
+    runner.requests()
+    assert not path.exists() and not path.with_suffix('.claimed').exists()
+    assert not request_queue.state_path(path).exists()
+    assert answer.read_text() == proof + '\n'
+    after = answer.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    [event] = [json.loads(line) for line in runner.log_path.read_text().splitlines()]
+    assert event['prior_answer'] and proof not in runner.log_path.read_text()
+
+
+def test_unreadable_metadata_cannot_retire_or_dispatch_an_active_claim(tmp_path):
+    path = enqueue(tmp_path)
+    mark_previous_start(path)
+    request_queue.state_path(path).write_text('{ incomplete')
+    before = snapshot(path)
+    runner = service(tmp_path, lambda data: pytest.fail('an unreadable claim was dispatched'))
+    assert runner.settle_stale_claims()
+    runner.requests()
+    assert snapshot(path) == before
+    assert not path.with_suffix('.done').exists()
 
 
 @pytest.mark.parametrize('legacy', [False, True])
@@ -212,8 +287,9 @@ def test_cancel_requires_the_claiming_process_to_be_proved_gone(tmp_path, stale)
         assert snapshot(path) == before
 
 
-def test_interrupted_settlement_intent_is_completed_without_dispatch(tmp_path, monkeypatch):
-    path = enqueue(tmp_path)
+@pytest.mark.parametrize('kind', ['relaunch', 'fresh-ready', 'release-unfreeze'])
+def test_interrupted_settlement_intent_is_completed_without_dispatch(tmp_path, monkeypatch, kind):
+    path = request_queue.enqueue(tmp_path, kind, {}, name='old')
     mark_previous_start(path)
     runner = service(tmp_path, lambda data: pytest.fail('a terminal claim was replayed'))
     settle = request_queue.settle
@@ -226,6 +302,23 @@ def test_interrupted_settlement_intent_is_completed_without_dispatch(tmp_path, m
     runner.requests()
     assert path.with_suffix('.done').read_text().strip() == request_queue.RESTART_SETTLEMENT
     assert not path.exists()
+
+
+@pytest.mark.parametrize('published', [True, False])
+def test_recovered_retirement_intent_preserves_its_own_outcome(tmp_path, published):
+    path = enqueue(tmp_path)
+    mark_previous_start(path)
+    proof = 'orchid: synthetic request withdrawn'
+    meta = request_queue.metadata(path)
+    meta['terminal'] = proof
+    request_queue.save_metadata(path, meta)
+    if published:
+        request_queue.answer(path, proof)
+    runner = service(tmp_path, lambda data: pytest.fail('the retirement dispatched the request'))
+    assert runner.settle_stale_claims()
+    runner.requests()
+    assert path.with_suffix('.done').read_text() == proof + '\n'
+    assert not path.exists() and not path.with_suffix('.claimed').exists()
 
 
 def test_busy_startup_settlement_defers_dispatch_until_coordination_is_available(tmp_path, monkeypatch):

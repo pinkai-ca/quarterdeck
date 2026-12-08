@@ -1,6 +1,7 @@
 """Exact held-restart reports become labelled history from the queue's evidence."""
 from dataclasses import replace
 from datetime import timedelta
+import os
 import time
 from types import SimpleNamespace
 
@@ -269,3 +270,27 @@ def test_undispatched_terminal_intent_does_not_report_application(store, monkeyp
     assert not dispatched and not path.exists()
     assert request_queue.notice_records(service.runtime, 'reader')[message.id]['state'] == 'retired'
     assert message.id in store.settled_notices('reader')
+
+
+@pytest.mark.parametrize('published', [True, False])
+def test_startup_keeps_a_trusted_completion_written_before_retirement(store, monkeypatch, published):
+    path, message = held(store, monkeypatch)
+    data, meta = request_queue.load(path), request_queue.metadata(path)
+    request_queue.claim(path, path.read_text(), meta)
+    owner = meta['claim_owner']
+    assert owner['pid'] == os.getpid()
+    owner['start'] = str(int(owner['start']) + 1)
+    proof = 'reader: restarted in synthetic pane'
+    service = service_for(store)
+    Service.complete_request_notice(service, path, data, meta, proof, dispatched=True)
+    receipts = request_queue.notice_path(service.runtime, 'reader')
+    recorded = receipts.read_bytes()
+    if published:
+        request_queue.answer(path, proof)
+
+    service.answer = lambda data: pytest.fail('a completed relaunch was dispatched')
+    assert service.settle_stale_claims()
+    assert not path.exists() and not path.with_suffix('.claimed').exists()
+    assert path.with_suffix('.done').read_text() == proof + '\n'
+    assert receipts.read_bytes() == recorded
+    assert request_queue.notice_records(service.runtime, 'reader')[message.id]['state'] == 'applied'

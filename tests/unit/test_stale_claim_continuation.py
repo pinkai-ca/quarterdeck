@@ -1,4 +1,4 @@
-"""A model control typed before a service stop is resumed by the next service, never settled unapplied."""
+"""A service restart settles a submitted model control without entering its continuation."""
 
 from datetime import datetime, timedelta
 import json
@@ -113,31 +113,18 @@ def typed_then_stopped(root: Path, runtime: Path, seat_name: str):
     assert request_queue.stale_claim(path)
     typed = (root / 'typed.jsonl').read_text().splitlines()
     assert typed == [f'/model {TARGET}']
-    return path, when, typed
+    return path, typed
 
 
-def resumed_by_next_service(root, runtime, path, when, typed, seat_name, monkeypatch, *, confirmed):
-    started = datetime.fromisoformat(request_queue.control_continuation(path).started)
-    # An injected clock: within the confirmation window, or past its deadline. No wall time decides.
-    clock = started + timedelta(seconds=1 if confirmed else 31)
-    monkeypatch.setattr(post, 'now', lambda: clock)
-    if confirmed:
-        from quarterdeck.harness.synthetic_record import ClaudeShape
-        ClaudeShape(root / 'home', root, SESSION, PRIOR).command(
-            typed[0], f'Set model to {TARGET} and saved as your default for new sessions')
-
-    seat = synthetic_seat(root, when, seat_name)
-    resumed = []
-    runner = service(runtime, None)
-
-    def answer(data):
-        assert 'control_confirmation' in runner.request_metadata, 'a continuation-less control would be retyped'
-        resumed.append(data['value'])
-        return Service.control(runner, seat, data['name'], data['value'])
-
-    runner.answer = answer
+def settled_by_next_service(root, runtime, path, typed, proof):
+    def no_dispatch(data):
+        pytest.fail('the new service entered the control continuation')
+    runner = service(runtime, no_dispatch)
 
     def first_tick():
+        assert path.with_suffix('.done').read_text() == proof + '\n'
+        assert not path.exists() and not path.with_suffix('.claimed').exists()
+        assert not request_queue.state_path(path).exists()
         runner.requests()
         raise EndPass
 
@@ -149,40 +136,38 @@ def resumed_by_next_service(root, runtime, path, when, typed, seat_name, monkeyp
         if hasattr(runner, 'lock'):
             runner.lock.close()
 
-    done = path.with_suffix('.done').read_text().strip()
-    assert request_queue.RESTART_SETTLEMENT not in done and 'never applied' not in done
-    assert resumed == [TARGET]
-    if confirmed:
-        assert done.startswith(f'model = {TARGET} · applied by /model {TARGET}') and 'confirmed by' in done
-    else:
-        assert done.startswith(f'model = {TARGET} · ') and 'unconfirmed' in done
-    assert not path.exists() and not path.with_suffix('.claimed').exists()
-    assert (root / 'typed.jsonl').read_text().splitlines() == typed  # never typed again
+    assert (root / 'typed.jsonl').read_text().splitlines() == typed
     events = [json.loads(line) for line in runner.log_path.read_text().splitlines()]
-    assert not [event for event in events if event['event'] == 'request-settled']
+    [settled] = [event for event in events if event['event'] == 'request-settled']
+    assert settled['kind'] == 'control'
+    assert settled['prior_answer'] == (proof != request_queue.RESTART_SETTLEMENT)
 
 
-@pytest.mark.parametrize('confirmed', [True, False])
-def test_a_typed_model_control_survives_a_service_stop_and_is_resumed_not_settled(tmp_path, monkeypatch, confirmed):
+@pytest.mark.parametrize('published', [False, True])
+def test_a_typed_model_control_is_settled_before_the_first_tick(tmp_path, published):
     runtime = tmp_path / 'runtime'
-    path, when, typed = typed_then_stopped(tmp_path, runtime, 'synthetic-seat')
-    resumed_by_next_service(tmp_path, runtime, path, when, typed, 'synthetic-seat', monkeypatch, confirmed=confirmed)
+    path, typed = typed_then_stopped(tmp_path, runtime, 'synthetic-seat')
+    proof = request_queue.RESTART_SETTLEMENT
+    if published:
+        proof = 'model change confirmed in its record before the service stopped'
+        request_queue.answer(path, proof)
+    settled_by_next_service(tmp_path, runtime, path, typed, proof)
 
 
-def test_cancel_refuses_a_typed_model_control_and_the_next_service_confirms_it(drydock, tmp_path, monkeypatch, capsys):
+def test_cancel_refuses_a_typed_model_control_and_startup_settles_it(drydock, tmp_path, monkeypatch, capsys):
     from quarterdeck import cli
     from quarterdeck.ship import load
 
     monkeypatch.delenv('QD_TMUX_SOCKET', raising=False)
     runtime = load(drydock).runtime
-    path, when, typed = typed_then_stopped(tmp_path, runtime, 'worker-1')
+    path, typed = typed_then_stopped(tmp_path, runtime, 'worker-1')
     before = {p: p.read_bytes() for p in (path, path.with_suffix('.claimed'), request_queue.state_path(path))}
     assert cli.main(['--ship', str(drydock), 'restart', 'worker-1', '--cancel', path.stem]) == 2
     err = capsys.readouterr().err
-    assert 'its command may already be typed; the service confirms it' in err and 'never applied' not in err
+    assert 'its command may already be typed; confirmation belongs to the service that claimed it' in err
     # Without an id, cancel withdraws only pending relaunches: the control is not one of them.
     assert cli.main(['--ship', str(drydock), 'restart', 'worker-1', '--cancel']) == 0
     assert 'no pending relaunch; nothing cancelled' in capsys.readouterr().out
     assert {p: p.read_bytes() for p in before} == before
     assert not path.with_suffix('.done').exists()
-    resumed_by_next_service(tmp_path, runtime, path, when, typed, 'worker-1', monkeypatch, confirmed=True)
+    settled_by_next_service(tmp_path, runtime, path, typed, request_queue.RESTART_SETTLEMENT)

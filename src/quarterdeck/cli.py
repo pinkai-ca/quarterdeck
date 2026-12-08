@@ -803,7 +803,7 @@ def cmd_restart(args: argparse.Namespace) -> str:
 
 
 def cmd_release_move(args: argparse.Namespace) -> str:
-    from . import tended_access
+    from . import request_queue, tended_access
 
     ship = load_ship(args)
     if tended_access.caller() is not None:
@@ -812,7 +812,7 @@ def cmd_release_move(args: argparse.Namespace) -> str:
     verb = 'release-catch-up' if getattr(args, 'catch_up', False) else 'release-move'
     result = service.request(ship.runtime, verb, seat=args.seat, side=args.side, proof=args.proof,
                              canary=args.canary, after=args.after)
-    if result.startswith(('pending:', 'qd stopped waiting')):
+    if result == request_queue.RESTART_SETTLEMENT or result.startswith(('pending:', 'qd stopped waiting')):
         args.exit_code = 3
     elif result.startswith(('refused:', 'unknown request')):
         args.exit_code = 2
@@ -829,7 +829,7 @@ def cmd_release_qualify_route(args: argparse.Namespace) -> str:
 
 
 def cmd_release_review(args: argparse.Namespace) -> str:
-    from . import tended_access
+    from . import request_queue, tended_access
 
     ship = load_ship(args)
     if tended_access.caller() is not None:
@@ -845,7 +845,7 @@ def cmd_release_review(args: argparse.Namespace) -> str:
     else:
         subject = dict(program=args.program)
     result = service.request(ship.runtime, args.review_verb, **subject, proof=args.proof, reason=args.reason)
-    if result.startswith(('pending:', 'qd stopped waiting')):
+    if result == request_queue.RESTART_SETTLEMENT or result.startswith(('pending:', 'qd stopped waiting')):
         args.exit_code = 3
     elif result.startswith(('refused:', 'unknown request')):
         args.exit_code = 2

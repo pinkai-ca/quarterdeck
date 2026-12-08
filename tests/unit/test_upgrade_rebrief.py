@@ -301,6 +301,8 @@ def test_an_interrupted_request_answer_completes_once_and_posts_nothing(upgraded
     monkeypatch.setattr(durable,'replace_file',write)
     proofs=install.upgrade(s.ship,'changed',s.tmux)
     assert any('rebrief confirmation pending' in line for line in proofs)
+    path = s.ship.runtime / 'requests' / f'upgrade-rebrief-{NEW}.json'
+    assert path.exists() and not path.with_suffix('.claimed').exists()
     assert any('nothing to do' in line for line in install.upgrade(s.ship,'changed',s.tmux))
     poll_rebrief(s)
     assert not (s.ship.runtime/'requests'/f'upgrade-rebrief-{NEW}.json').exists()

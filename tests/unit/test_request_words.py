@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, request_answers, request_queue, servicectl, watch
+from quarterdeck import cli, request_answers, request_queue, servicectl, tended_access, watch
 from quarterdeck.service import Service
 
 # A refresh request has a row of its own, in its own words (request_queue._refresh_row; test_refresh_words pins
@@ -147,6 +147,7 @@ def test_a_claim_on_either_side_of_the_time_out_never_reads_as_a_decision(client
 @pytest.mark.parametrize('kind', KINDS)
 @pytest.mark.parametrize('result', ['applied: synthetic act done', 'refused: synthetic refusal',
                                     "failed: RuntimeError('synthetic'); the request is kept",
+                                    request_queue.LEGACY_RESTART_SETTLEMENT,
                                     request_queue.RESTART_SETTLEMENT])
 def test_a_result_during_the_wait_prints_as_written_and_is_removed_only_once_printed(client, kind, result):
     """A dead pane relaunched at once, a refusal, a failure, a restart settlement: printed as today."""
@@ -250,8 +251,7 @@ def test_a_service_restart_after_qd_stopped_waiting_is_listed_as_uncertain(clien
 
 
 @pytest.mark.parametrize('kind', ['resend', 'profile-status', 'fresh-ready'])
-def test_a_claimed_non_seat_request_after_a_service_restart_has_no_answer_and_no_promise(client, kind):
-    """Dependency D2: the service never answers it; the words never said that it would apply."""
+def test_a_claimed_non_seat_request_gets_an_uncertain_answer_after_restart(client, kind):
     client.at(1, lambda: dead_claim(only(client.runtime)))
     words = servicectl.request(client.runtime, kind, **data_for(kind))
     plain(words)
@@ -260,7 +260,37 @@ def test_a_claimed_non_seat_request_after_a_service_restart_has_no_answer_and_no
                                log_claim_settlement=lambda *a, **k: None,
                                complete_request_notice=lambda *a, **k: None)
     Service.settle_stale_claims(stand_in)
-    assert not list((client.runtime / 'requests').glob('*.done'))
+    assert only(client.runtime, '.done').read_text() == request_queue.RESTART_SETTLEMENT + '\n'
+
+
+def test_a_client_keeps_a_printed_answer_while_the_service_still_needs_it(client):
+    def publish():
+        path = only(client.runtime)
+        dead_claim(path)
+        request_queue.answer(path, 'synthetic complete answer')
+
+    client.at(2, publish)
+    result = servicectl.request(client.runtime, 'fresh-ready', seat='synthetic')
+    assert result == 'synthetic complete answer'
+    answer = only(client.runtime, '.done')
+    servicectl.answers_printed(result + '\n')
+    assert answer.read_text() == result + '\n'
+    service = Service.__new__(Service)
+    service.runtime, service.log = client.runtime, lambda *a, **k: None
+    assert service.settle_stale_claims()
+    assert not list((client.runtime / 'requests').glob('*.claimed'))
+    assert answer.read_text() == result + '\n'
+
+
+@pytest.mark.parametrize('command', [cli.cmd_release_move, cli.cmd_release_review])
+def test_release_cli_reports_a_restart_settlement_as_uncertain(tmp_path, monkeypatch, command):
+    monkeypatch.setattr(cli, 'load_ship', lambda args: SimpleNamespace(runtime=tmp_path, seat=lambda name: None))
+    monkeypatch.setattr(tended_access, 'caller', lambda: None)
+    monkeypatch.setattr(cli.service, 'request', lambda *a, **kw: request_queue.RESTART_SETTLEMENT)
+    args = SimpleNamespace(seat='synthetic', side='stable', proof='synthetic', canary=False, after=None,
+                           review_verb='release-unfreeze', program='synthetic', reason='synthetic')
+    assert command(args) == request_queue.RESTART_SETTLEMENT
+    assert args.exit_code == 3
 
 
 def unreadable_setups():
@@ -360,6 +390,7 @@ def old_formats():
             'failed': "failed: RuntimeError('synthetic'); the request is kept in requests/failed/x.json and the "
                       'service log has the trace',
             'terminal': 'synthetic: relaunch request x cancelled; never applied by this request',
+            'legacy settled': request_queue.LEGACY_RESTART_SETTLEMENT,
             'settled': request_queue.RESTART_SETTLEMENT,
             'rebrief json': '{"token": "t", "status": "complete", "proof": "synthetic"}'}
 
@@ -488,6 +519,17 @@ def test_old_files_alone_are_never_mentioned(tmp_path):
     for index in range(6000):
         aged(tmp_path, f'old-{index:05d}', HOUR_NS + 10 ** 9 * (index + 1))
     assert shown(tmp_path) == []
+
+
+@pytest.mark.parametrize('proof', [request_queue.LEGACY_RESTART_SETTLEMENT, request_queue.RESTART_SETTLEMENT])
+def test_status_classifies_both_restart_answers_by_exact_text(tmp_path, proof):
+    exact = aged(tmp_path, 'exact', 30 * 10 ** 9, proof + '\n')
+    aged(tmp_path, 'near', 40 * 10 ** 9, 'x' + proof[1:] + '\n')
+    assert shown(tmp_path) == [
+        '  an answer file remains: request exact · 30s old · uncertain after a service restart',
+        '  an answer file remains: request near · 40s old · it holds a recorded answer, not shown here',
+    ]
+    assert exact.read_text() == proof + '\n'
 
 
 def test_the_newest_recent_files_are_found_among_6000_old_entries_in_any_order(tmp_path):

@@ -1789,10 +1789,32 @@ class Service:
             self.log('group-held', request=request, reason=reason)
 
 
-    def log_claim_settlement(self, path, data, meta):
+    def log_claim_settlement(self, path, data, meta, *, answered):
         self.log('request-settled', request=path.stem, seat=data.get('seat'),
-                 answer=meta['terminal'], claimer=meta.get('claim_owner'),
+                 kind=data['kind'], answer=meta.get('terminal'), prior_answer=answered, claimer=meta.get('claim_owner'),
                  before_service_start=meta.get('claim_before_start'))
+
+    def finish_request_terminal(self, path, data, meta, *, restarted=False):
+        from . import request_queue
+        try:
+            path.with_suffix('.done').lstat()
+            answered = True  # the answer was published already; keep it, even if it is unreadable now
+        except FileNotFoundError:
+            answered = False
+        if restarted and not answered and 'terminal' not in meta:
+            meta.update(terminal=request_queue.RESTART_SETTLEMENT, settlement='service-restarted')
+            request_queue.save_metadata(path, meta)  # the intent precedes the answer and retirement
+        if 'terminal' in meta:
+            proof = meta['terminal']
+            if not isinstance(proof, str) or not proof:
+                raise ShipError('request retirement intent unknown; retained')
+            Service.complete_request_notice(self, path, data, meta, proof)
+        if answered:
+            request_queue.retire(path, clear_claim=True)
+        else:
+            request_queue.settle(path, meta['terminal'], clear_claim=True)
+        if restarted or meta.get('settlement') == 'service-restarted':
+            self.log_claim_settlement(path, data, meta, answered=answered)
 
     def settle_stale_claims(self) -> bool:
         """On startup, finish dead service claims without ever dispatching them."""
@@ -1811,22 +1833,13 @@ class Service:
                         continue
                     meta = request_queue.metadata(path)
                     data = request_queue.load(path)
-                    if data.get('kind') not in request_queue.SEAT_KINDS:
-                        continue
-                    if 'control_confirmation' in meta:
-                        continue  # its command may be typed: the ordinary resume confirms it, never retyping
-                    if 'terminal' in meta and meta.get('settlement') != 'service-restarted':
-                        continue  # cancellation/supersession keeps its own durable outcome
-                    meta['terminal'] = request_queue.RESTART_SETTLEMENT
-                    meta['settlement'] = 'service-restarted'
+                    # All dispatch branches claim here except the installer's durable, resumable rebrief.
+                    # Even a control continuation can still send a dialog key, so no dispatch follows a dead claim.
                     if 'claim_owner' not in meta:
                         meta['claim_before_start'] = dict(start,
                             claim_ctime_ns=path.with_suffix('.claimed').lstat().st_ctime_ns,
                             margin_ns=post.POST_TIMESTAMP_TICK_NS)
-                    request_queue.save_metadata(path, meta)  # intent precedes log, answer and retirement
-                    self.log_claim_settlement(path, data, meta)
-                    Service.complete_request_notice(self, path, data, meta, meta['terminal'])
-                    request_queue.settle(path, meta['terminal'], clear_claim=True)
+                    Service.finish_request_terminal(self, path, data, meta, restarted=True)
                 except FileNotFoundError:
                     continue
                 except (OSError, ValueError, TypeError, ShipError) as error:
@@ -1870,26 +1883,28 @@ class Service:
                     continue
                 data = None
                 try:
-                    if kinds is not None and request_queue.load(path).get('kind') not in kinds:
-                        continue
                     claim = path.with_suffix(".claimed")
-                    meta = request_queue.metadata(path)
-                    if kinds is not None and not request_queue.quick(request_queue.load(path), meta):
+                    try:
+                        claim.lstat()
+                        claimed = True
+                    except FileNotFoundError:
+                        claimed = False
+                    try:
+                        data, meta = request_queue.load(path), request_queue.metadata(path)
+                    except (OSError, ValueError, TypeError, ShipError):
+                        if claimed:
+                            continue  # unreadable request evidence cannot end an existing claim
+                        raise
+                    if kinds is not None and (data['kind'] not in kinds or not request_queue.quick(data, meta)):
                         continue  # between duties only a quick kind or a seat's own relaunch request
                     if 'terminal' in meta:
-                        data = request_queue.load(path)
-                        if kinds is not None and data.get('kind') not in kinds:
-                            continue
-                        if not isinstance(meta['terminal'], str) or not meta['terminal'] or data.get('kind') not in request_queue.SEAT_KINDS:
-                            raise ShipError('request retirement intent unknown; retained')
-                        if meta.get('settlement') == 'service-restarted':
-                            self.log_claim_settlement(path, data, meta)
-                        Service.complete_request_notice(self, path, data, meta, meta['terminal'])
-                        request_queue.settle(path, meta['terminal'], clear_claim=True)
+                        if data.get('kind') not in request_queue.SEAT_KINDS and meta.get('settlement') != 'service-restarted':
+                            raise request_queue.RequestHold('terminal', 'request retirement intent unknown; retained')
+                        try:
+                            Service.finish_request_terminal(self, path, data, meta)
+                        except (OSError, ValueError, TypeError, ShipError):
+                            raise request_queue.RequestHold('terminal', 'request retirement unavailable; intent retained') from None
                         continue  # recover cancellation/supersession without ever dispatching it
-                    data = request_queue.load(path)
-                    if kinds is not None and data.get('kind') not in kinds:
-                        continue
                     if data.get('kind') == 'refresh' and getattr(self, 'rest', None) is not None:
                         from . import handoff_refresh
                         remaining = handoff_refresh.remaining(meta.get('created_at'))
@@ -1903,12 +1918,14 @@ class Service:
                         if data['kind'] == 'refresh':
                             self.__dict__.setdefault('refresh_passed_over', {}).setdefault(path.name, ahead)
                         continue
+                    if 'control_confirmation' in meta and not request_queue.owns_control_claim(path, meta):
+                        continue  # only the original service can observe and advance its continuation
                     try:
                         continuation = request_queue.control_continuation(path, data, meta)
                     except (OSError, ValueError, TypeError, ShipError):
                         raise request_queue.RequestHold('control-confirmation',
                                                        'control continuation unknown; retained without retyping') from None
-                    if (claim.exists() or claim.is_symlink()) and continuation is None:
+                    if continuation is None and claimed:
                         continue  # an earlier action may have run; never replay an ambiguous claim
                     raw = path.read_text()
                     if continuation is None and not request_queue.supersede(self.runtime, path, data):

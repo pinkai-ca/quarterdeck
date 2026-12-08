@@ -44,7 +44,9 @@ def quick(data, meta) -> bool:
             and meta.get('caller') == data['seat'] and isinstance(meta.get('own'), dict)
             and data.get('program_pin') is None)
 NOTICE_RECEIPTS = 'request-notices.json'  # canonical trusted file; service alone writes it
-RESTART_SETTLEMENT = 'settled without applying: the service that claimed it restarted'
+LEGACY_RESTART_SETTLEMENT = 'settled without applying: the service that claimed it restarted'
+RESTART_SETTLEMENT = ('outcome unknown: the service that claimed this request ended and no recorded answer was found. '
+                      'The request is retired and will not run again. Check whether it took effect before asking again.')
 CANCEL_ID = re.compile(r'[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*')
 
 
@@ -266,8 +268,8 @@ def record_notice_completion(path, data, meta, state):
     stamp = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode]
     records = notice_records(runtime, seat)
     old = records.get(notice)
-    if old is not None and (old['request'], old['state'], old['stamp']) == (path.stem, state, stamp):
-        return
+    if old is not None and (old['request'], old['stamp']) == (path.stem, stamp):
+        return  # a previous pass already recorded the outcome for this exact request
     records[notice] = dict(request=path.stem, seat=seat, notice=notice, state=state,
                            at=post.now().isoformat(), stamp=stamp)
     trusted_files.make(runtime, seat)
@@ -365,6 +367,26 @@ def claim(path, raw, meta):
     durable.replace_file(path.with_suffix('.claimed'), raw)
 
 
+def _claim_owner(meta, raw):
+    owner = meta.get('claim_owner')
+    if (isinstance(owner, dict) and type(owner.get('pid')) is int and owner['pid'] > 0
+            and isinstance(owner.get('start'), str) and owner['start'].isdigit()
+            and owner.get('digest') == hashlib.sha256(raw).hexdigest()):
+        return owner
+    return None
+
+
+def owns_control_claim(path, meta):
+    """Check the process owning the request. The continuation separately checks the claim's bytes and binding."""
+    from .servicectl import process_start
+    try:
+        owner = _claim_owner(meta, path.read_bytes())
+    except OSError:
+        return False
+    pid = os.getpid()
+    return owner is not None and owner['pid'] == pid and owner['start'] == process_start(pid)
+
+
 def stale_claim(path, meta=None, *, service_start=None):
     """Only the exact claim's proved-ended process can be settled; unknown stays held."""
     from .shutdown import process_gone
@@ -384,13 +406,8 @@ def stale_claim(path, meta=None, *, service_start=None):
             info = claim.lstat()
             return (stat.S_ISREG(info.st_mode) and info.st_dev == service_start['device']
                     and 0 < info.st_ctime_ns < service_start['ctime_ns'] - post.POST_TIMESTAMP_TICK_NS)
-        owner = meta.get('claim_owner')
-        if (not isinstance(owner, dict) or type(owner.get('pid')) is not int or owner['pid'] <= 0
-                or not isinstance(owner.get('start'), str) or not owner['start'].isdigit()):
-            return False
-        if owner.get('digest') != hashlib.sha256(raw).hexdigest():
-            return False
-        return process_gone(owner)
+        owner = _claim_owner(meta, raw)
+        return owner is not None and process_gone(owner)
     except (OSError, ValueError, TypeError, ShipError):
         return False
 
@@ -671,7 +688,7 @@ def _retirement_proof(path, data, reason):
 def _claimed_cancellation(path, meta, reason='cancelled'):
     if 'control_confirmation' in meta:
         return ShipError(f'request {path.stem} not {reason}: its command may already be typed; '
-                         'the service confirms it; retained')
+                         'confirmation belongs to the service that claimed it; retained')
     return ShipError(f'request {path.stem} already claimed; outcome unknown; retained')
 
 
@@ -761,7 +778,7 @@ def _cancellation(path):
         raise ShipError(f'Request {identifier} already has an answer or a recorded result; nothing was cancelled.')
     if 'control_confirmation' in meta:
         raise ShipError(f'request {identifier} not cancelled: its command may already have been typed into the seat; '
-                        'the service confirms it; it was left as it is')
+                        'confirmation belongs to the service that claimed it; it was left as it is')
     taken = claimed(path)
     if taken is None:
         raise ShipError(f'it is not known whether the service has taken request {identifier}; it was left as it is')

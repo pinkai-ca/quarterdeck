@@ -164,7 +164,7 @@ ANSWER_UNKNOWN = 'Whether request R has an answer could not be read; nothing was
 TAKEN = 'the service has already taken request R; its result is unknown; it was left as it is'
 TAKEN_UNKNOWN = 'it is not known whether the service has taken request R; it was left as it is'
 TYPED = ('request R not cancelled: its command may already have been typed into the seat; '
-         'the service confirms it; it was left as it is')
+         'confirmation belongs to the service that claimed it; it was left as it is')
 GONE = 'No request R is waiting; nothing was cancelled. It may already have been taken or answered.'
 
 
@@ -366,14 +366,14 @@ def test_legacy_cancel_and_replacement_keep_exact_claim_words(yard, capsys, cont
     for verb in ('restart', 'fresh'):
         assert run(verb, 'worker', '--cancel', REQUEST) == 2
         expected = (f'request {REQUEST} not cancelled: its command may already be typed; '
-                    'the service confirms it; retained' if control else
+                    'confirmation belongs to the service that claimed it; retained' if control else
                     f'request {REQUEST} already claimed; outcome unknown; retained')
         assert capsys.readouterr().err == f'qd: {expected}\n'
     with pytest.raises(ShipError) as error:
         with request_queue.direct(runtime, 'worker', 'restart'):
             pytest.fail('replacement continued despite the claim')
     assert str(error.value) == (f'request {REQUEST} not superseded by direct restart: its command may already be typed; '
-                                'the service confirms it; retained' if control else
+                                'confirmation belongs to the service that claimed it; retained' if control else
                                 f'request {REQUEST} already claimed; outcome unknown; retained')
     assert snapshot(runtime) == before
 

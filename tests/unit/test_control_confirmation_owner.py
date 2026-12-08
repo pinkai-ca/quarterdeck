@@ -1,12 +1,16 @@
 """Ordinary queue progress while one submitted model control awaits its record."""
 import json
+import os
 from types import MethodType, SimpleNamespace
 
-from quarterdeck import control_confirmation as confirmation, post, request_queue
+import pytest
+
+from quarterdeck import control_confirmation as confirmation, post, request_queue, servicectl
 from quarterdeck.service import Service
 
 
-def test_submitted_control_keeps_its_claim_and_later_requests_still_finish(tmp_path):
+@pytest.mark.parametrize('owner', ['original', 'other-live', 'unproved', 'wrong-digest', 'departed'])
+def test_submitted_control_keeps_its_claim_and_later_requests_still_finish(tmp_path, owner):
     folder = tmp_path / 'requests'
     folder.mkdir()
     pending = folder / 'first-model.json'
@@ -45,6 +49,29 @@ def test_submitted_control_keeps_its_claim_and_later_requests_still_finish(tmp_p
     assert not pending.with_suffix('.done').exists()
     assert healthy.with_suffix('.done').read_text() == 'healthy request completed\n'
     assert len(commands) == 1
+
+    if owner != 'original':
+        meta = request_queue.metadata(pending)
+        claim_owner = meta['claim_owner']
+        if owner == 'other-live':
+            claim_owner.update(pid=os.getppid(), start=servicectl.process_start(os.getppid()))
+            assert claim_owner['start'] is not None
+        elif owner == 'unproved':
+            claim_owner['start'] = None
+        elif owner == 'wrong-digest':
+            claim_owner['digest'] = 'a' * 64
+        else:
+            claim_owner['start'] = str(int(claim_owner['start']) + 1)
+        request_queue.save_metadata(pending, meta)
+        files = (pending, pending.with_suffix('.claimed'), request_queue.state_path(pending))
+        before = [path.read_bytes() for path in files]
+        # Exercise the ordinary pass in isolation: even without a completed startup scan it cannot
+        # reach the continuation, which may advance a pending dialog.
+        Service.requests(service)
+        assert observations == ['next-model']
+        assert [path.read_bytes() for path in files] == before
+        assert not pending.with_suffix('.done').exists()
+        return
 
     Service.requests(service)
     assert pending.with_suffix('.done').read_text() == 'record confirmed\n'

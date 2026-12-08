@@ -87,7 +87,13 @@ def read(path: Path) -> Answer | None:
 
 
 def remove_if_same(path: Path, identity: tuple) -> bool:
-    """Remove the answer only while the name still holds the very file that was read and printed."""
+    """Remove the printed answer after retirement, while it still names the very file read."""
+    for suffix in ('.json', '.claimed'):
+        try:
+            path.with_suffix(suffix).lstat()
+        except FileNotFoundError:
+            continue
+        return False  # the service may still need this answer to recover the request
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -111,8 +117,8 @@ def _outcome(path: Path, listed) -> tuple[str | None, str | None]:
     """A fixed outcome only where its exact text proves it; otherwise RECORDED. Never the text.
 
     (None, None) when the name no longer holds the file that was listed: replaced, changed or gone."""
-    from .request_queue import RESTART_SETTLEMENT
-    expected = (RESTART_SETTLEMENT + '\n').encode()
+    from .request_queue import LEGACY_RESTART_SETTLEMENT, RESTART_SETTLEMENT
+    expected = {(wording + '\n').encode() for wording in (RESTART_SETTLEMENT, LEGACY_RESTART_SETTLEMENT)}
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
@@ -123,14 +129,14 @@ def _outcome(path: Path, listed) -> tuple[str | None, str | None]:
         info = os.fstat(fd)
         if _identity(info) != _identity(listed):
             return None, None
-        if info.st_size != len(expected):
+        if not any(info.st_size == len(text) for text in expected):
             return RECORDED, None
         raw = os.read(fd, info.st_size + 1)
     except OSError as error:
         return None, problem_of(error)
     finally:
         os.close(fd)
-    return (UNCERTAIN if raw == expected else RECORDED), None
+    return (UNCERTAIN if raw in expected else RECORDED), None
 
 
 def recent(age_ns: int) -> bool:
