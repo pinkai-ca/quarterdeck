@@ -104,23 +104,34 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
         assert vm.jailed(spec) and vm.pool('local-a').endpoint == 'http://127.0.0.1:9/v1'
         hand.ship = vm
         hand.record = lambda: vm.runtime / 'generated-record'
-        workspace = vm.cwd_of(spec)
-        assert workspace == vm.folder / 'work/hand'
         assert 'report' in standing.brief(vm, spec).text
-        store = post.Store(vm.runtime)
-        order, = store.open_for('hand')
-        assert order.body == body.replace(SOURCE, str(workspace))
-        assert (workspace / 'fixture.txt').read_text().startswith(f'workspace={workspace}\n')
-        attempts = post.Attempts(vm.runtime)
-        attempts.close(attempts.open(order, 'hand', '%1', 1, None), 'launch')
-        (workspace / 'result.txt').write_text(f'{workspace}/result.txt\n')
-        store.new('report', 'hand', 'ship', f'Wrote {workspace}/result.txt', re=order.id)
+        empty = evaluation.seat.Seat(vm, spec, transport)
+        assert empty.first_message() == (None, [])
         events.append('seat started')
 
     def start(vm, *, qd):
         assert qd == vm.folder / 'commands/bin/qd' and os.access(qd, os.X_OK)
         assert Path(sys.executable).parent == qd.parent
+        assert post.Store(vm.runtime).all() == []
         events.append('service started')
+
+    def deliver_and_report(read, timeout):
+        # Stand in for the service pass and the hand, after the runner files its order.
+        vm = hand.ship
+        store = post.Store(vm.runtime)
+        order, = store.open_for('hand')
+        assert order.sender == vm.operator and order.subject == 'Copy a line'
+        workspace = vm.cwd_of(vm.seat('hand'))
+        assert workspace == vm.folder / 'work/hand'
+        assert order.body == body.replace(SOURCE, str(workspace))
+        assert (workspace / 'fixture.txt').read_text().startswith(f'workspace={workspace}\n')
+        attempts = post.Attempts(vm.runtime)
+        assert not attempts.for_message(order.id)
+        attempts.close(attempts.open(order, 'hand', '%1', 1, None), 'delivered')
+        (workspace / 'result.txt').write_text(f'{workspace}/result.txt\n')
+        store.new('report', 'hand', 'ship', f'Wrote {workspace}/result.txt', re=order.id)
+        events.append('order delivered')
+        return read()
 
     monkeypatch.setattr(evaluation.seat, 'bring_up', bring_up)
     monkeypatch.setattr(evaluation.disposable_lease, 'require_armed', lambda *_: events.append('lease checked'))
@@ -128,6 +139,7 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
     monkeypatch.setattr(evaluation.seat, 'seats', lambda *_: [hand])
     monkeypatch.setattr(evaluation.service, 'stop', lambda _: events.append('service stopped'))
     monkeypatch.setattr(evaluation.seat, 'bring_down', lambda *_: events.append('seat down'))
+    monkeypatch.setattr(evaluation, 'wait_for', deliver_and_report)
 
     result = evaluation.Outcome()
     evaluation.run_case(case, evaluation.LocalEndpoint('local-a', 'http://127.0.0.1:9/v1', 'local-model'),
@@ -138,7 +150,8 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
     assert result.cleanup == 'removed' and not root.exists()
     assert os.environ['QD_SHIP'] == 'ambient' and os.environ['QD_SEAT'] == 'ambient-seat'
     assert sys.executable == interpreter
-    assert events == ['seat started', 'lease checked', 'service started', 'service stopped', 'seat down', 'server closed']
+    assert events == ['seat started', 'lease checked', 'service started', 'order delivered',
+                      'service stopped', 'seat down', 'server closed']
 
 
 @pytest.mark.parametrize('mode,turns,status', [

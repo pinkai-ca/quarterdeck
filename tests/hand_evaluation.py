@@ -318,14 +318,18 @@ def run_case(case: Case, endpoint: LocalEndpoint, timeout: float, max_turns: int
         vm = ship.load(folder)
         store = post.Store(vm.runtime)
         subject = rewrite.text(case.subject) if case.subject is not None else None
-        order = store.new('order', vm.operator, 'hand', rewrite.text(case.order), subject=subject)
         with client(folder, server.socket) as launcher:
             seat.bring_up(vm, server)
             disposable_lease.require_armed(vm, 'hand evaluation')
             service.start(vm, qd=launcher)
             hand, = seat.seats(vm, server)
             launched = hand.launched()
-            result.program_version = launched.version if launched is not None else None
+            if launched is None or not hand.is_up:
+                raise ship.ShipError('the disposable hand did not start')
+            result.program_version = launched.version
+            # Match an order delivered by post to a running hand. An order already in the store
+            # would become the hand's first input on its native launch command.
+            order = store.new('order', vm.operator, hand.name, rewrite.text(case.order), subject=subject)
             observe(hand, store, order, timeout, max_turns, result)
             result.verdict = case.checker.check(result.report if result.status == 'reported' else None,
                                                 workspace, rewrite)
