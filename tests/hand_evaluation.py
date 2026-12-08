@@ -128,6 +128,7 @@ class Case:
     inputs: dict[str, bytes]
     checker: Checker
     source_workspace: str | None
+    launch: dict[str, str | bool]
 
     @classmethod
     def load(cls, directory: Path, name: str) -> Case:
@@ -137,6 +138,13 @@ class Case:
         program, kind = manifest['program'], manifest['kind']
         if program not in PROGRAMS or kind not in KINDS:
             raise ValueError('unsupported evaluation program or case kind')
+        launch = manifest.get('launch', {})
+        if not isinstance(launch, dict) or (launch and not (
+            (program == 'pi' and launch == {'effort': 'medium'})
+            or (program == 'opencode' and launch.keys() == {'enable_thinking'}
+                and launch['enable_thinking'] is True)
+        )):
+            raise ValueError('case launch must be empty, pi effort medium, or OpenCode thinking enabled')
         order = read_file(directory, f'{name}/order.txt').decode('utf-8')
         if not order.strip():
             raise ValueError('case order is empty')
@@ -154,7 +162,7 @@ class Case:
         if report is not None and not isinstance(report, str) or report is None and not expected:
             raise ValueError('case requires an exact report or expected file')
         return cls(name, program, kind, order, subject, fixtures,
-                   Checker(report, expected), source)
+                   Checker(report, expected), source, launch)
 
     def stage(self, workspace: Path) -> WorkspaceRewrite:
         rewrite = WorkspaceRewrite(self.source_workspace, workspace)
@@ -207,6 +215,11 @@ model = {quote(endpoint.model)}
 cwd = "work/hand"
 sandbox = true
 """
+    if 'effort' in case.launch:
+        text += f"effort = {quote(case.launch['effort'])}\n"
+    if 'enable_thinking' in case.launch:
+        text += (f"settings.provider.{quote(endpoint.name)}.models.{quote(endpoint.model)}."
+                 "options.chat_template_kwargs.enable_thinking = true\n")
     # Each case has its own fresh seat. There is no next order on this ship.
     return text
 
@@ -371,7 +384,8 @@ def run(directory: Path, names: list[str], endpoint: LocalEndpoint, output: Path
         raise ValueError('select each case at most once per run')
     output.mkdir(mode=0o700)
     write_json(output / 'run.json', dict(endpoint=endpoint.name, url=endpoint.url, model=endpoint.model,
-                                         cases=names, timeout_seconds=timeout, max_turns=max_turns))
+                                         cases=names, timeout_seconds=timeout, max_turns=max_turns,
+                                         case_launch={case.name: case.launch for case in cases}))
     passed = True
     for case in cases:
         result = Outcome()

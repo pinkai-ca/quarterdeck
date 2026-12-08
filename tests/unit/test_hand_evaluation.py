@@ -11,7 +11,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import post, standing
+from quarterdeck import endpoint as model_endpoint, post, standing
+from quarterdeck.harness.opencode import OpenCodeHarness
+from quarterdeck.harness.pi import PiHarness
 from quarterdeck.harness.types import State
 from tests import hand_evaluation as evaluation
 
@@ -20,7 +22,7 @@ SOURCE = '/example/work/hands/synthetic'
 CASE = 'copy-a-line'
 
 
-def make_case(root, name=CASE, program='pi'):
+def make_case(root, name=CASE, program='pi', **metadata):
     folder = root / name
     input_bytes = f'workspace={SOURCE}\nsibling={SOURCE}-other\n'.encode()
     expected_bytes = f'{SOURCE}/result.txt\n'.encode()
@@ -35,6 +37,7 @@ def make_case(root, name=CASE, program='pi'):
         'inputs': {'fixture.txt': sha256(input_bytes).hexdigest()},
         'checker': {'report': f'Wrote {SOURCE}/result.txt',
                     'files': {'result.txt': sha256(expected_bytes).hexdigest()}},
+        **metadata,
     })
     return body
 
@@ -77,10 +80,13 @@ def test_disposable_python_runs_the_real_isolated_launch_modules(tmp_path):
         assert relay.stderr.startswith('usage: python -m quarterdeck.endpoint_relay')
 
 
-@pytest.mark.parametrize('program', ['pi', 'opencode'])
-def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monkeypatch, program):
+@pytest.mark.parametrize('program,launch', [
+    ('pi', None), ('pi', {'effort': 'medium'}),
+    ('opencode', None), ('opencode', {'enable_thinking': True}),
+])
+def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monkeypatch, program, launch):
     data = tmp_path / 'data'
-    body = make_case(data, program=program)
+    body = make_case(data, program=program, **({'launch': launch} if launch else {}))
     case = evaluation.Case.load(data, CASE)
     root = tmp_path / 'qd-hand-eval-generated'
     root.mkdir(mode=0o700)
@@ -91,6 +97,7 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
     monkeypatch.setattr(evaluation.Tmux, 'private', lambda path, **_: server if path == root else None)
     monkeypatch.setenv('QD_SHIP', 'ambient')
     monkeypatch.setenv('QD_SEAT', 'ambient-seat')
+    monkeypatch.setattr(model_endpoint, 'models', lambda url, *, api_key: [model_endpoint.Served('qwen3.8-27b')])
     interpreter = sys.executable
     hand = SimpleNamespace(name='hand', is_up=True, launched=lambda: SimpleNamespace(version='test-build'),
                            harness=SimpleNamespace(state=lambda _: State(turns=1)))
@@ -101,12 +108,37 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
         assert evaluation.seat.qd_bin() == vm.folder / 'commands/bin'
         spec = vm.seat('hand')
         assert spec.role == 'hand' and spec.harness == program
-        assert vm.jailed(spec) and vm.pool('local-a').endpoint == 'http://127.0.0.1:9/v1'
+        pool = vm.pool('local-a')
+        assert vm.jailed(spec) and pool.endpoint == 'http://127.0.0.1:9/v1'
         hand.ship = vm
         hand.record = lambda: vm.runtime / 'generated-record'
         assert 'report' in standing.brief(vm, spec).text
         empty = evaluation.seat.Seat(vm, spec, transport)
         assert empty.first_message() == (None, [])
+        home = vm.runtime / 'seats/hand/home'
+        brief = vm.runtime / 'brief/hand.md'
+        adapter = PiHarness() if program == 'pi' else OpenCodeHarness()
+        adapter.build_home(home, spec, pool, None)
+        argv = adapter.launch(spec, pool, home, brief, None, None).argv
+        assert argv[argv.index('--model') + 1] == (
+            'qwen3.8-27b' if program == 'pi' else 'local-a/qwen3.8-27b'
+        )
+        if program == 'pi':
+            provider = evaluation.read_json(home / 'agent/models.json')['providers']['local-a']
+            assert provider['baseUrl'] == pool.endpoint
+            assert provider['models'][0]['reasoning'] is bool(launch)
+            if launch:
+                assert argv[argv.index('--thinking') + 1] == 'medium'
+            else:
+                assert '--thinking' not in argv
+        else:
+            provider = evaluation.read_json(home / 'config/opencode/opencode.json')['provider']['local-a']
+            assert provider['options']['baseURL'] == pool.endpoint
+            selected = provider['models']['qwen3.8-27b']
+            assert selected.get('options', {}) == (
+                {'chat_template_kwargs': {'enable_thinking': True}} if launch else {}
+            )
+            assert '--prompt' not in argv
         events.append('seat started')
 
     def start(vm, *, qd):
@@ -142,7 +174,7 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
     monkeypatch.setattr(evaluation, 'wait_for', deliver_and_report)
 
     result = evaluation.Outcome()
-    evaluation.run_case(case, evaluation.LocalEndpoint('local-a', 'http://127.0.0.1:9/v1', 'local-model'),
+    evaluation.run_case(case, evaluation.LocalEndpoint('local-a', 'http://127.0.0.1:9/v1', 'qwen3.8-27b'),
                         10, 4, result)
     assert result.status == 'reported' and result.turns == 1 and result.delivered, result.error
     assert result.program_version == 'test-build'
@@ -152,6 +184,17 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
     assert sys.executable == interpreter
     assert events == ['seat started', 'lease checked', 'service started', 'order delivered',
                       'service stopped', 'seat down', 'server closed']
+
+
+@pytest.mark.parametrize('program,launch', [
+    ('pi', None), ('pi', {'effort': 'high'}), ('pi', {'enable_thinking': True}),
+    ('opencode', {'effort': 'medium'}), ('opencode', {'enable_thinking': False}),
+    ('opencode', {'enable_thinking': 1}), ('opencode', {'enable_thinking': True, 'model': 'other'}),
+])
+def test_case_launch_accepts_only_the_measured_program_settings(tmp_path, program, launch):
+    make_case(tmp_path, program=program, launch=launch)
+    with pytest.raises(ValueError, match='case launch must be'):
+        evaluation.Case.load(tmp_path, CASE)
 
 
 @pytest.mark.parametrize('mode,turns,status', [
@@ -177,7 +220,7 @@ def test_observation_names_only_what_the_generated_record_and_post_prove(tmp_pat
 
 def test_held_cleanup_stops_the_next_case(tmp_path, monkeypatch):
     data = tmp_path / 'cases'
-    make_case(data)
+    make_case(data, launch={'effort': 'medium'})
     make_case(data, 'second')
     seen = []
 
@@ -191,6 +234,9 @@ def test_held_cleanup_stops_the_next_case(tmp_path, monkeypatch):
     endpoint = evaluation.LocalEndpoint('local', 'http://127.0.0.1:9/v1', 'model')
     assert evaluation.run(data, [CASE, 'second'], endpoint, output, 10, 4) == 1
     assert seen == [CASE] and not (output / 'second.json').exists()
+    assert evaluation.read_json(output / 'run.json')['case_launch'] == {
+        CASE: {'effort': 'medium'}, 'second': {},
+    }
     saved = evaluation.read_json(output / f'{CASE}.json')
     assert saved['cleanup'] == 'held' and saved['error'] == 'exit unproved'
 
