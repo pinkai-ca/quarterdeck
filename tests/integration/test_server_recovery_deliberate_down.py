@@ -1,6 +1,6 @@
 """A seat taken down is never brought back by tmux server recovery while its down is unfinished.
 
-worker8's proof (2cb5be73) showed the fault on these stand-ins: qd down could not prove its program had ended, so it kept
+a proof on these stand-ins showed qd down could not prove its program had ended, so it kept
 launch.json and wrote retiring.json; the program then ended, the server went, and one recovery pass started the seat
 again. Here the same cases hold the seat down; the ordinary retirement step settles it; a real loss with no down still
 recovers; and a restart the service had begun is finished once by its own intent, after the old launch is retired.
