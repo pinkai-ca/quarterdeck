@@ -40,7 +40,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 UNMEASURED_WAKE,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
                                 AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
-                                bridge_link_event, bridge_pointer, bridge_status, dated_row, linked_notice_origin,
+                                bridge_link_event, bridge_pointer, bridge_status, cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
                                 shell_notice_text, valid_request_hash)
 from .claude_children import Children, fingerprint as children_fingerprint
@@ -1539,20 +1539,32 @@ def _terminal_api_error(entry: dict, message: dict) -> bool:
 
 def terminal_api_error_shape(entry: dict, message: dict) -> bool:
     """The native synthetic envelope of a failed response with no tool call."""
-    content = message.get('content')
-    return (entry.get('isSidechain') is False
-            and entry.get('isApiErrorMessage') is True
-            and entry.get('failedResponseHadNoToolCall') is True
-            and type(entry.get('apiErrorStatus')) is int
+    return type(entry.get('apiErrorStatus')) is int and _failed_request_shape(entry, message)
+
+
+def _failed_request_shape(entry: dict, message: dict) -> bool:
+    return (entry.get('failedResponseHadNoToolCall') is True
             and all(entry.get(key, False) is False for key in
-                    ('isMeta', 'isVirtual', 'apiErrorIsTransient', 'truncatedAfterOutput', 'streamWatchdogGaveUp'))
+                    ('truncatedAfterOutput', 'streamWatchdogGaveUp'))
             and entry.get('streamCutCause') is None
+            and _error_envelope(entry, message))
+
+
+def _error_envelope(entry: dict, message: dict) -> bool:
+    content = message.get('content')
+    return (entry.get('isSidechain') is False and entry.get('isApiErrorMessage') is True
+            and all(entry.get(key, False) is False for key in ('isMeta', 'isVirtual', 'apiErrorIsTransient'))
             and message.get('model') == SYNTHETIC_MODEL and message.get('role') == 'assistant'
             and message.get('type') == 'message'
             and message.get('stop_reason') == 'stop_sequence' and message.get('stop_sequence') == ''
             and isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
             and content[0].get('type') == 'text'
             and isinstance(content[0].get('text'), str) and bool(content[0]['text'].strip()))
+
+
+def _overload_error(entry: dict) -> bool:
+    return (entry.get('apiErrorStatus') == 529 and entry.get('error') == 'server_error'
+            and entry.get('apiError') is None)
 
 
 def _usage_limit_refusal(entry: dict, chain: list[str]) -> bool:
@@ -1788,6 +1800,25 @@ def _refresh_bookkeeping(row, session, leaf) -> bool:
     return all(isinstance(row[field], str) for field in fields)
 
 
+def _provider_error_bookkeeping(row, session, leaf) -> bool:
+    """Only the untimestamped bookkeeping kinds measured after an HTTP failure."""
+    kind = row.get('type')
+    if kind == 'file-history-snapshot':
+        # Both Claude readers may discard the snapshot payload while keeping the envelope.
+        return (row.keys() - {'snapshot'} == {'type', 'messageId', 'isSnapshotUpdate'}
+                and native_task_id(row['messageId']) and type(row['isSnapshotUpdate']) is bool)
+    if 'timestamp' in row or row.get('sessionId') != session:
+        return False
+    if kind == 'data-flow-records':
+        return row.keys() == {'type', 'sessionId', 'v', 'records'} and data_flow_metadata(row)
+    if kind == 'last-prompt':
+        return _refresh_bookkeeping(row, session, leaf)
+    if kind == 'cost-state':
+        return cost_checkpoint(row)
+    return (kind == 'tools-used' and row.keys() == {'type', 'sessionId', 'tools'}
+            and isinstance(row['tools'], list) and all(isinstance(tool, str) for tool in row['tools']))
+
+
 def _wall_clock() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -1964,7 +1995,7 @@ class _Reader(JsonLinesReader):
             object.__setattr__(state, '_refresh_close', _RefreshClose(turn, given, tail_clear))
         turns = [replace(turn, successful=None) if turn.index in reader.unproved_turns else turn
                  for turn in reader.turns]
-        if state.ended_at_limit:
+        if state.completed_turns and state.completed_turns[-1].index == len(reader.turns):
             turns.append(state.completed_turns[-1])
         return state, turns
 
@@ -1986,6 +2017,7 @@ class _Reader(JsonLinesReader):
         self.unterminated = snapshot.last_row[1] if not snapshot.ends_newline and snapshot.last_row else None
         self.ends_newline = snapshot.ends_newline
         self.plan_limit_at = None
+        self.provider_error = None  # the provisional failure and its leaf, until later work arrives
         self.orphan_auth = None
         self.sidechain_ends = set()
         self.subagent_turns = 0
@@ -2112,10 +2144,17 @@ class _Reader(JsonLinesReader):
                                           launch_checked=True, also=proof_causes)
                        if stopped or other_queue else ())
         error_hold = self.open.get('error_hold') if self.open is not None else None
-        if (self.plan_limit_at is not None and self.ends_newline and state.queued == ()
-                and state.pending_tools == () and state.queue_error is None and held is None and not unrecorded):
-            terminal = self.turn(self.open, self.plan_limit_at, end_reason='usage_limit_reached')
-            state = replace(state, turn_open=False, ended_at_limit=True, turns=len(self.turns) + 1,
+        if ((self.plan_limit_at is not None or self.provider_error is not None) and self.ends_newline
+                and state.queued == () and state.pending_tools == () and state.queue_error is None
+                and held is None and not unrecorded):
+            if self.provider_error is None:
+                terminal = self.turn(self.open, self.plan_limit_at, end_reason='usage_limit_reached')
+                state = replace(state, ended_at_limit=True)
+            else:
+                failure, _ = self.provider_error
+                terminal = self.turn(self.open, failure.at, end_reason=failure.code, failure=failure)
+                state = replace(state, failure=failure)
+            state = replace(state, turn_open=False, turns=len(self.turns) + 1,
                             completed_turns=(*state.completed_turns, terminal))
             error_hold = None
         if self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold or unrecorded:
@@ -2154,9 +2193,13 @@ class _Reader(JsonLinesReader):
         return (self.clock() - at).total_seconds() < NOTICE_GRACE_SECONDS
 
     def take(self, entry: dict) -> None:
-        # A refusal proves an end only at the tail. Keep the open turn in the walk
+        # These errors prove an end only at the tail. Keep the open turn in the walk
         # so a subsequent row can still belong to it, including on cached appends.
         self.plan_limit_at = None
+        if self.provider_error is not None:
+            failure, leaf = self.provider_error
+            if failure.code != 'server_error' or not _provider_error_bookkeeping(entry, self.record.stem, leaf):
+                self.provider_error = None
         if self.pending_skips and (line := self.row_lines.get(id(entry))) is not None:
             self.place_skips(before=line)  # a skipped line before this row reaches the hold before the row does
         row, after_dequeue = entry, self.after_dequeue  # a textless dequeue counted before this row, if any
@@ -2280,6 +2323,8 @@ class _Reader(JsonLinesReader):
                 self.sidechain_ends.add(message.get("id"))
                 self.subagent_turns += 1
         elif kind == "user":
+            if self.open is not None:
+                self.open.pop('provider_error_parent', None)
             self.user(entry)
         elif kind == 'attachment':
             self.usage_refusal_attachment(entry)
@@ -2798,6 +2843,7 @@ class _Reader(JsonLinesReader):
                 uuid = entry.get('uuid')
                 if isinstance(uuid, str) and uuid and text.strip() and entry.get('isVirtual', False) is False:
                     self.open['usage_refusal_chain'] = [uuid]
+                    self.open['provider_error_parent'] = uuid, 'user'
             return
         for block in entry.get("message", {}).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -2805,6 +2851,8 @@ class _Reader(JsonLinesReader):
                                        linked=linked_root(entry, self.record.stem))
                 self.children.result(block.get('tool_use_id'), entry, block, when(entry.get('timestamp')))
                 self.close_tool(block.get("tool_use_id"), when(entry.get("timestamp")), bool(block.get("is_error")))
+                if self.open is not None and self._provider_error_root(entry):
+                    self.open['provider_error_parent'] = entry['uuid'], 'user'
 
     def usage_refusal_attachment(self, entry: dict) -> None:
         """Extend the bounded lineage from a typed root through measured context rows."""
@@ -2837,16 +2885,24 @@ class _Reader(JsonLinesReader):
         # Claude Code 2.1.317: a synthetic assistant API error, then turn_duration.
         # Classify the native code, never login words quoted in a user's text.
         if self.open is not None and entry.get('isApiErrorMessage') is True:
+            # The established overload path below owns those rows, including where it cannot prove an end.
+            if not self.open.get('api_error') and not _overload_error(entry):
+                failure = self._provider_error_end(entry, message)
+                if failure is not None:
+                    self.provider_error = failure, entry['uuid']
             self.open['api_error'] = True
             if entry.get('version') != TERMINAL_ERROR_VERSION and linked_root(entry, self.record.stem):
                 self.open['error_hold'] = API_ERROR_UNMEASURED
         content = message.get('content')
         if self.open is not None:
+            self.open.pop('provider_error_parent', None)
             if (entry.get('isApiErrorMessage', False) is False and entry.get('isSidechain') is False
                     and entry.get('error') is None and isinstance(message.get('model'), str) and message['model']
                     and message.get('role') == 'assistant' and self.content_known(content, 'assistant')
                     and any(b.get('type') == 'text' and b.get('text', '').strip() for b in content)):
                 self.open['normal_output'] = True
+                if self._provider_error_root(entry):
+                    self.open['provider_error_parent'] = entry['uuid'], 'assistant'
         if (entry.get('isApiErrorMessage') is True and entry.get('error') == 'authentication_failed'
                 and entry.get('isSidechain') is False
                 and message.get('role') == 'assistant' and message.get('stop_reason') == 'stop_sequence'
@@ -2907,7 +2963,43 @@ class _Reader(JsonLinesReader):
             elif block.get("type") == "text" and block.get("text"):
                 self.open["reply"] = (self.open["reply"] + "\n\n" + block["text"]).strip()
         if terminal_at is not None:
+            self.provider_error = None
             self.end(terminal_at, native_end=True)
+
+    def _provider_error_root(self, entry: dict) -> bool:
+        session = self.record.stem
+        return (self.open.get('terminal_error_session') == session and linked_root(entry, session)
+                and entry.get('version') == TERMINAL_ERROR_VERSION and native_task_id(entry.get('uuid'))
+                and entry is not self.unterminated)
+
+    def _provider_error_end(self, entry: dict, message: dict) -> TurnFailure | None:
+        """The pinned interactive program emits these assistant rows after automatic retries stop.
+
+        A retry has its own system/api_error form, or does not write a row. The assistant envelope alone
+        does not prove this end for any other error or release.
+        """
+        parent, parent_kind = self.open.get('provider_error_parent', (None, None))
+        at = dated_row(when(entry.get('timestamp')), entry)
+        if (not self._provider_error_root(entry) or entry.get('session_id') != self.record.stem
+                or entry.get('entrypoint') != 'cli' or entry.get('userType') != 'external'
+                or entry.get('madeBy') != 'model' or at is None or at < self.open['started']
+                or not native_task_id(parent) or parent != entry.get('parentUuid') or parent == entry['uuid']
+                or entry.get('error') != 'server_error' or entry.get('quotaLimits') is not None
+                or message.get('stop_details') is not None or message.get('diagnostics') is not None
+                or not _error_envelope(entry, message) or usage_tokens(message.get('usage')) != Tokens()):
+            return None
+        if parent_kind == 'user' and 'apiError' not in entry and _failed_request_shape(entry, message):
+            status = entry.get('apiErrorStatus')
+            if 'apiErrorStatus' in entry and type(status) is not int:
+                return None
+            detail = 'The provider reported a server error.' if status is None else f'The provider returned HTTP {status}.'
+            return TurnFailure(detail, at, code='server_error')
+        if (parent_kind == 'assistant' and entry.get('apiError') == 'connection_failed' and 'apiErrorStatus' not in entry
+                and entry.get('truncatedAfterOutput') is True and entry.get('streamCutCause') == 'stale_connection'
+                and entry.get('streamWatchdogGaveUp', False) is False and 'failedResponseHadNoToolCall' not in entry):
+            return TurnFailure('The provider connection was lost mid-response.', at, model_output=True,
+                               code='connection_failed')
+        return None
 
     def _terminal_error_end(self, entry: dict, message: dict) -> datetime | None:
         session = self.open.get('terminal_error_session')
@@ -2915,9 +3007,8 @@ class _Reader(JsonLinesReader):
                 or self.open['usage'] or self.open['tools'] or self.live_tools
                 or not _terminal_api_error(entry, message)):
             return None
-        overload = entry['apiErrorStatus'] == 529 and entry.get('error') == 'server_error' and entry.get('apiError') is None
-        if not overload and (entry is self.unterminated
-                             or not _usage_limit_refusal(entry, self.open.get('usage_refusal_chain', []))):
+        if not _overload_error(entry) and (entry is self.unterminated
+                                          or not _usage_limit_refusal(entry, self.open.get('usage_refusal_chain', []))):
             return None
         at = when(entry.get('timestamp'))
         if at is not None and at >= self.open['started']:
@@ -2946,7 +3037,7 @@ class _Reader(JsonLinesReader):
         self.record_turn(self.turn(turn, at, native_end=native_end),
                          at if completed and (not (turn.keys() & {'watch_turn', 'task_callback'}) or native_end) else None)
 
-    def turn(self, turn, at, *, native_end=False, end_reason=None):
+    def turn(self, turn, at, *, native_end=False, end_reason=None, failure=None):
         tokens = sum(turn["usage"].values(), Tokens()) if turn["usage"] else Tokens.unknown()
         return Turn(
             index=len(self.turns),
@@ -2958,7 +3049,7 @@ class _Reader(JsonLinesReader):
             tokens=tokens,
             tools=tuple(turn["tools"]),
             subagent_turns=self.subagent_turns - turn["subagents"],
-            failure=turn.get('auth_failure'),
+            failure=failure or turn.get('auth_failure'),
             end_reason=end_reason,
             successful=(False if turn.get('api_error') else
                         True if native_end and turn.get('normal_output') else None),
