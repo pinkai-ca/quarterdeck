@@ -2,9 +2,9 @@
 
 A turn that ends at the output limit may have written nothing: the seat then sits idle with its order open, and an
 ordinary reading shows only 'idle'. The reader names such a turn where it has measured its program's form
-(``State.ended_at_limit``); where it has not, the state is unknown and nothing is said. The seat is named on the
-status line while the stop stands; both clear when a new turn starts or the order closes. Nothing here types into the
-seat: a systems seat nudges it or starts it fresh (law: one-door).
+(``State.ended_at_limit``). Subscription stops carry their own usage-limit reason and go through pool routing.
+The seat is named on the status line while the output stop stands; both clear when a new turn starts or the order
+closes. Nothing here types into the seat: a systems seat nudges it or starts it fresh (law: one-door).
 
 A stop is paired only with the orders filed by the input of the turn that stopped (``State.last_input_at``): the
 orders the seat had been given when that turn began. One filed later is the door's to deliver, and its delivery
@@ -57,6 +57,8 @@ def _stop(seat, store: post.Store | None = None):
         return None, None  # the unreadable record is reported by the ordinary reading
     if getattr(state, 'ended_at_limit', None) is not True or state.turn_open is not False:
         return None, state
+    if state.completed_turns and state.completed_turns[-1].end_reason == 'usage_limit_reached':
+        return None, state  # a subscription wall is handled by pool routing
     if store is None:
         store = post.Store(seat.ship.runtime)
     given = state.last_input_at  # the stopped turn's input: an order filed after it is not this stop's

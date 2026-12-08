@@ -1964,6 +1964,8 @@ class _Reader(JsonLinesReader):
             object.__setattr__(state, '_refresh_close', _RefreshClose(turn, given, tail_clear))
         turns = [replace(turn, successful=None) if turn.index in reader.unproved_turns else turn
                  for turn in reader.turns]
+        if state.ended_at_limit:
+            turns.append(state.completed_turns[-1])
         return state, turns
 
     def monitor_proof(self):
@@ -1982,6 +1984,8 @@ class _Reader(JsonLinesReader):
         if snapshot is None:
             snapshot = self.parse_snapshot(record)
         self.unterminated = snapshot.last_row[1] if not snapshot.ends_newline and snapshot.last_row else None
+        self.ends_newline = snapshot.ends_newline
+        self.plan_limit_at = None
         self.orphan_auth = None
         self.sidechain_ends = set()
         self.subagent_turns = 0
@@ -2108,6 +2112,12 @@ class _Reader(JsonLinesReader):
                                           launch_checked=True, also=proof_causes)
                        if stopped or other_queue else ())
         error_hold = self.open.get('error_hold') if self.open is not None else None
+        if (self.plan_limit_at is not None and self.ends_newline and state.queued == ()
+                and state.pending_tools == () and state.queue_error is None and held is None and not unrecorded):
+            terminal = self.turn(self.open, self.plan_limit_at, end_reason='usage_limit_reached')
+            state = replace(state, turn_open=False, ended_at_limit=True, turns=len(self.turns) + 1,
+                            completed_turns=(*state.completed_turns, terminal))
+            error_hold = None
         if self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold or unrecorded:
             return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
                                 input_hold=held, queue_holds=queue_holds, error_hold=error_hold,
@@ -2144,6 +2154,9 @@ class _Reader(JsonLinesReader):
         return (self.clock() - at).total_seconds() < NOTICE_GRACE_SECONDS
 
     def take(self, entry: dict) -> None:
+        # A refusal proves an end only at the tail. Keep the open turn in the walk
+        # so a subsequent row can still belong to it, including on cached appends.
+        self.plan_limit_at = None
         if self.pending_skips and (line := self.row_lines.get(id(entry))) is not None:
             self.place_skips(before=line)  # a skipped line before this row reaches the hold before the row does
         row, after_dequeue = entry, self.after_dequeue  # a textless dequeue counted before this row, if any
@@ -2246,6 +2259,7 @@ class _Reader(JsonLinesReader):
         if kind == 'ai-title' and not ai_title(entry):
             self.tools_known = False
             return
+        wall = None
         if kind == "assistant":
             info = rejected_limit_info(entry)
             uuid = entry.get("uuid")
@@ -2272,7 +2286,7 @@ class _Reader(JsonLinesReader):
             if (text := queued_notice(entry)) is not None:
                 self.consume_queued(text, receipt=entry)
         elif kind == "assistant":
-            self.assistant(entry)
+            self.assistant(entry, plan_wall=wall is not None)
         elif duration:
             self.notice_input = None
             self.notice_unanswered = False
@@ -2314,6 +2328,7 @@ class _Reader(JsonLinesReader):
                 self.watch_input_id = watch['promptId']
                 version = watch.get('version') if watch.get('version') in DEQUEUE_VERSIONS else TYPED_PASTE_VERSION
                 self.open['watch_turn'] = _WatchTurn(self.watch_input_id, watch['uuid'], at, version=version)
+                self.open['watch_notice'] = watch['uuid']
             elif self.watch_input_id is not None:
                 self.last_input_at = self.watch_input_id = None
         else:
@@ -2478,7 +2493,7 @@ class _Reader(JsonLinesReader):
     def unreadable_row(self) -> None:
         """A complete line of the record that could not be read, or a row not taken: it may have been an enqueue or a
         departure, so an open hold can no longer close, and one opened later cannot either."""
-        self.queued_compaction = None
+        self.queued_compaction = self.plan_limit_at = None
         self.unaccountable('an unreadable row')
 
     def settle_empty(self) -> None:
@@ -2802,7 +2817,7 @@ class _Reader(JsonLinesReader):
         else:
             del self.open['usage_refusal_chain']
 
-    def assistant(self, entry: dict) -> None:
+    def assistant(self, entry: dict, *, plan_wall=False) -> None:
         """One entry per content block, all carrying the message's usage and stop reason.
 
         A stop reason alone cannot end a turn: the program may take a queued message into
@@ -2866,6 +2881,8 @@ class _Reader(JsonLinesReader):
                 self.open['refresh_end_marker'] = marker  # a thinking-only end can parent a reminder
                 if any(block.get('type') == 'text' and block.get('text', '').strip() for block in content):
                     self.open['refresh_answer'] = marker  # only outward text can own the final duration
+        if plan_wall and 'watch_turn' in self.open:
+            self.plan_limit_at = self._plan_limit_end(entry, message)
         terminal_at = self._terminal_error_end(entry, message)
         self.open["model"] = self.model
         key = message.get("id") or entry.get("requestId") or entry.get("uuid") or len(self.open["usage"])
@@ -2899,7 +2916,8 @@ class _Reader(JsonLinesReader):
                 or not _terminal_api_error(entry, message)):
             return None
         overload = entry['apiErrorStatus'] == 529 and entry.get('error') == 'server_error' and entry.get('apiError') is None
-        if not overload and not _usage_limit_refusal(entry, self.open.get('usage_refusal_chain', [])):
+        if not overload and (entry is self.unterminated
+                             or not _usage_limit_refusal(entry, self.open.get('usage_refusal_chain', []))):
             return None
         at = when(entry.get('timestamp'))
         if at is not None and at >= self.open['started']:
@@ -2910,27 +2928,40 @@ class _Reader(JsonLinesReader):
                 return at
         return None
 
+    def _plan_limit_end(self, entry: dict, message: dict) -> datetime | None:
+        if (entry is self.unterminated or self.open['usage'] or self.open['tools'] or self.live_tools
+                or not terminal_api_error_shape(entry, message)):
+            return None
+        watch = self.open['watch_turn']
+        if (watch.parent == entry.get('uuid') and watch.answered
+                and _usage_limit_refusal(entry, [self.open['watch_notice']])):
+            return watch.latest  # advance proved the row's version, root, parent and time
+        return None
+
     def end(self, at: datetime | None, *, completed: bool = True, native_end: bool = False) -> None:
         self.notice_input = None
         self.notice_unanswered = False
         self.refresh_closed = None
         turn = self.close_turn()
+        self.record_turn(self.turn(turn, at, native_end=native_end),
+                         at if completed and (not (turn.keys() & {'watch_turn', 'task_callback'}) or native_end) else None)
+
+    def turn(self, turn, at, *, native_end=False, end_reason=None):
         tokens = sum(turn["usage"].values(), Tokens()) if turn["usage"] else Tokens.unknown()
-        self.record_turn(
-            Turn(
-                index=len(self.turns),
-                started=turn["started"] or at,
-                ended=at or turn["started"],
-                input=turn["input"],
-                reply=turn["reply"],
-                model=turn["model"],
-                tokens=tokens,
-                tools=tuple(turn["tools"]),
-                subagent_turns=self.subagent_turns - turn["subagents"],
-                failure=turn.get('auth_failure'),
-                successful=(False if turn.get('api_error') else
-                            True if native_end and turn.get('normal_output') else None),
-            ), at if completed and (not (turn.keys() & {'watch_turn', 'task_callback'}) or native_end) else None
+        return Turn(
+            index=len(self.turns),
+            started=turn["started"] or at,
+            ended=at or turn["started"],
+            input=turn["input"],
+            reply=turn["reply"],
+            model=turn["model"],
+            tokens=tokens,
+            tools=tuple(turn["tools"]),
+            subagent_turns=self.subagent_turns - turn["subagents"],
+            failure=turn.get('auth_failure'),
+            end_reason=end_reason,
+            successful=(False if turn.get('api_error') else
+                        True if native_end and turn.get('normal_output') else None),
         )
 
 state = _Reader.read_state
