@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -60,6 +61,22 @@ def test_fixture_bytes_must_match_the_screened_case(tmp_path):
         evaluation.Case.load(tmp_path, CASE)
 
 
+def test_disposable_python_runs_the_real_isolated_launch_modules(tmp_path):
+    with evaluation.client(tmp_path, str(tmp_path / 'unused-socket')):
+        python = sys.executable
+        invocation = subprocess.run(
+            [python, '-I', '-m', 'quarterdeck.jail_environment', '--',
+             '/bin/sh', '-c', 'printf "%s\\n" "$1"', 'generated', '--clearenv'],
+            cwd=tmp_path, capture_output=True, text=True, timeout=10,
+        )
+        assert invocation.returncode == 0, invocation.stderr
+        assert invocation.stdout == '--clearenv\n'
+        relay = subprocess.run([python, '-I', '-m', 'quarterdeck.endpoint_relay'],
+                               cwd=tmp_path, capture_output=True, text=True, timeout=10)
+        assert relay.returncode == 1
+        assert relay.stderr.startswith('usage: python -m quarterdeck.endpoint_relay')
+
+
 @pytest.mark.parametrize('program', ['pi', 'opencode'])
 def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monkeypatch, program):
     data = tmp_path / 'data'
@@ -81,7 +98,7 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
     def bring_up(vm, transport):
         assert transport is server and vm.folder == root / 'evaluation'
         assert os.environ['QD_SHIP'] == str(vm.folder) and 'QD_SEAT' not in os.environ
-        assert evaluation.seat.qd_bin() == vm.folder / 'commands'
+        assert evaluation.seat.qd_bin() == vm.folder / 'commands/bin'
         spec = vm.seat('hand')
         assert spec.role == 'hand' and spec.harness == program
         assert vm.jailed(spec) and vm.pool('local-a').endpoint == 'http://127.0.0.1:9/v1'
@@ -101,7 +118,7 @@ def test_disposable_run_posts_the_full_order_and_records_cleanup(tmp_path, monke
         events.append('seat started')
 
     def start(vm, *, qd):
-        assert qd == vm.folder / 'commands/qd' and os.access(qd, os.X_OK)
+        assert qd == vm.folder / 'commands/bin/qd' and os.access(qd, os.X_OK)
         assert Path(sys.executable).parent == qd.parent
         events.append('service started')
 

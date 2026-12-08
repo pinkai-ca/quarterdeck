@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
+import venv
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src'
 if __name__ == '__main__':
@@ -258,16 +259,23 @@ def observe(hand: seat.Seat, store: post.Store, order: post.Message,
         result.status = 'timed-out' if result.turns else 'stalled'
 
 
+class CheckoutEnvironment(venv.EnvBuilder):
+    """Make the checkout importable to both qd and its isolated Python children."""
+
+    def post_setup(self, context):
+        self.python = Path(context.env_exec_cmd)
+        (Path(context.lib_path) / 'quarterdeck-checkout.pth').write_text(f'{SOURCE}\n', encoding='utf-8')
+
+
 @contextmanager
 def client(folder: Path, socket: str):
     """Use a disposable qd launcher for the same checkout as the runner."""
-    commands = folder / 'commands'
-    commands.mkdir()
-    python = commands / 'python'
-    python.symlink_to(Path(sys.executable).resolve())
-    launcher = commands / 'qd'
+    environment_builder = CheckoutEnvironment(symlinks=True, with_pip=False)
+    environment_builder.create(folder / 'commands')
+    python = environment_builder.python
+    launcher = python.with_name('qd')
     launcher.write_text(f'#!{python} -I\nimport sys\n'
-                        f'sys.dont_write_bytecode = True\nsys.path.insert(0, {str(SOURCE)!r})\n'
+                        'sys.dont_write_bytecode = True\n'
                         'from quarterdeck import console_main\nsys.exit(console_main())\n', encoding='utf-8')
     launcher.chmod(0o700)
     environment = {'QD_SHIP': str(folder), 'QD_TMUX_SOCKET': socket, 'QD_SEAT': None}
