@@ -579,7 +579,11 @@ def private_socket_root():
 
 @pytest.fixture
 def short_test_folder(private_socket_root, request):
-    """Allocate on the socket anchor and clean up even if the caller's setup fails."""
+    """Allocate on the socket anchor and clean up even if the caller's setup fails.
+
+    The one exception is the write-bound deep-tree fixture. It deliberately
+    exceeds PATH_MAX and must keep its memory placement outside the measured run.
+    """
     def make():
         # Use a sibling of the session directory to leave room for nested socket paths.
         folder = tempfile.TemporaryDirectory(prefix='', dir=private_socket_root.parent)
