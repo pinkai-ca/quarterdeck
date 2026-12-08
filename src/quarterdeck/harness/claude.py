@@ -1698,6 +1698,23 @@ class _QueueSlot:
     enqueue: object = field(default=None, compare=False)  # the ledger's QueueSlot of this very enqueue row, if any
 
 
+_COMPACT_COMMAND = '/compact'
+_COMPACT_COMMAND_ROW = re.compile(
+    r'<command-name>/compact</command-name>\s*<command-message>compact</command-message>\s*'
+    r'<command-args></command-args>')
+_SLASH_COMMAND = re.compile(r'/[\w:-]+(?:\s[^\r\n]*)?')
+
+
+@dataclass
+class _QueuedCompaction:
+    slot: _QueueSlot
+    others: frozenset[int]  # identities of other slots made pending by this same departure
+    at: datetime
+    version: str
+    command_at: datetime | None = None
+    boundary_at: datetime | None = None
+
+
 def queued_notice(entry: dict) -> str | None:
     """The measured queued_command notice receipt; no execution or input receipt is inferred."""
     attachment = entry.get('attachment')
@@ -1973,6 +1990,8 @@ class _Reader(JsonLinesReader):
         self.scheduled_text = None  # this row's text where it is a scheduled task's measured prompt
         self.queue_slots = []  # FIFO, including returned drafts and consumed echo identities
         self.queue_version = None
+        self.queued_compaction = None
+        self.last_queued_compaction = None  # dequeue time of the last completed pair
         self.hold = None  # the open QueueHold of queued input whose text is not recorded
         self.closed_holds = []  # (opened, closed) of each hold a completed turn settled, checked against launches
         self.since_empty = [0, 0]  # enqueues and departures since the record last proved the queue empty
@@ -2140,6 +2159,8 @@ class _Reader(JsonLinesReader):
             return
         kind = entry.get("type")
         at = when(entry.get('timestamp'))
+        if self.queued_compaction is not None and entry is not self.unterminated:
+            self.observe_queued_compaction(entry, at)
         self.scheduled_text = None
         if entry is not self.unterminated:
             self.task_queue.ledger.observe(entry, at)  # every complete row, before any reader takes it
@@ -2457,6 +2478,7 @@ class _Reader(JsonLinesReader):
     def unreadable_row(self) -> None:
         """A complete line of the record that could not be read, or a row not taken: it may have been an enqueue or a
         departure, so an open hold can no longer close, and one opened later cannot either."""
+        self.queued_compaction = None
         self.unaccountable('an unreadable row')
 
     def settle_empty(self) -> None:
@@ -2547,14 +2569,87 @@ class _Reader(JsonLinesReader):
             if matching is not None:
                 self.queue_slots[matching] = replace(self.queue_slots[matching], phase='echo')
         elif entry.get('operation') == 'dequeue' and 'content' not in entry:
-            self.queue_slots = [replace(slot, phase='pending') if slot.phase == 'queued' else slot
-                                for slot in self.queue_slots]
+            self.dequeue_textless(entry)
         elif entry.get('operation') not in ('enqueue', 'remove', 'dequeue'):
             # Uncertainty belongs to these candidates, not every later queue reading.
             # Keep their enqueue identity/time for a later native completion.
             self.queue_slots = [replace(slot, phase='pending', uncertain=True)
                                 if slot.text.strip() == text.strip() and slot.phase not in ('echo', 'draft') else slot
                                 for slot in self.queue_slots]
+
+    def dequeue_textless(self, entry: dict) -> None:
+        # An older pending slot could own this departure. Never skip it to use a newer enqueue.
+        before = self.queue_slots
+        self.queue_slots = [replace(slot, phase='pending') if slot.phase == 'queued' else slot for slot in before]
+        index = next((i for i, slot in enumerate(before) if slot.phase in ('queued', 'pending')), None)
+        if index is None:
+            return
+        head = before[index]
+        at = when(entry.get('timestamp'))
+        if (head.phase != 'queued' or head.text != _COMPACT_COMMAND or head.uncertain
+                or self.hold is not None or self.unaccounted is not None or self.unplaced_queue_gap(entry)
+                or self.queue_version not in MANUAL_COMPACT_VERSIONS or entry is self.unterminated
+                or entry.get('sessionId') != head.session or head.session != self.record.stem
+                or set(entry) != {'type', 'operation', 'sessionId', 'timestamp'}
+                or at is None or at.tzinfo is None or head.at is None or head.at.tzinfo is None
+                or head.at >= at or self.last_queued_compaction is not None and at <= self.last_queued_compaction):
+            return
+        selected = self.queue_slots[index]
+        others = frozenset(id(new) for old, new in zip(before, self.queue_slots) if old is not new and new is not selected)
+        self.queued_compaction = _QueuedCompaction(selected, others, at, self.queue_version)
+
+    def observe_queued_compaction(self, entry: dict, at: datetime | None) -> None:
+        """Complete one textless departure only on its own command row and manual compaction boundary."""
+        proof = self.queued_compaction
+        kind = entry.get('type')
+        if (entry.get('sessionId', proof.slot.session) != proof.slot.session
+                or entry.get('version', proof.version) != proof.version or entry.get('isSidechain', False)
+                or self.unplaced_queue_gap(entry)):
+            self.queued_compaction = None
+            return
+        if kind in INPUT_IGNORED or kind in DATA_FLOW_ROWS:
+            return
+        if kind == 'queue-operation' and entry.get('operation') == 'enqueue':
+            return  # an enqueue after the departure cannot be the slot it took
+        if kind == 'user' and linked_root(entry, proof.slot.session):
+            content = _meta_text(entry)
+            if entry.get('isCompactSummary') is True:
+                return
+            if isinstance(content, str) and content.startswith('<local-command-caveat>'):
+                return
+            message = entry.get('message')
+            if (entry.get('isMeta', False) is False and entry.get('isVirtual', False) is False
+                    and isinstance(message, dict) and message.get('role') == 'user'
+                    and isinstance(message.get('content'), str) and _COMPACT_COMMAND_ROW.fullmatch(message['content'])
+                    and proof.command_at is None and at is not None and at.tzinfo is not None and proof.at <= at):
+                proof.command_at = at
+            else:
+                self.queued_compaction = None
+                return
+        elif (kind == 'system' and entry.get('subtype') == 'compact_boundary'
+              and linked_root(entry, proof.slot.session)
+              and isinstance(entry.get('compactMetadata'), dict)
+              and entry['compactMetadata'].get('trigger') == 'manual'
+              and proof.boundary_at is None and at is not None and at.tzinfo is not None and proof.at < at):
+            proof.boundary_at = at
+        else:
+            self.queued_compaction = None
+            return
+        if proof.command_at is None or proof.boundary_at is None:
+            return
+        self.queued_compaction = None
+        if proof.command_at >= proof.boundary_at:
+            return
+        self.queue_slots = [replace(slot, phase='queued') if id(slot) in proof.others else slot
+                            for slot in self.queue_slots if slot is not proof.slot]
+        self.queued.remove(proof.slot.text)
+        self.consumed.append(proof.slot.text)
+        self.last_queued_compaction = proof.at
+        self.settle_empty()  # count_row already counted the one departure
+
+    def unplaced_queue_gap(self, entry: dict) -> bool:
+        # An append may report a skipped line before its place is known. A full read applies it at its line.
+        return not self.tools_known and id(entry) not in self.row_lines
 
     def complete_queue(self, entry: dict) -> None:
         """A native completed turn bounds the pending queue, never delivery or tool evidence."""
@@ -2569,7 +2664,7 @@ class _Reader(JsonLinesReader):
         kept = []
         for slot in self.queue_slots:
             if (slot.phase in ('queued', 'pending') and slot.known and slot.session == session
-                    and slot.at <= at):
+                    and slot.at <= at and not _SLASH_COMMAND.fullmatch(slot.text)):
                 self.queued.remove(slot.text)
             else:
                 kept.append(slot)
