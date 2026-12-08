@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
@@ -26,12 +27,14 @@ SOURCE = Path(__file__).resolve().parents[1] / 'src'
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(SOURCE))
+    sys.path.insert(0, str(SOURCE.parent))
 
 from quarterdeck import disposable_lease, pool_fence, post, sandbox, scratch_teardown, seat, service, ship  # noqa: E402
 from quarterdeck.check import interruptible  # noqa: E402
 from quarterdeck.drill import wait_for  # noqa: E402
 from quarterdeck.harness.pi import THINKING_LEVELS  # noqa: E402
 from quarterdeck.tmux import Tmux, TmuxError  # noqa: E402
+from tests.hand_evaluation_scores import report_work  # noqa: E402
 
 PROGRAMS = {'pi', 'opencode'}
 KINDS = {'test', 'search', 'inventory', 'log-triage', 'fixture', 'exact-edit', 'second-look', 'command-output'}
@@ -196,6 +199,46 @@ class Case:
             with target.open('xb') as stream:
                 stream.write(rewrite.bytes(data))
         return rewrite
+
+
+def score(case: Case, outcome: dict) -> dict[str, dict]:
+    """Score the evidence identically before or after the workspace is removed."""
+    report = outcome['report'] if outcome['status'] == 'reported' else None
+    expected = case.checker.report
+    basis = 'exact-report' if expected is not None else 'closing-report'
+    if report is not None and expected is not None and case.source_workspace:
+        rewrite_data = outcome.get('workspace_rewrite') or {}
+        target = rewrite_data.get('target')
+        if (rewrite_data.get('source') == case.source_workspace
+                and isinstance(target, str) and Path(target).is_absolute()):
+            expected = WorkspaceRewrite(case.source_workspace, Path(target)).text(expected)
+        elif WorkspaceRewrite(case.source_workspace, Path('/')).text(expected) != expected:
+            expected = None
+    if expected is None and basis == 'exact-report' and report is not None:
+        form = dict(status='unresolved', basis=basis, reason='workspace rewrite was not recorded')
+    else:
+        matched = report is not None and (expected is None or report == expected)
+        form = dict(status='pass' if matched else 'fail', basis=basis)
+
+    if case.checker.files:
+        checks = (outcome.get('verdict') or {}).get('checks') or {}
+        files = [checks.get(f'file {name}') for name in case.checker.files]
+        work = dict(basis='file-bytes')
+        if any(check is False for check in files):
+            work.update(status='fail', reason='one or more expected files did not match')
+        elif all(check is True for check in files):
+            work.update(status='pass')
+        else:
+            work.update(status='unresolved', reason='one or more expected file checks were not recorded')
+    elif report is None:
+        work = dict(status='fail', basis='closing-report', reason='no completed closing report')
+    elif form['status'] == 'unresolved':
+        work = dict(status='unresolved', basis='closing-report', reason=form['reason'])
+    elif form['status'] == 'pass':
+        work = dict(status='pass', basis='closing-report')
+    else:
+        work = report_work(case.kind, expected, report)
+    return dict(work=work, form=form)
 
 
 @dataclass(frozen=True)
@@ -600,7 +643,8 @@ def run(directory: Path, names: list[str], endpoint: LocalEndpoint, output: Path
             result.status = 'interrupted'
             raise
         finally:
-            write_json(output / f'{case.name}.json', asdict(result))
+            outcome = asdict(result)
+            write_json(output / f'{case.name}.json', dict(outcome, scores=score(case, outcome)))
         print(f'{case.name}: {result.status}, cleanup {result.cleanup}', flush=True)
         if result.cleanup != 'removed':
             return 1
@@ -640,6 +684,7 @@ def export(directory: Path, runs: list[Path], destination: Path, private_key: Pa
             outcome = read_json(path / f'{case.name}.json')
             row = dict(label=label, case=case.name, program=case.program, kind=case.kind, order=case.order,
                        status=outcome['status'], report=outcome['report'], verdict=outcome['verdict'],
+                       scores=score(case, outcome),
                        turns=outcome['turns'], elapsed_seconds=outcome['elapsed_seconds'],
                        delivered=outcome['delivered'], cleanup=outcome['cleanup'])
             rows.append(row)
@@ -653,6 +698,50 @@ def export(directory: Path, runs: list[Path], destination: Path, private_key: Pa
     except BaseException:
         shutil.rmtree(destination)
         raise
+
+
+def score_counts(rows: list[dict], field: str) -> dict:
+    counts = {}
+    for name in sorted({row[field] for row in rows}):
+        group = [row for row in rows if row[field] == name]
+        counts[name] = dict(total=len(group))
+        for dimension in ('work', 'form'):
+            states = Counter(row['scores'][dimension]['status'] for row in group)
+            counts[name][dimension] = {state: states[state] for state in ('pass', 'fail', 'unresolved')}
+    return counts
+
+
+def rescore(directory: Path, runs: list[Path], cohort: str, output: Path) -> None:
+    """Read saved evidence and write a new private score sheet for one cohort."""
+    if len({path.resolve() for path in runs}) != len(runs):
+        raise ValueError('select each receipt directory at most once per cohort')
+    rows = []
+    for path in runs:
+        metadata = read_json(path / 'run.json')
+        names = metadata['cases']
+        if len(names) != len(set(names)):
+            raise ValueError(f'receipt lists a case more than once: {path}')
+        for name in names:
+            case = Case.load(directory, name)
+            receipt = path / f'{case.name}.json'
+            raw = read_file(receipt.parent, receipt.name)
+            outcome = json.loads(raw)
+            rows.append(dict(
+                case=case.name, program=case.program, kind=case.kind, status=outcome['status'],
+                program_version=outcome.get('program_version'), cleanup=outcome['cleanup'],
+                receipt=str(receipt.resolve()), receipt_sha256=hashlib.sha256(raw).hexdigest(),
+                profile=outcome.get('profile'), case_launch=metadata.get('case_launch', {}).get(case.name),
+                model=metadata['model'], endpoint=metadata['endpoint'],
+                historical_source=asdict(case.historical_source) if case.historical_source else None,
+                scores=score(case, outcome),
+            ))
+    write_json(output, dict(
+        cohort=cohort, total=len(rows), by_case=score_counts(rows, 'case'),
+        by_program=score_counts(rows, 'program'), receipts=rows,
+        evidence=dict(work='Exact file checks or a parsed closing report. The report does not independently '
+                           'verify command execution.',
+                      form='Exact closing report body with the recorded workspace rewrite.'),
+    ))
 
 
 def main(argv=None) -> int:
@@ -677,10 +766,18 @@ def main(argv=None) -> int:
     judge.add_argument('--run', type=Path, action='append', required=True)
     judge.add_argument('--judge', type=Path, required=True)
     judge.add_argument('--key', type=Path, required=True)
+    offline = commands.add_parser('rescore', help='score one cohort of saved receipts offline')
+    offline.add_argument('--cases', type=Path, required=True)
+    offline.add_argument('--run', type=Path, action='append', required=True)
+    offline.add_argument('--cohort', required=True)
+    offline.add_argument('--output', type=Path, required=True, help='new private JSON score sheet')
     args = parser.parse_args(argv)
     try:
         if args.command == 'export':
             export(args.cases, args.run, args.judge, args.key)
+            return 0
+        if args.command == 'rescore':
+            rescore(args.cases, args.run, args.cohort, args.output)
             return 0
         if not isfinite(args.timeout) or not 0 < args.timeout <= 3600 or args.max_turns < 1:
             raise ValueError('require a timeout between 0 and 3600 seconds and a positive turn bound')

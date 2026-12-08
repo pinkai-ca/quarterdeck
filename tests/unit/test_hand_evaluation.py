@@ -1,6 +1,6 @@
 """Generated evaluation cases and stand-ins for the disposable seat's transport."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 import os
@@ -17,6 +17,7 @@ from quarterdeck.harness.opencode import OpenCodeHarness
 from quarterdeck.harness.pi import PiHarness
 from quarterdeck.harness.types import State
 from tests import hand_evaluation as evaluation
+from tests.hand_evaluation_scores import report_work
 
 
 SOURCE = '/example/work/hands/synthetic'
@@ -265,6 +266,8 @@ def test_replay_reads_the_declared_hand_and_records_the_real_adapter_options(
     assert result['program_version'] == 'test-build'
     assert result['pane_geometry'] == dict(requested='120x50', width=120, height=49)
     assert result['verdict']['passed'] and result['workspace_rewrite']['source'] == SOURCE
+    assert result['scores']['work'] == {'status': 'pass', 'basis': 'file-bytes'}
+    assert result['scores']['form'] == {'status': 'pass', 'basis': 'exact-report'}
     assert result['cleanup'] == 'removed' and not root.exists()
     receipt = result['profile']
     assert receipt['source'] == dict(path='ship.toml', commit=ref, hand='named', pool=original_pool)
@@ -368,6 +371,7 @@ def test_export_keeps_model_and_endpoint_identifiers_in_the_separate_label_key(t
         evaluation.write_json(run / 'run.json', dict(cases=[CASE], endpoint=endpoint, url=url, model=model))
         result = evaluation.Outcome(status='reported', report=f'{model.upper()} says {endpoint} at {url}',
                                     verdict={'passed': True}, cleanup='removed',
+                                    workspace_rewrite={'source': SOURCE, 'target': '/disposable/work/hand'},
                                     profile={'source': {'hand': 'generated-profile-marker'}})
         evaluation.write_json(run / f'{CASE}.json', asdict(result))
     judge, key = tmp_path / 'judge', tmp_path / 'labels.json'
@@ -377,6 +381,111 @@ def test_export_keeps_model_and_endpoint_identifiers_in_the_separate_label_key(t
     package = json.loads(visible)
     mapping = evaluation.read_json(key)
     assert {row['label'] for row in package} == set(mapping) == {'Run 1', 'Run 2'}
+    assert all(row['verdict'] == {'passed': True} and row['scores']['work']['status'] == 'unresolved'
+               and row['scores']['form']['status'] == 'fail' for row in package)
     assert {entry['model'] for entry in mapping.values()} == set(identifiers)
     assert sorted(path.name for path in judge.iterdir()) == ['results.json']
     assert key.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize('kind,expected,answer,alternative', [
+    ('search', '4:color = "blue"\n8:size = 3',
+     '- line 4: color = "blue"\n- line 8: size = 3', '4:color = "green"\n8:size = 3'),
+    ('inventory', 'notes/a.md | # First\nnotes/b.md | # Second',
+     'notes/a.md | # First\nnotes/b.md | # Second', 'notes/b.md | # Second\nnotes/a.md | # First'),
+    ('inventory', 'a.jsonl | 3\nb.jsonl | 4', 'a.jsonl | 3\nb.jsonl | 4', 'a.jsonl | 3'),
+    ('log-triage', 'alpha -> beta | 17 ms', 'alpha -> beta | 17 ms', 'beta -> alpha | 17 ms'),
+    ('log-triage', 'a.jsonl | 123\nb.jsonl | 456', 'a.jsonl | 123\nb.jsonl | 456',
+     'a.jsonl | 123\nb.jsonl | 457'),
+    ('second-look', 'name=Device:\norder=name,value', 'name=Device:\norder=name,value',
+     'name=Device:\norder=value,name'),
+    ('test', '{"checks": 1, "passed": true}', '{"checks":1, "passed":true}', '{"checks":true, "passed":1}'),
+    ('test', '{"checks": 1, "passed": true}', '{"checks":1, "passed":true}',
+     '{"checks":1, "checks":1, "passed":true}'),
+    ('test', '{"checks": [1, 2], "passed": true}', '{"passed":true,"checks":[1,2]}',
+     '{"passed":true,"checks":[2,1]}'),
+    ('test', '4 checks passed', '4 checks passed', '5 checks passed'),
+    ('command-output', 'finished', 'finished', 'waiting'),
+])
+def test_report_scores_complete_typed_answers_and_rejects_alternatives(kind, expected, answer, alternative):
+    wrapped = f'## Result\n\n```text\n{answer}\n```\n\nVerified the output.'
+    assert report_work(kind, expected, wrapped)['status'] == 'pass'
+    assert report_work(kind, expected, f'{wrapped}\n\nOutput:\n{answer}')['status'] == 'pass'
+    assert report_work(kind, expected, f'{wrapped}\n\n## Notes\n{alternative}')['status'] == 'fail'
+    assert report_work(kind, expected, f'Output:\n{alternative}')['status'] == 'fail'
+
+
+def test_output_evidence_distinguishes_source_examples_and_negated_answers():
+    expected = 'finished'
+    def status(report):
+        return report_work('command-output', expected, report)['status']
+
+    assert status('Ran `echo finished`.') == 'unresolved'
+    assert status('## Command run\n```sh\necho finished\n```') == 'unresolved'
+    assert status('Expected stdout lines:\nfinished') == 'unresolved'
+    assert status('## Expected output\n```text\nfinished\n```\n\nOutput: waiting') == 'fail'
+    assert status('## Command run\n```\necho wrong\n```\n\n**Output:** `finished`') == 'pass'
+    assert status('Ran the command; it finished and printed the line `finished`.') == 'pass'
+    assert status('The command did not print `finished`.') == 'fail'
+    assert status('Output: finished\n\n## Notes\nThe command did not print finished.') == 'fail'
+    assert status('Output: finished\n\nThe actual stdout was `waiting`.') == 'fail'
+    assert status('Output:\nfinished\nsurprise') == 'fail'
+    assert status('Output: finished\n\n' + 'x' * 16_384) == 'unresolved'
+
+
+def test_legacy_rescore_reuses_recorded_file_checks_and_keeps_the_receipts(tmp_path):
+    directory, run = tmp_path / 'cases', tmp_path / 'run'
+    make_case(directory)
+    run.mkdir()
+    profile = {'declared': {'effort': 'medium'}, 'applied': {'effort': 'medium'}}
+    metadata = dict(cases=[CASE], model='generated', endpoint='local-a',
+                    case_launch={CASE: {'effort': 'medium'}})
+    outcome = dict(status='reported', cleanup='removed', report='Wrote the requested file. All done.',
+                   workspace_rewrite={'source': SOURCE, 'target': '/disposable/work/hand'},
+                   verdict={'passed': False, 'checks': {'closing report': True, 'exact report': False,
+                                                        'file result.txt': True}},
+                   profile=profile)
+    evaluation.write_json(run / 'run.json', metadata)
+    receipt = run / f'{CASE}.json'
+    evaluation.write_json(receipt, outcome)
+    original = receipt.read_bytes()
+    output = tmp_path / 'scores.json'
+    args = ['rescore', '--cases', str(directory), '--run', str(run),
+            '--cohort', 'generated-historical', '--output', str(output)]
+    assert evaluation.main(args) == 0
+    saved = evaluation.read_json(output)
+    row, = saved['receipts']
+    assert saved['cohort'] == 'generated-historical'
+    assert saved['by_case'][CASE] == saved['by_program']['pi'] == {
+        'total': 1, 'work': {'pass': 1, 'fail': 0, 'unresolved': 0},
+        'form': {'pass': 0, 'fail': 1, 'unresolved': 0},
+    }
+    assert row['scores'] == evaluation.score(evaluation.Case.load(directory, CASE), outcome)
+    assert row['profile'] == profile and row['case_launch'] == {'effort': 'medium'}
+    assert row['receipt_sha256'] == sha256(original).hexdigest()
+    assert evaluation.main(args) == 2
+    assert output.stat().st_mode & 0o777 == 0o600
+    assert receipt.read_bytes() == original
+
+
+def test_file_score_preserves_byte_failures_independently_of_exact_form(tmp_path):
+    make_case(tmp_path)
+    case = evaluation.Case.load(tmp_path, CASE)
+    outcome = dict(status='reported', report='Wrote /disposable/work/hand/result.txt',
+                   workspace_rewrite={'source': SOURCE, 'target': '/disposable/work/hand'},
+                   verdict={'passed': False, 'checks': {'file result.txt': False}})
+    scores = evaluation.score(case, outcome)
+    assert scores['work']['status'] == 'fail' and scores['form']['status'] == 'pass'
+    outcome['verdict']['checks'] = {'file result.txt': 'true'}
+    assert evaluation.score(case, outcome)['work']['status'] == 'unresolved'
+    outcome.pop('workspace_rewrite')
+    assert evaluation.score(case, outcome)['form']['status'] == 'unresolved'
+
+
+def test_json_work_accepts_object_member_order_while_form_requires_the_exact_body(tmp_path):
+    make_case(tmp_path)
+    case = replace(evaluation.Case.load(tmp_path, CASE), kind='test',
+                   checker=evaluation.Checker('{"checks": 1, "passed": true}', {}))
+    outcome = dict(status='reported', report='{"passed": true, "checks": 1}')
+    scores = evaluation.score(case, outcome)
+    assert scores['work']['status'] == 'pass' and scores['form']['status'] == 'fail'
