@@ -232,8 +232,11 @@ def watch_shape(rows, offset):
         yield row
 
 
-def watch_handoff():
-    """An old remote watch exit, a distinct callback and the 18 rows of that callback turn."""
+def watch_handoff(resume_rows=4):
+    """An old remote watch exit, a distinct callback and the 18 rows of that callback turn.
+
+    The measured resume records the killed watch's notice and then its own dequeue; resume_rows=3 cuts that pair,
+    leaving the notice queued beside the later callback, a record the program does not write."""
     rows = list(watch_shape(watch_rows.started_watch(), 0))
     prompt_id = rows[0]['promptId']
     rows[-2]['uuid'] = 'old-watch-ack'
@@ -244,7 +247,7 @@ def watch_handoff():
         calls.extend(background_call(second, name, parent, prompt_id, watch=watch))
         parent = calls[-1]['uuid']
     rows[-1:-1] = calls
-    rows += list(watch_shape([watch_rows.bridge_pointer(), *watch_rows.remote_resume(VERSION)[:3]], 0))
+    rows += list(watch_shape([watch_rows.bridge_pointer(), *watch_rows.remote_resume(VERSION)[:resume_rows]], 0))
     rows.append(root('system', 4.5, 'ordinary-info', watch_rows.END, subtype='info'))
 
     # A distinct watch finishes and provides the callback. Old tasks stay active.
@@ -314,11 +317,18 @@ def test_a_watch_opened_turn_proves_its_own_close_despite_old_tools_and_queue(tm
     close = refresh_close(state)
     assert state.turn_open is False and close.turn == turns[-1]
     assert close.input_at == at(50) and close.tail_clear
-    assert state.queue_error == HELD and state.pending_tools is None and len(state.active_tools) == 5
+    assert state.queue_error == HELD and state.pending_tools is None and len(state.active_tools) == 4
     assert any(hold.startswith('Bash relaunch:') for hold in state.queue_holds)
     assert state.completed_turns[-1].index < turns[-1].index
     rows.append(root('system', 3500, 'later-compaction', None, subtype='compact_boundary'))
     assert_check(tmp_path, monkeypatch, rows, 'later record row is not proved', human=True)
+
+
+def test_a_callback_dequeued_beside_another_queued_notice_never_proves_the_close(tmp_path, monkeypatch):
+    # A textless dequeue names no item: with the killed notice still queued it may have taken either.
+    rows = watch_handoff(resume_rows=3) + MEASURED_SUFFIX[:8]
+    state, _ = assert_check(tmp_path, monkeypatch, rows, 'its last turn is not proved complete', human=True)
+    assert state.queue_error == HELD and any('dequeued-bash-owner-unproved' in hold for hold in state.queue_holds)
 
 
 @pytest.mark.parametrize('source', ['typed', 'queued'])
