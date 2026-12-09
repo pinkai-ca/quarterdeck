@@ -3334,6 +3334,8 @@ class WatchCompletion:
     parent: str | None = None
     parent_at: datetime | None = None
     earlier: tuple | None = None  # (call, row): a call of the turn dated before the enqueue, written after it
+    enqueue_row: int | None = None
+    remove_row: int | None = None
 
 
 @dataclass(frozen=True)
@@ -3387,6 +3389,8 @@ class WatchCompletionQueue:
         self.unknown = False
         self.causes = set()
         self.absorbed = None
+        self.absorbed_receipt = None  # task, turn and exact native absorption members for requested refresh
+        self.received = None  # the latest callback's root and exact owned watch task
         self.absorbing = []  # completions absorbed mid-turn, each waiting for its own removal and queued attachment
 
     @property
@@ -3466,6 +3470,7 @@ class WatchCompletionQueue:
                 self.pending = WatchCompletion(task, text, at, self.turn, 'foreground')
         if self.pending is None:
             return 'ordinary'
+        self.pending.enqueue_row = id(row)
         return 'private'
 
     def root(self, row):
@@ -3486,11 +3491,12 @@ class WatchCompletionQueue:
             if entry.command is None:
                 if mid_turn_removal(row, entry.text) and at > entry.enqueued_at:
                     entry.command, entry.delivery, entry.disposed_at = row['commandUuid'], row['deliveryId'], at
+                    entry.remove_row = id(row)
                     return 'private'
             elif (self.root(row) and row.get('version') == entry.task.version
                   and absorbed_record(row, entry.text, entry.command, entry.delivery, entry.enqueued_at, at)):
                 self.absorbing.remove(entry)
-                self.settle_absorbed(entry)
+                self.settle_absorbed(entry, row)
                 return 'private'
         return None
 
@@ -3573,7 +3579,7 @@ class WatchCompletionQueue:
             pending.phase, pending.parent = 'attachment', row['uuid']
             return 'ordinary'
         if phase == 'attachment' and self.queued_attachment(pending, row, at):
-            self.settle_absorbed(pending)  # settled at its own proof; its turn's end is the turn reader's
+            self.settle_absorbed(pending, row)  # settled at its own proof; its turn's end is the turn reader's
             self.pending = None
             return 'private'
         if phase == 'last-answer' and kind == 'assistant':
@@ -3609,6 +3615,7 @@ class WatchCompletionQueue:
                 and native_task_id(row.get('uuid'))
                 and linked_user_notice(row, own_shell=True, versions=DEQUEUE_VERSIONS) is not None
                 and row['message']['content'] == pending.text and 'queueTranscriptOnly' not in row):
+            self.received = row['uuid'], pending.task, pending.enqueued_at
             self.end(pending)
             return 'turn'
         return None
@@ -3628,6 +3635,7 @@ class WatchCompletionQueue:
                 and native_task_id(row['commandUuid']) and native_task_id(row['deliveryId'])
                 and row['commandUuid'] != row['deliveryId']):
             pending.phase, pending.disposed_at = 'result', at
+            pending.remove_row = id(row)
             pending.command, pending.delivery = row['commandUuid'], row['deliveryId']
             return 'private'
         return None
@@ -3669,10 +3677,11 @@ class WatchCompletionQueue:
         self.background.end(pending.task, 'completed', pending.enqueued_at)
         self.pending = None
 
-    def settle_absorbed(self, entry):
+    def settle_absorbed(self, entry, row):
         """An absorbed completion, proved by its own rows: its task ends, and its absorption is recorded."""
         self.background.end(entry.task, 'completed', entry.enqueued_at)
         self.absorbed = entry.task, entry.enqueued_at
+        self.absorbed_receipt = entry, row.get('uuid')
 
 
 def earlier_call(row):

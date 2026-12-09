@@ -172,7 +172,7 @@ def own_watch_call(seat, state: State) -> bool:
             and inbox_watch.current(seat, newest[0].inbox_watch_started))
 
 
-def second(seat, state: State, hold: Hold, *, explicit=False, screen=None):
+def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_watch_only=False):
     """The screen, read second, where the record cannot say whether a tool is open (law: record-first).
 
     Returns the state, its hold and what the screen showed, in words, or None where it was not read. The screen
@@ -184,7 +184,8 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None):
     shell of its own under the launched program. Anything else it names is work, held under its name. A screen
     that does not say settles nothing: the record's unknown stands, and the hold says what the screen lacked.
     A program version with no measured bottom line has no second witness in its screen, and the screen is not
-    read for it.
+    read for it. A caller that has already proved a single own watch from its exact native response can ask
+    for only the measured single-watch witness, including on a version whose footer cannot prove general rest.
     """
     if hold.dimension != 'tools-unknown' or state is None or state.pending_tools is not None:
         return state, hold, None
@@ -219,10 +220,12 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None):
     if names is None:
         return unknown("its screen's bottom line is not a measured form")
     rest_versions = getattr(seat.harness, 'background_rest_versions', seat.harness.background_versions)
-    if version not in rest_versions:
+    if version not in rest_versions and not own_watch_only:
         saw = f'{named(names)} in the background' if names else 'nothing in the background'
         return state, hold, saw
     if names == ():
+        if own_watch_only:
+            return unknown('its screen does not show its inbox watch alone')
         return rest, left, 'nothing in the background'
     if names == WATCH_ALONE and own_watch_call(seat, state) and inbox_watch.alone(seat):
         return rest, left, 'only its inbox watch in the background'

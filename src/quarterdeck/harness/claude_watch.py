@@ -251,6 +251,25 @@ def joined_launches(record):
     return None
 
 
+def retained_binding(record, marker):
+    """The accepted generation's exact native acknowledgement, from the saved metadata only."""
+    from .claude_background import native_task_id
+
+    folder = bindings_path(record)
+    token = marker.get('generation')
+    if folder is None or not isinstance(token, str) or re.fullmatch(r'[0-9a-f]{32}', token) is None:
+        return None
+    try:
+        data = json.loads(_metadata(folder / f'{token}.json'))
+        if (type(data.get('format')) is int and data['format'] == 1
+                and all(data[key] == marker[key] for key in REGISTRATION_FIELDS)
+                and native_task_id(data.get('call')) and native_task_id(data.get('task'))):
+            return data['call'], data['task'], _timestamp(data['called_at']), _timestamp(data['acknowledged_at'])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    return None
+
+
 def _watch_ended(pid, start):
     """Disappearance, exit or PID reuse proves this saved process cannot print again."""
     try:

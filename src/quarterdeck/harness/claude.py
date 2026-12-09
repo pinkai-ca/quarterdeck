@@ -31,7 +31,7 @@ from . import claude_record, claude_watch, json_record, record_file
 from .claude_limits import REFUSED_WINDOWS, WEEKLY_ALL
 from .json_record import JsonLinesReader, _held, input_reader, records_matching
 from .claude_record import entries as entries
-from .claude_record import input_rows, inspect_entries
+from .claude_record import file_history_checkpoint, input_rows, inspect_entries
 from .types import AUTHENTICATION, Inputs, State, TurnFailure, ControlAnswer, ControlContext, ControlInterruption
 from .claude_limits import ExtraUsage, extra_usage_at_refusal, limit_wall, rejected_limit_info
 from .claude_background import deferred_tools_record
@@ -39,7 +39,7 @@ from .claude_background import (notification as background_notification, Backgro
                                 BRIDGE_VERSIONS, DEQUEUE_VERSIONS, MANUAL_COMPACT_VERSIONS, TYPED_PROMPT_VERSIONS,
                                 UNMEASURED_WAKE,
                                 STOPPED_RESUME, UNPROVED_MONITOR_LAUNCH, launch_window_held, launch_window_owns,
-                                AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
+                                ABSORPTION_CONTEXT, QUEUE_KEYS, AbsorbedWatch, BashRelaunchQueue, TaskNoticeQueue, WatchCompletionQueue,
                                 bridge_link_event, bridge_pointer, bridge_status, cost_checkpoint, dated_row, linked_notice_origin,
                                 linked_root, main_thread_request, native_task_id, root_tool_result, user_notice,
                                 shell_notice_text, valid_request_hash)
@@ -1158,7 +1158,7 @@ class _ClaudeInputs(Inputs):
               or (row.get('type') == 'system' and row.get('subtype') in ('turn_duration', 'bridge_status',
                                                                       'compact_boundary')
                   and row.get('version') == LINKED_VERSION), parse=claude_record.parse)
-def recorded_inputs(record: Path, snapshot) -> list[Input]:
+def recorded_inputs(record: Path, snapshot, *, refresh=False) -> list[Input]:
     found, queued = _ClaudeInputs(), []
     dequeue = _TextlessDequeue()
     background = BackgroundBash(record)
@@ -1228,6 +1228,9 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
             background.observe_tools(row, stamp)
             if kind in INPUT_IGNORED:
                 continue  # known non-input metadata does not establish the program format
+            if (refresh and background.version == LINKED_VERSION and row.get('sessionId') == record.stem
+                    and kind == HISTORY_SUPPRESSION and _history_suppression(row)):
+                continue
             if kind not in _Reader.kinds:
                 found.skip(line, 'unknown', 'unknown row kind')
                 continue
@@ -1315,9 +1318,16 @@ def recorded_inputs(record: Path, snapshot) -> list[Input]:
     return found
 
 
-def inputs(record: Path) -> list[Input]:
+def inputs(record: Path, *, refresh=False) -> list[Input]:
     """The receipts, with any Monitor callback's launch proof read fresh from the saved launch beside the record."""
-    found = recorded_inputs(record)
+    if refresh:
+        with json_record._read_lock:
+            snapshot = claude_record.parse(record)
+            found = recorded_inputs.__wrapped__(record, snapshot, refresh=True)
+            if not snapshot.ends_newline:
+                found.skip(snapshot.line_count, 'record', 'unterminated final row')
+    else:
+        found = recorded_inputs(record)
     if found.monitor is not None:
         named, active, spans, expired, causes = found.monitor
         scope = monitor_launch_scope(record) if spans or expired else None
@@ -1832,6 +1842,296 @@ class _RefreshClose:
     tail_clear: bool
 
 
+def _refresh_root_at(row, session):
+    if (linked_root(row, session) and row.get('session_id', session) == session
+            and row.get('version') == LINKED_VERSION and native_task_id(row.get('uuid'))
+            and row.get('isCompactSummary', False) is False and row.get('isVirtual', False) is False):
+        return dated_row(when(row.get('timestamp')), row)
+    return None
+
+
+def _refresh_blocks(row, role):
+    message = row.get('message')
+    if (isinstance(message, dict) and message.get('role') == role
+            and isinstance(content := message.get('content'), list)
+            and content and all(isinstance(block, dict) for block in content)):
+        return content
+    return ()
+
+
+def _refresh_request_root(snapshot, record, since, handoff_at, matches_request, delivery, reader):
+    """Bind the response root to a direct receipt or the accepted watch's exact native task."""
+    session = Path(record).stem
+    direct, watched = delivery
+    watch_tasks = [(lower, binding) for lower, marker in watched
+                   if (binding := claude_watch.retained_binding(record, marker)) is not None]
+
+    def delivered(task, enqueued_at):
+        binding = task.call, task.task, task.called_at, task.acknowledged_at
+        return any(saved == binding and task.acknowledged_at <= lower <= enqueued_at
+                   for lower, saved in watch_tasks)
+
+    for index in range(len(snapshot.rows) - 1, -1, -1):
+        _, row = snapshot.rows[index]
+        if (row.get('type') != 'user' or not (at := _refresh_root_at(row, session)) or at > handoff_at
+                or row.get('isMeta', False) is not False
+                or any(block.get('type') == 'tool_result' for block in _refresh_blocks(row, 'user'))):
+            continue
+        if at < since:
+            break
+        message = row.get('message')
+        prompt = row.get('promptId', row['uuid'])
+        if not isinstance(message, dict) or message.get('role') != 'user' or not native_task_id(prompt):
+            break
+        if direct and any(lower <= at for lower in direct):
+            text = prompt_text(row)
+            if text is not None and matches_request(text):
+                return index, None
+        received = reader.refresh_watch_receipt
+        if watch_tasks and received is not None and received[0] == row['uuid']:
+            _, task, enqueued_at = received
+            if enqueued_at <= at and delivered(task, enqueued_at):
+                return index, None
+        watch = reader.watch_completion
+        if watch_tasks and watch.absorbed_receipt is not None and watch.absorbed_watch() is not None:
+            absorbed, attachment = watch.absorbed_receipt
+            if (absorbed.turn.prompt == prompt and absorbed.turn.started == at
+                    and at <= absorbed.enqueued_at < absorbed.disposed_at < handoff_at
+                    and None not in (absorbed.enqueue_row, absorbed.remove_row, attachment)
+                    and delivered(absorbed.task, absorbed.enqueued_at)):
+                return index, ((absorbed.enqueue_row, absorbed.remove_row), attachment)
+        break  # the latest root input owns the turn; an earlier receipt cannot be carried through it
+    return None
+
+
+def _refresh_metadata(row, session, parent, prompt, latest, ended):
+    """Recognize inert writer records without looking into tool arguments or result payloads."""
+    if _refresh_bookkeeping(row, session, parent):
+        return True
+    kind = row.get('type')
+    if kind == 'file-history-snapshot':
+        checkpoint = file_history_checkpoint(row)
+        return (row.get('messageId') in (parent, prompt) and checkpoint is not None
+                and checkpoint.utcoffset() is not None and checkpoint >= latest)
+    if row.get('sessionId') != session:
+        return False
+    if kind == 'tools-used':
+        return (row.keys() == {'type', 'sessionId', 'tools'} and isinstance(row['tools'], list)
+                and all(isinstance(tool, str) for tool in row['tools']))
+    if kind == 'cost-state':
+        if not ended:
+            return False
+        if 'modelCallCostUSD' not in row:
+            return cost_checkpoint(row)
+        return (type(row['modelCallCostUSD']) in (int, float)
+                and cost_checkpoint({key: value for key, value in row.items() if key != 'modelCallCostUSD'}))
+    if ended:
+        return False
+    if kind == 'api-request-shape':
+        return (row.keys() == {'type', 'sessionId', 'timestamp', 'version', 'shapeHash', 'shape'}
+                and row['version'] == LINKED_VERSION and valid_request_hash(row['shapeHash'])
+                and isinstance(row['shape'], dict) and dated_row(when(row['timestamp']), row) is not None)
+    if kind == 'api-request-blob':
+        return (row.keys() == {'type', 'sessionId', 'hash', 'message'} and valid_request_hash(row['hash'])
+                and isinstance(row['message'], dict))
+    return main_thread_request(row, session) and when(row.get('timestamp')) is not None
+
+
+@dataclass(frozen=True)
+class _RefreshCall:
+    row: str
+    response: str | None
+
+
+def _refresh_prior_queue(snapshot, ledger, absorbed):
+    """Physical rows of already proved queue entries, and their exact consuming attachments."""
+    lines, attachments = set(), set()
+    if ledger.count == len(snapshot.rows):
+        for slots in ledger.by_text.values():
+            for slot in slots:
+                if not slot.exact or slot.invalid:
+                    continue
+                lines.add(snapshot.rows[slot.index - 1][0])
+                if slot.moved_index is not None and ledger.proved(slot):
+                    lines.add(snapshot.rows[slot.moved_index - 1][0])
+                    if slot.recorded_attachment is not None:
+                        attachments.add(slot.recorded_attachment)
+    if absorbed is not None:
+        members, attachment = absorbed
+        lines.update(line for line, row in snapshot.rows if id(row) in members)
+        attachments.add(attachment)
+    return lines, attachments
+
+
+def _refresh_history_delta(row):
+    return (row.keys() == {'type', 'messageId', 'snapshotMessageId', 'trackingPath', 'backup', 'timestamp'}
+            and native_task_id(row['messageId']) and native_task_id(row['snapshotMessageId'])
+            and dated_row(when(row['timestamp']), row) is not None)
+
+
+_REFRESH_REMOTE_CONTEXT = frozenset({'type', 'url', 'commit', 'pr', 'sendUserFileHint', 'managedCommit', 'managedPr'})
+_REFRESH_AUTO_FLAGS = frozenset({'autoModeConsentFlow', 'finishExposedWork', 'bashFirst', 'steerOnly', 'bypass'})
+
+
+def _refresh_context(value, *, before_handoff):
+    """Measured root context, read through its envelope and the caller's linked row proof."""
+    if not isinstance(value, dict) or not isinstance(kind := value.get('type'), str):
+        return False
+    if kind in ABSORPTION_CONTEXT:
+        return True
+    if kind == 'silent_turn_reminder':
+        return value.keys() == {'type', 'text'} and isinstance(value['text'], str)
+    if not before_handoff:
+        return False
+    if kind == 'remote_session_change':
+        return value.keys() == _REFRESH_REMOTE_CONTEXT
+    if kind == 'edited_text_file':
+        keys = {'type', 'filename', 'snippet'}
+        if value.keys() == keys:
+            return True
+        reread = value.get('rereadEntry')
+        measured = {'timestamp', 'contentHash', 'contentLength'}
+        return (value.keys() == keys | {'rereadEntry'} and isinstance(reread, dict)
+                and measured <= reread.keys() <= measured | {'isPartialView', 'readBaseline'})
+    if kind == 'auto_mode':
+        keys = _REFRESH_AUTO_FLAGS | {'type'}
+        return (keys <= value.keys() <= keys | {'bashFirstSteer'}
+                and all(type(value[key]) is bool for key in _REFRESH_AUTO_FLAGS)
+                and ('bashFirstSteer' not in value or value['bashFirst'] is True))
+    return False
+
+
+_REFRESH_DEFERRED_LISTS = frozenset({'nameOnlyAnnouncements', 'strippedReferences', 'toolInputCopies'})
+
+
+def _refresh_deferred_tools(row):
+    """Claude 2.1.331's deferred-tools writer omits empty optional lists."""
+    value = row.get('attachment')
+    if row.get('type') != 'attachment' or not isinstance(value, dict) or value.get('type') != 'deferred_tools_record':
+        return False
+    optional = value.keys() - {'type', 'entries'}
+    entries = value.get('entries')
+    return (isinstance(entries, list) and optional <= _REFRESH_DEFERRED_LISTS
+            and all(isinstance(value[key], list) and value[key] for key in optional)
+            and bool(entries or optional))
+
+
+def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_queue, attachments):
+    """Prove one contiguous native response and its own dated closure, including parallel result links."""
+    line, root = snapshot.rows[index]
+    prompt, parent = root.get('promptId', root['uuid']), root['uuid']
+    latest = _refresh_root_at(root, session)
+    seen, calls, pending = {parent: latest}, set(), {}
+    results, deltas = set(), []
+    reply = None
+    deferred_floor = None
+    ended = False
+    for number, row in snapshot.rows[index + 1:]:
+        line += 1
+        if number != line:
+            return None, 'unreadable physical row in the handoff turn'
+        kind = row.get('type')
+        if kind == 'queue-operation':
+            at = dated_row(when(row.get('timestamp')), row)
+            earlier_wait = (row.keys() == QUEUE_KEYS and row.get('operation') == 'enqueue'
+                            and row.get('sessionId') == session)
+            if (number in prior_queue or earlier_wait) and at is not None and latest <= at < handoff_at:
+                continue
+            return None, 'queue operation in the handoff turn or its tail'
+        if kind == 'file-history-delta':
+            if not _refresh_history_delta(row):
+                return None, 'unclassified physical file-history row in the handoff turn'
+            if row['messageId'] not in seen:
+                if when(row['timestamp']) >= handoff_at:
+                    return None, 'unjoined physical file-history row in the handoff turn'
+                deltas.append(row)
+            continue
+        if _refresh_metadata(row, session, parent, prompt, latest, ended):
+            continue
+        at = _refresh_root_at(row, session)
+        deferred = _refresh_deferred_tools(row)
+        uuid = row.get('uuid')
+        if kind == 'user':
+            blocks = _refresh_blocks(row, 'user')
+            if not blocks or any(block.get('type') != 'tool_result' for block in blocks):
+                if (at is not None and latest <= at < handoff_at and not ended and reply is not None
+                        and uuid not in seen and row.get('parentUuid') == parent and _meta_user_text(row)
+                        and 'scheduledTaskId' not in row and 'scheduledFireId' not in row):
+                    seen[uuid] = at
+                    parent, latest, reply = uuid, at, None
+                    continue
+                return None, 'non-tool-result user row in the handoff turn or its tail'
+            source = row.get('sourceToolAssistantUUID')
+            ids = [block.get('tool_use_id') for block in blocks]
+            if (ended or reply is not None or at is None or at < latest or uuid in seen
+                    or row.get('isMeta', False) is not False or not native_task_id(source)
+                    or row.get('parentUuid') != source or row.get('promptId') != prompt
+                    or any(not native_task_id(call) for call in ids) or len(set(ids)) != len(ids)
+                    or any(call not in pending or pending[call].row != source for call in ids)):
+                return None, 'duplicate, wrong-turn or orphan tool result in the handoff turn'
+            for identity in ids:
+                del pending[identity]
+                results.add(identity)
+        else:
+            if ended:
+                return None, 'later turn or unclassified row after the handoff turn'
+            absorbed_attachment = kind == 'attachment' and at is not None and at < handoff_at and uuid in attachments
+            floor = deferred_floor if kind == 'assistant' and deferred_floor is not None else latest
+            if (at is None or at < floor and not absorbed_attachment or uuid in seen or row.get('parentUuid') != parent
+                    or row.get('isMeta', False) is not False):
+                return None, 'unclassified or unlinked physical row in the handoff turn'
+            if kind == 'assistant':
+                blocks = _refresh_blocks(row, 'assistant')
+                message = row.get('message')
+                if (not blocks or row.get('error') is not None or row.get('isApiErrorMessage', False) is not False
+                        or any(block.get('type') not in ('thinking', 'text', 'tool_use') for block in blocks)):
+                    return None, 'unclassified assistant row in the handoff turn'
+                response, stop = message.get('id'), message.get('stop_reason')
+                has_response = native_task_id(response)
+                if has_response is False and response is not None:
+                    return None, 'unproved native response identity in the handoff turn'
+                tools = [block for block in blocks if block.get('type') == 'tool_use']
+                if stop == 'tool_use' and reply is None:
+                    if pending and (not has_response or any(call.response != response for call in pending.values())):
+                        return None, 'another native response before all tool results'
+                    for block in tools:
+                        identity, name = block.get('id'), block.get('name')
+                        if not native_task_id(identity) or identity in calls or not isinstance(name, str) or not name:
+                            return None, 'duplicate or unproved tool call in the handoff turn'
+                        calls.add(identity)
+                        pending[identity] = _RefreshCall(uuid, response)
+                elif (stop == 'end_turn' and not tools and not pending
+                      and (reply is None or has_response and reply == (response,))):
+                    reply = (response,)
+                else:
+                    return None, 'another turn or unfinished tool call in the handoff turn'
+            elif (kind == 'system' and row.get('subtype') == 'turn_duration' and reply is not None and not pending
+                  and type(row.get('durationMs')) is int and row['durationMs'] > 0 and latest >= report_at):
+                ended = True
+            elif deferred:
+                deferred_floor = max(latest, at - DEFERRED_TOOLS_SKEW)
+            elif kind == 'attachment' and (absorbed_attachment or _refresh_context(
+                    row.get('attachment'), before_handoff=at < handoff_at)):
+                pass  # root context or a recorded consumption attachment independently proved by the queue reader
+            else:
+                return None, 'unclassified physical row in the handoff turn'
+        seen[uuid] = at
+        parent = uuid
+        if kind != 'attachment' or uuid not in attachments:
+            latest = at
+        if not deferred:
+            deferred_floor = None
+    if not snapshot.ends_newline or line != snapshot.line_count:
+        return None, 'unreadable physical row in the handoff turn'
+    if not ended:
+        return None, 'native reply or turn closure is unproved after the handoff'
+    for row in deltas:
+        joined = seen.get(row['messageId'])
+        if joined is None or joined >= handoff_at:
+            return None, 'unjoined physical file-history row in the handoff turn'
+    return results, None
+
+
 @dataclass(frozen=True)
 class _ClaudeState(State):
     extra_usage: tuple[ExtraUsage, ...] = ()
@@ -1963,6 +2263,13 @@ class _Reader(JsonLinesReader):
     reading_fingerprint = staticmethod(children_fingerprint)
 
     @classmethod
+    def for_snapshot(cls, record, snapshot):
+        """A reader that walked this exact snapshot, without adding another retained cache."""
+        kept = snapshot.readers.get(cls)
+        return (kept[0] if kept is not None and kept[1:] == (len(snapshot.rows), len(snapshot.skipped))
+                else cls(record, snapshot))
+
+    @classmethod
     def read_snapshot(cls, record, snapshot):
         """JsonLinesReader.read_snapshot's own walk and cache, with each Monitor callback turn's completion and
         success standing only where this reading proves its owner and launch again."""
@@ -2045,6 +2352,7 @@ class _Reader(JsonLinesReader):
         self.carrier_turns = []  # (slot, turn index) of each ended turn a held carrier opened
         self.refresh_closed = None  # the last closed turn, its dated input and its exact duration row
         self.refresh_suffix = None  # (exact duration, last proved physical line) across appends
+        self.refresh_history_note = False  # tool evidence may read a measured history note as inert for this gate
         self.bash_relaunch = BashRelaunchQueue(self.background)
         self.watch_completion = WatchCompletionQueue(self.background)
         self.children = Children(record)
@@ -2057,6 +2365,7 @@ class _Reader(JsonLinesReader):
         self.notice_input = None  # accounting candidate only: a notice cannot open a turn
         self.notice_unanswered, self.notice_at = False, None  # a notice no assistant row has followed, and its time
         self.watch_input_id = None  # input identity is distinct from a person's prompt or a receipt
+        self.refresh_watch_receipt = None  # exact callback root, its native task, and the completion enqueue
         super().__init__(record, snapshot)
 
     def refresh_tail(self, snapshot, rows) -> bool:
@@ -2082,7 +2391,7 @@ class _Reader(JsonLinesReader):
         self.refresh_suffix = duration, snapshot.line_count
         return True
 
-    def state(self, *, launched_at=None):
+    def state(self, *, launched_at=None, read_history_note=False):
         notices = self.task_queue.stopped
         scope = claude_watch.joined_launches(self.record) if notices or self.bash_relaunch.unknown else None
         boundary, settled, settled_calls = None, set(), set()
@@ -2099,6 +2408,8 @@ class _Reader(JsonLinesReader):
         state = replace(self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
                                               launched_at=launched_at, settled_watches=settled_calls),
                         walls=tuple(self.walls), input_id=self.watch_input_id)
+        if self.refresh_history_note and not read_history_note:
+            state = replace(state, pending_tools=None)
         startup = self.remote_control_startup
         if (self.remote_input.pending
                 or self.metadata_session is not None and self.children.sessions != {self.metadata_session}
@@ -2275,6 +2586,7 @@ class _Reader(JsonLinesReader):
             if 'version' in entry:
                 self.background.version = self.task_queue.version = entry['version']
             if watch_disposition == 'turn':
+                self.refresh_watch_receipt = self.watch_completion.received
                 self.start_notice_turn(at, refresh_input=entry)
             return
         private, evidence = self.task_queue.take(entry, at, complete=entry is not self.unterminated,
@@ -2287,6 +2599,8 @@ class _Reader(JsonLinesReader):
                 notice, enqueued_at = evidence.notice, evidence.at
                 if notice.kind == 'bash':
                     if kind == 'user':
+                        if evidence.watch and (task := self.background.tasks.get(notice.call)) is not None:
+                            self.refresh_watch_receipt = entry.get('uuid'), task, enqueued_at
                         self.start_notice_turn(at, watch=entry if evidence.watch else None, refresh_input=entry)
                     else:
                         self.background.delivered_to_child(notice, enqueued_at, self.children.compacted_at)
@@ -2358,6 +2672,9 @@ class _Reader(JsonLinesReader):
                 if watch_turn is None and not task_callback:
                     self.complete_queue(entry)
                 self.settle_hold(entry, opened_departures)  # any completed turn, a notice's included
+        elif (kind == HISTORY_SUPPRESSION and self.queue_version == LINKED_VERSION
+              and entry.get('sessionId') == self.record.stem and _history_suppression(entry)):
+            self.refresh_history_note = True
         elif kind not in ('system', *INPUT_IGNORED):
             self.tools_known = False
 
@@ -3505,6 +3822,50 @@ class ClaudeHarness(Harness):
         if version != LINKED_VERSION:
             return NotImplemented
         return getattr(state, '_refresh_close', None)
+
+    @staticmethod
+    def refresh_tools_at_rest(record, launch) -> bool:
+        """Reread execution evidence with only the measured history note classified as inert."""
+        if launch.version != LINKED_VERSION:
+            return False
+        with json_record._read_lock:
+            snapshot = claude_record.parse(record)
+            reader = _Reader.for_snapshot(record, snapshot)
+            if not reader.refresh_history_note or not snapshot.ends_newline:
+                return False
+            state = reader.state(read_history_note=True)
+            return state.turn_open is False and state.pending_tools == () and not state.active_tools
+
+    @staticmethod
+    def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest):
+        """A human-owned seat's handoff and report must fall in its own linked native turn."""
+        since = datetime.fromisoformat(launch.at)
+        if launch.version != LINKED_VERSION or not since <= order.at <= handoff.at < report.at:
+            return 'its request and posts are not proved in order on the current launch'
+        with json_record._read_lock:
+            snapshot = claude_record.parse(record)
+            reader = _Reader.for_snapshot(record, snapshot)
+            root = _refresh_request_root(snapshot, record, since, handoff.at, matches_request, delivery, reader)
+            if root is None:
+                return 'the request is not proved taken on this launch before the handoff'
+            index, absorbed = root
+            prior_queue, attachments = _refresh_prior_queue(snapshot, reader.task_queue.ledger, absorbed)
+            results, why = _refresh_native_turn(snapshot, Path(record).stem, index, handoff.at, report.at,
+                                                prior_queue, attachments)
+            if why is not None:
+                return why
+            if state.active_tools:
+                candidates = [task for task in reader.background.tasks.values()
+                              if task.call in results and task.version == LINKED_VERSION
+                              and task.called_at >= report.at and task.watch is not None
+                              and task.watch.exact_acknowledgement]
+                if len(candidates) == 1:
+                    return watch_rest(reader.background, candidates[0])
+            if (state.open_tool is not None or state.active_tools or state.pending_tools != ()
+                    and not ClaudeHarness.refresh_tools_at_rest(record, launch)):
+                reason = 'its tools are open or cannot all be read'
+                return f'{reason}: {state.queue_error}' if state.queue_error else reason
+            return getattr(state, 'input_hold', None) or getattr(state, 'error_hold', None)
 
     def human_wake_box_margin(self, pane_width: int) -> int:
         # 2.1.317: fixture non-text width 4, plus the conservative allowance 4.

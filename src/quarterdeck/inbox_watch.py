@@ -118,6 +118,51 @@ def accepted_batch(runtime, generation, attempts):
     return sorted(batch, key=lambda a: (a.at, a.path.name)), proof
 
 
+def accepted_prints(seat, launched, attempts, candidates):
+    """Exact accepted batches containing a requested attempt, printed by a watch of this launch."""
+    from . import watch_marker_retirement
+
+    wanted = {one.path.name for one in candidates if one.result == 'watch'}
+    if not wanted:
+        return
+    runtime, name = seat.ship.runtime, seat.name
+    source = launch(runtime, name)
+    if source is None or (source[0], source[3]['launch_pane'], source[3]['launch_at']) != (
+            launched.pid, launched.pane, launched.at):
+        return
+    by_name = {one.path.name: one for one in attempts if one.result == 'watch' and one.seat == name}
+    try:
+        generations = post_dir.list_children(runtime / 'post' / 'watch-evidence')
+    except FileNotFoundError:
+        return
+    for token, mode in generations:
+        if not _hex(token, 32) or not stat.S_ISDIR(mode):
+            continue
+        folder = _evidence_folder(runtime, token)
+        if not any(post_dir.metadata(folder / filename) is not None for filename in wanted):
+            continue
+        _, offered = watch_marker_retirement._names(token)
+        path = runtime / 'post' / 'attempts' / offered
+        archived = watch_marker_retirement.archive(runtime) / offered
+        try:
+            raw = _read_evidence(path)
+        except FileNotFoundError:
+            try:
+                path = archived
+                raw = _read_evidence(path)
+            except FileNotFoundError:
+                continue
+        if (raw['seat'] != name or raw['generation'] != token or raw['launch'] != source[2]
+                or any(raw[key] != value for key, value in source[3].items())):
+            continue
+        registered = datetime.fromisoformat(raw['watch'].split()[1])
+        batch, proof = accepted_batch(runtime, token, by_name)
+        if (source[1] <= registered and wanted.intersection(one.path.name for one in batch)
+                and all(one.seat == name and registered <= one.when for one in batch)
+                and _read_evidence(path) == raw and launch(runtime, name) == source):
+            yield batch, proof, raw
+
+
 def process(pid):
     """A live process's parent and kernel start marker, without command or environment reads."""
     try:
@@ -316,6 +361,33 @@ def alone(seat):
     process has no child, its parent is a shell whose only child it is, and that shell's parent is the launched
     program. A watch started beside other work in one shell, or under anything but the program, is not proved."""
     return _live(seat, lambda launched, registered: launched <= registered, shell_of_its_own=True)
+
+
+def unoffered_registration(seat, launched):
+    """Read this launch's current registration only while its durable no-offer marker agrees."""
+    runtime, name = seat.ship.runtime, seat.name
+    try:
+        source = launch(runtime, name)
+        if source is None or any(source[3]['launch_' + key] != getattr(launched, key)
+                                 for key in ('at', 'pane', 'pid', 'pool')):
+            return None
+        token = generation(runtime, name)
+        path = unoffered_path(runtime, token)
+        marker = _read_evidence(path)
+        if (marker['seat'] != name or marker['generation'] != token or marker['launch'] != source[2]
+                or any(marker[key] != value for key, value in source[3].items())):
+            return None
+        pid, at = marker['watch'].split()
+        registered = datetime.fromisoformat(at)
+        if (not pid.isascii() or not pid.isdigit() or not 0 < int(pid) <= 2**31 - 1
+                or registered.utcoffset() is None or not source[1] <= registered <= post.now()
+                or post_dir.metadata(_offered_path(path, token)) is not None):
+            return None
+        if generation(runtime, name) == token and launch(runtime, name) == source and _read_evidence(path) == marker:
+            return marker
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError, ShipError):
+        pass
+    return None
 
 
 def completed(seat, called_at):

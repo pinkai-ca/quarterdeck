@@ -10,6 +10,7 @@ background tools and watch. It never retries, and it asks the seat for nothing.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 import json
 import os
@@ -386,6 +387,24 @@ def _later_input(seat, launched, record, handoff_at, store, attempts) -> str | N
     return None
 
 
+def _request_delivery(seat, launched, store, order, handoff_at, attempts):
+    """Return direct receipt bounds and the accepted watch batch's bound, from durable evidence only."""
+    from . import inbox_watch
+
+    launch = (launched.pane, launched.pid, launched.at)
+    candidates = [one for one in attempts if one.seat == seat.name and one.message == order.id
+                  and order.at <= one.when <= handoff_at]
+    direct = tuple(one.receipt_since for one in candidates if one.result in ('delivered', 'queued')
+                   and (one.pane, one.pid, one.launched_at) == launch)
+    batches = {}
+    for batch, proof, marker in inbox_watch.accepted_prints(seat, launched, attempts, candidates):
+        lower = max(one.when for one in batch)
+        if order.at <= lower <= handoff_at and all(store.get(one.message).to == seat.name for one in batch):
+            batches[proof['generation']] = lower, marker
+    # Two accepted generations cannot both identify the receiving native turn.
+    return direct, tuple(batches.values()) if len(batches) == 1 else ()
+
+
 def lifecycle_hold(seat, *, acting=None) -> str | None:
     """Why the seat is held, or None. ``acting`` is a hand fresh start checking its own seat's handoff (end_proof):
     its own relaunch intent and its own request (``acting.request``) are not another change of it."""
@@ -416,6 +435,54 @@ def open_caller_request(runtime, name, *, excluding=None) -> str | None:
                 return 'a request it filed is still open'
         except (OSError, ValueError, ShipError):
             return 'the open requests cannot all be read'
+    return None
+
+
+def _handoff_origin(runtime, seat, launch, store, order, handoff):
+    """The qualifying publication's durable evidence of the posting process and actual launch."""
+    from . import delivery_hold
+
+    held = delivery_hold.load(runtime, seat.name)
+    if held is None:
+        return 'its handoff has no durable posting-launch proof'
+    expected = ('refresh', order.id, handoff.id, dict(pane=launch.pane, pid=launch.pid, at=launch.at),
+                delivery_hold.digest(handoff))
+    if held['handoff'] != handoff.id:
+        if delivery_hold.active(runtime, store, seat.name, now=post.now()) is not None:
+            return 'its delivery hold is bound to another handoff or launch'
+        return 'its handoff has no durable posting-launch proof'
+    if (held['owner'], held['request'], held['handoff'], held['launch'], held['digest']) != expected:
+        return 'its delivery hold is bound to another handoff or launch'
+    return None
+
+
+def _refresh_watch_rest(seat, launch, state, screen, background, task):
+    """Use the same armed watch as ordinary idle, bound to one native acknowledgement."""
+    from . import idle, inbox_watch
+
+    registration = inbox_watch.unoffered_registration(seat, launch)
+    if registration is None:
+        return 'its post-report inbox watch has no proved unoffered registration on this launch'
+    registered = datetime.fromisoformat(registration['watch'].split()[1])
+    binding = background.watch_acknowledgement(datetime.fromisoformat(launch.at), registered, registration['previous'])
+    if binding is None or binding['call'] != task.call:
+        return "its post-report inbox watch does not have this launch's exact acknowledgement"
+    if len(state.active_tools) != 1 or state.active_tools[0].inbox_watch_started != task.called_at:
+        return 'its post-report inbox watch is not proved to be the only armed tool'
+    rest = idle.execution(seat, state)
+    if state.pending_tools is None and len(state.active_tools) == 1 and state.open_tool is None:
+        # The native turn has already excluded new input and queue activity. Only waiting input is waived.
+        waiting_lifted = replace(state, queued=(), queue_error=None)
+        rest, hold, _ = idle.second(seat, waiting_lifted, idle.Hold('tools-unknown', idle.REASONS['tools-unknown']),
+                                    screen=screen, own_watch_only=True)
+        if hold is not None:
+            return 'its post-report inbox watch has unproved tool state: ' + hold.reason
+    if rest.pending_tools != () or rest.active_tools or rest.open_tool is not None:
+        return 'its post-report inbox watch is not proved to be the only armed tool'
+    if held := getattr(rest, 'input_hold', None) or getattr(rest, 'error_hold', None):
+        return held
+    if inbox_watch.unoffered_registration(seat, launch) != registration:
+        return 'its post-report inbox watch changed or was offered a delivery'
     return None
 
 
@@ -479,14 +546,22 @@ def check(service, seat, order_id, store, *, own=None, acting=None):
         return None, 'its turn is open or its record cannot be read'
     closed_for_refresh = getattr(seat.harness, 'closed_for_refresh', None)
     close = closed_for_refresh(state, launched.version) if closed_for_refresh is not None else NotImplemented
+    prove_turn = getattr(seat.harness, 'refresh_handoff_turn', None)
+    measured_human = seat.session.human and close is not NotImplemented and prove_turn is not None
+    native = False
     if close is not NotImplemented:
+        if measured_human and state.failure is not None:
+            return None, f'its last turn ended with a {state.failure.kind}'
         if close is None:
-            return None, f'its last turn is not proved complete: {UNPROVED_END}'
-        turn = close.turn
-        if not (order.at <= turn.started <= close.input_at <= handoff.at <= report.at <= turn.ended):
+            if not measured_human:
+                return None, f'its last turn is not proved complete: {UNPROVED_END}'
+            native = True
+        elif not (order.at <= close.turn.started <= close.input_at <= handoff.at <= report.at <= close.turn.ended):
             return None, STALE_HANDOFF
-        if not close.tail_clear:
-            return None, 'its handoff is stale or unproved: a later record row is not proved to be post-turn bookkeeping'
+        elif not close.tail_clear:
+            if not measured_human:
+                return None, 'its handoff is stale or unproved: a later record row is not proved to be post-turn bookkeeping'
+            native = True
     else:
         if not state.completed_turns:
             return None, 'its turn is open or its record cannot be read'
@@ -508,7 +583,8 @@ def check(service, seat, order_id, store, *, own=None, acting=None):
     since = datetime.fromisoformat(launched.at)
     try:
         with post.reading_pass(attempts=attempts, fresh=True):
-            current = [one for one in attempts.all() if one.seat == seat.name and datetime.fromisoformat(one.at) >= since]
+            inventory = attempts.all()
+            current = [one for one in inventory if one.seat == seat.name and one.when >= since]
             if close is not NotImplemented and not attempts.inventory_complete():
                 return None, 'its delivery attempts cannot all be read'
     except (OSError, ValueError, TypeError, ShipError):
@@ -524,11 +600,36 @@ def check(service, seat, order_id, store, *, own=None, acting=None):
         return None, why
     if close is not NotImplemented:
         try:
-            if why := _later_input(seat, launched, record, handoff.at, store, current):
+            if native:
+                from . import input_receipt
+
+                if any(one.result in ('watch', 'delivered', 'queued', 'launch') and one.when > handoff.at
+                       for one in current):
+                    return None, 'its handoff is stale: the ship delivered or queued input after the handoff'
+                delivery = _request_delivery(seat, launched, store, order, handoff.at, inventory)
+                if why := _handoff_origin(service.runtime, seat, launched, store, order, handoff):
+                    return None, why
+                if not any(delivery):
+                    return None, 'the request is not proved taken on this launch before the handoff'
+                forms = post.delivered_forms(order)
+
+                def matches_request(text):
+                    return input_receipt.same_input(text, forms)
+
+                def watch_rest(background, task):
+                    return _refresh_watch_rest(seat, launched, state, screen, background, task)
+
+                why = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
+                                 delivery=delivery, state=state, watch_rest=watch_rest)
+            else:
+                why = _later_input(seat, launched, record, handoff.at, store, current)
+            if why is not None:
+                return None, why
+            if native and (why := _handoff_origin(service.runtime, seat, launched, store, order, handoff)):
                 return None, why
             if seat.launched() != launched or seat.record() != record or _identity(record) != before:
                 return None, 'its launch or record changed while its later input was read'
-        except (OSError, ValueError, TypeError, ShipError):
+        except (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError, ShipError):
             return None, 'its input binding or ship delivery evidence cannot be read'
     return handoff, None
 
