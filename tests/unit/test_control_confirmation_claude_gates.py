@@ -449,8 +449,6 @@ def owned_request(world, *, seat='worker', value=TARGET, phase='submitted', clai
     payload = json.dumps(dict(kind='control', seat=seat, name='model', value=value)) + '\n'
     path = folder / f'synthetic-{len(list(folder.glob("*.json")))}.json'
     path.write_text(payload)
-    if claim:
-        path.with_suffix('.claimed').write_text(payload)
     spec = world.seat.spec
     origin = dict(seat=origin_seat or seat, launch=request_queue.launch_binding(world.seat),
                   inputs=dict(record=str(world.record), device=1, inode=2, input_count=1, inputs_digest='a' * 64),
@@ -459,7 +457,11 @@ def owned_request(world, *, seat='worker', value=TARGET, phase='submitted', clai
     state = confirmation.Continuation.begin('model', value, origin, post.now())
     if phase == 'submitted':
         state = confirmation.submitted(state)
-    request_queue.save_metadata(path, {'control_confirmation': state.metadata()})
+    meta = {'control_confirmation': state.metadata()}
+    if claim:
+        request_queue.claim(path, payload, meta)  # this running service's own claim, as the service records it
+    else:
+        request_queue.save_metadata(path, meta)
     return path
 
 
@@ -473,6 +475,30 @@ def test_a_matching_continuation_resumes_before_the_generic_claim_hold_and_types
     world.svc.requests()
     assert resumed == [('worker', 'model', TARGET)], 'the consumed claim resumes its own continuation'
     assert path.with_suffix('.claimed').exists(), 'its claim stays: the command was consumed and is never retyped'
+    assert world.live['pasted'] == [] and world.live['keys'] == []
+
+
+@pytest.mark.parametrize('owner', ['no owner', 'unproved owner', 'another live process'])
+def test_a_continuation_whose_claim_is_not_proved_this_services_never_resumes(ship_seat, monkeypatch, owner):
+    import os
+    from quarterdeck import request_queue, servicectl
+    from quarterdeck.service import Service
+    world = ship_seat()
+    path = owned_request(world)
+    meta = request_queue.metadata(path)
+    if owner == 'no owner':
+        del meta['claim_owner']
+    elif owner == 'unproved owner':
+        meta['claim_owner']['start'] = None
+    else:
+        meta['claim_owner'].update(pid=os.getppid(), start=servicectl.process_start(os.getppid()))
+        assert meta['claim_owner']['start'] is not None
+    request_queue.save_metadata(path, meta)
+    files = (path, path.with_suffix('.claimed'), request_queue.state_path(path))
+    before = [file.read_bytes() for file in files]
+    monkeypatch.setattr(Service, 'continue_model_control', lambda *a: pytest.fail('a claim not proved ours resumed'))
+    world.svc.requests()
+    assert [file.read_bytes() for file in files] == before, owner
     assert world.live['pasted'] == [] and world.live['keys'] == []
 
 
