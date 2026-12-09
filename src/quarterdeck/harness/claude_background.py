@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 import re
+from weakref import ref
 
 from .claude_record import BACKGROUND_HEADER, file_history_checkpoint
 from .json_record import when
@@ -181,7 +182,7 @@ FAILED_BASH = re.compile(r'Background command "(.+)" failed with exit code (-?(?
 # by its command, with & < > written as XML entities and quotes and line breaks kept as they are. No longer than the
 # longest witness, since a shortened form is not measured.
 UNDESCRIBED_COMMAND_LIMIT = 491
-# Measured on 2.1.331, once: an owned, timed-out Bash whose command exited 1 completes with the program's own reading.
+# In 2.1.331 an owned timed-out Bash or a background Bash acknowledged with a cwd hint can report exit 1 this way.
 NO_MATCHES = 'completed (exit code 1: No matches found)'
 
 
@@ -423,6 +424,7 @@ class PendingNotice:
     text: str
     at: datetime
     dequeued_at: datetime | None = None
+    dequeued_index: int | None = None
     absorption: 'BashAbsorption | None' = None
     completion: 'TaskNoticeAbsorption | None' = None
     early: 'EarlyWatchBinding | None' = None
@@ -520,13 +522,14 @@ class QueueSlot:
     """One native enqueue of this record, followed to its own consumption: a textless dequeue at the exact head and
     its one recorded carrier, or the exact item removed as absorbed_mid_turn into the turn open at its enqueue
     through its one bound attachment. Only the absorbing form can prove queue consumption without a dated end."""
-    text: str
+    text: str | None
     at: datetime | None
     index: int  # its row's place in the record
     exact: bool  # own session, dated, the measured enqueue keys
     turn: str | None  # the prompt of the root turn open at the enqueue, if any
     position: str = 'queued'  # queued, dequeued, removed, disposed or uncertain
     moved_at: datetime | None = None  # its dequeue or removal
+    moved_index: int | None = None  # ordinal of the exact textless dequeue
     removal: tuple[str, str] | None = None  # (command, delivery) of an absorbed_mid_turn removal
     through: 'QueueSlot | None' = None  # earlier bound attachment between this one and the tool result
     opened: int = 0  # carriers or bound attachments that opened its consuming turn
@@ -611,6 +614,13 @@ class QueueLedger:
     def unique(self, text):
         slots = self.by_text.get(text, ()) if isinstance(text, str) else ()
         return slots[0] if len(slots) == 1 else None
+
+    def dequeued_carrier(self, slot, uuid, at, dequeue_index):
+        """Join this exact head dequeue to its first recorded carrier, while processing that row."""
+        return (slot is not None and dequeue_index is not None and slot.exact
+                and self.unique(slot.text) is slot
+                and slot.position == 'dequeued' and slot.moved_index == dequeue_index
+                and slot.opened == 1 and slot.opened_at == at and slot.chain == {uuid})
 
     def observe(self, row, at):
         self.current = None
@@ -818,6 +828,9 @@ class QueueLedger:
             self.queue.append(slot)
             self.by_text[text].append(slot)
             self.current = slot
+        elif operation == 'enqueue':
+            # An enqueue without readable text still occupies a position ahead of later items.
+            self.queue.append(QueueSlot(None, at if dated else None, self.count, False, self.open_turn))
         elif operation == 'dequeue' and 'content' not in row:
             if not self.queue:
                 return
@@ -825,6 +838,8 @@ class QueueLedger:
             exact = (dated and set(row) == self.QUEUE_KEYS and slot.at is not None and at > slot.at
                      and slot.position == 'queued')
             slot.position, slot.moved_at = ('dequeued', at) if exact else ('uncertain', None)
+            if exact:
+                slot.moved_index = self.count
         elif operation in ('dequeue', 'remove') and isinstance(text, str):
             command, delivery = row.get('commandUuid'), row.get('deliveryId')
             if operation == 'remove':
@@ -846,6 +861,13 @@ class QueueLedger:
             self._uncertain()
             if operation == 'popAll':
                 self.queue = []
+
+
+@dataclass(frozen=True)
+class OwnedDequeue:
+    slot: QueueSlot
+    carrier_index: int
+    task: 'Task'
 
 
 @dataclass(eq=False)
@@ -871,6 +893,8 @@ class TaskNoticeQueue:
         self.pending = None
         self.holds = {}  # (cause, slot) -> Hold: each hold with the native enqueue it belongs to, where known
         self.ledger = QueueLedger(self.session)
+        self.owned_dequeues = []
+        self._snapshot = None
         self.carrier_slot = None  # the slot of a held carrier that just opened its own consuming turn
         self.provisional = []  # every slot whose held carrier opened such a turn, in both walks
         self.provisional_owners = {}  # (cause, notice slot) -> carrier slot: a settlement resting on that turn
@@ -891,6 +915,32 @@ class TaskNoticeQueue:
             cause = 'failed-bash-queue-carrier-unproved'
         self.pending = None
         self.hold(cause, pending)
+
+    def bind_snapshot(self, snapshot):
+        self._snapshot = ref(snapshot.kept or snapshot)
+
+    def proved_dequeued_notice_rows(self, snapshot, scope):
+        """Physical enqueue, dequeue and carrier lines of each owned Bash completion on this launch.
+
+        The snapshot must be the one this queue walked. The ledger counts decoded rows; the snapshot maps their
+        ordinals to physical lines, including across cached appends and blank lines.
+        """
+        if (scope is None or not self.owned_dequeues or self._snapshot is None
+                or self._snapshot() is not (snapshot.kept or snapshot)
+                or snapshot.skipped or not snapshot.ends_newline
+                or len(snapshot.rows) != self.ledger.count):
+            return ()
+        current_launch = scope[1][-1][0]
+        return tuple(
+            (snapshot.rows[slot.index - 1][0], snapshot.rows[slot.moved_index - 1][0],
+             snapshot.rows[proof.carrier_index - 1][0])
+            for proof in self.owned_dequeues
+            if ((slot := proof.slot).opened == 1 and not slot.invalid and not slot.crossed
+                and self.ledger.unique(slot.text) is slot
+                and (task := proof.task).phase == 'ended' and task.terminal == 'completed'
+                and not task.invalid and not task.undated_evidence and task.call not in self.background.unknown_calls
+                and task.latest == slot.at and current_launch <= task.called_at <= slot.at)
+        )
 
     def observe_lineage(self, row):
         if resume_lineage(row, self.session):
@@ -1237,11 +1287,20 @@ class TaskNoticeQueue:
                 self.turn = RootTurn(entry['promptId'], at) if notice.kind != 'monitor' else None
                 watch = False
                 if notice.kind == 'bash':
-                    self.rests_on('dequeued-bash-owner-unproved', self.background.tasks.get(notice.call), pending)
-                    if notice.call in self.earlier_calls or not self.background.complete_dequeued_notice(pending):
+                    task = self.background.tasks.get(notice.call)
+                    self.rests_on('dequeued-bash-owner-unproved', task, pending)
+                    own_head = (pending.previous_end is not None
+                                and entry.get('parentUuid') == pending.previous_end[0]
+                                and pending.previous_end[1] <= pending.at
+                                and self.ledger.dequeued_carrier(pending.slot, entry.get('uuid'), at,
+                                                                 pending.dequeued_index))
+                    if (notice.call in self.earlier_calls
+                            or not self.background.complete_dequeued_notice(pending, own_head=own_head)):
                         self._unknown('dequeued-bash-owner-unproved', pending)
                     else:
-                        origin = self.background.tasks[notice.call].watch
+                        if own_head and task.carrier is None:
+                            self.owned_dequeues.append(OwnedDequeue(pending.slot, self.ledger.count, task))
+                        origin = task.watch
                         watch = (origin is not None and origin.exact_acknowledgement
                                  and native_task_id(origin.prompt) and origin.prompt != entry['promptId'])
                 return True, TakenTaskNotice(notice, pending.at, watch)
@@ -1319,6 +1378,7 @@ class TaskNoticeQueue:
             # 2.1.331 also delivers an own Bash notice this way (measured on person's seats): it settles only on
             # the linked recorded notice row with the same text, after the dequeue, as every dequeued notice does.
             pending.dequeued_at = at
+            pending.dequeued_index = self.ledger.count
             return True, None
         if (timed and operation == 'remove' and set(entry) == keys | {'content', 'reason'}
                 and entry.get('reason') == 'delivered_to_agent' and pending.notice.kind == 'bash'
@@ -1885,13 +1945,14 @@ class BackgroundBash:
             return acknowledgement
         return replace(acknowledgement, named_by_command=True)
 
-    def complete_dequeued_notice(self, pending):
+    def complete_dequeued_notice(self, pending, *, own_head):
         task = self.tasks.get(pending.notice.call)
         if task is None:
             return False
         acknowledgement = task.watch or task.bash_ack or task.absorption_ack or task.timeout_ack
         # Dequeued at its turn's end, the one form measured again on a later release, on its notice's own version.
-        no_matches = (acknowledgement is not None and acknowledgement is task.timeout_ack
+        no_matches = (acknowledgement is not None and
+                      (acknowledgement is task.timeout_ack or own_head and acknowledgement is task.absorption_ack)
                       and not acknowledgement.named_by_command and task.version == LINKED_VERSION
                       and self.owns_notice(task, pending, acknowledgement, DEQUEUE_VERSIONS)
                       and pending.text == shell_notice_text(task, 'completed', acknowledgement,

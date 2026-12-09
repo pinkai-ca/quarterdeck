@@ -1985,6 +1985,7 @@ class _Reader(JsonLinesReader):
             elif fresh:  # skipped lines an append already brought (json_record._carry), its rows taken without places
                 reader.pending_skips.extend(None for _ in fresh)
                 reader.place_skips(batch=reader.batch)
+            reader.task_queue.bind_snapshot(snapshot)
         tail_clear = reader.refresh_tail(snapshot, rows)
         if _held(record, snapshot) and snapshot.ends_newline:
             snapshot.readers[cls] = reader, len(snapshot.rows), len(snapshot.skipped)
@@ -2039,6 +2040,7 @@ class _Reader(JsonLinesReader):
         self.batch = 0  # each call of take_rows: a full read, an append, a follower's feed
         self.background = BackgroundBash(record)
         self.task_queue = TaskNoticeQueue(self.background)
+        self.task_queue.bind_snapshot(snapshot)
         self.unproved_turns = frozenset()  # Monitor callback turns the latest state reading could not prove
         self.carrier_turns = []  # (slot, turn index) of each ended turn a held carrier opened
         self.refresh_closed = None  # the last closed turn, its dated input and its exact duration row
