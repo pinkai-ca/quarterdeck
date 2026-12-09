@@ -172,7 +172,8 @@ def own_watch_call(seat, state: State) -> bool:
             and inbox_watch.current(seat, newest[0].inbox_watch_started))
 
 
-def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_watch_only=False):
+def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_watch_only=False,
+           handoff_closed_at: datetime | None = None):
     """The screen, read second, where the record cannot say whether a tool is open (law: record-first).
 
     Returns the state, its hold and what the screen showed, in words, or None where it was not read. The screen
@@ -186,11 +187,15 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
     A program version with no measured bottom line has no second witness in its screen, and the screen is not
     read for it. A caller that has already proved a single own watch from its exact native response can ask
     for only the measured single-watch witness, including on a version whose footer cannot prove general rest.
+    A requested refresh can supply its already-proved native handoff closure for that single-watch reading.
     """
     if hold.dimension != 'tools-unknown' or state is None or state.pending_tools is not None:
         return state, hold, None
     rest = replace(state, pending_tools=(), active_tools=())
     left = check(rest, explicit=explicit)
+    if (left is not None and left.dimension == 'completion' and own_watch_only
+            and isinstance(handoff_closed_at, datetime) and handoff_closed_at.utcoffset() is not None):
+        left = None
     if left is not None and left.dimension != 'queue-unrecorded':
         return state, hold, None  # the record itself must show everything else at rest
     # Unrecorded queued input alone stands beside the tool state: the screen settles the tools as it would without

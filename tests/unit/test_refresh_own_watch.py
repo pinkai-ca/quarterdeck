@@ -1,4 +1,5 @@
 """A requested fresh start can read past its own same-response inbox watch (generated Claude rows only)."""
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 import json
@@ -6,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import delivery_hold, door, handoff_refresh, inbox_watch, post, trusted_files
+from quarterdeck import auto_refresh, delivery_hold, door, handoff_refresh, inbox_watch, post, relaunch_intent, trusted_files
 from quarterdeck.harness import claude
 from tests.contract import test_claude_own_watch as forms
 from tests.contract.test_claude_watch_absorbed_mid_turn import worked_on
@@ -85,7 +86,8 @@ def refresh(tmp_path, monkeypatch):
     def run(form='armed', *, edit=lambda _: None, offered=False, missing_registration=False, delivery=False,
             unknown_tools=False, footer=' · 1 shell · ↓ to manage', alone=True, request_bound=True, held=False,
             watched_request=False, wrong_binding=False, advertised=True, wrong_origin=False, unknown_waiting=False,
-            ordinary=False):
+            ordinary=False, evidence=None, act_as=None, before_recheck=None, acting=None,
+            missing_ordinary_completion=False):
         if not ordinary:
             monkeypatch.setattr(seat.harness, 'closed_for_refresh', lambda *_: None)
         if advertised:
@@ -99,7 +101,7 @@ def refresh(tmp_path, monkeypatch):
             bound = write_bound.path(runtime, name)
             bound.parent.mkdir(parents=True, exist_ok=True)
             bound.touch()
-        if unknown_tools or unknown_waiting:
+        if unknown_tools or unknown_waiting or missing_ordinary_completion:
             native_read = seat.harness.read
 
             def unknown(record):
@@ -108,6 +110,8 @@ def refresh(tmp_path, monkeypatch):
                     state = replace(state, queued=None, queue_error='unreadable earlier waiting input')
                 if unknown_tools:
                     state = replace(state, pending_tools=None)
+                if missing_ordinary_completion:
+                    state = replace(state, completed_turns=())
                 return state, turns
 
             monkeypatch.setattr(seat.harness, 'read', unknown)
@@ -175,7 +179,33 @@ def refresh(tmp_path, monkeypatch):
             rows[:1] = opening
         edit(rows)
         forms.record(tmp_path, rows)
-        return handoff_refresh.check(service, seat, order.id, store), handoff
+        if act_as is not None:
+            seat.ship.seats = {act_as: SimpleNamespace(role='desk')}
+            staged = []
+            seat._fresh = lambda: staged.append(seat.staged_notices if act_as == name else ()) or 'Synthetic start'
+            monkeypatch.setattr(relaunch_intent, 'section', lambda *_args, **_kwargs: nullcontext())
+            if before_recheck is not None:
+                new = store.new
+
+                def notice(*args, **kwargs):
+                    sent = new(*args, **kwargs)
+                    if sent.to == act_as and sent.body.startswith(f'{name} starts fresh now'):
+                        before_recheck()
+                        forms.record(tmp_path, rows)
+                    return sent
+
+                monkeypatch.setattr(store, 'new', notice)
+            answer = handoff_refresh._claimed(service, seat, store, act_as, name, order.id, 'asked')
+            use, = handoff_refresh.records(runtime)
+            status = handoff_refresh.status(seat.ship, lambda _: seat)
+            if staged:
+                launch.at = forms.stamp(21)
+                record.write_text(handoff.id)
+                auto_refresh.confirm(seat)
+            confirmed = handoff_refresh.status(seat.ship, lambda _: seat)
+            notices = [message.body for message in store.all() if message.to == act_as]
+            return answer, use, staged, status, confirmed, notices
+        return handoff_refresh.check(service, seat, order.id, store, evidence=evidence, acting=acting), handoff
 
     return run
 
@@ -304,6 +334,22 @@ def test_every_physical_row_in_and_after_the_handoff_turn_is_classified(refresh,
 def test_unknown_tools_need_the_measured_single_watch_and_its_process(refresh):
     actual, handoff = refresh(unknown_tools=True)
     assert actual == (handoff, None)
+
+
+def test_the_requested_handoff_closure_can_settle_its_exact_watch_without_ordinary_completion(refresh):
+    actual, handoff = refresh(unknown_tools=True, missing_ordinary_completion=True)
+    assert actual == (handoff, None)
+
+
+def test_a_hand_fresh_start_cannot_use_the_requested_completion_witness(refresh):
+    (actual, reason), _ = refresh(unknown_tools=True, missing_ordinary_completion=True,
+                                  acting=SimpleNamespace(request=None))
+    assert actual is None and 'unproved tool state' in reason
+
+
+def test_the_native_closure_still_needs_the_exact_watch_witness(refresh):
+    (actual, reason), _ = refresh(unknown_tools=True, missing_ordinary_completion=True, alone=False)
+    assert actual is None and 'not proved to be its inbox watch alone' in reason
 
 
 def test_unknown_tools_can_be_proved_with_unresolved_earlier_waiting_input(refresh):
@@ -603,6 +649,22 @@ def test_the_same_user_row_refuses_when_the_ordinary_close_is_unavailable(refres
     assert actual is None and 'non-tool-result user row' in reason
 
 
+def test_a_refused_ordinary_tail_and_native_fallback_show_both_reasons(refresh):
+    (actual, reason), _ = refresh('closed', ordinary=True,
+                                  edit=lambda rows: rows.append(dict(type='unclassified-synthetic-tail')))
+    ordinary, fallback = reason.split('. The native fallback refused because ', 1)
+    assert actual is None and ordinary == handoff_refresh.TAIL_UNPROVED
+    assert fallback == 'later turn or unclassified row after the handoff turn'
+
+
+def test_a_reason_shared_by_both_checks_appears_once(refresh, monkeypatch):
+    expected = handoff_refresh.INPUT_UNPROVED
+    monkeypatch.setattr(handoff_refresh, '_later_input', lambda *args: expected)
+    monkeypatch.setattr(claude.ClaudeHarness, 'refresh_handoff_turn', lambda *args, **kwargs: (expected, ((), ())))
+    (actual, reason), _ = refresh('closed', ordinary=True)
+    assert actual is None and reason == f'{expected}. The native fallback gave the same reason'
+
+
 def test_a_proved_stale_ordinary_close_does_not_try_the_fallback(refresh, monkeypatch):
     def unexpected(*_args, **_kwargs):
         pytest.fail('an ordinary stale-turn refusal must not invoke the alternate proof')
@@ -647,3 +709,189 @@ def test_ordinary_close_keeps_its_existing_delivery_evidence_check(refresh):
 def test_an_ordinary_close_with_a_named_lifecycle_hold_still_refuses(refresh):
     (actual, reason), _ = refresh('closed', ordinary=True, held=True)
     assert actual is None and 'write bound' in reason
+
+
+def remote_event(number=1, *, mixed=False, **fields):
+    records = [dict(tool_name='RemoteControlInput', event_id=f'event_00000000-0000-4000-8000-{number:012d}')]
+    if mixed:
+        records.append(dict(response_id='msg_Synthetic'))
+    return dict(dict(type='data-flow-records', sessionId=forms.SESSION, v=1, records=records), **fields)
+
+
+@pytest.mark.parametrize(('position', 'mixed', 'count', 'form', 'ordinary'), [
+    ('after', False, 1, 'closed', True),
+    ('after', True, 4, 'closed', False),
+    ('after', True, 1, 'armed', False),
+    ('before', True, 1, 'armed', False),
+    ('before', False, 2, 'closed', False),
+])
+def test_requested_refresh_only_reads_past_measured_remote_events(refresh, position, mixed, count, form, ordinary):
+    proof = []
+
+    def events(rows):
+        index = 0 if position == 'before' else 3  # after the dated handoff tool result
+        rows[index:index] = [remote_event(number, mixed=mixed) for number in range(count)]
+
+    actual, handoff = refresh(form, ordinary=ordinary, edit=events, unknown_tools=form == 'armed', evidence=proof)
+    assert actual == (handoff, None)
+    before, after = proof.pop()[-1]
+    assert (len(before), len(after)) == ((count, 0) if position == 'before' else (0, count))
+
+
+@pytest.mark.parametrize('event', [
+    remote_event(timestamp=forms.stamp(9)),
+    remote_event(sessionId='different-session'),
+    remote_event(snapshot=True),
+    remote_event(v=True),
+    remote_event(records=[dict(tool_name='RemoteControlInput', event_id='unmeasured')]),
+    remote_event(records=remote_event()['records'] + remote_event(2)['records']),
+])
+def test_unmeasured_remote_event_envelopes_still_hold(refresh, event):
+    (actual, reason), _ = refresh('closed', edit=lambda rows: rows.insert(3, event))
+    assert actual is None and ('physical row' in reason or 'another turn' in reason)
+
+
+def test_remote_event_between_receipt_and_handoff_does_not_count(refresh):
+    (actual, reason), _ = refresh('closed', edit=lambda rows: rows.insert(1, remote_event(mixed=True)))
+    assert actual is None and reason.endswith(f"The native fallback refused because {claude.MIXED_REMOTE_INPUT}")
+
+
+@pytest.mark.parametrize(('later', 'reason'), [
+    ('user', 'non-tool-result user'),
+    ('enqueue', 'queue operation'),
+    ('turn', 'later turn'),
+    ('unknown', 'physical row'),
+])
+def test_a_remote_event_never_covers_a_later_row(refresh, later, reason):
+    def events(rows):
+        rows.insert(3, remote_event())
+        position = len(rows) if later == 'turn' else 4
+        if later == 'enqueue':
+            row = forms.queue('enqueue', 8, content='Synthetic later input')
+        elif later == 'turn':
+            row = forms.row('assistant', 15, forms.NEW, uuid='synthetic-later-response',
+                            parentUuid='refresh-duration', message=dict(role='assistant', stop_reason='end_turn',
+                            content=[dict(type='text', text='Synthetic later turn')]))
+        elif later == 'user':
+            row = forms.typed(8, 'later', 'Synthetic input')
+        else:
+            row = dict(type='unmeasured-synthetic-row')
+        rows.insert(position, row)
+
+    (actual, why), _ = refresh('closed', edit=events)
+    assert actual is None and reason in why
+
+
+def test_remote_warning_survives_the_regular_notice_and_status_updates(refresh):
+    def events(rows):
+        rows.insert(3, remote_event(2, mixed=True))
+        rows.insert(0, remote_event())
+
+    answer, use, staged, status, confirmed, _ = refresh('closed', edit=events, act_as='quill')
+    assert use['remote_input'] == ['before', 'after']
+    assert answer.startswith('quill started fresh')
+    before, after = staged.pop()
+    for line in (before, after, *status, *confirmed):
+        assert 'untimed Remote Control activity before the request was received' in line
+        assert 'A Remote Control event came after the handoff' in line
+        assert line.count('will not carry over') == 1
+    assert len(status) == len(confirmed) == 1
+    assert 'received its handoff' in confirmed[0]
+
+
+def test_changed_evidence_between_notice_and_act_never_starts(refresh):
+    def event(rows):
+        rows.insert(3, remote_event(mixed=True))
+
+    def rewrite():
+        event_row['records'][0]['event_id'] = remote_event(9)['records'][0]['event_id']
+
+    def capture(rows):
+        event(rows)
+        event_row.update(rows[3])
+        rows[3] = event_row
+
+    event_row = {}
+    answer, use, staged, _, _, notices = refresh('closed', edit=capture, act_as='desk', before_recheck=rewrite)
+    assert not staged and use['phase'] == 'refused'
+    assert 'Remote Control evidence changed' in answer
+    assert any('came after the handoff' in line for line in notices)
+    assert not any('started fresh (' in line for line in notices)
+
+
+def test_an_archived_foreign_event_cannot_be_the_requested_refresh_witness(refresh):
+    (actual, reason), _ = refresh('closed', edit=lambda rows: rows.insert(0, remote_event(sessionId='other')))
+    assert actual is None and 'unclassified Remote Control row' in reason
+
+
+def remote_snapshot():
+    snapshot = remote_event(snapshot=True)
+    snapshot['records'].append({'tool_name': 'Read', 'tool_use_id': 'toolu_Synthetic'})
+    return snapshot
+
+
+@pytest.mark.parametrize('form', ['closed', 'armed'])
+def test_measured_remote_snapshot_counts_only_as_earlier_activity(refresh, form):
+    evidence = []
+    actual, handoff = refresh(form, edit=lambda rows: rows.insert(0, remote_snapshot()), evidence=evidence,
+                              unknown_tools=form == 'armed')
+    assert actual == (handoff, None)
+    before, after = evidence.pop()[-1]
+    assert before and not after
+
+
+@pytest.mark.parametrize('fault', ['foreign', 'version', 'unmeasured-item', 'plain-aggregate', 'root-field'])
+def test_earlier_snapshot_requires_the_exact_measured_envelope(refresh, fault):
+    snapshot = remote_snapshot()
+    if fault == 'foreign':
+        snapshot['sessionId'] = 'another-session'
+    elif fault == 'version':
+        snapshot['v'] = True
+    elif fault == 'unmeasured-item':
+        snapshot['records'].append({'unknown': 'synthetic'})
+    elif fault == 'plain-aggregate':
+        del snapshot['snapshot']
+    else:
+        snapshot['timestamp'] = forms.stamp(-1)
+    (actual, reason), _ = refresh('closed', edit=lambda rows: rows.insert(0, snapshot))
+    assert actual is None and 'unclassified Remote Control row' in reason
+
+
+@pytest.mark.parametrize('index', [1, 3])
+def test_snapshot_does_not_count_from_the_request_turn(refresh, index):
+    (actual, reason), _ = refresh('closed', edit=lambda rows: rows.insert(index, remote_snapshot()))
+    assert actual is None and 'physical row' in reason
+
+
+def test_earlier_snapshot_does_not_cover_late_queue_input(refresh):
+    def rows_with_late_input(rows):
+        rows.insert(0, remote_snapshot())
+        rows.append(forms.queue('enqueue', 15, content='Synthetic later input'))
+
+    (actual, reason), _ = refresh('closed', edit=rows_with_late_input)
+    assert actual is None and 'queue operation' in reason
+
+
+def test_a_late_timestamp_before_the_receiving_root_does_not_prove_remote_placement(refresh):
+    def events(rows):
+        rows[:0] = [remote_event(mixed=True), forms.queue('enqueue', 9, content='Synthetic late input')]
+
+    (actual, reason), _ = refresh('closed', edit=events)
+    assert actual is None and 'chronology before the request turn' in reason
+
+
+def test_a_hand_fresh_start_does_not_take_the_requested_act_exception(refresh):
+    (actual, reason), _ = refresh('closed', edit=lambda rows: rows.insert(3, remote_event()),
+                                  acting=SimpleNamespace(request=None))
+    assert actual is None and 'physical row' in reason
+
+
+def test_another_seats_confirmed_refresh_posts_the_warning_to_the_desk(refresh):
+    answer, use, staged, _, _, notices = refresh('closed', act_as='desk',
+                                                edit=lambda rows: rows.append(remote_event(mixed=True)))
+    assert answer.startswith('quill started fresh') and staged
+    assert use['remote_input'] == ['after']
+    assert len(notices) == 3
+    assert all(line.count('A Remote Control event came after the handoff') == 1 for line in notices)
+    assert all('before the request was received' not in line for line in notices)
+    assert any('received its handoff' in line for line in notices)

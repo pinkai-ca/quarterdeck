@@ -18,7 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import door, idle, inbox_watch, move_hold, person_quiet, quota, recovery, request_queue, service, watch
+from quarterdeck import door, idle, inbox_watch, move_hold, person_quiet, quota, recovery, request_queue, seat, service
+from quarterdeck import tended_sync, watch
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.types import ActiveTool, State, Tokens, Turn
 from quarterdeck.service import Service
@@ -293,6 +294,36 @@ def test_the_record_itself_must_show_everything_else_at_rest(case, changes):
     assert idle.check(built.state).dimension == 'tools-unknown', 'the tool state is asked before the completion'
     assert built.second() == (built.state, UNKNOWN, None)
     assert built.reads == 0, 'the screen is not read where the record does not show the rest'
+
+
+@pytest.mark.parametrize(('own_watch_only', 'closed_at'), [(False, AT), (True, None), (True, AT.replace(tzinfo=None))])
+def test_the_completion_witness_needs_the_explicit_own_watch_reading_and_a_dated_closure(case, own_watch_only, closed_at):
+    built = case(unread(completed_turns=(), active_tools=(WATCH_CALL,)), text(ONE_SHELL), alone=True)
+    assert built.second(own_watch_only=own_watch_only, handoff_closed_at=closed_at) == (built.state, UNKNOWN, None)
+    assert built.reads == 0
+
+
+@pytest.mark.parametrize('changes', [dict(turn_open=True), dict(queued=None), dict(queue_error='synthetic hold')])
+def test_a_handoff_closure_leaves_the_other_record_holds_in_force(case, changes):
+    built = case(unread(completed_turns=(), active_tools=(WATCH_CALL,), **changes), text(ONE_SHELL), alone=True)
+    assert built.second(own_watch_only=True, handoff_closed_at=AT) == (built.state, UNKNOWN, None)
+    assert built.reads == 0
+
+
+def test_ordinary_callers_still_need_recorded_completion_before_reading_the_watch(case, monkeypatch):
+    built = case(unread(completed_turns=(), active_tools=(WATCH_CALL,)), text(ONE_SHELL), alone=True, human=True)
+    current = built.seat
+    assert idle.reading(current).hold == UNKNOWN  # also the door's live idle proof
+    assert idle.move_reading(current).hold == UNKNOWN
+    assert idle.reading(current, explicit=True, relaunch=True).hold == UNKNOWN
+    assert person_quiet.idle_hold(current, built.state) == UNKNOWN.reason
+    assert watch.tool_reading(current, built.state, ClaudeHarness().screen(text(ONE_SHELL))) == (UNKNOWN.reason, None)
+    monkeypatch.setattr(seat, 'Seat', lambda *_: current)
+    monkeypatch.setattr(tended_sync, 'seat_live', lambda _: ('live', None))
+    nobody_waiting = SimpleNamespace(latest=lambda _: {})
+    assert tended_sync._seat_quiet(None, SimpleNamespace(name=current.name), None, nobody_waiting) == (
+        'uncertain', f'{current.name}: {UNKNOWN.reason}')
+    assert built.reads == 0
 
 
 @pytest.mark.parametrize(('changes', 'dimension'), [

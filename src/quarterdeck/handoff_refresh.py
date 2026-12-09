@@ -49,6 +49,10 @@ STATES = ('none open', 'finished')
 OFFICE = ('Public release', "Message sent in the operator's name", "Change on one of the operator's accounts",
           'File handed to a door')
 LOSS_LINE = 'Input waiting in its window, a draft in its box and its unfinished background work may be lost.'
+REMOTE_BEFORE = ' The record shows untimed Remote Control activity before the request was received.'
+REMOTE_AFTER = ' A Remote Control event came after the handoff.'
+REMOTE_LOSS = ' Any input from that activity that never arrived will not carry over.'
+INPUT_UNPROVED = 'its person-input evidence cannot be read'
 NO_RETRY = 'Nothing is tried again by itself.'
 STALE_NEXT = 'The ship asks it for a new handoff at its next natural break.'
 STALE_UNREAD = 'Whether the ship asks it for a new handoff again cannot be read.'
@@ -206,7 +210,8 @@ def status(ship, seat_of) -> list[str]:
                 continue
             words = given(data['why'], data.get('count'))
             # The ship's own start shows the before line, the desk's agreed words, as its one line while under way.
-            before = data['notices'][0] if (data.get('count') is not None and isinstance(notices, list) and notices
+            before = data['notices'][0] if ((data.get('count') is not None or data.get('remote_input'))
+                                            and isinstance(notices, list) and notices
                                             and isinstance(notices[0], str)) else None
             starting = before or f"{name} starting fresh on handoff {data['handoff']} ({words}); may lose {LOSSES}"
             if data['phase'] == 'starting' and intent == 'under way':
@@ -308,6 +313,7 @@ def _identity(record):
 
 
 UNPROVED_END = 'its end is not proved by its record'
+TAIL_UNPROVED = 'its handoff is stale or unproved: a later record row is not proved to be post-turn bookkeeping'
 STALE_HANDOFF = ('its handoff is stale: its handoff and report are not both in its last turn, after that '
                  "turn's input, with no turn or input after them")
 
@@ -350,11 +356,11 @@ def _later_input(seat, launched, record, handoff_at, store, attempts) -> str | N
     try:
         times = seat.harness.person_inputs(record, transports)
         if times is None or any(at.utcoffset() is None for at in times):
-            return 'its person-input evidence cannot be read'
+            return INPUT_UNPROVED
         if any(at > handoff_at for at in times):
             return 'its handoff is stale: the record shows the person typed after it'
     except (OSError, ValueError, TypeError, AttributeError, ShipError):
-        return 'its person-input evidence cannot be read'
+        return INPUT_UNPROVED
 
     if not confirmed:
         return None
@@ -456,7 +462,7 @@ def _handoff_origin(runtime, seat, launch, store, order, handoff):
     return None
 
 
-def _refresh_watch_rest(seat, launch, state, screen, background, task):
+def _refresh_watch_rest(seat, launch, state, screen, background, task, *, handoff_closed_at):
     """Use the same armed watch as ordinary idle, bound to one native acknowledgement."""
     from . import idle, inbox_watch
 
@@ -471,10 +477,10 @@ def _refresh_watch_rest(seat, launch, state, screen, background, task):
         return 'its post-report inbox watch is not proved to be the only armed tool'
     rest = idle.execution(seat, state)
     if state.pending_tools is None and len(state.active_tools) == 1 and state.open_tool is None:
-        # The native turn has already excluded new input and queue activity. Only waiting input is waived.
+        # The native turn has already excluded new input and queue activity and proved its own closure.
         waiting_lifted = replace(state, queued=(), queue_error=None)
         rest, hold, _ = idle.second(seat, waiting_lifted, idle.Hold('tools-unknown', idle.REASONS['tools-unknown']),
-                                    screen=screen, own_watch_only=True)
+                                    screen=screen, own_watch_only=True, handoff_closed_at=handoff_closed_at)
         if hold is not None:
             return 'its post-report inbox watch has unproved tool state: ' + hold.reason
     if rest.pending_tools != () or rest.active_tools or rest.open_tool is not None:
@@ -486,10 +492,19 @@ def _refresh_watch_rest(seat, launch, state, screen, background, task):
     return None
 
 
-def check(service, seat, order_id, store, *, own=None, acting=None):
+def _fallback_refusal(ordinary: str | None, fallback: str) -> str:
+    if ordinary is None:
+        return fallback
+    if ordinary == fallback:
+        return f'{ordinary}. The native fallback gave the same reason'
+    return f'{ordinary}. The native fallback refused because {fallback}'
+
+
+def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None):
     """(handoff, why) for this request: why is None only when every check passes. ``own`` is this act's own saved
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
-    whose own relaunch intent and request (lifecycle_hold) do not count against it."""
+    whose own relaunch intent and request (lifecycle_hold) do not count against it. The act's evidence list
+    receives the exact Remote Control rows if this check used that permission."""
     from . import pending, refusal, resting_failover
     from .post import Attempts
     from .door import Door
@@ -548,20 +563,18 @@ def check(service, seat, order_id, store, *, own=None, acting=None):
     close = closed_for_refresh(state, launched.version) if closed_for_refresh is not None else NotImplemented
     prove_turn = getattr(seat.harness, 'refresh_handoff_turn', None)
     measured_human = seat.session.human and close is not NotImplemented and prove_turn is not None
-    native = False
+    ordinary_refusal = None
     if close is not NotImplemented:
         if measured_human and state.failure is not None:
             return None, f'its last turn ended with a {state.failure.kind}'
         if close is None:
-            if not measured_human:
-                return None, f'its last turn is not proved complete: {UNPROVED_END}'
-            native = True
+            ordinary_refusal = f'its last turn is not proved complete: {UNPROVED_END}'
         elif not (order.at <= close.turn.started <= close.input_at <= handoff.at <= report.at <= close.turn.ended):
             return None, STALE_HANDOFF
         elif not close.tail_clear:
-            if not measured_human:
-                return None, 'its handoff is stale or unproved: a later record row is not proved to be post-turn bookkeeping'
-            native = True
+            ordinary_refusal = TAIL_UNPROVED
+        if ordinary_refusal is not None and not measured_human:
+            return None, ordinary_refusal
     else:
         if not state.completed_turns:
             return None, 'its turn is open or its record cannot be read'
@@ -600,7 +613,15 @@ def check(service, seat, order_id, store, *, own=None, acting=None):
         return None, why
     if close is not NotImplemented:
         try:
-            if native:
+            ordinary_input_unknown = False
+            if ordinary_refusal is None:
+                why = _later_input(seat, launched, record, handoff.at, store, current)
+                ordinary_input_unknown = acting is None and measured_human and why == INPUT_UNPROVED
+                if why is not None and not ordinary_input_unknown:
+                    return None, why
+                ordinary_refusal = why
+            remote_events = ((), ())
+            if ordinary_refusal is not None:
                 from . import input_receipt
 
                 if any(one.result in ('watch', 'delivered', 'queued', 'launch') and one.when > handoff.at
@@ -608,29 +629,34 @@ def check(service, seat, order_id, store, *, own=None, acting=None):
                     return None, 'its handoff is stale: the ship delivered or queued input after the handoff'
                 delivery = _request_delivery(seat, launched, store, order, handoff.at, inventory)
                 if why := _handoff_origin(service.runtime, seat, launched, store, order, handoff):
-                    return None, why
+                    return None, _fallback_refusal(ordinary_refusal, why)
                 if not any(delivery):
-                    return None, 'the request is not proved taken on this launch before the handoff'
+                    return None, _fallback_refusal(ordinary_refusal,
+                                                   'the request is not proved taken on this launch before the handoff')
                 forms = post.delivered_forms(order)
 
                 def matches_request(text):
                     return input_receipt.same_input(text, forms)
 
-                def watch_rest(background, task):
-                    return _refresh_watch_rest(seat, launched, state, screen, background, task)
+                def watch_rest(background, task, proved_state, closed_at):
+                    return _refresh_watch_rest(seat, launched, proved_state, screen, background, task,
+                                               handoff_closed_at=closed_at if acting is None else None)
 
-                why = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
-                                 delivery=delivery, state=state, watch_rest=watch_rest)
-            else:
-                why = _later_input(seat, launched, record, handoff.at, store, current)
-            if why is not None:
-                return None, why
-            if native and (why := _handoff_origin(service.runtime, seat, launched, store, order, handoff)):
-                return None, why
+                why, remote_events = prove_turn(record, launched, order, handoff, report, matches_request=matches_request,
+                                                delivery=delivery, state=state, watch_rest=watch_rest,
+                                                ordinary_input_unknown=ordinary_input_unknown, allow_remote=acting is None)
+                if why is not None:
+                    return None, _fallback_refusal(ordinary_refusal, why)
+                if ordinary_input_unknown and not any(remote_events):
+                    return None, INPUT_UNPROVED
+                if why := _handoff_origin(service.runtime, seat, launched, store, order, handoff):
+                    return None, _fallback_refusal(ordinary_refusal, why)
             if seat.launched() != launched or seat.record() != record or _identity(record) != before:
                 return None, 'its launch or record changed while its later input was read'
+            if any(remote_events) and evidence is not None:
+                evidence.append((launched, record, before, handoff.id, remote_events))
         except (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError, ShipError):
-            return None, 'its input binding or ship delivery evidence cannot be read'
+            return None, _fallback_refusal(ordinary_refusal, 'its input binding or ship delivery evidence cannot be read')
     return handoff, None
 
 
@@ -668,21 +694,31 @@ def _late(start, sent) -> str:
     return f' This notice is late: sent at {shown(sent)}.'
 
 
-def before_line(name, handoff_id, *, at, order_id=None, count=None) -> str:
+def remote_input_line(positions) -> str:
+    """The fixed warning for the observed positions, without record details."""
+    if not isinstance(positions, (list, tuple)):
+        return ''
+    before = REMOTE_BEFORE if 'before' in positions else ''
+    after = REMOTE_AFTER if 'after' in positions else ''
+    return before + after + (REMOTE_LOSS if before or after else '')
+
+
+def before_line(name, handoff_id, *, at, order_id=None, count=None, remote_input=()) -> str:
     """The one notice before any refresh, whoever asked: only the asker differs (the ship after N compactions, or a
     request). AT is the start it reports, the use record's own time."""
     asker = f'after {compactions(count)}' if count is not None else f'on request {order_id}'
     return (f'{name} starts fresh now, {_at(at)}, {asker}, on its handoff {handoff_id}. {LOSS_LINE} '
-            'The old conversation stays in its record.')
+            'The old conversation stays in its record.' + remote_input_line(remote_input))
 
 
-def started_unconfirmed(name, at, sent=None) -> str:
+def started_unconfirmed(name, at, sent=None, *, remote_input=()) -> str:
     return (f'{name} started fresh ({_began(at)}); its handoff is not yet confirmed in its new conversation.'
-            + _late(at, sent))
+            + remote_input_line(remote_input) + _late(at, sent))
 
 
-def started_received(name, at, sent=None) -> str:
-    return f'{name} started fresh ({_began(at)}) and received its handoff.' + _late(at, sent)
+def started_received(name, at, sent=None, *, remote_input=()) -> str:
+    return (f'{name} started fresh ({_began(at)}) and received its handoff.'
+            + remote_input_line(remote_input) + _late(at, sent))
 
 
 def stayed_line(name, why, *, automatic=False, final=False) -> str:
@@ -846,8 +882,9 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
     own = name == desk  # the desk's own start: no post to its old conversation, whose watch would print it
     from . import compaction, relaunch_intent
     from .seat import TransitionBusy, process_alive
+    evidence = []
     try:
-        handoff, why = check(service, seat, order_id, store)
+        handoff, why = check(service, seat, order_id, store, evidence=evidence)
     except Exception as error:
         handoff, why = None, f'a check could not be made ({error})'
     if why is not None:
@@ -855,9 +892,16 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
     try:
         launch = compaction.key_for(seat.launched())
         start = post.now()  # the start every notice of this refresh reports
+        remote_input = []
+        if evidence:
+            earlier, later = evidence[0][-1]
+            remote_input = [position for position, rows in (('before', earlier), ('after', later)) if rows]
         use = dict(version=1, seat=name, order=order_id, handoff=handoff.id, phase='starting',
                    at=start.isoformat(), launch=launch, why=reason, count=count,
-                   notices=[before_line(name, handoff.id, at=start, order_id=order_id, count=count)])
+                   notices=[before_line(name, handoff.id, at=start, order_id=order_id, count=count,
+                                        remote_input=remote_input)])
+        if remote_input:
+            use['remote_input'] = remote_input
         _save(service.runtime, use)  # one use, saved before the notice and the stop
     except Exception as error:
         return (f'refused: {name}: not started fresh on request {order_id}: the record of this fresh start could not '
@@ -903,15 +947,18 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
         unsaved = settled('the notice could not be posted')
         return (f'refused: {name}: the notice before its fresh start could not be posted ({error}); nothing was ended; '
                 f'{used_up}' + (f'. {unsaved}' if unsaved else ''))
+    rechecked = []
     try:
-        _, why = check(service, seat, order_id, store, own=order_id)  # again, as late as it can be
+        _, why = check(service, seat, order_id, store, own=order_id, evidence=rechecked)
     except Exception as error:
         why = f'a check could not be made ({error})'
     if why is not None:
         return not_started(why)
+    if rechecked != evidence:
+        return not_started('its Remote Control evidence changed while its fresh start was being prepared')
     seat.bound_handoff = handoff.id
     if own:  # the fresh desk finds both lines in its opening; the second is true wherever that opening is read
-        seat.staged_notices = (use['notices'][0], started_unconfirmed(name, start))
+        seat.staged_notices = (use['notices'][0], started_unconfirmed(name, start, remote_input=remote_input))
     try:
         if held := _disarm_unless_held(seat):  # every check has passed: a prepared compaction no longer starts it
             return not_started(f'it is held: {held}')
@@ -946,7 +993,7 @@ def _claimed(service, seat, store, desk, name, order_id, reason, *, count=None) 
         seat.bound_handoff = None
         seat.staged_notices = ()
     first = (proof or '').splitlines()[0] if (proof or '').strip() else 'the start gave no proof line'
-    after = started_unconfirmed(name, start, post.now())
+    after = started_unconfirmed(name, start, post.now(), remote_input=remote_input)
     use['notices'] = [*use['notices'], after]
     try:
         _save(service.runtime, {**use, 'phase': 'done'})

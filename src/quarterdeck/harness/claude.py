@@ -1372,7 +1372,7 @@ def _row_text(content) -> str | None:
     return None
 
 
-def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
+def person_inputs(record: Path, excluded: tuple[str, ...], *, snapshot=None) -> list[datetime]:
     """When the person typed, from the record alone, oldest first.
 
     Every input row counts as the person's but the program's declared notices, a compaction summary
@@ -1394,7 +1394,8 @@ def person_inputs(record: Path, excluded: tuple[str, ...]) -> list[datetime]:
             self.problems.append(reason)
 
     evidence = Evidence()
-    snapshot = claude_record.parse(record)
+    if snapshot is None:
+        snapshot = claude_record.parse(record)
     rows = input_rows(record, _Reader.kinds, _Reader.label, evidence, parse=lambda _: snapshot)
     if evidence.problems:
         raise ValueError('record has unreadable rows')
@@ -2016,16 +2017,47 @@ def _refresh_deferred_tools(row):
             and bool(entries or optional))
 
 
-def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_queue, attachments):
+def _refresh_remote_event(row, session, *, before_request=False):
+    """A measured undated event, or a restatement before the proved receiving root."""
+    return row.get('sessionId') == session and (
+        _remote_input_event(row, session) is not None or mixed_remote_input(row)
+        or before_request and row.get('snapshot') is True and _compaction_remote_input(row))
+
+
+def _refresh_before_request(snapshot, session, index):
+    """Bind the earlier untimed activity by physical order at the proved receiving root."""
+    root_line, root = snapshot.rows[index]
+    root_at = _refresh_root_at(root, session)
+    events, latest = set(), None
+    for line, row in snapshot.rows[:index]:
+        at = dated_row(when(row.get('timestamp')), row)
+        if at is not None and (latest is None or at > latest):
+            latest = at
+        records = row.get('records')
+        if (row.get('type') == 'data-flow-records' and isinstance(records, list)
+                and any(isinstance(item, dict) and item.get('tool_name') == 'RemoteControlInput' for item in records)):
+            if not _refresh_remote_event(row, session, before_request=True):
+                return None, 'unclassified Remote Control row before the request turn'
+            events.add(line)
+    if events and latest is not None and latest > root_at:
+        return None, 'record chronology before the request turn is unproved'
+    if events:
+        first = min(events)
+        if any(first <= line < root_line for line, _, _ in snapshot.skipped):
+            return None, 'unreadable physical row before the request turn'
+    return events, None
+
+
+def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_queue, attachments, *, allow_remote):
     """Prove one contiguous native response and its own dated closure, including parallel result links."""
     line, root = snapshot.rows[index]
     prompt, parent = root.get('promptId', root['uuid']), root['uuid']
     latest = _refresh_root_at(root, session)
     seen, calls, pending = {parent: latest}, set(), {}
-    results, deltas = set(), []
+    results, deltas, remote_events = set(), [], set()
     reply = None
     deferred_floor = None
-    ended = False
+    closed_at = None
     for number, row in snapshot.rows[index + 1:]:
         line += 1
         if number != line:
@@ -2046,7 +2078,12 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
                     return None, 'unjoined physical file-history row in the handoff turn'
                 deltas.append(row)
             continue
-        if _refresh_metadata(row, session, parent, prompt, latest, ended):
+        if allow_remote and _refresh_remote_event(row, session):
+            if (deferred_floor or latest) <= handoff_at:
+                return None, MIXED_REMOTE_INPUT
+            remote_events.add(number)
+            continue
+        if _refresh_metadata(row, session, parent, prompt, latest, closed_at is not None):
             continue
         at = _refresh_root_at(row, session)
         deferred = _refresh_deferred_tools(row)
@@ -2054,7 +2091,7 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
         if kind == 'user':
             blocks = _refresh_blocks(row, 'user')
             if not blocks or any(block.get('type') != 'tool_result' for block in blocks):
-                if (at is not None and latest <= at < handoff_at and not ended and reply is not None
+                if (at is not None and latest <= at < handoff_at and closed_at is None and reply is not None
                         and uuid not in seen and row.get('parentUuid') == parent and _meta_user_text(row)
                         and 'scheduledTaskId' not in row and 'scheduledFireId' not in row):
                     seen[uuid] = at
@@ -2063,7 +2100,7 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
                 return None, 'non-tool-result user row in the handoff turn or its tail'
             source = row.get('sourceToolAssistantUUID')
             ids = [block.get('tool_use_id') for block in blocks]
-            if (ended or reply is not None or at is None or at < latest or uuid in seen
+            if (closed_at is not None or reply is not None or at is None or at < latest or uuid in seen
                     or row.get('isMeta', False) is not False or not native_task_id(source)
                     or row.get('parentUuid') != source or row.get('promptId') != prompt
                     or any(not native_task_id(call) for call in ids) or len(set(ids)) != len(ids)
@@ -2073,7 +2110,7 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
                 del pending[identity]
                 results.add(identity)
         else:
-            if ended:
+            if closed_at is not None:
                 return None, 'later turn or unclassified row after the handoff turn'
             absorbed_attachment = kind == 'attachment' and at is not None and at < handoff_at and uuid in attachments
             floor = deferred_floor if kind == 'assistant' and deferred_floor is not None else latest
@@ -2107,7 +2144,7 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
                     return None, 'another turn or unfinished tool call in the handoff turn'
             elif (kind == 'system' and row.get('subtype') == 'turn_duration' and reply is not None and not pending
                   and type(row.get('durationMs')) is int and row['durationMs'] > 0 and latest >= report_at):
-                ended = True
+                closed_at = at
             elif deferred:
                 deferred_floor = max(latest, at - DEFERRED_TOOLS_SKEW)
             elif kind == 'attachment' and (absorbed_attachment or _refresh_context(
@@ -2123,13 +2160,13 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
             deferred_floor = None
     if not snapshot.ends_newline or line != snapshot.line_count:
         return None, 'unreadable physical row in the handoff turn'
-    if not ended:
+    if closed_at is None:
         return None, 'native reply or turn closure is unproved after the handoff'
     for row in deltas:
         joined = seen.get(row['messageId'])
         if joined is None or joined >= handoff_at:
             return None, 'unjoined physical file-history row in the handoff turn'
-    return results, None
+    return (results, remote_events, closed_at), None
 
 
 @dataclass(frozen=True)
@@ -3824,48 +3861,76 @@ class ClaudeHarness(Harness):
         return getattr(state, '_refresh_close', None)
 
     @staticmethod
-    def refresh_tools_at_rest(record, launch) -> bool:
-        """Reread execution evidence with only the measured history note classified as inert."""
+    def refresh_tools_at_rest(record, launch, *, snapshot=None) -> bool:
+        """Reread execution evidence, including the measured history note."""
         if launch.version != LINKED_VERSION:
             return False
         with json_record._read_lock:
-            snapshot = claude_record.parse(record)
+            projected = snapshot is not None
+            if not projected:
+                snapshot = claude_record.parse(record)
             reader = _Reader.for_snapshot(record, snapshot)
-            if not reader.refresh_history_note or not snapshot.ends_newline:
+            if not snapshot.ends_newline or not (projected or reader.refresh_history_note):
                 return False
             state = reader.state(read_history_note=True)
             return state.turn_open is False and state.pending_tools == () and not state.active_tools
 
     @staticmethod
-    def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest):
+    def refresh_handoff_turn(record, launch, order, handoff, report, *, matches_request, delivery, state, watch_rest,
+                             ordinary_input_unknown=False, allow_remote=False):
         """A human-owned seat's handoff and report must fall in its own linked native turn."""
         since = datetime.fromisoformat(launch.at)
         if launch.version != LINKED_VERSION or not since <= order.at <= handoff.at < report.at:
-            return 'its request and posts are not proved in order on the current launch'
+            return 'its request and posts are not proved in order on the current launch', ()
         with json_record._read_lock:
             snapshot = claude_record.parse(record)
             reader = _Reader.for_snapshot(record, snapshot)
             root = _refresh_request_root(snapshot, record, since, handoff.at, matches_request, delivery, reader)
             if root is None:
-                return 'the request is not proved taken on this launch before the handoff'
+                return 'the request is not proved taken on this launch before the handoff', ()
             index, absorbed = root
+            session = Path(record).stem
             prior_queue, attachments = _refresh_prior_queue(snapshot, reader.task_queue.ledger, absorbed)
-            results, why = _refresh_native_turn(snapshot, Path(record).stem, index, handoff.at, report.at,
-                                                prior_queue, attachments)
+            proof, why = _refresh_native_turn(snapshot, session, index, handoff.at, report.at, prior_queue, attachments,
+                                             allow_remote=allow_remote)
             if why is not None:
-                return why
+                return why, ()
+            results, after_handoff, closed_at = proof
+            before_request, why = _refresh_before_request(snapshot, session, index) if allow_remote else (set(), None)
+            if why is not None:
+                return why, ()
+            remote_events = before_request | after_handoff
+            positions = tuple(sorted(before_request)), tuple(sorted(after_handoff))
+            projected = None
+            if remote_events:
+                # Only this proof may omit these exact rows. Retain their physical positions in the
+                # disposable snapshot so other native witnesses still see the same sequence.
+                rows = [(line, dict(type='data-flow-records', v=1, sessionId=session, records=[]))
+                        if line in remote_events else (line, row) for line, row in snapshot.rows]
+                projected = replace(snapshot, rows=rows, readers={}, inputs={})
+                if ordinary_input_unknown:
+                    try:
+                        later = person_inputs(record, (), snapshot=projected)
+                    except ValueError:
+                        return 'its person-input evidence cannot be read', ()
+                    if any(at > handoff.at for at in later):
+                        return 'its handoff is stale: the record shows the person typed after it', ()
+                if getattr(state, 'input_hold', None) == MIXED_REMOTE_INPUT:
+                    state = replace(state, input_hold=None)
             if state.active_tools:
                 candidates = [task for task in reader.background.tasks.values()
                               if task.call in results and task.version == LINKED_VERSION
                               and task.called_at >= report.at and task.watch is not None
                               and task.watch.exact_acknowledgement]
                 if len(candidates) == 1:
-                    return watch_rest(reader.background, candidates[0])
+                    why = watch_rest(reader.background, candidates[0], state, closed_at)
+                    return why, ((), ()) if why is not None else positions
             if (state.open_tool is not None or state.active_tools or state.pending_tools != ()
-                    and not ClaudeHarness.refresh_tools_at_rest(record, launch)):
+                    and not ClaudeHarness.refresh_tools_at_rest(record, launch, snapshot=projected)):
                 reason = 'its tools are open or cannot all be read'
-                return f'{reason}: {state.queue_error}' if state.queue_error else reason
-            return getattr(state, 'input_hold', None) or getattr(state, 'error_hold', None)
+                return (f'{reason}: {state.queue_error}' if state.queue_error else reason), ()
+            why = getattr(state, 'input_hold', None) or getattr(state, 'error_hold', None)
+            return why, ((), ()) if why is not None else positions
 
     def human_wake_box_margin(self, pane_width: int) -> int:
         # 2.1.317: fixture non-text width 4, plus the conservative allowance 4.
