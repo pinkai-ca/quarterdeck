@@ -43,7 +43,7 @@ def full_reader(*_args):
 
 @pytest.mark.parametrize('fault', [None, 'wrong-parent', 'wrong-text', 'wrong-identity', 'other-version',
                                   'missing-ack', 'wrong-summary', 'duplicate', 'still-queued', 'person-ahead',
-                                  'unrecorded-ahead'])
+                                  'unrecorded-ahead', 'draft-returns-another-item'])
 def test_no_matches_background_completion_needs_an_owned_dequeue(tmp_path, monkeypatch, fault):
     start, rows = no_matches_rows()
     enqueue, dequeue, carrier_row = rows[:3]
@@ -69,6 +69,10 @@ def test_no_matches_background_completion_needs_an_owned_dequeue(tmp_path, monke
         rows.insert(0, queue(6, 'enqueue', content='Generated input still waiting.'))
     elif fault == 'unrecorded-ahead':
         rows.insert(0, queue(6, 'enqueue'))
+    elif fault == 'draft-returns-another-item':
+        rows[:0] = [queue(6, 'enqueue', content='Generated editable input.'),
+                    queue(6.1, 'enqueue'),
+                    queue(6.2, 'popAll', content='Generated editable input.')]
     record = seat_record(tmp_path, start)
     launch(record, -1)
     with record.open('a') as stream:
@@ -186,10 +190,34 @@ def test_each_unproved_form_agrees_in_both_readers_and_has_no_members(tmp_path, 
     assert member_rows(record) == ()
 
 
+@pytest.mark.parametrize('transcript_only', [False, True])
+def test_delayed_carrier_must_open_a_consuming_turn(tmp_path, monkeypatch, transcript_only):
+    start, rows = delayed()
+    if transcript_only:
+        rows[-3]['queueTranscriptOnly'] = True
+    record = seat_record(tmp_path, start)
+    launch(record, -1)
+    reading(record)
+    for entry in rows:
+        write(record, [entry], 'a')
+        cached = reading(record)
+
+    assert bool(cached[0]) is transcript_only
+    if transcript_only:
+        assert any('intervening-turn' in reason for reason in cached[4])
+        assert cached[-1]['queue_holds'] == list(cached[4])
+    assert member_rows(record) == ()
+    json_record.release(record)
+    assert reading(record) == cached
+    json_record.release(record)
+    monkeypatch.setattr(claude_record, '_scan_layout', full_reader)
+    assert reading(record) == cached
+
+
 def test_head_dequeue_member_model_through_seven_operations():
     """The exact carrier can only take the unique notice the most recent native dequeue removed."""
     text = notice()
-    operations = ('notice', 'person', 'unrecorded', 'dequeue', 'remove', 'clear', 'carrier')
+    operations = ('notice', 'person', 'unrecorded', 'dequeue', 'remove', 'draft-return', 'carrier')
     generated = []
     for step in range(7):
         at = AT + timedelta(seconds=step)
@@ -199,7 +227,7 @@ def test_head_dequeue_member_model_through_seven_operations():
             'unrecorded': (queue(step, 'enqueue'), at),
             'dequeue': (queue(step, 'dequeue'), at),
             'remove': (queue(step, 'remove', content=text), at),
-            'clear': (queue(step, 'popAll'), at),
+            'draft-return': (queue(step, 'popAll', content='Generated input'), at),
             'carrier': (dict(carrier(step, text, 'synthetic-parent'), uuid=f'synthetic-carrier-{step}'), at),
         })
     # Only a carrier can yield members. Every prefix ending in one is tested, including prefixes of longer traces.
@@ -207,6 +235,7 @@ def test_head_dequeue_member_model_through_seven_operations():
         for prefix in product(operations, repeat=length):
             ledger = background.QueueLedger(SESSION)
             waiting = []
+            ambiguous = set()
             enqueues = echoes = 0
             last_dequeue = removed_notice = None
             original = None
@@ -214,19 +243,25 @@ def test_head_dequeue_member_model_through_seven_operations():
                 entry, at = generated[step - 1][operation]
                 ledger.observe(entry, at)
                 if operation in ('notice', 'person', 'unrecorded'):
-                    waiting.append(operation)
+                    waiting.append((step, operation))
                     if operation == 'notice':
                         enqueues += 1
                         original = ledger.current
                 elif operation == 'dequeue':
                     last_dequeue = step
-                    if waiting and waiting.pop(0) == 'notice':
-                        removed_notice = step
-                        echoes = 0
-                elif operation == 'remove' and 'notice' in waiting:
-                    waiting.remove('notice')
-                elif operation == 'clear':
-                    waiting.clear()
+                    if len(waiting) > 1:
+                        ambiguous.update(item for item, _ in waiting)
+                    if waiting:
+                        item, kind = waiting.pop(0)
+                        if kind == 'notice' and item not in ambiguous:
+                            removed_notice = step
+                            echoes = 0
+                elif operation == 'remove':
+                    first_notice = next((item for item in waiting if item[1] == 'notice'), None)
+                    if first_notice is not None:
+                        waiting.remove(first_notice)
+                elif operation == 'draft-return':
+                    ambiguous.update(item for item, _ in waiting)
                 elif operation == 'carrier' and removed_notice is not None:
                     echoes += 1
             expected = (enqueues == 1 and last_dequeue is not None

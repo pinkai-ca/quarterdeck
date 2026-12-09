@@ -548,8 +548,8 @@ class QueueSlot:
 
 
 class QueueLedger:
-    """Every native enqueue of the record in its own FIFO, from all queue operations, before any reader takes them.
-    Positions stay exact only while every operation is this session's own measured one; anything else leaves the
+    """Every native enqueue of the record in record order, before any reader takes them.
+    Positions stay exact only while every operation identifies its item; an ambiguous operation leaves the
     items then queued uncertain, never guessed. Only complete rows are observed."""
 
     QUEUE_KEYS = frozenset({'type', 'operation', 'timestamp', 'sessionId'})
@@ -615,11 +615,15 @@ class QueueLedger:
         slots = self.by_text.get(text, ()) if isinstance(text, str) else ()
         return slots[0] if len(slots) == 1 else None
 
-    def dequeued_carrier(self, slot, uuid, at, dequeue_index):
-        """Join this exact head dequeue to its first recorded carrier, while processing that row."""
+    def dequeued_slot(self, slot, dequeue_index):
+        """Whether this textless dequeue could identify its sole recorded candidate."""
         return (slot is not None and dequeue_index is not None and slot.exact
-                and self.unique(slot.text) is slot
-                and slot.position == 'dequeued' and slot.moved_index == dequeue_index
+                and self.unique(slot.text) is slot and slot.position == 'dequeued'
+                and slot.moved_index == dequeue_index)
+
+    def dequeued_carrier(self, slot, uuid, at, dequeue_index):
+        """Join an identified dequeue to its first recorded carrier, while processing that row."""
+        return (self.dequeued_slot(slot, dequeue_index)
                 and slot.opened == 1 and slot.opened_at == at and slot.chain == {uuid})
 
     def observe(self, row, at):
@@ -698,11 +702,12 @@ class QueueLedger:
                     self.prompts[prompt] += 1
                     self.firsts.setdefault(prompt, turn_place(row))
                 self.open_turn = prompt
-                text = recorded_task_notice_text(row)
-                text = text if text is not None else recorded_task_notice_text(row, task_only=True)
-                for slot in self.by_text.get(text, ()) if text is not None and dated else ():
-                    if slot.position == 'dequeued' and at > slot.moved_at:
-                        self._open(slot, uuid, at)
+                if 'queueTranscriptOnly' not in row and dated:
+                    text = recorded_task_notice_text(row)
+                    text = text if text is not None else recorded_task_notice_text(row, task_only=True)
+                    for slot in self.by_text.get(text, ()) if text is not None else ():
+                        if slot.position == 'dequeued' and at > slot.moved_at:
+                            self._open(slot, uuid, at)
         if kind == 'attachment' and native_task_id(uuid) and dated:
             self._observe_attachment(row, at, uuid, parent)
 
@@ -834,6 +839,9 @@ class QueueLedger:
         elif operation == 'dequeue' and 'content' not in row:
             if not self.queue:
                 return
+            if len(self.queue) > 1:
+                # Priority and filtered dequeues write the same row as a dequeue of the first item.
+                self._uncertain()
             slot = self.queue.pop(0)
             exact = (dated and set(row) == self.QUEUE_KEYS and slot.at is not None and at > slot.at
                      and slot.position == 'queued')
@@ -858,9 +866,8 @@ class QueueLedger:
             else:
                 slot.position = 'disposed'
         else:
+            # A draft return (even popAll) may leave commands queued. Its row does not identify every survivor.
             self._uncertain()
-            if operation == 'popAll':
-                self.queue = []
 
 
 @dataclass(frozen=True)
@@ -1278,6 +1285,11 @@ class TaskNoticeQueue:
                     and entry['message']['content'] == pending.text and 'queueTranscriptOnly' not in entry):
                 if not complete:
                     return True, None
+                if (pending.version == LINKED_VERSION and notice.kind in ('bash', 'failed-bash')
+                        and not self.ledger.dequeued_slot(pending.slot, pending.dequeued_index)):
+                    cause = 'dequeued-bash-owner-unproved' if notice.kind == 'bash' else 'recorded-carrier-unmatched'
+                    self._unknown(cause, pending)
+                    return self.carrier_turn(entry, at)
                 self.pending = None
                 if notice.kind == 'failed-bash' and not self.notice_callback(entry, at, pending):
                     return self.carrier_turn(entry, at)

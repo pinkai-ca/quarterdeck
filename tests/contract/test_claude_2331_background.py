@@ -1065,7 +1065,7 @@ def test_a_recorded_monitor_callback_keeps_the_launch_hold(tmp_path, task_only):
 
 @pytest.mark.parametrize('fault', [None, 'wrong-summary', 'wrong-output', 'no-timeout-ack', 'wrong-dequeue',
                                   'carrier-mismatch', 'wrong-parent', 'wrong-end-parent', 'undated-end',
-                                  'resume', 'independent-input'])
+                                  'resume', 'independent-input', 'competing-dequeue'])
 def test_failed_timeout_bash_is_only_settled_by_its_own_finished_callback(tmp_path, fault):
     start, sequence, _ = timeout_bash_transcript()
     payload = sequence[0]['content'].replace('<status>completed', '<status>failed').replace(
@@ -1093,6 +1093,8 @@ def test_failed_timeout_bash_is_only_settled_by_its_own_finished_callback(tmp_pa
                                                                via='resume')]))
     elif fault == 'independent-input':
         rows.insert(-1, queue(8.5, 'enqueue', content='independent person input'))
+    elif fault == 'competing-dequeue':
+        rows.insert(0, queue(6, 'enqueue', content='independent person input'))
     record = fixture(tmp_path, start)
     for entry in rows[:-1]:
         write(record, [entry], 'a')
@@ -1109,6 +1111,8 @@ def test_failed_timeout_bash_is_only_settled_by_its_own_finished_callback(tmp_pa
     if fault not in (None, 'independent-input'):
         assert state.queue_error and receipts.skipped
         assert task is None or task.terminal is None
+        if fault == 'competing-dequeue':
+            assert state.queued == ('independent person input',)
         return
     assert state.queue_error is None and state.turn_open is False and not receipts.skipped
     assert task.terminal == 'failed' and state.pending_tools == ()
