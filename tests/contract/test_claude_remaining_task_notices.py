@@ -261,7 +261,11 @@ def test_head_dequeue_member_model_through_seven_operations():
                     if first_notice is not None:
                         waiting.remove(first_notice)
                 elif operation == 'draft-return':
-                    ambiguous.update(item for item, _ in waiting)
+                    # The one waiting input, named by its own text, goes back to the draft; any other form names none.
+                    if len(waiting) == 1 and waiting[0][1] == 'person' and waiting[0][0] not in ambiguous:
+                        waiting.pop()
+                    else:
+                        ambiguous.update(item for item, _ in waiting)
                 elif operation == 'carrier' and removed_notice is not None:
                     echoes += 1
             expected = (enqueues == 1 and last_dequeue is not None

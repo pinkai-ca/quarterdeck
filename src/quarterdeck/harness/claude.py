@@ -1163,6 +1163,7 @@ def recorded_inputs(record: Path, snapshot, *, refresh=False) -> list[Input]:
     dequeue = _TextlessDequeue()
     background = BackgroundBash(record)
     task_queue = TaskNoticeQueue(background)
+    task_queue.ledger.launches = claude_watch.record_launch_times(record)
     bash_relaunch = BashRelaunchQueue(background)
     watch_completion = WatchCompletionQueue(background)
     startup = _RemoteControlStartup(record.stem)
@@ -2384,6 +2385,7 @@ class _Reader(JsonLinesReader):
         self.batch = 0  # each call of take_rows: a full read, an append, a follower's feed
         self.background = BackgroundBash(record)
         self.task_queue = TaskNoticeQueue(self.background)
+        self.task_queue.ledger.launches = claude_watch.record_launch_times(record)
         self.task_queue.bind_snapshot(snapshot)
         self.unproved_turns = frozenset()  # Monitor callback turns the latest state reading could not prove
         self.carrier_turns = []  # (slot, turn index) of each ended turn a held carrier opened
@@ -2645,7 +2647,8 @@ class _Reader(JsonLinesReader):
                     self.start_notice_turn(at, task_callback=True, refresh_input=entry)
                 elif notice.kind == 'carrier':
                     opened = self.open is None
-                    self.start_notice_turn(at, task_callback=True, refresh_input=entry)
+                    proved = self.task_queue.carrier_proved  # a turn opened on the old FIFO reading is no evidence
+                    self.start_notice_turn(at, task_callback=True, refresh_input=entry if proved else None)
                     if opened:
                         self.open['carrier_slot'] = self.task_queue.carrier_slot
                 else:

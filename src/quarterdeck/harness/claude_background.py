@@ -407,7 +407,13 @@ def stopped_resume_notice(entry, session):
             or entry.keys() & {'turnPromptId', 'turnOrigin'}
             or not isinstance(message, dict) or message.get('role') != 'user'):
         return None
-    envelope = NOTICE_ENVELOPE.fullmatch(message.get('content')) if isinstance(message.get('content'), str) else None
+    return stopped_resume_text(message.get('content'))
+
+
+def stopped_resume_text(text):
+    """The measured envelope a resumed 2.1.331 process writes for a task the previous process left running:
+    (call, task), or None. The resumed process queues it first, so its enqueue opens that process's own queue."""
+    envelope = NOTICE_ENVELOPE.fullmatch(text) if isinstance(text, str) else None
     if envelope is None:
         return None
     fields, rest = _header(envelope[1]), _header(envelope[2])
@@ -530,7 +536,7 @@ class QueueSlot:
     index: int  # its row's place in the record
     exact: bool  # own session, dated, the measured enqueue keys
     turn: str | None  # the prompt of the root turn open at the enqueue, if any
-    position: str = 'queued'  # queued, dequeued, removed, disposed or uncertain
+    position: str = 'queued'  # queued, dequeued, removed, disposed, uncertain, draft (returned) or abandoned (resume)
     moved_at: datetime | None = None  # its dequeue or removal
     moved_index: int | None = None  # ordinal of the exact textless dequeue
     removal: tuple[str, str] | None = None  # (command, delivery) of an absorbed_mid_turn removal
@@ -544,6 +550,8 @@ class QueueSlot:
     recorded_attachment: str | None = None
     reply_seen: bool = False
     request_reply: tuple[QueueRequest, str, datetime] | None = None
+    legacy: str = 'queued'  # its position in the old reader's FIFO reading (_legacy_operation): turns only, never proof
+    legacy_moved_at: datetime | None = None
 
     @property
     def first(self):
@@ -587,6 +595,8 @@ class QueueLedger:
         self.following = []  # slots whose consuming turn is being followed to its end
         self.current = None  # the slot of the enqueue row just observed
         self.contest = None  # an open QueueContest, until the next prompt row or queue operation
+        self.launches = None  # this record's launches from the ship's own journal (claude_watch.record_launch_times)
+        self.legacy_queue = []  # the old reader's FIFO of the same slots (_legacy_operation)
 
     def proved(self, slot):
         """The linked, dated completion required for turn and ownership readings."""
@@ -655,6 +665,7 @@ class QueueLedger:
             return
         if kind == 'queue-operation':
             self._operation(row, at)
+            self._legacy_operation(row, at)
             return
         if kind == 'api-request':
             self._observe_request(row, at)
@@ -690,9 +701,10 @@ class QueueLedger:
                 continue
             if parent not in slot.chain:
                 continue
+            moved = slot.moved_at if slot.moved_at is not None else slot.legacy_moved_at  # the dequeue it opened on
             if duration:
-                if (dated and type(row.get('durationMs')) is int and row['durationMs'] > 0
-                        and at >= max(slot.opened_at, slot.moved_at)):
+                if (dated and type(row.get('durationMs')) is int and row['durationMs'] > 0 and moved is not None
+                        and at >= max(slot.opened_at, moved)):
                     slot.last = at
                 else:
                     slot.invalid = True  # its own end is not a complete, dated native duration
@@ -702,7 +714,7 @@ class QueueLedger:
                 if (kind == 'assistant' and slot.recorded_attachment is not None and self.open_turn == slot.turn
                         and not slot.reply_seen):
                     slot.reply_seen = True
-                    if request is not None and request.at >= slot.moved_at:
+                    if request is not None and moved is not None and request.at >= moved:
                         slot.request_reply = request, uuid, at
         if kind == 'assistant' and native_task_id(uuid):
             message = row.get('message')
@@ -725,7 +737,8 @@ class QueueLedger:
                     text = recorded_task_notice_text(row)
                     text = text if text is not None else recorded_task_notice_text(row, task_only=True)
                     for slot in self.by_text.get(text, ()) if text is not None else ():
-                        if slot.position == 'dequeued' and at > slot.moved_at:
+                        if (slot.position == 'dequeued' and at > slot.moved_at
+                                or slot.legacy == 'dequeued' and at > slot.legacy_moved_at):
                             self._open(slot, uuid, at)
         if kind == 'attachment' and native_task_id(uuid) and dated:
             self._observe_attachment(row, at, uuid, parent)
@@ -836,6 +849,35 @@ class QueueLedger:
         elif slot in self.following:
             self.following.remove(slot)  # a second carrier: the consumption is ambiguous and never proved
 
+    def _legacy_operation(self, row, at):
+        """The old reader's (7490b2fa) FIFO reading of the same rows: an enqueue without text takes no place, and a
+        textless dequeue takes the head. It decides only whether a carrier's own turn opens (carrier_turn), as the old
+        reader opened it; every proof and hold reads the strict positions alone."""
+        operation, text = row.get('operation'), row.get('content')
+        if row.get('sessionId') != self.session or row.get('isSidechain'):
+            for slot in self.legacy_queue:
+                slot.legacy = 'uncertain'
+            return
+        dated = dated_row(at, row) is not None
+        if operation == 'enqueue' and isinstance(text, str):
+            self.legacy_queue.append(self.current)
+        elif operation == 'dequeue' and 'content' not in row:
+            if not self.legacy_queue:
+                return
+            slot = self.legacy_queue.pop(0)
+            exact = (dated and set(row) == self.QUEUE_KEYS and slot.at is not None and at > slot.at
+                     and slot.legacy == 'queued')
+            slot.legacy, slot.legacy_moved_at = ('dequeued', at) if exact else ('uncertain', None)
+        elif operation in ('dequeue', 'remove') and isinstance(text, str):
+            match = next((index for index, slot in enumerate(self.legacy_queue) if slot.text == text), None)
+            if match is not None:
+                self.legacy_queue.pop(match).legacy = 'disposed'
+        else:
+            for slot in self.legacy_queue:
+                slot.legacy = 'uncertain'
+            if operation == 'popAll':
+                self.legacy_queue = []
+
     def _settle_contest(self, row, at):
         """The first prompt row after a contested dequeue, with nothing between, names what it took only as the
         queued human input with one candidate's exact text: each logged selection writes its own dequeue, so that
@@ -868,6 +910,23 @@ class QueueLedger:
             self._uncertain()
             return
         dated = dated_row(at, row) is not None
+        resumed = stopped_resume_text(text) if operation == 'enqueue' else None
+        launch = (max((moment for moment in self.launches if moment <= at), default=None)
+                  if resumed is not None and dated and self.launches else None)
+        if (launch is not None and set(row) == self.QUEUE_KEYS | {'content'}
+                and any(resumed[0] in calls for calls in self.calls.values())):
+            # A resumed process writes this envelope of a task this record called, and the ship's own launch journal
+            # joins a launch of this record at or before it. That process's queue started empty: an exact item
+            # enqueued before that launch (a killed notice the dying process never dequeued, among others) left with
+            # the ended process, never delivered. Items enqueued at or after the launch, and every item already
+            # unproved, stay where they are.
+            kept = []
+            for slot in self.queue:
+                if slot.position == 'queued' and slot.exact and slot.at is not None and slot.at < launch:
+                    slot.position = 'abandoned'
+                else:
+                    kept.append(slot)
+            self.queue = kept
         if operation == 'enqueue' and isinstance(text, str):
             slot = QueueSlot(text, at if dated else None, self.count,
                              dated and set(row) == self.QUEUE_KEYS | {'content'}, self.open_turn)
@@ -909,6 +968,12 @@ class QueueLedger:
                 slot.position, slot.moved_at, slot.removal = 'removed', at, (command, delivery)
             else:
                 slot.position = 'disposed'
+        elif (operation == 'popAll' and dated and len(self.queue) == 1 and self.queue[0].exact
+              and self.queue[0].position == 'queued' and isinstance(text, str) and text.strip()
+              and self.queue[0].text is not None and self.queue[0].text.strip() == text.strip()):
+            # The one item queued, named by its own text, went back to the draft: the queue is empty, and the item was
+            # not consumed. With more than one queued, no survivor is named, as below.
+            self.queue.pop().position = 'draft'
         else:
             # A draft return (even popAll) may leave commands queued. Its row does not identify every survivor.
             self._uncertain()
@@ -947,6 +1012,7 @@ class TaskNoticeQueue:
         self.owned_dequeues = []
         self._snapshot = None
         self.carrier_slot = None  # the slot of a held carrier that just opened its own consuming turn
+        self.carrier_proved = False  # whether that carrier's dequeue is the strict reading's (refresh evidence)
         self.provisional = []  # every slot whose held carrier opened such a turn, in both walks
         self.provisional_owners = {}  # (cause, notice slot) -> carrier slot: a settlement resting on that turn
         background.carrier_of = self.carrier_of_row
@@ -1158,10 +1224,12 @@ class TaskNoticeQueue:
         slot = self.ledger.unique(content)
         text = recorded_task_notice_text(row)
         text = text if text is not None else recorded_task_notice_text(row, task_only=True)
-        if (slot is None or text is None or text != content or slot.position != 'dequeued' or slot.opened != 1
-                or slot.chain != {row.get('uuid')} or not linked_root(row, self.session)
+        if (slot is None or text is None or text != content or 'dequeued' not in (slot.position, slot.legacy)
+                or slot.opened != 1 or slot.chain != {row.get('uuid')} or not linked_root(row, self.session)
                 or dated_row(at, row) is None):
             return True, None
+        # The turn opens where the old reader opened it; only the strict reading's dequeue is refresh evidence.
+        self.carrier_proved = slot.position == 'dequeued'
         self.carrier_slot = slot
         self.provisional.append(slot)
         return True, TakenTaskNotice(TaskNotice('carrier', '', None, ''), slot.at)
@@ -1357,7 +1425,13 @@ class TaskNoticeQueue:
                         and not self.ledger.dequeued_slot(pending.slot, pending.dequeued_index)):
                     cause = 'dequeued-bash-owner-unproved' if notice.kind == 'bash' else 'recorded-carrier-unmatched'
                     self._unknown(cause, pending)
-                    return self.carrier_turn(entry, at)
+                    taken = self.carrier_turn(entry, at)
+                    if taken[1] is None:
+                        # The old reader opened this matched carrier's turn on the same row (its pending dequeued
+                        # notice, the same text, after the dequeue). It still opens, held, lending nothing.
+                        self.carrier_slot, self.carrier_proved = None, False
+                        taken = True, TakenTaskNotice(TaskNotice('carrier', '', None, ''), pending.at)
+                    return taken
                 self.pending = None
                 if notice.kind == 'failed-bash' and not self.notice_callback(entry, at, pending):
                     return self.carrier_turn(entry, at)

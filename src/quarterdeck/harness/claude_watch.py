@@ -208,6 +208,33 @@ def _timestamp(value):
     return moment
 
 
+def record_launch_times(record):
+    """Every launch the ship's own journal joined to this record (its trusted launch history), oldest first, read twice
+    and identical both times; None where that history is absent, unreadable or names no launch of it."""
+    from .claude_children import launch_folder
+    from .. import trusted_files
+
+    folder = launch_folder(record)
+    if folder is None:
+        return None
+    try:
+        journal = _metadata(folder / trusted_files.LAUNCHES, 1 << 20)
+        times = []
+        for line in journal.splitlines():
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            if entry.get('record') == str(record):
+                if entry.get('harness') != 'claude':
+                    return None
+                times.append(_timestamp(entry['at']))
+        if times and _metadata(folder / trusted_files.LAUNCHES, 1 << 20) == journal:
+            return tuple(sorted(times))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        pass
+    return None
+
+
 def joined_launches(record):
     """Read the exact saved launch and its retained joins to this record, newest last."""
     from .claude_background import CALL_VERSIONS
