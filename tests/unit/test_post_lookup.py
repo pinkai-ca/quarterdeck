@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, post, post_lookup, post_reads, post_threads, ship as shipmod
+from quarterdeck import cli, durable, post, post_lookup, post_reads, post_threads, ship as shipmod, trusted_files
 from .test_post_repeat import operator  # noqa: F401
 
 
@@ -172,14 +172,12 @@ def test_unrelated_runtime_activity_keeps_the_candidate(ordinary_store, fixed_ho
     assert post_lookup._thread_from_wire(json.loads(result)) == post_threads.whole(store, first.short, 'operator')
 
 
-@pytest.mark.parametrize('target', ['declaration', 'post', 'trusted', 'trusted seat'])
+@pytest.mark.parametrize('target', ['declaration', 'post'])
 def test_recent_actual_inputs_still_use_no_candidate(ordinary_store, fixed_holder, target):
     ship, _, root, first = ordinary_store
     holder, now = fixed_holder
-    trusted = ship.runtime / 'trusted'
-    (trusted / 'operator').mkdir(parents=True, exist_ok=True)
-    path = {'declaration': ship.folder / 'ship.toml', 'post': ship.runtime / 'post',
-            'trusted': trusted, 'trusted seat': trusted / 'operator'}[target]
+    trusted_files.make(ship.runtime, 'operator')
+    path = {'declaration': ship.folder / 'ship.toml', 'post': ship.runtime / 'post'}[target]
     assert holder.answer(first.short, 'operator', deadline()) is not None
     recent(path, now)
     assert holder.answer(first.short, 'operator', deadline()) is None
@@ -255,6 +253,122 @@ def test_runtime_identity_absence_and_type(ordinary_store):
         runtime.unlink()
         old.rename(runtime)
         assert post_lookup._ordinary_inputs(store, None, started)[0][1] == before[1]
+
+
+def quiet(seat_folder, at):
+    """Replace the seat's quiet observation as the service does: a temporary file renamed over the old one."""
+    durable.replace_file(seat_folder / trusted_files.PERSON_QUIET, json.dumps({'quiet_since': at}))
+
+
+def test_unrelated_trusted_replacements_keep_the_seat_thread(ordinary_store, fixed_holder, monkeypatch):
+    ship, store, _, first = ordinary_store
+    holder, now = fixed_holder
+    seat = trusted_files.make(ship.runtime, 'operator')
+    trusted = trusted_files.root(ship.runtime)
+    canonical = post_threads.whole(store, first.short, 'operator')
+    assert post_lookup._thread_from_wire(json.loads(holder.answer(first.short, 'operator', deadline()))) == canonical
+    for at in (1, 2):
+        quiet(seat, at)
+        durable.replace_file(trusted / 'unrelated.json', json.dumps({'at': at}))
+    for folder in (trusted, seat):
+        recent(folder, now)
+    result = holder.answer(first.short, 'operator', deadline())
+    assert result is not None and post_lookup._thread_from_wire(json.loads(result)) == canonical
+    original, replaced = holder._message, []
+
+    def replace_during_read(*args):
+        candidate = original(*args)
+        if not replaced:
+            replaced.append(quiet(seat, 3))
+            for folder in (trusted, seat):
+                recent(folder, now)
+        return candidate
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(holder, '_message', replace_during_read)
+        result = holder.answer(first.short, 'operator', deadline())
+    assert replaced and result is not None and post_lookup._thread_from_wire(json.loads(result)) == canonical
+
+
+def test_a_present_or_new_refusal_journal_uses_no_candidate(ordinary_store, fixed_holder, monkeypatch):
+    ship, _, _, first = ordinary_store
+    holder, now = fixed_holder
+    seat = trusted_files.make(ship.runtime, 'operator')
+    journal = seat / trusted_files.REFUSAL
+    original = holder._message
+
+    def write_during_read(*args):
+        candidate = original(*args)
+        if not journal.exists():
+            journal.write_text('{}')
+            os.utime(journal, ns=(now - 3 * post.POST_TIMESTAMP_TICK_NS,) * 2)
+        return candidate
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(holder, '_message', write_during_read)
+        assert holder.answer(first.short, 'operator', deadline()) is None
+    assert journal.exists()
+    for stamp in (now - 3 * post.POST_TIMESTAMP_TICK_NS, now - 1_000_000):
+        os.utime(journal, ns=(stamp, stamp))
+        assert holder.answer(first.short, 'operator', deadline()) is None
+    journal.unlink()
+    assert holder.answer(first.short, 'operator', deadline()) is not None
+
+
+@pytest.mark.parametrize('target', ['trusted root', 'reader folder'])
+@pytest.mark.parametrize('replacement', ['link', 'directory', 'file'])
+def test_a_replaced_or_linked_trusted_ancestor_uses_no_candidate(
+        ordinary_store, fixed_holder, monkeypatch, target, replacement):
+    ship, _, _, first = ordinary_store
+    holder, _ = fixed_holder
+    seat = trusted_files.make(ship.runtime, 'operator')
+    path = {'trusted root': trusted_files.root(ship.runtime), 'reader folder': seat}[target]
+    moved = path.with_name(path.name + '-real')
+
+    def replace_ancestor():
+        path.rename(moved)
+        if replacement == 'link':
+            path.symlink_to(moved.name)
+        elif replacement == 'directory':
+            # The same contents under a new directory: only its identity tells it apart.
+            path.mkdir()
+            for entry in moved.iterdir():
+                entry.rename(path / entry.name)
+        else:
+            path.write_text('not a directory')
+
+    def restore():
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        else:
+            for entry in path.iterdir():
+                entry.rename(moved / entry.name)
+            path.rmdir()
+        moved.rename(path)
+
+    assert holder.answer(first.short, 'operator', deadline()) is not None
+    if replacement != 'directory':
+        replace_ancestor()
+        assert holder.answer(first.short, 'operator', deadline()) is None
+        if replacement == 'file':
+            with pytest.raises(post_lookup.post_index.IndexUnavailable, match=f'the {target} is not a directory'):
+                post_lookup._ordinary_inputs(holder.store, 'operator', post_lookup.time.time_ns())
+        restore()
+        assert holder.answer(first.short, 'operator', deadline()) is not None
+    original, replaced = holder._message, []
+
+    def replace_during_read(*args):
+        candidate = original(*args)
+        if not replaced:
+            replaced.append(replace_ancestor())
+        return candidate
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(holder, '_message', replace_during_read)
+        assert holder.answer(first.short, 'operator', deadline()) is None
+    assert replaced and holder.certified is not None
+    restore()
+    assert holder.answer(first.short, 'operator', deadline()) is not None
 
 
 def test_client_abandons_a_late_attempt_once(ordinary_store, monkeypatch):

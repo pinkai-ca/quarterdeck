@@ -121,20 +121,22 @@ def _ordinary_inputs(store, reader, started):
             raise post_index.IndexUnavailable('invalid reader')
         journal = trusted_files.path(runtime, reader, trusted_files.REFUSAL)
         paths.extend((journal.parent.parent, journal.parent, journal))
+    # These folders only lead to the inputs below them, and the service and the seats write unrelated files in them
+    # all the time: prove the same real directory at both observations, not the age of its timestamps. The inputs
+    # themselves, the refusal journal among them, keep their own age and stability checks.
+    ancestors = {1: 'runtime', 7: 'trusted root', 8: 'reader folder'}
 
     def observe():
         observed = []
-        for path in paths:
+        for index, path in enumerate(paths):
             try:
                 info = path.lstat()
             except FileNotFoundError:
                 observed.append(None)
                 continue
-            if path is runtime and not stat.S_ISLNK(info.st_mode):
-                # The runtime only leads to the inputs below it, and the service writes unrelated files there all
-                # the time: prove the same real directory, not the age of its timestamps.
+            if index in ancestors and not stat.S_ISLNK(info.st_mode):
                 if not stat.S_ISDIR(info.st_mode):
-                    raise post_index.IndexUnavailable('the runtime is not a directory')
+                    raise post_index.IndexUnavailable(f'the {ancestors[index]} is not a directory')
                 observed.append((info.st_dev, info.st_ino, info.st_mode))
                 continue
             stamp = post_index._stamp(info)
