@@ -106,6 +106,39 @@ def test_the_same_workspace_rewrite_reaches_order_inputs_and_both_checks(tmp_pat
     assert case.checker.check(f'Wrote {workspace}/result.txt', workspace, rewrite)['passed']
 
 
+@pytest.mark.parametrize('ending', ['.', '. Continue', ', continue', '; continue', ': continue',
+                                     ')', "'", '"', ''])
+def test_workspace_root_rewrites_beside_sentence_punctuation(tmp_path, ending):
+    workspace = tmp_path / 'workspace'
+    rewrite = evaluation.WorkspaceRewrite(SOURCE, workspace)
+    assert rewrite.text(f'Use {SOURCE}{ending}') == f'Use {workspace}{ending}'
+
+
+def test_workspace_rewrite_preserves_suffixes_and_longer_folder_names(tmp_path):
+    workspace = tmp_path / 'workspace'
+    rewrite = evaluation.WorkspaceRewrite(SOURCE, workspace)
+    suffix = '/sub.folder/result.txt'
+    assert rewrite.bytes(f'({SOURCE}{suffix}).'.encode()) == f'({workspace}{suffix}).'.encode()
+    for name in ('-other', '_other', '2', '.backup', '.backup.cache/entry', './entry', '../entry'):
+        original = f'Use {SOURCE}{name}.'.encode()
+        assert rewrite.bytes(original) == original
+
+
+def test_punctuated_root_rewrites_in_the_body_fixture_and_checker(tmp_path):
+    make_case(tmp_path)
+    original = f'Use {SOURCE}.'
+    case = replace(evaluation.Case.load(tmp_path, CASE), order=original,
+                   inputs={'fixture.txt': original.encode()},
+                   checker=evaluation.Checker(original, {'result.txt': original.encode()}))
+    workspace = tmp_path / 'workspace'
+    rewrite = case.stage(workspace)
+    rendered = f'Use {workspace}.'
+    assert rewrite.text(case.order) == rendered
+    assert (workspace / 'fixture.txt').read_text() == rendered
+    (workspace / 'result.txt').write_text(rendered)
+    assert case.checker.check(rendered, workspace, rewrite)['passed']
+
+
 def test_fixture_bytes_must_match_the_screened_case(tmp_path):
     make_case(tmp_path)
     (tmp_path / CASE / 'inputs/fixture.txt').write_text('Different contents')

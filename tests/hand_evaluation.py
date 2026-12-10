@@ -88,8 +88,9 @@ class WorkspaceRewrite:
         if self.source is None:
             return value
         path = re.escape(self.source.encode('utf-8'))
-        # Match the root as a whole path or followed by a slash, never a sibling whose name starts the same way.
-        pattern = rb'(?<![A-Za-z0-9_./-])' + path + rb'(?![A-Za-z0-9_.-])'
+        # A period before a text boundary can end a sentence. A period inside a sibling name still belongs to it.
+        boundary = rb"""(?:(?![A-Za-z0-9_.-])|(?=\.(?:[\s,;:)\]}"']|\Z)))"""
+        pattern = rb'(?<![A-Za-z0-9_./-])' + path + boundary
         return re.sub(pattern, lambda _: os.fsencode(self.target), value)
 
     def text(self, value: str) -> str:
