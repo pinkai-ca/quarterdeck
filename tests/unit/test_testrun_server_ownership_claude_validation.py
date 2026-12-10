@@ -115,8 +115,8 @@ def listing(path):
 
 # (1) A foreign server in a sibling folder, not recorded by the run.
 
-def test_a_foreign_server_in_a_sibling_folder_is_never_touched_by_stop_or_retire(monkeypatch):
-    with world(monkeypatch) as w:
+def test_a_foreign_server_in_a_sibling_folder_is_never_touched_by_stop_or_retire(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w:
         own = w.start()
         sibling = w.parent / 'u-sibling'
         sibling.mkdir(mode=0o700)
@@ -145,8 +145,8 @@ def test_a_foreign_server_in_a_sibling_folder_is_never_touched_by_stop_or_retire
 # (2) A recorded socket with a live listener.
 
 @pytest.mark.parametrize('form', ['endpoint-replaced', 'same-endpoint'])
-def test_a_recorded_socket_with_a_live_listener_is_held_with_its_reason_and_never_removed(monkeypatch, form):
-    with world(monkeypatch) as w:
+def test_a_recorded_socket_with_a_live_listener_is_held_with_its_reason_and_never_removed(monkeypatch, form, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w:
         own = w.start()
         path = Path(own.socket)
         os.kill(own._owned.pid, signal.SIGKILL)  # the recorded server is gone; it left its socket behind
@@ -183,8 +183,8 @@ def test_a_recorded_socket_with_a_live_listener_is_held_with_its_reason_and_neve
 
 @pytest.mark.parametrize('missing', ['run-env-absent', 'run-env-other', 'namespace-header',
                                      'container-token', 'container-identity'])
-def test_a_legacy_server_missing_any_ownership_proof_is_held_and_left_running(monkeypatch, missing):
-    with world(monkeypatch) as w:
+def test_a_legacy_server_missing_any_ownership_proof_is_held_and_left_running(monkeypatch, missing, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w:
         legacy = w.start(recorded=False, run_env={'run-env-absent': None, 'run-env-other': OTHER_RUN}.get(missing, RUN))
         assert 'servers' not in w.record() or not w.record()['servers'], 'legacy: no birth record'
         lock = Path(legacy.socket).parent / servers.LOCK
@@ -212,8 +212,8 @@ def test_a_legacy_server_missing_any_ownership_proof_is_held_and_left_running(mo
 
 # (4) A recorded server that no longer answers its owner's query.
 
-def test_a_recorded_server_that_does_not_answer_is_held_with_its_reason(monkeypatch):
-    with world(monkeypatch) as w:
+def test_a_recorded_server_that_does_not_answer_is_held_with_its_reason(monkeypatch, short_test_folder):
+    with world(monkeypatch, short_test_folder) as w:
         own = w.start()
         os.kill(own._owned.pid, signal.SIGSTOP)
         try:
