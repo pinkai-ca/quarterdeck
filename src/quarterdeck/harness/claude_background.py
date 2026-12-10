@@ -435,6 +435,9 @@ class PendingNotice:
     slot: 'QueueSlot | None' = None  # the native enqueue this notice was read from
     version: str | None = None  # the program version the queue read at its enqueue
     companion: tuple[str, tuple[str, str], datetime] | None = None  # an input removed just before: text, ids, time
+    contested: bool = False  # its dequeue was taken while another item was queued: it may not be this notice's
+    through: str | None = None  # the open call's result read while its dequeue was contested
+    continuation: str | None = None  # the queued prompt that dequeue opened, continuing the turn on the same chain
 
 
 @dataclass(frozen=True)
@@ -547,6 +550,17 @@ class QueueSlot:
         return self.at
 
 
+@dataclass(eq=False)
+class QueueContest:
+    """A textless dequeue taken while several exact items were queued: it names none of them."""
+    prior: tuple  # (slot, its position before the dequeue), in queue order
+    at: datetime
+    index: int  # the dequeue's ordinal
+
+    def holds(self, slot):
+        return any(candidate is slot for candidate, _ in self.prior)
+
+
 class QueueLedger:
     """Every native enqueue of the record in record order, before any reader takes them.
     Positions stay exact only while every operation identifies its item; an ambiguous operation leaves the
@@ -572,6 +586,7 @@ class QueueLedger:
         self.removal_ids = defaultdict(int)
         self.following = []  # slots whose consuming turn is being followed to its end
         self.current = None  # the slot of the enqueue row just observed
+        self.contest = None  # an open QueueContest, until the next prompt row or queue operation
 
     def proved(self, slot):
         """The linked, dated completion required for turn and ownership readings."""
@@ -630,6 +645,8 @@ class QueueLedger:
         self.current = None
         self.count += 1
         kind = row.get('type')
+        if kind in ('derived-from', 'queue-operation') or kind == 'system' and row.get('subtype') == 'compact_boundary':
+            self.contest = None  # unresolved: its candidates stay uncertain
         if kind == 'derived-from':
             for slot in self.queue + self.following:
                 slot.crossed = True  # a resume: no consumption may span it
@@ -660,6 +677,8 @@ class QueueLedger:
         tool_result = root_tool_result(row)
         new_prompt = kind == 'user' and tool_result is None
         duration = kind == 'system' and row.get('subtype') == 'turn_duration'
+        if new_prompt and self.contest is not None:
+            self._settle_contest(row, at if dated else None)
         if new_prompt or duration:
             # A root prompt closes the old turn even if it cannot identify a new one.
             self.open_turn = None
@@ -817,6 +836,28 @@ class QueueLedger:
         elif slot in self.following:
             self.following.remove(slot)  # a second carrier: the consumption is ambiguous and never proved
 
+    def _settle_contest(self, row, at):
+        """The first prompt row after a contested dequeue, with nothing between, names what it took only as the
+        queued human input with one candidate's exact text: each logged selection writes its own dequeue, so that
+        input left by this one, and every other candidate is still queued where it was."""
+        contest, self.contest = self.contest, None
+        message = row.get('message')
+        text = message.get('content') if isinstance(message, dict) else None
+        if (at is None or at <= contest.at or row.get('origin') != {'kind': 'human'}
+                or row.get('promptSource') != 'queued' or 'queueTranscriptOnly' in row or not isinstance(text, str)
+                or any(position != 'queued' or not slot.exact for slot, position in contest.prior)):
+            return
+        chosen = [slot for slot, _ in contest.prior if slot.text == text]
+        if len(chosen) != 1 or len(self.by_text[text]) != 1 or chosen[0].at >= contest.at:
+            return
+        rest = [slot for slot, _ in contest.prior if slot is not chosen[0]]
+        if self.queue != [slot for slot, _ in contest.prior[1:]]:
+            return  # something else moved since the dequeue, which took the head from the queue's own list
+        for slot in rest:
+            slot.position, slot.moved_at, slot.moved_index = 'queued', None, None
+        self.queue = rest
+        chosen[0].position, chosen[0].moved_at, chosen[0].moved_index = 'dequeued', contest.at, contest.index
+
     def _uncertain(self):
         for slot in self.queue:
             slot.position = 'uncertain'
@@ -839,9 +880,12 @@ class QueueLedger:
         elif operation == 'dequeue' and 'content' not in row:
             if not self.queue:
                 return
+            prior = tuple((slot, slot.position) for slot in self.queue)
             if len(self.queue) > 1:
                 # Priority and filtered dequeues write the same row as a dequeue of the first item.
                 self._uncertain()
+                if dated and set(row) == self.QUEUE_KEYS:
+                    self.contest = QueueContest(prior, at, self.count)
             slot = self.queue.pop(0)
             exact = (dated and set(row) == self.QUEUE_KEYS and slot.at is not None and at > slot.at
                      and slot.position == 'queued')
@@ -1205,6 +1249,30 @@ class TaskNoticeQueue:
         kind = entry.get('type')
         pending = self.pending
         fresh = pending is None
+        if pending is not None and pending.contested:
+            if self.ledger.contest is not None and self.ledger.contest.holds(pending.slot):
+                if complete and kind == 'user' and self._result_of_the_one_open_call(entry):
+                    pending.read += 1  # the call open at the dequeue returns before any prompt names what it took
+                    pending.through = entry.get('uuid') if pending.through is None else None
+                    self._read_through(entry, at, complete)
+                    return False, None
+                if kind not in ('user', 'assistant', 'attachment', 'queue-operation', 'system'):
+                    pending.contested = True  # bookkeeping between them leaves the contest open
+                else:
+                    pending.contested = False
+            elif pending.slot is not None and pending.slot.position == 'queued':
+                # The queued input the dequeue took has opened its own prompt: this notice was never taken by it.
+                pending.contested, pending.dequeued_at, pending.dequeued_index = False, None, None
+                pending.read += 1
+                turn = self.turn
+                self._read_through(entry, at, complete)
+                if (turn is not None and pending.through is not None and native_task_id(entry.get('promptId'))
+                        and entry.get('parentUuid') == pending.through):
+                    # It continues the open turn's own chain from that result, with no end between: the turn goes on.
+                    self.turn, pending.continuation = turn, entry['promptId']
+                return False, None
+            else:
+                pending.contested = False  # read as before: the dequeue may still be this notice's
         if pending is not None and pending.absorption is not None:
             disposition = pending.absorption.advance(entry, at, pending, self.background, complete=complete)
             if disposition == 'settled':
@@ -1341,6 +1409,7 @@ class TaskNoticeQueue:
                     pending.absorption = BashAbsorption.start(entry, at, pending, self.background, self.turn,
                                                               prior_call=pending.notice.call in self.earlier_calls)
                     if pending.absorption is not None:
+                        pending.absorption.continuation = pending.continuation
                         return False, None
                     if self._absorb_completion(entry, at, pending, 'ordinary'):
                         self._read_through(entry, at, complete)
@@ -1391,6 +1460,7 @@ class TaskNoticeQueue:
             # the linked recorded notice row with the same text, after the dequeue, as every dequeued notice does.
             pending.dequeued_at = at
             pending.dequeued_index = self.ledger.count
+            pending.contested = self.ledger.contest is not None and self.ledger.contest.holds(pending.slot)
             return True, None
         if (timed and operation == 'remove' and set(entry) == keys | {'content', 'reason'}
                 and entry.get('reason') == 'delivered_to_agent' and pending.notice.kind == 'bash'
@@ -1402,7 +1472,7 @@ class TaskNoticeQueue:
             pending.companion = companion
             return False, None  # the ordinary queue reader settles the input itself
         if (operation == 'remove' and complete and pending.notice.kind != 'monitor'
-                and (pending.companion is None or at == pending.companion[2])
+                and (pending.companion is None or timedelta(0) <= at - pending.companion[2] <= COMPANION_GAP)
                 and self._absorb_completion(entry, at, pending, 'private')):
             if pending.companion is not None:
                 pending.completion.companion = pending.companion[:2]
@@ -1449,7 +1519,8 @@ class TaskNoticeQueue:
 
     def _absorbed_input(self, entry, at, pending):
         """Measured on 2.1.331 (three witnesses on a person's seat): one ordinary queued input and an owned Bash notice
-        removed into the running turn at one instant, the input's remove written just before the notice's. The input
+        removed into the running turn at one instant, the input's remove written just before the notice's; a later
+        throwaway witness dated the notice's remove one millisecond after the input's (COMPANION_GAP). The input
         is the ledger's own: one exact enqueue of its text before the notice's, in the same turn, removed with these
         ids. Its (text, ids, time), or None."""
         if (pending.notice.kind != 'bash' or pending.version != LINKED_VERSION or pending.slot is None
@@ -1611,12 +1682,15 @@ def bash_acknowledgement(entry, block, task, call, call_row, command, descriptio
 
 
 def bash_timeout_acknowledgement(entry, block, task, call_row, description):
-    """A native root Bash result that moved its foreground call to the background at timeout."""
+    """A native root Bash result that moved its foreground call to the background: at its timeout, or, measured on
+    2.1.331, so that a message queued while it ran could reach the model (backgroundedToDeliverMessage)."""
     result = entry['toolUseResult']
-    keys = {'backgroundTaskId', 'timedOutAfterMs', 'stdout', 'stderr', 'interrupted', 'isImage', 'noOutputExpected'}
+    delivered = result.get('backgroundedToDeliverMessage') is True
+    keys = ({'backgroundTaskId', 'stdout', 'stderr', 'interrupted', 'isImage', 'noOutputExpected'}
+            | ({'backgroundedToDeliverMessage'} if delivered else {'timedOutAfterMs'}))
     timeout, text = result.get('timedOutAfterMs'), block.get('content')
     if (result.keys() not in (keys, keys | {'backgroundCwdHint'})
-            or type(timeout) is not int or not 0 < timeout <= 2**53 - 1
+            or not delivered and (type(timeout) is not int or not 0 < timeout <= 2**53 - 1)
             or any(not isinstance(result.get(key), str) for key in ('stdout', 'stderr'))
             or 'backgroundCwdHint' in result and not isinstance(result['backgroundCwdHint'], str)
             or any(result[key] is not False for key in ('interrupted', 'isImage', 'noOutputExpected'))
@@ -1625,9 +1699,13 @@ def bash_timeout_acknowledgement(entry, block, task, call_row, description):
             or entry.get('parentUuid') != call_row or not native_task_id(entry.get('promptId'))
             or not isinstance(description, str) or not description):
         return None
-    seconds = max(1, (timeout + 500) // 1000)
-    prefix = (f'Command did not complete within its {seconds}s timeout and was moved to the background (ID: {task}).'
-              ' Output is being written to: ')
+    if delivered:
+        prefix = (f'Command was moved to the background (ID: {task}) so that a message that arrived while it was running'
+                  ' can reach you; it was not interrupted. Output is being written to: ')
+    else:
+        seconds = max(1, (timeout + 500) // 1000)
+        prefix = (f'Command did not complete within its {seconds}s timeout and was moved to the background'
+                  f' (ID: {task}). Output is being written to: ')
     outputs = re.findall(rf'(?:^|\n){re.escape(prefix)}(\S+)\.(?=\s|$)', text)
     if len(outputs) == 1:
         return BashAcknowledgement(description, outputs[0], entry['promptId'])
@@ -2291,6 +2369,7 @@ class OrdinaryBashExit(WatchExit):
     position: int = 0
     stop_dequeued_at: datetime | None = None
     textless_enqueued_at: datetime | None = None
+    direct: bool = False  # the shorter resume: no checkpoint before the stop, no textless pair before its carrier
 
 
 @dataclass
@@ -2599,6 +2678,17 @@ class BashRelaunchQueue:
         step = ORDINARY_RELAUNCH_STEPS[exit.position]
         kind = row.get('type')
         own = row.get('sessionId') == self.session
+        if step == 'before-stop' and own and kind == 'queue-operation' and row.get('operation') == 'enqueue':
+            # Measured on a throwaway 2.1.331 resume: the stop's enqueue follows the dying launch's tools-used at once.
+            exit.direct, step = True, 'stop-enqueue'
+            exit.position = ORDINARY_RELAUNCH_STEPS.index(step)
+        if step == 'textless-enqueue' and exit.direct:
+            # Its carrier follows the stop's own dequeue directly.
+            if (at is None or at <= exit.stop_dequeued_at or not self.harness_notice(exit, row)
+                    or not self.stopped_carrier(exit, row)):
+                return None
+            self.settle(exit, at)
+            return True
         if step in ('before-stop', 'before-notice'):
             at = file_history_checkpoint(row)
             valid = native_task_id(row.get('messageId')) and at is not None and at > exit.at
@@ -2617,7 +2707,8 @@ class BashRelaunchQueue:
         elif at is None or kind != 'queue-operation':
             return None
         elif step == 'stop-enqueue':
-            valid = (at == exit.at and row.keys() == QUEUE_KEYS | {'content'} and row['operation'] == 'enqueue'
+            valid = ((at > exit.at if exit.direct else at == exit.at)
+                     and row.keys() == QUEUE_KEYS | {'content'} and row['operation'] == 'enqueue'
                      and row['content'] == shell_notice_text(task, 'stopped'))
         else:
             operation = 'enqueue' if step == 'textless-enqueue' else 'dequeue'
@@ -2740,6 +2831,7 @@ class BashAbsorption:
     result: str | None = None
     snapshot: str | None = None
     text_request: tuple[str, str] | None = None
+    continuation: str | None = None  # the queued prompt that continues this turn's chain after a contested dequeue
 
     @staticmethod
     def root(row, session):
@@ -2814,7 +2906,8 @@ class BashAbsorption:
     def tool_result(self, row, call, parent):
         result = root_tool_result(row)
         if (result is not None and result.get('tool_use_id') == call and result.get('is_error') is False
-                and row.get('promptId') == self.turn.prompt and row.get('sourceToolAssistantUUID') == parent
+                and row.get('promptId') in (self.turn.prompt, self.continuation)
+                and row.get('sourceToolAssistantUUID') == parent
                 and row.get('parentUuid') == parent and native_task_id(row.get('uuid')) and row['uuid'] != parent):
             return result
         return None
@@ -3363,6 +3456,7 @@ class AbsorbedWatch:
 ABSORBED_KEYS = QUEUE_KEYS | {'content', 'reason', 'commandUuid', 'deliveryId'}
 QUEUED_COMMAND_KEYS = frozenset({'type', 'prompt', 'source_uuid', 'delivery_id', 'commandMode', 'origin', 'rowSource',
                                  'runId', 'timestamp'})
+COMPANION_GAP = timedelta(milliseconds=1)  # the notice's remove after its companion input's, measured on 2.1.331
 ABSORBED_LEAD = timedelta(milliseconds=1)  # 2.1.331 dates the queued attachment at the enqueue or 1 ms before it
 
 
