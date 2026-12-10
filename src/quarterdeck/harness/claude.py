@@ -2465,17 +2465,7 @@ class _Reader(JsonLinesReader):
                 rows = rows[:]
         else:
             reader, count, skipped = previous
-            if snapshot.skipped[skipped:]:
-                reader.tools_known = False
-            fresh = snapshot.skipped[reader.skips_known:]
-            reader.skips_known = len(snapshot.skipped)
-            if rows[count:]:  # this reading's own rows, with their places: each skipped line is placed among them
-                reader.row_lines.update((id(row), number) for number, row in rows[count:])
-                reader.pending_skips.extend(item[0] for item in fresh)
-                reader.take_rows(row for _, row in rows[count:])
-            elif fresh:  # skipped lines an append already brought (json_record._carry), its rows taken without places
-                reader.pending_skips.extend(None for _ in fresh)
-                reader.place_skips(batch=reader.batch)
+            reader.take_numbered_rows(rows[count:], snapshot.skipped[skipped:])
             reader.task_queue.bind_snapshot(snapshot)
         tail_clear = reader.refresh_tail(snapshot, rows)
         if _held(record, snapshot) and snapshot.ends_newline:
@@ -2528,10 +2518,6 @@ class _Reader(JsonLinesReader):
         self.since_empty = [0, 0]  # enqueues and departures since the record last proved the queue empty
         self.after_dequeue = None  # a textless dequeue that the very next row may show was a notice's
         self.unaccounted = None  # a row the hold could not account for while none was open; any later hold keeps it
-        self.row_lines = {id(row): number for number, row in snapshot.rows}  # where each row stands in the record
-        self.pending_skips = []  # skipped lines not yet placed among the rows: their numbers, or None where unknown
-        self.skips_known = len(snapshot.skipped)
-        self.batch = 0  # each call of take_rows: a full read, an append, a follower's feed
         self.background = BackgroundBash(record, binding)
         self.task_queue = TaskNoticeQueue(self.background)
         self.task_queue.ledger.launches = claude_record.launch_times(record, snapshot)
@@ -2707,8 +2693,6 @@ class _Reader(JsonLinesReader):
             failure, leaf = self.provider_error
             if failure.code != 'server_error' or not _provider_error_bookkeeping(entry, self.record.stem, leaf):
                 self.provider_error = None
-        if self.pending_skips and (line := self.row_lines.get(id(entry))) is not None:
-            self.place_skips(before=line)  # a skipped line before this row reaches the hold before the row does
         row, after_dequeue = entry, self.after_dequeue  # a textless dequeue counted before this row, if any
         if entry.get('type') == 'queue-operation' and not entry.get('isSidechain'):
             self.count_row(entry)  # before any reader, the ordinary queue or a private one, takes it
@@ -3017,46 +3001,26 @@ class _Reader(JsonLinesReader):
         self.queue_known(entry)
         self.settle_empty()
 
-    def take_rows(self, rows):
-        """One batch of rows: a full read, an append, or a follower's feed. A skipped line is applied at its place
-        among the rows where their places are known; where they are not (an append carried by json_record._carry, a
-        follower's feed), it is applied after the batch, and voids any settlement made in that same batch."""
-        self.batch += 1
-        placed = True
-        for entry in rows:
-            placed = placed and id(entry) in self.row_lines
+    def take_numbered_rows(self, rows, skipped):
+        """Apply each unreadable line before the next decoded row, without keeping a row-position index."""
+        diagnostics = iter(skipped)
+        gap = next(diagnostics, None)
+        for line, entry in rows:
+            while gap is not None and gap[0] < line:
+                self.unknown_tools(*gap)
+                gap = next(diagnostics, None)
             try:
                 self.take(entry)
             except (TypeError, ValueError, AttributeError, KeyError):
-                self.tools_known = False
-                self.unreadable_row()  # a row this reader could not take
-        self.place_skips(batch=None if placed else self.batch)
+                self.unknown_tools()  # a row this reader could not take
+        while gap is not None:
+            self.unknown_tools(*gap)
+            gap = next(diagnostics, None)
 
     def unknown_tools(self, *diagnostic) -> None:
-        """A complete line of the record skipped as unreadable (json_record, and the follower's appends): placed among
-        the rows by its number (take, take_rows)."""
-        super().unknown_tools(*diagnostic)
-        self.pending_skips.append(diagnostic[0] if diagnostic and type(diagnostic[0]) is int else None)
-
-    def place_skips(self, *, before=None, batch=None) -> None:
-        """Apply the skipped lines placed before the row at line ``before`` (every one left, where None). ``batch``:
-        their places among that batch's rows are unknown, so a settlement made in that batch may have followed one, and
-        it is void. A settlement before a skipped line stands: the line could not have changed it."""
-        waiting = []
-        for line in self.pending_skips:
-            if before is not None and (line is None or line >= before):
-                waiting.append(line)
-                continue
-            if batch is not None:
-                for settled in self.closed_holds:
-                    if settled[2] == batch:
-                        settled[3] = True
-            self.unreadable_row()
-        self.pending_skips = waiting
-
-    def unreadable_row(self) -> None:
         """A complete line of the record that could not be read, or a row not taken: it may have been an enqueue or a
         departure, so an open hold can no longer close, and one opened later cannot either."""
+        super().unknown_tools(*diagnostic)
         self.queued_compaction = self.plan_limit_at = None
         self.unaccountable('an unreadable row')
 
@@ -3089,7 +3053,7 @@ class _Reader(JsonLinesReader):
         if hold is None or not completed or not hold.settles(turn, opened_departures=opened_departures,
                                                              session=entry.get('sessionId')):
             return
-        self.closed_holds.append([hold.opened_at, turn.ended, self.batch, False])  # opened, closed, batch, void
+        self.closed_holds.append((hold.opened_at, turn.ended))
         self.queued.clear()  # every item since the queue was last empty has departed
         self.queue_slots = [slot for slot in self.queue_slots if slot.phase not in ('queued', 'pending')]
         self.hold = None
@@ -3106,8 +3070,8 @@ class _Reader(JsonLinesReader):
         if held and joins is not None and self.hold.opened_at is not None and any(
                 stamp > self.hold.opened_at for stamp in joins):
             self.hold.stick('a launch joined while it waited')
-        for opened, closed, _, void in self.closed_holds:
-            if (void or joins is None or opened is None or closed is None
+        for opened, closed in self.closed_holds:
+            if (joins is None or opened is None or closed is None
                     or any(opened < stamp <= closed for stamp in joins)):
                 held = True  # its settling cannot be checked against the launches, or a launch joined meanwhile
         if not held:
@@ -3166,7 +3130,7 @@ class _Reader(JsonLinesReader):
         head = before[index]
         at = when(entry.get('timestamp'))
         if (head.phase != 'queued' or head.text != _COMPACT_COMMAND or head.uncertain
-                or self.hold is not None or self.unaccounted is not None or self.unplaced_queue_gap(entry)
+                or self.hold is not None or self.unaccounted is not None
                 or self.queue_version not in MANUAL_COMPACT_VERSIONS or entry is self.unterminated
                 or entry.get('sessionId') != head.session or head.session != self.record.stem
                 or set(entry) != {'type', 'operation', 'sessionId', 'timestamp'}
@@ -3182,8 +3146,7 @@ class _Reader(JsonLinesReader):
         proof = self.queued_compaction
         kind = entry.get('type')
         if (entry.get('sessionId', proof.slot.session) != proof.slot.session
-                or entry.get('version', proof.version) != proof.version or entry.get('isSidechain', False)
-                or self.unplaced_queue_gap(entry)):
+                or entry.get('version', proof.version) != proof.version or entry.get('isSidechain', False)):
             self.queued_compaction = None
             return
         if kind in INPUT_IGNORED or kind in DATA_FLOW_ROWS:
@@ -3225,10 +3188,6 @@ class _Reader(JsonLinesReader):
         self.consumed.append(proof.slot.text)
         self.last_queued_compaction = proof.at
         self.settle_empty()  # count_row already counted the one departure
-
-    def unplaced_queue_gap(self, entry: dict) -> bool:
-        # An append may report a skipped line before its place is known. A full read applies it at its line.
-        return not self.tools_known and id(entry) not in self.row_lines
 
     def complete_queue(self, entry: dict) -> None:
         """A native completed turn bounds the pending queue, never delivery or tool evidence."""

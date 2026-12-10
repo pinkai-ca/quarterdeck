@@ -143,10 +143,7 @@ def _feed(followed: _Follow, complete: bytes, start: int) -> _Follow:
     if complete:
         text = complete.decode('utf-8')
         rows, skipped, count = _rows(text, followed.lines)
-        for diagnostic in skipped:
-            followed.reader.unknown_tools(*diagnostic)  # as a snapshot's skipped lines do: tools unknown, and whatever
-            # else its reader keeps for a line it could not read
-        followed.reader.take_rows(row for _, row in rows)
+        followed.reader.take_numbered_rows(rows, skipped)
         followed.lines += count
         followed.offset = start + len(complete)
         followed.tail = (followed.tail + complete)[-TAIL:]

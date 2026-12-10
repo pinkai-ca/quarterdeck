@@ -298,9 +298,7 @@ def _carry(cached: _Snapshot, entry: _Snapshot, added: list, skipped: list) -> N
     for cls, (reader, count, seen) in cached.readers.items():
         if count != cached.row_count or seen != len(cached.skipped):
             continue
-        if skipped:
-            reader.tools_known = False  # as read_snapshot does for a newly skipped line
-        reader.take_rows(row for _, row in added)
+        reader.take_numbered_rows(added, skipped)
         entry.readers[cls] = reader, entry.row_count, len(entry.skipped)
     for reader, (interpreter, count, refused) in cached.interpreters.items():
         if count != cached.row_count:
@@ -555,9 +553,7 @@ class JsonLinesReader(RecordReader):
             reader = cls(record, snapshot)
         else:
             reader, count, skipped = previous
-            if snapshot.skipped[skipped:]:
-                reader.tools_known = False
-            reader.take_rows(row for _, row in snapshot.rows[count:])
+            reader.take_numbered_rows(snapshot.rows[count:], snapshot.skipped[skipped:])
         if _held(record, snapshot) and snapshot.ends_newline:
             snapshot.readers[cls] = reader, len(snapshot.rows), len(snapshot.skipped)
         return reader.state(), list(reader.turns)
@@ -576,12 +572,18 @@ class JsonLinesReader(RecordReader):
         self.consumed = []
         self.model = self.effort = self.last_input = self.last_input_at = None
         if snapshot is not None:
-            for diagnostic in snapshot.skipped:
-                self.unknown_tools(*diagnostic)
-        rows = [row for _, row in (snapshot.rows if snapshot is not None else _object_lines(record, self.unknown_tools, parse=self.parse_snapshot))]
-        if rows and not any(self.identifies(row) for row in rows):
+            rows, skipped = snapshot.rows, snapshot.skipped
+        else:
+            rows, skipped = _object_lines(record, self.unknown_tools, parse=self.parse_snapshot), ()
+        if rows and not any(self.identifies(row) for _, row in rows):
             raise RecordError(f"no {self.label} entries in this record: another program's file")
-        self.take_rows(rows)
+        self.take_numbered_rows(rows, skipped)
+
+    def take_numbered_rows(self, rows, skipped):
+        """Feed one record segment with its decoded rows and skipped physical lines in record order."""
+        for diagnostic in skipped:
+            self.unknown_tools(*diagnostic)
+        self.take_rows(row for _, row in rows)
 
     def take_rows(self, rows):
         for entry in rows:

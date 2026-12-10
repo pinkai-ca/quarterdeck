@@ -13,7 +13,7 @@ from quarterdeck.harness import json_record
 PINS = {
     'json_record.JsonLinesReader.read_snapshot': (
         json_record.JsonLinesReader.read_snapshot,
-        'b33f7ae4a16c390fa665bfc6b978362715baf45d0c1558dc4ade57454c8ed8ab'),
+        'd4f41ab79cbb3fdd7e9ad00f4c4dfe9bb32fbdb1564c5130337517bf262ae3a0'),
     'json_record._held': (json_record._held, '56c9f14c1e6006d1f95b20bb1e20089d2f31a51f61024af4dc296bd94458b356'),
 }
 

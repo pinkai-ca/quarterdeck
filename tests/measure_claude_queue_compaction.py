@@ -10,7 +10,8 @@ Run with PYTHONPATH=src python3 -B -m tests.measure_claude_queue_compaction [len
 The event alphabet has one named human text, one unrecorded input, one local command, textless
 and named human dequeues, the two compaction rows and a completed turn. The command row samples
 times before, within and after the span, including the exact endpoints. Each simulated event can
-write several native rows. All timestamps and records are generated.
+write several native rows. Also compare skipped lines around a settling turn on the full, follower
+and cached append paths. All timestamps and records are generated.
 """
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -23,7 +24,7 @@ from tempfile import TemporaryDirectory
 from quarterdeck.harness import claude, claude_watch
 from quarterdeck.harness.json_record import _Snapshot
 
-from tests.unit.test_claude_queue_hold import AT, SESSION, dequeue, enqueue, on_2331, turn
+from tests.unit.test_claude_queue_hold import AT, SESSION, SKIPPED_LINE_CASES, dequeue, enqueue, on_2331, skipped_line_state, turn
 from tests.unit.test_claude_queued_compaction import COMPACT, HUMAN, LEAD, boundary, command
 
 
@@ -124,8 +125,20 @@ def explore(record, length):
             walk((*sequence, event), [*physical_rows, *rows], possible, next_departure, next_turn)
 
     walk((), LEAD, frozenset({Native()}), None, False)
-    return {**tally, 'false empty': tally['false empty'],
-            'false compact consumption': tally['false compact consumption'], 'examples': examples}
+    skipped_cases = {}
+    for index, (feed, place) in enumerate(SKIPPED_LINE_CASES):
+        case = record.parent / f'skipped-{index}'
+        case.mkdir()
+        state = skipped_line_state(case / record.name, feed, place)
+        # A missing row before the close could be an additional enqueue. After it, the earlier hold has settled.
+        false_empty = place != 'after' and not state.queued
+        tally['skipped line false empties'] += false_empty
+        if false_empty:
+            count('false empty', (feed, place))
+        skipped_cases[f'{feed}, {place}'] = {'held': bool(state.queued), 'false empty': false_empty}
+
+    return {**tally, 'false empty': tally['false empty'], 'false compact consumption': tally['false compact consumption'],
+            'skipped line cases': skipped_cases, 'examples': examples}
 
 
 if __name__ == '__main__':
