@@ -47,6 +47,20 @@ def check(anchor: Path) -> None:
             '(absolute filesystem path, including separators). Checkout length does not limit the derived short root')
 
 
+# A short test folder (tempfile's eight-character name) and one nested run's anchor in it (a one-byte name): the
+# deepest anchor a test makes below the session's socket parent (tests/integration/test_testrun_tmux_environment.py).
+NESTED = Path('12345678') / 'c'
+
+
+def nested_fits(anchor: Path) -> bool:
+    """Whether a short test folder under ``anchor`` can anchor one nested run's sockets within the same allowance."""
+    try:
+        check(anchor / NESTED)
+    except Refused:
+        return False
+    return True
+
+
 def preflight(top: Path, project: Path, *, jailed: bool = False) -> None:
     """This suite declares its socket layout by carrying this shared helper.
 
