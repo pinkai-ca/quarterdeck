@@ -12,10 +12,11 @@ from .ship import ShipError
 
 ESCALATE_SECONDS = 600
 UNKNOWN = object()
+PROVIDER_WAIT_FILE = 'provider-wait-alert.json'
 FILES = {'human': 'human-alert.json', 'detached': 'unconfirmed-delivery-alert.json',
          'selection': 'selection-alert.json', 'manual-fresh': 'manual-fresh-alert.json',
          'write-bound-floor': 'write-bound-floor-alert.json', 'jail-sweep': 'jail-sweep-alert.json',
-         'output-limit': 'output-limit-alert.json'}
+         'output-limit': 'output-limit-alert.json', 'provider-wait': PROVIDER_WAIT_FILE}
 
 
 class JournalError(ShipError):
@@ -24,6 +25,13 @@ class JournalError(ShipError):
 
 def now():
     return datetime.now(timezone.utc)
+
+
+def aged(runtime, name, channel, key, seconds):
+    """The standing alarm has been observed for this long under the same key."""
+    prior = load(runtime, name, channel)
+    return (prior['key'] == key and prior['first_at'] is not None
+            and (now() - datetime.fromisoformat(prior['first_at'])).total_seconds() >= seconds)
 
 
 def path(runtime, name, channel):
@@ -212,13 +220,14 @@ def publish(service, runtime, name, channel, data, intent):
 
 
 def notify(service, name, human, key, body, *, channel='human', ship=None, up=None, desk_now=False,
-           initial=None, recover_initial=True, accepts=None):
+           initial=None, recover_initial=True, accepts=None, delay=0):
     """Observe once on the existing pass, saving identities before publication.
 
     Committed initial notifications survive a changed reading. A cleared or
     unknown reading cannot authorize a pending escalation. Published posts stay
     immutable, and unchanged readings reuse their saved notification identities.
     A bounded renewal wait may retire its obsolete unpublished attention notice.
+    A delayed reading stands from its first observation, before reports are due.
     """
     ship = service.ship if ship is None else ship
     runtime = ship.runtime
@@ -263,6 +272,7 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
     if key is None and prior['key'] is None and not prior['reports']:
         return
     observed = now()
+    new_reading = key != prior['key'] or key is not None and prior['first_at'] is None
     if key != prior['key']:
         text = current
         prior = dict(version=1, key=key, body=text,
@@ -275,6 +285,13 @@ def notify(service, name, human, key, body, *, channel='human', ship=None, up=No
     if key is not None and not prior['taken'] and prior['reports']:
         prior['taken'] = taking(service, prior['reports'], ship=ship, relays=relays)
     elapsed = (observed - datetime.fromisoformat(prior['first_at'])).total_seconds() if key is not None else 0
+    if key is not None and delay and elapsed < delay:
+        if new_reading:
+            save(runtime, name, channel, prior)
+        service_wait.defer(service, at=time.monotonic() + delay - elapsed)
+        return  # the service's ordinary pass will see if this reading still stands
+    if delay and key is not None:
+        elapsed -= delay  # escalation ages from when the initial alarm is due
     # Some notification views supply only an explicit recipient callback, with
     # no session metadata. Keep that port authoritative rather than inventing
     # whether its subject belongs to a human. Full seats supply the session.

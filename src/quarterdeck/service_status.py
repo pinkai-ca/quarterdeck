@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import stat
 
-from . import compaction, human_wake, pending, post, stalled_turn, trusted_files, turn_failure
+from . import alarms, compaction, human_wake, pending, post, stalled_turn, trusted_files, turn_failure
 from .harness.scratch import BINDINGS as SCRATCH_BINDINGS
 from .move_hold import WALL_MOVE
 from .service_timing import StatusMetadataFamily, StatusMetadataSource, StatusTrustedInputKind
@@ -58,6 +58,7 @@ TRUSTED_WAKE_INPUTS = frozenset({
 TRUSTED_ALARM_OR_HOLD_INPUTS = frozenset({
     *trusted_files.ALARMS, trusted_files.REFUSAL, trusted_files.REFUSED_RELAUNCH, trusted_files.RETIRING,
     trusted_files.JAIL_HELD, trusted_files.JAIL_STOPPING, trusted_files.JAIL_SWEPT, trusted_files.MODEL_MISMATCH,
+    alarms.PROVIDER_WAIT_FILE,
 })
 SEAT_WATCH_INPUTS = frozenset({'watch', 'watch-generation', 'watch-proof.json', 'watch-retirement.json', 'watch-lease'})
 # Exact basenames of code-defined shallow entries. A directory's stamp says nothing about individual children.

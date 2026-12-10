@@ -34,9 +34,9 @@ from . import shutdown, lifecycle, resting_failover
 from .harness import admission_keys, held_reading
 from . import pending as pending_delivery, delivery_record
 from . import accounting_health, credential, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
-from .door import CONFIRM_SECONDS, Door
+from .door import CONFIRM_SECONDS, PROVIDER_WAIT_ALARM, Door
 from .harness.base import record_fingerprint
-from .harness.capabilities import validate_effort, validate_mode
+from .harness.capabilities import provider_wait_reader, validate_effort, validate_mode
 from . import ledger
 from .ledger import Ledger
 from .provenance import UNKNOWN
@@ -1418,8 +1418,10 @@ class Service:
         from . import alarms, program_rollout, turn_failure, unconfirmed_alert
         release_hold = release_hold or program_rollout.fresh_start_hold(seat)
         reason, renewing = release_hold or turn_failure.error_hold(seat), False
+        provider_wait = None
         if reason is None:
-            _, reason = Door(seat).human_obstruction()
+            reading, reason = Door(seat).human_obstruction()
+            provider_wait = getattr(reading, 'provider_wait', None)
             from .auth_failure import status as authentication_status, waiting as authentication_waiting
             authentication = authentication_status(seat)
             # A pending renewal stays visible in status; call a person only after its bounded retries.
@@ -1454,6 +1456,12 @@ class Service:
         alarms.notify(self, seat.name, seat.session.human, door_reason, body,
                       initial=self.alarm_recipients(seat, door_reason) if door_reason else [],
                       recover_initial=not renewing, ship=seat.ship)
+        if provider_wait_reader(getattr(getattr(seat, 'harness', None), 'name', None)):
+            from .watch import STALL_SECONDS
+
+            key = list(provider_wait) if provider_wait is not None else None
+            alarms.notify(self, seat.name, seat.session.human, key, f'{seat.name}: {PROVIDER_WAIT_ALARM}',
+                          channel='provider-wait', ship=seat.ship, delay=STALL_SECONDS)
 
     def alarm_recipients(self, seat: Seat, reason: str) -> list[str]:
         """Immediate recipients for a door or detached delivery alarm."""

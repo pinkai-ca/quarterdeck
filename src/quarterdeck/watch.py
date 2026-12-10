@@ -21,8 +21,8 @@ from pathlib import Path
 
 from . import delivery_hold, handoff_refresh, keyfile, trusted_files
 from . import post_retirement, accounting_health, acts, check_outcome, credential, idle, ledger, move_hold, server_recovery, pending as pending_delivery, post, post_dir, program_use, providers, quota, record_owner, recovery, request_queue, servicectl as service
-from .door import Door, Reading
-from .harness.capabilities import selection_label
+from .door import PROVIDER_WAIT_ALARM, Door, Reading
+from .harness.capabilities import provider_wait_reader, selection_label
 from .harness import operational_models, reading_scope, scratch as scratchmod
 from .harness.base import record_fingerprint
 from . import resting_failover
@@ -1192,6 +1192,16 @@ def _steps_of(seat):
     return _HUMAN_STEPS if getattr(getattr(seat, 'session', None), 'human', False) else _CREW_STEPS
 
 
+def _provider_wait_alert(seat, reading, ops):
+    if getattr(reading, 'provider_wait', None) is None:
+        return
+    from . import alarms
+
+    if alarms.aged(seat.ship.runtime, seat.name, 'provider-wait', list(reading.provider_wait), STALL_SECONDS):
+        ops.append(('needs_human', seat.name, 'once'))
+        ops.append(('seat_holds', f'{seat.name}: {PROVIDER_WAIT_ALARM}', 'append'))
+
+
 def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
     ops, name = [], seat.name
     try:
@@ -1268,6 +1278,8 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
             from . import stalled_turn
             if words := stalled_turn.line(seat):  # the kept fact and the watch alone, never the record
                 ops.append(('stalled_turns', words, 'append'))  # law: nothing-waits-silently
+            if provider_wait_reader(getattr(getattr(seat, 'harness', None), 'name', None)):
+                _provider_wait_alert(seat, Door(seat).human_obstruction()[0], ops)
         elif step == 'unarmed':
             watch = post.watch_reading(seat.ship.runtime, name)
             if ctx.get('pending') and watch.armed is False:
@@ -1294,6 +1306,7 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
         elif step == 'door':
             from .auth_failure import waiting as authentication_waiting
             door, obstruction = Door(seat).human_obstruction()
+            _provider_wait_alert(seat, door, ops)
             if diagnostic := getattr(door, "diagnostic", ""):
                 ops.append(('pane_obstructions', f"{name}: {diagnostic}", 'append'))
             if obstruction and not authentication_waiting(ctx.get('authentication')):

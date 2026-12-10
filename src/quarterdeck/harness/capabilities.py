@@ -7,6 +7,21 @@ The simulator's unrestricted text is an explicit capability, not a finite enum.
 from dataclasses import dataclass, replace
 
 from ..ship import ShipError
+from .types import Screen
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProviderWaitScreen(Screen):
+    """A measured working frame with neither a composer nor a framework answer."""
+
+    launch_key: tuple[str, int, str, str]
+
+
+def provider_wait_reader(harness: str):
+    if harness == "codex":
+        from .codex_screen_forms import provider_wait
+        return provider_wait
+    return None
 
 
 def supports_program_pin(adapter) -> bool:

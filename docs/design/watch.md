@@ -23,6 +23,8 @@ Status and doctor share a read-only diagnosis of a leftover `service.delivery` p
 
 The door is open only with a known empty box and no obstruction, including a working program that can queue. Obstruction names what clears it: a known dismissible notice, time for startup/limits/nonqueueing work, or a person for a draft/login/unknown dialog. A recognized blank/startup frame reads `starting, waiting for the input box` without a key; missing UI on an unfamiliar nonblank screen still needs a person. Startup never overrides recorded activity.
 
+The measured provider-wait menu on Codex 0.166.0 reads `working, waiting on the provider`. Delivery waits for the composer to return. The door and framework controls leave every menu choice alone. The alarm names the wait once it has stood on the same launch for the ordinary ten-minute stall bound. The first observation is saved with the alarm and survives a service restart. A different launch or a different screen ends that observation.
+
 Text the door did not type is left untouched. It waits in the inbox and raises the seat's human-attention alert; it is not lifted, restored or sent. A scrolled pane can remain open where the measured transport preserves scrollback. The [door](door.md) owns paste verification, pending input, uncertainty bounds, layout and waking rules. [Harnesses](harnesses.md) owns version-specific control dialogs and native screen grammars.
 
 `qd watch` prints the crew table; `qd watch <seat>` gives the full reading. `--save-screen` captures a scrubbed fixture for investigation. Screen-only queued evidence is not a receipt. An unreadable/empty saved pointer reports its join reason; a seat that has not yet obtained a record keeps its initial idle reading.

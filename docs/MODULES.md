@@ -295,6 +295,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `claude_watch.py` | recorded watch output for attribution and the exact native task artifact for passive status |
 | `closed_record.py` | whether a payload is absent from a closed launch's record |
 | `codex_editor.py` | Codex's measured curly quote wraps in the whole composer, for the door |
+| `codex_screen_forms.py` | Codex's measured provider-wait menu, bound to the launch and read by the door |
 | `opencode_cases.py` | fixed ordinary OpenCode qualification cases and the input limits bound to their contract |
 | `opencode_program.py` | OpenCode 1 launch and version probes using a verified executable or bundle |
 | `opencode_release.py` | OpenCode publisher verification, candidate staging and local-route qualification |

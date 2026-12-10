@@ -19,8 +19,8 @@ from pathlib import Path
 
 from . import ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
-from .harness.capabilities import (complete_box_wrap_rule, complete_box_wrap_slack, held_box_wrap_rule,
-                                   persistent_screen_queue, screen_forms)
+from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rule, complete_box_wrap_slack,
+                                   held_box_wrap_rule, persistent_screen_queue, provider_wait_reader, screen_forms)
 from .harness.types import _cells, held_box_matches
 from .quota import reset_text, stamp
 from .seat import Seat
@@ -36,6 +36,8 @@ SETTLE_SECONDS = 0.1
 ANSWER_SECONDS = 5.0
 TRANSCRIPT_LINES = 2000  # scrollback read for an echo: a long message's echo climbs above the screen
 UNCAPTURED = object()
+PROVIDER_WAIT = 'working, waiting on the provider'
+PROVIDER_WAIT_ALARM = f'{PROVIDER_WAIT} beyond the ordinary stall bound'
 _clock, _sleep = time.monotonic, time.sleep  # the box wait's clock, injected by its tests
 
 
@@ -96,11 +98,12 @@ class Reading:
     diagnostic: str = ""  # reason metadata only; never changes whether the door is open
     display_reason: str = ""  # presentation only; admission and repeated-frame confirmation keep reason
     named_hold: bool = False  # retain the reason in the ship status line
+    provider_wait: tuple[str, int, str, str] | None = None
 
     def __str__(self) -> str:
         if self.open:
             text = "activity unknown" if self.working is None else ("open, queues" if self.working else "open")
-        elif self.waiting or self.reason.startswith('held: '):
+        elif self.waiting or self.reason == PROVIDER_WAIT or self.reason.startswith('held: '):
             text = self.reason
         else:
             text = f"obstructed: {self.display_reason or self.reason}, {self.clears}"
@@ -167,9 +170,13 @@ class Door:
 
     def read_frame(self, pane, text: str) -> Screen:
         """Interpret the captured frame with evidence specific to its launch."""
+        read_launch = getattr(self.seat, 'launched', None)
+        if read_launch is not None and (wait_reader := provider_wait_reader(self.harness.name)):
+            if wait := wait_reader(text, pane, read_launch):
+                return wait
         screen = self.harness.screen(text)
         forms = screen_forms(self.harness.name)
-        if forms is not None and (read_launch := getattr(self.seat, 'launched', None)) is not None:
+        if forms is not None and read_launch is not None:
             if question := forms.interruption(screen, pane, read_launch):
                 return replace(screen, interruption=question)
             read_control = getattr(self.seat, 'read_control_frame', None)
@@ -381,7 +388,8 @@ class Door:
 
     def _reading(self, screen: Screen | None) -> Reading:
         """Read this captured frame, including absence, without taking another capture."""
-        reading = replace(self._base_reading(screen), diagnostic=self.pane_obstruction() or "")
+        wait = screen.launch_key if isinstance(screen, ProviderWaitScreen) else None
+        reading = replace(self._base_reading(screen), diagnostic=self.pane_obstruction() or "", provider_wait=wait)
         display, reason = self.pane_diagnostic(screen)
         if display or reason:
             diagnostic = '; '.join(item for item in (reading.diagnostic, reason) if item)
@@ -435,6 +443,8 @@ class Door:
             return Reading(False, "no program in the pane", "qd up")
         if wall:
             return Reading(False, wall, "quota reset or another pool")
+        if isinstance(screen, ProviderWaitScreen):
+            return Reading(False, PROVIDER_WAIT, working=True)
         if screen.interruption is not None:
             if screen.interruption.click is not None:
                 return self._question(screen)
@@ -534,6 +544,9 @@ class Door:
         """Alarm evidence only: confirm an unknown frame twice, never grant Door authority."""
         if self.seat.session.human:
             reading = self.reading()
+            if (provider_wait_reader(self.harness.name)
+                    and isinstance(screen := self.screen(), ProviderWaitScreen)):
+                reading = replace(reading, provider_wait=screen.launch_key)
             return reading, reading.reason if reading.clears == 'needs a human' else None
         launched = self.seat.launched()
         screen = self.screen()
@@ -1177,6 +1190,8 @@ class Door:
             return False, f"{self.seat.name}: a human owns this session; no interrupt key sent"
         if for_delivery and (reason := self.turn_hold()):
             return False, reason
+        if provider_wait_reader(self.harness.name) and isinstance(self.screen(), ProviderWaitScreen):
+            return False, f"{PROVIDER_WAIT}; no interrupt key sent"
         interrupt_hook = self.adapter_hook("interrupt_obstruction")
         delivery_hook = self.adapter_hook("delivery_obstruction")
         guarded = interrupt_hook is not None or delivery_hook is not None

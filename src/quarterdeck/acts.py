@@ -413,7 +413,8 @@ def label_key(text: str, choice: str) -> str | None:
 
 def press(service, seat, choice: str, caller: str | None) -> str:
     """qd press: a named choice of the dialog on the screen, recorded before it is pressed."""
-    from .door import ANSWER_SECONDS, SETTLE_SECONDS, Door, choice_cell
+    from .door import ANSWER_SECONDS, PROVIDER_WAIT, SETTLE_SECONDS, Door, choice_cell
+    from .harness.capabilities import ProviderWaitScreen
     if reason := authority(service.ship, caller, seat, desk=True):
         return reason
     as_desk = desk_caller(service.ship, caller)  # authority passed it: a declared desk, on a crew seat
@@ -424,6 +425,8 @@ def press(service, seat, choice: str, caller: str | None) -> str:
     pane, screen = _frame(door)
     if launched is None or pane is None or screen is None:
         return f"refused: {seat.name} is not up; nothing is pressed"
+    if isinstance(screen, ProviderWaitScreen):
+        return f"refused: {PROVIDER_WAIT}; nothing is pressed"
     count = screen.text.count(choice)
     if count == 0:
         return f"refused: no visible choice on {seat.name}'s screen is named {choice!r}; nothing is pressed"
@@ -456,6 +459,8 @@ def press(service, seat, choice: str, caller: str | None) -> str:
     pane, screen = _settled(door, screen, countdown=as_desk)  # as_desk: authorized, on its measured prompt, above
     if screen is None:
         return f"refused: {seat.name}'s screen changed while it was read; nothing is pressed"
+    if isinstance(screen, ProviderWaitScreen):
+        return f"refused: {PROVIDER_WAIT}; nothing is pressed"
     act = dict(act=uuid.uuid4().hex[:12], verb="press", at=_now(), caller=caller, seat=seat.name, choice=choice,
                by=f"key {how[1]}" if how[0] == "key" else f"click at {how[1][0]},{how[1][1]}",
                launch=dict(pane=launched.pane, pid=launched.pid, at=launched.at), screen=bounded(screen.text),
