@@ -55,6 +55,15 @@ def held_box_wrap_rule(harness: str):
     return None
 
 
+def settled_frames(harness: str):
+    """Optional rule: two reads of one screen that are one frame although a measured live element of it changed
+    between them. Without one, only identical text is one frame."""
+    if harness == "claude":
+        from .claude_prompt import countdown_tick
+        return countdown_tick
+    return None
+
+
 def desk_screens(harness: str) -> tuple:
     """The measured screen forms the guard assigns to the desk that the desk itself may press on a crew seat: Claude's
     permission prompt alone. Another program's form joins only once it is measured, never by a guessed match."""

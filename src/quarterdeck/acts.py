@@ -378,12 +378,19 @@ def _frame(door):
 
 
 def _settled(door, screen):
-    """The same frame read again a moment later, or None: an act is made only on a screen that stands still."""
+    """The same frame read again a moment later, or None: an act is made only on a screen that stands still. A
+    measured live element of the same prompt, its program's own ticking countdown, is the one change it stands."""
     from .door import SETTLE_SECONDS
+    from .harness.capabilities import settled_frames
     time.sleep(SETTLE_SECONDS)
     pane, again = _frame(door)
-    if again is None or again.text != screen.text:
+    if again is None:
         return None, None
+    if again.text != screen.text:
+        same = settled_frames(door.seat.harness.name)
+        if (same is None or screen.interruption is None or again.interruption != screen.interruption
+                or again.box != screen.box or not same(screen.text, again.text)):
+            return None, None
     return pane, again
 
 
