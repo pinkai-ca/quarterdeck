@@ -140,6 +140,66 @@ def held_events(events: list[dict]) -> list[dict]:
     return [event for event in events if event['stage'] == 'held' and _held_key(event) not in settled]
 
 
+def _same_record(named, record: Path) -> bool:
+    """Whether a journal event's record is ``record``, by its path as written or as it is found now."""
+    if not isinstance(named, str) or not named:
+        return False
+    if Path(named) == Path(record):
+        return True
+    from .record_location import resolve
+    try:
+        return resolve(Path(named)) == resolve(Path(record))
+    except (OSError, ValueError):
+        return False
+
+
+def resume_hold(seat: Seat, record: Path) -> str | None:
+    """Why no launch may continue the conversation in ``record``: its provider refused that conversation, or whether it
+    did cannot be told. None only where the journal and the record both show no refusal of it that still stands.
+
+    Read only, and the same reading for every route that would resume: a restart, a down seat's qd up, the tmux
+    server's recovery, a move at a limit to a pool of the same program and the finish of a relaunch intent. A refused
+    turn (``noted``) never refused the conversation and holds nothing; a ``settled`` hold no longer holds. A refusal of
+    another conversation of the same seat does not hold this one: the check works from the record's identity, never
+    from a time alone. Nothing here starts anything: the seat stays as it is, and ``qd fresh`` is the explicit act
+    that begins a new conversation, carrying the journal's quarantine (law: context-is-cache)."""
+    name = seat.name
+    tail = f'; its conversation is not resumed, and qd fresh {name} starts a new one'
+    try:
+        events = load(seat.ship.runtime, name)
+    except JournalError as error:
+        return f'{name}: {error}{tail}'
+    settled = [event for event in events if event['stage'] == SETTLED]
+    standing = [event for event in conversations(events)
+                if not (event['stage'] == 'held' and _held_key(event) in {_held_key(s) for s in settled})]
+    for event in standing:
+        if _same_record(event.get('record'), record):
+            words = {'claimed': 'its automatic fresh start is claimed', 'launched': 'it was started fresh since',
+                     'held': 'its refusal is held'}[event['stage']]
+            return f'{name}: its provider refused this conversation ({words}){tail}'
+    from . import record_follow
+    from .harness.record_file import PastBound
+    from .record_location import resolve
+    if not os.path.lexists(resolve(Path(record))):
+        return None  # no conversation there to continue: the resume's own proof refuses it, in its own words
+    try:
+        state = record_follow.state(seat, record)
+    except PastBound:
+        # Past its reader's bound the record is read by no reader of the ship, the refusal step's included, and its
+        # resume rests on the bounded identity read alone (resume_target.identify). The journal above is then the
+        # whole reading; the size rule, not this check, is what starts such a conversation fresh.
+        return None
+    except (OSError, ValueError, UnicodeError, ShipError):
+        return f'{name}: whether its provider refused this conversation cannot be read from its record{tail}'
+    failure = getattr(state, 'failure', None)
+    if failure is None or failure.kind != REFUSAL:
+        return None
+    turn = failure.at.isoformat() if failure.at else None
+    if any(_same_record(event['record'], record) and event['turn'] == turn for event in settled):
+        return None  # this very refusal's hold was settled by a later completed turn
+    return f'{name}: its record ends in a refusal of its conversation ({describe(failure)}){tail}'
+
+
 def save(runtime: Path, seat: str, events: list[dict]) -> None:
     _validate_journal(events)
     target = path(runtime, seat)
@@ -504,7 +564,7 @@ def _step(service: Service, seat: Seat) -> None:
             if (relaunch_intent.pending(seat)
                     or resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR):
                 return
-            claim['stage'], claim['reason'] = 'held', 'the automatic fresh start was interrupted; qd up'
+            claim['stage'], claim['reason'] = 'held', f'the automatic fresh start was interrupted; qd fresh {seat.name}'
             save(runtime, seat.name, events)
         return
     if launch is None or not seat.is_up:

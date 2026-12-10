@@ -20,6 +20,16 @@ class Unproved(ShipError):
         super().__init__(f'{seat}: {reason}. Use qd fresh {seat} to start a new conversation carrying its handoff.')
 
 
+class Refused(ShipError):
+    """A launch would continue a conversation its provider refused, or one that cannot be told apart from it
+    (refusal.resume_hold). Not an Unproved: no route's own fallback to a new conversation answers it. The seat stays
+    as it was; qd fresh is the explicit act that starts a new conversation."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
 @dataclass(frozen=True)
 class Target:
     id: str

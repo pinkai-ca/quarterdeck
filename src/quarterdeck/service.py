@@ -1104,6 +1104,10 @@ class Service:
             pass  # the program hold's own reading names it; its expiry needs no retry delay
         except (resting_failover.Held, relaunch_intent.Pending):
             pass  # their own status records the hold
+        except resume_target.Refused:
+            category = 'refused-conversation'  # left as it was: no fallback to a new conversation, no retry soon
+            reason, wait = ('its provider refused the conversation it would resume; qd fresh starts a new one',
+                            float('inf'))
         except resume_target.Unproved:
             category = 'resume-unproved'
             if seat.session.human:
@@ -3531,6 +3535,8 @@ class Service:
                     seat._require_resume(seat.spec)
                 except resume_target.Unproved as error:
                     unproved = error
+                except resume_target.Refused:
+                    pass  # the idle hold stands, and a refused conversation is never moved to resume
             if unproved is None:
                 category = 'record-missing' if hold.reason == 'it has no joined record' else hold.dimension
                 move_hold.publish_wall(seat, binding, came_from, category, detail=hold.reason)

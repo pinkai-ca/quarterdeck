@@ -1547,6 +1547,8 @@ class Seat:
                     if resume and (require_resume_target or prior_launch is not None) else None)
         if resume and prepared is None:
             prepared = self._resume_target(self.ship.pool(target))
+        if prepared is not None:
+            self.require_not_refused(prepared)  # before the destination is recorded or the selection moves
         if prior_launch is not None:
             # A kept launch is retired below and a new one recorded after: one transition holds the post from before
             # either, so nothing is admitted between the retirement and the new launch record.
@@ -1725,6 +1727,8 @@ class Seat:
                 target = self._resume_target()
             else:
                 self._require_record_route(target.record, pool, previous)
+            if target is not None:
+                self.require_not_refused(target)  # the one launch step every resume passes, whatever route led here
             program_rollout.require_resume(self, target)
         if self.spec.remote_control and not self.harness.remote_control:
             raise ShipError(f"{self.name}: remote_control = true, and {self.harness.name} has no Remote Control; "
@@ -2057,8 +2061,38 @@ class Seat:
             program_rollout.require_resume(self, target, program=spec.harness if spec is not None else None)
         if target is None or (expected is not None and target != expected):
             raise resume_target.Unproved(self.name, launch=launched)
+        self.require_not_refused(target)  # before any route ends the old program or records a destination
         self.harness.preflight_resume(self.adapter_spec(spec), self.home, lambda: target.id)
         return target
+
+    def require_not_refused(self, target: resume_target.Target) -> None:
+        """Hold a launch that would continue a conversation its provider refused (refusal.resume_hold), raising
+        resume_target.Refused. One reading per record state: a route that proved it before ending anything does not
+        read the same unchanged record again at the launch."""
+        from . import refusal
+        from .harness.base import record_fingerprint
+        try:
+            stamp = (target, record_fingerprint(target.record),
+                     record_fingerprint(refusal.path(self.ship.runtime, self.name)))
+        except OSError:
+            stamp = None
+        if stamp is not None and getattr(self, '_refusal_cleared', None) == stamp:
+            return
+        if (reason := refusal.resume_hold(self, target.record)) is not None:
+            raise resume_target.Refused(reason)
+        self._refusal_cleared = stamp
+
+    def resume_refused(self) -> str | None:
+        """Why a resume of the seat's joined conversation would be held for a refusal; None where it would not, or where
+        no conversation is joined (a resume's own proof then decides). Read only, for a route's decision before its act."""
+        try:
+            record = self.record()
+        except (OSError, ValueError, ShipError):
+            record = None
+        if record is None:
+            return None
+        from . import refusal
+        return refusal.resume_hold(self, record)
 
     def first_message(self, *, resume_id: str | None = None) -> tuple[str | None, list[post.Message]]:
         """Preview the policy-bounded first message without publishing its files."""
@@ -3009,6 +3043,8 @@ class Seat:
             return pool, self._require_resume(self.declaration.for_pool(pool), pool=pool)
         except resume_target.Unproved as error:
             held('continuity', f'its conversation is not proved resumable ({error.reason})')
+        except resume_target.Refused as error:
+            raise StrictResumeHeld('refused', f'{error.reason}; a pin restart never starts a new conversation') from None
 
     def require_restart_target(self) -> None:
         """Diagnose missing identity when the service cannot read the current turn."""

@@ -211,6 +211,8 @@ def pass_once(service) -> str | None:
                 elif (relaunch_intent.pending_server_choice(ship, seat.name)
                         or resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR):
                     choosing.append(seat.name)
+                elif reason := refused_hold(seat):
+                    held.append(reason)
                 else:
                     eligible.append((seat, proved))
         except ShipError:
@@ -262,6 +264,10 @@ def pass_once(service) -> str | None:
                     seat.defer_opening = True  # observe startup on a later service pass
                     with relaunch_intent.section(service, seat, 'server-recovery', resume=True):
                         seat._up_with_pool_choice(True, require_resume_target=True)
+            except resume_target.Refused as error:  # refused since the first reading: left down, said with the rest
+                held.append(_refused_words(seat.name, error.reason))
+                data['held'] = held
+                continue
             except resume_target.Unproved as error:
                 if seat.session.human:
                     raise
@@ -313,6 +319,22 @@ def _settle_unknown(runtime: Path, data: dict, reason: str | None, held: list[st
         data['unknown'], data['held'] = reason, held
         save(runtime, data)
     return f'unknown: {reason}' if reason else None
+
+
+def refused_hold(seat) -> str | None:
+    """Why recovery leaves this seat down for a refusal: its resume would continue a conversation its provider refused,
+    or one that cannot be told apart from it (refusal.resume_hold). A hand, which never resumes, is not held by it."""
+    if not seat.resumable():
+        return None
+    try:
+        reason = seat.resume_refused()
+    except Exception as error:  # an unreadable reading holds, as down_hold's do
+        reason = f'{seat.name}: its refusal reading failed ({type(error).__name__})'
+    return _refused_words(seat.name, reason) if reason else None
+
+
+def _refused_words(name: str, reason: str) -> str:
+    return f'{name} stays down: {reason.removeprefix(f"{name}: ")}'
 
 
 def _held(service, data: dict, held: list[str]) -> bool:

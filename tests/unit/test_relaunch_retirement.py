@@ -164,7 +164,9 @@ def test_recovery_waits_for_tick_retirement_and_only_finishes_proved_intents(wor
     if outcome in ('resumed', 'missing-target'):
         record = w.seat.home / 'projects' / 'synthetic' / 'record.jsonl'
         record.parent.mkdir(parents=True)
-        row = {'timestamp': '2000-01-01T10:00:01+00:00'}
+        # A record its reader reads: a resume first reads whether the conversation was refused (refusal.resume_hold).
+        row = {'type': 'user', 'timestamp': '2000-01-01T10:00:01+00:00',
+               'message': {'role': 'user', 'content': 'Invented input.'}}
         if target:
             row['sessionId'] = target
         record.write_text(json.dumps(row) + '\n')

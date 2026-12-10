@@ -17,6 +17,7 @@ UNKNOWN = 'move proof unknown'
 SELECTED = {
     'lifecycle-busy': 'another lifecycle transition is in progress',
     'resume-unproved': 'its conversation could not be identified',
+    'refused-conversation': 'its provider refused the conversation it would resume; qd fresh starts a new one',
     'fresh-handoff-held': 'conversation handoff held',
     'outcome-unknown': 'move outcome unknown',
     'post-busy': 'its post is busy for the moment, so nothing was ended',
