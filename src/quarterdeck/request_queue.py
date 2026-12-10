@@ -30,7 +30,10 @@ QUICK_KINDS = frozenset({'submit', 'resend', 'refresh'})
 # A seat's own relaunch request, filed with the proof enqueue records, is taken between duties too, so a message
 # that opens a turn just after the asking turn ends cannot supersede it: it is decided at that turn's proved end, by
 # every check of the full step (service.relaunch_request). Any other relaunch waits for the full step, as before.
-QUICK_SCAN = QUICK_KINDS | {'relaunch'}
+# The desk's press, filed by a declared desk seat that the press's own authority lets press that crew seat, is taken
+# between duties too, so that it reaches a permission prompt before the prompt's own countdown blocks it; every check of
+# the press is made at dispatch, as in the full step (service._desk_press). Any other press waits for the full step.
+QUICK_SCAN = QUICK_KINDS | {'relaunch', 'press'}
 
 
 def quick(data, meta) -> bool:

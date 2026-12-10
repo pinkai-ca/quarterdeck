@@ -285,6 +285,12 @@ def authority(ship: Ship, caller: str | None, seat=None, *, action: str = "acts 
     return None
 
 
+def desk_caller(ship: Ship, caller: str | None) -> bool:
+    """Whether ``caller`` is a declared desk seat of ``ship``: the press then acts for the desk, past authority."""
+    spec = ship.seats.get(caller) if isinstance(caller, str) and caller else None
+    return spec is not None and spec.role == "desk"
+
+
 def bounded(text: str) -> str:
     """The screen as it may be stored or posted: masked first, so that a cut cannot leave part of a key unmatched."""
     from .pending import SECRET_SHAPES
@@ -410,8 +416,7 @@ def press(service, seat, choice: str, caller: str | None) -> str:
     from .door import ANSWER_SECONDS, SETTLE_SECONDS, Door, choice_cell
     if reason := authority(service.ship, caller, seat, desk=True):
         return reason
-    spec = service.ship.seats.get(caller) if caller else None
-    as_desk = spec is not None and spec.role == "desk"  # authority passed it: a declared desk, on a crew seat
+    as_desk = desk_caller(service.ship, caller)  # authority passed it: a declared desk, on a crew seat
     if not choice or not choice.strip() or "\n" in choice:
         return "refused: name one choice as the screen shows it, on one line"
     launched = seat.launched()

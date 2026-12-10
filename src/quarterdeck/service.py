@@ -577,6 +577,21 @@ class Service:
         except Exception as error:
             self.log('error', step='file_drops', error=repr(error), trace=traceback.format_exc())
 
+    def _desk_press(self, data) -> bool:
+        """Whether the quick lane takes this press: the desk's own, filed by a declared desk seat that the press's own
+        authority (acts.authority, desk=True) lets press that crew seat. Its screen, its one-time answer, its settling
+        and its answer wait are decided at dispatch by acts.press, as in the full step; any other press waits for it."""
+        from . import acts
+        caller, name = data.get('caller'), data.get('seat')
+        if (data.get('kind') != 'press' or not isinstance(caller, str) or not isinstance(name, str)
+                or not acts.desk_caller(self.ship, caller)):
+            return False
+        try:
+            seat = self.seat(name)
+        except ShipError:
+            return False  # the full step names it
+        return acts.authority(self.ship, caller, seat, desk=True) is None
+
     def drain_requests(self) -> None:
         """Quick requests between duties, under the existing request owner.
 
@@ -586,7 +601,9 @@ class Service:
         taken within its few seconds, every check of its act made as in the full
         step. It waits for that step while an earlier request for its seat waits.
         A seat's own relaunch request runs here too (request_queue.quick), by every
-        check of the full step, and likewise waits while an earlier one waits.
+        check of the full step, and likewise waits while an earlier one waits. So
+        does the desk's press (_desk_press): its prompt's countdown can run out in
+        less than a pass, and the lane holds for its answer wait alone.
         """
         from . import request_queue
         if self.quick_request_scan is None:
@@ -1895,8 +1912,9 @@ class Service:
                         if claimed:
                             continue  # unreadable request evidence cannot end an existing claim
                         raise
-                    if kinds is not None and (data['kind'] not in kinds or not request_queue.quick(data, meta)):
-                        continue  # between duties only a quick kind or a seat's own relaunch request
+                    if kinds is not None and (data['kind'] not in kinds
+                                              or not (request_queue.quick(data, meta) or self._desk_press(data))):
+                        continue  # between duties only a quick kind, a seat's own relaunch request or the desk's press
                     if 'terminal' in meta:
                         if data.get('kind') not in request_queue.SEAT_KINDS and meta.get('settlement') != 'service-restarted':
                             raise request_queue.RequestHold('terminal', 'request retirement intent unknown; retained')
@@ -1910,10 +1928,11 @@ class Service:
                         remaining = handoff_refresh.remaining(meta.get('created_at'))
                         if remaining is not None and remaining > 0:
                             service_wait.defer(self, at=time.monotonic() + remaining)
-                    if (kinds is not None and data.get('kind') in ('refresh', 'relaunch')
+                    if (kinds is not None and data.get('kind') in ('refresh', 'relaunch', 'press')
                             and (ahead := request_queue.earlier_waiting(self.runtime, path, data))):
                         # This pause saw it and left it. A refresh is refused when next reached (handoff_refresh.act),
-                        # never applied later; an own relaunch waits for the full step, as before this lane took it.
+                        # never applied later; an own relaunch or the desk's press waits for the full step, as before
+                        # this lane took it.
                         # The full step keeps this seat's requests in their arrival order.
                         if data['kind'] == 'refresh':
                             self.__dict__.setdefault('refresh_passed_over', {}).setdefault(path.name, ahead)
