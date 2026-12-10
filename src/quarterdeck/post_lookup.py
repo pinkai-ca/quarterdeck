@@ -130,6 +130,13 @@ def _ordinary_inputs(store, reader, started):
             except FileNotFoundError:
                 observed.append(None)
                 continue
+            if path is runtime and not stat.S_ISLNK(info.st_mode):
+                # The runtime only leads to the inputs below it, and the service writes unrelated files there all
+                # the time: prove the same real directory, not the age of its timestamps.
+                if not stat.S_ISDIR(info.st_mode):
+                    raise post_index.IndexUnavailable('the runtime is not a directory')
+                observed.append((info.st_dev, info.st_ino, info.st_mode))
+                continue
             stamp = post_index._stamp(info)
             if stat.S_ISLNK(info.st_mode) or not _aged(started, stamp):
                 raise post_index.IndexUnavailable('ancillary input is unproved')

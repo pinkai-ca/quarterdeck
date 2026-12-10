@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -137,6 +138,123 @@ def test_busy_database_uses_no_candidate(ordinary_store, holder, tmp_path):
         busy.execute('BEGIN EXCLUSIVE')
         assert holder.answer(root.id, None, deadline()) is None
     assert holder.answer(root.id, None, deadline()) is not None
+
+
+@pytest.fixture
+def fixed_holder(ordinary_store, monkeypatch, tmp_path):
+    """A holder certified under a fixed clock, later than every fixture file by more than the tick."""
+    _, store, _, _ = ordinary_store
+    now = time.time_ns() + 2 * post.POST_TIMESTAMP_TICK_NS
+    clock = SimpleNamespace(monotonic=time.monotonic, monotonic_ns=time.monotonic_ns, time_ns=lambda: now)
+    monkeypatch.setattr(post_lookup, 'time', clock)
+    with sqlite3.connect(tmp_path / 'fixed.db', timeout=0) as db:
+        index = post_lookup.Holder(store, db)
+        try:
+            index.refresh()
+            assert index.certified == now
+            yield index, now
+        finally:
+            index.close()
+
+
+def recent(path, now):
+    """Stamp a path within the fixed clock's tick: a change the reader cannot yet prove settled."""
+    os.utime(path, ns=(now - 1_000_000, now - 1_000_000), follow_symlinks=False)
+
+
+def test_unrelated_runtime_activity_keeps_the_candidate(ordinary_store, fixed_holder):
+    ship, store, root, first = ordinary_store
+    holder, now = fixed_holder
+    (ship.runtime / 'service-activity').write_text('unrelated')
+    recent(ship.runtime, now)
+    assert post.Message.from_json(holder.answer(root.id, None, deadline()).decode()) == root
+    result = holder.answer(first.short, 'operator', deadline())
+    assert post_lookup._thread_from_wire(json.loads(result)) == post_threads.whole(store, first.short, 'operator')
+
+
+@pytest.mark.parametrize('target', ['declaration', 'post', 'trusted', 'trusted seat'])
+def test_recent_actual_inputs_still_use_no_candidate(ordinary_store, fixed_holder, target):
+    ship, _, root, first = ordinary_store
+    holder, now = fixed_holder
+    trusted = ship.runtime / 'trusted'
+    (trusted / 'operator').mkdir(parents=True, exist_ok=True)
+    path = {'declaration': ship.folder / 'ship.toml', 'post': ship.runtime / 'post',
+            'trusted': trusted, 'trusted seat': trusted / 'operator'}[target]
+    assert holder.answer(first.short, 'operator', deadline()) is not None
+    recent(path, now)
+    assert holder.answer(first.short, 'operator', deadline()) is None
+    if target == 'declaration':
+        assert holder.answer(root.id, None, deadline()) is None
+
+
+def test_an_input_changed_during_the_read_uses_no_candidate(ordinary_store, fixed_holder, monkeypatch):
+    ship, _, root, _ = ordinary_store
+    holder, _ = fixed_holder
+    declaration = ship.folder / 'ship.toml'
+    original = holder._message
+
+    def rewrite(*args):
+        candidate = original(*args)
+        declaration.write_text(declaration.read_text())
+        return candidate
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(holder, '_message', rewrite)
+        assert holder.answer(root.id, None, deadline()) is None
+    assert holder.answer(root.id, None, deadline()) is not None
+
+
+def test_a_linked_runtime_uses_no_candidate(ordinary_store, fixed_holder, monkeypatch):
+    ship, _, root, _ = ordinary_store
+    holder, _ = fixed_holder
+    runtime, real = ship.runtime, ship.runtime.with_name('runtime-real')
+
+    def link():
+        runtime.rename(real)
+        runtime.symlink_to(real.name)
+
+    link()
+    assert holder.answer(root.id, None, deadline()) is None
+    runtime.unlink()
+    real.rename(runtime)
+    assert holder.answer(root.id, None, deadline()) is not None
+    original = holder._message
+
+    def replace_during_read(*args):
+        candidate = original(*args)
+        link()
+        return candidate
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(holder, '_message', replace_during_read)
+        assert holder.answer(root.id, None, deadline()) is None
+
+
+def test_runtime_identity_absence_and_type(ordinary_store):
+    ship, store, _, _ = ordinary_store
+    runtime, old = ship.runtime, ship.runtime.with_name('runtime-old')
+    started = time.time_ns() + 2 * post.POST_TIMESTAMP_TICK_NS
+    clock = SimpleNamespace(time_ns=lambda: started)
+    with pytest.MonkeyPatch.context() as scoped:
+        scoped.setattr(post_lookup, 'time', clock)
+        before, observe = post_lookup._ordinary_inputs(store, None, started)
+        (runtime / 'service-activity').write_text('unrelated')
+        assert observe() == before
+        runtime.rename(old)
+        runtime.mkdir()
+        (old / 'post').rename(runtime / 'post')
+        # The same post folder under another runtime directory: the runtime's entry names the new directory.
+        assert observe()[1] != before[1]
+        (runtime / 'post').rename(old / 'post')
+        runtime.rmdir()
+        with pytest.raises(post_lookup.post_index.IndexUnavailable, match='ordinary store is unproved'):
+            post_lookup._ordinary_inputs(store, None, started)
+        runtime.write_text('not a directory')
+        with pytest.raises(post_lookup.post_index.IndexUnavailable, match='runtime is not a directory'):
+            post_lookup._ordinary_inputs(store, None, started)
+        runtime.unlink()
+        old.rename(runtime)
+        assert post_lookup._ordinary_inputs(store, None, started)[0][1] == before[1]
 
 
 def test_client_abandons_a_late_attempt_once(ordinary_store, monkeypatch):
