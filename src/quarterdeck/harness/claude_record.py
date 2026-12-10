@@ -1026,7 +1026,45 @@ def _same_stamp(descriptor, source, stamp):
 def parse(record):
     """Cache only bounded projected rows, keyed by the original record and reader."""
     with json_record._read_lock:
-        return _parse(record)
+        return launch_history(record, _parse(record))
+
+
+def launch_history(record, snapshot):
+    """``snapshot``, with the trusted launch history beside ``record`` that its readers and inputs are built on.
+
+    The journal is read again whenever its stamp changed or does not prove it (written within a timestamp tick of the
+    reading). Where the history read differs from the one the cached state was built on, that state (every reader and
+    input result of the entry, carried over appends or kept for unchanged bytes) is dropped and rebuilt from every row,
+    as a cold reading builds it. The same history under a new stamp keeps it."""
+    from .base import record_fingerprint
+    from .claude_children import launch_folder
+    from .claude_watch import record_launch_times
+    from .. import trusted_files
+
+    entry = json_record._entry(snapshot)
+    folder = launch_folder(record)
+    started = time.time_ns()
+    stamp = record_fingerprint(folder / trusted_files.LAUNCHES) if folder is not None else None
+    proved = (stamp is None or not stamp[0][0]
+              or max(stamp[0][3], stamp[0][5]) + json_record._TIMESTAMP_TICK_NS < started)
+    kept = entry.launch_history
+    if kept and kept[1] and kept[0] == stamp:
+        history = kept[2]
+    else:
+        history = record_launch_times(record)
+        if not kept or kept[2] != history:
+            entry.readers.clear()
+            entry.inputs.clear()
+    entry.launch_history = snapshot.launch_history = stamp, proved, history
+    return snapshot
+
+
+def launch_times(record, snapshot):
+    """The launch history a reader of ``snapshot`` is built on: the one its parse read, else the journal now."""
+    from .claude_watch import record_launch_times
+
+    kept = json_record._entry(snapshot).launch_history if snapshot is not None else ()
+    return kept[2] if kept else record_launch_times(record)
 
 
 def inspect_entries(record):

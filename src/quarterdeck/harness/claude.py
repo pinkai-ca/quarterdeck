@@ -1215,7 +1215,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
     dequeue = _TextlessDequeue()
     background = BackgroundBash(record, binding)
     task_queue = TaskNoticeQueue(background)
-    task_queue.ledger.launches = claude_watch.record_launch_times(record)
+    task_queue.ledger.launches = claude_record.launch_times(record, snapshot)
     bash_relaunch = BashRelaunchQueue(background)
     watch_completion = WatchCompletionQueue(background)
     startup = _RemoteControlStartup(record.stem, binding)
@@ -2534,7 +2534,7 @@ class _Reader(JsonLinesReader):
         self.batch = 0  # each call of take_rows: a full read, an append, a follower's feed
         self.background = BackgroundBash(record, binding)
         self.task_queue = TaskNoticeQueue(self.background)
-        self.task_queue.ledger.launches = claude_watch.record_launch_times(record)
+        self.task_queue.ledger.launches = claude_record.launch_times(record, snapshot)
         self.task_queue.bind_snapshot(snapshot)
         self.unproved_turns = frozenset()  # Monitor callback turns the latest state reading could not prove
         self.carrier_turns = []  # (slot, turn index) of each ended turn a held carrier opened

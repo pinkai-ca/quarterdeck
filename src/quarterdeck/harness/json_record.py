@@ -74,6 +74,10 @@ class _Snapshot:
     projected_bytes: int | None = None
     decoded_bytes: int | None = None  # decoded charge for the complete lines, carried on an exact append
     retained_cost: int | None = None  # Claude streams keep a charged projection
+    # The trusted launch history the readers' and inputs' state was built on, where a format reads one beside the
+    # record (claude_record.launch_history): (its journal's stamp, whether that stamp proves it, the history). Empty
+    # until read; carried with that state over an append.
+    launch_history: tuple = ()
 
 
 _snapshots = OrderedDict()
@@ -288,7 +292,9 @@ def _parse_bytes(source: Path, record: Path, data: bytes, stamp, certified, cach
 def _carry(cached: _Snapshot, entry: _Snapshot, added: list, skipped: list) -> None:
     """Bring the running state forward over an append, from the rows decoded now: each reader up to date is fed the new
     rows, and each input result is kept while no new row is relevant to it. Anything behind, or touched, is dropped,
-    and rebuilt from every row when next asked. Without the lines, a state left behind could only catch up whole."""
+    and rebuilt from every row when next asked. Without the lines, a state left behind could only catch up whole.
+    The launch history that state was built on goes with it, for the format that reads one to check."""
+    entry.launch_history = cached.launch_history
     for cls, (reader, count, seen) in cached.readers.items():
         if count != cached.row_count or seen != len(cached.skipped):
             continue
@@ -415,6 +421,7 @@ def _parse_text(record: Path, data: bytes, stamp, certified, cached) -> _Snapsho
     if cached is not None and cached.complete_end == len(cached.raw) and offset == len(cached.raw) and raw.endswith('\n'):
         result.readers, result.inputs = dict(cached.readers), dict(cached.inputs)
         result.interpreters = dict(cached.interpreters)
+        result.launch_history = cached.launch_history
     _store(record, result, cached is not None)
     return result
 
