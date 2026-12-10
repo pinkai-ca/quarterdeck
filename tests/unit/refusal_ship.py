@@ -120,12 +120,13 @@ class World:
         return attempts
 
     def turn(self, name, *messages, error=None, output=False, last=None):
-        self.event(name, {'type': 'task_started'})
+        turn_id = f'synthetic-turn-{self.pid}-{len(self.rows[name])}'
+        self.event(name, {'type': 'task_started', 'turn_id': turn_id})
         attempts = self.typed(name, *messages)
         if output:
             self.event(name, {'type': 'token_count', 'info': {'last_token_usage': {
                 'input_tokens': 5, 'output_tokens': 9, 'reasoning_output_tokens': 4}}})
-        payload = {'type': 'task_complete', 'last_agent_message': last}
+        payload = {'type': 'task_complete', 'turn_id': turn_id, 'last_agent_message': last}
         if error is not None:
             payload['error'] = error
         self.event(name, payload)

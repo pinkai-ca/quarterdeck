@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from quarterdeck import group_post, post, record_owner, structure_outcome as outcome
+from quarterdeck.harness import synthetic_record
 from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.harness.pi_thinking import Client
 from quarterdeck.harness.simulator import Program
@@ -37,13 +38,13 @@ def structures(tmp_path, monkeypatch):
     seats = {}
     svc.seat = seats.__getitem__
 
-    def take(order, reason='stop', text=None):
+    def take(order, reason='stop', text=None, *, shape='pi'):
         name = order.to
         home = ship.runtime / 'seats' / name / 'home'
         home.mkdir(parents=True, exist_ok=True)
         monkeypatch.setenv('QD_FAKE_HOME', str(home))
         monkeypatch.setenv('QD_FAKE_END_REASON', reason)
-        program = Program(SimpleNamespace(shape='pi', model='synthetic-model', effort='low',
+        program = Program(SimpleNamespace(shape=shape, model='synthetic-model', effort='low',
                                           resume='session-test', brief=None, first=None))
         launch = Launched('%synthetic', 12345, (order.at - timedelta(seconds=1)).isoformat(), 'fake', None,
                           ['fake'], 'fake', 'fake')
@@ -57,7 +58,7 @@ def structures(tmp_path, monkeypatch):
         seat = SimpleNamespace(name=name, ship=ship, spec=specs[name], pool=ship.pools['fake'],
                                home=home, folder=home.parent, trusted=home.parent, session=ship.sessions['crew'], harness=FakeHarness(),
                                _lifecycle=lambda **kwargs: nullcontext(), current_launch=launch, current_pane=pane,
-                               shown='────────────────\n> \n────────────────\nfake pi · model synthetic-model · effort low · idle')
+                               shown=f'────────────────\n> \n────────────────\nfake {shape} · model synthetic-model · effort low · idle')
         seat.launched = lambda: seat.current_launch
         seat.pane = lambda: seat.current_pane
         seat.record = lambda: program.record.path
@@ -121,6 +122,21 @@ def test_fake_end_has_one_pass_grace_then_exactly_one_named_outcome(structures, 
     late = file_report(case)
     pass_once(case)
     assert notices(case) == final and late.id not in final[0].body
+
+
+def test_completed_codex_turn_associates_with_its_group_order(structures, monkeypatch):
+    case = structures()
+    # The direct input and its task start share the same measured boundary.
+    monkeypatch.setattr(synthetic_record, 'now', lambda: case.order.at + timedelta(seconds=1))
+    seat, program = case.take(case.order, shape='codex')
+    [turn] = seat.harness.state(program.record.path).completed_turns
+    assert turn.input == post.typed([case.order]) and turn.started == turn.ended
+
+    pass_once(case)
+    assert outcome.waits(case.ship, [seat]) == ['waiting on alpha: turn ended, no report']
+    pass_once(case)
+    assert case.finished() and outcome.NORMAL in notices(case)[0].body
+    assert turn.end_reason is None and turn.successful is True
 
 
 def test_report_admitted_during_grace_wins(structures):

@@ -283,9 +283,9 @@ def hold(seat) -> str | None:
     except (OSError, ShipError) as error:
         return f'recovery hold unreadable ({type(error).__name__})'
     try:
-        if any(event['stage'] == 'held' for event in refusal.load(runtime, seat.name)):
+        if refusal.held_events(refusal.load(runtime, seat.name)):
             return 'its refusal hold'
-    except (OSError, ShipError, KeyError, TypeError) as error:
+    except (OSError, ShipError, refusal.JournalError, KeyError, TypeError) as error:
         return f'refusal journal unreadable ({type(error).__name__})'
     if (seat.trusted / REFUSED_RELAUNCH).exists():
         return 'a relaunch was refused while its program was ending'

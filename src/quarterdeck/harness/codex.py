@@ -385,18 +385,42 @@ def _completed_item(payload, version=None):
     return item['status'] == 'completed'  # FileChange: no unmeasured progress/failure variant
 
 
+def _root_turn_id(payload: dict) -> str | None:
+    identifier = payload.get('turn_id')
+    if not isinstance(identifier, str) or not identifier or payload.get('root_turn_id', identifier) != identifier:
+        return None
+    attribution = payload.get('turn_attribution')
+    if attribution is not None and (not isinstance(attribution, dict) or attribution.get('turn_id') != identifier
+                                    or attribution.get('root_turn_id') != identifier
+                                    or attribution.get('parent_turn_id') is not None):
+        return None
+    return identifier
+
+
 class _Reader(JsonLinesReader):
     kinds = ('event_msg', 'response_item', 'session_meta', 'turn_context')
     label = "Codex"
 
+    @staticmethod
+    def _unfinished_row(snapshot, *, materialize=False):
+        last = snapshot.last_row if snapshot is not None else None
+        if last is None or last[0] <= snapshot.complete_lines:
+            return None
+        # The full walk may reparse a cached prefix. Use its row object when it does.
+        rows = getattr(snapshot.rows, 'all', None)
+        return rows()[-1][1] if materialize and rows is not None else last[1]
+
     @classmethod
     def read_snapshot(cls, record, snapshot):
+        unfinished = cls._unfinished_row(snapshot)
+        if unfinished is not None and (previous := snapshot.readers.get(cls)) is not None:
+            fresh = snapshot.rows[previous[1]:]
+            previous[0].unfinished = fresh[-1][1] if fresh else None
         state, turns = super().read_snapshot(record, snapshot)
-        if snapshot.rows and snapshot.rows[-1][0] > snapshot.complete_lines:
-            entry = snapshot.rows[-1][1]
-            payload = entry.get('payload')
-            if (entry.get('type') == 'compacted'
-                    or entry.get('type') == 'event_msg' and isinstance(payload, dict)
+        if unfinished is not None:
+            payload = unfinished.get('payload')
+            if (unfinished.get('type') == 'compacted'
+                    or unfinished.get('type') == 'event_msg' and isinstance(payload, dict)
                     and payload.get('type') == 'item_completed'):
                 from dataclasses import replace
                 # This exact metadata row may still be extended by the native writer.
@@ -404,6 +428,7 @@ class _Reader(JsonLinesReader):
         return state, turns
 
     def __init__(self, record, snapshot=None):
+        self.unfinished = self._unfinished_row(snapshot, materialize=True)
         self.process_inputs = {}
         self.active_processes = {}
         self.orphan_failure = None  # an error ending no turn this record opened
@@ -446,11 +471,11 @@ class _Reader(JsonLinesReader):
             self.model = payload.get("model") or self.model
             self.effort = payload.get("effort") or self.effort
         elif kind == "event_msg":
-            self.event(sub, payload, at)
+            self.event(sub, payload, at, whole=entry is not self.unfinished)
         elif kind == "response_item":
             self.item(sub, payload, at)
 
-    def event(self, sub: str | None, payload: dict, at: datetime | None) -> None:
+    def event(self, sub: str | None, payload: dict, at: datetime | None, *, whole: bool) -> None:
         if sub == 'item_completed':
             if at is None or not _completed_item(payload, self.record_version):
                 self.tools_known = False
@@ -459,7 +484,7 @@ class _Reader(JsonLinesReader):
             self.unbound_inputs = []
             if self.open is not None:
                 self.end(at, completed=False)
-            self.start_turn({"started": at, "input": "", "tokens": Tokens(), "measurements": 0, "response": False,
+            self.start_turn({"started": at, "id": _root_turn_id(payload), "input": "", "tokens": Tokens(), "measurements": 0, "response": False,
                              "tools": [], "reply": "", "inputs": [], "model_output": False})
         elif sub == "token_count" and self.open is not None:
             info = payload.get("info")
@@ -489,7 +514,11 @@ class _Reader(JsonLinesReader):
                                                              self.refused_before))
             elif sub == 'task_complete':
                 self.refused_before = False  # a normally completed turn: the conversation took it
-            self.end(at)
+            linked = self.open['id'] is not None and _root_turn_id(payload) == self.open['id']
+            successful = (sub == 'task_complete' and payload.get('error') is None and whole
+                          and linked and self.open['started'] is not None and at is not None
+                          and self.open['started'] <= at)
+            self.end(at, successful=True if successful else None)
         elif sub == 'task_complete' and payload.get('error') is not None:
             self.orphan_failure = self.refusal(_failure(payload['error'], at, tuple(self.unbound_inputs), None,
                                                         self.refused_before))  # no turn opened it
@@ -605,7 +634,7 @@ class _Reader(JsonLinesReader):
             return True
         return False
 
-    def end(self, at: datetime | None, *, completed: bool = True) -> None:
+    def end(self, at: datetime | None, *, completed: bool = True, successful: bool | None = None) -> None:
         turn = self.close_turn()
         self.record_turn(
             Turn(
@@ -618,6 +647,7 @@ class _Reader(JsonLinesReader):
                 tokens=turn["tokens"] + (Tokens.unknown() if turn["response"] or not turn["measurements"] else Tokens()),
                 tools=tuple(turn["tools"]),
                 failure=turn.get('failure'),
+                successful=successful,
             ), at if completed else None
         )
 

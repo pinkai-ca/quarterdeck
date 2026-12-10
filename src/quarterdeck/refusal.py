@@ -14,17 +14,20 @@ context-is-cache). What cannot be proved is held where the status line shows it,
 
 ``runtime/trusted/<seat>/refusal.json`` keeps one event per refused turn, written before any notice or
 relaunch, so a service that dies mid-way neither repeats a fresh start nor loses the quarantine.
+A separately proved settlement ends a historical hold while keeping its original event.
 """
 from __future__ import annotations
 
 from datetime import datetime
 import json
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import trusted_files
-from . import durable, input_receipt, post, recovery, relaunch_intent, resting_failover, ship_locks
+from . import durable, harness, input_receipt, lifecycle, post, provenance, record_owner, recovery
+from . import relaunch_intent, resting_failover, ship_locks, start_attempt, trusted_cache
 from .seat import TransitionBusy
 from .ship import ShipError
 from .tmux import TmuxError
@@ -38,7 +41,8 @@ if TYPE_CHECKING:
 FILE = 'refusal.json'
 FORMAT = 1
 NOTED = 'noted'  # a refused turn, withheld and told, never started fresh: never a refusal of the conversation
-STAGES = ('claimed', 'launched', 'held', NOTED)
+SETTLED = 'settled'
+STAGES = ('claimed', 'launched', 'held', NOTED, SETTLED)
 FRESH_STEP = 'refusal fresh start'
 
 
@@ -56,14 +60,13 @@ def load(runtime: Path, seat: str) -> list[dict]:
         text = path(runtime, seat).read_text()
     except FileNotFoundError:
         return []
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         raise JournalError(f'refusal journal unreadable: {error}') from None
     try:
         data = json.loads(text)
         if data.get('format') != FORMAT or data.get('seat') != seat or not isinstance(data.get('events'), list):
             raise JournalError('refusal journal of an unknown format')
-        for event in data['events']:
-            validate(event)
+        _validate_journal(data['events'])
         return data['events']
     except (ValueError, TypeError, AttributeError, KeyError) as error:
         raise JournalError(f'refusal journal unreadable: {error}') from None
@@ -79,7 +82,66 @@ def validate(event: dict) -> None:
         raise JournalError('malformed refusal event')
 
 
+def _time(value: str) -> datetime:
+    at = datetime.fromisoformat(value)
+    if at.utcoffset() is None:
+        raise ValueError('a refusal settlement time needs an offset')
+    return at
+
+
+def _held_key(event: dict) -> tuple:
+    launch = event['launch']
+    return launch.get('pane'), launch.get('pid'), launch.get('at'), event.get('record'), event['turn']
+
+
+def _bound_hold(event: dict) -> datetime:
+    pane, pid, at, record, turn = _held_key(event)
+    if (event['launch'].keys() != {'pane', 'pid', 'at'}
+            or not isinstance(pane, str) or re.fullmatch(r'%[0-9]+', pane) is None
+            or type(pid) is not int or pid <= 0
+            or not isinstance(record, str) or not Path(record).is_absolute()):
+        raise ValueError('refusal hold lacks its launch and record')
+    launched = _time(at)
+    if turn is not None and _time(turn) < launched:
+        raise ValueError('refusal turn precedes its launch')
+    return launched
+
+
+def _validate_journal(events: list[dict]) -> None:
+    holds, settled = {}, set()
+    for event in events:
+        validate(event)
+        if event['stage'] == 'held':
+            key = _held_key(event)
+            # Legacy holds with incomplete bindings still hold. They cannot have a settlement.
+            if all(isinstance(item, (str, int, type(None))) for item in key):
+                if key in settled:
+                    raise JournalError('a settled refusal hold was recorded again')
+                holds[key] = holds.get(key, 0) + 1
+        elif event['stage'] == SETTLED:
+            launched = _bound_hold(event)
+            key = _held_key(event)
+            later = event['later']
+            if (event.keys() != {'stage', 'launch', 'record', 'turn', 'quarantined', 'notices', 'later'}
+                    or event['quarantined'] or event['notices']
+                    or later.keys() != {'at', 'record', 'harness', 'started', 'ended', 'before'}
+                    or not isinstance(later['record'], str) or not Path(later['record']).is_absolute()
+                    or later['harness'] not in harness.NAMES
+                    or not launched < _time(later['at']) < _time(later['started']) <= _time(later['ended'])
+                    or later['before'] is not None and _time(later['ended']) >= _time(later['before'])
+                    or event['turn'] is not None and _time(event['turn']) >= _time(later['at'])
+                    or holds.get(key) != 1 or key in settled):
+                raise JournalError('unbound or duplicate refusal settlement')
+            settled.add(key)
+
+
+def held_events(events: list[dict]) -> list[dict]:
+    settled = [_held_key(event) for event in events if event['stage'] == SETTLED]
+    return [event for event in events if event['stage'] == 'held' and _held_key(event) not in settled]
+
+
 def save(runtime: Path, seat: str, events: list[dict]) -> None:
+    _validate_journal(events)
     target = path(runtime, seat)
     target.parent.mkdir(parents=True, exist_ok=True)
     # law: context-is-cache -- retain the quarantine/claim so refused text is not typed again.
@@ -89,7 +151,7 @@ def save(runtime: Path, seat: str, events: list[dict]) -> None:
 def conversations(events: list[dict]) -> list[dict]:
     """The events of refused conversations. A noted event is one refused turn: it keeps its quarantine and its
     notice, but it never reads as a refusal of the conversation, and so never holds a seat."""
-    return [event for event in events if event['stage'] != NOTED]
+    return [event for event in events if event['stage'] not in (NOTED, SETTLED)]
 
 
 def excluded(runtime: Path, seat: str) -> frozenset[str]:
@@ -144,7 +206,10 @@ def sender_seat(ship, sender: str) -> bool:
 
 
 def launch_key(seat: Seat) -> dict | None:
-    launched = seat.launched()
+    return _launch_key(seat.launched())
+
+
+def _launch_key(launched) -> dict | None:
     return {'pane': launched.pane, 'pid': launched.pid, 'at': launched.at} if launched else None
 
 
@@ -284,13 +349,146 @@ def run(service: Service) -> None:
         logged.pop(seat.name, None)
 
 
+def _ended(seat: Seat, launch: dict) -> bool:
+    """Use a missing process or the retained retirement of this exact start."""
+    try:
+        os.kill(launch['pid'], 0)
+    except ProcessLookupError:
+        return True
+    except OverflowError:
+        return False
+    except PermissionError:
+        pass  # the PID exists, but can still have been reused after a proved retirement
+
+    matching = []
+    for attempt in start_attempt.every(seat.trusted):
+        made = attempt.decision()
+        if made is None or made['word'] != start_attempt.GO or any(made[k] != launch[k] for k in launch):
+            continue
+        matching.append((attempt, made))
+    if len(matching) != 1:
+        return False
+    attempt, made = matching[0]
+    retired = attempt.retired()
+    return (retired is not None and retired['attempt'] == attempt.id
+            and tuple(retired['identity']) == start_attempt.identity_of(made))
+
+
+def _completion(seat: Seat, join: dict, when: datetime, before: datetime | None) -> dict | None:
+    """Find an explicit successful completion inside this owned record's launch interval."""
+    from . import record_location
+    from .harness.base import record_fingerprint
+
+    record = Path(join['record'])
+    if join.get('harness') not in harness.NAMES or record_owner.lookup_reader(seat, record) != join['harness']:
+        return None
+    reader = harness.get(join['harness'])
+    source = record_location.resolve(record)
+    stamp = record_fingerprint(source)
+    state = reader.state(source)
+    if stamp != record_fingerprint(source):
+        return None
+    for turn in reversed(state.completed_turns):
+        if (turn.timed and turn.failure is None and turn.started is not None and turn.ended is not None
+                and when < turn.started <= turn.ended and (before is None or turn.ended < before)
+                and turn.successful is True):
+            return dict(at=join['at'], record=str(record), harness=join['harness'], started=turn.started.isoformat(),
+                        ended=turn.ended.isoformat(), before=before.isoformat() if before is not None else None)
+    return None
+
+
+def _later_completion(seat: Seat, launched, joins: dict[datetime, list[dict]],
+                      after: datetime) -> dict | None:
+    """Walk separately joined launch intervals, including a current launch that has yet to join."""
+    current = launched.when if launched is not None else None
+    if current is not None:
+        if max(joins) > current:
+            return None  # the retained history and the current launch disagree
+        joins.setdefault(current, [])
+    before = None
+    for when in sorted(joins, reverse=True):
+        if when <= after:
+            break
+        entries = joins[when]
+        if len(entries) == 1:
+            [join] = entries
+            if (when != current or (seat.lookup_record() == Path(join['record'])
+                                    and provenance.launch_event(Path(join['record']), launched) == join)):
+                try:
+                    if completion := _completion(seat, join, when, before):
+                        return completion
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass  # a different independently proved interval may still have a completion
+        elif when != current:
+            return None  # an ambiguous intervening join cannot bound an older witness
+        before = when
+    return None
+
+
+def _settle_held(service: Service, seat: Seat, events: list[dict], launch: dict | None) -> None:
+    holds = held_events(events)
+    if not holds or all(event['launch'] == launch for event in holds):
+        return
+    try:
+        with lifecycle.claim(service.runtime, seat.name):
+            launched = seat.launched()
+            if launch != _launch_key(launched):
+                return
+            registry = seat.trusted / trusted_files.LAUNCHES
+            stamp = trusted_cache.stamp(registry)
+            joins = {}
+            for join in record_owner.events(registry):
+                at = _time(join['at'])
+                same_time = joins.setdefault(at, [])
+                if join not in same_time:
+                    same_time.append(join)
+            if not joins:
+                return
+            latest = max(joins)
+            stale = []
+            for event in holds:
+                if event['launch'] == launch:
+                    continue
+                try:
+                    at = _bound_hold(event)
+                except (TypeError, ValueError):
+                    continue
+                previous = joins.get(at, ())
+                after = at if event['turn'] is None else _time(event['turn'])
+                if (after < latest and len(previous) == 1 and previous[0]['record'] == event['record']
+                        and _ended(seat, event['launch'])):
+                    stale.append((after, event))
+            if not stale:
+                return
+            later = _later_completion(seat, launched, joins, min(after for after, _ in stale))
+            if later is None or seat.launched() != launched or stamp != trusted_cache.stamp(registry):
+                return
+            successor = _time(later['at'])
+            settlements = [dict(stage=SETTLED, launch=event['launch'], record=event['record'], turn=event['turn'],
+                                quarantined=[], notices=[], later=later) for after, event in stale if after < successor]
+            save(service.runtime, seat.name, events + settlements)
+            events.extend(settlements)
+    except (OSError, ValueError, TypeError, KeyError, ShipError, start_attempt.Damaged):
+        return  # unreadable provenance or a busy transition proves no settlement
+
+    for event in settlements:
+        service.log('refusal', seat=seat.name, stage=SETTLED, successor=later['at'], prior=event['launch']['at'])
+
+
 def step(service: Service, seat: Seat) -> None:
+    lock = ship_locks.for_seat_file(seat.trusted, FILE)
+    with ship_locks.held(lock, f'{seat.name}: refusal journal', wait=0):
+        _step(service, seat)
+
+
+def _step(service: Service, seat: Seat) -> None:
     runtime = service.runtime
     events = load(runtime, seat.name)
     launch = launch_key(seat)
     for event in events:
         if event['stage'] in ('held', 'noted'):
             _tell(service, seat, event)  # completes a notice a crash left between the durable hold and its publication
+    _settle_held(service, seat, events, launch)
     claim = next((event for event in events if event['stage'] == 'claimed'), None)
     if claim is not None and launch == claim['launch']:
         relaunch(service, seat, events, claim)

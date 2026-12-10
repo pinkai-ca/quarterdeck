@@ -5,12 +5,13 @@ here by a stand-in that takes the launch's first message exactly as ``Seat.first
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import post, refusal, relaunch_intent, service, shutdown, turn_failure, watch
+from quarterdeck import post, provenance, refusal, relaunch_intent, service, ship_locks, shutdown, turn_failure, watch
 from quarterdeck.seat import Seat
 from quarterdeck.ship import ShipError
 from quarterdeck.tmux import TmuxError
@@ -182,6 +183,221 @@ def test_a_failed_relaunch_is_held_once_shown_and_never_retried(world, monkeypat
     world.svc.refusals()
     assert tried == ['worker'] and len(failures()) == 1, 'no retry and no second log on later ticks'
     assert refusal.load(world.svc.runtime, 'worker') == events and len(notices(world, 'tester')) == 1
+
+
+@pytest.fixture
+def refusal_hold(world, monkeypatch):
+    seat = world.launch('worker')
+    old = seat.launched()
+    provenance.remember_launch(seat.trusted, seat.record(), old)
+    refused = world.order(seat.name)
+    world.refuse(seat.name, refused)
+
+    def failing(seat):
+        raise ShipError('synthetic lifecycle refusal')
+
+    monkeypatch.setattr(Seat, 'fresh', failing)
+    world.svc.refusals()
+    [event] = refusal.load(world.svc.runtime, seat.name)
+    assert event['stage'] == 'held'
+    return seat, old, refused, event
+
+
+def later_launch(world):
+    seat = world.launch('worker')
+    provenance.remember_launch(seat.trusted, seat.record(), seat.launched())
+    return seat
+
+
+def ended_pid(pid, signal):
+    assert signal == 0
+    raise ProcessLookupError
+
+
+def test_earlier_refusal_settles_once_and_normal_selection_proceeds(world, refusal_hold, monkeypatch):
+    _, old, refused, event = refusal_hold
+    seat = later_launch(world)
+    world.turn(seat.name, world.order(seat.name), last='Completed on the later launch.')
+    declaration = replace(seat.declaration, pools=('test', 'other'))
+    seat.spec = declaration
+    world.svc.ship.pools['other'] = replace(seat.pool, name='other')
+    sent = notices(world, 'tester')
+
+    def choose(member, pool, *, ready):
+        assert member is seat and pool == 'other' and callable(ready)
+        return 'selection passed the refusal check'
+
+    monkeypatch.setattr(world.svc, 'select', choose)
+    assert 'its refusal hold' in world.svc.select_request(seat, 'other', {})
+
+    calls = []
+
+    def ended(pid, signal):
+        assert pid == old.pid and signal == 0
+        calls.append(pid)
+        with pytest.raises(ship_locks.Busy):
+            refusal.step(world.svc, seat)  # a concurrent writer cannot use the same journal snapshot
+        raise ProcessLookupError
+
+    monkeypatch.setattr(refusal, 'os', SimpleNamespace(kill=ended))
+    refusal.step(world.svc, seat)
+    runtime = world.svc.runtime
+    prior, settlement = refusal.load(runtime, seat.name)
+    assert prior == event
+    assert settlement['stage'] == refusal.SETTLED and settlement['launch'] == event['launch']
+    assert settlement['record'] == event['record'] and settlement['turn'] == event['turn']
+    later = settlement['later']
+    assert (later['at'], later['record']) == (seat.launched().at, str(seat.lookup_record()))
+    assert refusal.excluded(runtime, seat.name) == {refused.id}
+    assert refusal.told(runtime, seat.name) == {refused.id}
+    assert notices(world, 'tester') == sent
+    assert world.svc.select_request(seat, 'other', {}) == 'selection passed the refusal check'
+
+    refusal.step(world.svc, seat)
+    assert refusal.load(runtime, seat.name) == [prior, settlement] and calls == [old.pid]
+
+
+@pytest.mark.parametrize('case', ['current', 'active-prior', 'unjoined', 'ambiguous', 'open', 'aborted', 'failed',
+                                  'partial', 'record-missing', 'wrong-turn', 'unlinked', 'undated-end', 'foreign-root'])
+def test_unproved_refusal_settlement_keeps_the_hold(world, refusal_hold, monkeypatch, case):
+    seat, _, _, event = refusal_hold
+    if case == 'unjoined':
+        monkeypatch.setattr(provenance, 'remember_launch', lambda *args: None)
+    if case != 'current':
+        seat = later_launch(world)
+    if case == 'ambiguous':
+        provenance.remember_launch(seat.trusted, seat.home / 'another.jsonl', seat.launched())
+    if case in ('open', 'aborted'):
+        world.event(seat.name, {'type': 'task_started', 'turn_id': 'synthetic-aborted'})
+        if case == 'aborted':
+            world.event(seat.name, {'type': 'turn_aborted', 'turn_id': 'synthetic-aborted'})
+    else:
+        world.turn(seat.name, world.order(seat.name), error=OTHER if case == 'failed' else None, last='Complete.')
+    if case == 'partial':
+        record = seat.lookup_record()
+        before, completion = record.read_bytes().rstrip(b'\n').rsplit(b'\n', 1)
+        record.write_bytes(before + b'\n')
+        assert seat.harness.state(record).turn_open is True
+        with record.open('ab') as stream:
+            stream.write(completion)
+    elif case == 'record-missing':
+        seat.lookup_record().unlink()
+    elif case in ('wrong-turn', 'unlinked', 'undated-end', 'foreign-root'):
+        completion = world.rows[seat.name][-1]
+        if case == 'wrong-turn':
+            completion['payload']['turn_id'] = 'synthetic-unrelated'
+        elif case == 'unlinked':
+            del completion['payload']['turn_id']
+        elif case == 'undated-end':
+            del completion['timestamp']
+        else:
+            completion['payload']['root_turn_id'] = 'synthetic-unrelated'
+        world._flush(seat.name)
+
+    if case == 'partial':
+        state, turns = seat.harness.read(record)
+        [completed] = state.completed_turns
+        assert turns == [completed] and completed.timed
+        assert completed.end_reason is None and completed.successful is None
+    probe = (lambda pid, signal: None) if case == 'active-prior' else ended_pid
+    monkeypatch.setattr(refusal, 'os', SimpleNamespace(kill=probe))
+    refusal.step(world.svc, seat)
+    assert relaunch_intent.hold(seat) == 'its refusal hold'
+    assert refusal.load(world.svc.runtime, seat.name) == [event]
+    if case == 'partial':
+        with record.open('ab') as stream:
+            stream.write(b'\n')
+        refusal.step(world.svc, seat)
+        assert relaunch_intent.hold(seat) is None
+
+
+def test_a_resumed_records_earlier_turn_cannot_settle_the_hold(world, refusal_hold, monkeypatch):
+    old_seat, _, _, hold = refusal_hold
+    world.turn(old_seat.name, world.order(old_seat.name), last='Completed on the old launch.')
+    old_record, old_rows = old_seat.lookup_record(), world.rows[old_seat.name]
+    seat = world.launch(old_seat.name)
+    (seat.trusted / 'record').write_text(str(old_record))
+    world.rows[seat.name] = old_rows
+    provenance.remember_launch(seat.trusted, old_record, seat.launched())
+    monkeypatch.setattr(refusal, 'os', SimpleNamespace(kill=ended_pid))
+
+    refusal.step(world.svc, seat)
+    assert refusal.load(world.svc.runtime, seat.name) == [hold]
+
+    world.turn(seat.name, world.order(seat.name), last='Completed on the later launch.')
+    refusal.step(world.svc, seat)
+    prior, settlement = refusal.load(world.svc.runtime, seat.name)
+    assert prior == hold and settlement['stage'] == refusal.SETTLED
+
+
+def test_unrelated_unknown_tool_does_not_hide_a_proved_completion(world, refusal_hold, monkeypatch):
+    seat = later_launch(world)
+    world.turn(seat.name, world.order(seat.name), last='Completed normally.')
+    world.event(seat.name, {'type': 'item_completed', 'item': {'type': 'UnknownTool'}})
+    assert seat.harness.state(seat.lookup_record()).pending_tools is None
+    monkeypatch.setattr(refusal, 'os', SimpleNamespace(kill=ended_pid))
+
+    refusal.step(world.svc, seat)
+    prior, settlement = refusal.load(world.svc.runtime, seat.name)
+    assert prior == refusal_hold[-1] and settlement['stage'] == refusal.SETTLED
+
+
+@pytest.mark.parametrize('case', ['joined', 'not-yet-joined', 'overlap', 'current-hold'])
+def test_earlier_later_launch_can_supply_a_bounded_completion(world, refusal_hold, monkeypatch, case):
+    earlier = later_launch(world)
+    world.turn(earlier.name, world.order(earlier.name), last='Completed on the intermediate launch.')
+    earlier_at, earlier_record, earlier_rows = earlier.launched().at, earlier.lookup_record(), world.rows[earlier.name]
+    if case == 'not-yet-joined':
+        newest = world.launch(earlier.name)
+    else:
+        newest = later_launch(world)
+    newest_at = newest.launched().at
+    runtime = world.svc.runtime
+    old_hold = refusal_hold[-1]
+    if case == 'overlap':
+        earlier_rows[-1]['timestamp'] = newest_at  # this end cannot belong to the earlier interval
+        world.rows[earlier.name] = earlier_rows
+        world._flush(earlier.name, earlier_record)
+    if case == 'current-hold':
+        current_hold = dict(old_hold, launch=refusal.launch_key(newest), record=str(newest.lookup_record()),
+                            turn=None, quarantined=[], notices=[])
+        refusal.save(runtime, newest.name, [old_hold, current_hold])
+    monkeypatch.setattr(refusal, 'os', SimpleNamespace(kill=ended_pid))
+
+    refusal.step(world.svc, newest)
+    events = refusal.load(runtime, newest.name)
+    assert events[0] == old_hold
+    if case == 'overlap':
+        assert events == [old_hold] and relaunch_intent.hold(newest) == 'its refusal hold'
+    else:
+        witness = events[-1]['later']
+        assert (witness['at'], witness['before']) == (earlier_at, newest_at)
+        if case == 'current-hold':
+            assert events[1] == current_hold and relaunch_intent.hold(newest) == 'its refusal hold'
+        else:
+            assert relaunch_intent.hold(newest) is None
+
+
+def test_stopped_seat_settles_from_its_retained_join(world, refusal_hold, monkeypatch):
+    seat = later_launch(world)
+    world.turn(seat.name, world.order(seat.name), last='Completed before the seat stopped.')
+    world.panes.pop(seat.launched().pane)
+    (seat.trusted / 'launch.json').unlink()
+    monkeypatch.setattr(refusal, 'os', SimpleNamespace(kill=ended_pid))
+
+    refusal.step(world.svc, seat)
+    assert relaunch_intent.hold(seat) is None
+    prior, settlement = refusal.load(world.svc.runtime, seat.name)
+    assert prior == refusal_hold[-1] and settlement['stage'] == refusal.SETTLED
+
+
+def test_unreadable_journal_is_held_by_normal_selection(world, refusal_hold):
+    seat, _, _, _ = refusal_hold
+    journal = refusal.path(world.svc.runtime, seat.name)
+    journal.write_bytes(b'\xff')
+    world.svc.refusals()
+    assert relaunch_intent.hold(seat) == 'refusal journal unreadable (JournalError)'
+    assert journal.read_bytes() == b'\xff'
 
 
 @pytest.fixture
