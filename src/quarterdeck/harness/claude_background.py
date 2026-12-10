@@ -2370,6 +2370,7 @@ class OrdinaryBashExit(WatchExit):
     stop_dequeued_at: datetime | None = None
     textless_enqueued_at: datetime | None = None
     direct: bool = False  # the shorter resume: no checkpoint before the stop, no textless pair before its carrier
+    bridged: bool = False  # a Remote Control bridge was written before the turn's end: only the checkpointed arm is measured
 
 
 @dataclass
@@ -2570,11 +2571,11 @@ class BashRelaunchQueue:
                 or task.invalid or task.call in self.background.unknown_calls or task.phase != 'pending'
                 or task.latest > self.turn_end[0]):
             return False
-        # Measured with and without Remote Control: a bridge written before the turn's end changes none of the order.
+        # The checkpointed arm is measured with and without Remote Control; the shorter direct arm without it alone.
         if (task.bash_ack is not None and self.version == LINKED_VERSION
                 and self.checkpoint == 'cost-state' and task.latest < self.turn_end[0]
                 and text == shell_notice_text(task, 'killed', task.bash_ack)):
-            self.exit = OrdinaryBashExit(task, 'ordinary-bash', at, self.turn_end[1])
+            self.exit = OrdinaryBashExit(task, 'ordinary-bash', at, self.turn_end[1], bridged=self.bridge_seen)
             return True
         if task.watch is None or text != shell_notice_text(task, 'killed'):
             return False
@@ -2679,7 +2680,8 @@ class BashRelaunchQueue:
         step = ORDINARY_RELAUNCH_STEPS[exit.position]
         kind = row.get('type')
         own = row.get('sessionId') == self.session
-        if step == 'before-stop' and own and kind == 'queue-operation' and row.get('operation') == 'enqueue':
+        if (step == 'before-stop' and own and kind == 'queue-operation' and row.get('operation') == 'enqueue'
+                and not exit.bridged):
             # Measured on a throwaway 2.1.331 resume: the stop's enqueue follows the dying launch's tools-used at once.
             exit.direct, step = True, 'stop-enqueue'
             exit.position = ORDINARY_RELAUNCH_STEPS.index(step)

@@ -23,6 +23,14 @@ def test_the_bridged_resume_reads_known_in_both_readers(tmp_path, end):
     assert state.turn_open is False and state.queue_error is None, holds
 
 
+def test_the_direct_arm_without_a_bridge_still_settles(tmp_path):
+    """The control: the same shorter arm with the bridge's rows taken out reads as the measured crew resume does."""
+    prefix = [row for row in variant('direct-arm')
+              if row['type'] != 'bridge-session' and row.get('subtype') != 'bridge_status']
+    state, holds = reading(tmp_path, prefix, LAUNCHES)
+    assert state.queue_error is None, holds
+
+
 def test_the_bridge_was_written_before_the_order_and_none_inside_it():
     prefix = rows(NAME, 70)
     order = [row['type'] for row in prefix[58:70]]
@@ -46,10 +54,16 @@ def variant(how):
         prefix[69]['timestamp'] = prefix[69]['timestamp'].replace('16.461Z', '16.460Z')
     elif how == 'no-textless-pair':
         del prefix[66:68]
+    elif how == 'direct-arm':
+        # The shorter arm, measured only without a bridge: no checkpoint before the stop, no textless pair, and its
+        # carrier straight after the stop's dequeue.
+        del prefix[68]
+        del prefix[66:68]
+        del prefix[63]
     return prefix
 
 
-@pytest.mark.parametrize('how', ['lineage', 'bridge-inside', 'notice-two-ms', 'no-textless-pair'])
+@pytest.mark.parametrize('how', ['lineage', 'bridge-inside', 'notice-two-ms', 'no-textless-pair', 'direct-arm'])
 def test_every_other_bridged_variant_stays_held(tmp_path, how):
     state, holds = reading(tmp_path, variant(how), LAUNCHES)
     assert state.queue_error is not None and holds, how
