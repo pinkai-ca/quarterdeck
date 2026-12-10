@@ -32,9 +32,9 @@ def ticking(ship, monkeypatch, first, second):
     live["screen"] = first
     real = acts._settled
 
-    def tick(door, screen):
+    def tick(door, screen, **kw):
         live["screen"] = second
-        return real(door, screen)
+        return real(door, screen, **kw)
     monkeypatch.setattr(acts, "_settled", tick)
     return svc, live
 
@@ -93,20 +93,81 @@ def test_every_other_change_still_refuses(ship, monkeypatch, why, first, second)
     assert not countdown_tick(first, second), why
 
 
-@pytest.mark.parametrize("before, after, box, stands", [
-    (PERMISSION_QUESTION, PERMISSION_QUESTION, (None, None), True),
-    (None, None, (None, None), False),  # a ticking row on a screen that is no measured prompt
-    (PERMISSION_QUESTION, None, (None, None), False),  # the prompt is no longer read as such
-    (PERMISSION_QUESTION, PERMISSION_QUESTION, (None, "text"), False),  # a box appeared
+@pytest.mark.parametrize("before, after, box, countdown, stands", [
+    (PERMISSION_QUESTION, PERMISSION_QUESTION, (None, None), True, True),
+    (PERMISSION_QUESTION, PERMISSION_QUESTION, (None, None), False, False),  # any other caller: the strict frame
+    (None, None, (None, None), True, False),  # a ticking row on a screen that is no measured prompt
+    (PERMISSION_QUESTION, None, (None, None), True, False),  # the prompt is no longer read as such
+    (PERMISSION_QUESTION, PERMISSION_QUESTION, (None, "text"), True, False),  # a box appeared
 ])
-def test_the_rule_holds_only_on_the_same_measured_prompt(monkeypatch, before, after, box, stands):
+def test_the_rule_holds_only_for_its_caller_on_the_same_measured_prompt(monkeypatch, before, after, box, countdown,
+                                                                         stands):
     from types import SimpleNamespace
     first = SimpleNamespace(text=frame("1:06"), interruption=before, box=box[0])
     again = SimpleNamespace(text=frame("1:05"), interruption=after, box=box[1])
     monkeypatch.setattr(acts.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(acts, "_frame", lambda door: ("pane", again))
     door = SimpleNamespace(seat=SimpleNamespace(harness=SimpleNamespace(name="claude")))
-    assert acts._settled(door, first) == (("pane", again) if stands else (None, None))
+    assert acts._settled(door, first, countdown=countdown) == (("pane", again) if stands else (None, None))
+    assert acts._settled(door, SimpleNamespace(text=again.text, interruption=after, box=box[1])) == ("pane", again)
+
+
+def test_only_the_desks_press_asks_for_the_countdown_rule(ship, monkeypatch):
+    """The desk's authorized press on its measured prompt asks for it; a systems seat's press and every typed line
+    keep the strict frame."""
+    from tests.unit.test_desk_press import BENIGN_DIALOG
+    svc, live = ship
+    asked = []
+    real = acts._settled
+    monkeypatch.setattr(acts, "_settled", lambda door, screen, **kw: asked.append(kw) or real(door, screen, **kw))
+    live["after"] = lambda kind, value: live.update(screen=WORKING)
+    live["screen"] = frame("1:06")
+    press(svc, "2. No", "desk")
+    live["screen"] = BENIGN_DIALOG
+    press(svc, "Continue", "sentry")
+    live["screen"] = "\n❯ \n"
+    svc.answer(dict(kind="type", seat="crew", line="synthetic line", caller="sentry"))
+    assert asked[0] == {"countdown": True} and all(not kw.get("countdown") for kw in asked[1:]), asked
+    assert len(asked) >= 2
+
+
+def place(rows):
+    return "\n".join(rows) + "\n"
+
+
+HEAD = ["  Bash command", "", "    rm -f \"$FIRST\" \"$SECOND\"", "    Remove two generated files", ""]
+TAIL = ["", "  Do you want to proceed?", "  ❯ 1. Yes", "    2. No"]
+
+
+def row(clock, tail=AUTO_BLOCK_TAIL, indent="  "):
+    return f"{indent}{AUTO_BLOCK_LEAD}{clock}{tail}"
+
+
+@pytest.mark.parametrize("why, rows", [
+    ("below the choices", HEAD + TAIL[1:] + ["", row("{}")]),
+    ("a row between it and the question", HEAD + [row("{}"), "", "  Synthetic line", "  Do you want to proceed?",
+                                                  "  ❯ 1. Yes", "    2. No"]),
+    ("no blank row before the question", HEAD + [row("{}")] + TAIL[1:]),
+    ("the question at another indent", HEAD + [row("{}"), "", "   Do you want to proceed?", "  ❯ 1. Yes"]),
+    ("no first choice after the question", HEAD + [row("{}"), "", "  Do you want to proceed?", "    2. No"]),
+    ("a wrap whose rest is missing", HEAD + [row("{}", AUTO_BLOCK_TAIL[:22])] + TAIL),
+    ("a wrap whose rest differs", HEAD + [row("{}", AUTO_BLOCK_TAIL[:22]), "  an attended session"] + TAIL),
+    ("a wrap whose rest is indented otherwise", HEAD + [row("{}", AUTO_BLOCK_TAIL[:22]), "    an unattended session"]
+     + TAIL),
+    ("a tail that is no start of the warning", HEAD + [row("{}", ", to avoid holding up a session")] + TAIL),
+])
+def test_the_countdown_must_stand_at_its_measured_place(why, rows):
+    first, second = (place(rows).replace("{}", clock) for clock in ("1:06", "1:05"))
+    assert not countdown_tick(first, second), why
+    control = place(HEAD + [row("{}")] + TAIL)
+    assert countdown_tick(*(control.replace("{}", clock) for clock in ("1:06", "1:05"))), "the measured place passes"
+
+
+def test_every_other_character_is_compared_as_read():
+    first, second = frame("1:06"), frame("1:05")
+    assert countdown_tick(first, second)
+    assert not countdown_tick(first, second.replace(AUTO_BLOCK_TAIL, AUTO_BLOCK_TAIL + " ")), "a trailing space"
+    assert not countdown_tick(first, second.replace(f"  {AUTO_BLOCK_LEAD}", f"  {AUTO_BLOCK_LEAD}".replace("  ", "\t", 1)))
 
 
 def test_the_generated_frame_reads_as_the_measured_permission_prompt(ship):

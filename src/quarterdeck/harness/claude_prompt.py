@@ -8,25 +8,44 @@ import re
 
 AUTO_BLOCK_LEAD = '⚠ Claude Code will automatically block this request in '
 AUTO_BLOCK_TAIL = ', to avoid holding up an unattended session'
-AUTO_BLOCK_ROW = re.compile(r'(\s*' + re.escape(AUTO_BLOCK_LEAD) + r')(\d+):([0-5]\d)(.*)')
+AUTO_BLOCK_ROW = re.compile(r'( *)(' + re.escape(AUTO_BLOCK_LEAD) + r')(\d+):([0-5]\d)(.*)')
+QUESTION = 'Do you want to proceed?'
+FIRST_CHOICE = re.compile(r' *(?:[❯>] )? *1\. .+')
+
+
+def _measured_place(rows, at, indent, tail):
+    """The countdown row at AT sits where 2.1.331 draws it: its whole warning on the row, or the warning's start there
+    and exactly its rest, at the same indent, on the next row; then one blank row, the question at the same indent and
+    the first choice. Returns whether that holds."""
+    if tail == AUTO_BLOCK_TAIL:
+        after = at + 1
+    elif tail and AUTO_BLOCK_TAIL.startswith(tail.rstrip()) and tail.rstrip() != AUTO_BLOCK_TAIL:
+        rest = AUTO_BLOCK_TAIL[len(tail.rstrip()):].strip()
+        if at + 1 >= len(rows) or not rest or rows[at + 1] != indent + rest:
+            return False
+        after = at + 2
+    else:
+        return False
+    return (after + 2 < len(rows) and rows[after] == '' and rows[after + 1] == indent + QUESTION
+            and FIRST_CHOICE.fullmatch(rows[after + 2]) is not None)
 
 
 def countdown_tick(first: str, second: str) -> bool:
-    """Two reads of one screen are one frame when they differ only in the auto-block countdown of its permission
-    prompt, in its measured form and place, and that countdown went down by exactly one second. The row's start,
-    indent and tail (its whole measured tail, or the start of it where the row wraps) and every other row must be
-    the same; a countdown gone, moved, grown or in another form refuses, as does any second change."""
+    """Two reads of the measured permission prompt are one frame when they differ only in the value of its
+    auto-block countdown, at its measured place above the question and choices, and that value went down by exactly
+    one second. Every other character of both reads is compared exactly as read; a countdown gone, moved, grown,
+    wrapped otherwise or in another form refuses, as does any second change."""
     before, after = first.split('\n'), second.split('\n')
     if len(before) != len(after):
         return False
     changed = [index for index, (one, two) in enumerate(zip(before, after)) if one != two]
     if len(changed) != 1:
         return False
-    rows = [AUTO_BLOCK_ROW.fullmatch(text[changed[0]]) for text in (before, after)]
+    at = changed[0]
+    rows = [AUTO_BLOCK_ROW.fullmatch(text[at]) for text in (before, after)]
     if None in rows:
         return False
-    (lead, minutes, seconds, tail), (lead2, minutes2, seconds2, tail2) = (row.groups() for row in rows)
-    tail = tail.rstrip()
-    if (lead, tail) != (lead2, tail2.rstrip()) or not tail or not AUTO_BLOCK_TAIL.startswith(tail):
+    (indent, lead, minutes, seconds, tail), (indent2, lead2, minutes2, seconds2, tail2) = (row.groups() for row in rows)
+    if (indent, lead, tail) != (indent2, lead2, tail2) or not _measured_place(before, at, indent, tail):
         return False
     return int(minutes) * 60 + int(seconds) - (int(minutes2) * 60 + int(seconds2)) == 1

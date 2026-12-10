@@ -193,9 +193,9 @@ def test_the_desk_is_refused_when_the_screen_changes_form_between_its_reads(ship
     svc, live = ship
     real = acts._settled
 
-    def changed(door, screen):
+    def changed(door, screen, **kw):
         live["screen"] = TRUST.replace("1. Yes, proceed", "1. Yes")  # the same choice, under another form
-        return real(door, screen)
+        return real(door, screen, **kw)
     monkeypatch.setattr(acts, "_settled", changed)
     line = press(svc, "2. No", "desk")
     assert line == "refused: crew's screen changed while it was read; nothing is pressed"
@@ -207,10 +207,10 @@ def test_the_desk_is_refused_when_the_seats_launch_changes_between_its_reads(shi
     crew = svc.seat("crew")
     real = acts._settled
 
-    def relaunched(door, screen):
+    def relaunched(door, screen, **kw):
         launch = json.loads((crew.trusted / "launch.json").read_text())
         (crew.trusted / "launch.json").write_text(json.dumps(dict(launch, pid=456)))
-        return real(door, screen)
+        return real(door, screen, **kw)
     monkeypatch.setattr(acts, "_settled", relaunched)
     line = press(svc, "2. No", "desk")
     assert line == "refused: crew's screen changed while it was read; nothing is pressed"

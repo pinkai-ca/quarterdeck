@@ -377,9 +377,10 @@ def _frame(door):
     return found[0], door.read_frame(*found)
 
 
-def _settled(door, screen):
-    """The same frame read again a moment later, or None: an act is made only on a screen that stands still. A
-    measured live element of the same prompt, its program's own ticking countdown, is the one change it stands."""
+def _settled(door, screen, *, countdown=False):
+    """The same frame read again a moment later, or None: an act is made only on a screen that stands still. Only
+    for the desk's press on its own measured prompt (COUNTDOWN) is that prompt's ticking countdown, its program's
+    measured live element, the one change it stands; every other act needs the identical frame."""
     from .door import SETTLE_SECONDS
     from .harness.capabilities import settled_frames
     time.sleep(SETTLE_SECONDS)
@@ -387,7 +388,7 @@ def _settled(door, screen):
     if again is None:
         return None, None
     if again.text != screen.text:
-        same = settled_frames(door.seat.harness.name)
+        same = settled_frames(door.seat.harness.name) if countdown else None
         if (same is None or screen.interruption is None or again.interruption != screen.interruption
                 or again.box != screen.box or not same(screen.text, again.text)):
             return None, None
@@ -447,7 +448,7 @@ def press(service, seat, choice: str, caller: str | None) -> str:
     if how is None:
         return (f"refused: {choice!r} names no key of its own and {seat.name}'s program takes no mouse; "
                 "nothing is pressed")
-    pane, screen = _settled(door, screen)
+    pane, screen = _settled(door, screen, countdown=as_desk)  # as_desk: authorized, on its measured prompt, above
     if screen is None:
         return f"refused: {seat.name}'s screen changed while it was read; nothing is pressed"
     act = dict(act=uuid.uuid4().hex[:12], verb="press", at=_now(), caller=caller, seat=seat.name, choice=choice,
