@@ -103,7 +103,7 @@ def candidate_boundary(native, trigger, anchor='synthetic-summary', *, form='wit
                    'preCompactOrganizations': ['synthetic-org'],
                    'preCompactOrganizationsCoverStart': True,
                })
-    if form in ('is-meta', 'is-meta-cover-only', 'is-meta-artifacts'):
+    if form in ('is-meta', 'is-meta-cover-only', 'is-meta-precomputed-cover', 'is-meta-artifacts'):
         row['isMeta'] = False
     if form in ('precomputed', 'is-meta', 'is-meta-artifacts'):
         metadata = row['compactMetadata']
@@ -113,7 +113,7 @@ def candidate_boundary(native, trigger, anchor='synthetic-summary', *, form='wit
             metadata['precomputed'] = True
     if form == 'is-meta-artifacts':  # measured: a list of dictionaries, whose values the reader never reads
         row['compactMetadata']['preCompactArtifactReadVersions'] = [{'synthetic': 1}, {'synthetic': 2}, {}]
-    if form == 'precomputed-cover':  # measured: precomputed, no discovered tools, the cover start set
+    if form in ('precomputed-cover', 'is-meta-precomputed-cover'):
         row['compactMetadata']['precomputed'] = True
     return row
 
@@ -126,6 +126,7 @@ def candidate_boundary(native, trigger, anchor='synthetic-summary', *, form='wit
     ('auto', 'is-meta', False),
     ('auto', 'is-meta', True),
     ('auto', 'is-meta-cover-only', True),
+    ('auto', 'is-meta-precomputed-cover', True),
     ('auto', 'precomputed-cover', True),
     ('auto', 'is-meta-artifacts', False),
     ('auto', 'is-meta-artifacts', True),
@@ -205,12 +206,14 @@ def test_distinct_or_malformed_candidate_auto_boundary_leaves_the_count_unknown(
     ('precomputed-cover', {}, dict(precomputed=False)),
     ('precomputed-cover', {}, dict(precomputed=1)),
     ('precomputed-cover', {}, dict(preCompactOrganizationsCoverStart=None)),
-    ('precomputed-cover', dict(isMeta=False), {}),
     ('precomputed-cover', dict(isMeta=True), {}),
     ('precomputed-cover', {}, dict(unmeasured=True)),
     ('precomputed-cover', {}, dict(postTokens=True)),
     ('precomputed-cover', {}, dict(cumulativeDroppedTokens=0)),
     ('precomputed-cover', {}, dict(preservedSegment=dict(headUuid='x', anchorUuid='other', tailUuid='y'))),
+    ('is-meta-precomputed-cover', {}, dict(precomputed=1)),
+    ('is-meta-precomputed-cover', {}, dict(unmeasured=True)),
+    ('is-meta-precomputed-cover', {}, dict(preCompactDiscoveredTools=['SyntheticTool'])),
     # The isMeta form with the artifact read versions: a list of dictionaries only.
     ('is-meta-artifacts', {}, dict(preCompactArtifactReadVersions={'synthetic': 1})),
     ('is-meta-artifacts', {}, dict(preCompactArtifactReadVersions=[])),
@@ -264,9 +267,10 @@ def test_legacy_automatic_boundaries_keep_the_existing_metadata_contract(tmp_pat
     assert reading.reason is None and reading.count == 1
 
 
-def test_the_precomputed_form_without_discovered_tools_needs_its_cover_start(tmp_path):
+@pytest.mark.parametrize('form', ['precomputed-cover', 'is-meta-precomputed-cover'])
+def test_the_precomputed_form_without_discovered_tools_needs_its_cover_start(tmp_path, form):
     native = history(tmp_path, 'claude')
-    row = candidate_boundary(native, 'auto', form='precomputed-cover')
+    row = candidate_boundary(native, 'auto', form=form)
     del row['compactMetadata']['preCompactOrganizationsCoverStart']
     native.flush()
     reading = claude.compactions(native.path)

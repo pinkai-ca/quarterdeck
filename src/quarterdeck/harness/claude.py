@@ -712,6 +712,10 @@ def _auto_boundary_check(row: dict, metadata: dict, *, qualification=False, vers
         if fields == metadata_fields:
             if cover_start not in metadata:
                 return 'organisations cover start'
+        elif fields == metadata_fields | {'precomputed'}:
+            # With no discovered tools, precomputed requires cover start whether or not the row carries isMeta.
+            if metadata['precomputed'] is not True or metadata.get(cover_start) is not True:
+                return 'precomputed form'
         elif 'isMeta' in row:
             if fields - {artifact_versions} != metadata_fields | discovered_tools:
                 return 'metadata fields'
@@ -722,10 +726,6 @@ def _auto_boundary_check(row: dict, metadata: dict, *, qualification=False, vers
                 if (not isinstance(versions, list) or not versions
                         or not all(isinstance(version, dict) for version in versions)):
                     return 'artifact read versions'
-        elif fields == metadata_fields | {'precomputed'}:
-            # Measured: a precomputed form with no discovered tools, its organisations' cover start set.
-            if metadata['precomputed'] is not True or metadata.get(cover_start) is not True:
-                return 'precomputed form'
         elif fields != metadata_fields | discovered_tools | {'precomputed'}:
             return 'metadata fields'
         elif metadata['precomputed'] is not True:
