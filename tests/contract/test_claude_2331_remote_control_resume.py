@@ -67,3 +67,40 @@ def variant(how):
 def test_every_other_bridged_variant_stays_held(tmp_path, how):
     state, holds = reading(tmp_path, variant(how), LAUNCHES)
     assert state.queue_error is not None and holds, how
+
+
+@pytest.mark.parametrize('how', ['history-before-checkpoint', 'direct-arm', 'lineage'])
+def test_a_bridged_resume_that_does_not_settle_keeps_its_stopped_notice_named(tmp_path, how):
+    """Media's shape, from its kinds and times: after the killed pair and tools-used, history-suppression comes
+    before the checkpoint. The checkpointed arm does not settle; the seat stays held under its stopped notice's own
+    name, as it did before that arm was measured on a bridged seat, with the attempt among its hold details."""
+    prefix = variant(how) if how != 'history-before-checkpoint' else history_before_checkpoint()
+    state, holds = reading(tmp_path, prefix, LAUNCHES)
+    assert state.queue_error == HELD and 'carrier-unsettled' in holds, holds
+    assert state.pending_tools is None and 'Bash relaunch: ' in holds, 'the hold and its attempt stand'
+
+
+def history_before_checkpoint():
+    prefix = rows(NAME, 70)
+    session = prefix[60]['sessionId']
+    prefix.insert(63, dict(type='history-suppression', sessionId=session, cause='synthetic', ts=prefix[61]['timestamp']))
+    return prefix
+
+
+def test_another_queue_cause_beside_a_bridged_attempt_still_names_the_queue(tmp_path):
+    """An independent cause keeps the generic name: a second, unrelated notice enqueue left waiting."""
+    prefix = history_before_checkpoint()
+    killed = next(row for row in prefix if row['type'] == 'queue-operation' and row.get('operation') == 'enqueue'
+                  and '<status>killed</status>' in row.get('content', ''))
+    extra = dict(killed, content=killed['content'].replace('<status>killed</status>', '<status>completed</status>'))
+    prefix.append(extra)
+    state, holds = reading(tmp_path, prefix, LAUNCHES)
+    assert state.queue_error not in (None, HELD), holds
+
+
+def test_the_same_unsettled_attempt_without_a_bridge_keeps_the_generic_name(tmp_path):
+    """Without a bridge the exit was always read through the relaunch queue: its unsettled attempt named the queue
+    before the checkpointed arm was measured on bridged seats, and still does."""
+    prefix = [row for row in variant('lineage') if row['type'] != 'bridge-session' and row.get('subtype') != 'bridge_status']
+    state, holds = reading(tmp_path, prefix, LAUNCHES)
+    assert state.queue_error not in (None, HELD), holds

@@ -2509,6 +2509,12 @@ class BashRelaunchQueue:
     def unresolved(self, boundary, settled_calls):
         return next(self.unresolved_exits(boundary, settled_calls), None) is not None
 
+    def bridged_only(self, boundary, settled_calls):
+        """Whether every unresolved exit is a bridged seat's ordinary one. Before Remote Control's checkpointed arm was
+        measured, such an exit was never opened and the seat's stopped notice named its hold; an attempt that did not
+        settle names it still. It changes the name alone: the hold and its details stand."""
+        return all(getattr(exit, 'bridged', False) is True for exit, _ in self.unresolved_exits(boundary, settled_calls))
+
     def unresolved_exits(self, boundary, settled_calls):
         for exit, at in self.failures:
             task = exit.task

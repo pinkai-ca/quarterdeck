@@ -2560,7 +2560,10 @@ class _Reader(JsonLinesReader):
                           or self.watch_completion.waiting or self.watch_completion.unknown
                           else own_watch_completion(state, self.task_queue, self.background))
         if stopped or other_queue:
-            named = stopped and not other_queue
+            # A bridged seat's ordinary exit that did not settle keeps the stopped notice's own name (bridged_only).
+            bridged = self.bash_relaunch.bridged_only(boundary, settled_calls)
+            named = stopped and not (other_notice or self.bash_relaunch.pending or bash_unknown and not bridged
+                                     or self.watch_completion.waiting or self.watch_completion.unknown)
             monitor = (not stopped and not self.bash_relaunch.pending and not bash_unknown
                        and not self.watch_completion.waiting and not self.watch_completion.unknown
                        and not owner_failed and self.task_queue.monitor_launch_unproved(monitor_held))
