@@ -895,3 +895,220 @@ def test_another_seats_confirmed_refresh_posts_the_warning_to_the_desk(refresh):
     assert all(line.count('A Remote Control event came after the handoff') == 1 for line in notices)
     assert all('before the request was received' not in line for line in notices)
     assert any('received its handoff' in line for line in notices)
+
+
+def joined(tmp_path):
+    """The ship's own launch journal joined to the record, as a seat's launch writes it: the queue reader binds a
+    taken notice to this launch only through it."""
+    path = forms.record_path(tmp_path)
+    folder = tmp_path / 'runtime' / 'trusted' / 'quill'
+    saved = json.loads((folder / trusted_files.LAUNCH).read_text())
+    (folder / trusted_files.LAUNCH).write_text(json.dumps(dict(saved, resume=None)))
+    (folder / trusted_files.RECORD).write_text(f'{path}\n')
+    (folder / trusted_files.LAUNCHES).write_text(json.dumps(dict(
+        record=str(path), at=saved['at'], harness='claude', pool=saved['pool'])) + '\n')
+
+
+TAKEN_AT = (12, 12.5, 13, 13.1, 14, 14.5)  # its enqueue, dequeue, carrier, context, reply and end, after the close
+
+
+def taken(rows, *, moments=TAKEN_AT, change=lambda _rows: None):
+    """The seat's own inbox watch completes after the report; its notice is queued, taken and answered in a turn of
+    its own after the handoff's turn has closed (kinds and times only)."""
+    notice = list(forms.standalone_watch_callback())
+    for entry, second in zip(notice, moments, strict=True):
+        entry['timestamp'] = forms.stamp(second)
+    notice[2]['parentUuid'] = rows[-1]['uuid']
+    change(notice)
+    rows += notice
+
+
+def test_the_seats_own_notice_taken_after_the_report_counts(refresh, tmp_path):
+    joined(tmp_path)
+    actual, handoff = refresh('completed', edit=lambda rows: (rows.pop(), taken(rows)))
+    assert actual == (handoff, None)
+
+
+def unbound(notice):
+    notice[2]['message'] = dict(notice[2]['message'], content=notice[2]['message']['content'] + ' ')
+
+
+@pytest.mark.parametrize('fault, reason', [
+    ('unjoined', 'queue operation'),  # no launch joined: the reader binds nothing to this launch
+    ('before-report', 'queue operation'),  # its enqueue is not after the report
+    ('another-carrier', 'queue operation'),  # the carrier is not the queued text: no bound proof
+    ('tool-in-its-turn', "a tool or unclassified reply in its own notice's turn"),
+    ('later-input', 'non-tool-result user row'),  # a person's input after its turn
+    ('another-enqueue', 'queue operation'),  # a second queued item beside it
+    ('open', 'its turn is open'),  # its turn has no end: the reading itself refuses first
+])
+def test_every_other_form_after_the_report_still_refuses(refresh, tmp_path, fault, reason):
+    if fault != 'unjoined':
+        joined(tmp_path)
+
+    def edit(rows):
+        rows.pop()
+        if fault == 'before-report':
+            taken(rows, moments=(5.5, 12.5, 13, 13.1, 14, 14.5))
+        elif fault == 'another-carrier':
+            taken(rows, change=unbound)
+        elif fault == 'tool-in-its-turn':
+            def tool(notice):
+                notice[4]['message'] = dict(notice[4]['message'], stop_reason='tool_use', content=[
+                    dict(type='tool_use', id='toolu_SyntheticLater', name='Read', input=dict(file_path='/synthetic'))])
+            taken(rows, change=tool)
+        elif fault == 'later-input':
+            taken(rows)
+            later = dict(forms.typed(15, 'prompt-later', 'Synthetic later input.'), uuid='later-input',
+                         parentUuid=rows[-1]['uuid'])
+            reply = dict(forms.answer(16, 'later-answer'), parentUuid='later-input')
+            rows += [later, reply, forms.duration(17, 'later-answer', 'later-end')]
+        elif fault == 'another-enqueue':
+            taken(rows, change=lambda notice: notice.insert(
+                1, forms.queue('enqueue', 12.2, content='Synthetic other queued input.')))
+        elif fault == 'open':
+            taken(rows, change=lambda notice: notice.pop())
+        else:
+            taken(rows)
+    (actual, why), _ = refresh('completed', edit=edit)
+    assert actual is None and reason in why, why
+
+
+def test_a_notice_whose_turn_opened_only_on_the_old_fifo_reading_lends_nothing(refresh, tmp_path):
+    """Two notices queued before one textless dequeue: the strict reading names neither, and the turn the old FIFO
+    reading opens for the head is counted for accounting alone. It is no taken notice here."""
+    joined(tmp_path)
+
+    def contested(notice):
+        other = forms.completed_notice().replace('<status>completed</status>', '<status>failed</status>')
+        notice.insert(1, forms.queue('enqueue', 12, content=other))
+
+    (actual, why), _ = refresh('completed', edit=lambda rows: (rows.pop(), taken(rows, change=contested)))
+    assert actual is None and 'queue operation' in why, why
+
+
+def steward_block(leaf, seconds, *, cause='migration'):
+    """The program's late metadata as measured on Steward's record, by its kinds and order alone, with the history
+    note in its measured form."""
+    def row(kind, **fields):
+        return dict(type=kind, sessionId=forms.SESSION, **fields)
+    return [row('last-prompt', leafUuid=leaf, lastPrompt='Synthetic earlier text.'),
+            row('custom-title', customTitle='Synthetic title'), row('agent-name', agentName='Synthetic name'),
+            row('mode', mode='normal'), row('permission-mode', permissionMode='bypassPermissions'),
+            row('session-owner', accountUuid='synthetic-account', organizationUuid='synthetic-organization'),
+            row('atis-latch', atis='synthetic latch'), row('history-suppression', ts=forms.stamp(seconds), cause=cause),
+            row('bridge-session', bridgeSessionId='synthetic-bridge', lastSequenceNum=0,
+                ownerAccountUuid='synthetic-account', ownerOrganizationUuid='synthetic-organization')]
+
+
+def after_the_close(rows, **fields):
+    rows += steward_block(rows[-1]['uuid'], 11.5, **fields)
+
+
+def inside_the_turn(rows):
+    at = next(index for index, row in enumerate(rows) if row.get('uuid') == 'report-result')
+    rows[at:at] = steward_block('report-call', 6.5)
+
+
+@pytest.mark.parametrize('place', [after_the_close, inside_the_turn])
+def test_the_history_note_in_its_measured_place_counts(refresh, place):
+    """The note leaves the ordinary reading's tools unknown; the native fallback reads it as inert, and only it."""
+    actual, handoff = refresh('closed', edit=place)
+    assert actual == (handoff, None)
+
+
+def test_a_history_note_of_another_form_still_refuses(refresh):
+    (actual, why), _ = refresh('closed', edit=lambda rows: after_the_close(rows, cause='synthetic other cause'))
+    assert actual is None and why
+
+
+def notice_walk(fault=None):
+    """The taken notice's own rows read one by one, as the fallback reads them, with one condition broken."""
+    rows = [dict(uuid='refresh-duration')]
+    taken(rows)
+    enqueue, dequeue, carrier, context, reply, end = rows[1:]
+    notice = claude._TakenNotice((1, 2, 3), SimpleNamespace(
+        text=forms.completed_notice(), chain={carrier['uuid'], context['uuid'], reply['uuid']},
+        last=claude.when(end['timestamp'])))
+    report_at, closed_at, parent = claude.when(forms.stamp(6)), claude.when(forms.stamp(11)), 'refresh-duration'
+    if fault == 'enqueue-text':
+        enqueue['content'] = 'Synthetic other text.'
+    elif fault == 'enqueue-session':
+        enqueue['sessionId'] = 'synthetic-other-session'
+    elif fault == 'before-report':
+        report_at = claude.when(forms.stamp(12.2))
+    elif fault == 'dequeue-content':
+        dequeue['content'] = forms.completed_notice()
+    elif fault == 'dequeue-first':
+        dequeue['timestamp'] = forms.stamp(11.9)
+        report_at = claude.when(forms.stamp(11.8))
+    elif fault == 'carrier-parent':
+        carrier['parentUuid'] = 'synthetic-other-parent'
+    elif fault == 'carrier-chain':
+        notice.chain -= {carrier['uuid']}
+    elif fault == 'carrier-text':
+        carrier['message'] = dict(carrier['message'], content='Synthetic other text.')
+    elif fault == 'carrier-before-close':
+        closed_at = None
+    elif fault == 'carrier-origin':
+        carrier.pop('origin')
+    elif fault == 'carrier-first':
+        carrier['timestamp'] = forms.stamp(12.4)
+    elif fault == 'carrier-meta':
+        carrier['isMeta'] = True
+    elif fault == 'turn-parent':
+        reply['parentUuid'] = carrier['uuid']
+    elif fault == 'turn-chain':
+        notice.chain -= {reply['uuid']}
+    elif fault == 'reply-tool':
+        reply['message'] = dict(reply['message'], stop_reason='tool_use', content=[
+            dict(type='tool_use', id='toolu_SyntheticLater', name='Read', input=dict(file_path='/synthetic'))])
+    elif fault == 'end-time':
+        notice.last = claude.when(forms.stamp(20))
+    elif fault == 'end-first':
+        context['parentUuid'], end['parentUuid'] = carrier['uuid'], context['uuid']
+        rows[5:7] = [end]
+    opened, earlier = None, notice if fault == 'carrier-during-notice' else None
+    for number, row in enumerate(rows[1:4], start=1):
+        opened, why = claude._refresh_taken_notice(notice, number, row, forms.SESSION, report_at, parent, closed_at,
+                                                   earlier)
+        if why is not None:
+            return why
+    parent = carrier['uuid']
+    for row in rows[4:]:
+        closed, why = claude._refresh_notice_turn(opened, row, forms.SESSION, parent)
+        if why is not None:
+            return why
+        parent = row['uuid']
+    return 'closed' if closed else 'open'
+
+
+@pytest.mark.parametrize('fault, reason', [
+    (None, 'closed'),
+    ('enqueue-text', 'queue operation'), ('enqueue-session', 'queue operation'), ('before-report', 'queue operation'),
+    ('dequeue-content', 'queue operation'), ('dequeue-first', 'queue operation'),
+    ('carrier-parent', 'non-tool-result user row'), ('carrier-chain', 'non-tool-result user row'),
+    ('carrier-text', 'non-tool-result user row'), ('carrier-before-close', 'non-tool-result user row'),
+    ('carrier-origin', 'non-tool-result user row'), ('carrier-first', 'non-tool-result user row'),
+    ('carrier-meta', 'non-tool-result user row'), ('carrier-during-notice', 'non-tool-result user row'),
+    ('turn-parent', "unlinked row in its own notice's turn"),
+    ('turn-chain', "unlinked row in its own notice's turn"),
+    ('reply-tool', "a tool or unclassified reply in its own notice's turn"),
+    ('end-time', "unclassified row in its own notice's turn"), ('end-first', "unclassified row in its own notice's turn"),
+])
+def test_each_accepted_row_is_proved_that_notices_own(fault, reason):
+    assert reason in notice_walk(fault)
+
+
+def test_a_notice_turn_the_record_leaves_open_never_counts(refresh, tmp_path, monkeypatch):
+    """Even where a reading took the turn for closed, the fallback itself refuses a notice turn with no end."""
+    joined(tmp_path)
+    read = claude.ClaudeHarness.read
+
+    def closed(record):
+        state, turns = read(record)
+        return replace(state, turn_open=False), turns
+
+    monkeypatch.setattr(claude.ClaudeHarness, 'read', staticmethod(closed))
+    (actual, why), _ = refresh('completed', edit=lambda rows: (rows.pop(), taken(rows, change=lambda n: n.pop())))
+    assert actual is None and "its own notice's turn is not proved closed" in why, why

@@ -1158,7 +1158,7 @@ class _ClaudeInputs(Inputs):
               or (row.get('type') == 'system' and row.get('subtype') in ('turn_duration', 'bridge_status',
                                                                       'compact_boundary')
                   and row.get('version') == LINKED_VERSION), parse=claude_record.parse)
-def recorded_inputs(record: Path, snapshot, *, refresh=False) -> list[Input]:
+def recorded_inputs(record: Path, snapshot) -> list[Input]:
     found, queued = _ClaudeInputs(), []
     dequeue = _TextlessDequeue()
     background = BackgroundBash(record)
@@ -1229,9 +1229,6 @@ def recorded_inputs(record: Path, snapshot, *, refresh=False) -> list[Input]:
             background.observe_tools(row, stamp)
             if kind in INPUT_IGNORED:
                 continue  # known non-input metadata does not establish the program format
-            if (refresh and background.version == LINKED_VERSION and row.get('sessionId') == record.stem
-                    and kind == HISTORY_SUPPRESSION and _history_suppression(row)):
-                continue
             if kind not in _Reader.kinds:
                 found.skip(line, 'unknown', 'unknown row kind')
                 continue
@@ -1319,16 +1316,9 @@ def recorded_inputs(record: Path, snapshot, *, refresh=False) -> list[Input]:
     return found
 
 
-def inputs(record: Path, *, refresh=False) -> list[Input]:
+def inputs(record: Path) -> list[Input]:
     """The receipts, with any Monitor callback's launch proof read fresh from the saved launch beside the record."""
-    if refresh:
-        with json_record._read_lock:
-            snapshot = claude_record.parse(record)
-            found = recorded_inputs.__wrapped__(record, snapshot, refresh=True)
-            if not snapshot.ends_newline:
-                found.skip(snapshot.line_count, 'record', 'unterminated final row')
-    else:
-        found = recorded_inputs(record)
+    found = recorded_inputs(record)
     if found.monitor is not None:
         named, active, spans, expired, causes = found.monitor
         scope = monitor_launch_scope(record) if spans or expired else None
@@ -2049,8 +2039,78 @@ def _refresh_before_request(snapshot, session, index):
     return events, None
 
 
-def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_queue, attachments, *, allow_remote):
-    """Prove one contiguous native response and its own dated closure, including parallel result links."""
+class _TakenNotice:
+    """One notice the queue reader proved the seat's own and taken on this launch (proved_dequeued_notices): its
+    enqueue, dequeue and carrier lines, its text, and its turn's native chain and end, as that reader followed them."""
+
+    def __init__(self, lines, slot):
+        self.enqueue, self.dequeue, self.carrier = lines
+        self.text, self.chain, self.last = slot.text, frozenset(slot.chain), slot.last
+        self.seen, self.taken_at, self.reply, self.prompt = 0, None, False, None
+
+
+def _refresh_taken_notice(notice, number, row, session, report_at, parent, closed_at, open_notice):
+    """(opened, why) for a row on one of NOTICE's own lines. Each row must be that notice's own, in its order, after
+    the report: its enqueue of exactly its text, its textless dequeue, then, once the handoff's turn and any earlier
+    notice's turn are closed, its carrier of the same text linked to that close. Anything else refuses."""
+    at = dated_row(when(row.get('timestamp')), row)
+    kind, operation = row.get('type'), row.get('operation')
+    if at is None or at < report_at or row.get('sessionId') != session or row.get('isSidechain'):
+        return None, 'queue operation in the handoff turn or its tail'
+    if number == notice.enqueue and notice.seen == 0:
+        if kind == 'queue-operation' and operation == 'enqueue' and row.get('content') == notice.text:
+            notice.seen, notice.taken_at = 1, at
+            return None, None
+    elif number == notice.dequeue and notice.seen == 1:
+        if kind == 'queue-operation' and operation == 'dequeue' and row.keys() == QUEUE_KEYS and at >= notice.taken_at:
+            notice.seen, notice.taken_at = 2, at
+            return None, None
+    elif number == notice.carrier and notice.seen == 2:
+        message = row.get('message')
+        if (kind == 'user' and closed_at is not None and open_notice is None and at > notice.taken_at
+                and isinstance(message, dict) and message.get('content') == notice.text
+                and row.get('parentUuid') == parent and row.get('uuid') in notice.chain
+                and linked_notice_origin(row) and row.get('isMeta', False) is False):
+            notice.seen, notice.prompt = 3, row.get('promptId')
+            return notice, None
+        return None, 'non-tool-result user row in the handoff turn or its tail'
+    return None, 'queue operation in the handoff turn or its tail'
+
+
+def _refresh_notice_turn(notice, row, session, parent):
+    """(closed, why) for a row inside NOTICE's own turn: only rows the queue reader followed in that turn's native
+    chain, linked to the last, as context, a reply without a tool, and the end the reader read for it."""
+    kind, uuid = row.get('type'), row.get('uuid')
+    at = _refresh_root_at(row, session)
+    if (at is None or uuid not in notice.chain and kind != 'system' or row.get('parentUuid') != parent
+            or row.get('isMeta', False) is not False):
+        return False, "unlinked row in its own notice's turn"
+    if kind == 'attachment' and _refresh_context(row.get('attachment'), before_handoff=False) and not notice.reply:
+        return False, None
+    if kind == 'assistant':
+        blocks = _refresh_blocks(row, 'assistant')
+        stop = row['message'].get('stop_reason') if blocks else None
+        if (blocks and row.get('error') is None and row.get('isApiErrorMessage', False) is False and not notice.reply
+                and all(block.get('type') in ('thinking', 'text') for block in blocks) and stop in (None, 'end_turn')):
+            notice.reply = stop == 'end_turn'
+            return False, None
+        return False, "a tool or unclassified reply in its own notice's turn"
+    if (kind == 'system' and row.get('subtype') == 'turn_duration' and notice.reply and at == notice.last
+            and type(row.get('durationMs')) is int and row['durationMs'] > 0 and native_task_id(uuid)):
+        return True, None
+    return False, "unclassified row in its own notice's turn"
+
+
+def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_queue, attachments, *, allow_remote,
+                         taken=()):
+    """Prove one contiguous native response and its own dated closure, including parallel result links. TAKEN holds
+    the notices the queue reader proved the seat's own and taken on this launch (_TakenNotice): their own rows alone
+    may follow the report, each in its place."""
+    notices = {}
+    for notice in taken:
+        for number in (notice.enqueue, notice.dequeue, notice.carrier):
+            notices[number] = notice
+    open_notice = None
     line, root = snapshot.rows[index]
     prompt, parent = root.get('promptId', root['uuid']), root['uuid']
     latest = _refresh_root_at(root, session)
@@ -2064,6 +2124,26 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
         if number != line:
             return None, 'unreadable physical row in the handoff turn'
         kind = row.get('type')
+        if number in notices:
+            opened, why = _refresh_taken_notice(notices[number], number, row, session, report_at, parent, closed_at,
+                                                open_notice)
+            if why is not None:
+                return None, why
+            if opened is not None:
+                open_notice, parent, latest = opened, row['uuid'], when(row['timestamp'])
+                seen[parent] = latest
+            continue
+        if open_notice is not None:
+            if kind != 'user' and _refresh_metadata(row, session, parent, open_notice.prompt, latest, False):
+                continue
+            closed, why = _refresh_notice_turn(open_notice, row, session, parent)
+            if why is not None:
+                return None, why
+            parent, latest = row['uuid'], _refresh_root_at(row, session)
+            seen[parent] = latest
+            if closed:
+                open_notice = None
+            continue
         if kind == 'queue-operation':
             at = dated_row(when(row.get('timestamp')), row)
             earlier_wait = (row.keys() == QUEUE_KEYS and row.get('operation') == 'enqueue'
@@ -2163,6 +2243,8 @@ def _refresh_native_turn(snapshot, session, index, handoff_at, report_at, prior_
         return None, 'unreadable physical row in the handoff turn'
     if closed_at is None:
         return None, 'native reply or turn closure is unproved after the handoff'
+    if open_notice is not None or any(notice.seen not in (0, 3) for notice in taken):
+        return None, "its own notice's turn is not proved closed"
     for row in deltas:
         joined = seen.get(row['messageId'])
         if joined is None or joined >= handoff_at:
@@ -3894,8 +3976,10 @@ class ClaudeHarness(Harness):
             index, absorbed = root
             session = Path(record).stem
             prior_queue, attachments = _refresh_prior_queue(snapshot, reader.task_queue.ledger, absorbed)
+            taken = tuple(_TakenNotice(lines, slot) for lines, slot in reader.task_queue.proved_dequeued_notices(
+                snapshot, monitor_launch_scope(record)))
             proof, why = _refresh_native_turn(snapshot, session, index, handoff.at, report.at, prior_queue, attachments,
-                                             allow_remote=allow_remote)
+                                             allow_remote=allow_remote, taken=taken)
             if why is not None:
                 return why, ()
             results, after_handoff, closed_at = proof

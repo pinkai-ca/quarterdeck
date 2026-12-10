@@ -1042,6 +1042,10 @@ class TaskNoticeQueue:
         The snapshot must be the one this queue walked. The ledger counts decoded rows; the snapshot maps their
         ordinals to physical lines, including across cached appends and blank lines.
         """
+        return tuple(lines for lines, _slot in self.proved_dequeued_notices(snapshot, scope))
+
+    def proved_dequeued_notices(self, snapshot, scope):
+        """proved_dequeued_notice_rows, each with its slot: its text, its turn's native chain and its end."""
         if (scope is None or not self.owned_dequeues or self._snapshot is None
                 or self._snapshot() is not (snapshot.kept or snapshot)
                 or snapshot.skipped or not snapshot.ends_newline
@@ -1049,8 +1053,8 @@ class TaskNoticeQueue:
             return ()
         current_launch = scope[1][-1][0]
         return tuple(
-            (snapshot.rows[slot.index - 1][0], snapshot.rows[slot.moved_index - 1][0],
-             snapshot.rows[proof.carrier_index - 1][0])
+            ((snapshot.rows[slot.index - 1][0], snapshot.rows[slot.moved_index - 1][0],
+              snapshot.rows[proof.carrier_index - 1][0]), slot)
             for proof in self.owned_dequeues
             if ((slot := proof.slot).opened == 1 and not slot.invalid and not slot.crossed
                 and self.ledger.unique(slot.text) is slot
