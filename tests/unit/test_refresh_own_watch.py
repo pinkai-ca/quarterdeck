@@ -1035,6 +1035,8 @@ def notice_walk(fault=None):
         enqueue['content'] = 'Synthetic other text.'
     elif fault == 'enqueue-session':
         enqueue['sessionId'] = 'synthetic-other-session'
+    elif fault == 'enqueue-sidechain':
+        enqueue['isSidechain'] = True
     elif fault == 'before-report':
         report_at = claude.when(forms.stamp(12.2))
     elif fault == 'dequeue-content':
@@ -1063,6 +1065,16 @@ def notice_walk(fault=None):
     elif fault == 'reply-tool':
         reply['message'] = dict(reply['message'], stop_reason='tool_use', content=[
             dict(type='tool_use', id='toolu_SyntheticLater', name='Read', input=dict(file_path='/synthetic'))])
+    elif fault == 'turn-meta':
+        context['isMeta'] = True
+    elif fault == 'second-reply':
+        second = dict(reply, uuid='synthetic-callback-second-answer', parentUuid=reply['uuid'],
+                      timestamp=forms.stamp(14.2))
+        notice.chain |= {second['uuid']}
+        end['parentUuid'] = second['uuid']
+        rows.insert(6, second)
+    elif fault == 'end-duration':
+        end['durationMs'] = 0
     elif fault == 'end-time':
         notice.last = claude.when(forms.stamp(20))
     elif fault == 'end-first':
@@ -1086,6 +1098,7 @@ def notice_walk(fault=None):
 @pytest.mark.parametrize('fault, reason', [
     (None, 'closed'),
     ('enqueue-text', 'queue operation'), ('enqueue-session', 'queue operation'), ('before-report', 'queue operation'),
+    ('enqueue-sidechain', 'queue operation'),
     ('dequeue-content', 'queue operation'), ('dequeue-first', 'queue operation'),
     ('carrier-parent', 'non-tool-result user row'), ('carrier-chain', 'non-tool-result user row'),
     ('carrier-text', 'non-tool-result user row'), ('carrier-before-close', 'non-tool-result user row'),
@@ -1094,6 +1107,9 @@ def notice_walk(fault=None):
     ('turn-parent', "unlinked row in its own notice's turn"),
     ('turn-chain', "unlinked row in its own notice's turn"),
     ('reply-tool', "a tool or unclassified reply in its own notice's turn"),
+    ('turn-meta', "unlinked row in its own notice's turn"),
+    ('second-reply', "a tool or unclassified reply in its own notice's turn"),
+    ('end-duration', "unclassified row in its own notice's turn"),
     ('end-time', "unclassified row in its own notice's turn"), ('end-first', "unclassified row in its own notice's turn"),
 ])
 def test_each_accepted_row_is_proved_that_notices_own(fault, reason):
