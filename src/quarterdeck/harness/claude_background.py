@@ -2570,7 +2570,8 @@ class BashRelaunchQueue:
                 or task.invalid or task.call in self.background.unknown_calls or task.phase != 'pending'
                 or task.latest > self.turn_end[0]):
             return False
-        if (task.bash_ack is not None and self.version == LINKED_VERSION and not self.bridge_seen
+        # Measured with and without Remote Control: a bridge written before the turn's end changes none of the order.
+        if (task.bash_ack is not None and self.version == LINKED_VERSION
                 and self.checkpoint == 'cost-state' and task.latest < self.turn_end[0]
                 and text == shell_notice_text(task, 'killed', task.bash_ack)):
             self.exit = OrdinaryBashExit(task, 'ordinary-bash', at, self.turn_end[1])
