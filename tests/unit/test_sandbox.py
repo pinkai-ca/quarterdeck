@@ -46,10 +46,14 @@ def test_program_folders_follow_the_links_to_the_install_prefix_and_never_bind_t
     assert sandbox.program_folders(("nothing-here",), path, home) == [home / ".local" / "bin"], "a program not found binds nothing; the PATH entry is bound even so"
 
 
-def test_no_folder_bound_back_is_the_home_or_contains_it(short_test_folder):
-    """Every bind back follows the home's tmpfs, so a folder at or above the home would show it again."""
+def test_no_folder_bound_back_is_the_home_or_contains_it():
+    """Every bind back follows the home's tmpfs, so a folder at or above the home would show it again.
 
-    with short_test_folder() as temporary:
+    Its folder is its own private one under /tmp, a root the jail hides, wherever the run's socket anchor lies: it
+    makes no socket, and the folders bound back are those below such a root (sandbox.hidden_folders)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix='qdj-', dir='/tmp') as temporary:
         above = Path(temporary)/'tools'
         home = above/'operator-home'
         (home/'bin').mkdir(parents=True)
