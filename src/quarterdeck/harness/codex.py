@@ -130,6 +130,13 @@ def records(home: Path) -> list[Path]:
     return records_matching(home, "sessions/*/*/*/rollout-*.jsonl")
 
 
+def compressed_record_path(record: Path) -> Path | None:
+    """The native compressor's replacement path, whose bytes our reader cannot interpret."""
+    if record.suffix == '.jsonl' and record.name.startswith('rollout-'):
+        return record.with_suffix('.jsonl.zst')
+    return None
+
+
 def first_timestamp(record: Path) -> datetime | None:
     return next((when(e["timestamp"]) for e in entries(record) if e.get("timestamp")), None)
 
@@ -859,7 +866,10 @@ class CodexHarness(Harness):
             scope["sandbox_mode"] = "danger-full-access"  # law: can-post
             scope["approval_policy"] = "never"
             scope["allow_login_shell"] = False  # no command reads the operator's login startup files
-            scope.setdefault("features", {})["shell_snapshot"] = False  # and no snapshot of a login shell is kept
+            features = scope.setdefault("features", {})
+            features["shell_snapshot"] = False  # and no snapshot of a login shell is kept
+            # The native compressor replaces cold JSONL files with .jsonl.zst, which this reader cannot use.
+            features["local_thread_store_compression"] = False
             scope.pop("sandbox_workspace_write", None)
             if not seat.human_session:
                 scope.setdefault('tools', {})['experimental_request_user_input'] = {'enabled': False}
@@ -867,7 +877,8 @@ class CodexHarness(Harness):
         return credential(pool, home / self.credential_file, "OPENAI_API_KEY")
 
     def launch(self, seat: SeatSpec, pool: Pool, home: Path, brief: Path, resume: str | None, first: str | None) -> Launch:
-        argv = [self.program, "--no-daemon", "-c", f"developer_instructions={json.dumps(brief.read_text())}"]
+        argv = [self.program, "--no-daemon", "-c", f"developer_instructions={json.dumps(brief.read_text())}",
+                "-c", "features.local_thread_store_compression=false"]
         if not seat.human_session:
             argv += ['-c', 'tools.experimental_request_user_input.enabled=false']
         if seat.model:

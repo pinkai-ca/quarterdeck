@@ -101,6 +101,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `model_adoption.py` | each harness's evidence for writing a running model as a launch identifier in `qd set --adopt` |
 | `remote_session.py` | which seat a commit of the ship folder came from, by the session trailer its program writes and the session that seat's home records; the service's alone, in no reader's stamp set |
 | `record_file.py` | the one opener of a seat's program record: no link at its name or on the way from the seat folder, no fifo, socket or device, only this user's own regular file with one name; one read at most a bound (1 GiB for streamed Claude, 128 MiB for ordinary JSON lines, 512 MiB for SQLite with its log), refused past it; the status line's word on a record near or past its bound |
+| `record_presence.py` | metadata-only checks of ledger-known native record availability for `qd doctor`, including retained copies and unreadable representations |
 | `limits.py` | usage windows and walls |
 | `muse.py` | Muse's native launch and adapter interfaces, measured at 1.4.20; [Muse contract facts](MUSE.md) |
 | `muse_home.py` | Muse's native HOME/XDG layout kept to its owner alone (0700, set through descriptors), contributor-off settings seed and same-home startup proof |

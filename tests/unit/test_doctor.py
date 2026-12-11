@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import sys
 import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
 
 from pathlib import Path
 
 import pytest
 
 from quarterdeck import cli, doctor
+from quarterdeck.ledger import Ledger
+from quarterdeck.record_location import destination
 from quarterdeck.ship import Pool, ShipError, load
 
 
@@ -26,6 +30,83 @@ def test_disk_pressure_is_still_a_named_failure(drydock: Path, monkeypatch):
     monkeypatch.setattr(doctor.watch, 'disks', lambda paths: [('synthetic-root', 95)])
     check = next(c for c in doctor.checks(load(drydock)) if c.name == 'disk')
     assert not check.passed and check.detail == 'nearly full: synthetic-root 95%'
+
+
+def test_doctor_counts_only_distinct_absent_native_record_sources(drydock, capsys, monkeypatch):
+    runtime = load(drydock).runtime
+    home = runtime / 'seats' / 'private-seat' / 'home'
+    home.mkdir(parents=True)
+    existing, missing, retired, unreadable = (home / f'{name}.jsonl' for name in
+                                               ('existing', 'absent', 'retired', 'unreadable'))
+    existing.write_text('synthetic private content')
+    retained = destination(retired)
+    assert retained is not None
+    retained.parent.mkdir(parents=True)
+    retained.write_text('synthetic retained content')
+    with Ledger(runtime / 'ledger.sqlite') as book:
+        book.db.executemany(
+            'INSERT INTO turns (record, turn, seat, pool, order_id) VALUES (?, ?, ?, ?, ?)',
+            [(str(path), index, 'private-seat', 'sample', '') for index, path in enumerate(
+                (existing, missing, missing, retired, unreadable))])
+        book.mark_record(missing, 'private-seat', 'sample', 'synthetic old reading')
+
+    stat = Path.stat
+
+    def read(path, *args, **kwargs):
+        if path == unreadable:
+            raise PermissionError('synthetic unreadable evidence')
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', read)
+    _, out = run(capsys, '--ship', str(drydock), 'doctor')
+    [line] = [line for line in out.splitlines() if 'native records' in line]
+    assert line == 'FAIL  native records · 1 missing · 1 unreadable'
+
+
+def test_doctor_distinguishes_an_unreadable_ledger_from_missing_records(tmp_path):
+    (tmp_path / 'ledger.sqlite').write_text('synthetic unreadable ledger')
+    result = doctor.native_record_check(tmp_path)
+    assert not result.passed and result.detail == 'ledger record inventory unreadable'
+
+
+def test_doctor_counts_a_missing_record_known_only_from_launches(tmp_path):
+    source = tmp_path / 'absent.jsonl'
+    at = datetime(2026, 12, 11, tzinfo=timezone.utc)
+    with Ledger(tmp_path / 'ledger.sqlite') as book:
+        assert book.provenance.remember(source, 'private-seat', 'sample', at)
+        assert book.provenance.remember(source, 'private-seat', 'sample', at + timedelta(hours=1))
+    result = doctor.native_record_check(tmp_path)
+    assert not result.passed and result.detail == '1 missing · 0 unreadable'
+
+
+def test_doctor_reads_a_ledger_without_launch_or_accounting_tables(tmp_path):
+    path = tmp_path / 'ledger.sqlite'
+    source = tmp_path / 'absent.jsonl'
+    with sqlite3.connect(path) as book:
+        book.execute('CREATE TABLE turns (record TEXT)')
+        book.execute('CREATE TABLE records (record TEXT)')
+        for table in ('turns', 'records'):
+            book.execute(f'INSERT INTO {table} (record) VALUES (?)', (str(source),))
+    before = path.read_bytes()
+    result = doctor.native_record_check(tmp_path)
+    assert not result.passed and result.detail == '1 missing · 0 unreadable'
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('retired', [False, True], ids=['original-home', 'retired-home'])
+def test_doctor_reports_an_unsupported_codex_representation_as_unreadable(tmp_path, retired):
+    runtime = tmp_path / 'runtime'
+    path = runtime / 'seats' / 'private-seat' / 'home' / 'rollout-generated.jsonl'
+    compressed = path.with_suffix('.jsonl.zst')
+    if retired:
+        compressed = destination(compressed)
+        assert compressed is not None
+    compressed.parent.mkdir(parents=True)
+    compressed.write_bytes(b'synthetic compressed representation')
+    with Ledger(runtime / 'ledger.sqlite') as book:
+        book.mark_record(path, 'private-seat', 'sample', 'synthetic old reading')
+    result = doctor.native_record_check(runtime)
+    assert not result.passed and result.detail == '0 missing · 1 unreadable'
 
 
 def test_the_drydock_passes_every_check_on_a_machine_that_runs_the_tests(drydock: Path, capsys):

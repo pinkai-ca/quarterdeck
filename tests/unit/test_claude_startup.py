@@ -9,12 +9,35 @@ import pytest
 from quarterdeck import check
 from quarterdeck import ship as shipmod
 from quarterdeck.door import Door
-from quarterdeck.harness.claude import ClaudeHarness
+from quarterdeck.harness.claude import ClaudeHarness, TRANSCRIPT_RETENTION_DAYS
 from quarterdeck.harness.types import _cells
 from quarterdeck.seat import Seat
 from quarterdeck.ship import Pool, SeatSpec
 from quarterdeck.tmux import ControlFrame
 from tests.conftest import FIXTURES
+
+
+@pytest.mark.parametrize('human', [False, True])
+def test_launch_retains_transcripts_using_its_effective_settings(tmp_path, human):
+    home = tmp_path / 'home'
+    home.mkdir()
+    (home / 'settings.json').write_text('{"cleanupPeriodDays": 7}\n')
+    template = tmp_path / 'template'
+    template.mkdir()
+    (template / 'settings.json').write_text('{"cleanupPeriodDays": 9, "spinnerTipsEnabled": false}\n')
+    seat = SeatSpec('probe', 'crew', 'worker', 'claude', ('sample',), cwd=tmp_path, human_session=human,
+                    settings={'cleanupPeriodDays': 11, 'language': 'English'})
+    pool = Pool('sample', 'anthropic')
+    adapter = ClaudeHarness()
+
+    adapter.build_home(home, seat, pool, template)
+    launch = adapter.launch(seat, pool, home, tmp_path / 'brief.md', None, None)
+    settings = json.loads((home / 'settings.json').read_text())
+
+    assert settings['cleanupPeriodDays'] == TRANSCRIPT_RETENTION_DAYS == 3650
+    assert settings['spinnerTipsEnabled'] is False and settings['language'] == 'English'
+    assert launch.env['CLAUDE_CONFIG_DIR'] == str(home)
+    assert launch.argv[launch.argv.index('--setting-sources') + 1] == 'user'
 
 
 def frame(name):

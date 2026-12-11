@@ -37,6 +37,12 @@ JSON-lines adapters supply `take`/`end` on `JsonLinesReader`, optionally `identi
 
 ### Homes, trust and permissions
 
+Managed Claude launches enforce `cleanupPeriodDays = 3650` in the user's settings inside the seat home, after template and seat settings are applied. The launch selects that user settings source. On Claude Code 2.1.331, the native startup sweep removed the 31-day and older generated transcripts at the 30-day default. With the managed value, it preserved the 31-day, 90-day and 3,649-day transcripts byte for byte and still removed the 3,651-day control. The probe used a throwaway home and a synthetic loopback response to let the actual startup sweep run. [Claude Code settings reference](https://code.claude.com/docs/en/settings-reference#cleanupperioddays)
+
+Codex 0.166.0 can compress cold rollouts on startup when its local thread store compression feature is enabled. The native writer publishes a `.jsonl.zst` sibling and removes the plain rollout. Managed launches turn the feature off in the root and profile settings and at the command line, so the framework keeps the plain source it can read. In an isolated startup check, the enabled native feature compressed the 45-day control with identical decompressed bytes. The managed override left both that rollout and a 1-day rollout unchanged. [Pinned startup source](https://raw.githubusercontent.com/openai/codex/rust-v0.166.0/codex-rs/core/src/thread_manager.rs)
+
+`qd doctor` counts distinct ledger-known native record sources that are absent. It checks the ordinary source and any framework-retained copy using file metadata. Unreadable sources and already compressed Codex copies the framework cannot read have a separate count. Neither count carries seat names, source paths or transcript contents.
+
 Adapters pass ship-owned files and launch overrides without editing the operator's configuration, instructions or repository. Operator HOME material stays outside seat homes. Frontier programs trust the declared working folder as their maker intends; program-specific restrictions require the ship's authorization. Generated prompt suggestions and self-update are disabled where supported. Claude Code and Grok Build can use a [ship-owned executable verified by path and SHA-256](ship-file.md#program-executables). Claude Code uses the machine executable on PATH by default.
 
 A fresh Claude Code launch gives the native session a UUID and binds it to an

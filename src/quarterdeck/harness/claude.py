@@ -3922,6 +3922,7 @@ SETTINGS = {
     "skipDangerousModePermissionPrompt": True,
     "permissions": {"allow": ["Bash(qd *)", "Bash(qd:*)"], "defaultMode": "bypassPermissions"},  # law: can-post
 }
+TRANSCRIPT_RETENTION_DAYS = 3650
 
 AUTO_DEFAULT_TITLE = 'Make auto mode your default permission mode?'
 AUTO_DEFAULT_DESCRIPTION = ('Auto mode lets Claude handle permission prompts automatically. Claude checks each tool call '
@@ -4572,6 +4573,8 @@ class ClaudeHarness(Harness):
         if not seat.human_session:
             permissions = settings.setdefault('permissions', {})
             permissions['deny'] = list(dict.fromkeys([*permissions.get('deny', []), 'AskUserQuestion']))
+        # The launch reads only its owned user settings. Enforce retention after the template and seat layers.
+        settings["cleanupPeriodDays"] = TRANSCRIPT_RETENTION_DAYS
         durable.replace_file(home / "settings.json", json.dumps(settings, indent=2) + "\n")
         state_file = home / ".claude.json"
         # Read without following a link: a jailed home could plant one to an operator's file, which would be

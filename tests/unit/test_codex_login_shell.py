@@ -69,3 +69,20 @@ def test_neither_a_template_nor_a_seats_settings_turns_them_back_on(tmp_path, so
         assert scope["sandbox_mode"] == "danger-full-access"
     if source == "template":
         assert config["features"]["unified_exec"] is True, "a template's other features are kept"
+
+
+def test_codex_retains_plain_rollouts_against_template_and_profile_settings(tmp_path):
+    template = """[features]
+local_thread_store_compression = true
+[profiles.example.features]
+local_thread_store_compression = true
+"""
+    seat = spec(human_session=True, settings={"features": {"local_thread_store_compression": True}})
+    config = built(tmp_path, seat=seat, template=template)
+    assert all(scope["features"]["local_thread_store_compression"] is False for scope in scopes(config))
+
+    brief = tmp_path / 'brief.md'
+    brief.write_text('Synthetic brief')
+    home = tmp_path / "runtime" / "seats" / "worker-example" / "home"
+    launch = harness.get("codex").launch(seat, shipmod.Pool("pool-example", "openai"), home, brief, None, None)
+    assert 'features.local_thread_store_compression=false' in launch.argv
