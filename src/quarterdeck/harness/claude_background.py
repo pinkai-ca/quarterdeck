@@ -7,7 +7,7 @@ Each evidence form trusts only the exact versions measured to record it the same
 an unmeasured version, including any later one, stays unknown.
 """
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -400,16 +400,22 @@ def resume_lineage(row, session):
 def stopped_resume_notice(entry, session, binding=UNBOUND):
     """The measured 2.1.331 resume notice for a task the previous process left running. Whether that task's output
     was delivered is not in the record. Return only its identities for a separate durable proof."""
-    message = entry.get('message')
     if (entry.get('type') != 'user' or binding.measured('bash-restart', entry.get('version')) != LINKED_VERSION
-            or not linked_root(entry, session)
-            or entry.get('origin') != {'kind': 'task-notification'} or entry.get('rowSource') != 'harness'
-            or entry.get('promptSource') != 'system' or entry.get('queueSkipAttachments') is not True
-            or entry.get('queueTranscriptOnly') is not True or not native_task_id(entry.get('promptId'))
-            or entry.keys() & {'turnPromptId', 'turnOrigin'}
-            or not isinstance(message, dict) or message.get('role') != 'user'):
+            or (text := stopped_transcript_text(entry, session)) is None):
         return None
-    return stopped_resume_text(message.get('content'))
+    return stopped_resume_text(text)
+
+
+def stopped_transcript_text(entry, session):
+    """The native transcript-only carrier shared by the two stopped forms."""
+    message = entry.get('message')
+    if (linked_root(entry, session) and entry.get('origin') == {'kind': 'task-notification'}
+            and entry.get('rowSource') == 'harness' and entry.get('promptSource') == 'system'
+            and entry.get('queueSkipAttachments') is True and entry.get('queueTranscriptOnly') is True
+            and native_task_id(entry.get('promptId')) and not entry.keys() & {'turnPromptId', 'turnOrigin'}
+            and isinstance(message, dict) and message.get('role') == 'user'
+            and isinstance(message.get('content'), str)):
+        return message['content']
 
 
 def stopped_resume_text(text):
@@ -423,6 +429,21 @@ def stopped_resume_text(text):
             and fields['status'] == 'stopped' and native_task_id(fields['task-id'])
             and native_task_id(fields['tool-use-id']) and rest == {'note': STOPPED_NOTE}):
         return fields['tool-use-id'], fields['task-id']
+
+
+AGGREGATE_STOPPED_HEADER = re.compile(r'\s*(?:<task-id>[^<>]+</task-id>\s*){2,}<status>stopped</status>\s*')
+
+
+def aggregate_stopped_text(text):
+    """A stopped transcript groups distinct task labels and has no call or outcome evidence."""
+    envelope = NOTICE_ENVELOPE.fullmatch(text)
+    if envelope is None or AGGREGATE_STOPPED_HEADER.fullmatch(envelope[1]) is None:
+        return False
+    labels = [label.strip() for label in re.findall(r'<task-id>([^<>]+)</task-id>', envelope[1])]
+    note = _header(envelope[2])
+    return (all(labels) and len(labels) == len(set(labels))
+            and bool(text.partition('<summary>')[2].partition('</summary>')[0].strip())
+            and note is not None and note.keys() == {'note'} and bool(note['note'].strip()))
     return None
 
 
@@ -532,7 +553,7 @@ class QueueRequest:
 class QueueSlot:
     """One native enqueue of this record, followed to its own consumption: a textless dequeue at the exact head and
     its one recorded carrier, or the exact item removed as absorbed_mid_turn into the turn open at its enqueue
-    through its one bound attachment. Only the absorbing form can prove queue consumption without a dated end."""
+    through its one bound attachment. A transcript-only stop has a separate transport proof and no consuming turn."""
     text: str | None
     at: datetime | None
     index: int  # its row's place in the record
@@ -552,6 +573,8 @@ class QueueSlot:
     recorded_attachment: str | None = None
     reply_seen: bool = False
     request_reply: tuple[QueueRequest, str, datetime] | None = None
+    notice_carriers: int = 0  # task-notification user rows of its exact text, including competing carriers
+    transcript_end: datetime | None = None  # latest evidence in the transcript-only transport
     legacy: str = 'queued'  # its position in the old reader's FIFO reading (_legacy_operation): turns only, never proof
     legacy_moved_at: datetime | None = None
 
@@ -600,6 +623,7 @@ class QueueLedger:
         self.contest = None  # an open QueueContest, until the next prompt row or queue operation
         self.launches = None  # this record's launches from the ship's own journal (claude_watch.record_launch_times)
         self.legacy_queue = []  # the old reader's FIFO of the same slots (_legacy_operation)
+        self.transcript_prefix = deque(maxlen=5)  # the native rows immediately before a transcript-only carrier
 
     def proved(self, slot):
         """The linked, dated completion required for turn and ownership readings."""
@@ -610,7 +634,7 @@ class QueueLedger:
         first, last = None, None
         while slot is not None:
             if (not slot.exact or slot.position not in ('dequeued', 'removed') or slot.opened != 1
-                    or slot.invalid or len(self.by_text[slot.text]) != 1
+                    or slot.invalid or slot.transcript_end is not None or len(self.by_text[slot.text]) != 1
                     or slot.removal is not None and any(self.removal_ids[value] != 1 for value in slot.removal)):
                 return None
             end = slot.last if not slot.crossed else None
@@ -654,10 +678,52 @@ class QueueLedger:
         return (self.dequeued_slot(slot, dequeue_index)
                 and slot.opened == 1 and slot.opened_at == at and slot.chain == {uuid})
 
-    def observe(self, row, at):
+    def transcript_span(self, slot):
+        if (slot is not None and slot.transcript_end is not None and slot.notice_carriers == 1
+                and not slot.invalid and self.dequeued_slot(slot, slot.moved_index)):
+            return ConsumptionSpan(slot.at, slot.transcript_end)
+
+    def _observe_transcript(self, row, at, line):
+        message = row.get('message')
+        text = message.get('content') if isinstance(message, dict) else None
+        slot = self.unique(text)
+        if slot is None:
+            return
+        slot.notice_carriers += 1
+        if (slot.notice_carriers != 1 or not self.dequeued_slot(slot, self.count - 4)
+                or slot.index != self.count - 5 or row.get('version') != LINKED_VERSION
+                or stopped_transcript_text(row, self.session) is None or dated_row(at, row) is None
+                or set(message) != {'role', 'content'} or 'turnPosition' in row
+                or not native_task_id(row.get('uuid')) or row['uuid'] == row.get('parentUuid')
+                or not aggregate_stopped_text(text)):
+            return
+        prefix = self.transcript_prefix
+        if line is None or [number for number, _ in prefix] != list(range(line - 5, line)):
+            return
+        # The matched stop pair is followed by a textless enqueue/dequeue and the empty history checkpoint.
+        # The carrier is written after those rows, though dated just before the second enqueue.
+        (_, enqueue), (_, dequeue), (_, history) = list(prefix)[2:]
+        enqueued, dequeued = when(enqueue.get('timestamp')), when(dequeue.get('timestamp'))
+        checkpoint = file_history_checkpoint(history)
+        if (enqueue.keys() == dequeue.keys() == self.QUEUE_KEYS
+                and enqueue['type'] == dequeue['type'] == 'queue-operation'
+                and enqueue['operation'] == 'enqueue' and dequeue['operation'] == 'dequeue'
+                and enqueue['sessionId'] == dequeue['sessionId'] == self.session
+                and dated_row(enqueued, enqueue) is not None and dated_row(dequeued, dequeue) is not None
+                and checkpoint is not None and checkpoint.utcoffset() is not None
+                and slot.moved_at < at and enqueued - at == timedelta(milliseconds=1)
+                and enqueued < dequeued <= checkpoint):
+            slot.transcript_end = checkpoint
+
+    def observe(self, row, at, *, line=None):
         self.current = None
         self.count += 1
         kind = row.get('type')
+        origin = row.get('origin')
+        if kind == 'user' and isinstance(origin, dict) and origin.get('kind') == 'task-notification':
+            self._observe_transcript(row, at, line)
+        if line is not None:
+            self.transcript_prefix.append((line, row))
         if kind in ('derived-from', 'queue-operation') or kind == 'system' and row.get('subtype') == 'compact_boundary':
             self.contest = None  # unresolved: its candidates stay uncertain
         if kind == 'derived-from':
@@ -1140,6 +1206,10 @@ class TaskNoticeQueue:
 
     def hold_span(self, hold):
         if hold.cause not in self.NAMED | self.ATTRIBUTION:
+            if hold.cause == 'recorded-carrier-unmatched':
+                span = self.ledger.transcript_span(hold.slot)
+                if span is not None:
+                    return span
             return self.ledger.consumption_span(hold.slot, queue_only=True)
         return None
 
@@ -1161,6 +1231,11 @@ class TaskNoticeQueue:
         spans.update(span for carrier in self.provisional_owners.values()
                      if (span := self.ledger.consumption_span(carrier)) is not None)
         return sorted(spans, key=lambda span: (span.first, span.last))
+
+    def consumed_transcripts(self, scope):
+        """The individual transcript-only queue items whose transport still fits a joined launch."""
+        return {slot for cause, slot in self.holds if cause == 'recorded-carrier-unmatched'
+                and launch_window_owns(self.ledger.transcript_span(slot), scope)}
 
     def hold_details(self, *, also=()):
         causes = self.causes - {'stopped'} | set(also)

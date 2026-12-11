@@ -22,6 +22,7 @@ import shlex
 import sys
 import urllib.error
 import urllib.request
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1232,7 +1233,7 @@ def _recorded_inputs(record: Path, snapshot, binding=UNBOUND) -> list[Input]:
         at = when(row.get('timestamp'))
         scheduled = None
         if complete:
-            task_queue.ledger.observe(row, at)  # every complete row, before any reader takes it
+            task_queue.ledger.observe(row, at, line=line)  # every complete row, before any reader takes it
             scheduled = scheduled_fire.take(row, next((item.text for item, phase in queued if phase == 'queued'), None))
         if task_queue.callback is not None:
             task_queue.advance_callback(row, at, complete=complete,
@@ -2597,8 +2598,8 @@ class _Reader(JsonLinesReader):
             state = replace(state, queue_error='unknown queue operation')
         monitor_held, owner_failed = self.monitor_proof()
         expiry = self.task_queue.expiry_spans()
-        expiry_held = launch_window_held(
-            expiry, monitor_launch_scope(self.record) if expiry else None)  # a discharged hold outside one launch
+        expiry_scope = monitor_launch_scope(self.record) if expiry else None
+        expiry_held = launch_window_held(expiry, expiry_scope)  # a discharged hold outside one launch
         proof_causes = ((UNPROVED_MONITOR_LAUNCH,) if monitor_held else ()) + (
             ('monitor-callback-owner-unproved',) if owner_failed else ()) + (
             ('consumption-launch-unproved',) if expiry_held else ())
@@ -2606,7 +2607,7 @@ class _Reader(JsonLinesReader):
         if self.unproved_turns:
             state = replace(state, completed_turns=tuple(turn for turn in state.completed_turns
                                                          if turn.index not in self.unproved_turns))
-        state = self.retire_consumed(state)
+        state = self.retire_consumed(state, expiry_scope)
         state, unrecorded = self.held_unrecorded(state)
         other_notice = (self.task_queue.causes - {'stopped'} or self.task_queue.pending is not None
                         or self.task_queue.callback is not None or monitor_held or owner_failed)
@@ -2658,19 +2659,29 @@ class _Reader(JsonLinesReader):
                                 unrecorded_queued=(state.queued or ()).count(UNRECORDED) if unrecorded else 0)
         return state
 
-    def retire_consumed(self, state):
-        """The ordinary queue list without each enqueue whose carrier turn this reading completes, by the same proof:
-        its turn stands in the completed turns only where the reading proves the whole consumption and its launch.
-        The list is then read from the queue's own entries, in order, so the very entry bound to that enqueue row goes
-        and an equal text elsewhere keeps its place. The walk keeps every entry, so a later duplicate, carrier or
-        launch change brings it back on the next reading."""
+    def retire_consumed(self, state, scope):
+        """Retire only the ordinary queue entries bound to a proved carrier turn or transcript transport.
+
+        The walk retains each enqueue, so a later duplicate, carrier or launch change can bring it back."""
+        if state.queued is None:
+            return state
         completed = {turn.index for turn in state.completed_turns}
         consumed = {slot for slot, index in self.carrier_turns if index in completed}
         listed = [slot for slot in self.queue_slots if slot.phase in ('queued', 'pending')]
-        if (state.queued is None or not any(slot.enqueue in consumed for slot in listed)
-                or sorted(slot.text for slot in listed) != sorted(state.queued)):
-            return state  # nothing proved here, or entries that do not account for the list: left as read
-        return replace(state, queued=tuple(slot.text for slot in listed if slot.enqueue not in consumed))
+        queued = state.queued
+        if (any(slot.enqueue in consumed for slot in listed)
+                and sorted(slot.text for slot in listed) == sorted(queued)):
+            queued = tuple(slot.text for slot in listed if slot.enqueue not in consumed)
+        if scope is not None and (transcripts := self.task_queue.consumed_transcripts(scope)):
+            # The textless pair can leave a separate unrecorded placeholder outside the ordinary slots.
+            # A unique listed notice still accounts for its own one occurrence.
+            occurrences = Counter(queued)
+            listed_text = Counter(slot.text for slot in listed)
+            retired = {slot.text for slot in listed if slot.enqueue in transcripts
+                       and occurrences[slot.text] == listed_text[slot.text] == 1}
+            if retired:
+                queued = tuple(text for text in queued if text not in retired)
+        return replace(state, queued=queued) if queued != state.queued else state
 
     def answering_notice(self) -> bool:
         """No turn is open, the program's own notice came within the grace and no assistant row has followed it.
@@ -2685,7 +2696,7 @@ class _Reader(JsonLinesReader):
             return True
         return (self.clock() - at).total_seconds() < NOTICE_GRACE_SECONDS
 
-    def take(self, entry: dict) -> None:
+    def take(self, entry: dict, *, line=None) -> None:
         # These errors prove an end only at the tail. Keep the open turn in the walk
         # so a subsequent row can still belong to it, including on cached appends.
         self.plan_limit_at = None
@@ -2710,7 +2721,7 @@ class _Reader(JsonLinesReader):
             self.observe_queued_compaction(entry, at)
         self.scheduled_text = None
         if entry is not self.unterminated:
-            self.task_queue.ledger.observe(entry, at)  # every complete row, before any reader takes it
+            self.task_queue.ledger.observe(entry, at, line=line)  # every complete row, before any reader takes it
             head = next((slot.text for slot in self.queue_slots if slot.phase == 'queued'), None)
             self.scheduled_text = self.scheduled_fire.take(entry, head)
         duration = kind == 'system' and entry.get('subtype') == 'turn_duration'
@@ -3010,7 +3021,7 @@ class _Reader(JsonLinesReader):
                 self.unknown_tools(*gap)
                 gap = next(diagnostics, None)
             try:
-                self.take(entry)
+                self.take(entry, line=line)
             except (TypeError, ValueError, AttributeError, KeyError):
                 self.unknown_tools()  # a row this reader could not take
         while gap is not None:

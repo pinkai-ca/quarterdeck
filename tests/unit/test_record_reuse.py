@@ -108,9 +108,9 @@ def test_growing_noninput_steps_do_not_replay_old_native_state_or_input_walks(tm
     record.begin('Synthetic active input','synthetic','low')
     reader.read(record.path);reader.inputs(record.path)
     taken=[];walked=[];take=reader._Reader.take;rows=reader.input_rows
-    def track(self,entry):
+    def track(self, entry, **kwargs):
         taken.append(entry)
-        return take(self,entry)
+        return take(self, entry, **kwargs)
     def inputs(*args,**kwargs):
         walked.append(True)
         return rows(*args,**kwargs)
