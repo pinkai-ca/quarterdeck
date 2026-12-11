@@ -7,6 +7,7 @@ No Facts, record state or screen is reused by this scheduler.
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -24,7 +25,37 @@ def fingerprint(path):
         info = path.lstat()
     except FileNotFoundError:
         return None
+    return _stamp(info)
+
+
+def _stamp(info):
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+REQUEST_SCAN_LIMIT = 4096
+
+
+def request_snapshot(folder):
+    """Visible requests and claims at this check. The directory stamp only fences the listing."""
+    before = fingerprint(folder)
+    if before is None:
+        return ()
+    if not stat.S_ISDIR(before[2]):
+        raise OSError('request directory unreadable')
+    visible = []
+    with os.scandir(folder) as entries:
+        for count, entry in enumerate(entries, 1):
+            if count > REQUEST_SCAN_LIMIT:
+                raise OSError('request directory exceeds status scan bound')
+            if not entry.name.endswith(('.json', '.claimed')):
+                continue
+            info = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError('request entry unreadable')
+            visible.append((entry.name, _stamp(info)))
+    if fingerprint(folder) != before:
+        raise OSError('request directory changed during status scan')
+    return tuple(sorted(visible))
 
 
 # What the service writes itself, on every pass or with each collection: a change there is the service's own
@@ -89,7 +120,7 @@ def runtime_hints():
 
 
 def inputs(ship):
-    """Bounded metadata: fixed directories and one shallow listing per declared seat.
+    """Bounded metadata: fixed directories, visible requests and one shallow listing per declared seat.
 
     Immutable post/atomic attempt writes change their parent. Journals live one level below pending,
     and seat metadata is checked by file, so an in-place update requests a reading too. A seat's folder
@@ -106,8 +137,9 @@ def inputs(ship):
     paths += [runtime / name for name in (
         'post', 'post/store', 'post/attempts', 'post/pending', 'post/imports',
         'post/forwarded', 'post/outbound', 'post/drop', 'post/group-holds',
-        'post/structure-waits', 'post/delivery-hold', *RUNTIME_SOURCES, *runtime_hints(),
+        'post/structure-waits', 'post/delivery-hold', *runtime_hints(),
     )]
+    paths.extend(runtime / name for name in RUNTIME_SOURCES if name != 'requests')
     if getattr(ship, "release_sources", ()):
         paths.extend(runtime / "program-releases" / source / "state.json" for source in ship.release_sources)
     for name in sorted(ship.seats):
@@ -124,7 +156,9 @@ def inputs(ship):
             except OSError:
                 return None
     try:
-        return tuple((str(path), fingerprint(path)) for path in paths)
+        requests = runtime / 'requests'
+        return ((str(requests), request_snapshot(requests)),
+                *((str(path), fingerprint(path)) for path in paths))
     except OSError:
         return None  # an unreadable hint cannot certify that nothing changed
 

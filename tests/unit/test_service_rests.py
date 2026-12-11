@@ -8,7 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import accounting_health, service as servicemod, service_status, service_wait, ship as shipmod
+from quarterdeck import accounting_health, request_queue, service as servicemod
+from quarterdeck import service_status, service_wait, ship as shipmod
+from quarterdeck.service_timing import StatusMetadataSource, StatusTrigger
 from quarterdeck.service import Service
 
 
@@ -220,6 +222,110 @@ def test_each_kept_input_still_requests_a_reading(tmp_path):
         after = service_status.inputs(ship)
         assert after != before
         before = after
+
+
+@pytest.fixture
+def request_status(tmp_path, monkeypatch):
+    ship = hinted_ship(tmp_path)
+    clock = [0.0]
+    monkeypatch.setattr(servicemod.time, 'monotonic', lambda: clock[0])
+    service = Service(ship, SimpleNamespace(clients_attached=lambda sessions: True))
+    service.heartbeat = lambda: None
+    calls = []
+    service.publish_status = lambda: calls.append((service.status_sample.trigger, service.status_sample.metadata_sources))
+
+    def check():
+        service.status_due()
+        clock[0] += servicemod.FULL_STATUS_INTERVAL + 1
+
+    try:
+        yield service, calls, check
+    finally:
+        service.ledger.close()
+
+
+def test_a_held_dispatch_retry_preserves_the_hint_and_the_periodic_deadline(request_status):
+    service, calls, check = request_status
+    request = request_queue.enqueue(service.runtime, 'relaunch', dict(seat='worker', resume=True), name='held')
+
+    def wait(data):
+        assert request.with_suffix('.claimed').read_bytes() == request.read_bytes()
+        service.request_wait = ('turn-open', 'waiting for the current turn')
+
+    service.answer = wait
+    service.requests()
+    check()
+    before = service_status.inputs(service.ship)
+    for _ in range(4):
+        service.requests()
+        assert not request.with_suffix('.claimed').exists()
+        assert service_status.inputs(service.ship) == before
+        check()
+    assert [trigger for trigger, _ in calls] == [StatusTrigger.FIRST]
+    check()
+    assert [trigger for trigger, _ in calls] == [StatusTrigger.FIRST, StatusTrigger.PERIODIC]
+
+
+def test_request_changes_still_schedule_full_status(request_status):
+    service, calls, check = request_status
+    check()
+    request = request_queue.enqueue(service.runtime, 'relaunch', dict(seat='worker', resume=True), name='settled')
+    check()  # admission
+    meta = request_queue.metadata(request)
+    request_queue.hold(request, meta, 'turn-open', 'a turn is open')
+    check()  # changed wait reason
+    request_queue.claim(request, request.read_text(), meta)
+    check()  # an interrupted dispatch leaves its claim visible
+    assert request_queue.pending(service.runtime)[0]['claimed'] is True
+    service.clear_request_claim(request.with_suffix('.claimed'))
+    check()  # claim disappears while the request is still pending
+    assert request_queue.pending(service.runtime)[0]['claimed'] is False
+    service.answer = lambda data: 'synthetic request settled'
+    service.requests()
+    check()  # settlement
+    assert request.with_suffix('.done').read_text() == 'synthetic request settled\n'
+    assert calls[1:] == [(StatusTrigger.METADATA, frozenset({StatusMetadataSource.HINT}))] * 5
+
+
+def test_cancellation_is_visible_but_removing_the_answer_is_not(request_status):
+    service, calls, check = request_status
+    request = request_queue.enqueue(service.runtime, 'relaunch', dict(seat='worker', resume=True), name='cancelled')
+    check()
+    assert 'cancelled request' in request_queue.cancel(service.runtime, 'worker', request.stem)
+    check()
+    assert request_queue.retire_answer(request)
+    check()
+    assert calls[1:] == [(StatusTrigger.METADATA, frozenset({StatusMetadataSource.HINT}))]
+
+
+@pytest.mark.parametrize('failure', ['directory', 'entry', 'limit', 'changed'])
+def test_incomplete_request_snapshot_uses_unreadable_fallback(request_status, monkeypatch, failure):
+    service, calls, check = request_status
+    folder = service.runtime / 'requests'
+    check()
+    if failure == 'directory':
+        folder.rmdir()
+        folder.write_text('not a directory')
+    elif failure == 'entry':
+        (folder / 'broken.claimed').mkdir()
+    elif failure == 'limit':
+        monkeypatch.setattr(service_status, 'REQUEST_SCAN_LIMIT', 1)
+        for name in ('old.done', 'other.done'):
+            (folder / name).touch()
+    else:
+        original = service_status.fingerprint
+        changes = iter(range(4))
+
+        def changed(path):
+            value = original(path)
+            if path == folder:
+                (folder / f'publication-{next(changes)}.tmp').touch()
+            return value
+
+        monkeypatch.setattr(service_status, 'fingerprint', changed)
+    assert service_status.inputs(service.ship) is None
+    check()
+    assert calls[-1][0] is StatusTrigger.UNREADABLE
 
 
 def test_what_the_service_writes_itself_never_requests_a_reading(tmp_path):
