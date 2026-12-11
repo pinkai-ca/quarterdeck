@@ -839,6 +839,125 @@ def test_direct_outside_fresh_names_the_proved_later_turn(counting_seat):
     assert not r.live['killed']
 
 
+def lifecycle_request(r, store):
+    if r.seat.spec.fresh_after_compactions:
+        order = store.new('order', post.SHIP, 'worker', compaction.THRESHOLD_BODY)
+        data = compaction.new()
+        data.update(count=2, request=order.to_json())
+        compaction.save(r.ship.runtime, 'worker', data)
+        return order
+    return store.new('order', 'operator', 'worker', handoff_refresh.request_text(False),
+                     subject=handoff_refresh.SUBJECT)
+
+
+def publish_reply(r, store, order, monkeypatch, *, clearance=True, proved=True):
+    monkeypatch.setattr(delivery_hold, '_seat', lambda *a: r.seat)
+    monkeypatch.setattr(delivery_hold, '_seat_at', lambda *a: r.seat)
+    monkeypatch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
+        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
+    r.source.begin('Generated handoff posting turn', 'synthetic-model', 'high')
+    handoff = store.prepare('order', 'worker', 'worker', 'Generated handoff', re=order.id)
+    if proved:
+        assert delivery_hold.prove(r.ship, handoff) is not None
+    store.write(handoff)
+    if clearance:
+        body = f'Handoff: {handoff.short}\nProtected work: none open'
+        if not r.seat.spec.fresh_after_compactions:
+            body += '\nHanded on: none'
+        report = store.prepare('report', 'worker', post.SHIP, body, re=order.id)
+        assert delivery_hold.prove(r.ship, report) is not None or not r.seat.spec.fresh_after_compactions
+        store.write(report)
+    return handoff
+
+
+@pytest.mark.parametrize('outcome', ['current', 'active hold', 'stale', 'bound to first', 'unproved second',
+                                     'unclear report', 'taken', 'unsettled'])
+def test_a_new_proved_handoff_on_the_same_lifecycle_request(counting_seat, monkeypatch, outcome):
+    r = counting_seat
+    runtime = r.ship.runtime
+    store = post.Store(runtime)
+    order = lifecycle_request(r, store)
+    first = publish_reply(r, store, order, monkeypatch)
+    original = delivery_hold.load(runtime, 'worker')
+    assert store.closing_report(order) is not None
+    if outcome == 'bound to first':
+        path = queue_outside_fresh(r, monkeypatch)
+        svc = Service(r.ship, r.seat.tmux)
+        monkeypatch.setattr(svc, 'seat', lambda _: r.seat)
+        svc.requests()
+        assert request_queue.metadata(path)['counted_handoff'] == first.id
+    r.source.end('Generated first end')
+    if outcome == 'taken':
+        assert delivery_hold.take_over(runtime, store, 'worker', now=post.now()) is not None
+    if outcome == 'unsettled':
+        handoff_refresh._save(runtime, dict(version=1, seat='worker', order=order.id, handoff=first.id,
+                                          phase='starting', at=post.now().isoformat(),
+                                          launch=compaction.launch_key(r.seat), why='asked'))
+    # The ordinary cancel command retires queued requests too. To keep the already-admitted request for the
+    # substitution check, publish its successor while the first delivery window still runs.
+    active = outcome in ('active hold', 'bound to first', 'unproved second')
+    if not active:
+        cli.relaunch(r.ship, 'worker', resume=False, cancel='*')
+    second = publish_reply(r, store, order, monkeypatch, clearance=outcome != 'unclear report',
+                           proved=outcome != 'unproved second')
+    if outcome == 'current':
+        before = delivery_hold.load(runtime, 'worker')
+        assert delivery_hold.prove(r.ship, first) is not None
+        with post.admission(runtime, 'worker'):
+            delivery_hold.admitting(runtime, store, first)
+        assert delivery_hold.load(runtime, 'worker') == before
+    r.source.end('Generated second end')
+    later = delivery_hold.load(runtime, 'worker')
+    assert (later['handoff'], later['until']) == (first.id, original['until'])
+    assert later['state'] == ('holding' if active else 'cancelled')
+    assert not store.is_open(order)
+    if outcome == 'unproved second':
+        assert delivery_hold.publication(later, second.id) is None
+        r.live['screens'] = [WAITING['a draft']]
+        with pytest.raises(end_proof.Held, match=DRAFT['fresh']):
+            direct_fresh(r)()
+        assert not r.live['killed']
+        return
+    if outcome in ('taken', 'unsettled'):
+        assert delivery_hold.publication(later, second.id) is None
+        with pytest.raises(end_proof.Held, match='unsettled fresh start'):
+            direct_fresh(r)()
+        assert not r.live['killed']
+        return
+    assert delivery_hold.publication(later, first.id) is None
+    proof = delivery_hold.publication(later, second.id)
+    assert proof['request'] == order.id and proof['digest'] == delivery_hold.digest(second)
+    assert proof['turn']['record'] == str(r.source.path)
+    if outcome == 'bound to first':
+        try:
+            svc.requests()
+            answer = path.with_suffix('.done').read_text()
+            assert 'counted handoff' in answer and not r.live['killed']
+        finally:
+            svc.ledger.close()
+        return
+    r.live['screens'] = [WAITING['a draft']]
+    if outcome == 'stale':
+        r.source.begin('Generated later input', 'synthetic-model', 'high')
+        r.source.end('Generated later end')
+        turn = r.seat.harness.state(r.source.path).completed_turns[-1]
+        with pytest.raises(end_proof.Held, match='handoff is stale: a later turn began at ') as refused:
+            direct_fresh(r)()
+        assert turn.started.isoformat() in str(refused.value)
+    elif outcome == 'unclear report':
+        store.new('report', 'worker', post.SHIP, 'Generated unclear current answer', re=order.id)
+        with pytest.raises(end_proof.Held, match='report'):
+            direct_fresh(r)()
+    else:
+        assert went_ahead(second) in direct_fresh(r)().splitlines()
+        [use] = handoff_refresh.records(runtime)
+        assert use['handoff'] == second.id and use['phase'] == 'done'
+        if active:
+            assert delivery_hold.load(runtime, 'worker')['state'] == 'done'
+        return
+    assert not r.live['killed']
+
+
 @pytest.mark.parametrize('other', [False, True])
 def test_the_services_fresh_start_counts_the_handoff_without_its_own_request(refresh_seat, other):
     """The service's relaunch runs with its own request still queued: that request is not another change of the seat.

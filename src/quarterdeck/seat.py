@@ -2937,7 +2937,7 @@ class Seat:
                     candidate, why = handoff_refresh.explicit_handoff(self, store, expected=counted)
                     if candidate is not None:
                         proof = self._fresh_with_counted_handoff(store, candidate, start, counted_record)
-                    elif counted is not None:
+                    elif counted is not None or why == handoff_refresh.COUNTED_UNSETTLED:
                         raise end_proof.Held(end_proof.words(self, 'fresh', why, look=False))
                     else:
                         proof = self._proved_line('fresh', start())

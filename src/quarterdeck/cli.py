@@ -960,9 +960,12 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
             return person_seat_by_service(ship, seat, resume, word, caller)
     counted = None
     if not resume:
-        candidate, _ = handoff_refresh.explicit_handoff(seat, post.Store(ship.runtime))
+        candidate, why = handoff_refresh.explicit_handoff(seat, post.Store(ship.runtime))
         if candidate is not None:
             counted = candidate[1].id
+        elif why == handoff_refresh.COUNTED_UNSETTLED:
+            from . import end_proof
+            raise end_proof.Held(end_proof.words(seat, 'fresh', why, look=False))
     if counted is None:  # ordinary explicit recovery retains the actor's existing authority
         write_bound.lift(ship.runtime, seat.name, f"qd {'restart' if resume else 'fresh'} by {caller_of(ship)}")
         if not resume:

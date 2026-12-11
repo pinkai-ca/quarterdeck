@@ -75,6 +75,11 @@ def _moment(text):
     return value
 
 
+def _posting_turn(turn):
+    return (isinstance(turn, dict) and isinstance(turn.get('record'), str) and bool(turn.get('turn'))
+            and (turn.get('input_at') is None or _moment(turn['input_at']) is not None))
+
+
 def load(runtime, seat) -> dict | None:
     """The seat's hold, or None; any field out of form reads as unreadable (ShipError), never another error."""
     try:
@@ -94,6 +99,15 @@ def load(runtime, seat) -> dict | None:
             raise ValueError('delivery hold form')
         if not _moment(data['at']) < _moment(data['until']):
             raise ValueError('delivery hold times')
+        if 'turn' in data and not _posting_turn(data['turn']):
+            raise ValueError('delivery hold posting turn')
+        if 'publication' in data:
+            proof = data['publication']
+            if (not isinstance(proof, dict) or any(proof.get(key) != data[key] for key in ('launch', 'request', 'owner'))
+                    or not isinstance(proof.get('handoff'), str) or proof['handoff'] in data['used']
+                    or not isinstance(proof.get('digest'), str) or _moment(proof['at']) < _moment(data['at'])
+                    or not _posting_turn(proof.get('turn')) or proof['turn'].get('input_at') is None):
+                raise ValueError('delivery hold successor publication')
     except (ValueError, TypeError, KeyError) as error:
         raise ShipError('delivery hold unreadable') from error
     return data
@@ -134,8 +148,11 @@ def open_turn(seat) -> dict | None:
         if (reading.reason or reading.state is None or reading.state.turn_open is not True or not reading.turn
                 or seat.launched() != launched):
             return None
+        input_at = reading.state.last_input_at
+        info = joined.record.stat()
         return json.loads(json.dumps(dict(record=str(joined.record), conversation=reading.conversation,
-                                          turn=reading.turn)))
+                                          turn=reading.turn, input_at=input_at.isoformat() if input_at else None,
+                                          file=[info.st_dev, info.st_ino], start=launched.start)))
     except Exception:
         return None
 
@@ -211,8 +228,17 @@ def proved(runtime, message, proof, *, clearance=False):
         if clearance:
             # The report can reach admission after its turn closed. Explicit fresh still checks that turn's end.
             record = seat.record()
-            return seat if record is not None and str(record) == proof['turn'].get('record') else None
-        return seat if open_turn(seat) == proof['turn'] else None
+            if record is None or str(record) != proof['turn'].get('record'):
+                return None
+            info = record.stat()
+            return seat if proof['turn'].get('file', [info.st_dev, info.st_ino]) == [info.st_dev, info.st_ino] else None
+        current = open_turn(seat)
+        filed = proof['turn']
+        # A drop written by the previous copy carried only the record, conversation and turn.
+        if current is not None and 'input_at' not in filed:
+            for name in ('input_at', 'file', 'start'):
+                current.pop(name, None)
+        return seat if current == filed else None
     except Exception:
         return None
 
@@ -228,7 +254,7 @@ def qualifying(runtime, store, message):
         request = store.get(message.re)
     except ShipError:
         return None
-    if request.kind != 'order' or request.to != message.to or not store.is_open(request):
+    if request.kind != 'order' or request.to != message.to:
         return None
     from . import handoff_refresh
     if handoff_refresh.held_back(runtime, store, message):
@@ -247,7 +273,7 @@ def _compaction_request(runtime, seat) -> str | None:
         return None
 
 
-def arm(runtime, store, message, request, *, owner, operator, now) -> dict | None:
+def arm(runtime, store, message, request, *, owner, operator, now, turn=None) -> dict | None:
     """Under the seat's post admission, once the handoff is published. One hold per request and per handoff, never
     extended: a hold still in force is never replaced, and an unreadable one is never overwritten by a guess."""
     seat = message.to
@@ -267,8 +293,48 @@ def arm(runtime, store, message, request, *, owner, operator, now) -> dict | Non
                 digest=digest(message), launch=current_launch, boot=boot() or '', at=now.isoformat(),
                 until=(now + HOLD).isoformat(), state='holding', used=(used + [message.id])[-KEPT:],
                 requests=(requests + [request.id])[-KEPT:])
+    if turn is not None:
+        data['turn'] = turn
     save(runtime, seat, data)
     return data
+
+
+def publication(data, handoff):
+    """Publication evidence for this handoff. A successor proof does not reopen a delivery hold."""
+    if data is None or data['state'] in ('taken', 'done', 'failed') or data.get('started'):
+        return None
+    offered = data.get('publication', data)
+    if (offered.get('handoff') != handoff or offered is data and data['state'] == 'cancelled'):
+        return None
+    return offered
+
+
+def _replace_publication(runtime, store, seat, message, request, owner, turn, *, now):
+    """Record a new proof on the still-current request, keeping the first delivery window and its history."""
+    from . import compaction, handoff_refresh
+
+    prior = load(runtime, seat.name)
+    if (prior is None or prior['state'] in ('taken', 'done', 'failed') or prior.get('started')
+            or (prior['request'], prior['owner'], prior['launch']) != (request.id, owner, launch(runtime, seat.name))
+            or message.id in prior['used'] or turn.get('input_at') is None):
+        return
+    if any(use['phase'] == 'unknown' or (use.get('order') == request.id
+           and not (use['phase'] == 'refused' and use.get('unspent') is True))
+           or use.get('seat') == seat.name and handoff_refresh._open_use(use, seat)
+           for use in handoff_refresh.records(runtime)):
+        return
+    if owner == 'refresh' and (not seat.spec.refresh
+                               or handoff_refresh.current_refresh_request(store, seat.name, seat.launched()) != request):
+        return
+    if owner == 'compaction' and not handoff_refresh.threshold_reserves(
+            seat, request, message, compaction.load(runtime, seat.name)):
+        return
+    old = store.get(prior.get('publication', prior)['handoff'])
+    if message.at <= old.at:
+        return
+    prior['publication'] = dict(handoff=message.id, request=request.id, owner=owner, launch=prior['launch'],
+                                digest=digest(message), at=now.isoformat(), turn=turn)
+    save(runtime, seat.name, prior)
 
 
 def admitting(runtime, store, message) -> None:
@@ -283,11 +349,13 @@ def admitting(runtime, store, message) -> None:
         try:
             held = load(runtime, message.sender)
             if (held is not None and held['owner'] == 'compaction' and held['request'] == message.re
-                    and reference in (held['handoff'], post.short_of(held['handoff']))
-                    and held['launch'] == launch(runtime, message.sender)
-                    and 'clear_report' not in held and proved(runtime, message, proof, clearance=True)):
-                held['clear_report'] = digest(message)
-                save(runtime, message.sender, held)
+                    and held['launch'] == launch(runtime, message.sender)):
+                candidate = held.get('publication', held)['handoff']
+                evidence = publication(held, candidate)
+                if (evidence is not None and reference in (candidate, post.short_of(candidate))
+                        and 'clear_report' not in evidence and proved(runtime, message, proof, clearance=True)):
+                    evidence['clear_report'] = digest(message)
+                    save(runtime, message.sender, held)
         except (OSError, ShipError):
             pass  # the ordinary report is already published; without saved proof it cannot clear an explicit fresh
         return
@@ -295,7 +363,14 @@ def admitting(runtime, store, message) -> None:
         return
     if (seat := proved(runtime, message, proof)) is not None:
         request, owner = found
-        arm(runtime, store, message, request, owner=owner, operator=str(seat.ship.operator).lower(), now=post.now())
+        now = post.now()
+        if not store.is_open(request) or arm(runtime, store, message, request, owner=owner,
+                                             operator=str(seat.ship.operator).lower(), now=now,
+                                             turn=proof['turn']) is None:
+            try:
+                _replace_publication(runtime, store, seat, message, request, owner, proof['turn'], now=now)
+            except (OSError, ShipError):
+                pass  # publication is durable. Without this additional proof the newer handoff will not count.
 
 
 # -- reading ---------------------------------------------------------------------------------------------------------
@@ -414,6 +489,8 @@ def end(runtime, seat, state, *, handoff=None) -> dict | None:
         return None
     if data is None or data['state'] not in ('holding', 'taken') or handoff not in (None, data['handoff']):
         return None
+    if data['state'] == 'taken':
+        data['started'] = True  # ending delivery preserves the witness that a start took this request
     data['state'] = state
     save(runtime, seat, data)
     return data

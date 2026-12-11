@@ -2318,7 +2318,7 @@ class Service:
                             why = 'its counted handoff was not published before the request'
                     except (KeyError, TypeError, ValueError):
                         why = 'the ordering of its counted handoff and request cannot be read'
-                if expected is not None and meta['counted_handoff'] is None:
+                if (expected is not None or why == handoff_refresh.COUNTED_UNSETTLED) and meta['counted_handoff'] is None:
                     return f'refused: {seat.name}: {why}; no deferred fresh start'
             if (counted := meta['counted_handoff']) is not None:
                 if 'counted_record' not in meta:  # also binds requests held by the previous copy

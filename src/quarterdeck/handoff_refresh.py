@@ -43,6 +43,7 @@ def given(reason, count=None) -> str:
     return REASONS[reason]
 POST_LIMIT = 30.0  # one deadline from the act's start, its checks' time included, for every post wait before the stop
 ASKER_SECONDS = WAIT_SECONDS + POST_LIMIT  # how long qd refresh waits for its answer; past it the result is unknown
+COUNTED_UNSETTLED = 'its counted handoff has an unsettled fresh start'
 LOSSES = ('input still waiting in its window (keyboard, phone or a published page), a draft in its box, its own '
           'unfinished background work and its inbox watch, and the thread of the old conversation')
 STATES = ('none open', 'finished')
@@ -475,43 +476,81 @@ def _handoff_origin(runtime, seat, launch, store, order, handoff, *, owner='refr
     return None
 
 
-def explicit_handoff(seat, store=None, *, expected=None):
-    """Find the immutable handoff named by this seat's durable publication evidence."""
+def current_refresh_request(store, name, launched):
+    """The latest general refresh request to this launch, including one closed by the seat's report."""
+    if launched is None:
+        return None
+    since = datetime.fromisoformat(launched.at)
+    return max((order for order in store.for_seat(name)
+                if (order.kind, order.to, order.subject) == ('order', name, SUBJECT)
+                and order.sender != name and order.at >= since),
+               key=lambda order: (order.at, order.id), default=None)
+
+
+def threshold_reserves(seat, request, handoff, data):
+    from . import compaction
+
+    return (data is not None and not data.get('disabled') and seat.spec.fresh_after_compactions
+            and compaction._request(seat.name, data) == request and data['reserved'] == handoff.id
+            and data['handoff_digest'] == compaction.digest(handoff.to_json()) and handoff.id not in data['used'])
+
+
+def explicit_handoff(seat, store=None, *, expected=None, own=None):
+    """Select from the live requests, then require this exact handoff's durable posting proof."""
     from . import compaction, delivery_hold
 
     try:
         runtime = seat.ship.runtime
-        held = delivery_hold.load(runtime, seat.name)
-        if held is None or expected is not None and held['handoff'] != expected:
-            return None, 'its counted handoff no longer has the exact posting proof'
         if store is None:
             store = post.Store(runtime)
-        handoff = store.get(held['handoff'])
-        order = store.get(held['request'])
-        if (not compaction.open_self_handoff(store, seat.name, handoff)
-                or handoff.re != order.id or not order.at < handoff.at
-                or (order.kind, order.to) != ('order', seat.name) or order.sender == seat.name):
-            return None, 'the counted handoff is no longer its own open reply to the request'
         launch = seat.launched()
-        if launch is None or not compaction.live_identity(seat) or datetime.fromisoformat(launch.at) > order.at:
+        if launch is None or not compaction.live_identity(seat):
             return None, 'its counted handoff is stale: the posting launch is no longer current'
-        if why := _handoff_origin(runtime, seat, launch, store, order, handoff, owner=held['owner']):
-            return None, why
-        if held['state'] in ('taken', 'done', 'failed'):
-            return None, 'its counted handoff has already been used or its start is unsettled'
-        if held['owner'] == 'compaction':
-            data = compaction.load(runtime, seat.name)
-            if (data is None or data.get('disabled') or not seat.spec.fresh_after_compactions
-                    or compaction._request(seat.name, data) != order):
-                return None, 'its compaction request is no longer current'
-            if handoff.id in data['used']:
-                return None, 'its counted handoff has already been used or released'
-            if data['reserved'] != handoff.id or data['handoff_digest'] != compaction.digest(handoff.to_json()):
-                return None, 'its current compaction handoff is no longer reserved'
-        elif not seat.spec.refresh or order.subject != SUBJECT:
-            return None, 'its refresh request is no longer eligible'
-        return (order, handoff, held), None
-    except (OSError, ValueError, TypeError, AttributeError, ShipError):
+        held = delivery_hold.load(runtime, seat.name)
+        data = compaction.load(runtime, seat.name) if seat.spec.fresh_after_compactions else None
+        if expected is not None and data is not None and expected in data['used']:
+            return None, 'its counted handoff has already been used or released'
+        candidates = []
+        if data is not None and data['reserved'] is not None:
+            order = compaction._request(seat.name, data)
+            handoff = store.get(data['reserved'])
+            if (order is not None and store.get(order.id) == order and threshold_reserves(seat, order, handoff, data)
+                    and compaction.open_self_handoff(store, seat.name, handoff) and handoff.re == order.id):
+                candidates.append((order, handoff, 'compaction'))
+        if seat.spec.refresh and (order := current_refresh_request(store, seat.name, launch)) is not None:
+            handoff = max((reply for reply in store.replies(order)
+                           if reply.at > order.at and compaction.open_self_handoff(store, seat.name, reply)),
+                          key=lambda reply: (reply.at, reply.id), default=None)
+            if handoff is not None:
+                candidates.append((order, handoff, 'refresh'))
+        if not candidates:
+            return None, 'its counted handoff no longer has the exact posting proof'
+        order, handoff, owner = max(candidates, key=lambda candidate: (candidate[1].at, candidate[1].id))
+        if expected is not None and handoff.id != expected:
+            return None, 'its counted handoff no longer has the exact posting proof: a different handoff is current'
+        if not datetime.fromisoformat(launch.at) <= order.at < handoff.at:
+            return None, 'its counted handoff is stale: the posting launch is no longer current'
+        if held is not None and held['request'] == order.id:
+            if held['state'] in ('taken', 'failed') or held.get('started') and held['state'] == 'cancelled':
+                return None, COUNTED_UNSETTLED
+            if held['state'] == 'done':
+                return None, 'its counted handoff has already been used'
+        if any(use.get('seat') == seat.name and (use.get('order'), use.get('handoff')) != (own, handoff.id)
+               and _open_use(use, seat) for use in records(runtime)):
+            return None, COUNTED_UNSETTLED
+        evidence = delivery_hold.publication(held, handoff.id)
+        if evidence is None:
+            return None, 'its counted handoff no longer has the exact posting proof'
+        if (evidence['owner'], evidence['request'], evidence['launch'], evidence['digest']) != (
+                owner, order.id, dict(pane=launch.pane, pid=launch.pid, at=launch.at), delivery_hold.digest(handoff)):
+            return None, 'its delivery proof is bound to another handoff or launch'
+        posting = evidence.get('turn', {})
+        if held['boot'] != delivery_hold.boot() or posting.get('start', launch.start) != launch.start:
+            return None, 'its counted handoff is stale: the posting launch is no longer current'
+        if datetime.fromisoformat(evidence['at']) < handoff.at:
+            return None, 'its counted handoff has no proved publication after its post'
+        return (order, handoff, evidence), None
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, ShipError):
         return None, 'its counted handoff evidence cannot be read'
 
 
@@ -553,6 +592,37 @@ def _fallback_refusal(ordinary: str | None, fallback: str) -> str:
     return f'{ordinary}. The native fallback refused because {fallback}'
 
 
+def _reports_for_handoff(store, order, handoff, reports):
+    """A report naming an earlier own handoff is separate when it preceded the current handoff."""
+    from . import compaction
+
+    ready = f'Ready at a natural break for request {order.id}, open handoff '
+    current = []
+    for report in reports:
+        line = report.body.strip().partition('\n')[0]
+        if match := HANDOFF.fullmatch(line):
+            reference = match[1]
+        elif line.startswith(ready):
+            reference = line[len(ready):].partition('. ')[0]
+            if report.body != compaction.ATTESTATION_BODY.format(request=order.id, handoff=reference):
+                reference = None
+        else:
+            reference = None
+        if ((report.sender, report.to) == (handoff.sender, post.SHIP)
+                and report.at < handoff.at and reference):
+            try:
+                earlier = store.get(reference)
+            except ShipError:
+                pass  # unclear references still count against a clear current report
+            else:
+                if ((earlier.kind, earlier.sender, earlier.to, earlier.re) ==
+                        ('order', handoff.sender, handoff.to, order.id)
+                        and order.at < earlier.at <= report.at):
+                    continue
+        current.append(report)
+    return current
+
+
 def _threshold_report(seat, order, handoff, held, reports):
     from . import compaction, delivery_hold
 
@@ -581,7 +651,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     explicit = getattr(acting, 'handoff', None)
     selected = None
     if explicit is not None:
-        selected, why = explicit_handoff(seat, store, expected=explicit)
+        selected, why = explicit_handoff(seat, store, expected=explicit, own=own)
         if why is not None:
             return None, why
         if selected[0].id != order_id:
@@ -605,6 +675,8 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     if any(use.get('seat') == seat.name and _open_use(use, seat) for use in uses):
         return None, f'an earlier fresh start of {seat.name} failed or is unsettled'
     reports = [reply for reply in store.replies(order) if reply.kind == 'report']
+    if explicit is not None:
+        reports = _reports_for_handoff(store, order, selected[1], reports)
     if threshold:
         handoff = selected[1]
         report = None  # first prove that the posting turn ended
@@ -647,9 +719,6 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     except (OSError, ValueError, ShipError):
         before, state, turns = None, None, []
     if explicit is not None:
-        if why := _handoff_origin(service.runtime, seat, launched, store, order, handoff,
-                                   owner=selected[2]['owner']):
-            return None, why
         if state is not None:
             later = next((turn for turn in state.completed_turns
                           if turn.timed and turn.started is not None and turn.started > handoff.at), None)
@@ -663,6 +732,12 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
                 return None, STALE_HANDOFF
             if state.failure is not None or getattr(state, 'error_hold', None):
                 return None, 'its last turn ended with an unresolved failure'
+            posting = selected[2].get('turn')
+            if posting is not None and (posting.get('record') != str(record)
+                    or posting.get('file', list(before[:2])) != list(before[:2])
+                    or posting.get('input_at') and (state.last_input_at is None
+                        or datetime.fromisoformat(posting['input_at']) != state.last_input_at)):
+                return None, 'its counted handoff does not match the joined record and posting turn'
     if state is None or state.turn_open is not False:
         return None, 'its turn is open or its record cannot be read'
     if threshold:
