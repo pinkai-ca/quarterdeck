@@ -235,18 +235,29 @@ def decode(intent):
         raise ShipError('compaction immutable intent invalid; automatic fresh held') from error
 
 
-THRESHOLD_BODY = (
+THRESHOLD_HANDOFF = (
     'Compaction threshold reached. Post an open self-addressed handoff replying to this request: '
-    'qd post order --to SELF --re REQUEST --body-file handoff.txt. Leave that handoff open. '
-    'If status says ready for manual fresh, report that you left the handoff and let the outside '
-    'controller choose the idle break. From outside the seat, qd fresh-ready SEAT --cancel '
-    'releases the reservation, then explicit qd fresh SEAT carries the open handoff. '
+    'qd post order --to SELF --re REQUEST --body-file handoff.txt. Leave that handoff open. ')
+THRESHOLD_READINESS = (
     'For proved automatic readiness at a natural break, run qd fresh-ready --request '
     'REQUEST --handoff HANDOFF --at-break with the actual ids. This explicitly attests '
     'no review, signature or landing is half done and that this turn will finish without '
     'starting another task. Readiness alone does not fresh until that exact turn completes. '
     'Human-owned sessions remain manual-only; qd fresh-ready --cancel releases readiness '
     'and preserves all posts. Use qd fresh at the chosen moment.')
+LEGACY_THRESHOLD_BODY = (
+    THRESHOLD_HANDOFF
+    + 'If status says ready for manual fresh, report that you left the handoff and let the outside '
+    'controller choose the idle break. From outside the seat, qd fresh-ready SEAT --cancel '
+    'releases the reservation, then explicit qd fresh SEAT carries the open handoff. '
+    + THRESHOLD_READINESS)
+THRESHOLD_BODY = (
+    THRESHOLD_HANDOFF
+    + 'For an explicit fresh start on that handoff, leave the reservation in place. In the same turn, '
+    'report to ship on REQUEST with exactly two lines: "Handoff: HANDOFF" (use its actual id) and '
+    '"Protected work: none open" or "Protected work: finished". If protected work is still open or '
+    'you cannot tell, do not give that clearance. End your turn and let the outside controller choose the break. '
+    + THRESHOLD_READINESS)
 ATTESTATION_BODY = ('Ready at a natural break for request {request}, open handoff {handoff}. '
                     'I attest no review, signature or landing is half done; I will finish this turn '
                     'without starting another task.')
@@ -264,10 +275,22 @@ def _request(name, data):
     except ShipError:
         return None
     if (request is None or request.kind != 'order' or request.sender != post.SHIP or request.to != name
-            or request.re is not None or request.body != THRESHOLD_BODY or not _id_of(request)
+            or request.re is not None or request.body not in (THRESHOLD_BODY, LEGACY_THRESHOLD_BODY)
+            or not _id_of(request)
             or (request.subject, request.due, request.speed) != (None, None, None)):
         return None
     return request
+
+
+def clear_report_handoff(message) -> str | None:
+    """The handoff named by a report in the manual threshold clearance form."""
+    if message.kind != 'report' or message.to != post.SHIP or not message.re:
+        return None
+    lines = message.body.strip().splitlines()
+    if len(lines) != 2 or lines[1] not in ('Protected work: none open', 'Protected work: finished'):
+        return None
+    first = re.fullmatch(r'Handoff: (ord-[A-Za-z0-9-]+)', lines[0])
+    return first[1] if first else None
 
 
 def refusal(name, data, message) -> str | None:

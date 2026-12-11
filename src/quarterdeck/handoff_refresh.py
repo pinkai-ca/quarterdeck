@@ -312,6 +312,16 @@ def _identity(record):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def joined_record(seat):
+    """The join as a queued act can retain it while the same record grows."""
+    try:
+        if (record := seat.record()) is not None:
+            return [str(record), *_identity(record)[:2]]
+    except (OSError, ValueError, ShipError):
+        pass
+    return None
+
+
 UNPROVED_END = 'its end is not proved by its record'
 TAIL_UNPROVED = 'its handoff is stale or unproved: a later record row is not proved to be post-turn bookkeeping'
 STALE_HANDOFF = ('its handoff is stale: its handoff and report are not both in its last turn, after that '
@@ -543,6 +553,23 @@ def _fallback_refusal(ordinary: str | None, fallback: str) -> str:
     return f'{ordinary}. The native fallback refused because {fallback}'
 
 
+def _threshold_report(seat, order, handoff, held, reports):
+    from . import compaction, delivery_hold
+
+    author = (seat.name, post.SHIP)
+    automatic = compaction.ATTESTATION_BODY.format(request=order.id, handoff=handoff.id)
+    reports = [report for report in reports if (report.sender, report.to, report.body) != (*author, automatic)]
+    if any(report.sender == seat.name and report.body.strip() == NOT_READY for report in reports):
+        return None, 'its report says that protected work is open'
+    if len(reports) != 1 or (reports[0].sender, reports[0].to) != author:
+        return None, 'its threshold request needs exactly one report from the seat to ship clearing protected work'
+    report = reports[0]
+    if (compaction.clear_report_handoff(report) not in (handoff.id, handoff.short)
+            or held.get('clear_report') != delivery_hold.digest(report)):
+        return None, 'its threshold report does not prove that protected work is clear on this handoff'
+    return report, None
+
+
 def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None):
     """(handoff, why) for this request: why is None only when every check passes. ``own`` is this act's own saved
     use, which its last check does not count against itself. ``acting`` is a hand fresh start's own act (end_proof),
@@ -580,9 +607,7 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     reports = [reply for reply in store.replies(order) if reply.kind == 'report']
     if threshold:
         handoff = selected[1]
-        if any(report.sender == seat.name and report.body.strip() == NOT_READY for report in reports):
-            return None, 'its report says that protected work is open'
-        report = None
+        report = None  # first prove that the posting turn ended
     else:
         if len(reports) != 1 or (reports[0].sender, reports[0].to) != (seat.name, post.SHIP):
             return None, f'{order_id} has {len(reports)} reports; exactly one, from {seat.name} to ship, counts'
@@ -594,10 +619,9 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
             handoff = store.get(handoff_id)
         except ShipError:
             return None, f'handoff {handoff_id} does not exist'
-    report_at = handoff.at if report is None else report.at
     handoff_id = handoff.id  # a short id, as qd post prints it first, is compared and recorded by its full id
     if ((handoff.kind, handoff.sender, handoff.to, handoff.re) != ('order', seat.name, seat.name, order.id)
-            or not (order.at <= handoff.at <= report_at) or not store.is_open(handoff)
+            or order.at > handoff.at or report is not None and handoff.at > report.at or not store.is_open(handoff)
             or explicit is not None and handoff_id != explicit):
         return None, f'{handoff_id} is not its open handoff posted in answer to {order_id}'
     attempts = getattr(service, 'attempts', None) or Attempts(service.runtime)  # the service's warm readers
@@ -616,6 +640,9 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         return None, 'its record is not joined to this launch'
     try:
         before = _identity(record)
+        counted_record = getattr(acting, 'counted_record', None)
+        if counted_record is not None and counted_record != [str(record), *before[:2]]:
+            return None, 'its joined record changed'
         state, turns = seat.harness.read(record)  # one reading: the state and every turn it closed
     except (OSError, ValueError, ShipError):
         before, state, turns = None, None, []
@@ -623,14 +650,30 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
         if why := _handoff_origin(service.runtime, seat, launched, store, order, handoff,
                                    owner=selected[2]['owner']):
             return None, why
-        report_at = max(report_at, datetime.fromisoformat(selected[2]['at']))
         if state is not None:
+            later = next((turn for turn in state.completed_turns
+                          if turn.timed and turn.started is not None and turn.started > handoff.at), None)
+            if later is not None:
+                return None, f'its handoff is stale: a later turn began at {later.started.isoformat()}'
             if state.last_input_at is not None and state.last_input_at > handoff.at:
+                last = state.completed_turns[-1] if state.completed_turns else None
+                if (state.turn_open is True and last is not None and last.timed and last.ended is not None
+                        and handoff.at <= last.ended < state.last_input_at):
+                    return None, f'its handoff is stale: a later turn took input at {state.last_input_at.isoformat()}'
                 return None, STALE_HANDOFF
             if state.failure is not None or getattr(state, 'error_hold', None):
                 return None, 'its last turn ended with an unresolved failure'
     if state is None or state.turn_open is not False:
         return None, 'its turn is open or its record cannot be read'
+    if threshold:
+        report, why = _threshold_report(seat, order, handoff, selected[2], reports)
+        if why is not None:
+            return None, why
+        if report.at < handoff.at:
+            return None, 'its protected-work report predates the handoff'
+    report_at = report.at
+    if explicit is not None:
+        report_at = max(report_at, datetime.fromisoformat(selected[2]['at']))
     closed_for_refresh = getattr(seat.harness, 'closed_for_refresh', None)
     close = closed_for_refresh(state, launched.version) if closed_for_refresh is not None else NotImplemented
     prove_turn = getattr(seat.harness, 'refresh_handoff_turn', None)

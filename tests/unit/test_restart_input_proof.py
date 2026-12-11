@@ -583,13 +583,14 @@ def test_an_open_turn_holds_with_the_approved_words(claude_seat, verb):
 
 # -- a fresh start on the seat's handoff that counts (the refresh rule's own check) ------------------------------------
 
-def handed_off(r, *, stale=False, finish=True):
+def handed_off(r, *, stale=False, finish=True, clearance='current', legacy=False):
     """The refresh request, and the seat's answer in one turn: its handoff to itself and its report to ship. ``stale``:
     a later turn after them, which the refresh rule's own check calls stale."""
     store = post.Store(r.ship.runtime)
     person = r.seat.session.human
     if r.seat.spec.fresh_after_compactions:
-        request = store.new('order', post.SHIP, 'worker', compaction.THRESHOLD_BODY)
+        body = compaction.LEGACY_THRESHOLD_BODY if legacy else compaction.THRESHOLD_BODY
+        request = store.new('order', post.SHIP, 'worker', body)
         data = compaction.new()
         data.update(count=2, request=request.to_json())
         compaction.save(r.ship.runtime, 'worker', data)
@@ -605,6 +606,26 @@ def handed_off(r, *, stale=False, finish=True):
                  'Protected work: none open\nHanded on: none')
     if owner == 'refresh':
         store.new('report', 'worker', post.SHIP, f'Handoff: {handoff.id}\n{statement}', re=request.id)
+    elif clearance is not None:
+        body = f'Handoff: {handoff.short}\nProtected work: none open'
+        if clearance == 'automatic only':
+            body = compaction.ATTESTATION_BODY.format(request=request.id, handoff=handoff.id)
+        elif clearance == 'open':
+            body = handoff_refresh.NOT_READY
+        report = store.prepare('report', 'worker', post.SHIP, body, re=request.id)
+        if clearance in ('current', 'duplicate'):
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(delivery_hold, '_seat', lambda *args: r.seat)
+                patch.setattr(delivery_hold, '_seat_at', lambda *args: r.seat)
+                patch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
+                    pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
+                assert delivery_hold.prove(r.ship, report) is not None
+                store.write(report)
+            assert delivery_hold.load(r.ship.runtime, 'worker')['clear_report'] == delivery_hold.digest(report)
+            if clearance == 'duplicate':
+                store.new('report', 'worker', post.SHIP, body, re=request.id)
+        else:
+            store.write(report)
     if finish:
         r.source.end('handed off')
     if stale:
@@ -689,6 +710,133 @@ def queue_own_fresh(r, monkeypatch, *, release=False):
         pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
     return request_queue.enqueue(r.ship.runtime, 'relaunch', dict(seat='worker', resume=False, release=release,
                                  caller='worker', origin=request_queue.launch_binding(r.seat)), name='worker-fresh')
+
+
+def queue_outside_fresh(r, monkeypatch, *, caller=None):
+    from quarterdeck import caller_seat, servicectl
+
+    monkeypatch.delenv('QD_SEAT', raising=False)
+    monkeypatch.setattr(caller_seat, 'read', lambda *a: SimpleNamespace(kind='seat' if caller else 'terminal',
+                                                                      name=caller))
+    monkeypatch.setattr(service, 'alive', lambda *a: True)
+    monkeypatch.setattr(servicectl, 'alive', lambda *a: True)
+    monkeypatch.setattr(servicectl, 'stale', lambda *a: False)
+    monkeypatch.setattr(servicectl, 'ANSWER_SECONDS', 0)
+    answer = direct_fresh(r)()
+    assert 'waiting' in answer or 'pending' in answer
+    [path] = (r.ship.runtime / 'requests').glob('*.json')
+    return path
+
+
+@pytest.mark.parametrize('outcome', ['applied', 'later turn', 'later open turn', 'different record', 'missing report'])
+def test_outside_fresh_queues_the_counted_handoff(tmp_path, monkeypatch, outcome):
+    r = stand_in(tmp_path, monkeypatch, threshold=True)
+    handoff = handed_off(r, finish=False, clearance=None if outcome == 'missing report' else 'current',
+                         legacy=outcome == 'applied')
+    path = queue_outside_fresh(r, monkeypatch)
+    assert request_queue.metadata(path)['expected_handoff'] == handoff.id
+    svc = Service(r.ship, r.seat.tmux)
+    monkeypatch.setattr(svc, 'seat', lambda _: r.seat)
+    try:
+        svc.requests()
+        meta = request_queue.metadata(path)
+        assert (meta['counted_handoff'], meta['waiting']['dimension']) == (handoff.id, 'turn-open')
+        assert meta['counted_record'][0] == str(r.source.path)
+        assert not r.live['killed']
+        r.source.end('handed off')
+        r.source.queued('A synthetic line still in the queue')
+        if outcome in ('later turn', 'later open turn'):
+            r.source.begin('Synthetic later input that must stay private', 'synthetic-model', 'high')
+            if outcome == 'later turn':
+                r.source.end('Synthetic later answer')
+                turn = r.seat.harness.state(r.source.path).completed_turns[-1]
+                why = 'handoff is stale: a later turn began at ' + turn.started.isoformat()
+            else:
+                state = r.seat.harness.state(r.source.path)
+                why = 'handoff is stale: a later turn took input at ' + state.last_input_at.isoformat()
+        elif outcome == 'different record':
+            replacement = r.source.path.with_suffix('.new')
+            replacement.write_bytes(r.source.path.read_bytes())
+            replacement.replace(r.source.path)
+            why = 'joined record changed'
+        elif outcome == 'missing report':
+            why = 'needs exactly one report from the seat to ship clearing protected work'
+        before = saved_fresh_files(r)
+        svc.requests()
+        answer = path.with_suffix('.done').read_text()
+        assert 'Synthetic later input' not in answer
+        if outcome == 'applied':
+            assert went_ahead(handoff) in answer and r.live['killed'] == ['%1']
+            assert post.Store(r.ship.runtime).get(handoff.re).body == compaction.LEGACY_THRESHOLD_BODY
+        else:
+            assert why in answer and not r.live['killed']
+            assert saved_fresh_files(r) == before
+    finally:
+        svc.ledger.close()
+
+
+@pytest.mark.parametrize('caller', [None, 'desk'])
+def test_outside_counted_fresh_keeps_the_person_caller_boundary(tmp_path, monkeypatch, caller):
+    r = stand_in(tmp_path, monkeypatch, human=True, refresh=True)
+    handoff = handed_off(r, finish=False)
+    path = queue_outside_fresh(r, monkeypatch, caller=caller)
+    svc = Service(r.ship, r.seat.tmux)
+    monkeypatch.setattr(svc, 'seat', lambda _: r.seat)
+    try:
+        svc.requests()
+        if caller is not None:
+            assert 'immediate break' in path.with_suffix('.done').read_text()
+            assert not r.live['killed']
+        else:
+            assert request_queue.metadata(path)['counted_handoff'] == handoff.id
+            r.source.end('handed off')
+            r.source.queued('Synthetic waiting input')
+            svc.requests()
+            assert went_ahead(handoff) in path.with_suffix('.done').read_text()
+            assert r.live['killed'] == ['%1']
+    finally:
+        svc.ledger.close()
+
+
+def test_ordinary_outside_request_does_not_adopt_a_later_handoff(counting_seat, monkeypatch):
+    r = counting_seat
+    r.source.begin('Synthetic turn was running when asked', 'synthetic-model', 'high')
+    path = queue_outside_fresh(r, monkeypatch)
+    assert 'expected_handoff' not in request_queue.metadata(path)
+    r.source.end('Synthetic asking turn ended')
+    handed_off(r)
+    r.source.queued('Synthetic waiting input')
+    svc = Service(r.ship, r.seat.tmux)
+    monkeypatch.setattr(svc, 'seat', lambda _: r.seat)
+    try:
+        svc.requests()
+        assert request_queue.metadata(path)['waiting']['dimension'] == 'queue-pending'
+        assert not r.live['killed']
+    finally:
+        svc.ledger.close()
+
+
+@pytest.mark.parametrize('clearance', [None, 'automatic only', 'open', 'no posting proof', 'duplicate'])
+def test_direct_threshold_fresh_requires_its_exact_clear_report(tmp_path, monkeypatch, clearance):
+    r = stand_in(tmp_path, monkeypatch, threshold=True)
+    handed_off(r, clearance=clearance)
+    r.live['screens'] = [WAITING['a draft']]
+    before = saved_fresh_files(r)
+    with pytest.raises(end_proof.Held, match='protected work'):
+        direct_fresh(r)()
+    assert saved_fresh_files(r) == before and not r.live['killed']
+
+
+def test_direct_outside_fresh_names_the_proved_later_turn(counting_seat):
+    r = counting_seat
+    handed_off(r, stale=True)
+    r.live['screens'] = [WAITING['a draft']]
+    turn = r.seat.harness.state(r.source.path).completed_turns[-1]
+    with pytest.raises(end_proof.Held, match='handoff is stale: a later turn began at ') as error:
+        direct_fresh(r)()
+    assert turn.started.isoformat() in str(error.value)
+    assert 'a later reply' not in str(error.value) and 'a later turn,' not in str(error.value)
+    assert not r.live['killed']
 
 
 @pytest.mark.parametrize('other', [False, True])

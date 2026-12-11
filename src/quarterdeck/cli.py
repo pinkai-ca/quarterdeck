@@ -970,9 +970,10 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
 
     def ask_service():
         origin = request_queue.launch_binding(seat)
+        expected = dict(expected_handoff=counted) if counted is not None else {}
         try:
             return service.request(ship.runtime, 'relaunch', seat=seat.name, resume=resume, **word,
-                                   caller=tended_access.caller(), origin=origin)
+                                   caller=tended_access.caller(), origin=origin, **expected)
         except ShipError:
             if not resume or service.alive(ship.runtime):
                 raise
@@ -1765,9 +1766,9 @@ def cmd_post(args: argparse.Namespace) -> str:
                       f'{delivery_note(ship, root.to)}')
     if found := post.already_posted(store, message):
         return not_posted_again(found)
-    if message.kind == 'order' and message.sender == message.to == seat_here and message.re:
+    if message.sender == seat_here and message.re:
         from . import delivery_hold
-        delivery_hold.prove(ship, message)  # before the drop exists: what a qualifying handoff needs to hold deliveries
+        delivery_hold.prove(ship, message)  # before the drop exists: bind a handoff or threshold clearance
     post.write_drop(ship.runtime, message)  # law: can-post
     if message.kind == "ack":
         return posted(message, to, f"claims {post.short_of(message.re) if message.re else 'nothing'} for the ledger; an ack wakes nobody")

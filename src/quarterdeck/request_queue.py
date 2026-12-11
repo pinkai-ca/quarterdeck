@@ -929,7 +929,7 @@ def enqueue(runtime, kind, data, *, name=None):
     data = dict(data)
     context = {}
     if kind == 'relaunch':
-        for key in ('caller', 'origin'):
+        for key in ('caller', 'origin', 'expected_handoff'):
             if key in data:
                 context[key] = data.pop(key)
         data.pop('requested_at', None)  # never the filer's: the asked time is stamped here

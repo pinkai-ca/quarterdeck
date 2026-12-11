@@ -141,10 +141,13 @@ def open_turn(seat) -> dict | None:
 
 
 def prove(ship, message) -> Path | None:
-    """At drop time, before the drop exists: the posting process's own proof and its open turn, in a private
-    sidecar bound to the drop's id and bytes, the seat, its launch and the request it answers. Any doubt or failure
-    here, a write failure among them, leaves no proof: the post goes on as ever and no hold is armed for it."""
-    if message.kind != 'order' or message.sender != message.to or not message.re:
+    """Bind a handoff or explicit threshold clearance to its posting process and open turn before writing the drop.
+
+    The sidecar binds the post's id and bytes, the seat, its launch and the request it answers. On failure the
+    ordinary post still goes through without the proof."""
+    from . import compaction
+    handoff = message.kind == 'order' and message.sender == message.to and message.re
+    if not handoff and compaction.clear_report_handoff(message) is None:
         return None
     target = None
     try:
@@ -189,24 +192,26 @@ def _consume(runtime, message) -> dict | None:
             or any(not isinstance(data.get(key), dict) for key in ('launch', 'own', 'turn'))):
         return None
     if (data['drop'], data['digest'], data['seat'], data['request']) != (
-            message.id, digest(message), message.to, message.re):
+            message.id, digest(message), message.sender, message.re):
         return None
     return data
 
 
-def proved(runtime, message, proof):
-    """The drop-time proof still holds at admission: the same launch the filer descended from, and the same joined
-    record and open turn read once now; the seat when it does, else None. A post that waited into another turn is
-    not bound to that later turn."""
+def proved(runtime, message, proof, *, clearance=False):
+    """Recheck the posting launch and join at admission. A handoff also needs its original turn still open."""
     try:
         from . import request_queue
-        seat = _seat_at(runtime, message.to)
+        seat = _seat_at(runtime, message.sender)
         origin = request_queue.launch_binding(seat)
         if origin is None or proof['launch'] != origin:
             return None
         if not request_queue.proved_own(seat.name, dict(caller=seat.name, own=proof['own'], origin=proof['launch']),
                                         origin):
             return None
+        if clearance:
+            # The report can reach admission after its turn closed. Explicit fresh still checks that turn's end.
+            record = seat.record()
+            return seat if record is not None and str(record) == proof['turn'].get('record') else None
         return seat if open_turn(seat) == proof['turn'] else None
     except Exception:
         return None
@@ -267,11 +272,26 @@ def arm(runtime, store, message, request, *, owner, operator, now) -> dict | Non
 
 
 def admitting(runtime, store, message) -> None:
-    """Under the addressee's admission, right after the post is published: its proof sidecar is consumed, whatever
-    the post, and a qualifying handoff proved by its own posting process in its open turn arms the seat's hold."""
-    from . import post
+    """Consume the post's sidecar under admission after publication.
+
+    A proved handoff arms a hold. A proved threshold clearance records its digest against that handoff."""
+    from . import compaction, post
     proof = _consume(runtime, message)
-    if proof is None or (found := qualifying(runtime, store, message)) is None:
+    if proof is None:
+        return
+    if (reference := compaction.clear_report_handoff(message)) is not None:
+        try:
+            held = load(runtime, message.sender)
+            if (held is not None and held['owner'] == 'compaction' and held['request'] == message.re
+                    and reference in (held['handoff'], post.short_of(held['handoff']))
+                    and held['launch'] == launch(runtime, message.sender)
+                    and 'clear_report' not in held and proved(runtime, message, proof, clearance=True)):
+                held['clear_report'] = digest(message)
+                save(runtime, message.sender, held)
+        except (OSError, ShipError):
+            pass  # the ordinary report is already published; without saved proof it cannot clear an explicit fresh
+        return
+    if (found := qualifying(runtime, store, message)) is None:
         return
     if (seat := proved(runtime, message, proof)) is not None:
         request, owner = found

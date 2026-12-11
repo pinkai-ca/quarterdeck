@@ -2282,7 +2282,8 @@ class Service:
         meta = getattr(self, 'request_metadata', {})
         # Who asked, and the proof that it was the seat itself, are read from the metadata enqueue wrote, never from
         # the body: a body's caller or proof can never stand where the metadata carries none.
-        data = {**{key: value for key, value in data.items() if key not in ('caller', 'own')}, **meta}
+        data = {**{key: value for key, value in data.items() if key not in ('caller', 'own', 'expected_handoff')},
+                **meta}
         seat = self.seat(data['seat'])
         origin = request_queue.launch_binding(seat)
         # Whether the request is the seat's own is decided here, once, by the proof enqueue recorded, for the launch
@@ -2295,22 +2296,37 @@ class Service:
         if isinstance(data.get('program_pin'), dict):
             return self.pin_restart(seat, data['program_pin'])
         released = self.released_at(seat, data, origin)
-        if own and not data['resume']:
+        expected = meta.get('expected_handoff')
+        if not data['resume'] and (own or 'expected_handoff' in meta):
             from . import handoff_refresh
+            if 'expected_handoff' in meta:
+                if not isinstance(expected, str) or not expected or origin is None or meta.get('origin') != origin:
+                    return f'refused: {seat.name}: counted handoff request has no proved launch or handoff identity'
+                if seat.session.human and not own and data.get('caller') is not None:
+                    return f"refused: {seat.name}: only its own or the operator's request can defer a counted fresh start"
             if 'counted_handoff' not in meta:
-                # A held request keeps its admission decision, including an ordinary fresh without a binding.
+                # Keep even the decision to use the ordinary proof across a hold.
                 meta['counted_handoff'] = None
-                candidate, _ = handoff_refresh.explicit_handoff(seat, Store(self.runtime))
+                candidate, why = handoff_refresh.explicit_handoff(seat, Store(self.runtime), expected=expected)
                 if candidate is not None:
                     _, handoff, held = candidate
                     try:
-                        asked = datetime.fromisoformat(data['created_at'])
-                        if handoff.at <= asked and datetime.fromisoformat(held['at']) <= asked <= post.now():
+                        asked = datetime.fromisoformat(meta['created_at'])
+                        if handoff.at <= datetime.fromisoformat(held['at']) <= asked <= post.now():
                             meta['counted_handoff'] = handoff.id
+                        else:
+                            why = 'its counted handoff was not published before the request'
                     except (KeyError, TypeError, ValueError):
-                        pass  # unreadable ordering leaves the ordinary proof in force
+                        why = 'the ordering of its counted handoff and request cannot be read'
+                if expected is not None and meta['counted_handoff'] is None:
+                    return f'refused: {seat.name}: {why}; no deferred fresh start'
             if (counted := meta['counted_handoff']) is not None:
-                return self.relaunch(seat, False, released=released, counted=counted)
+                if 'counted_record' not in meta:  # also binds requests held by the previous copy
+                    if (record := handoff_refresh.joined_record(seat)) is None:
+                        return f'refused: {seat.name}: its record is not joined to the counted handoff launch'
+                    meta['counted_record'] = record
+                return self.relaunch(seat, False, released=released, counted=counted,
+                                     counted_record=meta['counted_record'])
         if not seat.session.human:
             return self.relaunch(seat, bool(data['resume']), released=released,
                                  caller=data.get('caller'))
@@ -2528,7 +2544,7 @@ class Service:
 
     @resting_failover.reading_pass()
     def relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, caller=None,
-                 strict=None, counted=None) -> str | None:
+                 strict=None, counted=None, counted_record=None) -> str | None:
         from . import fresh_handoff
         from .harness import resume_target
         from .seat import StrictResumeHeld
@@ -2536,7 +2552,8 @@ class Service:
             if strict is not None:
                 return Service._relaunch(self, seat, resume, reading=reading, released=released, strict=strict)
             if counted is not None:
-                return Service._relaunch(self, seat, resume, reading=reading, released=released, counted=counted)
+                return Service._relaunch(self, seat, resume, reading=reading, released=released, counted=counted,
+                                         counted_record=counted_record)
             return Service._relaunch(self, seat, resume, reading=reading, released=released)
         except StrictResumeHeld as error:
             if self is None or strict is None:
@@ -2554,7 +2571,8 @@ class Service:
             return fresh_handoff.resume_unproved(seat, error, caller=caller or seat.ship.operator.lower(),
                                                  service=self).proof
 
-    def _relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, strict=None, counted=None) -> str | None:
+    def _relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, strict=None,
+                  counted=None, counted_record=None) -> str | None:
         """Explicit recovery alone may interrupt a proven question-only wait. ``released`` is when the seat
         itself released what it has running, by its own proved request: it lifts a hold of the tool state alone,
         at the end of the turn it was given in."""
@@ -2571,6 +2589,8 @@ class Service:
             candidate, why = handoff_refresh.explicit_handoff(seat, expected=counted)
             if candidate is None:
                 return f'refused: {seat.name}: {why}; no deferred fresh start'
+            if counted_record is not None and handoff_refresh.joined_record(seat) != counted_record:
+                return f'refused: {seat.name}: its joined record changed; no deferred fresh start'
         if pane is not None and not pane.dead:
             proved = reading if reading is not None else idle.reading(seat, explicit=True, relaunch=True)
             state, hold = proved
@@ -2581,7 +2601,8 @@ class Service:
                     if self is not None:
                         self.request_wait = ('turn-open', 'its counted handoff turn has not ended')
                     return None
-                acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=handoff.id)
+                acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=handoff.id,
+                                         counted_record=counted_record)
                 runtime = seat.ship.runtime
                 _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), seat, order.id, Store(runtime),
                                                acting=acting)
@@ -2610,7 +2631,8 @@ class Service:
             if resume:
                 proof = seat.restart(strict=strict) if strict is not None else seat.restart()
             elif counted is not None:
-                proof = seat.fresh(explicit=getattr(seat, 'withdrawn_pool', None) is not None, counted=counted)
+                proof = seat.fresh(explicit=getattr(seat, 'withdrawn_pool', None) is not None, counted=counted,
+                                   counted_record=counted_record)
             elif getattr(seat, 'withdrawn_pool', None) is not None:
                 proof = seat.fresh(explicit=True)
             else:
