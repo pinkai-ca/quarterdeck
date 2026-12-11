@@ -846,5 +846,6 @@ def test_claude_only_upgrade_writes_the_share_tree():
                         and node.func.attr in ('synchronize', 'fallback')
                         and isinstance(node.func.value, ast.Name) and node.func.value.id == 'resources'):
                     callers.append((module.relative_to(ROOT).as_posix(), function.name, node.func.attr))
-    assert sorted(set(callers)) == [('src/quarterdeck/install.py', 'upgrade', 'fallback'),
-                                    ('src/quarterdeck/install.py', 'upgrade', 'synchronize')]
+    # The transaction body is _upgrade; the public upgrade only adds the journal floor's one-step return.
+    assert sorted(set(callers)) == [('src/quarterdeck/install.py', '_upgrade', 'fallback'),
+                                    ('src/quarterdeck/install.py', '_upgrade', 'synchronize')]

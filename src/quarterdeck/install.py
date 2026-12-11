@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import trusted_files
-from . import copy_state, durable, lock_holders, resources, route_cutover, servicectl
+from . import copy_state, durable, journal_generation, lock_holders, resources, route_cutover, servicectl
 from .ship import Ship, ShipError, fence
 from .tmux import Tmux
 
@@ -571,8 +571,14 @@ def _cleanup(ship: Ship, data: dict) -> None:
         # Only now does the copy before the old one give way: until activation it stays for --back.
         if copy_state.root_id(ship.runtime / BACKUP) != pending['backup_identity']:
             raise ShipError('copy backup is missing or changed; cleanup remains pending')
-        _remove(ship.runtime / 'venv.prev')
-        _rename(ship, data, BACKUP, 'venv.prev')
+        if pending.get('journal_keep_previous'):
+            # The earlier copy cannot read the journal floor: the compatible copy before it stays for --back.
+            if copy_state.root_id(ship.runtime / 'venv.prev') != pending['old_previous_identity']:
+                raise ShipError('retained previous copy changed; cleanup remains pending')
+            _remove(ship.runtime / BACKUP)
+        else:
+            _remove(ship.runtime / 'venv.prev')
+            _rename(ship, data, BACKUP, 'venv.prev')
     staging = _operation_staging(ship, pending)
     if (marker := pending.get('legacy_marker')) and os.path.lexists(staging):
         if copy_state.root_id(staging) != marker['stage']:
@@ -637,6 +643,7 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
     if pending.get('activated'):
         _cleanup(ship, data)
         return ['completed the activated copy cleanup']
+    _journal_fallback(ship, data)
     phase = pending.get('phase', 'unknown')
     _failure(data, phase)
     _phase(ship, data, 'recovering', recovering=True,
@@ -711,7 +718,9 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
            restored_identity=copy_state.root_id(ship.runtime / 'venv'))
     if 'publication' in pending and pending['kind'] == 'sync':
         _remove(ship.runtime / BACKUP)
-    proofs = _restart_old(ship, data, bootstrap=bootstrap)
+    # Whoever restored it, this pass or an earlier one, a restarted copy is proved against the floor as it now is.
+    unfit = _restart_unfit(ship, data) if (pending['was_running'] or bootstrap) else None
+    proofs = [] if unfit else _restart_old(ship, data, bootstrap=bootstrap)
     if pending['kind'] == 'back' and mutable and marker is None:
         # Keep the candidate until the original has been restored/restarted where possible.
         _phase(ship, data, 'discarding_failed_previous', discard_previous=True)
@@ -722,7 +731,87 @@ def _recover(ship: Ship, data: dict, *, bootstrap: bool = False) -> list[str]:
     restored = ('interrupted copy operation undone; earlier copy restored'
                 if pending['old_live_identity'] is not None else
                 'incomplete first install removed; no installed copy selected')
+    if unfit:
+        raise HeldDown(f'{restored}, but {unfit}; its service was not restarted; qd sync to a copy that reads the '
+                       'floor, or inspect qd doctor')
     return [restored, *proofs]
+
+
+def _restart_unfit(ship: Ship, data: dict) -> str | None:
+    """Why the restored copy may not be restarted against the persisted journal floor, or None. A guarded copy is
+    read from its installed declaration, one older than the guard from its ancestry in the checkout."""
+    if data['pending']['old_live_identity'] is None:
+        return None
+    try:
+        floor = journal_generation.read(ship.runtime)['floor']
+    except journal_generation.FloorError:
+        return 'the journal generation floor is unreadable'
+    if floor == journal_generation.BASE:
+        return None
+    fact = data.get('current')
+    found = journal_generation.of_copy(ship.runtime / 'venv', fact, _checkout_of(ship))
+    if found.enforces(floor):
+        return None
+    commit = fact['commit'][:12] if copy_state.valid_fact(fact) else 'with no recorded fact'
+    return f'the restored copy {commit} {found.describe()}, and the floor is journal generation {floor}'
+
+
+def _journal_fallback(ship: Ship, data: dict) -> None:
+    """Choose what recovery may leave in charge against the floor as persisted now, for any journal, including one
+    written before the floor existed. A copy that cannot read and enforce the floor is never restored. In order: the
+    earlier copy (the reader-first fallback); else the proved target stays selected with its service stopped,
+    keeping a compatible retained previous copy for a one-step return; else recovery holds."""
+    pending = data['pending']
+    if pending.get('restored'):
+        return  # the choice was made, by this code or an older one; _restart_unfit proves it again before a restart
+    gate = pending.get('journal') if isinstance(pending.get('journal'), dict) else {}
+    try:
+        floor = journal_generation.read(ship.runtime)['floor']
+    except journal_generation.FloorError:
+        floor = None
+    if floor == journal_generation.BASE:
+        return
+    if not pending.get('mutable') and not gate.get('raised'):
+        return  # nothing moved and no floor was published: the copy in charge before is still in charge as it was
+    checkout = _checkout_of(ship)
+    old, previous, fact = pending.get('old_current'), pending.get('old_previous'), pending.get('target')
+    no = journal_generation.Support(None, None, False, 'there is none')
+    earlier = (_recorded(gate.get('earlier')) or (journal_generation.of_fact(old, checkout) if old else no))
+    if floor is not None and earlier.enforces(floor):
+        return
+    reasons = [f'the earlier copy {old["commit"][:12]} {earlier.describe()}' if old else 'there is no earlier copy']
+    kept = None
+    if pending['kind'] == 'sync' and previous is not None:
+        retained = _recorded(gate.get('kept')) or journal_generation.of_fact(previous, checkout)
+        if floor is not None and retained.enforces(floor) and pending.get('backup') == BACKUP:
+            kept = previous
+        else:
+            reasons.append(f'the retained previous copy {previous["commit"][:12]} {retained.describe()}')
+    if floor is None:
+        reasons = ['the journal generation floor is unreadable']
+    live = ship.runtime / 'venv'
+    proved = (journal_generation.of_copy(live, fact, checkout) if copy_state.valid_fact(fact)
+              and fact.get('proof') == 'good' else no)
+    if floor is None or not proved.enforces(floor):
+        _failure(data, pending.get('phase', 'unknown'))
+        _save(ship.runtime, data)
+        raise ShipError(f'recovery holds: {"; ".join(reasons)}; and the installed target is not proved to read and '
+                        'enforce the journal floor; nothing restored; journal kept; inspect qd doctor')
+    _failure(data, pending.get('phase', 'unknown'))
+    if servicectl.alive(ship.runtime):
+        servicectl.stop(ship.runtime)
+    data['current'], data['previous_copy'] = fact, kept or old
+    pending['activated'] = True
+    _phase(ship, data, 'activated', journal_settled_forward=True, journal_keep_previous=kept is not None)
+    _cleanup(ship, data)
+    bound = (dict(fact=dict(kept), identity=copy_state.root_id(ship.runtime / 'venv.prev'))
+             if kept is not None else None)
+    after = (f'qd sync --back returns to the compatible retained copy {kept["commit"][:12]}' if kept else
+             f'qd up starts it, or qd sync to a copy that reads generation {floor} replaces it')
+    raise SettledForward(
+        f'activation of {fact["commit"][:12]} did not complete and was not restored: {"; ".join(reasons)}, so '
+        f'no earlier copy can be put back in charge of journal generation {floor}; the proved {fact["commit"][:12]} '
+        f'stays selected with its service stopped; {after}', back_to=bound)
 
 
 def _kept_previous(ship: Ship, pending: dict) -> dict | None:
@@ -960,6 +1049,7 @@ def _activate(ship: Ship, data: dict, fact: dict, tmux: Tmux | None) -> list[str
         if mode == 'virgin':
             route_cutover.require_virgin(ship)
         pending[route_cutover.REFERENCE] = route_cutover.begin(ship, data, fact, mode)
+    _raise_journal_floor(ship, data, fact)
     _phase(ship, data, 'target_ready')  # durable proof, still ineligible for ordinary handoff
     from .seat import prepare_program_path
     prepare_program_path(ship, bin_dir=ship.runtime / 'venv/bin')
@@ -1030,11 +1120,118 @@ def preflight_route_sync(ship: Ship, commit: str, *,
     route_cutover.check_transition(ship, data, commit, True, mode=mode)
 
 
-def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
-            back: bool = False, force: bool = False,
-            target: tuple[Path, str] | None = None, enroll_route_guard: bool = False,
-            skip_route_guard: bool = False, archive: SyncArchive | None = None,
-            quiet: Callable[[], str | None] | None = None) -> list[str]:
+class HeldDown(ShipError):
+    """Recovery finished, with its journal cleared, and started no service: the copy it could leave in charge was
+    not proved to read and enforce the journal floor."""
+
+
+class SettledForward(HeldDown):
+    """Recovery kept the proved target in charge, service stopped, because the earlier copy cannot read or enforce
+    the journal floor. ``back_to`` binds a compatible retained previous copy, by its exact recorded fact and its
+    directory's identity, for a one-step return to that copy and no other."""
+
+    def __init__(self, message: str, back_to: dict | None = None):
+        super().__init__(message)
+        self.back_to = back_to
+
+
+def _checkout_of(ship: Ship) -> Callable[[], Path | None]:
+    """The checkout that holds the copies' commits, looked for only when a copy older than the guard needs it."""
+    found = []
+
+    def checkout() -> Path | None:
+        if not found:
+            try:
+                found.append(source_repo(ship))
+            except ShipError:
+                found.append(None)  # an installed --back needs no checkout; a pre-guard copy then stays unproved
+        return found[0]
+    return checkout
+
+
+def _journal_gate(ship: Ship, state: dict, old: dict | None, target: dict | None, commit: str, *, back: bool,
+                  archive: SyncArchive | None, repo: Path | None) -> dict:
+    """The one check every change of active copy passes, under the install lock, before anything but the floor and
+    its proved copy records is written. The floor is seeded from the forms on disk and from what the copy in charge
+    is proved to write; the target must read and enforce it with its own writes folded in."""
+    checkout = (lambda: repo) if repo is not None else _checkout_of(ship)
+    try:
+        jg = journal_generation
+        floor = jg.seed(ship.runtime)['floor']
+        earlier = kept = None
+        if old is not None:
+            earlier = jg.of_copy(ship.runtime / 'venv', old, checkout)
+            if earlier.reads is not None:
+                # A historical writer in charge counts before any of its rows reach the disk.
+                floor = jg.raise_for_writer(ship.runtime, earlier.writes, old['commit'])['floor']
+                jg.record_copy(ship.runtime, old['commit'], earlier)
+        retained = copy_state.previous(state)
+        if retained is not None:
+            kept = jg.of_copy(ship.runtime / 'venv.prev', retained, checkout)
+            jg.record_copy(ship.runtime, retained['commit'], kept)
+        if back:
+            support = kept if kept is not None else jg.Support(None, None, False, 'no retained previous copy')
+        elif archive is not None:
+            support = jg.of_archive(checkout, commit, archive.content)
+        else:
+            support = jg.Support(None, None, False, 'the target archive is unavailable')
+        proposed = max(floor, support.writes if support.writes is not None else jg.BASE)
+        if (words := jg.refusal(proposed, commit, support, jg.read(ship.runtime), checkout)) is not None:
+            raise ShipError(words)
+    except journal_generation.FloorError as error:
+        raise ShipError(f'{error}; no copy operation attempted; inspect qd doctor') from None
+
+    def proved(found):
+        return None if found is None else dict(found.as_record(), proof=found.proof)
+    return dict(floor=proposed, target=proved(support), earlier=proved(earlier),
+                kept=None if back else proved(kept), raised=False)
+
+
+def _recorded(found: dict | None):
+    if not isinstance(found, dict) or found.get('reads', 0) is None:
+        return None
+    try:
+        return journal_generation.Support(found['reads'], found['writes'], found['guarded'], found['proof'])
+    except KeyError:
+        return None
+
+
+def _raise_journal_floor(ship: Ship, data: dict, fact: dict) -> None:
+    """Publish the writer's floor, journalled first, before the live path is handed to the target."""
+    pending = data['pending']
+    gate = pending.get('journal')
+    if gate is None:
+        return
+    if gate['floor'] > journal_generation.read(ship.runtime)['floor']:
+        gate['raised'] = True
+        _save(ship.runtime, data)
+        journal_generation.raise_for_writer(ship.runtime, gate['floor'], fact['commit'])
+    if (support := _recorded(gate['target'])) is not None:
+        journal_generation.record_copy(ship.runtime, fact['commit'], support)
+
+
+def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, **options) -> list[str]:
+    """Stable internal API for canonical sync and its shared upgrade alias handler (see ``_upgrade``).
+
+    A recovery that could not restore an earlier copy against the journal floor, but kept a compatible retained
+    previous copy, returns to that copy in one step once the install lock is free; its service is left stopped."""
+    try:
+        return _upgrade(ship, ref, tmux, **options)
+    except SettledForward as settled:
+        if settled.back_to is None:
+            raise
+        try:
+            returned = _upgrade(ship, tmux=tmux, back=True, expect_previous=settled.back_to)
+        except ShipError as error:
+            raise ShipError(f'{settled}; the return to it failed: {error}') from None
+        raise ShipError(f'{settled}; returned to it: ' + '; '.join(returned)) from None
+
+
+def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
+             back: bool = False, force: bool = False,
+             target: tuple[Path, str] | None = None, enroll_route_guard: bool = False,
+             skip_route_guard: bool = False, archive: SyncArchive | None = None,
+             quiet: Callable[[], str | None] | None = None, expect_previous: dict | None = None) -> list[str]:
     """Stable internal API for canonical sync and its shared upgrade alias handler.
 
     ``quiet``, when given, is asked once more under the install lock, after recovery and before the operation is
@@ -1047,6 +1244,8 @@ def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
         raise ShipError('provider route enrollment requires a single forward sync without --force')
     if back and (force or ref != 'HEAD'):
         raise ShipError('--back cannot be combined with a target or --force')
+    if expect_previous is not None and not back:
+        raise ShipError('a bound previous copy is returned to only by --back')
     if target is not None and (back or copy_state.COMMIT.fullmatch(target[1]) is None):
         raise ShipError('a pinned local target requires a complete commit and cannot go back')
     recovery_proofs = recover(ship)  # before source discovery, target resolution, or a no-op
@@ -1083,6 +1282,11 @@ def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
             route_cutover.check_transition(ship, data, commit, True, mode=mode)
         if back:
             target = copy_state.previous(data)
+            if expect_previous is not None and (
+                    target != expect_previous['fact']
+                    or copy_state.root_id(ship.runtime / 'venv.prev') != expect_previous['identity']):
+                raise ShipError('the retained previous copy changed after recovery selected it; nothing returned; '
+                                'qd doctor shows the copies as they are now')
             reason = copy_state.usable(ship.runtime / 'venv.prev', target)
             if reason:
                 raise ShipError('no usable previous copy: ' + reason + '; the first successful sync creates one')
@@ -1097,9 +1301,13 @@ def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
                         f'already runs {commit[:7]}; nothing to do']
             fact = dict(commit=commit, ref=ref, at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
                         instance=uuid4().hex, proof='unproven')
+        gate = _journal_gate(ship, data, old, fact if back else None, fact['commit'], back=back,
+                             archive=archive, repo=repo)
         if quiet is not None and (reason := quiet()) is not None:
             raise NotQuiet(reason, recovered)
         pending = _snapshot_operation(ship, data, 'back' if back else 'sync', fact)
+        pending['journal'] = gate
+        _save(ship.runtime, data)
         proofs = [*recovered, *([] if back else dirty_notice(ship, fact))]
         cause = 'source archive unavailable'
         try:
@@ -1172,6 +1380,11 @@ def upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
             try:
                 _save(ship.runtime, data)
                 restoration = _recover(ship, data)
+            except SettledForward as settled:
+                raise SettledForward(f'copy operation failed during {phase}: {detail}; {settled}',
+                                     back_to=settled.back_to) from None
+            except HeldDown as held:
+                raise HeldDown(f'copy operation failed during {phase}: {detail}; {held}') from None
             except Exception:
                 raise ShipError(f'copy operation failed during {phase}: {detail}; restoration/restart incomplete; '
                                 'journal kept; inspect qd doctor, then qd up or qd sync') from None
@@ -1275,6 +1488,7 @@ def bootstrap_service(ship: Ship, argv: list[str]) -> None:
         if pending.get('phase') == 'target_ready':
             global STARTING_ROUTE_ENROLLMENT
             STARTING_ROUTE_ENROLLMENT = pending.get(route_cutover.REFERENCE)
+        _start_writer(ship)  # under the lock its installer holds for this startup
         return  # the live parent owns the install lock and will confirm/finalize startup
     changed = False
     with install_lock(ship):
@@ -1295,6 +1509,19 @@ def bootstrap_service(ship: Ship, argv: list[str]) -> None:
     if changed or not running_from(selected.qd.parent):
         os.environ.pop('QD_COPY_START', None)
         os.execv(str(selected.qd), [str(selected.qd), *argv])
+    with install_lock(ship):
+        _start_writer(ship)
+
+
+def _start_writer(ship: Ship) -> None:
+    """Before a service starts or restarts, it publishes what it writes and proves it reads the floor."""
+    try:
+        journal_generation.admit_service(ship.runtime, (LOADED_COPY or {}).get('commit'))
+    except journal_generation.FloorError as error:
+        raise ShipError(f'{error}; no service constructed; inspect qd doctor') from None
+    except OSError:
+        raise ShipError('the journal generation floor could not be published before the service writes; '
+                        'no service constructed; inspect qd doctor') from None
 
 
 # The installer of the earlier code that started this service, as its journal recorded it: (process, start). Set

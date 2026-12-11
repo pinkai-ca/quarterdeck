@@ -254,6 +254,9 @@ def framework_check(ship: Ship) -> Check:
     if cutover_problem := install.route_cutover.doctor(ship, data or {}):
         lines.append(cutover_problem)
         copy_ready = False
+    if floor_problem := install.journal_generation.doctor(ship.runtime):
+        lines.append(floor_problem)
+        copy_ready = False
     if selected.first_copy:
         try:
             install.source_repo(ship)

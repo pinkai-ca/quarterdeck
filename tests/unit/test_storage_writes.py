@@ -79,7 +79,7 @@ def test_exactly_the_initial_attempt_refusal_and_transition_records_keep_file_an
     assert first.is_file() and second.is_file() and third.is_file()
 
 
-def test_only_the_three_fixed_call_sites_can_reach_the_forced_storage_helper():
+def test_only_the_four_fixed_call_sites_can_reach_the_forced_storage_helper():
     root = Path(durable.__file__).parent
     callers, syncs, post_law, private_writes, folder_callers = [], [], [], [], []
     paths = [*root.rglob('*.py'), *Path(layout.__file__).parent.rglob('*.py')]
@@ -110,7 +110,8 @@ def test_only_the_three_fixed_call_sites_can_reach_the_forced_storage_helper():
             for child in ast.iter_child_nodes(node):
                 visit(child, scope)
         visit(ast.parse(path.read_text()))
-    assert sorted(callers) == ['compaction.py:save', 'post.py:Attempts.open', 'refusal.py:save']
+    assert sorted(callers) == ['compaction.py:save', 'journal_generation.py:_write', 'post.py:Attempts.open',
+                              'refusal.py:save']
     # A seat's folder takes the same shape as the post folder's walk: a private writer whose syncs only the law
     # records' entry reaches (seat_files._replace_law_bytes, from durable._replace_law_record alone).
     # Delivery-boundary and publisher staging have their own fixed storage barriers.

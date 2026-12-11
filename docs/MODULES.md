@@ -53,6 +53,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `hand_transcripts.py` | accounted, closed hand transcripts retained outside the seat's write allowance |
 | `provenance.py` | which launch and managed program artifact an owned conversation belongs to, and launch events grouped by record for status |
 | `launch_records.py` | the records a launch found before it began: its inline list, or a fixed-size reference to the beginning of the seat's record-reader journal, proved while that journal's name holds the file it was read from; every reader of a launch's earlier records goes through it |
+| `journal_generation.py` | the journal compatibility generation each copy reads and writes, and the floor that refuses an older reader at every change of active copy |
 | `route_cutover.py` | the explicit first-cutover receipt that proves which legacy launches may resume |
 | `first_install.py` | what a ship's first install accepts in its runtime: today's absence of launch history, plus a dead tmux socket and unheld empty lifecycle locks |
 | `providers.py` | normalizes declared companies and builds public identity metadata |
@@ -167,7 +168,7 @@ The modules that the framework table does not list, the module of each part amon
 | `door.py` | the door: the one typing path, which clears, types, checks, submits and confirms at each speed; the wall the door reads |
 | `drill.py` | the Drill: the all-hands exercise that proves the ship works |
 | `drill_settlement.py` | bounded local evidence captured when the generated drill cannot settle a delivery |
-| `durable.py` | a file replaced whole without forcing the write to storage; three fixed records keep a forced write: a delivery's first attempt, a refusal's quarantine and a compaction's transition; in a seat's folder, through `seat_files` |
+| `durable.py` | a file replaced whole without forcing the write to storage; four fixed records keep a forced write: a delivery's first attempt, a refusal's quarantine, a compaction's transition and the journal generation floor; in a seat's folder, through `seat_files` |
 | `endpoint_relay.py` | a jailed seat's one way out: the seat's model endpoint, relayed over a Unix socket into a jail that has no network of its own |
 | `fleet.py` | the fleet: an index of the project's declarations, never another configuration |
 | `fleet_post.py` | posts between ships: offered by the sender and fetched by the receiver, each writer in its own runtime. Export and service status share the candidate worklist while the complete Store and its routing evidence still match. Each transport or status pass shares one fresh observation of peer declarations. Offers, receipts, refusals and holds are read each time. |

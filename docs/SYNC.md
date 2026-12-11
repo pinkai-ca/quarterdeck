@@ -29,6 +29,8 @@ qd sync --back  # return to the commit the ship ran before
 
 `qd sync <commit>` takes the ship to any other commit.
 
+A newer copy can leave records that an older one cannot read. Sync then refuses to go back to that older copy and changes nothing. It says which records the ship holds and what the older copy can read, and it names a recorded copy you can go back or forward to instead.
+
 ## If the new copy fails its check
 
 Nothing changes. Your ship keeps running the old copy, and sync says why the new copy failed. You do not need to type anything to have a running ship again.
