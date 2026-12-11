@@ -429,6 +429,7 @@ def stopped_resume_text(text):
             and fields['status'] == 'stopped' and native_task_id(fields['task-id'])
             and native_task_id(fields['tool-use-id']) and rest == {'note': STOPPED_NOTE}):
         return fields['tool-use-id'], fields['task-id']
+    return None
 
 
 AGGREGATE_STOPPED_HEADER = re.compile(r'\s*(?:<task-id>[^<>]+</task-id>\s*){2,}<status>stopped</status>\s*')
@@ -444,7 +445,6 @@ def aggregate_stopped_text(text):
     return (all(labels) and len(labels) == len(set(labels))
             and bool(text.partition('<summary>')[2].partition('</summary>')[0].strip())
             and note is not None and note.keys() == {'note'} and bool(note['note'].strip()))
-    return None
 
 
 @dataclass
@@ -1812,6 +1812,27 @@ class BashAcknowledgement:
     named_by_command: bool = False  # no description: its completion notice names the escaped command
 
 
+RUNNING_BASH_FIELDS = frozenset({'type', 'taskId', 'taskType', 'status', 'description', 'deltaSummary',
+                                 'outputFilePath', 'shell'})
+RESTORED_COMMAND_LIMIT = 500
+RESTORED_DESCRIPTION_LIMIT = 200
+
+
+def compacted_bash_fields(command, description):
+    """The measured printable-ASCII forms of a described Bash call in a running attachment."""
+    if not all(isinstance(value, str) and value.isascii() and value.isprintable()
+               for value in (command, description)):
+        return None
+    command = ' '.join(command.split())
+    description = ' '.join(description.split())
+    if not command or not description or len(description) > RESTORED_DESCRIPTION_LIMIT:
+        return None  # the description's truncation was not measured for this form
+    if len(command) > RESTORED_COMMAND_LIMIT:
+        remaining = len(command) - RESTORED_COMMAND_LIMIT
+        command = f'{command[:RESTORED_COMMAND_LIMIT]}… [+{remaining} chars]'
+    return command, description
+
+
 def watch_output(block, task):
     """The Bash acknowledgement names the task and its output file in one line."""
     text = block.get('content')
@@ -1909,6 +1930,7 @@ class Task:
     absorption_ack: BashAcknowledgement | None = None
     timeout_ack: BashAcknowledgement | None = None
     carrier: object = None  # the provisional carrier turn's slot its call was made in, if any
+    compacted_bash: tuple[str, str] | None = None  # measured command and description for an ordinary background task
 
 
 def ship_watch_commands(record: Path | None) -> frozenset[str]:
@@ -1957,7 +1979,7 @@ class BackgroundBash:
         self.binding = binding  # the reading's admitted release (claude_eligibility), shared by every queue below
         self.watch_commands = ship_watch_commands(record)
         self.session = Path(record).stem if record is not None else None
-        self.compact_at, self.compact_trigger = None, None  # the root compaction a running attachment may restore
+        self.compact_at, self.compact_trigger, self.compact_version = None, None, None
         self.calls = {}
         self.bash_calls = []
         self.named_by_command = set()  # Bash calls with no description, named by their escaped command
@@ -2115,10 +2137,14 @@ class BackgroundBash:
                 if ack is None and self.binding.measured('watch', version) == LINKED_VERSION:  # the absorbed forms
                     absorption_ack = self._named(call, bash_acknowledgement(
                         entry, block, task, call, call_row, command, description, with_cwd_hint=True))
+            compacted_bash = None
+            if (version == LINKED_VERSION and wanted is True and (acknowledged := ack or absorption_ack) is not None
+                    and not acknowledged.named_by_command):
+                compacted_bash = compacted_bash_fields(command, description)
             self.tasks[call] = Task(call, task, at, at, other_evidence_at=at, version=version, called_at=called_at,
                                     acknowledged_at=at, inbox_watch_started=called_at if watch else None,
                                     watch=origin, bash_ack=ack, absorption_ack=absorption_ack, timeout_ack=timeout_ack,
-                                    carrier=self.call_carriers.get(call))
+                                    carrier=self.call_carriers.get(call), compacted_bash=compacted_bash)
             self.task_calls[task] = call
             for early in self.early.pop(call, ()):
                 self.notice(self.tasks[call], *early)
@@ -2285,6 +2311,7 @@ class BackgroundBash:
             restoring = ((version == LINKED_VERSION or version in manual and trigger == 'manual')
                          and linked_root(entry, self.session) and trigger in ('manual', 'auto'))
             self.compact_at, self.compact_trigger = (at, trigger) if restoring else (None, None)
+            self.compact_version = version if restoring and dated_row(at, entry) is not None else None
         elif self.compact_at is not None and kind in ('assistant', 'user'):
             message = entry.get('message')
             content = message.get('content') if isinstance(message, dict) else None
@@ -2296,7 +2323,7 @@ class BackgroundBash:
                                   and content.startswith(('<local-command-caveat>', '<command-name>/compact</command-name>',
                                                           '<local-command-stdout>'))))
             if not local_compact:
-                self.compact_at, self.compact_trigger = None, None
+                self.compact_at, self.compact_trigger, self.compact_version = None, None, None
         text, notice, carrier = None, False, None
         if kind == 'queue-operation' and entry.get('operation') in ('enqueue', 'remove'):
             carrier = ('queue-operation', entry['operation'])
@@ -2396,7 +2423,7 @@ class BackgroundBash:
         self.seen(task, at)
         supported = version in STATUS_VERSIONS or (
             version in self.binding.versions('watch', MANUAL_COMPACT_VERSIONS) and version == task.version and root
-            and self.restored_watch(task, attachment))
+            and (self.restored_watch(task, attachment) or self.restored_bash(task, attachment, at)))
         if (not supported or attachment.get('status') != 'running' or at is None
                 or at < task.latest or task.phase in ('ended', 'ended-by-relaunch') or task.invalid):
             self.invalidate(task, 'unmeasured-or-conflicting-task-status')
@@ -2414,12 +2441,25 @@ class BackgroundBash:
             and self.compact_trigger == 'manual')
         return (measured and task.phase == 'pending' and watch is not None
                 and self.compact_at is not None and task.acknowledged_at < self.compact_at
-                and attachment.keys() == {'type', 'taskId', 'taskType', 'status', 'description', 'deltaSummary',
-                                         'outputFilePath', 'shell'}
+                and attachment.keys() == RUNNING_BASH_FIELDS
                 and attachment['deltaSummary'] is None and attachment['outputFilePath'] == watch.output
                 and attachment['description'] == watch.description
                 and attachment['shell'] == {'kind': 'bash', 'command': watch.command, 'toolUseId': task.call})
 
+    def restored_bash(self, task, attachment, at):
+        """A manual 2.1.331 compaction can retain one already acknowledged ordinary background task."""
+        ack = task.bash_ack or task.absorption_ack
+        # The boundary precedes the attachment in the record, even when the attachment's clock time is earlier.
+        if (self.compact_trigger != 'manual' or self.compact_version != LINKED_VERSION
+                or task.version != LINKED_VERSION or task.phase != 'pending' or task.watch is not None
+                or task.compacted_bash is None or ack is None or task.call in self.unknown_calls
+                or task.undated_evidence or at is None or at.utcoffset() is None
+                or task.acknowledged_at >= self.compact_at):
+            return False
+        command, description = task.compacted_bash
+        return (attachment.keys() == RUNNING_BASH_FIELDS and attachment['deltaSummary'] is None
+                and attachment['outputFilePath'] == ack.output and attachment['description'] == description
+                and attachment['shell'] == {'kind': 'bash', 'command': command, 'toolUseId': task.call})
 
     def task_states(self, launched_at=None):
         """Launch-scoped death is its own state, without changing native completion evidence."""
