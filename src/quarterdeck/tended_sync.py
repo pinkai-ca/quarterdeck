@@ -7,7 +7,9 @@ must agree. Every proved direct tended ship (fleet.tended_ships) is then handled
 1. A quiet moment is proved from the ship's own evidence (quiet), waiting at most ``wait`` seconds. A busy ship, or
    one whose quiet cannot be proved, is left as it is and named.
 2. The single-ship installer (install.upgrade) installs the commit with its own compatibility check, lock and
-   recovery. It asks for the quiet proof once more under its lock, before it journals or stops anything.
+   recovery. It asks for the quiet proof once more under its lock, before it journals the copy operation or stops
+   the service; its journal compatibility gate may already have seeded or raised the floor and recorded proved
+   copies.
 3. The tender's tested pins of the programs the ship runs are carried (tended_pins), with the declaration written
    only at a quiet moment.
 4. Every run reconciles each seat's saved launch with the tested pin of the program it actually runs

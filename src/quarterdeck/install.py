@@ -1093,7 +1093,9 @@ def _activate(ship: Ship, data: dict, fact: dict, tmux: Tmux | None) -> list[str
 
 
 class NotQuiet(ShipError):
-    """The ship was not proved quiet at the installer's last safe boundary; nothing was journalled or stopped."""
+    """The ship was not proved quiet at the installer's last safe boundary. No copy operation was journalled and no
+    service was stopped for the declined operation; the journal compatibility gate before it may already have seeded
+    or raised the journal floor from existing evidence and recorded proved copies."""
 
     def __init__(self, reason: str, proofs: list[str] | None = None):
         super().__init__(reason)
@@ -1234,9 +1236,11 @@ def _upgrade(ship: Ship, ref: str = 'HEAD', tmux: Tmux | None = None, *,
              quiet: Callable[[], str | None] | None = None, expect_previous: dict | None = None) -> list[str]:
     """Stable internal API for canonical sync and its shared upgrade alias handler.
 
-    ``quiet``, when given, is asked once more under the install lock, after recovery and before the operation is
-    journalled or the service stopped: the last boundary at which a ship can still be left as it was. A reason it
-    returns refuses the operation (NotQuiet) with nothing written."""
+    ``quiet``, when given, is asked once more under the install lock, after recovery and the journal compatibility
+    gate, and before the operation is journalled or the service stopped: the last boundary at which the ship's copy
+    and service can still be left as they were. A reason it returns refuses the operation (NotQuiet): no copy
+    operation is journalled and no service is stopped for it. The gate may already have seeded or raised the journal
+    floor from existing evidence and recorded proved copies."""
     if ship.code == 'checkout':
         raise ShipError(copy_state.CHECKOUT_REFUSAL)
     mode = 'enroll' if enroll_route_guard else 'virgin' if skip_route_guard else None
