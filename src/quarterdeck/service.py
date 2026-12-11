@@ -2297,21 +2297,20 @@ class Service:
         released = self.released_at(seat, data, origin)
         if own and not data['resume']:
             from . import handoff_refresh
-            expected = meta.get('counted_handoff')
-            candidate, why = handoff_refresh.explicit_handoff(seat, Store(self.runtime), expected=expected)
-            if candidate is None and expected is not None:
-                return f'refused: {seat.name}: {why}; no deferred fresh start'
-            if candidate is not None:
-                _, handoff, held = candidate
-                try:
-                    asked = datetime.fromisoformat(data['created_at'])
-                    timely = handoff.at <= asked and datetime.fromisoformat(held['at']) <= asked <= post.now()
-                except (KeyError, TypeError, ValueError):
-                    timely = False
-                if not timely:
-                    return f'refused: {seat.name}: the counted handoff did not precede its fresh request'
-                meta['counted_handoff'] = handoff.id
-                return self.relaunch(seat, False, released=released, counted=handoff.id)
+            if 'counted_handoff' not in meta:
+                # A held request keeps its admission decision, including an ordinary fresh without a binding.
+                meta['counted_handoff'] = None
+                candidate, _ = handoff_refresh.explicit_handoff(seat, Store(self.runtime))
+                if candidate is not None:
+                    _, handoff, held = candidate
+                    try:
+                        asked = datetime.fromisoformat(data['created_at'])
+                        if handoff.at <= asked and datetime.fromisoformat(held['at']) <= asked <= post.now():
+                            meta['counted_handoff'] = handoff.id
+                    except (KeyError, TypeError, ValueError):
+                        pass  # unreadable ordering leaves the ordinary proof in force
+            if (counted := meta['counted_handoff']) is not None:
+                return self.relaunch(seat, False, released=released, counted=counted)
         if not seat.session.human:
             return self.relaunch(seat, bool(data['resume']), released=released,
                                  caller=data.get('caller'))
@@ -2567,10 +2566,10 @@ class Service:
         pane = seat.pane()
         witness = idle.RECORD
         candidate = None
-        if not resume:
+        if counted is not None:
             from . import handoff_refresh
             candidate, why = handoff_refresh.explicit_handoff(seat, expected=counted)
-            if candidate is None and counted is not None:
+            if candidate is None:
                 return f'refused: {seat.name}: {why}; no deferred fresh start'
         if pane is not None and not pane.dead:
             proved = reading if reading is not None else idle.reading(seat, explicit=True, relaunch=True)
@@ -2588,7 +2587,6 @@ class Service:
                                                acting=acting)
                 if why is not None:
                     return f'refused: {seat.name}: {why}; no deferred fresh start'
-                counted = handoff.id
                 if hold is not None and hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown'):
                     hold = idle.check(state, explicit=True, ignore_waiting=True)
             if state is None or not seat.harness.waiting_for_human(state):

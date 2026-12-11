@@ -10,7 +10,7 @@ from quarterdeck import idle, post, quota, record_follow, watch
 from quarterdeck.harness import claude
 from quarterdeck.service import Service
 
-from .test_restart_input_proof import SESSION, direct_fresh, handed_off, stand_in, went_ahead
+from .test_restart_input_proof import SESSION, direct_fresh, handed_off, queue_own_fresh, stand_in, went_ahead
 
 
 @pytest.fixture(autouse=True)
@@ -41,8 +41,10 @@ def test_a_counting_handoff_starts_fresh_with_the_hold_open(tmp_path, monkeypatc
     else:
         svc = Service(r.ship, r.seat.tmux)
         try:
-            proof = svc.relaunch(r.seat, False)
-            assert proof is not None, svc.request_wait
+            monkeypatch.setattr(svc, 'seat', lambda _: r.seat)
+            request = queue_own_fresh(r, monkeypatch)
+            svc.requests()
+            proof = request.with_suffix('.done').read_text()
         finally:
             svc.ledger.close()
     assert r.live['killed'] == ['%1'] and len(r.launches) == 1

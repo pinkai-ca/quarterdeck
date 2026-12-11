@@ -7,7 +7,7 @@ launch and the record are as they were.
 """
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -684,6 +684,13 @@ def queued_request(r, name):
     return path
 
 
+def queue_own_fresh(r, monkeypatch, *, release=False):
+    monkeypatch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
+        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
+    return request_queue.enqueue(r.ship.runtime, 'relaunch', dict(seat='worker', resume=False, release=release,
+                                 caller='worker', origin=request_queue.launch_binding(r.seat)), name='worker-fresh')
+
+
 @pytest.mark.parametrize('other', [False, True])
 def test_the_services_fresh_start_counts_the_handoff_without_its_own_request(refresh_seat, other):
     """The service's relaunch runs with its own request still queued: that request is not another change of the seat.
@@ -696,10 +703,10 @@ def test_the_services_fresh_start_counts_the_handoff_without_its_own_request(ref
         svc.request_path = queued_request(r, 'own-request')
         if other:
             queued_request(r, 'another-request')
-            assert 'a request that could change it is pending' in svc.relaunch(r.seat, False)
+            assert 'a request that could change it is pending' in svc.relaunch(r.seat, False, counted=handoff.id)
             assert r.live['killed'] == []
         else:
-            proof = svc.relaunch(r.seat, False)
+            proof = svc.relaunch(r.seat, False, counted=handoff.id)
             assert r.live['killed'] == ['%1'] and went_ahead(handoff) in proof.splitlines()
     finally:
         svc.ledger.close()
@@ -778,10 +785,7 @@ def test_own_fresh_rechecks_the_exact_handoff_after_a_hold(counting_seat, monkey
     handoff = handed_off(r, finish=False)
     svc = Service(r.ship, r.seat.tmux)
     monkeypatch.setattr(svc, 'seat', lambda _: r.seat)
-    monkeypatch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
-        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
-    path = request_queue.enqueue(svc.runtime, 'relaunch', dict(seat='worker', resume=False, release=release,
-                                 caller='worker', origin=request_queue.launch_binding(r.seat)), name='worker-fresh')
+    path = queue_own_fresh(r, monkeypatch, release=release)
     try:
         svc.requests()
         meta = request_queue.metadata(path)
@@ -818,6 +822,51 @@ def test_own_fresh_rechecks_the_exact_handoff_after_a_hold(counting_seat, monkey
             assert r.live['killed'] == []
         else:
             assert went_ahead(handoff) in answer and r.live['killed'] == ['%1']
+    finally:
+        svc.ledger.close()
+
+
+@pytest.mark.parametrize('when', ['before admission', 'during dispatch', 'while held'])
+def test_ordinary_queued_fresh_cannot_pick_up_a_later_handoff(counting_seat, monkeypatch, when):
+    r = counting_seat
+    svc = Service(r.ship, r.seat.tmux)
+    monkeypatch.setattr(svc, 'seat', lambda _: r.seat)
+    if when == 'while held':
+        r.source.begin('Synthetic asking turn', 'synthetic-model', 'high')
+    path = queue_own_fresh(r, monkeypatch)
+    asked = datetime.fromisoformat(request_queue.metadata(path)['created_at'])
+
+    def post_later_handoff():
+        handoff = handed_off(r)
+        assert asked < handoff.at
+        proof, why = handoff_refresh.explicit_handoff(r.seat)
+        assert why is None and proof[1] == handoff
+
+    try:
+        if when == 'during dispatch':
+            relaunch = svc.relaunch
+
+            def with_later_handoff(*args, **kwargs):
+                post_later_handoff()
+                r.live['screens'] = [WAITING['a draft']]
+                return relaunch(*args, **kwargs)
+
+            monkeypatch.setattr(svc, 'relaunch', with_later_handoff)
+            svc.requests()
+            assert DRAFT['fresh'] in path.with_suffix('.done').read_text()
+        else:
+            if when == 'while held':
+                svc.requests()
+                meta = request_queue.metadata(path)
+                assert meta['counted_handoff'] is None and meta['waiting']['dimension'] == 'turn-open'
+                r.source.end('Synthetic asking turn ended')
+            post_later_handoff()
+            r.source.queued('Synthetic input still waiting')
+            svc.requests()
+            meta = request_queue.metadata(path)
+            assert meta['counted_handoff'] is None and meta['waiting']['dimension'] == 'queue-pending'
+        assert not r.live['killed'] and not r.launches
+        assert not handoff_refresh.records(r.ship.runtime)
     finally:
         svc.ledger.close()
 

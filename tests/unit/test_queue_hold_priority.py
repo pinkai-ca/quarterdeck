@@ -55,7 +55,7 @@ def test_a_counting_handoff_by_the_services_relaunch(tmp_path, monkeypatch, pend
     monkeypatch.setattr(idle, 'reading', reading_of(state))
     svc = Service(r.ship, r.seat.tmux)
     try:
-        proof = svc.relaunch(r.seat, False)
+        proof = svc.relaunch(r.seat, False, counted=handoff.id)
         if pending:
             assert proof is None and svc.request_wait[0] == 'tools-pending', 'the pending command still holds it'
             assert r.live['killed'] == [] and r.launches == []
