@@ -337,6 +337,7 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `unit/`, `contract/`, `integration/` | the tests |
 | `fixtures/` | each program's native forms, ship files and the other fixed inputs the tests read |
 | `testrun.py`, `testrunner/` | the repository's own test tool, standard library only |
+| `turn_parity.py` | offline turn parity of a ship's records under two copies of the code: one pinned snapshot (the ledger and any SQLite record by the no-write snapshot, every record the ledger names with a seat, each read by its proved program, regular files only, no link, sign-in, key or message content, the people's records only with `--people`), each code's own reader and order attribution under a version label, numbers and identifiers only; `unit/test_turn_parity.py` its generated cases |
 | `hand_evaluation.py` | replays screened hand orders, scores work and report form, rescores saved receipts offline, and exports shuffled results for grading |
 | `hand_evaluation_scores.py` | reads bounded report formats and compares complete answers with expected values and order |
 | `testrunner/selection_check.py` | compares saved run selectors with reviewer-supplied test files |

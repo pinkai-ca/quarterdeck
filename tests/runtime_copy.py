@@ -1,6 +1,10 @@
 """The one rule every tool in tests/ that copies a ship's runtime data keeps: the desk's and every office seat's records
 are left out, by the tool that makes the copy. The crew does not read them, so no copy holds them.
 
+One narrow exception: tests/turn_parity.py keeps this rule by default, in every scope, and includes the people's
+records only when its caller passes --people, for an approved parity procedure or measurement that must read the
+office. Even then it copies no link, sign-in or key and no message content.
+
 The people are read from the ship file, never from a list of names: the seat whose role is desk, and every seat of a
 session declared ``human = true``. A record is theirs when it lies in their seat folder (``runtime/seats/<seat>``, its
 home included).
