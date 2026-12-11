@@ -3100,7 +3100,8 @@ class Seat:
         except resume_target.Unproved as error:
             held('continuity', f'its conversation is not proved resumable ({error.reason})')
         except resume_target.Refused as error:
-            raise StrictResumeHeld('refused', f'{error.reason}; a pin restart never starts a new conversation') from None
+            raise StrictResumeHeld('refused' if error.proved else error.kind,
+                                   f'{error.reason}; a pin restart never starts a new conversation') from None
 
     def require_restart_target(self) -> None:
         """Diagnose missing identity when the service cannot read the current turn."""

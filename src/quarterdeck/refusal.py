@@ -155,7 +155,9 @@ def _same_record(named, record: Path) -> bool:
 
 def resume_hold(seat: Seat, record: Path) -> str | None:
     """Why no launch may continue the conversation in ``record``: its provider refused that conversation, or whether it
-    did cannot be told. None only where the journal and the record both show no refusal of it that still stands.
+    did cannot be told. None only where the journal and the record both show no refusal of it that still stands. The
+    words are a resume_target.HoldReason, whose kind says which: a proved refusal, an unreadable refusal journal or an
+    unreadable record. Each holds every resume; only a proved refusal names qd fresh as its way on.
 
     Read only, and the same reading for every route that would resume: a restart, a down seat's qd up, the tmux
     server's recovery, a move at a limit to a pool of the same program and the finish of a relaunch intent. A refused
@@ -163,12 +165,16 @@ def resume_hold(seat: Seat, record: Path) -> str | None:
     another conversation of the same seat does not hold this one: the check works from the record's identity, never
     from a time alone. Nothing here starts anything: the seat stays as it is, and ``qd fresh`` is the explicit act
     that begins a new conversation, carrying the journal's quarantine (law: context-is-cache)."""
+    from .harness.resume_target import (HoldReason, JOURNAL_UNREADABLE, PROVIDER_REFUSAL,
+                                        RECORD_UNREADABLE)
     name = seat.name
     tail = f'; its conversation is not resumed, and qd fresh {name} starts a new one'
+    # Not a refusal: what was not read holds the resume, and the next try reads it again.
+    unread = '; its conversation is not resumed until it reads, and the next try reads it again'
     try:
         events = load(seat.ship.runtime, name)
     except JournalError as error:
-        return f'{name}: {error}{tail}'
+        return HoldReason(f'{name}: its refusal journal could not be read ({error}){unread}', JOURNAL_UNREADABLE)
     settled = [event for event in events if event['stage'] == SETTLED]
     standing = [event for event in conversations(events)
                 if not (event['stage'] == 'held' and _held_key(event) in {_held_key(s) for s in settled})]
@@ -176,7 +182,7 @@ def resume_hold(seat: Seat, record: Path) -> str | None:
         if _same_record(event.get('record'), record):
             words = {'claimed': 'its automatic fresh start is claimed', 'launched': 'it was started fresh since',
                      'held': 'its refusal is held'}[event['stage']]
-            return f'{name}: its provider refused this conversation ({words}){tail}'
+            return HoldReason(f'{name}: its provider refused this conversation ({words}){tail}', PROVIDER_REFUSAL)
     from . import record_follow
     from .harness.record_file import PastBound
     from .record_location import resolve
@@ -190,14 +196,16 @@ def resume_hold(seat: Seat, record: Path) -> str | None:
         # whole reading; the size rule, not this check, is what starts such a conversation fresh.
         return None
     except (OSError, ValueError, UnicodeError, ShipError):
-        return f'{name}: whether its provider refused this conversation cannot be read from its record{tail}'
+        return HoldReason(f'{name}: its record could not be read, so whether this conversation was refused cannot be '
+                          f'told{unread}', RECORD_UNREADABLE)
     failure = getattr(state, 'failure', None)
     if failure is None or failure.kind != REFUSAL:
         return None
     turn = failure.at.isoformat() if failure.at else None
     if any(_same_record(event['record'], record) and event['turn'] == turn for event in settled):
         return None  # this very refusal's hold was settled by a later completed turn
-    return f'{name}: its record ends in a refusal of its conversation ({describe(failure)}){tail}'
+    return HoldReason(f'{name}: its record ends in a refusal of its conversation ({describe(failure)}){tail}',
+                      PROVIDER_REFUSAL)
 
 
 def save(runtime: Path, seat: str, events: list[dict]) -> None:

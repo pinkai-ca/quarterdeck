@@ -20,14 +20,38 @@ class Unproved(ShipError):
         super().__init__(f'{seat}: {reason}. Use qd fresh {seat} to start a new conversation carrying its handoff.')
 
 
+# What holds a resume (refusal.resume_hold): a refusal its provider made, proved, or a reading that could not be made.
+PROVIDER_REFUSAL = 'refused'
+JOURNAL_UNREADABLE = 'refusal-journal-unreadable'
+RECORD_UNREADABLE = 'record-unreadable'
+HOLD_KINDS = (PROVIDER_REFUSAL, JOURNAL_UNREADABLE, RECORD_UNREADABLE)
+
+
+class HoldReason(str):
+    """The words of a resume hold, with what it is: ``kind`` is one of HOLD_KINDS. Read as text everywhere words are."""
+
+    def __new__(cls, words: str, kind: str):
+        if kind not in HOLD_KINDS:
+            raise ValueError(f'unknown resume hold kind {kind!r}')
+        reason = super().__new__(cls, words)
+        reason.kind = kind
+        return reason
+
+
 class Refused(ShipError):
-    """A launch would continue a conversation its provider refused, or one that cannot be told apart from it
+    """A launch would continue a conversation its provider refused, or one whose refusal cannot be read
     (refusal.resume_hold). Not an Unproved: no route's own fallback to a new conversation answers it. The seat stays
-    as it was; qd fresh is the explicit act that starts a new conversation."""
+    as it was. ``kind`` says which: a proved refusal holds until qd fresh, the explicit act that starts a new
+    conversation; an unreadable journal or record holds until it reads, and the next try reads it again."""
 
     def __init__(self, reason: str):
         self.reason = reason
+        self.kind = getattr(reason, 'kind', PROVIDER_REFUSAL)  # bare words name a proved refusal, as before
         super().__init__(reason)
+
+    @property
+    def proved(self) -> bool:
+        return self.kind == PROVIDER_REFUSAL
 
 
 @dataclass(frozen=True)

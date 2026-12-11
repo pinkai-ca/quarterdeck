@@ -6,6 +6,7 @@ as the service writes them. Nothing of a real seat is read, and no provider is a
 """
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -94,6 +95,22 @@ def conversation(r, case, monkeypatch):
 
 CASES = ['clean', 'refused', 'turn-refused', 'journal-held', 'journal-claimed', 'other-conversation', 'settled',
          'unreadable-journal', 'unreadable-record']
+# What each held case is (resume_target.HOLD_KINDS), and the words that name it apart from the others.
+KIND = {'refused': resume_target.PROVIDER_REFUSAL, 'journal-held': resume_target.PROVIDER_REFUSAL,
+        'journal-claimed': resume_target.PROVIDER_REFUSAL, 'unreadable-journal': resume_target.JOURNAL_UNREADABLE,
+        'unreadable-record': resume_target.RECORD_UNREADABLE}
+WORDS = {resume_target.JOURNAL_UNREADABLE: 'its refusal journal could not be read',
+         resume_target.RECORD_UNREADABLE: 'its record could not be read'}
+
+
+def named_apart(seat, case, text):
+    """A proved refusal names qd fresh as the way on; an unread input names what was not read, and no fresh start."""
+    kind = KIND[case]
+    if kind == resume_target.PROVIDER_REFUSAL:
+        assert f'qd fresh {seat.name}' in text and 'could not be read' not in text, text
+    else:
+        assert WORDS[kind] in text and 'qd fresh' not in text and 'the next try reads it again' in text, text
+        assert 'provider refused this conversation' not in text and 'ends in a refusal' not in text, text
 
 
 def unchanged(r, before, launches):
@@ -115,7 +132,8 @@ def test_restart_holds_a_refused_conversation_before_anything_ends(running, case
         return
     with pytest.raises(resume_target.Refused) as raised:
         seat.restart()
-    assert f'qd fresh {seat.name}' in str(raised.value)
+    assert raised.value.kind == KIND[case] and raised.value.proved is (KIND[case] == resume_target.PROVIDER_REFUSAL)
+    named_apart(seat, case, str(raised.value))
     assert not isinstance(raised.value, resume_target.Unproved), 'no route falls back to a new conversation by itself'
     unchanged(r, before, launches)
 
@@ -131,7 +149,7 @@ def down(r):
 @CREW_AND_HUMAN
 @pytest.mark.parametrize('pools', ['one', 'choices'])
 @pytest.mark.parametrize('case', ['clean', 'refused', 'journal-held', 'other-conversation', 'settled',
-                                  'unreadable-record'])
+                                  'unreadable-journal', 'unreadable-record'])
 def test_up_of_a_down_seat_never_resumes_a_refused_conversation(running, case, pools, monkeypatch):
     r, seat = running, running.seat
     usage(r.svc, 'first', 0.2)  # its first choice has room: a resume on the same program
@@ -144,8 +162,10 @@ def test_up_of_a_down_seat_never_resumes_a_refused_conversation(running, case, p
         assert 'resumed' in seat.up()
         assert seat.launched().resume == 'synthetic-source'
         return
-    with pytest.raises(resume_target.Refused, match=f'qd fresh {seat.name}'):
+    with pytest.raises(resume_target.Refused) as raised:
         seat.up()
+    assert raised.value.kind == KIND[case]
+    named_apart(seat, case, str(raised.value))
     assert not seat.is_up and seat.launched() is None and r.launches == [], 'left down, nothing started'
     assert seat.pool.name == pool and not relaunch_intent.pending(seat), 'no selection or destination moved'
 
@@ -235,7 +255,7 @@ def pair(same_program, running):
     return running
 
 
-@pytest.mark.parametrize('case', ['clean', 'refused', 'journal-held', 'settled', 'unreadable-record'])
+@pytest.mark.parametrize('case', ['clean', 'refused', 'journal-held', 'settled'])
 def test_failover_to_the_same_program_holds_a_refused_conversation(pair, case, monkeypatch):
     r, seat = pair, pair.seat
     usage(r.svc, 'first', 1.0)
@@ -252,10 +272,59 @@ def test_failover_to_the_same_program_holds_a_refused_conversation(pair, case, m
     assert observed and reading == f"move held for second: {move_hold.SELECTED['refused-conversation']}"
     [shown] = [text for (name, step), text in r.svc.seat_holds.items() if name == seat.name]
     assert shown == "move to second held: its provider refused the conversation it would resume; qd fresh starts a new one"
+    [retry] = [retry for (name, _), retry in r.svc.relaunch_retries.items() if name == seat.name]
+    assert retry.after == float('inf'), 'a proved refusal is never tried again by itself'
+    tried = []
+    monkeypatch.setattr(seatmod.Seat, '_require_resume',
+                        lambda self, *a, **kw: tried.append(self.name) or pytest.fail('a refusal was tried again'))
     r.svc.failover()
-    assert r.launches == launches and seat.pool.name == 'first', 'held on every pass, never moved'
+    assert tried == [] and r.launches == launches and seat.pool.name == 'first', 'held on every pass, never moved'
     logged = [line for line in r.svc.log_path.read_text().splitlines() if 'move to second held' in line]
     assert len(logged) == 1, 'said once while it stands'
+
+
+@pytest.mark.parametrize('case', ['unreadable-record', 'unreadable-journal'])
+def test_failover_held_by_an_unread_input_moves_on_the_next_pass_once_it_reads(pair, case, monkeypatch):
+    """Not read is not refused: held in words of its own, never a new conversation, and tried again on the next pass,
+    which redoes the ordinary resume proof and moves the seat once the input reads."""
+    r, seat = pair, pair.seat
+    usage(r.svc, 'first', 1.0)
+    usage(r.svc, 'second', 0.0)
+    readable = record_follow.state
+    assert conversation(r, case, monkeypatch)
+    before, launches = seat.launched(), list(r.launches)
+    r.svc.failover()
+    assert seat.pool.name == 'first'
+    unchanged(r, before, launches)
+    kind = KIND[case]
+    reading, observed = move_hold.wall_reading(seat)
+    assert observed and reading == f'move held for second: {move_hold.SELECTED[kind]}'
+    [shown] = [text for (name, step), text in r.svc.seat_holds.items() if name == seat.name]
+    assert shown == f'move to second held: {move_hold.SELECTED[kind]}' and 'qd fresh' not in shown
+    assert 'refused' not in shown
+    [retry] = [retry for (name, _), retry in r.svc.relaunch_retries.items() if name == seat.name]
+    assert retry.after != float('inf'), 'a finite wait: the next pass tries again'
+    if case == 'unreadable-record':
+        monkeypatch.setattr(record_follow, 'state', readable)  # the record reads again
+    else:
+        refusal.path(seat.ship.runtime, seat.name).unlink()  # the journal reads again: none, so no refusal
+    usage(r.svc, 'first', 1.0)
+    usage(r.svc, 'second', 0.0)
+    r.svc.failover()
+    assert seat.pool.name == 'second' and seat.launched().resume == 'synthetic-source', 'moved, its conversation kept'
+
+
+@pytest.mark.parametrize('case', ['unreadable-record', 'unreadable-journal'])
+def test_failover_held_by_an_input_still_unread_never_starts_a_new_conversation(pair, case, monkeypatch):
+    r, seat = pair, pair.seat
+    usage(r.svc, 'first', 1.0)
+    usage(r.svc, 'second', 0.0)
+    assert conversation(r, case, monkeypatch)
+    before, launches = seat.launched(), list(r.launches)
+    for _ in range(3):
+        r.svc.failover()
+    assert seat.pool.name == 'first'
+    unchanged(r, before, launches)
 
 
 def test_a_refusal_found_at_the_move_itself_leaves_the_seat_as_it_was(pair, monkeypatch):
@@ -275,7 +344,7 @@ def test_a_refusal_found_at_the_move_itself_leaves_the_seat_as_it_was(pair, monk
 # -- tmux server recovery ----------------------------------------------------------------------------------------
 
 @CREW_AND_HUMAN
-@pytest.mark.parametrize('case', ['refused', 'clean', 'unreadable-journal'])
+@pytest.mark.parametrize('case', ['refused', 'clean', 'unreadable-journal', 'unreadable-record'])
 def test_server_recovery_leaves_a_refused_seat_down_and_says_why(running, case, monkeypatch):
     r, seat = running, running.seat
     usage(r.svc, 'first', 0.2)
@@ -284,7 +353,58 @@ def test_server_recovery_leaves_a_refused_seat_down_and_says_why(running, case, 
     if not held:
         assert reason is None
         return
-    assert reason.startswith(f'{seat.name} stays down: ') and f'qd fresh {seat.name}' in reason
+    assert reason.startswith(f'{seat.name} stays down: ')
+    named_apart(seat, case, reason)
+
+
+@pytest.mark.parametrize('case', ['refused', 'unreadable-journal', 'unreadable-record'])
+@pytest.mark.usefixtures('program_at_rest')
+def test_a_relaunch_intents_finish_names_each_hold_apart(running, case, monkeypatch):
+    """A relaunch intent a dead service left is finished through the same resume proof: held, left as it was, and
+    named apart. An unreadable journal already holds the intent itself (relaunch_intent.hold), in words of its own."""
+    from datetime import datetime, timezone
+    from .test_relaunch_intent import DEAD
+    r, seat = running, running.seat
+    usage(r.svc, 'first', 0.2)
+    assert conversation(r, case, monkeypatch)
+    down(r)
+    folder = relaunch_intent.folder(seat.ship.runtime)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f'{seat.name}.json'  # an intent its dead service left: a resuming relaunch, never finished
+    path.write_text(json.dumps(dict(
+        version=1, seat=seat.name, kind='relaunch', resume=True, at=datetime.now(timezone.utc).isoformat(),
+        phase=relaunch_intent.RELAUNCHING, owner=DEAD, before=None,
+        destination={'pool': seat.pool.name, 'harness': seat.spec.harness})) + '\n')
+    relaunch_intent.finish(r.svc)
+    data = json.loads(path.read_text())
+    assert not seat.is_up and r.launches == [], 'nothing started'
+    if case == 'unreadable-journal':
+        held = relaunch_intent.held(seat)
+        assert data['phase'] == relaunch_intent.RELAUNCHING and held.startswith('refusal journal unreadable')
+        assert 'qd fresh' not in held and 'refused this conversation' not in held
+        return
+    assert data['phase'] == relaunch_intent.FAILED
+    named_apart(seat, case, data['error'])
+
+
+@pytest.mark.parametrize('case', ['refused', 'unreadable-journal', 'unreadable-record'])
+def test_a_pin_restart_waits_under_each_holds_own_dimension(running, case, monkeypatch):
+    r, seat = running, running.seat
+    usage(r.svc, 'first', 0.2)
+    assert conversation(r, case, monkeypatch)
+    def refused(self, *a, **kw):
+        from quarterdeck import refusal as module
+        raise resume_target.Refused(module.resume_hold(self, r.source.path))
+    monkeypatch.setattr(seatmod.Seat, '_require_resume', refused)
+    pin = SimpleNamespace(sha256='f' * 64)  # its declared pin, so the restart reaches its resume proof
+    monkeypatch.setattr(type(seat.ship), 'program_pins', property(lambda ship: {seat.spec.harness: pin}),
+                        raising=False)
+    monkeypatch.setattr(type(seat.ship), 'program_candidates', property(lambda ship: {}), raising=False)
+    with pytest.raises(seatmod.StrictResumeHeld) as raised:
+        seat.strict_resume(seat.spec.harness, pin.sha256)
+    expected = 'refused' if KIND[case] == resume_target.PROVIDER_REFUSAL else KIND[case]
+    assert raised.value.dimension == expected
+    named_apart(seat, case, str(raised.value))
 
 
 @pytest.mark.parametrize('found', ['before', 'at-launch'])
