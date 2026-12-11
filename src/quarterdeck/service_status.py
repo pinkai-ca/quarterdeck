@@ -44,11 +44,11 @@ def request_snapshot(folder):
         raise OSError('request directory unreadable')
     visible = []
     with os.scandir(folder) as entries:
-        for count, entry in enumerate(entries, 1):
-            if count > REQUEST_SCAN_LIMIT:
-                raise OSError('request directory exceeds status scan bound')
+        for entry in entries:
             if not entry.name.endswith(('.json', '.claimed')):
                 continue
+            if len(visible) >= REQUEST_SCAN_LIMIT:
+                raise OSError('request directory exceeds status scan bound')
             info = entry.stat(follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 raise OSError('request entry unreadable')

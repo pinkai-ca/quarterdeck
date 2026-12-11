@@ -298,6 +298,20 @@ def test_cancellation_is_visible_but_removing_the_answer_is_not(request_status):
     assert calls[1:] == [(StatusTrigger.METADATA, frozenset({StatusMetadataSource.HINT}))]
 
 
+def test_retained_answers_do_not_count_toward_the_visible_request_bound(request_status, monkeypatch):
+    service, calls, check = request_status
+    monkeypatch.setattr(service_status, 'REQUEST_SCAN_LIMIT', 2)
+    request = request_queue.enqueue(service.runtime, 'relaunch', dict(seat='worker', resume=True), name='waiting')
+    check()
+    before = service_status.inputs(service.ship)
+    assert before is not None
+    for index in range(3):
+        request_queue.answer(request.with_name(f'completed-{index}.json'), 'generated answer')
+    assert service_status.inputs(service.ship) == before
+    check()
+    assert [trigger for trigger, _ in calls] == [StatusTrigger.FIRST]
+
+
 @pytest.mark.parametrize('failure', ['directory', 'entry', 'limit', 'changed'])
 def test_incomplete_request_snapshot_uses_unreadable_fallback(request_status, monkeypatch, failure):
     service, calls, check = request_status
@@ -310,7 +324,7 @@ def test_incomplete_request_snapshot_uses_unreadable_fallback(request_status, mo
         (folder / 'broken.claimed').mkdir()
     elif failure == 'limit':
         monkeypatch.setattr(service_status, 'REQUEST_SCAN_LIMIT', 1)
-        for name in ('old.done', 'other.done'):
+        for name in ('current.json', 'current.claimed'):
             (folder / name).touch()
     else:
         original = service_status.fingerprint
