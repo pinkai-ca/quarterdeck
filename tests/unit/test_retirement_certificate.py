@@ -2,11 +2,13 @@
 
 from contextlib import contextmanager
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import pending, post, post_retirement as retirement, retirement_gate as gate
+from quarterdeck import pending, post, post_retirement as retirement, request_queue, retirement_gate as gate, service_status
+from quarterdeck.service import Service
 
 
 @pytest.fixture
@@ -101,6 +103,89 @@ def test_declaration_and_ledger_gate_changes_wake_scan(tmp_path, clock):
     s.ledger.catching_up = lambda: True
     retirement.due(s, idle=True)
     assert s.post_retirement_gate.certificate is None
+
+
+def request(s, name='held'):
+    return request_queue.enqueue(s.runtime, 'relaunch', dict(seat='builder', resume=True), name=name)
+
+
+def held_retry(s, path, reason='waiting for the turn'):
+    meta = request_queue.metadata(path)
+    request_queue.claim(path, path.read_text(), meta)
+    request_queue.hold(path, meta, 'turn-open', reason)
+    Service.clear_request_claim(s, path.with_suffix('.claimed'))
+
+
+@pytest.mark.parametrize('recent_directory', [False, True])
+def test_a_completed_held_retry_keeps_the_completed_sweep(tmp_path, clock, recent_directory):
+    s = service(tmp_path)
+    path = request(s)
+    held_retry(s, path)
+    certify(s)
+    certificate = s.post_retirement_gate.certificate
+    deadline = s.post_retirement_gate.until
+    state = service_status.fingerprint(request_queue.state_path(path))
+
+    held_retry(s, path)
+    assert service_status.fingerprint(request_queue.state_path(path)) == state
+    if recent_directory:
+        # Place the directory rename inside the controlled wall clock's margin. The file stamps are real and aged.
+        os.utime(path.parent, ns=(clock.wall, clock.wall))
+    clock.mono = 1
+    retirement.due(s, idle=True)
+    assert len(s.logs) == 1
+    assert s.post_retirement_gate.certificate is certificate and s.post_retirement_gate.until == deadline
+
+
+@pytest.mark.parametrize('change', ['new', 'claim', 'reason', 'settlement'])
+def test_visible_request_changes_reopen_the_completed_sweep(tmp_path, clock, change):
+    s = service(tmp_path)
+    path = request(s)
+    held_retry(s, path)
+    certify(s)
+    certificate = s.post_retirement_gate.certificate
+    requests_before = service_status.request_snapshot(path.parent)
+    if change == 'new':
+        request(s, 'another')
+    elif change == 'claim':
+        request_queue.claim(path, path.read_text(), request_queue.metadata(path))
+    elif change == 'reason':
+        held_retry(s, path, 'waiting for its delivery')
+        assert service_status.request_snapshot(path.parent) == requests_before
+    else:
+        request_queue.answer(path, 'synthetic settlement')
+        request_queue.retire(path)
+
+    clock.mono = 1
+    retirement.due(s, idle=True)
+    assert len(s.logs) == 2
+    assert s.post_retirement_gate.certificate is not None and s.post_retirement_gate.certificate != certificate
+
+
+@pytest.mark.parametrize('change', ['unreadable', 'over-bound', 'young request', 'young claim'])
+def test_uncertain_request_evidence_reopens_without_certifying(tmp_path, clock, monkeypatch, change):
+    s = service(tmp_path)
+    path = request(s)
+    held_retry(s, path)
+    certify(s)
+    if change == 'unreadable':
+        (path.parent / 'unreadable.claimed').mkdir()
+    elif change == 'over-bound':
+        monkeypatch.setattr(service_status, 'REQUEST_SCAN_LIMIT', 1)
+        request(s, 'another')
+    else:
+        if change == 'young request':
+            young = request(s, 'another')
+        else:
+            request_queue.claim(path, path.read_text(), request_queue.metadata(path))
+            young = path.with_suffix('.claimed')
+        os.utime(young, ns=(clock.wall, clock.wall))
+        assert max(young.stat().st_mtime_ns, young.stat().st_ctime_ns) + post.POST_TIMESTAMP_TICK_NS >= clock.wall
+
+    clock.mono = 1
+    assert gate.capture(s) is None
+    retirement.due(s, idle=True)
+    assert len(s.logs) == 2 and s.post_retirement_gate.certificate is None
 
 
 def test_zero_move_slices_carry_cursor_but_certify_only_after_complete_sweep(tmp_path, clock, monkeypatch):
@@ -333,8 +418,7 @@ def test_cached_negative_rechecks_changed_input(tmp_path, clock, dependency):
         launch.parent.mkdir(parents=True)
         launch.write_text(json.dumps(dict(pane=attempt.pane, pid=attempt.pid, at=attempt.launched_at)))
     certify(s)
-    requests = s.runtime / 'requests'
-    requests.mkdir()
+    request(s)
     clock.mono += 1
     retirement.due(s)
     assert s.logs[-1][1]['negatives_skipped'] >= 1
@@ -369,7 +453,7 @@ def test_negative_deadline_limits_certificate_and_expires_incomplete_sweep(tmp_p
     assert deadline == retirement.NEGATIVE_RECHECK
 
     clock.mono = deadline - 2
-    (s.runtime / 'requests').mkdir()
+    request(s)
     certify(s)
     assert s.logs[-1][1]['negatives_skipped'] == 1
     assert s.post_retirement_gate.until == deadline

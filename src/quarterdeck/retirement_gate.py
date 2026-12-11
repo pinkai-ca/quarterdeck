@@ -7,7 +7,7 @@ import stat
 import sqlite3
 import time
 
-from . import post, retirement_proof, trusted_files
+from . import post, request_queue, retirement_proof, service_status, trusted_files
 
 
 @dataclass(frozen=True)
@@ -22,20 +22,36 @@ def capture(service):
     valid = True
     found = []
 
-    def stamp(path):
+    def observe(path, value):
         nonlocal valid
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            found.append((str(path), None))
-            return None
-        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-            valid = False
-        if max(info.st_mtime_ns, info.st_ctime_ns) + post.POST_TIMESTAMP_TICK_NS >= started:
-            valid = False
-        value = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if value is not None:
+            if not (stat.S_ISREG(value[2]) or stat.S_ISDIR(value[2])):
+                valid = False
+            if max(value[4:]) + post.POST_TIMESTAMP_TICK_NS >= started:
+                valid = False
         found.append((str(path), value))
         return value
+
+    def stamp(path):
+        return observe(path, service_status.fingerprint(path))
+
+    def requests(folder):
+        nonlocal valid
+        before = service_status.request_snapshot(folder)
+        states = []
+        for name, value in before:
+            path = folder / name
+            observe(path, value)
+            if name.endswith('.json'):
+                state = request_queue.state_path(path)
+                stamp_value = stamp(state)
+                if stamp_value is not None and not stat.S_ISREG(stamp_value[2]):
+                    valid = False
+                states.append((state, stamp_value))
+        # Fence the active state reads with the same visible request inventory.
+        if (service_status.request_snapshot(folder) != before
+                or any(service_status.fingerprint(path) != value for path, value in states)):
+            valid = False
 
     def files(folder, *, nested=False, json_only=False):
         nonlocal valid
@@ -60,7 +76,7 @@ def capture(service):
             stamp(runtime / 'post' / name)
         files(runtime / 'post' / 'attempts', json_only=True)
         files(runtime / 'post' / 'pending', nested=True, json_only=True)
-        files(runtime / 'requests')
+        requests(runtime / 'requests')
         # Batch indexes and completed markers are immutable publications. Active journals above are mutable.
         for name in ('index', 'completed', 'attempts'):
             stamp(runtime / 'post' / 'retired' / name)
