@@ -116,9 +116,9 @@ def _when(row):
         return None
 
 
-def later_work(program: str, record: Path, ended: datetime) -> str | None:
+def later_work(program: str, record: Path, ended: datetime, *, waiting_input_lifted=False) -> str | None:
     """Why the record holds something after the end row of the turn that ended at ``ended``, or None."""
-    return _later_work(program, record, ended)
+    return _later_work(program, record, ended, waiting_input_lifted=waiting_input_lifted)
 
 
 def stopped_claude_work(record: Path, ended: datetime, session: str) -> str | None:
@@ -126,7 +126,7 @@ def stopped_claude_work(record: Path, ended: datetime, session: str) -> str | No
     return _later_work('claude', record, ended, stopped_session=session)
 
 
-def _later_work(program, record, ended, *, stopped_session=None):
+def _later_work(program, record, ended, *, stopped_session=None, waiting_input_lifted=False):
     is_end = ENDS.get(program)
     if is_end is None:
         return f'no after-turn check is known for {program}'
@@ -153,6 +153,18 @@ def _later_work(program, record, ended, *, stopped_session=None):
             return 'its record holds a line after its turn that is not a row'
         if is_end(row) and _when(row) == ended:
             after.reverse()
+            if waiting_input_lifted and program == 'claude' and row.get('sessionId') == record.stem:
+                from .claude import _refresh_bookkeeping, _remote_input_enqueue
+
+                # An enqueue alone has not opened a turn. Leave dequeue, consumption and any unknown row to
+                # the ordinary tail proof. Check the tail against the same end row as the reader.
+                session = record.stem
+                after = [item for item in after
+                         if (at := _remote_input_enqueue(item, session)) is None or at < ended]
+                leaf = row.get('uuid')
+                if (row.get('version') == '2.1.331' and isinstance(leaf, str)
+                        and all(_refresh_bookkeeping(item, session, leaf) for item in after)):
+                    return None
             why = _blocks(program, row, after)
             if why is not None and stopped_session is not None and _claude_stop_rows(row, after, stopped_session):
                 return None

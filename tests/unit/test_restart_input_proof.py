@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import cli, credential, end_proof, handoff_refresh, post, provenance, quota, seat as seatmod, service
+from quarterdeck import cli, compaction, credential, delivery_hold, end_proof, handoff_refresh, post, provenance, quota
+from quarterdeck import request_queue, seat as seatmod, service, write_bound
 from quarterdeck.harness import queue_witness, record_file
 from quarterdeck.harness.claude import ClaudeHarness
 from quarterdeck.harness.codex import CodexHarness
@@ -21,7 +22,7 @@ from quarterdeck.harness.synthetic_record import ClaudeShape, CodexShape
 from quarterdeck.harness.types import Screen
 from quarterdeck.seat import Launched, Seat
 from quarterdeck.service import Service
-from quarterdeck.ship import load
+from quarterdeck.ship import ShipError, load
 from quarterdeck.tmux import Pane
 
 
@@ -51,7 +52,7 @@ def held_line(verb, why, tail=LOOK):
     return HELD.format(undone=UNDONE[verb], why=why) + tail
 
 
-def ship_with(tmp_path, harness, provider, human=False, refresh=False):
+def ship_with(tmp_path, harness, provider, human=False, refresh=False, threshold=False):
     (tmp_path / 'ship.toml').write_text(f'''[ship]
 name="synthetic"
 [pools.only]
@@ -64,14 +65,22 @@ harness="{harness}"
 model="synthetic-model"
 pool="only"
 {'refresh = true' if refresh else ''}
+{'fresh_after_compactions = 2' if threshold else ''}
+[seats.desk]
+session="crew"
+role="desk"
+harness="{harness}"
+model="synthetic-model"
+pool="only"
 ''')
     return load(tmp_path)
 
 
-def stand_in(tmp_path, monkeypatch, *, harness='claude', human=False, version='synthetic', rows=24, refresh=False):
+def stand_in(tmp_path, monkeypatch, *, harness='claude', human=False, version='synthetic', rows=24,
+             refresh=False, threshold=False):
     """A seat whose program runs in a stand-in pane, its record's last turn closed and its screen at rest."""
     provider = 'anthropic' if harness == 'claude' else 'openai'
-    ship = ship_with(tmp_path, harness, provider, human=human, refresh=refresh)
+    ship = ship_with(tmp_path, harness, provider, human=human, refresh=refresh, threshold=threshold)
     live = {'pane': Pane('%1', 'crew', 'worker', 101, 80, rows, False, False, None), 'killed': [],
             'screens': [RESTING], 'text': '', 'alive': False}
 
@@ -574,19 +583,30 @@ def test_an_open_turn_holds_with_the_approved_words(claude_seat, verb):
 
 # -- a fresh start on the seat's handoff that counts (the refresh rule's own check) ------------------------------------
 
-def handed_off(r, *, stale=False):
+def handed_off(r, *, stale=False, finish=True):
     """The refresh request, and the seat's answer in one turn: its handoff to itself and its report to ship. ``stale``:
     a later turn after them, which the refresh rule's own check calls stale."""
     store = post.Store(r.ship.runtime)
     person = r.seat.session.human
-    request = store.new('order', 'operator', 'worker', handoff_refresh.request_text(person),
-                        subject=handoff_refresh.SUBJECT)
-    r.source.begin(handoff_refresh.request_text(person), 'synthetic-model', 'high')
+    if r.seat.spec.fresh_after_compactions:
+        request = store.new('order', post.SHIP, 'worker', compaction.THRESHOLD_BODY)
+        data = compaction.new()
+        data.update(count=2, request=request.to_json())
+        compaction.save(r.ship.runtime, 'worker', data)
+        owner = 'compaction'
+    else:
+        request = store.new('order', 'operator', 'worker', handoff_refresh.request_text(person),
+                            subject=handoff_refresh.SUBJECT)
+        owner = 'refresh'
+    r.source.begin(request.body, 'synthetic-model', 'high')
     handoff = store.new('order', 'worker', 'worker', 'synthetic handoff: next steps', re=request.id)
+    assert delivery_hold.arm(r.ship.runtime, store, handoff, request, owner=owner, operator='operator', now=post.now())
     statement = ('\n'.join(f'{kind}: none open' for kind in handoff_refresh.OFFICE) if person else
                  'Protected work: none open\nHanded on: none')
-    store.new('report', 'worker', post.SHIP, f'Handoff: {handoff.id}\n{statement}', re=request.id)
-    r.source.end('handed off')
+    if owner == 'refresh':
+        store.new('report', 'worker', post.SHIP, f'Handoff: {handoff.id}\n{statement}', re=request.id)
+    if finish:
+        r.source.end('handed off')
     if stale:
         r.source.begin('a later turn', 'synthetic-model', 'high')
         r.source.end('a later reply')
@@ -609,6 +629,12 @@ def refresh_seat(request, tmp_path, monkeypatch):
     return stand_in(tmp_path, monkeypatch, human=request.param == 'person', refresh=True)
 
 
+@pytest.fixture(params=['refresh', 'compaction'])
+def counting_seat(request, tmp_path, monkeypatch):
+    return stand_in(tmp_path, monkeypatch, refresh=request.param == 'refresh',
+                    threshold=request.param == 'compaction')
+
+
 @pytest.mark.parametrize('route', ['qd fresh', 'Seat.fresh'])
 @pytest.mark.parametrize('waiting', WAITING)
 def test_a_counting_handoff_lets_a_fresh_start_go_ahead_over_waiting_input(refresh_seat, monkeypatch, route, waiting):
@@ -628,8 +654,9 @@ def test_a_stale_handoff_with_the_same_input_holds(refresh_seat, waiting):
     r = refresh_seat
     handed_off(r, stale=True)
     r.live['screens'] = [WAITING[waiting]]
-    why = WAITING_WHY[waiting]
-    assert held_unchanged(r, r.seat.fresh, why) == held_line('fresh', why)
+    with pytest.raises(end_proof.Held, match='handoff is stale'):
+        r.seat.fresh()
+    assert r.live['killed'] == [] and r.launches == []
 
 
 def test_a_counting_handoff_does_not_lift_the_proof_from_a_restart(refresh_seat):
@@ -669,8 +696,8 @@ def test_the_services_fresh_start_counts_the_handoff_without_its_own_request(ref
         svc.request_path = queued_request(r, 'own-request')
         if other:
             queued_request(r, 'another-request')
-            assert held_unchanged(r, lambda: svc.relaunch(r.seat, False), DRAFT['fresh']) == held_line(
-                'fresh', DRAFT['fresh'])
+            assert 'a request that could change it is pending' in svc.relaunch(r.seat, False)
+            assert r.live['killed'] == []
         else:
             proof = svc.relaunch(r.seat, False)
             assert r.live['killed'] == ['%1'] and went_ahead(handoff) in proof.splitlines()
@@ -695,3 +722,171 @@ def test_only_the_acts_own_relaunch_intent_is_excused(refresh_seat, monkeypatch)
         relaunch_intent._active.reset(token)
     monkeypatch.setattr(relaunch_intent, 'read', lambda *a: dict(intent))
     assert handoff_refresh.lifecycle_hold(r.seat, acting=acting) == 'a relaunch of it is pending'
+
+
+def saved_fresh_files(r):
+    paths = [compaction.path(r.ship.runtime, 'worker'), delivery_hold.path(r.ship.runtime, 'worker')]
+    return {path: path.read_bytes() if path.exists() else None for path in paths}
+
+
+def test_the_two_counted_handoffs_take_over_deliveries_and_report_once(counting_seat, monkeypatch):
+    r = counting_seat
+    handoff = handed_off(r)
+    r.live['screens'] = [WAITING['a draft']]
+    r.source.queued('Synthetic input still waiting behind the completed handoff turn')
+    store = post.Store(r.ship.runtime)
+    older = store.new('order', 'desk', 'worker', 'Synthetic deferred delivery')
+    monkeypatch.setattr(end_proof, 'require', lambda *a: pytest.fail('waiting-input proof ran'))
+    retire = r.seat._retire_window
+    launch = r.seat._open_window
+
+    def at_stop(launched):
+        assert post.admission_owner(r.ship.runtime, 'worker') is not None
+        assert delivery_hold.load(r.ship.runtime, 'worker')['state'] == 'holding'
+        assert older.id in delivery_hold.for_successor(r.ship.runtime, store, 'worker')
+        [use] = handoff_refresh.records(r.ship.runtime)
+        assert use['phase'] == 'starting'
+        assert handoff.id in use['notices'][0] and 'may be lost' in use['notices'][0]
+        assert any(handoff.id in line for line in handoff_refresh.status(r.ship, lambda _: r.seat))
+        retire(launched)
+
+    def at_launch(*args, **kwargs):
+        assert post.admission_owner(r.ship.runtime, 'worker') is not None
+        assert delivery_hold.load(r.ship.runtime, 'worker')['state'] == 'taken'
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(r.seat, '_retire_window', at_stop)
+    monkeypatch.setattr(r.seat, '_open_window', at_launch)
+    assert went_ahead(handoff) in direct_fresh(r)().splitlines()
+    [use] = handoff_refresh.records(r.ship.runtime)
+    assert (use['handoff'], use['phase']) == (handoff.id, 'done')
+    assert delivery_hold.load(r.ship.runtime, 'worker')['state'] == 'done'
+    notices = [note.body for note in store.for_seat('desk') if note.kind == 'report']
+    assert any('starts fresh now' in line and handoff.id in line for line in notices)
+    assert any('not yet confirmed' in line and handoff.id in line for line in notices)
+    assert all(handoff.body not in line for line in notices)
+    assert store.is_open(handoff)
+    with pytest.raises(end_proof.Held, match='counted handoff'):
+        r.seat.fresh(counted=handoff.id)
+    assert len(r.launches) == 1
+
+
+@pytest.mark.parametrize('release', [False, True])
+@pytest.mark.parametrize('outcome', ['current', 'later turn', 'tools'])
+def test_own_fresh_rechecks_the_exact_handoff_after_a_hold(counting_seat, monkeypatch, release, outcome):
+    r = counting_seat
+    handoff = handed_off(r, finish=False)
+    svc = Service(r.ship, r.seat.tmux)
+    monkeypatch.setattr(svc, 'seat', lambda _: r.seat)
+    monkeypatch.setattr(request_queue, 'own_proof', lambda name, origin: dict(
+        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='1'))
+    path = request_queue.enqueue(svc.runtime, 'relaunch', dict(seat='worker', resume=False, release=release,
+                                 caller='worker', origin=request_queue.launch_binding(r.seat)), name='worker-fresh')
+    try:
+        svc.requests()
+        meta = request_queue.metadata(path)
+        assert meta['counted_handoff'] == handoff.id and meta['waiting']['dimension'] == 'turn-open'
+        assert r.live['killed'] == []
+        r.source.end('handed off')
+        r.live['screens'] = [WAITING['a queue on its screen']]
+        if outcome == 'later turn':
+            r.source.begin('synthetic later input', 'synthetic-model', 'high')
+            r.source.end('later end')
+        else:
+            # The native end is known. Only what waits in the program is unsettled.
+            read_state = r.seat.harness.state
+            read = r.seat.harness.read
+
+            def queued_state(state):
+                return replace(state, queued=None, queue_error='synthetic queue unresolved',
+                               pending_tools=('Bash',) if outcome == 'tools' else state.pending_tools)
+
+            def queued_read(path):
+                state, turns = read(path)
+                return queued_state(state), turns
+            monkeypatch.setattr(r.seat.harness, 'state', lambda path: queued_state(read_state(path)))
+            monkeypatch.setattr(r.seat.harness, 'read', queued_read)
+        svc.requests()
+        if outcome == 'tools' and not release:
+            meta = request_queue.metadata(path)
+            assert meta['counted_handoff'] == handoff.id and meta['waiting']['dimension'] == 'tools-pending'
+            assert r.live['killed'] == []
+            return
+        answer = path.with_suffix('.done').read_text()
+        if outcome == 'later turn':
+            assert 'handoff is stale' in answer
+            assert r.live['killed'] == []
+        else:
+            assert went_ahead(handoff) in answer and r.live['killed'] == ['%1']
+    finally:
+        svc.ledger.close()
+
+
+@pytest.mark.parametrize('hold', ['protected', 'unreadable', 'delivery', 'write bound'])
+def test_an_independent_hold_refuses_without_disarming(counting_seat, hold):
+    r = counting_seat
+    handed_off(r)
+    r.live['screens'] = [WAITING['a draft']]
+    if hold in ('protected', 'unreadable'):
+        other = queued_request(r, 'blocked-change')
+        other.write_text('{"kind":"control","seat":"worker"}' if hold == 'protected' else '{')
+        why = ('request that could change it is pending' if hold == 'protected' else
+               'request inventory unreadable')
+    elif hold == 'delivery':
+        incoming = post.Store(r.ship.runtime).new('order', 'desk', 'worker', 'Synthetic in-flight delivery')
+        launch = r.seat.launched()
+        post.Attempts(r.ship.runtime).open(incoming, 'worker', launch.pane, launch.pid, launch.at)
+        why = 'delivery to it is in progress'
+    else:
+        target = write_bound.path(r.ship.runtime, 'worker')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('{}')
+        why = 'write bound'
+    before = saved_fresh_files(r)
+    with pytest.raises(ShipError, match=why):
+        direct_fresh(r)()
+    assert saved_fresh_files(r) == before
+    assert not r.live['killed']
+
+
+def test_another_seats_handoff_does_not_authorize_fresh(counting_seat):
+    r = counting_seat
+    handed_off(r)
+    store = post.Store(r.ship.runtime)
+    other = store.new('order', 'desk', 'desk', 'A different seat’s handoff')
+    before = saved_fresh_files(r)
+    with pytest.raises(end_proof.Held, match='no longer has the exact posting proof'):
+        r.seat.fresh(counted=other.id)
+    assert saved_fresh_files(r) == before and not r.live['killed']
+
+
+def test_a_later_turn_at_the_last_check_preserves_the_handoff(counting_seat, monkeypatch):
+    r = counting_seat
+    handoff = handed_off(r)
+    before = saved_fresh_files(r)
+    observe = r.seat._observe_selection
+
+    def advance(*args, **kwargs):
+        r.source.begin('synthetic input after the before notice', 'synthetic-model', 'high')
+        r.source.end('synthetic later turn end')
+        return observe(*args, **kwargs)
+
+    monkeypatch.setattr(r.seat, '_observe_selection', advance)
+    with pytest.raises(end_proof.Held, match='handoff is stale'):
+        direct_fresh(r)()
+    assert saved_fresh_files(r) == before and not r.live['killed']
+    [use] = handoff_refresh.records(r.ship.runtime)
+    assert use['phase'] == 'refused' and use['unspent'] is True
+    store = post.Store(r.ship.runtime)
+    assert delivery_hold.active(r.ship.runtime, store, 'worker', now=post.now())['handoff'] == handoff.id
+
+
+def test_a_dequeue_after_the_handoff_turn_is_unproved(counting_seat):
+    r = counting_seat
+    handed_off(r)
+    r.source.queued('Synthetic later queue row')
+    r.source.dequeued('Synthetic later queue row')
+    before = saved_fresh_files(r)
+    with pytest.raises(end_proof.Held, match='after the end of its turn'):
+        direct_fresh(r)()
+    assert saved_fresh_files(r) == before and not r.live['killed']

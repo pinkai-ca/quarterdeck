@@ -1447,7 +1447,8 @@ class Seat:
     # -- the one relaunch path -----------------------------------------------------------
 
     @contextmanager
-    def _lifecycle(self, *, automatic: bool = False, wait: bool = False, resting_clear: bool = False) -> Iterator[None]:
+    def _lifecycle(self, *, automatic: bool = False, wait: bool = False, resting_clear: bool = False,
+                   disarm: bool = True) -> Iterator[None]:
         """One caller owns the whole seat transition, including compound relaunches.
 
         The inode is outside removable seat homes. An ended check can retire it
@@ -1461,7 +1462,7 @@ class Seat:
             self._settle_under_claim()
             if resting_clear:
                 resting_failover.require_clear(self)
-            if not automatic:
+            if not automatic and disarm:
                 self._disarm_compaction()
             yield
 
@@ -2600,15 +2601,27 @@ class Seat:
     def _end_down(self, launched, pane, program, tree, relaunch: bool) -> str:
         """The rest of down, while the sweep leaves this seat's sandbox to it."""
         from . import jail_end
+        explicit_fresh = False
         if (proving := getattr(self, '_end_proof', None)) is not None and not proving['ended']:
             from . import end_proof
             # the last step, after every other hold: nothing has ended yet
-            if proving.get('handoff') is None:  # a counting handoff stands in for the proof (end_proof.counting_handoff)
+            if proving.get('handoff') is None:
                 proving['blind'] = end_proof.require(self, proving['verb']).blind
+            else:
+                self._require_counted_handoff(proving)
+            explicit_fresh = proving['verb'] == 'fresh'
             proving['ended'] = True  # proved once, for this act's one old program; a later down is not its to prove
         self._retire_window(launched)
         if self.launched() != launched:
             raise ShipError(f"{self.name}: launch identity changed during retirement; launch retained")
+        if explicit_fresh:
+            proving['retired'] = True
+            from . import compaction, delivery_hold
+            # The old hold remains in force and post admission stays owned through retirement and takeover.
+            proving['delivery'].enter_context(delivery_hold.taken_into(self.ship.runtime, self.name))
+            if compaction.path(self.ship.runtime, self.name).exists():
+                compaction.disarm_locked(self, 'ordinary lifecycle action; prepare a current handoff',
+                                         adopt_successor=True)
         if program is not None:
             durable.replace_file(self.trusted / RETIRING, json.dumps(self._retirement_binding(launched)) + "\n")
         waited = ""
@@ -2871,22 +2884,23 @@ class Seat:
         if not end_proof.wanted() or getattr(self, '_end_proof', None) is not None:
             yield  # an automatic recovery's own route, or this act's own proof already stands
             return
-        self._end_proof = dict(verb=verb, ended=False)
-        try:
-            yield
-        finally:
-            self._end_proof = None
+        with ExitStack() as delivery:
+            self._end_proof = dict(verb=verb, ended=False, delivery=delivery)
+            try:
+                yield
+            finally:
+                self._end_proof = None
 
-    def _on_counting_handoff(self) -> None:
-        """Where the seat's open handoff counts by the refresh rule's own check, this fresh start goes ahead on it
-        without the input proof, and its line says so (end_proof.counting_handoff). Checked under the act's lifecycle
-        claim before anything of the old launch ends, where the refresh act checks it; every other hold still runs."""
-        proving = getattr(self, '_end_proof', None)
-        if proving is None or proving['ended'] or proving['verb'] != 'fresh':
-            return
-        from . import end_proof
-        handoff = end_proof.counting_handoff(self, 'fresh', request=getattr(self, 'acting_request', None))
-        proving['handoff'] = None if handoff is None else handoff.id
+    def _require_counted_handoff(self, proving) -> None:
+        from types import SimpleNamespace
+        from . import end_proof, handoff_refresh, write_bound
+        runtime = self.ship.runtime
+        write_bound.require_clear(self)
+        acting = SimpleNamespace(request=getattr(self, 'acting_request', None), handoff=proving['handoff'])
+        _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), self, proving['order'],
+                                       post.Store(runtime), own=proving['order'], acting=acting)
+        if why is not None:
+            raise end_proof.Held(end_proof.words(self, 'fresh', why, look=False))
 
     def _proved_line(self, verb: str, proof: str) -> str:
         """The act's proof line, with what no reading could keep, once its own proof ended the old program."""
@@ -2898,27 +2912,69 @@ class Seat:
         return proof + ("\n" + added if added else "")
 
     @resting_failover.reading_pass()
-    @_transitional
-    def fresh(self, *, explicit: bool = False, recheck=None) -> str:
+    def fresh(self, *, explicit: bool = False, recheck=None, counted=None) -> str:
         """Relaunch without resume: a new conversation that begins with the brief and the open messages.
 
         What waits in the program is proved as for restart (end_proof)."""
-        with self._lifecycle(resting_clear=True):
+        from . import end_proof, handoff_refresh
+        proving_input = end_proof.wanted()
+        with self._lifecycle(resting_clear=True, disarm=not proving_input):
             if recheck is not None and not recheck():
                 raise ShipError(f'{self.name}: the order or idle launch changed before its fresh start')
             with self._input_proved('fresh'):
-                self._on_counting_handoff()
                 if explicit and self.withdrawn_pool is not None:
                     pool, _ = self.launch_choice()
                     if pool in _fallback_keys(self) and (waits := self._key_admission(pool, running=False)):
                         raise ShipError(f'{self.name}: not started fresh on its key {pool}: {waits}')  # read again last
-                    proof = self._fresh_on_pool(pool)
+                    start = lambda: self._fresh_on_pool(pool)
                 else:
-                    proof = self._fresh()
-                proof = self._proved_line('fresh', proof)
+                    start = self._fresh
+                # The service chose an exact handoff for its durable request before entering this transition.
+                # An ordinary queued request cannot pick up a new one across that boundary.
+                if proving_input and (counted is not None or getattr(self, 'acting_request', None) is None):
+                    store = post.Store(self.ship.runtime)
+                    candidate, why = handoff_refresh.explicit_handoff(self, store, expected=counted)
+                    if candidate is not None:
+                        proof = self._fresh_with_counted_handoff(store, candidate, start)
+                    elif counted is not None:
+                        raise end_proof.Held(end_proof.words(self, 'fresh', why, look=False))
+                    else:
+                        proof = self._proved_line('fresh', start())
+                elif proving_input:
+                    proof = self._proved_line('fresh', start())
+                else:
+                    proof = start()
         if self.session.human and resume_target.NEW_CONVERSATION not in proof:
             proof = f'{self.name} {resume_target.NEW_CONVERSATION} on the explicit fresh request.\n{proof}'
         return proof
+
+    def _fresh_with_counted_handoff(self, store, candidate, start):
+        from types import SimpleNamespace
+        from . import end_proof, handoff_refresh
+        order, handoff, held = candidate
+        self._end_proof.update(order=order.id, handoff=handoff.id)
+        acting = SimpleNamespace(request=getattr(self, 'acting_request', None), handoff=handoff.id)
+        desks = [spec.name for spec in self.ship.seats.values() if spec.role == 'desk']
+        if len(desks) > 1:
+            raise ShipError(f'{self.name}: the counted fresh start has more than one desk for its notices')
+        desk = desks[0] if desks else None
+        reason = 'compactions' if held['owner'] == 'compaction' else 'asked'
+        with post.shared_limit(handoff_refresh.POST_LIMIT):
+            proof = handoff_refresh._claimed(SimpleNamespace(runtime=self.ship.runtime), self, store, desk,
+                                             self.name, order.id, reason, acting=acting, explicit_start=start)
+        if proof.startswith('refused:'):
+            raise end_proof.Held(proof)
+        if proof.startswith(('failed:', 'unknown:')):
+            raise ShipError(proof)
+        added = end_proof.note(self, 'fresh')
+        return f'{proof}\n{added}' if added else proof
+
+    def _fresh_delivery(self):
+        from . import delivery_hold
+        proving = getattr(self, '_end_proof', None)
+        if proving is not None and proving['verb'] == 'fresh':
+            return nullcontext()  # explicit fresh claims the hold only after the last check in _end_down
+        return delivery_hold.taken_into(self.ship.runtime, self.name)
 
     @_transitional
     def _fresh(self) -> str:
@@ -2928,8 +2984,7 @@ class Seat:
         from .recovery import require_clear
         require_clear(self)
         self._admit_transition()
-        from . import delivery_hold
-        with delivery_hold.taken_into(self.ship.runtime, self.name):  # no gap: the same admission takes the hold
+        with self._fresh_delivery():
             if moved := self._relaunch_off_wall(resume=False):
                 return moved
             from . import program_holds, relaunch_intent
@@ -2950,8 +3005,7 @@ class Seat:
         if reason := program_holds.policy(self).blocked(self.name, selected.harness):
             raise program_holds.Blocked(reason)
         self._admit_transition()
-        from . import delivery_hold
-        with delivery_hold.taken_into(self.ship.runtime, self.name):  # no gap: the same admission takes the hold
+        with self._fresh_delivery():
             observation = self._observe_selection(selected, self.ship.pool(pool))
             relaunch_intent.record_destination(self, False, pool=pool, harness=selected.harness)
             self.record()

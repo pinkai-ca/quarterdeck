@@ -13,7 +13,7 @@ import re
 
 import pytest
 
-from quarterdeck import compaction, delivery_hold, headlines, output, post, request_queue, watch
+from quarterdeck import compaction, delivery_hold, end_proof, headlines, output, post, request_queue, watch
 from quarterdeck.ship import ShipError
 
 from .test_compaction_protocol import threshold, world  # noqa: F401  (the fixture)
@@ -78,6 +78,33 @@ def test_a_proved_handoff_holds_new_and_older_ordinary_posts_and_carries_them(he
     assert {older.id, newer.id, hand.id} <= set(carried(w)), 'the fresh start carries every held post'
     assert delivery_hold.status(w.svc.runtime, [w.seat.name], now=now(w)) == [
         f'{w.seat.name}: deliveries held for fresh start']
+
+
+def test_refused_explicit_fresh_leaves_its_reservation_available_to_fresh_ready(held):
+    w = held
+    hand = handoff(w)
+    runtime, name = w.svc.runtime, w.seat.name
+    journal, hold = compaction.path(runtime, name), delivery_hold.path(runtime, name)
+    before = journal.read_bytes(), hold.read_bytes()
+    assert compaction.load(runtime, name)['reserved'] == hand.id
+    with pytest.raises(end_proof.Held, match='turn is open'):
+        w.seat.fresh()
+    assert (journal.read_bytes(), hold.read_bytes()) == before
+    after = compaction.load(runtime, name)
+    assert after['reserved'] == hand.id and hand.id not in after['used']
+    assert compaction.prepare_ready(w.seat, w.request.id, hand.id)['binding']['handoff'] == hand.id
+
+
+def test_a_previously_released_reservation_is_never_recreated(held):
+    w = held
+    hand = handoff(w)
+    compaction.disarm(w.seat, 'synthetic explicit cancellation')
+    runtime, name = w.svc.runtime, w.seat.name
+    journal, hold = compaction.path(runtime, name), delivery_hold.path(runtime, name)
+    before = journal.read_bytes(), hold.read_bytes()
+    with pytest.raises(end_proof.Held, match='already been used or released'):
+        w.seat.fresh(counted=hand.id)
+    assert (journal.read_bytes(), hold.read_bytes()) == before
 
 
 def test_ship_messages_and_alarms_keep_their_route(held):

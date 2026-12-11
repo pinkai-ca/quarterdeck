@@ -301,7 +301,9 @@ def _usable(runtime, data) -> bool:
         return True
     except (OSError, ValueError):
         return False
-    return isinstance(use, dict) and use.get('phase') not in ('refused', 'failed')
+    return (isinstance(use, dict) and
+            (use.get('phase') not in ('refused', 'failed') or
+             use.get('phase') == 'refused' and use.get('unspent') is True))
 
 
 def _in_force(runtime, store, data, *, now) -> bool:

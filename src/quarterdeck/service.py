@@ -26,6 +26,7 @@ from typing import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import trusted_files
 from . import harness as harnesses
@@ -2294,6 +2295,23 @@ class Service:
         if isinstance(data.get('program_pin'), dict):
             return self.pin_restart(seat, data['program_pin'])
         released = self.released_at(seat, data, origin)
+        if own and not data['resume']:
+            from . import handoff_refresh
+            expected = meta.get('counted_handoff')
+            candidate, why = handoff_refresh.explicit_handoff(seat, Store(self.runtime), expected=expected)
+            if candidate is None and expected is not None:
+                return f'refused: {seat.name}: {why}; no deferred fresh start'
+            if candidate is not None:
+                _, handoff, held = candidate
+                try:
+                    asked = datetime.fromisoformat(data['created_at'])
+                    timely = handoff.at <= asked and datetime.fromisoformat(held['at']) <= asked <= post.now()
+                except (KeyError, TypeError, ValueError):
+                    timely = False
+                if not timely:
+                    return f'refused: {seat.name}: the counted handoff did not precede its fresh request'
+                meta['counted_handoff'] = handoff.id
+                return self.relaunch(seat, False, released=released, counted=handoff.id)
         if not seat.session.human:
             return self.relaunch(seat, bool(data['resume']), released=released,
                                  caller=data.get('caller'))
@@ -2511,13 +2529,15 @@ class Service:
 
     @resting_failover.reading_pass()
     def relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, caller=None,
-                 strict=None) -> str | None:
+                 strict=None, counted=None) -> str | None:
         from . import fresh_handoff
         from .harness import resume_target
         from .seat import StrictResumeHeld
         try:
             if strict is not None:
                 return Service._relaunch(self, seat, resume, reading=reading, released=released, strict=strict)
+            if counted is not None:
+                return Service._relaunch(self, seat, resume, reading=reading, released=released, counted=counted)
             return Service._relaunch(self, seat, resume, reading=reading, released=released)
         except StrictResumeHeld as error:
             if self is None or strict is None:
@@ -2535,7 +2555,7 @@ class Service:
             return fresh_handoff.resume_unproved(seat, error, caller=caller or seat.ship.operator.lower(),
                                                  service=self).proof
 
-    def _relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, strict=None) -> str | None:
+    def _relaunch(self, seat: Seat, resume: bool, *, reading=None, released=None, strict=None, counted=None) -> str | None:
         """Explicit recovery alone may interrupt a proven question-only wait. ``released`` is when the seat
         itself released what it has running, by its own proved request: it lifts a hold of the tool state alone,
         at the end of the turn it was given in."""
@@ -2546,17 +2566,38 @@ class Service:
             return None
         pane = seat.pane()
         witness = idle.RECORD
+        candidate = None
+        if not resume:
+            from . import handoff_refresh
+            candidate, why = handoff_refresh.explicit_handoff(seat, expected=counted)
+            if candidate is None and counted is not None:
+                return f'refused: {seat.name}: {why}; no deferred fresh start'
         if pane is not None and not pane.dead:
             proved = reading if reading is not None else idle.reading(seat, explicit=True, relaunch=True)
             state, hold = proved
-            if hold is not None and hold.dimension == 'queue-unrecorded' and not resume:
-                from . import end_proof  # the orders start a seat on its counting handoff whatever waits in it
-                if end_proof.counting_handoff(seat, 'fresh', request=getattr(self, 'request_path', None)) is not None:
-                    hold = None
+            if candidate is not None:
+                order, handoff, _ = candidate
+                if (state is not None and state.turn_open is True and state.last_input_at is not None
+                        and state.last_input_at <= handoff.at):
+                    if self is not None:
+                        self.request_wait = ('turn-open', 'its counted handoff turn has not ended')
+                    return None
+                acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=handoff.id)
+                runtime = seat.ship.runtime
+                _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), seat, order.id, Store(runtime),
+                                               acting=acting)
+                if why is not None:
+                    return f'refused: {seat.name}: {why}; no deferred fresh start'
+                counted = handoff.id
+                if hold is not None and hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown'):
+                    hold = idle.check(state, explicit=True, ignore_waiting=True)
             if state is None or not seat.harness.waiting_for_human(state):
                 witness = getattr(proved, 'witness', idle.RECORD)
                 if hold is not None and released is not None:
-                    hold = idle.release(seat, state, hold, released)
+                    if counted is None:
+                        hold = idle.release(seat, state, hold, released)
+                    else:
+                        hold = idle.release(seat, state, hold, released, ignore_waiting=True)
                     witness = idle.RECORD_AND_WORD if hold is None else witness
                 if hold is not None:
                     if resume and self is not None and not seat.session.human and (state is None or state.conversation is None):
@@ -2570,6 +2611,8 @@ class Service:
         with relaunch_intent.section(self, seat, 'relaunch', resume=resume):
             if resume:
                 proof = seat.restart(strict=strict) if strict is not None else seat.restart()
+            elif counted is not None:
+                proof = seat.fresh(explicit=getattr(seat, 'withdrawn_pool', None) is not None, counted=counted)
             elif getattr(seat, 'withdrawn_pool', None) is not None:
                 proof = seat.fresh(explicit=True)
             else:

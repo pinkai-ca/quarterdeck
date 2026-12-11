@@ -948,7 +948,7 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
         raise ShipError(f"--release is {seat.name}'s own word: only {seat.name} itself can release what it has "
                         'running; nothing asked')
     word = dict(release=True) if release else {}
-    from . import write_bound
+    from . import handoff_refresh, write_bound
     # Working seats must be able to queue while the claim is held. The transition checks again under its claim.
     resting_failover.require_clear(seat)
     if tended_access.actor() is None and getattr(getattr(seat, 'session', None), 'human', False):
@@ -958,9 +958,15 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
         caller = caller_seat.read(ship, [seat_of(ship, name) for name in getattr(ship, 'seats', ())])
         if caller.kind != 'terminal':
             return person_seat_by_service(ship, seat, resume, word, caller)
-    write_bound.lift(ship.runtime, seat.name, f"qd {'restart' if resume else 'fresh'} by {caller_of(ship)}")
+    counted = None
     if not resume:
-        relaunch_intent.clear(ship.runtime, seat.name, f'qd fresh by {caller_of(ship)}', keep_resting=True)
+        candidate, _ = handoff_refresh.explicit_handoff(seat, post.Store(ship.runtime))
+        if candidate is not None:
+            counted = candidate[1].id
+    if counted is None:  # ordinary explicit recovery retains the actor's existing authority
+        write_bound.lift(ship.runtime, seat.name, f"qd {'restart' if resume else 'fresh'} by {caller_of(ship)}")
+        if not resume:
+            relaunch_intent.clear(ship.runtime, seat.name, f'qd fresh by {caller_of(ship)}', keep_resting=True)
 
     def ask_service():
         origin = request_queue.launch_binding(seat)
@@ -989,6 +995,8 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
         try:
             if resume:
                 proof = seat.restart()
+            elif counted is not None:
+                proof = seat.fresh(explicit=getattr(seat, 'withdrawn_pool', None) is not None, counted=counted)
             elif getattr(seat, 'withdrawn_pool', None) is not None:
                 proof = seat.fresh(explicit=True)
             else:

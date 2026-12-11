@@ -109,7 +109,7 @@ def execution(seat, state: State) -> State:
                    active_tools=state.active_tools[:index] + state.active_tools[index + 1:])
 
 
-def check(state: State | None, seat=None, *, explicit=False) -> Hold | None:
+def check(state: State | None, seat=None, *, explicit=False, ignore_waiting=False) -> Hold | None:
     """Unknown is never empty. Only native, timed active-input completion supplies proof."""
     if state is None:
         return None if seat is not None and never_started(seat) else Hold('record', 'it has no joined record')
@@ -121,18 +121,17 @@ def check(state: State | None, seat=None, *, explicit=False) -> Hold | None:
     if state.turn_open is not False:
         key = 'turn-open' if state.turn_open is True else 'turn-unknown'
         return Hold(key, REASONS[key])
-    if state.queue_error and not explicit:
-        return Hold('queue-unknown', f'queue unknown: {state.queue_error}')
-    if state.queued is None:
-        return Hold('queue-unknown', REASONS['queue-unknown'])
-    if state.queued and getattr(state, 'unrecorded_queued', 0) == len(state.queued):
-        # Only queued input whose text the record does not hold. Every other check is made first and keeps its own
-        # hold: it is named apart only where it is the one hold left, so that the acts the orders start whatever
-        # waits (a fresh start on a counting handoff, a crew seat's move at its limit) can drop exactly it.
-        other = check(replace(state, queued=()), explicit=explicit)
-        return other if other is not None else Hold('queue-unrecorded', REASONS['queue-unrecorded'])
-    if state.queued:
-        return Hold('queue-pending', REASONS['queue-pending'])
+    if not ignore_waiting:
+        if state.queue_error and not explicit:
+            return Hold('queue-unknown', f'queue unknown: {state.queue_error}')
+        if state.queued is None:
+            return Hold('queue-unknown', REASONS['queue-unknown'])
+        if state.queued and getattr(state, 'unrecorded_queued', 0) == len(state.queued):
+            # The unrecorded queue is named apart only if it is the one hold left.
+            other = check(state, explicit=explicit, ignore_waiting=True)
+            return other if other is not None else Hold('queue-unrecorded', REASONS['queue-unrecorded'])
+        if state.queued:
+            return Hold('queue-pending', REASONS['queue-pending'])
     if held := getattr(state, 'input_hold', None):
         # Named by an adapter's own state; only after an earlier busy reason clears, and never lifted by a screen.
         return Hold('input-unknown', held)
@@ -283,7 +282,7 @@ def at_rest(screen) -> bool:
 BOX = Hold('box', 'the box is not proved empty and idle')
 
 
-def release(seat, state: State | None, hold: Hold | None, asked) -> Hold | None:
+def release(seat, state: State | None, hold: Hold | None, asked, *, ignore_waiting=False) -> Hold | None:
     """The seat's own word, where neither its record nor its screen settles what it has running.
 
     ``asked`` is when the seat itself, proved as its own request is proved, said that what it has running may
@@ -297,7 +296,7 @@ def release(seat, state: State | None, hold: Hold | None, asked) -> Hold | None:
     if (hold is None or hold.dimension not in ('tools-unknown', 'tools-pending') or state is None
             or asked is None or asked.tzinfo is None):
         return hold
-    remaining = check(replace(state, pending_tools=(), active_tools=()))
+    remaining = check(replace(state, pending_tools=(), active_tools=()), ignore_waiting=ignore_waiting)
     if remaining is not None:
         return remaining
     ending = state.completed_turns[-1] if state.completed_turns else None
@@ -311,6 +310,8 @@ def release(seat, state: State | None, hold: Hold | None, asked) -> Hold | None:
         screen = Door(seat).screen()
     except (OSError, TmuxError):
         return BOX  # a capture that fails is never an empty box, and its error never leaves the proof
+    if ignore_waiting and screen is not None:
+        screen = replace(screen, box='', queued=0)
     return None if at_rest(screen) else BOX
 
 

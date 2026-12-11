@@ -18,8 +18,8 @@ screen-only program holds without drawing it, an item held the same way by a pro
 screen because its record cannot be read (named in its proof line), and what queue_witness names for its program. A dead program, its
 window gone and its process ended, holds nothing to read: it relaunches as before.
 
-A hand fresh start of a seat whose open handoff counts by the refresh rule's own check (handoff_refresh.check) goes
-ahead on that handoff without this proof, as ``qd refresh`` does, and its line names what was not checked.
+A hand fresh start on the seat's counted refresh or compaction handoff (handoff_refresh.check) can use its exact
+handoff proof in place of the waiting-input check. The other lifecycle checks still apply.
 """
 
 from contextlib import contextmanager
@@ -262,25 +262,3 @@ def on_handoff(handoff_id: str) -> str:
     """What a fresh start that went ahead on the seat's counting handoff says it did not check."""
     return (f'started fresh on its handoff {handoff_id} without checking what waited in its program; any input in its '
             'window or queued in its program, and any draft in its box, was not kept')
-
-
-def counting_handoff(seat, verb: str, *, request=None):
-    """The seat's open handoff, where handoff_refresh's own check says it counts for a fresh start: asked for with the
-    refresh request, posted from the conversation that is to end, with no turn or input after it. Then, and only then,
-    a hand fresh start goes ahead on it without this module's proof, as the refresh rule does. None otherwise, a check
-    that cannot be made included: the proof then runs as before. ``request`` is the act's own queued request, which
-    with the act's own relaunch intent does not count against it."""
-    if verb != 'fresh':
-        return None
-    from types import SimpleNamespace
-    from . import handoff_refresh, post
-    try:
-        store = post.Store(seat.ship.runtime)
-        newest = seat.newest_handoff(store)
-        if newest is None or not newest.re:
-            return None
-        acting = SimpleNamespace(runtime=seat.ship.runtime)
-        handoff, why = handoff_refresh.check(acting, seat, newest.re, store, acting=SimpleNamespace(request=request))
-    except Exception:
-        return None
-    return handoff if why is None and handoff is not None and handoff.id == newest.id else None
