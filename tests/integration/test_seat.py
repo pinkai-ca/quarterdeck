@@ -134,13 +134,45 @@ def test_a_program_missing_from_the_path_is_refused_before_anything_opens(ship: 
     assert captain.launched() is None and tmux.sessions() == [], "nothing opened"
 
 
-def test_a_program_that_exits_at_once_is_a_refusal_not_an_up(ship: shipmod.Ship, tmux: Tmux, monkeypatch):
-    from quarterdeck.harness.base import Launch
+def _status_recorded(tmux: Tmux):
+    """tmux's pane reading, waiting at a dead pane for tmux's own next event: the exit status it records when it reaps
+    the program. tmux marks a pane dead when the program's output ends and records its status when the program is
+    reaped, so for a moment a dead pane has no status yet (seat._survives says so, in words of its own)."""
+    read = tmux.pane
 
+    def pane(pane_id):
+        found = read(pane_id)
+        if found is not None and found.dead and found.exit_status is None:
+            found = wait_for(lambda: seen if (seen := read(pane_id)) is not None and seen.exit_status is not None
+                             else None)
+        return found
+    return pane
+
+
+def _death_first(tmux: Tmux, patch):
+    """The production probe (Seat._survives, its 0.5 s window unchanged), entered once tmux has marked the pane dead:
+    the program got its 'go' before the probe began, so under load its death can come after that window, which is
+    not what these tests are about. Read through tmux's own pane reading, never a wrapper that changes it."""
+    read, survives = tmux.pane, seatmod.Seat._survives
+
+    def entered_at_death(seat, pane_id, program, seconds=0.5):
+        wait_for(lambda: seen if (seen := read(pane_id)) is not None and seen.dead else None)
+        return survives(seat, pane_id, program, seconds)
+    patch.setattr(seatmod.Seat, "_survives", entered_at_death)
+
+
+def _exits_at_once(captain, patch):
+    from quarterdeck.harness.base import Launch
+    patch.setattr(captain.harness, "launch",
+                  lambda *args, **kwargs: Launch(("sh", "-c", "echo no such model; exit 7")))
+
+
+def test_a_program_that_exits_at_once_is_a_refusal_not_an_up(ship: shipmod.Ship, tmux: Tmux, monkeypatch):
     captain = seatmod.Seat(ship, ship.seat("captain"), tmux)
     with monkeypatch.context() as patch:
-        patch.setattr(captain.harness, "launch",
-                      lambda *args, **kwargs: Launch(("sh", "-c", "echo no such model; exit 7")))
+        _exits_at_once(captain, patch)
+        _death_first(tmux, patch)
+        patch.setattr(tmux, "pane", _status_recorded(tmux))  # the refusal is read once tmux has recorded the status
         # Through the gate, the program starts only after 'go', which needs the gate's own start time: the program
         # then exits at once, and up says so with what it printed.
         with pytest.raises(ShipError, match="sh exited 7 at once; its pane stays for a look.*It printed: no such model"):
@@ -151,6 +183,26 @@ def test_a_program_that_exits_at_once_is_a_refusal_not_an_up(ship: shipmod.Ship,
     proof = captain.up()
     assert "captain up in %" in proof and "· fresh ·" in proof
     assert [p.window for p in tmux.panes("Bridge")] == ["Picard"], "the dead pane went when the seat came back"
+
+
+def test_an_immediate_exit_whose_status_tmux_has_not_yet_recorded_is_said_so(ship: shipmod.Ship, tmux: Tmux,
+                                                                            monkeypatch):
+    """The moment between tmux marking the pane dead and recording its status, held open: up still refuses, with what
+    the program printed, and says the status is not yet known; tmux then records 7."""
+    from dataclasses import replace as replaced
+
+    captain = seatmod.Seat(ship, ship.seat("captain"), tmux)
+    read = tmux.pane
+    with monkeypatch.context() as patch:
+        _exits_at_once(captain, patch)
+        _death_first(tmux, patch)
+        patch.setattr(tmux, "pane", lambda pane_id: replaced(found, exit_status=None)
+                      if (found := read(pane_id)) is not None and found.dead else found)
+        with pytest.raises(ShipError, match="sh exited at once; exit status not yet known; its pane stays for a look"
+                                            ".*It printed: no such model"):
+            captain.up()
+    pane = wait_for(lambda: seen if (seen := captain.pane()) is not None and seen.exit_status is not None else None)
+    assert pane.dead and pane.exit_status == 7, "tmux records the status the refusal could not yet name"
 
 
 @pytest.mark.parametrize(("up", "temporary", "retention"), [
