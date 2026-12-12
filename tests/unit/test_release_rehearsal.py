@@ -56,7 +56,7 @@ class StandIn:
     ENTRY = codex_release.ENTRY
     OBSERVATIONS = ('framing', 'input-boundary')
 
-    def __init__(self, fail=None, pool=('valid', 'valid')):
+    def __init__(self, fail=None, pool=('valid', 'valid', 'valid')):  # at each version's use, then after
         self.fail, self.pool, self.alarms, self.pool_reads = fail, list(pool), [], 0
 
     def receipts(self, ship):
@@ -65,17 +65,26 @@ class StandIn:
     def geometry(self, ship):
         return [SimpleNamespace(width=80, path_cells=106, label='fixed-80')]
 
-    def startup(self, bundle, sample, place, *, tracked, sockets):
+    def startup(self, bundle, sample, place, *, tracked, sockets, servers=None):
         (place / 'home').mkdir()
         (place / 'home' / 'auth.json').write_text(MARKER)  # as a credential copy would lie in a disposable
         if self.fail == 'startup':
             raise RuntimeError(MARKER)
-        return dict(verdict='passed', screen=dict(kind='framed' if bundle.version == '0.177.1' else 'plain'))
+        return dict(verdict='passed', screen=dict(kind='framed' if bundle.version == '0.177.1' else 'plain'),
+                    ran=[bundle.digest])  # as read from the process
 
-    def exercise(self, origin, bundle, reading, *, tracked, sockets, guard):
+    def exercise(self, origin, bundle, reading, *, tracked, sockets, guard, gate, servers=None):
         def run(copied, tmux, qd, env):
             guard(copied)
+            try:
+                gate.admit([bundle.digest])  # the actual launch, confirmed
+                gate.take('tool')
+                gate.take('plain')
+            except rr.Refused as error:  # as the real adapter keeps a gate's hold
+                reading['held'] = str(error)
+                return
             reading['paid_turns'] = 2
+            reading['ran'] = [bundle.digest]
             if self.fail == 'exercise':
                 raise RuntimeError(MARKER)
             reading['cases'] = {'launch': dict(verdict='passed'), 'tool': dict(verdict='failed', reason='unproved (tool)')}
@@ -322,7 +331,7 @@ def test_a_live_run_shares_what_both_versions_show_and_counts_its_paid_turns(shi
     assert result.observations['input-boundary']['label'] == 'shared', 'no newline difference is expected'
     assert [call['discovered'] for call in invoke.calls] == [True, True]
     assert result.versions['candidate']['live']['cases']['tool']['verdict'] == 'failed'
-    assert result.pool == dict(before='valid', after='valid')
+    assert result.pool == dict(before='valid', at_use=dict(candidate='valid', baseline='valid'), after='valid')
     assert MARKER not in evidence_text(result)
     assert os.listdir(root_of(tmp_path)) == ['.lock']
 
@@ -372,7 +381,7 @@ def test_a_pool_that_reads_signed_out_holds_before_and_alarms_after(ship, tmp_pa
     held = run(ship, tmp_path, adapter=StandIn(pool=['expired', 'expired']), live=True, invoke=stand_in_invoke())
     assert 'pool reads expired' in held.held and held.paid_turns == 0
     assert not (ship[0].runtime / rr.EVIDENCE / 'codex' / 'attempts').exists(), 'a hold spends no attempt'
-    adapter = StandIn(pool=['valid', 'expired'])
+    adapter = StandIn(pool=['valid', 'valid', 'expired'])
     after = run(ship, tmp_path, adapter=adapter, live=True, invoke=stand_in_invoke())
     assert adapter.alarms == ['expired'] and after.pool['after'] == 'expired'
 
@@ -427,7 +436,7 @@ class Settings(StandIn):
         super().__init__()
         self.started = []
 
-    def startup(self, bundle, sample, place, *, tracked, sockets, setting=None):
+    def startup(self, bundle, sample, place, *, tracked, sockets, setting=None, servers=None):
         self.started.append(setting.name)
         return super().startup(bundle, sample, place, tracked=tracked, sockets=sockets)
 

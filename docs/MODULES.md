@@ -311,7 +311,8 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `codex_cases.py` | the fixed Codex qualification cases on one bounded ordinary order, and the contract that binds them |
 | `codex_admission.py` | disabled verification of separately claimed Codex qualification and ordinary check evidence |
 | `codex_collection.py` | disabled collection of ordered synthetic observations for one fresh Codex check |
-| `codex_rehearsal.py` | the Codex adapter of the uncounted release rehearsal: the fleet's geometry, the account-free start, one plain and the fixed tool turn, every fixed case on its own, the record and screen read into structure, and the six observations |
+| `codex_rehearsal.py` | the Codex adapter of the uncounted release rehearsal: the fleet's geometry, the account-free start under the offline frame, the fixed tool turn (whose probe starts the seat once and passes the live gate before its paste) and one plain turn, every fixed case on its own, the record and screen read into structure, and the observations, unknown where their evidence is not whole on both versions |
+| `rehearsal_jail.py` | the offline frame every rehearsal adapter's account-free start runs in (bwrap: no network, its own process and session, read-only system and program, only its own place writable; a missing bwrap holds, never a fallback), and what such a start ran, by path, device and inode |
 | `codex_qualification_diagnostics.py` | bounded probe and screen observations from the first failing Codex qualification case |
 | `codex_rollout.py` | the manual Codex release pair, native move and return evidence, and owned rollout continuity |
 | `opencode_cases.py` | fixed ordinary OpenCode qualification cases and the input limits bound to their contract |

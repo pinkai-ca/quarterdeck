@@ -301,10 +301,12 @@ def test_a_start_without_an_account_types_nothing(tmp_path, monkeypatch):
         def paste(self, *a, **k): calls.append('paste')
         def keys(self, *a, **k): calls.append('keys')
         def run(self, *a, **k): calls.append(('run',) + a); return ''
-    bundle = NS(pin=NS(path=tmp_path / 'bin' / 'codex'))
+    (tmp_path / 'bundle' / 'bin').mkdir(parents=True)
+    (tmp_path / 'bundle' / 'bin' / 'codex').write_text('generated')
+    bundle = NS(pin=NS(path=tmp_path / 'bundle' / 'bin' / 'codex'), digest='d' * 64)
     place = tmp_path / 'place'
     place.mkdir()
     reading = cr.startup(bundle, cr.Sample(80, 40, 'fixed-80'), place, tracked={}, sockets=[],
-                         tmux_factory=lambda *a, **k: Fake(), patience=1)
+                         tmux_factory=lambda *a, **k: Fake(), which=lambda name: '/usr/bin/bwrap', patience=1)
     assert reading['verdict'] == 'passed' and 'paste' not in calls and 'keys' not in calls
     assert cr.NO_ENDPOINT in (place / 'home' / 'config.toml').read_text() and not hasattr(cr, 'local_endpoint')

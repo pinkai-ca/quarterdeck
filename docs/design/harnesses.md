@@ -772,14 +772,28 @@ each at the longest workspace path a Codex seat has as its status line shows it
 typed into it. A sign-in screen, an account question, an unfamiliar screen, an
 exit or no composer within its patience stops that sample by a fixed label.
 
-`--live` adds, once per candidate digest and never retried by itself, one plain
-turn (fixed words, no tool) and the fixed probe's tool turn on each version: at
-most four paid turns. They run on the ship's own leased subscription path
-(`daily_live.invoke`), unchanged, which carries any renewal of the pool's copy
-home back before the disposable goes. The live part holds while the old
-system's release sweep runs or is due within five minutes, and while the pool
-does not read signed in. A pool that reads signed out afterwards is told to the
-systems seats and the desk at once; nothing signs in again.
+`--live` adds, at most once per ship and candidate digest and never retried by itself, the fixed probe's tool
+turn and one plain turn (fixed words, no tool) on each version. The attempt is claimed for the candidate digest
+alone, in this ship's runtime: the baseline is never claimed, and another ship, or a clone of this one, has its own
+claim. It runs only once both account-free grids have passed whole on the bound bundles. Every paid input passes
+one gate (`LiveGate`). The probe starts the seat, once; at its stage before the paste the launch is read, and it
+holds unless what runs is exactly the bound bundle. The preflight is then taken at that moment (the old system's
+release sweep quiet, the pool signed in), and, the first time in a run, the candidate's attempt is claimed. Each
+turn is reserved immediately before its input: one plain and one tool turn per version, four in all, and a failed
+turn counts. The plain turn goes to the seat the tool turn started; nothing starts it again. The baseline runs only
+where the candidate's live part started. They run on the ship's own leased subscription path (`daily_live.invoke`),
+unchanged, which carries any renewal of the pool's copy home back before the disposable goes. The pool is read
+afterwards, and a signed-out reading told to the systems seats and the desk at once, only where a live start
+happened; nothing signs in again.
+
+Each account-free start runs offline under bwrap (`harness.rehearsal_jail`): an environment built from nothing, no
+network, its own process and session, the system folders and the bound bundle read-only, and only the start's own
+place writable; no home folder. A missing or failing bwrap holds the start before anything is launched, with no
+fallback. What ran is read from each process's executable, by path, device and inode against the bundle's own
+files as checked just before the launch. The disposable root is swept only by the rehearsal that holds its lock,
+at its start and at its end, and never by one that was refused. Each private tmux server a start or live part
+makes is recorded, socket, process and start time, the moment it exists. A sweep ends a server a cut left only
+through its own socket, once it answers as the recorded process; any doubt keeps that disposable whole and names it.
 
 Only structure is kept: each screen's kind (framed or plain), box state and
 footer shape; each record line's kind, payload type, key names and, for the

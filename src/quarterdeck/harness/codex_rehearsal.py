@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import time
 from types import SimpleNamespace
 
@@ -190,13 +191,26 @@ def synthetic_workspace(place: Path, cells: int) -> Path:
     return folder
 
 
+def bundle_files(bundle) -> tuple[Path, list[tuple[Path, tuple]]]:
+    """The bound bundle's folder and every executable file in it with its device and inode, read just after the
+    bundle's check: the program and its own companions, the only files a start may count as the bound bundle."""
+    folder = bundle.pin.path.parent.parent
+    found = []
+    for path in sorted(folder.rglob('*')):
+        info = path.lstat()
+        if path.is_file() and not path.is_symlink() and info.st_mode & 0o111:
+            found.append((path, (info.st_dev, info.st_ino)))
+    return folder, found
+
+
 def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list, endpoint: str = NO_ENDPOINT,
-            setting: Setting | None = None, tmux_factory=None, patience: float = STARTUP_PATIENCE,
-            clock=time.monotonic, sleep=time.sleep) -> dict:
-    """Start BUNDLE's program with no account, in a private home on a private tmux server of its own, at the
-    sample's width, height and path length, with SETTING in its config, and read its first composer as structure.
-    Nothing is typed into it."""
+            setting: Setting | None = None, servers=None, tmux_factory=None, which=shutil.which,
+            patience: float = STARTUP_PATIENCE, clock=time.monotonic, sleep=time.sleep) -> dict:
+    """Start BUNDLE's program with no account, offline under bwrap (harness.rehearsal_jail), in a private home on a
+    private tmux server of its own, at the sample's width, height and path length, with SETTING in its config, and
+    read its first composer as structure. Nothing is typed into it. With no bwrap it holds before any launch."""
     from ..tmux import Tmux
+    from . import rehearsal_jail
     from .codex import CodexHarness
     workspace = synthetic_workspace(place, sample.path_cells)
     home = place / 'home'
@@ -205,6 +219,11 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
     (home / 'config.toml').chmod(0o600)
     env = {'CODEX_HOME': str(home), 'HOME': str(home), 'TERM': 'xterm-256color', 'LANG': 'C.UTF-8',
            'PATH': f'{bundle.pin.path.parent}:/usr/bin:/bin'}
+    folder, files = bundle_files(bundle)
+    command = rehearsal_jail.offline_command(
+        bundle.pin.path, place, workspace, env, bind_ro=(folder,), which=which) + [
+        '--no-daemon', '-c', 'features.local_thread_store_compression=false']
+    own = dict(files).get(bundle.pin.path)
     socket_folder = place / 't'
     socket_folder.mkdir(mode=0o700)
     tmux = (tmux_factory or Tmux.private)(socket_folder, use_environment=False, environment={})
@@ -216,13 +235,17 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
     def follow():
         if (server := tmux.server_pid()) is not None:
             tracked.update(rehearsal.descendants(server))
+            if servers is not None:
+                servers.started(tmux.socket, server)
+
+    def ran():
+        return rehearsal_jail.ran_executables(tracked, bundle.pin.path, bundle.digest, own,
+                                              companions=[item for item in files if item[0] != bundle.pin.path])
 
     try:
         tmux.new_session('rehearsal', default_size=f'{sample.width}x{sample.height}')
-        pane = tmux.new_window('rehearsal', 'codex', workspace,
-                               [str(bundle.pin.path), '--no-daemon', '-c',
-                                'features.local_thread_store_compression=false'],
-                               env=env, retain_clean_exit=True)
+        follow()  # the server exists: recorded before anything runs on it
+        pane = tmux.new_window('rehearsal', 'codex', workspace, command, env={}, retain_clean_exit=True)
         follow()
         deadline, screen = clock() + patience, None
         while True:
@@ -238,12 +261,12 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
             if not screen.starting and screen.box == '' and screen.working is False:
                 reading['verdict'] = 'passed'
                 break
-            reading['ran'] = rehearsal.ran(tracked, RELEASE_DIRECTORY)
+            reading['ran'] = ran() or reading.get('ran', [])
             if clock() >= deadline:
                 reading['reason'] = STOP['timeout']
                 break
             sleep(0.5)
-        reading['ran'] = rehearsal.ran(tracked, RELEASE_DIRECTORY) or reading.get('ran', [])
+        reading['ran'] = ran() or reading.get('ran', [])
         if screen is not None:
             reading['screen'] = screen_structure(native, screen, sample.width)
     finally:
@@ -284,19 +307,27 @@ def screen_structure(native, screen, width: int) -> dict:
 
 # -- the live part: one plain turn and the fixed tool turn, then every case on its own -------------------------------
 
-def exercise(origin, bundle, reading: dict, *, tracked: dict, sockets: list, guard, patience: float = LIVE_PATIENCE):
-    """The callable that daily_live.invoke runs in its disposable, on the ship's own leased subscription path."""
+def exercise(origin, bundle, reading: dict, *, tracked: dict, sockets: list, guard, gate, servers=None,
+             patience: float = LIVE_PATIENCE):
+    """The callable that daily_live.invoke runs in its disposable, on the ship's own leased subscription path. Every
+    paid input passes GATE (release_rehearsal.LiveGate)."""
     from .codex_cases import CASES
 
     def run(copied, tmux, qd, env):
-        guard(copied)
+        try:
+            guard(copied)
+        except rehearsal.Refused:
+            reading['held'] = 'refused-real-ship'
+            raise
         sockets.append(tmux.socket)
+        if servers is not None:
+            servers(copied).started(tmux.socket, tmux.server_pid())
         reading['paid_turns'] = 0
         cases = reading.setdefault('cases', {})
         try:
-            _exercise(copied, tmux, env, bundle, reading, cases, tracked, patience)
+            _exercise(copied, tmux, env, bundle, reading, cases, tracked, patience, gate)
         except Exception as error:  # the leased path catches it too; the reason stays with the cases
-            reading.setdefault('held', 'refused-real-ship' if isinstance(error, rehearsal.Refused)
+            reading.setdefault('held', str(error) if isinstance(error, rehearsal.Refused)  # its fixed words
                                else f'exercise raised {type(error).__name__}')
             raise
         finally:
@@ -308,7 +339,7 @@ def exercise(origin, bundle, reading: dict, *, tracked: dict, sockets: list, gua
     return run
 
 
-def _exercise(copied, tmux, env, bundle, reading, cases, tracked, patience):
+def _exercise(copied, tmux, env, bundle, reading, cases, tracked, patience, gate):
     from .. import check, disposable_lease, first_install
     from ..door import Door
     from ..seat import temporary_seat
@@ -342,19 +373,34 @@ def _exercise(copied, tmux, env, bundle, reading, cases, tracked, patience):
     with temporary_seat(copied, tmux, spec, orders, 'release rehearsal', installed_version=bundle.version,
                         check_inbox=True) as seat:
         seat._startup_input_bytes = codex_cases.LIMITS.opening_bytes
-        if (server := tmux.server_pid()) is not None:
-            tracked.update(rehearsal.descendants(server))
-        launched = seat.launched()
-        reading['answered_at_launch'] = len(getattr(launched, 'answered', None) or [])
-        reading['ran'] = rehearsal.ran(tracked, RELEASE_DIRECTORY)  # read from the running process
-        reading['plain'] = plain = plain_turn(seat, orders, reading, patience)
-        if plain.get('stopped'):
-            reading['held'] = plain['stopped']
-            return
-        tool = tool_turn(seat, orders, reading, patience)
+
+        def admitted(stage, checks):
+            """The probe's own stage before its paste: the one launch is read here, and the gate is passed here, so
+            no paid input comes before the actual launch is confirmed and the attempt claimed."""
+            if stage != 'delivery':
+                return
+            if (server := tmux.server_pid()) is not None:
+                tracked.update(rehearsal.descendants(server))
+            launched = seat.launched()
+            reading['answered_at_launch'] = len(getattr(launched, 'answered', None) or [])
+            reading['ran'] = rehearsal.ran(tracked, RELEASE_DIRECTORY)  # read from the running process
+            if launched is None or launched.version != bundle.version or not seat.is_up:
+                raise rehearsal.Refused('live turns hold: the launch is not confirmed as the bound version')
+            gate.admit(reading['ran'])
+            gate.take('tool')
+
+        # The tool turn first: the probe starts the seat, once, and passes the gate before its paste. The plain turn
+        # then goes to the same seat; nothing starts it again.
+        tool = tool_turn(seat, orders, reading, patience, admitted)
         reading['tool'] = {key: value for key, value in tool.items() if key != 'order'}
         if tool.get('stopped'):
             reading['held'] = tool['stopped']
+        plain = {}
+        if gate.claimed and getattr(gate, 'admitted', False) and not tool.get('stopped'):
+            plain = plain_turn(seat, orders, reading, patience, gate)
+            if plain.get('stopped'):
+                reading['held'] = plain['stopped']
+        reading['plain'] = {key: value for key, value in plain.items() if key != 'order'}
         native = seat.harness
         screen = Door(seat).screen()
         reading['screen'] = None if screen is None else screen_structure(native, screen, getattr(seat.pane(), 'width', 0))
@@ -419,8 +465,9 @@ def _deliver(seat, orders, body: str, subject: str):
     return order, typed, delivery.result
 
 
-def plain_turn(seat, orders, reading, patience: float) -> dict:
-    """The plain turn: one fixed order that asks for a one-word reply and no tool, once, after a composer at rest."""
+def plain_turn(seat, orders, reading, patience: float, gate) -> dict:
+    """The plain turn: one fixed order that asks for a one-word reply and no tool, once, after a composer at rest, on
+    the seat the tool turn already started; its paid turn is taken from GATE first."""
     from ..check import ready_for_probe
     from ..door import Door
     from ..drill import wait_for
@@ -429,6 +476,10 @@ def plain_turn(seat, orders, reading, patience: float) -> dict:
         screen = door.screen()
         return dict(stopped=stop_label(seat.harness, screen, screen.text if screen else '') or STOP['timeout'])
     before = _turns(seat)
+    try:
+        gate.take('plain')
+    except rehearsal.Refused as error:
+        return dict(stopped=str(error))
     order, typed, result = _deliver(seat, orders, PLAIN, 'qd rehearsal plain')
     reading['paid_turns'] += int(typed)
     ended = bool(typed) and bool(wait_for(lambda: _ended(seat, before), patience))
@@ -440,13 +491,17 @@ def plain_turn(seat, orders, reading, patience: float) -> dict:
     return outcome
 
 
-def tool_turn(seat, orders, reading, patience: float) -> dict:
-    """The fixed probe's own minimal order, as the counted qualification sends it: the tool turn."""
+def tool_turn(seat, orders, reading, patience: float, admitted) -> dict:
+    """The fixed probe's own minimal order, as the counted qualification sends it: the tool turn. The probe starts the
+    seat; ADMITTED runs at its stage before the paste, and a refusal there means nothing is typed."""
     from .. import check
     from . import codex_cases
     count = len(orders)
-    checks = check.probe(seat.ship, seat, orders, minimal=True, input_bytes=codex_cases.LIMITS.order_bytes,
-                         patience=patience)
+    try:
+        checks = check.probe(seat.ship, seat, orders, minimal=True, input_bytes=codex_cases.LIMITS.order_bytes,
+                             patience=patience, observe=admitted)
+    except rehearsal.Refused as error:
+        return dict(order=None, typed=False, stopped=str(error), checks=[])
     order = orders[count] if len(orders) > count else None
     typed = any(item.reason == 'paste' for item in checks if hasattr(item, 'reason'))
     reading['paid_turns'] += int(typed)
@@ -653,6 +708,45 @@ def observations(version: dict) -> dict:
                                            completions_linked=bool(tools.get('completions_linked')))
     for name, value in version.pop('_settings', {}).items():
         found[f'setting:{name}'] = value
+    return found
+
+
+STARTUP_OBSERVED = ('framing', 'long-path-status-wrap')
+LIVE_OBSERVED = ('input-boundary', 'counted-finished-messages', 'reasoning-summary-shape', 'opaque-tool-finish')
+
+
+def _starts_whole(version: dict, setting: str) -> bool:
+    """Every launched start of SETTING on this version passed and ran the bound bundle."""
+    launched = [reading for reading in version.get('startup', [])
+                if 'left' in reading and reading.get('setting', 'default') == setting]
+    return bool(launched) and all(reading.get('verdict') == 'passed' and reading.get('ran_matches') is True
+                                  for reading in launched)
+
+
+def _live_whole(version: dict) -> bool:
+    """The version's live part ran whole on the bound bundle: not held, both turns typed and ended, one tool turn
+    matched in a record that was read."""
+    live = version.get('live') or {}
+    plain, tool = live.get('plain') or {}, live.get('tool') or {}
+    return (not live.get('held') and live.get('ran_matches') is True and live.get('record') is not None
+            and plain.get('typed') is True and plain.get('ended') is True and tool.get('typed') is True
+            and live.get('tool_turns_matched') == 1)
+
+
+def incomplete(versions: dict) -> dict:
+    """Each observation whose evidence is not whole on both versions, with why: it is then 'unknown', never 'shared'
+    from placeholders or from the samples that happened to pass."""
+    found = {}
+    for side, version in versions.items():
+        if not _starts_whole(version, 'default'):
+            for name in STARTUP_OBSERVED:
+                found.setdefault(name, f'the {side} starts did not all pass on the bound bundle')
+        for setting in SETTINGS[1:]:
+            if setting.prerequisite is None and not _starts_whole(version, setting.name):
+                found.setdefault(f'setting:{setting.name}', f'the {side} starts did not all pass on the bound bundle')
+        if not _live_whole(version):
+            for name in LIVE_OBSERVED:
+                found.setdefault(name, f'the {side} live part did not run whole on the bound bundle')
     return found
 
 

@@ -106,8 +106,13 @@ def test_the_whole_account_free_run_compares_two_stand_ins(origin, short):
     result = rr.rehearse(origin, 'codex', candidate, baseline, root=short,
                          code=rr.Code('worktree', 'a' * 40, 'b' * 40, '/generated'), deliver=delivered.append)
     assert result.held is None, result.held
-    assert result.observations['framing']['label'] == 'differs'
-    assert result.observations['long-path-status-wrap']['label'] == 'differs'
+    # The stand-ins are scripts, so what runs is their interpreter, never the bound file: under the offline frame the
+    # run proves cleanup and structure, and it never calls a comparison 'shared' or 'differs' that the process did
+    # not show was the bound bundle's.
+    for name in ('framing', 'long-path-status-wrap'):
+        assert result.observations[name]['label'] == 'unknown' and 'bound bundle' in result.observations[name]['incomplete']
+    assert result.observations['framing']['candidate'] != result.observations['framing']['baseline'], (
+        'the structure was read: the two stand-ins drew different composers')
     for side in ('candidate', 'baseline'):
         launched = [reading for reading in result.versions[side]['startup'] if 'left' in reading]
         assert launched and all(reading['left'] == dict(processes=0, listeners=0, folders=0, sockets=0)

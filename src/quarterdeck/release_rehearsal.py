@@ -21,7 +21,7 @@ and a difference fails the run. The report is written on every path, and posted 
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 import fcntl
@@ -34,6 +34,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import time
 
 from .ship import ProgramPin, ProgramPinError, ShipError
 
@@ -45,7 +46,9 @@ FILE_BYTES = 256 * 1024
 RUN_BYTES = 4 * 1024 * 1024
 VERDICTS = ('passed', 'failed', 'not-reached')
 LABELS = ('shared', 'differs', 'unknown')
-PAID_TURNS = 4  # a plain turn and a tool turn on each of the two versions
+PAID_TURNS = 4  # a hard cap across both versions, failures included: at most one plain and one tool turn each
+TURN_KINDS = ('plain', 'tool')
+SERVERS = '.servers'  # in the root: one record per disposable of each private tmux server it started
 SWEEP_UNIT = 'harness-sweep'  # the old system's release sweep: a real sign-in holds while it runs or is near
 SWEEP_MARGIN = timedelta(minutes=5)
 LABEL = re.compile(r'[a-z0-9][a-z0-9.+-]{0,63}')
@@ -54,6 +57,12 @@ SHA256 = re.compile(r'[0-9a-f]{64}')
 
 class Refused(ShipError):
     """The rehearsal cannot establish what it needs, and nothing of it starts or continues."""
+
+
+class HeldBeforeLaunch(Refused):
+    """An adapter's start refused before anything was launched, for a reason that holds the whole run (its offline
+    prerequisite is missing, or its program no longer verifies): the start is never counted as launched or read, and
+    no comparison is made."""
 
 
 def adapter(program: str):
@@ -86,6 +95,8 @@ class Bundle:
 def bind_bundle(ship, program: str, digest: str, rehearsal=None) -> Bundle:
     """The one staged bundle of PROGRAM whose tree has DIGEST, verified whole now. Nothing is fetched or staged."""
     rehearsal = rehearsal or adapter(program)
+    if (bind := getattr(rehearsal, 'bind', None)) is not None:
+        return bind(ship, digest)  # the adapter's own sources and checks (a one-file executable, by its SHA-256)
     if not SHA256.fullmatch(digest or ''):
         raise Refused('a bundle is named by its full manifest digest')
     programs = ship.runtime / 'programs'
@@ -298,12 +309,128 @@ def remove_disposable(path: Path) -> dict:
     return dict(name=path.name, files=files, bytes=size, removed=not os.path.lexists(path), retained=retained)
 
 
+class Servers:
+    """The record of each private tmux server one disposable started: its socket, its process and that process's
+    start time, written the moment the server exists, so a later sweep can prove a server is the rehearsal's own
+    before it ends it."""
+
+    def __init__(self, root: Path, disposable: Path):
+        self.folder, self.path = root / SERVERS, root / SERVERS / f'{disposable.name}.json'
+
+    def started(self, socket: str | None, pid: int | None) -> None:
+        if not socket or pid is None or (start := _start_time(pid)) is None:
+            return
+        self.folder.mkdir(mode=0o700, exist_ok=True)
+        _private_directory(self.folder)
+        entries = [entry for entry in _server_records(self.path) if entry.get('socket') != socket]
+        entries.append(dict(socket=str(socket), pid=int(pid), start=start))
+        temporary = self.path.with_suffix('.new')
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(entries, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, self.path)
+
+
+def _server_records(path: Path) -> list[dict]:
+    """A disposable's server records; none where it started none. An unreadable record raises."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        raise Refused('a server record is not a private file of this user')
+    entries = json.loads(path.read_text())
+    if not isinstance(entries, list) or not all(
+            isinstance(entry, dict) and isinstance(entry.get('socket'), str) and type(entry.get('pid')) is int
+            and isinstance(entry.get('start'), str) for entry in entries):
+        raise Refused('a server record is malformed')
+    return entries
+
+
+def _sockets_in(path: Path) -> set[str]:
+    """Every socket file inside a disposable, found without following links."""
+    found = set()
+    for folder, dirs, names in os.walk(path, followlinks=False):
+        for name in names + dirs:
+            try:
+                if stat.S_ISSOCK(os.lstat(os.path.join(folder, name)).st_mode):
+                    found.add(os.path.join(folder, name))
+            except OSError:
+                pass
+    return found
+
+
+def _tmux(socket: str, *words: str) -> subprocess.CompletedProcess:
+    """One tmux command on the named private server alone (law-abiding: -S, never the ship's own or a default)."""
+    env = {key: value for key, value in os.environ.items() if key not in ('TMUX', 'TMUX_PANE')}
+    return subprocess.run(['tmux', '-S', socket, *words], capture_output=True, text=True, timeout=10, env=env)
+
+
+def close_servers(root: Path, path: Path, *, wait: float = 5.0) -> str | None:
+    """End every private server a cut left in one disposable, through its own socket, once it is proved to be the one
+    the rehearsal recorded (the same process and start time); None when the disposable may go. Any doubt (a socket it
+    never recorded, a record it cannot read, a server that answers as another process, or one that will not end)
+    returns why, and the disposable is kept whole."""
+    try:
+        entries = _server_records(root / SERVERS / f'{path.name}.json')
+    except (Refused, OSError, ValueError):
+        return 'its server record cannot be read'
+    recorded = {entry['socket']: entry for entry in entries}
+    if _sockets_in(path) - set(recorded):
+        return 'it holds a server socket the rehearsal never recorded'
+    for socket, entry in recorded.items():
+        if not os.path.lexists(socket):
+            continue
+        try:
+            asked = _tmux(socket, 'display-message', '-p', '#{pid}')
+        except (OSError, subprocess.TimeoutExpired):
+            return 'its server could not be asked who it is'
+        if asked.returncode != 0:
+            if 'no server running' in asked.stderr or 'error connecting' in asked.stderr:
+                continue  # a socket left by a server that has already ended
+            return 'its server could not be asked who it is'
+        if asked.stdout.strip() != str(entry['pid']) or _start_time(entry['pid']) != entry['start']:
+            return 'a server at its socket is not the one the rehearsal recorded'
+        try:
+            _tmux(socket, 'kill-server')
+        except (OSError, subprocess.TimeoutExpired):
+            return 'its server would not end'
+        deadline = time.monotonic() + wait
+        while _start_time(entry['pid']) == entry['start'] and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if _start_time(entry['pid']) == entry['start']:
+            return 'its server would not end'
+    return None
+
+
 def sweep(root: Path) -> list[dict]:
-    """At a start: every disposable a cut left in the root, removed. The root holds nothing else of anyone's."""
+    """Every disposable a cut left in the root: its private servers ended through their own sockets once proved the
+    rehearsal's, then removed. A disposable in doubt is kept whole and named. Only the root's owner sweeps it."""
     found = []
     for name in sorted(os.listdir(root)):
         if name.startswith((STARTUP_PREFIX, LIVE_PREFIX)):
+            if (doubt := close_servers(root, root / name)) is not None:
+                found.append(dict(name=name, removed=False, retained=f'kept whole: {doubt}'))
+                continue
             found.append(remove_disposable(root / name))
+            if found[-1]['removed']:
+                with suppress(FileNotFoundError):
+                    (root / SERVERS / f'{name}.json').unlink()
+    # A record whose disposable is already gone (its own cleanup removed it): its servers are proved and ended the
+    # same way, and the record goes only once they are settled.
+    with suppress(FileNotFoundError):
+        for record in sorted((root / SERVERS).iterdir()):
+            name = record.name.removesuffix('.json')
+            if record.suffix != '.json' or os.path.lexists(root / name):
+                continue
+            if (doubt := close_servers(root, root / name)) is not None:
+                found.append(dict(name=name, removed=False, retained=f'its record kept: {doubt}'))
+                continue
+            record.unlink()
+    with suppress(FileNotFoundError, OSError):
+        (root / SERVERS).rmdir()  # only when empty: a kept disposable's record stays with it
     return found
 
 
@@ -425,88 +552,170 @@ def compare(observed: dict, names) -> dict:
 def rehearse(origin, program: str, candidate: str, baseline: str, *, live: bool = False, root: Path | None = None,
              invoke=None, now=None, code: Code | None = None, rehearsal=None, deliver=None) -> Result:
     """Rehearse CANDIDATE beside BASELINE (both manifest digests). Account-free startup always; live turns only
-    with LIVE, once per candidate digest, never retried by itself. Returns the result; the report is written and
-    delivered on every path."""
+    with LIVE, and only after both account-free grids passed whole, once per ship and candidate digest, never
+    retried by itself. Returns the result; the report is written and delivered on every path."""
     rehearsal = rehearsal or adapter(program)
     run = datetime.now(UTC).strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(2)
     result = Result(run, program, live)
     evidence = Evidence(origin.runtime, program, run)
     result.evidence = str(evidence.folder)
     before = fence(origin)
-    root = disposable_root(root)
+    gates: list[LiveGate] = []  # the run's one live gate, once live turns are admitted to begin
     try:
-        with owned_root(root):
-            result.swept = sweep(root)
-            result.code = asdict(code or bind_code())
-            bundles = {'candidate': bind_bundle(origin, program, candidate, rehearsal),
-                       'baseline': bind_bundle(origin, program, baseline, rehearsal)}
-            if bundles['candidate'].digest == bundles['baseline'].digest:
-                raise Refused('a rehearsal compares two different bundles')
-            for side, bundle in bundles.items():
-                result.versions[side] = dict(identity=bundle.identity())
-            if live:
-                _admit_live(origin, rehearsal, bundles['candidate'], result, now)
-            samples = rehearsal.geometry(origin)
-            evidence.write('geometry.json', [dict(vars(sample)) for sample in samples])
-            settings = getattr(rehearsal, 'SETTINGS', (None,))
-            for side, bundle in bundles.items():
-                result.versions[side]['startup'] = [
-                    _startup(rehearsal, bundle, sample, root, result, setting)
-                    for setting in settings for sample in samples]
-            if live:
-                for side, bundle in bundles.items():
-                    result.versions[side]['live'] = _live(origin, rehearsal, bundle, root, result, invoke)
-            observed = {side: rehearsal.observations(version) for side, version in result.versions.items()}
-            result.observations = compare(observed, (*rehearsal.OBSERVATIONS,
-                                                     *getattr(rehearsal, 'SETTING_OBSERVATIONS', ())))
-            for name, note in getattr(rehearsal, 'SETTING_NOTES', {}).items():
-                if f'setting:{name}' in result.observations:
-                    result.observations[f'setting:{name}']['prerequisite'] = note
-            for setting in settings:
-                if setting is not None and setting.prerequisite and f'setting:{setting.name}' in result.observations:
-                    result.observations[f'setting:{setting.name}']['prerequisite'] = setting.prerequisite
+        root = disposable_root(root)
+        with owned_root(root):  # refused: nothing of the root is swept, removed or read further
+            try:
+                result.swept = sweep(root)
+                _run(origin, program, candidate, baseline, live, root, invoke, now, code, rehearsal, result,
+                     evidence, gates)
+            finally:  # still under the lock: the root is swept only by its owner
+                try:
+                    result.cleanup['after'] = sweep(root)
+                except Exception as error:
+                    result.cleanup['after'] = [dict(error=type(error).__name__)]
     except Refused as error:
-        result.held = str(error)
-    except Exception as error:  # the report names it; the cleanup below and the report still run
-        result.held = f'rehearsal did not finish ({type(error).__name__})'
+        result.held = result.held or str(error)
+    except Exception as error:  # the report names it; the report still runs
+        result.held = result.held or f'rehearsal did not finish ({type(error).__name__})'
     except BaseException:
-        result.held = 'rehearsal interrupted'
+        result.held = result.held or 'rehearsal interrupted'
         raise
     finally:
-        try:
-            result.cleanup['after'] = sweep(root)
-        except Exception as error:
-            result.cleanup['after'] = [dict(error=type(error).__name__)]
         result.cleanup['left'] = _left_total(result)
         after = fence(origin)
         result.fence = dict(unchanged=after == before, **{key: before[key] == after[key] for key in before})
         if not result.fence['unchanged'] and result.held is None:
             result.held = 'the ship file, the claims or the fleet changed during the rehearsal'
-        if live:
+        if gates and gates[0].started:  # the pool is read, and alarmed, only after a real live start
             result.pool['after'] = _pool_reading(origin, rehearsal)
-            if result.pool['after'] not in ('valid', 'renewable', 'not-read'):
+            if result.pool['after'] not in ('valid', 'renewable'):
                 rehearsal.alarm_signed_out(origin, result.pool['after'])
         _report(evidence, result, deliver)
     return result
 
 
-def _admit_live(origin, rehearsal, candidate: Bundle, result: Result, now) -> None:
-    """The live part's gates: the old sweep quiet, the pool signed in, and then the candidate digest's one attempt,
-    spent before any turn: a cut after it loses the attempt, never repeats it."""
-    if (hold := sweep_hold(now)) is not None:
-        raise Refused(f'live turns hold: {hold}')
+def _run(origin, program, candidate, baseline, live, root, invoke, now, code, rehearsal, result, evidence, gates):
+    """The rehearsal itself, inside the owned root: bind, the account-free grids, then the live parts."""
+    result.code = asdict(code or bind_code())
+    bundles = {'candidate': bind_bundle(origin, program, candidate, rehearsal),
+               'baseline': bind_bundle(origin, program, baseline, rehearsal)}
+    if bundles['candidate'].digest == bundles['baseline'].digest:
+        raise Refused('a rehearsal compares two different bundles')
+    for side, bundle in bundles.items():
+        result.versions[side] = dict(identity=bundle.identity())
+    samples = rehearsal.geometry(origin)
+    evidence.write('geometry.json', [dict(vars(sample)) for sample in samples])
+    settings = getattr(rehearsal, 'SETTINGS', (None,))
+    for side, bundle in bundles.items():
+        starts = result.versions[side]['startup'] = []
+        for setting in settings:
+            for sample in samples:
+                starts.append(_startup(rehearsal, bundle, sample, root, result, setting))
+                if starts[-1].get('launched') is False:
+                    raise Refused(f"{bundle.program} {bundle.version}: held before its launch "
+                                  f"({starts[-1]['reason']})")
+    if live:
+        if (why := grids_incomplete(result)) is not None:
+            raise Refused(f'live turns hold: {why}')
+        gate = LiveGate(origin, rehearsal, result, bundles['candidate'], now)
+        gates.append(gate)
+        for side, bundle in bundles.items():
+            if side == 'baseline' and not gate.claimed:
+                result.versions[side]['live'] = dict(held='the candidate\'s live part never started; nothing typed')
+                continue
+            gate.bind(side, bundle)
+            result.versions[side]['live'] = _live(origin, rehearsal, bundle, root, result, invoke, gate)
+    observed = {side: rehearsal.observations(version) for side, version in result.versions.items()}
+    result.observations = compare(observed, (*rehearsal.OBSERVATIONS,
+                                             *getattr(rehearsal, 'SETTING_OBSERVATIONS', ())))
+    for name, note in getattr(rehearsal, 'SETTING_NOTES', {}).items():
+        if f'setting:{name}' in result.observations:
+            result.observations[f'setting:{name}']['prerequisite'] = note
+    for setting in settings:
+        if setting is not None and setting.prerequisite and f'setting:{setting.name}' in result.observations:
+            result.observations[f'setting:{setting.name}']['prerequisite'] = setting.prerequisite
+    for name, needs in getattr(rehearsal, 'PREREQUISITES', {}).items():  # what an unread one lacked
+        if result.observations.get(name, {}).get('label') == 'unknown':
+            result.observations[name]['prerequisite'] = needs
+    for name, why in getattr(rehearsal, 'incomplete', lambda versions: {})(result.versions).items():
+        if name in result.observations:  # read, but not on every sample or not from the bound program
+            result.observations[name].update(label='unknown', incomplete=why)
+
+
+def grids_incomplete(result: Result) -> str | None:
+    """Why the account-free grids do not admit live turns, or None: every start that was launched, on both versions,
+    passed and ran the bound bundle. A setting never launched by design (its prerequisite named) is no gap."""
+    for side, version in result.versions.items():
+        launched = [reading for reading in version.get('startup', []) if 'left' in reading]
+        if not launched:
+            return f'the {side} account-free grid launched nothing'
+        if any(reading.get('verdict') != 'passed' for reading in launched):
+            return f'the {side} account-free grid did not pass whole'
+        if any(reading.get('ran_matches') is not True for reading in launched):
+            return f'the {side} account-free grid did not show the bound bundle running'
+    return None
+
+
+class LiveGate:
+    """What every paid input of a live part passes through. admit(ran): once the adapter has the actual launch, it
+    holds unless what runs is exactly the bound bundle, then takes the current preflight (the old sweep quiet, the
+    pool signed in, read at that moment) and, the first time in a run, the candidate digest's one attempt, claimed
+    once per ship and candidate digest (O_EXCL) before any paid input. take(kind): immediately before each paid input,
+    one plain and one tool turn per version at most, four in all, failures included."""
+
+    def __init__(self, origin, rehearsal, result: Result, candidate: Bundle, now):
+        self.origin, self.rehearsal, self.result, self.candidate, self.now = origin, rehearsal, result, candidate, now
+        self.side = self.bundle = None
+        self.started = self.claimed = False
+        self.taken: dict[str, set] = {}
+        self.spent = 0
+
+    def bind(self, side: str, bundle: Bundle) -> None:
+        self.side, self.bundle, self.admitted = side, bundle, False
+
+    def admit(self, ran) -> None:
+        if self.bundle is None:
+            raise Refused('a live part admits only its bound version')
+        self.started = True  # a program started on the leased path: the pool is read after the run
+        if list(ran or ()) != [self.bundle.digest]:
+            raise Refused('live turns hold: the launched program is not shown to be the bound bundle')
+        if (hold := sweep_hold(self.now)) is not None:
+            raise Refused(f'live turns hold: {hold}')
+        reading = _pool_reading(self.origin, self.rehearsal)
+        self.result.pool.setdefault('before', reading)
+        self.result.pool.setdefault('at_use', {})[self.side] = reading
+        if reading not in ('valid', 'renewable'):
+            raise Refused(f'live turns hold: the pool reads {reading}')
+        if not self.claimed:
+            _claim(self.origin, self.result, self.candidate)
+            self.claimed = True
+        self.admitted = True
+
+    def take(self, kind: str) -> None:
+        if kind not in TURN_KINDS:
+            raise Refused(f'no paid turn of kind {kind!r}')
+        if not (self.claimed and getattr(self, 'admitted', False)):
+            raise Refused('no paid input before the live part is admitted and its attempt claimed')
+        taken = self.taken.setdefault(self.side, set())
+        if kind in taken:
+            raise Refused(f'one {kind} turn per version')
+        if self.spent >= PAID_TURNS:
+            raise Refused(f'the {PAID_TURNS} paid turns are spent')
+        taken.add(kind)
+        self.spent += 1
+        self.result.paid_turns = self.spent  # reserved before the input, so a failed turn still counts
+
+
+def _claim(origin, result: Result, candidate: Bundle) -> None:
+    """The candidate digest's one live attempt on this ship, claimed exclusively: a cut after it loses the attempt,
+    never repeats it."""
     attempts = origin.runtime / EVIDENCE / result.program / 'attempts'
-    if (attempts / f'{candidate.digest}.json').exists():
-        raise Refused('this candidate digest has had its one live attempt; it is never retried by itself')
-    result.pool['before'] = _pool_reading(origin, rehearsal)
-    if result.pool['before'] not in ('valid', 'renewable'):
-        raise Refused(f'live turns hold: the pool reads {result.pool["before"]}')
     for folder in (origin.runtime / EVIDENCE, origin.runtime / EVIDENCE / result.program, attempts):
         folder.mkdir(mode=0o700, exist_ok=True)
     try:
         fd = os.open(attempts / f'{candidate.digest}.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError:
-        raise Refused('this candidate digest has had its one live attempt; it is never retried by itself') from None
+        raise Refused('this candidate digest has had its one live attempt on this ship; it is never retried by itself') from None
     with os.fdopen(fd, 'w') as stream:
         json.dump(dict(run=result.run, at=datetime.now(UTC).isoformat(timespec='seconds')), stream)
 
@@ -531,7 +740,10 @@ def _startup(rehearsal, bundle: Bundle, sample, root: Path, result: Result, sett
     try:
         recheck(bundle)
         reading.update(rehearsal.startup(bundle, sample, place, tracked=tracked, sockets=sockets,
+                                         servers=Servers(place.parent, place),
                                          **({'setting': setting} if setting is not None else {})))
+    except HeldBeforeLaunch as error:
+        reading.update(verdict='held', reason=str(error), launched=False)
     except Refused as error:
         reading.update(verdict='not-reached', reason=str(error))
     except Exception as error:
@@ -550,7 +762,7 @@ def _ran_matches(reading: dict, bundle: Bundle) -> bool | None:
     return None if not found else found == [bundle.digest]
 
 
-def _live(origin, rehearsal, bundle: Bundle, root: Path, result: Result, invoke) -> dict:
+def _live(origin, rehearsal, bundle: Bundle, root: Path, result: Result, invoke, gate: LiveGate) -> dict:
     from . import daily_live
     invoke = invoke or daily_live.invoke
     reading: dict = {}
@@ -559,7 +771,8 @@ def _live(origin, rehearsal, bundle: Bundle, root: Path, result: Result, invoke)
     try:
         recheck(bundle)
         exercise = rehearsal.exercise(origin, bundle, reading, tracked=tracked, sockets=sockets,
-                                      guard=lambda copied: refuse_origin(origin, copied))
+                                      guard=lambda copied: refuse_origin(origin, copied), gate=gate,
+                                      servers=lambda copied: Servers(root, _disposable_of(root, copied)))
         declared = origin.program_pins.get(bundle.program)
         if declared is not None and declared.sha256 == bundle.digest:
             run = invoke(origin, bundle.program, root, exercise=exercise, artifact=declared)  # the release in use
@@ -572,9 +785,19 @@ def _live(origin, rehearsal, bundle: Bundle, root: Path, result: Result, invoke)
         reading.setdefault('held', f'live part did not finish ({type(error).__name__})')
     finally:
         reading['ran_matches'] = _ran_matches(reading, bundle)
-        result.paid_turns += int(reading.get('paid_turns', 0))
+        if reading.get('held') and result.held is None:
+            result.held = f"{gate.side} live part held: {reading['held']}"
         reading['left'] = left(tracked, [path for path in root.iterdir() if path.name.startswith(LIVE_PREFIX)], sockets)
     return reading
+
+
+def _disposable_of(root: Path, copied) -> Path:
+    """The live disposable of ROOT that holds the copied ship."""
+    folder = Path(copied.folder).resolve()
+    for part in [folder, *folder.parents]:
+        if part.parent == root.resolve() and part.name.startswith(LIVE_PREFIX):
+            return part
+    raise Refused('the live ship lies in no disposable of the rehearsal\'s root')
 
 
 def _left_total(result: Result) -> dict:
@@ -619,17 +842,18 @@ def report_text(result: Result) -> str:
                      + (f" tree {result.code['tree'][:12]}" if result.code.get('tree') else ''))
     for side, version in result.versions.items():
         identity = version.get('identity', {})
-        lines.append(f"{side}: {identity.get('version')} manifest {identity.get('manifest_digest')} "
+        lines.append(f"{side}: {identity.get('version')} {_named(identity)} "
                      f"({identity.get('source')}" + (f", archive {identity['archive_sha256']}" if identity.get('archive_sha256')
                                                      else '') + ")")
         starts = version.get('startup', [])
-        launched = [s for s in starts if 'left' in s]
+        launched = [s for s in starts if 'left' in s and s.get('launched') is not False]
+        held = [s for s in starts if s.get('launched') is False]
         never = sorted({s.get('setting') for s in starts if 'left' not in s and s.get('setting')})
         lines.append(f"  startup: {sum(s.get('verdict') == 'passed' for s in launched)} of {len(launched)} launched starts "
-                     "read" + (f"; never launched, unobservable: {', '.join(never)}" if never else ''))
-        checked = [reading.get('ran_matches') for reading in [*starts, version.get('live') or {}] if reading]
-        lines.append('  ran: ' + ('a different bundle' if False in checked else 'the bound bundle' if True in checked
-                                  else 'not read from the process'))
+                     "read" + (f"; held before launch, not counted: {len(held)}" if held else '')
+                     + (f"; never launched, unobservable: {', '.join(never)}" if never else ''))
+        checked = [reading.get('ran_matches') for reading in [*launched, version.get('live') or {}] if reading]
+        lines.append('  ran: ' + _ran_summary(checked))
         cases = version.get('live', {}).get('cases', {})
         for verdict in VERDICTS:
             names = [name for name, case in cases.items() if case.get('verdict') == verdict]
@@ -637,10 +861,11 @@ def report_text(result: Result) -> str:
                 lines.append(f"  {verdict}: {', '.join(names)}")
     for name, observation in result.observations.items():
         lines.append(f"{name}: {observation['label']}"
-                     + (f" (not reached: {observation['prerequisite']})" if observation.get('prerequisite')
+                     + (f" (incomplete: {observation['incomplete']})" if observation.get('incomplete') else
+                        f" (not reached: {observation['prerequisite']})" if observation.get('prerequisite')
                         and observation['label'] == 'unknown' else
                         f" ({observation['prerequisite']})" if observation.get('prerequisite') else ''))
-    lines.append(f'Paid turns: {result.paid_turns} of at most {PAID_TURNS}')
+    lines.append(f'Paid turns: {result.paid_turns} of at most {PAID_TURNS} (each reserved before its input; a failed one counts)')
     left_total = result.cleanup.get('left') or {}
     lines.append('Left after cleanup: ' + ', '.join(f'{key} {value}' for key, value in left_total.items()))
     lines.append('Ship file, claims and fleet: ' + ('unchanged' if result.fence.get('unchanged') else 'CHANGED'))
@@ -648,3 +873,24 @@ def report_text(result: Result) -> str:
         lines.append(f"Pool sign-in: before {result.pool.get('before', 'not read')}, after {result.pool.get('after')}")
     lines.append(f'Evidence: {result.evidence}')
     return '\n'.join(lines) + '\n'
+
+
+def _named(identity: dict) -> str:
+    """What a version is bound by, under its own label: a tree's manifest digest, or a one-file executable's SHA-256
+    with the signed release manifest that named it, where a receipt holds one."""
+    if identity.get('digest_kind') == 'executable-sha256':
+        return (f"executable sha256 {identity.get('executable_sha256')}"
+                + (f", release manifest sha256 {identity['manifest_sha256']}" if identity.get('manifest_sha256') else ''))
+    return f"manifest {identity.get('manifest_digest')}"
+
+
+def _ran_summary(checked: list) -> str:
+    """What the launched processes ran, never more than was read: one start read from the process is not all."""
+    if False in checked:
+        return 'a different bundle'
+    if checked and all(value is True for value in checked):
+        return 'the bound bundle'
+    if True in checked:
+        return (f'the bound bundle in {checked.count(True)} of {len(checked)} launched readings; '
+                f'{len(checked) - checked.count(True)} not read from the process')
+    return 'not read from the process'
