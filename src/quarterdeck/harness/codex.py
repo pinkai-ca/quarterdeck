@@ -1190,6 +1190,20 @@ FRAME_UNMATCHED = "Codex composer frame not matched"
 # that frame's status row shows GPT-6.2-Sol for gpt-6.2-sol. Unframed and unmatched screens keep the name they show.
 SCREEN_MODEL_NAMES = {"GPT-6.2-Sol": "gpt-6.2-sol", "GPT-6.3-Astra": "gpt-6.3-astra"}
 WORKING = re.compile(r"• Working \([^)]*esc to interrupt")  # the elapsed time reads 10s, then 1m 05s
+# 0.177.1's activity row under the program's own task header instead of 'Working' (measured on the shuttle's seats,
+# structure only): '• <header> (<elapsed> • esc to interrupt)', and after it the background-terminal note. It counts
+# as working only as the nearest row above the composer (_activity_above), never anywhere in the transcript.
+ACTIVITY = re.compile(r"^• \S.* \((?:\d+h )?(?:\d+m )?\d+s • esc to interrupt\)")
+
+
+def _activity_above(lines: list[str], start_at: int) -> bool:
+    """The nearest row above the composer's first row, past blank rows and the frame's own rule, is an activity row."""
+    at = start_at - 1
+    if at >= 0 and COMPOSER_RULE.match(lines[at].rstrip(" ")):
+        at -= 1
+    while at >= 0 and not lines[at].strip():
+        at -= 1
+    return at >= 0 and bool(ACTIVITY.match(lines[at].rstrip(" ")))
 # Complete logo captured on 0.166.0, not a Braille character class. Its position
 # varies with pane size; a ready composer may still have this logo above it.
 STARTUP_LOGO = (
@@ -1256,9 +1270,8 @@ def _unframed_fast_draft(text: str, box_start: re.Pattern) -> bool:
     """The measured form with text in the box: ..., box rows, blank, fast status, the blanked footer row last."""
     # Only the capture's own final newline is dropped, so the blanked row stands whether it holds spaces or nothing.
     rows = [line.rstrip() for line in (text[:-1] if text.endswith("\n") else text).split("\n")]
-    # The footer's row: blank at rest, or the queue hint while the program shows its working sign.
     last = rows[-1] if rows else None
-    if last != "" and not (last == QUEUE_HINT and WORKING.search(text)):
+    if last not in ("", QUEUE_HINT):
         return False
     if len(rows) < 5 or not FAST_STATUS_LINE.match(rows[-2]) or rows[-3] != "":
         return False
@@ -1267,6 +1280,10 @@ def _unframed_fast_draft(text: str, box_start: re.Pattern) -> bool:
         if rows[at] != "" and not rows[at].startswith("  "):
             return False  # neither a box row (indented two, its own indentation after) nor blank: no box above the status
         at -= 1
+    # The footer's row: blank at rest, or the queue hint while the program shows it works, by 'Working' or by its
+    # activity row under a task header right above the composer.
+    if last == QUEUE_HINT and at >= 0 and not (WORKING.search(text) or _activity_above(rows, at)):
+        return False
     if at < 0 or box_start.match(rows[at]).group(1).rstrip(" ") in ("", PLACEHOLDER):
         return False  # the placeholder is the empty form, which shows its footer
     return not any(COMPOSER_RULE.match(row) for row in rows[max(0, at - 1):])
@@ -1694,6 +1711,7 @@ class CodexHarness(Harness):
             status = status or FAST_STATUS_LINE.match(lines[status_at])
             shows = {"model": status.group(1), "effort": status.group(2)}
         box = None
+        start_at = None  # the composer's first row, where one was found
         frame = None  # (rule width, model name as shown) of a matched composer frame
         if status_at is not None:
             box_start = ULTRA_BOX_START if shows["effort"] == "ultra" else BOX_START
@@ -1710,7 +1728,7 @@ class CodexHarness(Harness):
                 box = "" if len(body) == 1 and body[0].rstrip(" ") == PLACEHOLDER else "\n".join(body)
                 if lone and not box.strip():  # a lone rule beside what would read empty: a possible partial frame
                     return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows), tiered
-        working = bool(WORKING.search(text))
+        working = bool(WORKING.search(text)) or (start_at is not None and _activity_above(lines, start_at))
         read = dict(box=box, working=working, interruption=self.recognize(text) if box is None else None,
                     shows=shows, echoes=self.echoes(lines) if working else ())
         if frame is not None:

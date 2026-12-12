@@ -114,8 +114,10 @@ def test_the_measured_rest_passes_quiet_with_every_condition_kept(tmp_path, monk
     (EXEC, frames.framed(frames.ONE), '0.177.1', 'hold:tools-pending', 'read', 'terminals:1', 'passed'),
     (EXEC, frames.framed('• generated text'), '0.177.1', 'hold:tools-unknown', 'skipped:unmeasured-form', 'none',
      'rest-row'),
+    # The activity row sits right above the composer: it reads working (codex._activity_above), so the screen is not at
+    # rest; it held as an unmeasured form before. The hold itself is unchanged.
     (EXEC, frames.framed('', transcript='• Generated (3s • esc to interrupt)'), '0.177.1', 'hold:tools-unknown',
-     'skipped:unmeasured-form', 'none', 'activity'),
+     'skipped:not-at-rest', 'not-read', 'activity'),
     (EXEC, frames.framed('', box='synthetic draft'), '0.177.1', 'hold:tools-unknown', 'skipped:not-at-rest',
      'not-read', 'box'),
     (EXEC, frames.framed(''), '0.177.3', 'hold:tools-unknown', 'skipped:version', 'not-read', 'not-read'),
@@ -135,8 +137,10 @@ def test_the_evidence_stays_with_the_screen_that_held(tmp_path, monkeypatch):
     passed, d, reads = run(tmp_path, monkeypatch, 'quiet', EXEC,
                            frames.framed('', transcript='• Generated (3s • esc to interrupt)'), frames.framed(''))
     assert not passed and reads == 1
-    assert d['background'] == dict(result='none', first_failed='activity')
-    assert d['screen_path'] == 'skipped:unmeasured-form' and d['first_failed'] == 'hold:tools-unknown'
+    # Its activity row sits right above the composer, so it reads working: not at rest (it held as an unmeasured form
+    # before). The same screen holds, and the same first failure is named.
+    assert d['background'] == dict(result='not-read', first_failed='activity')
+    assert d['screen_path'] == 'skipped:not-at-rest' and d['first_failed'] == 'hold:tools-unknown'
 
 
 def test_a_composer_not_at_rest_on_quiet_s_own_read_is_named(tmp_path, monkeypatch):
