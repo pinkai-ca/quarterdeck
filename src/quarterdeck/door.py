@@ -341,7 +341,9 @@ class Door:
         default = UNKNOWN if getattr(self.seat, 'withdrawn_pool', None) is not None else self.seat.pool.name
         pool = declared_launch_pool(self.seat, launched, default)
         shown = self.harness.quota_wall(screen.quota, datetime.now(timezone.utc)) if screen and screen.quota else None
-        book = ledgermod.Ledger.reading(self.seat.ship.runtime / "ledger.sqlite")
+        # The service visits every door before it can file more post. Never spend
+        # a busy timeout per seat before falling back to the visible banner.
+        book = ledgermod.Ledger.reading(self.seat.ship.runtime / "ledger.sqlite", timeout=0)
         if book is not None:
             with book:
                 try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import errno
 import json
 import os
@@ -10,9 +11,14 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from . import presentation, servicectl
+from . import operational_notices, presentation, servicectl
 
 BOUND = 3
+# A slice budgets two seconds and a busy SQLite operation can wait five.
+# Allow several such intervals, but warn independently of a stalled pass.
+WRITE_SECONDS = 60
+WRITE_NOTICE = 'ledger-write.json'
+WRITE_ALARM = f'ledger write transaction open for at least {WRITE_SECONDS}s'
 NAME = 'accounting-health.json'
 UNKNOWN = 'accounting health unknown'
 PENDING = 'accounting check pending'
@@ -35,6 +41,51 @@ CAUSES = frozenset(reason for reason, _ in SQL_DIAGNOSTICS.values()) | frozenset
     'database error', 'file I/O error', 'invalid accounting evidence', 'accounting exception',
     'record past the read bound', 'record refused', USAGE_UNPROVED, USAGE_ROLLED_BACK,
 }
+
+
+@dataclass
+class WriteWatch:
+    """Observe one uninterrupted writer. Never query or settle its connection from this thread."""
+    since: float | None = None
+    told: set[str] = field(default_factory=set)
+
+    def check(self, service):
+        from . import alarms, post, ship_locks
+
+        since = service.ledger.db.transaction_since
+        if since != self.since:
+            if self.since is not None:
+                operational_notices.remove(service.runtime, WRITE_NOTICE)
+            self.told.clear()
+            self.since = None
+        if since is None or time.monotonic() - since < WRITE_SECONDS:
+            return
+        if self.since is None:
+            self.since = since
+            with suppress(OSError):
+                service.log('ledger-write-overdue', seconds=WRITE_SECONDS)
+        try:
+            operational_notices.publish(service.runtime, WRITE_NOTICE, WRITE_ALARM)
+        finally:
+            # A failed display must not suppress the report. Use a separate store and
+            # retry busy recipients without waiting behind the service's own admission.
+            store = post.Store(service.runtime)
+            for name in alarms.systems(service, dormant=True):
+                if name not in self.told:
+                    try:
+                        with post.shared_limit(0):
+                            store.new('report', post.SHIP, name, f'{WRITE_ALARM}. Check the service and ledger readers.')
+                    except ship_locks.Busy:
+                        continue
+                    self.told.add(name)
+
+    def run(self, service, stop):
+        while not stop.wait(2.0):
+            try:
+                self.check(service)
+            except Exception as error:
+                with suppress(OSError):
+                    service.log('ledger-write-watch-failed', error=cause(error))
 
 
 def sql_diagnostic(error):

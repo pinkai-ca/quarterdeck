@@ -78,6 +78,12 @@ On the specific `SQLITE_READONLY_ROLLBACK` result, the writer first copies the d
 
 The only persistent framework SQLite file is `runtime/ledger.sqlite`. The accounting planner uses `:memory:`. Native OpenCode and Antigravity databases are snapshotted read-only into memory; unreadable native records are reported without moving or repairing program-owned originals (`one-folder`). An OpenCode database is snapshotted once per change: its snapshot, and the rows read from it, are kept in memory by the identity of the database and its `-wal` (device, inode, size, nanosecond modification and change times of each, and the log's absence), and reused only while that identity holds and was older than the post's two-second filesystem tick when the kept read began. A young, changed or unreadable database is read afresh, a gone path drops its entry, and the kept snapshots are bounded together (256 MiB, 64 databases, least recently used first), each counted with the one set of rows read from it, the latest: the length of their text and blob values. Nothing is kept across a service restart. Antigravity and the ledger's own snapshot are read afresh each time.
 
+### Accounting transaction failures
+
+Each failed accounting slice rolls back its own writes. The request to restart catch-up is a separate transaction. If it also fails, it rolls back and the service logs `accounting-catchup-failed`. The failed job has already lost its certificate. The next job rechecks the records, including statements skipped after a seat changed, and retains previously committed work.
+
+An independent service thread checks the writer's monotonic transaction start every two seconds. After 60 seconds it publishes a status notice and reports to the systems seats. The bound allows several two-second slices and five-second SQLite waits. It measures one continuous transaction, even if a commit fails. Neither the notice nor the report needs a ledger read. The alarm never commits or rolls back work. A delivery checks quota evidence without waiting on a busy ledger and can still see a refusal on the screen.
+
 ### Usage transaction ownership
 
 Each actual usage attempt owns an independent atomic transaction containing cache, pacing attempt and any persisted hold. All service paths converge through `quota.record_read`/`Ledger.record_usage`; preparation checks ownership before credential/provider work. Record-derived usage uses that same owner without a provider request.

@@ -2,9 +2,10 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import os
 import signal
+import sqlite3
 import threading
 import time
 
@@ -327,8 +328,7 @@ def test_completed_native_turn_precedes_commit_when_planning_child_is_paused(tmp
         svc.ledger.close()
 
 
-@pytest.mark.parametrize('when', ['start', 'completion'])
-def test_identity_retry_keeps_stable_seats_and_never_reopens_history(tmp_path, monkeypatch, when):
+def two_seats(tmp_path, monkeypatch):
     svc, changed, record, _ = world(tmp_path, monkeypatch, 10)
     home = svc.runtime / 'seats' / 'synthetic-other' / 'home'
     writer = ClaudeShape(home, tmp_path / 'workspace', 'other-session', 'synthetic-model')
@@ -343,6 +343,65 @@ def test_identity_retry_keeps_stable_seats_and_never_reopens_history(tmp_path, m
     sources = {changed.name: record, other.name: writer.path}
     monkeypatch.setattr(record_owner, 'records', lambda s: [
         record_owner.Owned(sources[s.name], 'fake', s.harness)])
+    return svc, changed, record, other, writer
+
+
+def test_busy_slice_and_busy_catchup_release_readers_and_retry_both_seats(tmp_path, monkeypatch):
+    svc, changed, record, other, writer = two_seats(tmp_path, monkeypatch)
+    book = svc.ledger
+    notices, trace = [], []
+    svc.log = lambda event, **fields: notices.append((event, fields))
+
+    class ChangedFirst(Driver):
+        def start(self, service):
+            super().start(service)
+            if self.job == 1:
+                # The first seat's statements are skipped. The second seat's reach COMMIT.
+                with record_owner.registry(changed.trusted).open('a') as stream:
+                    stream.write('\n')
+
+    driver = ChangedFirst()
+    try:
+        with book.db:
+            book.finish_catchup(svc.accounting_epoch)
+        assert not book.catching_up()  # the error path will need to write its marker
+        book.db.execute('PRAGMA busy_timeout=0')
+        book.db.set_trace_callback(trace.append)
+        with closing(sqlite3.connect(book.path, timeout=0)) as reader:
+            reader.execute('BEGIN')
+            assert reader.execute('SELECT count(*) FROM turns').fetchone() == (0,)
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                driver.step(svc)
+                if not driver.active:
+                    break
+            assert not driver.active
+            end, = [data for event, data in notices if event == 'accounting-job-end']
+            assert end['error'] == 'database busy'
+            assert end['counts']['discarded_statements'] and end['counts']['applied_statements']
+            assert ('accounting-catchup-failed', dict(job=1, error='database busy')) in notices
+            assert [s for s in trace if s in ('ROLLBACK', 'COMMIT')] == ['COMMIT', 'ROLLBACK'] * 2
+            assert not book.db.in_transaction
+            # A third connection must get in before even the first reader lets go.
+            with closing(sqlite3.connect(book.path, timeout=0)) as probe:
+                assert probe.execute('SELECT count(*) FROM turns').fetchone() == (0,)
+                probe.execute('BEGIN IMMEDIATE')
+                probe.rollback()
+        book.db.set_trace_callback(None)
+        finish(driver, svc)
+        assert driver.job == 2
+        assert book.ingested(record) == book.ingested(writer.path) == 10
+        assert book.db.execute('SELECT count(*) FROM turns').fetchone() == (20,)
+        assert book.db.execute('SELECT count(*) FROM tool_calls').fetchone() == (10,)
+        assert not book.catching_up()
+    finally:
+        driver.close()
+        book.close()
+
+
+@pytest.mark.parametrize('when', ['start', 'completion'])
+def test_identity_retry_keeps_stable_seats_and_never_reopens_history(tmp_path, monkeypatch, when):
+    svc, changed, record, other, writer = two_seats(tmp_path, monkeypatch)
     forced = []
     begin = svc.ledger.begin_catchup
     def begin_catchup(epoch, *, force=False):

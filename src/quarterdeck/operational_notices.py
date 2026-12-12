@@ -67,7 +67,7 @@ def _valid_text(text) -> bool:
             and len(text.encode('utf-8')) <= MAX_TEXT_BYTES and _TMUX_FORMAT.search(text) is None)
 
 
-def _reading(folder: int, name: str) -> str | None:
+def _reading(folder: int, name: str, *, owner=None) -> str | None:
     try:
         fd = os.open(name, _FILE_FLAGS, dir_fd=folder)
         try:
@@ -84,6 +84,8 @@ def _reading(folder: int, name: str) -> str | None:
         if not isinstance(data, dict) or set(data) != FIELDS or type(data['format']) is not int or data['format'] != 1:
             return None
         text, pid, start = data['text'], data['pid'], data['process_start']
+        if owner is not None and pid != owner:
+            return None
         if not _valid_text(text):
             return None
         if type(pid) is not int or not 0 < pid <= 2**31 - 1 or not isinstance(start, str) or not START.fullmatch(start):
@@ -98,6 +100,22 @@ def _reading(folder: int, name: str) -> str | None:
             return None
         return text if writer_start(pid) == start else None
     except (OSError, ValueError, RecursionError):
+        return None
+
+
+def service_notice(runtime: Path, name: str) -> str | None:
+    """Read one notice from the service that wrote this ship's heartbeat."""
+    from . import servicectl
+    if not NAME.fullmatch(name):
+        return None
+    try:
+        fd = open_directory(runtime)
+        try:
+            beat = servicectl.read_heartbeat(runtime)
+            return _reading(fd, name, owner=beat[0]) if beat else None
+        finally:
+            os.close(fd)
+    except OSError:
         return None
 
 

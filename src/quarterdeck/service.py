@@ -226,6 +226,9 @@ class Service:
                     pass  # the main step reports storage failures through its usual path
         beat = threading.Thread(target=keep_heartbeat, name='service-heartbeat', daemon=True)
         beat.start()
+        writer_watch = threading.Thread(target=accounting_health.WriteWatch().run, args=(self, beat_stop),
+                                        name='service-ledger-watch', daemon=True)
+        writer_watch.start()
         self.seed_credential_watch()  # before the watch starts: a renewal during the long first pass is seen at once
         watch = threading.Thread(target=self.watch_credentials, args=(beat_stop,), name='service-credentials', daemon=True)
         watch.start()
@@ -277,6 +280,7 @@ class Service:
                 arrivals.close()
                 beat_stop.set()
                 beat.join(timeout=0.2)
+                writer_watch.join(timeout=0.2)
                 watch.join(timeout=0.2)
                 bound.close()
                 driver = getattr(self, 'account_driver', None)

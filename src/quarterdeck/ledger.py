@@ -21,7 +21,9 @@ from contextlib import contextmanager
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, time, timedelta
+from functools import wraps
 from pathlib import Path
+from time import monotonic
 
 from .harness.base import Turn, Usage
 from .post import Store
@@ -263,17 +265,42 @@ class UsageCommitRolledBack(RuntimeError):
     """The receipt proves the standalone usage transaction rolled back."""
 
 
+def _observe_transaction(operation):
+    """Only the writer thread consults SQLite. A failed COMMIT can leave the same transaction open."""
+    @wraps(operation)
+    def observed(self, *args, **kwargs):
+        try:
+            return operation(self, *args, **kwargs)
+        finally:
+            if not self.in_transaction:
+                self.transaction_since = None
+            elif self.transaction_since is None:
+                self.transaction_since = monotonic()
+    return observed
+
+
+class _Writer(sqlite3.Connection):
+    """The ledger writes through the connection, including implicit BEGIN and context exits."""
+    transaction_since = None
+    execute = _observe_transaction(sqlite3.Connection.execute)
+    executemany = _observe_transaction(sqlite3.Connection.executemany)
+    executescript = _observe_transaction(sqlite3.Connection.executescript)
+    commit = _observe_transaction(sqlite3.Connection.commit)
+    rollback = _observe_transaction(sqlite3.Connection.rollback)
+    __exit__ = _observe_transaction(sqlite3.Connection.__exit__)
+
+
 class Ledger:
     """The book. The service opens it to write; a reading opens it read-only with ``Ledger.reading``."""
 
-    def __init__(self, path: Path, readonly: bool = False, *, usage_outcome=None):
+    def __init__(self, path: Path, readonly: bool = False, *, usage_outcome=None, read_timeout=5.0):
         self.path = path
         self._record_active = False
         self._usage_staging = False
         self._usage_commit_pending: str | None = None
         self._usage_outcome = usage_outcome
         if readonly:
-            self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=read_timeout)
             self.attributions = Attribution(self.db, create=False)
             self.costs = CostEvidence(self.db, create=False)
             self.provenance = Provenance(self.db, create=False)
@@ -292,7 +319,7 @@ class Ledger:
                 raise
 
     def _initialize(self, path):
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, factory=_Writer)
         self.db.execute("PRAGMA synchronous=OFF")
         if self.db.execute("PRAGMA synchronous").fetchone() != (0,):
             self.db.close()
@@ -320,9 +347,9 @@ class Ledger:
         self.db.commit()
 
     @classmethod
-    def reading(cls, path: Path) -> "Ledger | None":
+    def reading(cls, path: Path, *, timeout=5.0) -> "Ledger | None":
         """The book opened read-only, for a status, a watch or a ledger table; None while the service has not written one."""
-        return cls(path, readonly=True) if path.exists() else None
+        return cls(path, readonly=True, read_timeout=timeout) if path.exists() else None
 
     def close(self) -> None:
         self.db.close()
@@ -432,8 +459,10 @@ class Ledger:
         value = json.dumps(epoch)
         row = self.db.execute('SELECT epoch FROM accounting_progress WHERE singleton=1').fetchone()
         if row != (value,) or force and not self.catching_up():
-            self.db.execute('INSERT OR REPLACE INTO accounting_progress VALUES (1,?,1)', (value,))
-            self.db.commit()
+            # The failed slice has already rolled back. Its recovery marker is a separate
+            # transaction, subject to the same busy reader even at COMMIT.
+            with self.db:
+                self.db.execute('INSERT OR REPLACE INTO accounting_progress VALUES (1,?,1)', (value,))
 
     def finish_catchup(self, epoch) -> None:
         if epoch is not None and self.catching_up():

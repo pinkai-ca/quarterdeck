@@ -744,8 +744,13 @@ class Driver:
             if prepared:
                 try:
                     service.ledger.begin_catchup(service.accounting_epoch, force=True)
-                except Exception:
-                    pass  # retain the original failure and the last committed progress
+                except Exception as marker_error:
+                    # The gate already rejected this job. Keep its original failure and
+                    # distinguish a failed recovery write from the failed slice.
+                    try:
+                        service.log('accounting-catchup-failed', job=self.job, error=accounting_health.cause(marker_error))
+                    except OSError:
+                        pass  # the original failure still reaches accounting health
             failed = True
             accounting_health.report_record_failure(service, error, post.now())
         finally:

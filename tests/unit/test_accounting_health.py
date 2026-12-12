@@ -1,6 +1,8 @@
 """Ordinary state/display scaffolding; independent service/DB fault gates live separately."""
 
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +15,67 @@ from quarterdeck.ledger import Ledger
 
 
 AT = datetime(2025, 2, 3, 10, 0, tzinfo=timezone.utc)
+
+
+def test_overdue_write_alert_needs_no_ledger_reader_and_never_settles_the_writer(tmp_path, monkeypatch):
+    from quarterdeck import ledger, post, presentation
+    from quarterdeck.door import Door
+    from quarterdeck.ship import Pool, SeatSpec, Session, Ship
+
+    systems = SeatSpec('engineer', 'crew', 'systems', 'fake', ('pool',))
+    ship = Ship(tmp_path, 'synthetic', 'operator', tmp_path, {'pool': Pool('pool', 'synthetic')},
+                {'crew': Session('crew', 'crew')}, {systems.name: systems})
+    svc = service.Service(ship, SimpleNamespace())
+    svc._up = lambda name: True
+    svc.beat()
+    book, alarm = svc.ledger, accounting_health.WriteWatch()
+    clock = SimpleNamespace(now=10.)
+    monkeypatch.setattr(ledger, 'monotonic', lambda: clock.now)
+    monkeypatch.setattr(accounting_health, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    try:
+        book.db.execute('PRAGMA busy_timeout=0')
+        with closing(sqlite3.connect(book.path, timeout=0)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT count(*) FROM turns').fetchone()
+            book.db.execute('UPDATE accounting_progress SET pending=0')
+            clock.now += accounting_health.WRITE_SECONDS - 1
+            alarm.check(svc)
+            assert not post.Store(svc.runtime).all()
+            book.db.rollback()
+            book.db.execute('UPDATE accounting_progress SET pending=1')
+            clock.now += 2
+            alarm.check(svc)
+            assert not post.Store(svc.runtime).all()  # a new transaction gets its own clock
+            with pytest.raises(sqlite3.OperationalError, match='locked'):
+                book.db.commit()
+            clock.now += accounting_health.WRITE_SECONDS - 2
+            alarm.check(svc)
+            alarm.check(svc)
+            message, = post.Store(svc.runtime).all()
+            assert (message.sender, message.kind, message.to) == (post.SHIP, 'report', systems.name)
+            assert accounting_health.WRITE_ALARM in message.body
+            assert accounting_health.WRITE_ALARM in presentation.published_line(ship.folder)
+            assert book.db.in_transaction
+            with closing(sqlite3.connect(book.path, timeout=0)) as probe:
+                with pytest.raises(sqlite3.OperationalError, match='locked'):
+                    probe.execute('SELECT count(*) FROM turns')
+            seat = svc.seat(systems.name)
+            opened = []
+            connect = sqlite3.connect
+            def measured(*args, **kwargs):
+                db = connect(*args, **kwargs)
+                opened.append(db.execute('PRAGMA busy_timeout').fetchone())
+                return db
+            with monkeypatch.context() as patch:
+                patch.setattr(sqlite3, 'connect', measured)
+                assert Door(seat).wall(None) is None
+            assert opened == [(0,)]
+            assert book.db.in_transaction
+            book.db.rollback()
+            alarm.check(svc)
+            assert accounting_health.WRITE_ALARM not in accounting_health.operational_notices.readings(svc.runtime)
+    finally:
+        book.close()
 
 
 def test_new_process_has_no_accounting_observation():

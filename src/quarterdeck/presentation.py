@@ -121,6 +121,11 @@ def published_reading(folder, *, status_refresh=None, notes=(), fleet=None):
     folder = Path(folder).expanduser().resolve()
     from . import accounting_health, stop_barrier
     runtime = folder / 'runtime'
+    if operational_notices.service_notice(runtime, accounting_health.WRITE_NOTICE) == accounting_health.WRITE_ALARM:
+        # Both a fresh collection and an old publication can fail during a blocked commit.
+        alarm = headlines.note(accounting_health.WRITE_ALARM, 'ledger write overdue')
+        line = service_lead(runtime) + ' · other status unverified'
+        return collected_line(line, None, notes=(alarm, *notes), fleet=fleet), None
     if stop_barrier.status(runtime):
         return None, None
     line = cached_line(folder, fleet=fleet, notes=notes)
