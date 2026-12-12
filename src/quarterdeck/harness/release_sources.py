@@ -10,9 +10,13 @@ def adapters():
 
 
 def rollout(program):
-    from . import opencode_rollout
-
-    return opencode_rollout if program == opencode_rollout.PROGRAM else None
+    if program == 'codex':
+        from . import codex_rollout
+        return codex_rollout
+    if program == 'opencode':
+        from . import opencode_rollout
+        return opencode_rollout
+    return None
 
 
 def qualification_suite(program):

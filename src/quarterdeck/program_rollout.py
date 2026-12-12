@@ -51,6 +51,10 @@ def adapter(program):
     return result
 
 
+def _manual_only(program):
+    return getattr(release_sources.rollout(program), 'MANUAL_ONLY', False)
+
+
 @contextmanager
 def _folder(runtime, program, *children, create=False):
     with ExitStack() as opened:
@@ -204,6 +208,13 @@ def _wave_pin(ship, program, seat, state, *, fresh_route=None):
         if why := _promoted_route_hold(ship, state, spec, pool):
             raise FreshRouteHeld(why)
         return declared
+    if _manual_only(program):
+        reference = state['selected'].get(seat)
+        if seat not in state['selected']:
+            return ship.program_pins.get(program)
+        if reference != state['pair']['artifacts']['candidate']:
+            raise Held('the saved manual release selection is unreadable')
+        return _declared(ship, program, reference)
     _require_pair_declaration(ship, state)
     if fresh_route is not None:
         spec, pool = fresh_route
@@ -599,7 +610,8 @@ def _check_declaration(seat, pair):
             or stable != seat.ship.program_pins.get(program)
             or candidate != seat.ship.program_candidates.get(program)
             or (pair['artifacts'] != {'stable': _binding(stable), 'candidate': _binding(candidate)}
-                and pair['artifacts'] != {'stable': _binding(candidate), 'candidate': _binding(stable)})
+                and (_manual_only(program)
+                     or pair['artifacts'] != {'stable': _binding(candidate), 'candidate': _binding(stable)}))
             or found.seats.get(seat.name) != seat.ship.seats.get(seat.name)
             or found.pools.get(seat.pool.name) != seat.pool):
         raise Held('the release or seat declaration changed')
@@ -652,7 +664,11 @@ def _observe(service, seat, pair, origin, destination, version, canary_passed, c
     native_selection = source.launch_selection(launched)
     if native_selection is None:
         raise Held('native launch settings are unproved')
+    if _manual_only(origin.name) and native_selection != {'model': seat.spec.model, 'effort': seat.spec.effort}:
+        raise Held('the running model or effort differs from the seat declaration')
     history = source.history(target)
+    if _manual_only(origin.name) and not source.opened_record(launched, target):
+        raise Held('the source process has no proved writer for the owned rollout')
     if seat.launched() != launched or seat.lookup_record() != target.record:
         raise Held('the launch or record changed while it was read')
     return dict(origin=_identity(launched), target={'id': target.id, 'record': str(target.record)},
@@ -665,7 +681,7 @@ def remember_retired(seat, launch):
     from .seat import process_alive
 
     artifact = getattr(launch, 'release_artifact', None)
-    if (artifact is None or not launch.start or launch.harness != seat.spec.harness
+    if (artifact is None or _manual_only(launch.harness) or not launch.start or launch.harness != seat.spec.harness
             or seat.spec.role == 'hand' or seat.spec.temporary
             or getattr(launch, 'route_unproved', True) or launch.pool != seat.pool.name):
         return
@@ -796,7 +812,7 @@ def _canary_anchor(seat, state, observed):
 def _new_state(service, program, proof, pair, seat):
     return dict(format=1, program=program, proof=proof, pair=pair, selected={}, default=None,
                 canary={'seat': seat.name, 'legs': [], 'orders': []}, preparing=None, pending=None,
-                frozen=None, last=None, participants=_snapshot(service, program))
+                frozen=None, last=None, participants={} if _manual_only(program) else _snapshot(service, program))
 
 
 def _eligible(ship, program):
@@ -1084,6 +1100,8 @@ def _wave_blockers(ship, state, members, store, attempts, *, routes=None):
 
 
 def _close_if_complete(service, state, command):
+    if _manual_only(state['program']):
+        return
     members = _wave_members(service.ship, state['program'], service.seat)
     _observe_participants(service, state, members)
     routes = {}
@@ -1110,7 +1128,7 @@ def fresh_candidate_order(seat, store, attempts):
             or attempts is None):
         return None
     program = seat.spec.harness
-    if program not in _programs(seat.ship, (program,)):
+    if _manual_only(program) or program not in _programs(seat.ship, (program,)):
         return None
     state = _state(seat.ship, program)
     if state is None:
@@ -1259,6 +1277,8 @@ def _continued(seat, intent, pin, version):
             or source.history(target) != intent['history']
             or seat.launched() != launched):
         raise Held('the new launch did not prove the original conversation and settings')
+    if _manual_only(pin.name) and _launch(seat, pin, version) != launched:
+        raise Held('the resumed process changed while continuity was checked')
     return launched
 
 
@@ -1274,7 +1294,10 @@ def _finish(service, seat, state, pin, version):
         _save(seat.ship, pin.name, state)
         service.log('release-catch-up', seat=seat.name, command=intent['command'], proof=state['proof'])
         return f'{seat.name} caught up its conversation on the promoted release'
-    state['selected'][seat.name] = _binding(pin)
+    if _manual_only(pin.name) and intent['side'] == 'stable':
+        state['selected'].pop(seat.name, None)
+    else:
+        state['selected'][seat.name] = _binding(pin)
     if intent['canary']:
         if previous_order := intent.get('previous_order'):
             state['canary']['orders'].append(previous_order)
@@ -1307,12 +1330,28 @@ def _settle_preparation(seat, program, state):
         _save(seat.ship, program, state)
 
 
+def _manual_state(service, seat, state, side, proof, pair):
+    selected = state['selected'] if state is not None else {}
+    if selected.keys() - {seat.name}:
+        raise Held('return the seat on candidate to stable before moving another seat')
+    if state is not None and not state.get('closed') and state['proof'] == proof and state['pair'] == pair:
+        return state
+    if selected:
+        raise Held('use the exact saved manual release pair')
+    if side != 'candidate':
+        raise Held('start with the named seat on the candidate')
+    return _new_state(service, seat.spec.harness, proof, pair, seat)
+
+
 def move(service, seat, *, side, proof, canary, after, command, catch_up=False):
     """Apply one eligible transition. Every later request observes its durable outcome."""
     if (side not in ('stable', 'candidate') or type(canary) is not bool or not isinstance(command, str)
             or (catch_up and (side != 'candidate' or canary or after is not None))):
         raise Held('release move request is incomplete')
     program = seat.spec.harness
+    manual = _manual_only(program)
+    if manual and (canary or after is not None or catch_up or seat.session.human or _fresh_only(seat)):
+        raise Held(f'{program} supports a manual release move of one crew conversation')
     if _fresh_only(seat):
         raise Held('this seat takes the candidate at a fresh start')
     if program not in seat.ship.program_candidates and not catch_up:
@@ -1350,12 +1389,14 @@ def move(service, seat, *, side, proof, canary, after, command, catch_up=False):
                 raise Held('the release wave has closed')
         if catch_up and pair != state['pair']:
             raise Held('the completed release pair evidence changed')
-        if not catch_up and (state is None or state.get('closed') or state['proof'] != proof or state['pair'] != pair):
+        if manual:
+            state = _manual_state(service, seat, state, side, proof, pair)
+        elif not catch_up and (state is None or state.get('closed') or state['proof'] != proof or state['pair'] != pair):
             if not canary or side != 'candidate' or seat.session.human:
                 raise Held('start with the crew canary on the candidate')
             state = (_new_state(service, program, proof, pair, seat) if state is None
                      else _next_wave(service, seat, state, proof, pair, command))
-        passed, confirming = (True, False) if catch_up else _ready(state, seat, side, canary)
+        passed, confirming = (True, False) if manual or catch_up else _ready(state, seat, side, canary)
         origin_side = 'candidate' if side == 'stable' or confirming else 'stable'
         origin = candidate if origin_side == 'candidate' else stable
         destination = candidate if side == 'candidate' else stable
@@ -1481,6 +1522,8 @@ def supersede(service, *, program, proof, reason, command):
     if (not isinstance(program, str) or program not in _programs(service.ship)
             or not isinstance(proof, str) or not LABEL.fullmatch(proof) or not _review_words(reason)):
         raise Held('a release wave, its proof and a one-line review reason are required')
+    if _manual_only(program):
+        raise Held(f'{program} uses a manual release pair')
     with _claim(service.ship, program):
         state = _state(service.ship, program)
         if state is None or state['proof'] != proof:
@@ -1512,6 +1555,8 @@ def _review_seat(service, program, proof, reason):
 
 def depart(service, *, name, program, proof, reason, command):
     _review_seat(service, program, proof, reason)
+    if _manual_only(program):
+        raise Held(f'{program} uses a manual release pair')
     if not isinstance(name, str) or not shipmod.valid_name(name):
         raise Held('the participant name is invalid')
     with _claim(service.ship, program):
@@ -1537,6 +1582,8 @@ def depart(service, *, name, program, proof, reason, command):
 def restart_canary(service, seat, *, proof, reason, command):
     program = seat.spec.harness
     _review_seat(service, program, proof, reason)
+    if _manual_only(program):
+        raise Held(f'{program} uses a manual release pair')
     with _claim(seat.ship, program), seat._lifecycle(automatic=True), _acting(seat):
         state = _state(seat.ship, program)
         if state is None or state['proof'] != proof or state['canary']['seat'] != seat.name:
@@ -1637,6 +1684,7 @@ def _settlement_proof(seat, intent, pin, version):
     source = adapter(pin.name)
     if (seat.lookup_record() != target.record or record_owner.pinned_reader(seat, target.record) != pin.name
             or source.launch_selection(launch) != intent['native_selection']
+            or _manual_only(pin.name) and not source.opened_record(launch, target)
             or seat.launched() != launch):
         raise Held('the original launch no longer proves the saved conversation and settings')
     _require_settlement_history(seat, intent)
@@ -1968,13 +2016,13 @@ def recover(service):
                     ready = state.get('ready_to_close')
                     if state.get('frozen') is None:
                         _close_if_complete(service, state, 'observed-participant-departure')
-                    else:
+                    elif not _manual_only(program):
                         _observe_participants(service, state)
                     if state.get('closed') or state.get('ready_to_close') != ready or participants != state['participants']:
                         _save(service.ship, program, state)
                     continue
                 service_wait.defer(service)
-                if not state.get('closed'):
+                if not state.get('closed') and not _manual_only(program):
                     _observe_participants(service, state)
                 if participants != state['participants']:
                     _save(service.ship, program, state)
@@ -2082,8 +2130,12 @@ def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=(),
         except MissingDeclaration:
             words = _missing_words(program)
             rows.append(words)
-            names = (_eligible(ship, program) if seat_programs is None else
-                     {name for name, selected in seat_programs.items() if selected == program})
+            if _manual_only(program):
+                names = {name for name, artifact in state['selected'].items()
+                         if artifact == state['pair']['artifacts']['candidate']}
+            else:
+                names = (_eligible(ship, program) if seat_programs is None else
+                         {name for name, selected in seat_programs.items() if selected == program})
             if intent is not None:
                 names.add(intent['seat'])
             for name in sorted(names):
@@ -2092,7 +2144,8 @@ def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=(),
                 else:
                     seat_holds[name] = words
         blockers = None
-        if not state.get('closed') and details is not None and store is not None and attempts is not None:
+        if (not _manual_only(program) and not state.get('closed') and details is not None
+                and store is not None and attempts is not None):
             members = _wave_members(ship, program, {seat.name: seat for seat in seats}.__getitem__)
             if seat_programs is not None:
                 members = {name: member for name, member in members.items()
@@ -2117,8 +2170,14 @@ def status(ship, *, seat_holds=None, details=None, seat_programs=None, seats=(),
                 seat_holds.setdefault(name, words)
             else:
                 rows.append(f'{name}: {words}')
-        elif state and state.get('frozen'):
-            rows.append(f'{program} release wave held ({state["frozen"]})')
+        elif state.get('frozen'):
+            scope = 'move' if _manual_only(program) else 'wave'
+            rows.append(f'{program} release {scope} held ({state["frozen"]})')
+        elif _manual_only(program):
+            if details is not None:
+                candidate = state['pair']['artifacts']['candidate']
+                details.extend(f'{name}: {program} candidate selected by release move ({state["proof"]})'
+                               for name, reference in sorted(state['selected'].items()) if reference == candidate)
         elif state.get('ready_to_close') and not blockers:
             rows.append(_promotion_words(program))
         elif len(state['canary']['legs']) == len(_LEGS) > len(state['canary']['orders']):

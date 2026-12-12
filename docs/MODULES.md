@@ -302,6 +302,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `codex_release.py` | the Codex package bundle's bootstrap, the daily batch that discovers, verifies, unpacks, publishes and qualifies a signed release, and the one-use reviewed authorization that does the same for one exact tag |
 | `codex_signature.py` | the Codex release signature: the pinned verifier and trust root, and the exact signing identity read from the bundle |
 | `codex_cases.py` | the fixed Codex qualification cases on one bounded ordinary order, and the contract that binds them |
+| `codex_rollout.py` | the manual Codex release pair, native move and return evidence, and owned rollout continuity |
 | `opencode_cases.py` | fixed ordinary OpenCode qualification cases and the input limits bound to their contract |
 | `opencode_program.py` | OpenCode 1 launch and version probes using a verified executable or bundle |
 | `opencode_release.py` | OpenCode publisher verification, candidate staging and local-route qualification |

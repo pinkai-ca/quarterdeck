@@ -166,6 +166,55 @@ discovery only.
 
 ### Move and return on a verified release pair
 
+Codex supports a manual move of one crew seat on an OpenAI subscription
+with a named model and effort. Keep the installed 0.166.0 bundle in
+`[programs.codex]` and declare the verified 0.177.1 bundle separately in
+`[programs.codex.candidate]`. Once the pair proof is retained, use
+`qd release-move SEAT candidate PROOF` and
+`qd release-move SEAT stable PROOF` from the operator shell. The candidate
+selection survives relaunches of that seat until it returns. Other seats
+use stable. The return frees the candidate for another explicitly named
+seat.
+
+The Codex pair uses the completed fixed `codex-release` qualification for
+the exact publisher-verified candidate. Its installed baseline release
+entry names the stable bundle digest as both `manifest_digest` and
+`bundle_digest`, with campaign `installed-baseline`, matching platform,
+publisher, subscription route and current fixed contract. The native
+witness qualifies the baseline and proves both directions independently of
+the candidate's ordinary qualification.
+
+Use a single disposable conversation on the same provider route and
+named model and effort as the intended seat. Start it on stable and
+finish an ordinary turn. At each leg, observe the quiescent source and
+the resumed destination before new input. Check the actual executable
+and process against the launch and verify the process has the named
+rollout open for writing. Preserve the session ID, rollout path, device,
+inode and SHA-256 of its complete bytes across the leg. After each
+resume, complete one distinct bounded order with one recorded delivery,
+one acceptance, a closing report and matching attribution. Re-read
+the previous byte prefix and verify the turn extended the same rollout.
+The candidate turn's final observation is the source for the return.
+
+The Codex proof uses the shared `pairs/PROOF.json` and
+`witnesses/ID/` layout under `runtime/program-releases/codex/`. Each leg
+contains `evidence.before` and `evidence.after`. Each observation has
+`launch` (pane, PID as `pid`, process start as `start`, timestamp as
+`at`, version, artifact binding, resume ID or null), `target` (session
+`id` and absolute `record` path), `history` (SHA-256 `digest`, one-element
+byte count `span`, device and inode as `file`) and `selection` (model
+and effort). The independently observed `process` includes `pid`, `start`,
+the executable's `artifact` binding and the writable descriptor's device
+and inode as `writer`. Each side's `continued-turn` case contains `before`,
+`after`, the re-read `prefix` history, and the same order ID as `order`,
+`delivered`, `closed` and `attributed`, with `acceptances` equal to one.
+Use the current Codex `witness_contract()` in the shared receipt scope.
+The move itself repeats the quiet and strict-resume checks and compares
+the actual owned rollout and selectors at each transition. It holds if
+the current seat cannot prove them.
+
+#### OpenCode release waves
+
 Declare the candidate as a separate artifact with its own path and digest.
 
 ```toml
