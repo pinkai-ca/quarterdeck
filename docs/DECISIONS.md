@@ -633,6 +633,7 @@ that counts each.
 Changed: ordinary framework and test-tool writes request no file or folder sync, and the ledger uses `synchronous=OFF`; the initial delivery attempt retains barriers for `one-door`, refusal quarantine and compaction transition records retain them for `context-is-cache`, and SQLite keeps its own hot-journal recovery syncs before OFF applies.
 Risk accepted: power or operating-system failure can lose recent writes and can corrupt the SQLite ledger, requiring automatic reconstruction from the programs’ records; the original database stays as named evidence until its alarm is acknowledged.
 Why rename stays: a writer closes its complete temporary before replacing the destination, so a reader and a process restart see a whole old or new file.
+Exception, the release journal (`release_chain`): each record, completion and report marker is synced, then renamed or linked, then its folder synced, and a new folder's parent is synced too. A claim is written this way before its spend begins, because a power cut that lost the claim after a paid rehearsal or a counted attempt began would let a restart spend again on the same release. A completion, a stage transition and a report marker survive for the same reason: losing one would make an outcome look unrecorded, which holds the release for review, or make a delivered report look unsent, which sends it twice. These writes are few, one per stage of a release, so their cost is negligible.
 
 ## A seat paid by a key works as a seat on a subscription does
 

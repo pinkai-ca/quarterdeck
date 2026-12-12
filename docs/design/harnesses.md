@@ -570,6 +570,69 @@ A passed receipt proves the exact candidate for an explicitly chosen
 throwaway launch. Moving seats onto it, or changing the declared pin, is a
 separate step.
 
+### The release chain: rehearsal before the counted test
+
+`release_chain.advance` is the one gate between a verified candidate and its
+counted test. Each program has one journal, `runtime/release-chain/<program>/`,
+with one record per candidate digest. The record is written under the program's
+lock and made durable before any spend: content, directory entry and rename. The
+lock is taken without waiting and held only to read, reconcile and claim, never
+across a rehearsal, a test or a report, so a second entry (the daily batch beside
+a manual one) finds the stage owned and returns.
+
+A digest has at most one rehearsal and one counted attempt started by the chain,
+each claimed in the journal before it runs. The evidence identity is bound when
+the rehearsal is claimed: the route's name, its counted mode, its exact case
+list and required set, both artifacts by version and digest, the code's commit
+and tree, and the contract. A rehearsed record whose identity has changed holds
+for review and keeps its evidence. A counted or evidence-only result answers
+only its own identity: any other gets no answer and no spend, and the result is
+kept as written. A changed baseline, code tip or day, or a restart, never starts
+either spend again by itself.
+
+A rehearsal's report is complete when every case of the route's fixed list has
+a verdict and the teardown, fence and delivery are on record. It is eligible
+only when it is complete, both artifacts were verified as the ones named, the
+code and contract match, nothing was left, the fence held, the report was
+delivered and no required case failed or went unreached. A `differs` label is
+evidence and holds nothing. Only a compact, fixed form of the report is kept:
+verdicts, labels, counts and booleans, never its text. On an evidence-only route,
+or with an evidence-only result, the chain ends at `evidence-only` and never
+admits.
+
+A stage's owner records its outcome in a completion file of its own and applies
+it if the lock comes within two seconds; otherwise the next entry applies it under
+the lock. Only a legal transition of the running stage is applied. An owner seen
+ended is checked once more for an outcome it recorded just before it ended; only
+then does an outcome that was never recorded, or an owner that cannot be read,
+hold for review, and nothing is retried. An outcome too large to keep leaves a
+small hold, and so does an outcome that fits alone but not merged into its record. A route
+takes at most 64 cases, so the largest record leaves room to report. A hold's line
+keeps as many whole reasons as fit in 512 characters and counts the rest; the full
+list stays in the kept rehearsal. The counted step's outcome is kept as a fixed word (passed,
+evidence-only, held, busy, deferred, unresolved, error, unknown), never the
+callback's text.
+
+Every read revalidates a record against its own saved identity: the kept report's
+exact case keys and strict types, its verdict recomputed and compared, an eligible
+report under every stage that stands on one, the stage's spend values and the look's
+day, the outcome word, and the report intent's key, attempts and owner. A record
+that fails any of these, or an illegal recorded outcome, reads as unreadable. It is
+never repaired, overwritten or spent on, and no callback runs for it.
+
+The look that found the candidate is kept across midnight: the counted attempt
+gets the look's own day, and every deadline counts from the look (10, 30, 50
+and 60 minutes for verify, rehearse, count and publish; two hours at most). After
+two hours nothing new starts and the candidate holds. A hold is reported under a
+durable intent and a delivery key derived from the hold alone. Overlapping
+entries never dispatch it together. Only a valid marker for exactly that key
+proves a delivery, and once it stands nothing is sent again; a dispatcher seen
+ended is checked for its marker once more first. One known to have failed, or
+whose dispatcher ended without a marker, is sent again with the same key. `release_chain.status` names each hold and each stage past its
+target, late or stalled, and an unreadable journal as unreadable. The chain takes
+its rehearsal, counted test and report as arguments: it has no schedule, wiring
+or publication of its own.
+
 ### Selections and explicit defaults
 
 `harness/capabilities.py` owns pure effort/default metadata. Capabilities distinguish levels, none, unknown and synthetic unrestricted text; complete vocabulary and exact-version measurement are separate. Pi's complete vocabulary is off/minimal/low/medium/high/xhigh, measured on 0.74.2; OpenCode has no seat effort control. Other CLI vocabularies remain unmeasured until established. Catalog/model support cannot be inferred from a level.

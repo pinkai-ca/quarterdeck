@@ -225,6 +225,7 @@ The modules that the framework table does not list, the module of each part amon
 | `raise_notice.py` | every raise seen: the order that told the office's desk of a crew qd raise started, kept beside the raise's records; the status line names the raise while that order is open, and the desk's report on it clears it |
 | `receipt_refresh.py` | the service's progress through one closed-record receipt pass per framework revision |
 | `recovery.py` | one native continuation after a proved thinking exhaustion, through the door's journal |
+| `release_chain.py` | the one shared journal per program that gates a release's counted test on its exact, complete rehearsal and clean teardown: one rehearsal and one counted attempt per digest, holds for review, no wiring or publication of its own |
 | `release_discovery.py` | shared publisher polling schedule, daily claims, bounded downloads and release state files |
 | `release_qualification.py` | disposable qualification runs, bounded case evidence and exact eligibility receipts, including one attempt inside a publisher batch's claimed day |
 | `relaunch_intent.py` | a relaunch the service makes as one section a stop waits out: its intent written and a line logged before the down, a line after the up, and an intent a killed service left finished once by the next service, or said on the status line |

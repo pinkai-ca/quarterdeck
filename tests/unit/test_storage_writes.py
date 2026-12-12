@@ -128,6 +128,9 @@ def test_only_the_four_fixed_call_sites_can_reach_the_forced_storage_helper():
                              # The Codex publisher's one barrier: its unpacked tree, publication and daily claim.
                              'harness/codex_release.py:_sync',
                              'post_dir.py:_replace_bytes', 'post_dir.py:_replace_bytes',
+                             # The release journal: a claim is durable before its spend, and a completion, a
+                             # transition and a report marker survive a power cut (DECISIONS.md).
+                             'release_chain.py:_durable', 'release_chain.py:_fsync_directory',
                              'seat_files.py:_write', 'seat_files.py:_write',
                              # A start's attempt: each file created whole and synced with its folder, and the gate's
                              # own 'cancel' at its limit, so a power cut leaves no decision half made.
