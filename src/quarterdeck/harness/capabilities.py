@@ -122,6 +122,26 @@ def harm_signs(harness: str | None) -> tuple[tuple[str, str], ...]:
     return ()
 
 
+def safe_no(harness: str | None) -> str | None:
+    """The one key that refuses an unknown list of choices on this program: it approves nothing, ends nothing and
+    throws nothing away, from that version's own source or measurement. None: the program keeps the hold. It is
+    pressed only where the screen reads not working and the record shows no turn open, since on both programs
+    named here the same key stops a running turn."""
+    # Codex 0.177.1 and 0.166.0 (tui/src/bottom_pane): with a view open, Escape goes to its on_ctrl_c, which cancels a
+    # list with no selection (list_selection_view.rs) and an approval with Cancel or Deny (approval_overlay.rs); the turn
+    # is interrupted only when no modal or popup is active (mod.rs).
+    # Claude Code 2.1.331 (its default key map): Select binds escape to select:cancel and Confirmation escape to
+    # confirm:no, never the accept or yes that Enter gives. Its folder-trust dialog is known, never refused.
+    return "Escape" if harness in ("codex", "claude") else None
+
+
+def safe_no_hint(harness: str | None) -> str | None:
+    """Where a program's safe 'no' holds only on a dialog that promises it: the hint, normalised, that its frame must
+    show on the bottom rows (unread_screen.refusal_key). None: no hint is asked."""
+    # Claude Code 2.1.331: not every dialog is shown to bind Escape to cancel; the one that says so does.
+    return r"\besc to (?:cancel|close)\b" if harness == "claude" else None
+
+
 def harm_rows(harness: str | None) -> int:
     """How many bottom rows the shared signs of harm read (unread_screen): at least twelve; a program whose tallest
     measured dialog is taller raises it. A program's own phrases (harm_signs) read the whole capture."""

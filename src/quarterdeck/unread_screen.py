@@ -26,6 +26,10 @@ ROWS = 12  # the floor of bottom rows the bottom-row signs read; a program raise
 # Held while the desk decides whether an unknown menu may be answered: a list of choices with no box. Off, such a
 # screen is typed into like any other unread screen.
 HOLD_CHOICE_LISTS = True
+# By his word, a list of choices with no box is refused with the program's own safe 'no' (capabilities.safe_no), once,
+# then read again and delivered only into a box the door can read and that is empty. Off, such a list holds: the way
+# back. A program with no safe 'no' holds either way.
+REFUSE_CHOICE_LISTS = True
 KINDS = {
     'data': "a question about using the account holder's work, or a survey",
     'account': 'a sign-in, account, plan or payment prompt',
@@ -94,6 +98,20 @@ def harm(program: str | None, text: str | None) -> str | None:
 
 
 MESSAGE_ROW = 20  # a captured row this long that the message's own text holds is the message's; a shorter row may not be
+
+
+def refusal_key(program: str | None, text: str | None) -> str | None:
+    """The program's safe 'no' for this frame's list of choices, or None: none measured for the program, or a hint
+    its dialogs must show (capabilities.safe_no_hint) that is not on the frame's bottom rows."""
+    from .harness.capabilities import safe_no, safe_no_hint
+    key = safe_no(program)
+    if key is None or not text:
+        return None
+    if (hint := safe_no_hint(program)) is not None:
+        _, bottom = _rows(program, text)
+        if not any(re.search(hint, region) for region in ('\n'.join(bottom), ' '.join(l.strip() for l in bottom))):
+            return None
+    return key
 
 
 def without(text: str, payload: str) -> str:

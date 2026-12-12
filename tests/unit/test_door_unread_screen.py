@@ -130,8 +130,9 @@ def test_a_digit_keyed_survey_is_never_typed_into(crew):
     assert live['pasted'] == live['submitted'] == 0
 
 
-def test_a_menu_of_other_choices_with_no_box_is_held(crew):
+def test_a_menu_of_other_choices_with_no_box_is_held_with_the_switch_off(crew, monkeypatch):
     svc, seat, live, record = crew
+    monkeypatch.setattr(unread_screen, 'REFUSE_CHOICE_LISTS', False)
     live['form'] = '  Generated question\n\n› 1. Upgrade and continue\n  2. Keep waiting\n  3. Learn more\n'
     reading = Door(seat).reading()
     assert not reading.open and 'a list of choices' in reading.reason
@@ -320,3 +321,200 @@ def test_a_survey_word_with_a_digit_keyed_row_on_the_bottom_rows_holds(crew):
     live['below'] = '  How was this session?\n  1: Bad   2: Fine   3: Good\n'
     reading = Door(seat).reading()
     assert not reading.open and reading.reason == f'screen not read, and it may be {unread_screen.KINDS["data"]}; nothing typed'
+
+
+MENU = '  Generated question\n\n› 1. Upgrade and continue\n  2. Keep waiting\n'
+
+
+@pytest.fixture
+def refusing(crew, monkeypatch):
+    svc, seat, live, record = crew
+    monkeypatch.setattr(unread_screen, 'REFUSE_CHOICE_LISTS', True)
+    monkeypatch.setattr(Door, 'escape_wait', lambda self: 0)
+    live.update(form=MENU + UNREADABLE, pressed=[])
+
+    def keys(pane, *pressed):
+        live['pressed'].append(pressed)
+        if pressed == ('Escape',):
+            live['form'] = READABLE  # the list closes onto the ordinary composer, read and empty
+        else:
+            live['submitted'] += 1
+    svc.tmux.keys = keys
+    return svc, seat, live, record
+
+
+def test_a_list_of_choices_is_refused_with_the_safe_no_recorded_first_then_delivered(refusing):  # law: one-door
+    svc, seat, live, record = refusing
+    message = send(svc, seat)
+    assert live['pressed'][0] == ('Escape',) and live['pressed'].count(('Escape',)) == 1
+    assert live['pasted'] == 1 and live['submitted'] == 1 and svc.attempts.latest()[message.id] == 'pending'
+    from quarterdeck import acts
+    last = acts.last(seat)
+    assert last['verb'] == 'refuse-choices' and last['key'] == 'Escape' and last['outcome'] == 'pressed'
+    assert 'screen' not in last, 'no screen text is recorded'
+    assert acts.describe(last).startswith('last act: refused a list of choices with Escape')
+
+
+@pytest.mark.parametrize('after', ['unchanged', 'still unread'])
+def test_after_the_refusal_only_a_readable_empty_box_takes_the_message(refusing, after):
+    svc, seat, live, record = refusing
+
+    def keys(pane, *pressed):
+        live['pressed'].append(pressed)
+        if after == 'still unread':
+            live['form'] = UNREADABLE  # closed, but onto a screen the door still cannot read
+    svc.tmux.keys = keys
+    send(svc, seat)
+    assert live['pressed'] == [('Escape',)] and live['pasted'] == 0, 'one key, never two, and nothing typed'
+
+
+def test_a_changed_pane_after_the_refusal_types_nothing(refusing):
+    svc, seat, live, record = refusing
+
+    def keys(pane, *pressed):
+        live['pressed'].append(pressed)
+        live['form'] = READABLE
+        from dataclasses import replace
+        live['pane'] = replace(live['pane'], pid=999)
+    svc.tmux.keys = keys
+    send(svc, seat)
+    assert live['pasted'] == 0
+
+
+def test_no_refusal_while_a_turn_is_open_or_the_screen_reads_working(refusing, monkeypatch):
+    svc, seat, live, record = refusing
+    from types import SimpleNamespace
+    live['form'] = '• Working (3s • esc to interrupt)\n' + MENU + UNREADABLE
+    send(svc, seat)
+    assert live['pressed'] == [] and live['pasted'] == 0
+    live['form'] = MENU + UNREADABLE
+    monkeypatch.setattr(type(seat.harness), 'state', lambda self, path: SimpleNamespace(turn_open=True))
+    send(svc, seat)
+    assert live['pressed'] == [] and live['pasted'] == 0
+
+
+def test_no_refusal_with_a_sign_of_harm_or_without_a_safe_key(refusing, monkeypatch):
+    svc, seat, live, record = refusing
+    live['form'] = '  Upgrade your plan to continue\n' + MENU + UNREADABLE
+    send(svc, seat)
+    assert live['pressed'] == [] and live['pasted'] == 0
+    live['form'] = MENU + UNREADABLE
+    from quarterdeck.harness import capabilities
+    monkeypatch.setattr(capabilities, 'safe_no', lambda harness: None)
+    send(svc, seat)
+    assert live['pressed'] == [] and live['pasted'] == 0
+
+
+def test_the_switch_off_holds_the_list(refusing, monkeypatch):
+    svc, seat, live, record = refusing
+    monkeypatch.setattr(unread_screen, 'REFUSE_CHOICE_LISTS', False)
+    send(svc, seat)
+    assert live['pressed'] == [] and live['pasted'] == 0
+
+
+def test_the_wait_after_escape_takes_tmux_s_escape_time(crew):
+    svc, seat, live, record = crew
+    svc.tmux.run = lambda *args: '25\n'
+    assert Door(seat).escape_wait() == pytest.approx(0.025 + 0.3)
+    svc.tmux.run = lambda *args: (_ for _ in ()).throw(OSError('generated'))
+    assert Door(seat).escape_wait() == pytest.approx(0.5 + 0.3)
+
+
+def test_the_safe_no_table():
+    from quarterdeck.harness import capabilities
+    assert {name: capabilities.safe_no(name) for name in ('codex', 'claude', 'opencode', 'pi', 'grok', 'antigravity',
+                                                          'muse')} == dict(codex='Escape', claude='Escape',
+                                                                           opencode=None, pi=None, grok=None,
+                                                                           antigravity=None, muse=None)
+
+
+@pytest.mark.parametrize(('hint', 'key'), [('  Esc to cancel', 'Escape'), ('  esc to close · ↑↓ to move', 'Escape'),
+                                           ('', None), ('  Enter to confirm', None)],
+                         ids=['esc to cancel', 'esc to close', 'no hint', 'another hint'])
+def test_claude_s_safe_no_needs_its_own_hint_on_the_frame(hint, key):
+    frame = 'Generated dialog\n› 1. First\n  2. Second\n' + hint + '\n'
+    assert unread_screen.refusal_key('claude', frame) == key
+    assert unread_screen.refusal_key('codex', frame) == 'Escape', 'no hint is asked of Codex'
+    assert unread_screen.refusal_key('opencode', frame) is None and unread_screen.refusal_key('pi', frame) is None
+
+
+def test_the_wait_past_escape_time_comes_before_the_second_read_and_any_paste(refusing, monkeypatch):
+    svc, seat, live, record = refusing
+    events = []
+    monkeypatch.setattr(Door, 'escape_wait', lambda self: 0.0125)
+    from quarterdeck import door as doormod
+    real_sleep, real_paste, real_keys = doormod.time.sleep, svc.tmux.paste, svc.tmux.keys
+
+    def sleep(seconds):
+        if seconds == 0.0125:
+            events.append('waited')
+        real_sleep(0)
+    monkeypatch.setattr(doormod.time, 'sleep', sleep)
+
+    def keys(pane, *pressed):
+        events.append(('key',) + pressed)
+        real_keys(pane, *pressed)
+
+    def paste(*args):
+        events.append('paste')
+        real_paste(*args)
+    svc.tmux.keys, svc.tmux.paste = keys, paste
+    real_capture = svc.tmux.capture
+
+    def capture(*a, **k):
+        events.append('read')
+        return real_capture(*a, **k)
+    svc.tmux.capture = capture
+    send(svc, seat)
+    escape = events.index(('key', 'Escape'))
+    assert events[escape + 1] == 'waited', 'nothing is read or typed before the wait'
+    assert 'paste' in events[escape + 1:] and events.index('paste') > escape + 1
+
+
+@pytest.mark.parametrize('hold', ['wall', 'pending hold', 'turn failure', 'adapter obstruction', 'copy mode',
+                                  'saved pane obstruction', 'short pane', 'changed pane', 'changed launch',
+                                  'known screen'])
+def test_a_refusable_list_on_a_seat_the_door_otherwise_holds_gets_no_key_and_no_act(refusing, monkeypatch, hold):
+    """The refusal is reached only through the ordinary reading, past every hold before it (law: one-door)."""
+    svc, seat, live, record = refusing
+    from dataclasses import replace
+    from quarterdeck import acts, door as doormod, turn_failure
+    live['form'] = MENU + '  Esc to cancel\n' + UNREADABLE
+    assert Door(seat).reading().reason == doormod.REFUSABLE, 'the same frame, unheld, would be refused'
+    if hold == 'wall':
+        monkeypatch.setattr(Door, 'wall', lambda self, screen: 'generated limit')
+    elif hold == 'pending hold':
+        monkeypatch.setattr(pending, 'held', lambda *a, **k: ('generated pending hold', 'time', None))
+    elif hold == 'turn failure':
+        monkeypatch.setattr(turn_failure, 'obstruction', lambda seat: 'generated turn failure')
+    elif hold == 'copy mode':
+        live['pane'] = replace(live['pane'], in_mode=True)
+    elif hold == 'adapter obstruction':
+        monkeypatch.setattr(Door, 'adapter_obstruction', lambda self, screen: 'generated adapter hold')
+    elif hold == 'short pane':
+        monkeypatch.setattr(Door, 'pane_diagnostic', lambda self, screen: ('input box needs a taller pane', 'generated'))
+    elif hold == 'saved pane obstruction':
+        monkeypatch.setattr(Door, 'pane_obstruction', lambda self: 'generated pane obstruction')
+    elif hold == 'changed pane':
+        live['pane'] = replace(live['pane'], pid=456)
+    elif hold == 'changed launch':
+        door = Door(seat)
+        door.proof = type('Proof', (), {'same_launch': lambda self, seat: False})()
+        door.captured_pane = live['pane']
+        door.refuse_choices(door.screen())
+        assert door.refusal_failed and live['pressed'] == [] and acts.last(seat) is None
+        return
+    elif hold == 'known screen':
+        monkeypatch.setattr(Door, 'known', lambda self, screen: replace(screen, box='', unknown=None, working=False))
+    send(svc, seat)
+    assert ('Escape',) not in live['pressed'] and acts.last(seat) is None
+
+
+def test_the_record_is_read_again_after_the_act_and_just_before_the_key(refusing, monkeypatch):
+    svc, seat, live, record = refusing
+    from quarterdeck import acts
+    # Closed while the refusal is chosen; open once its act is written, by the time the key would go.
+    monkeypatch.setattr(Door, 'turn_closed', lambda self: acts.last(seat) is None)
+    send(svc, seat)
+    assert live['pressed'] == [] and live['pasted'] == 0
+    assert acts.last(seat)['outcome'] == 'not pressed'
