@@ -270,8 +270,11 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
         if screen is not None:
             reading['screen'] = screen_structure(native, screen, sample.width)
     finally:
-        follow()
-        reading['closed'] = tmux.close()
+        try:
+            follow()  # the last reading of what runs; a failure to record it never skips the shutdown below
+        except Exception:
+            reading['followed'] = False
+        reading['closed'] = tmux.close()  # unconditional: its own answer is what the cleanup goes by
         settle(tracked)
     return reading
 

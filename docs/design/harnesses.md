@@ -794,6 +794,10 @@ files as checked just before the launch. The disposable root is swept only by th
 at its start and at its end, and never by one that was refused. Each private tmux server a start or live part
 makes is recorded, socket, process and start time, the moment it exists. A sweep ends a server a cut left only
 through its own socket, once it answers as the recorded process; any doubt keeps that disposable whole and names it.
+A start's folder and its record go only once its shutdown is proved: its own close answered yes, and every server
+it recorded has ended by its process, never by a missing socket or a server that will not answer alone. Otherwise
+both are kept whole, and the run holds at once: no further start and no live turn. Recording a server never stands
+in the way of closing it, and an unchanged server is recorded once.
 
 Only structure is kept: each screen's kind (framed or plain), box state and
 footer shape; each record line's kind, payload type, key names and, for the

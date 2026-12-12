@@ -316,10 +316,13 @@ class Servers:
 
     def __init__(self, root: Path, disposable: Path):
         self.folder, self.path = root / SERVERS, root / SERVERS / f'{disposable.name}.json'
+        self.written: set[tuple] = set()
 
     def started(self, socket: str | None, pid: int | None) -> None:
         if not socket or pid is None or (start := _start_time(pid)) is None:
             return
+        if (str(socket), int(pid), start) in self.written:
+            return  # recorded already: an unchanged server is never written again
         self.folder.mkdir(mode=0o700, exist_ok=True)
         _private_directory(self.folder)
         entries = [entry for entry in _server_records(self.path) if entry.get('socket') != socket]
@@ -331,6 +334,7 @@ class Servers:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, self.path)
+        self.written.add((str(socket), int(pid), start))
 
 
 def _server_records(path: Path) -> list[dict]:
@@ -381,15 +385,18 @@ def close_servers(root: Path, path: Path, *, wait: float = 5.0) -> str | None:
     if _sockets_in(path) - set(recorded):
         return 'it holds a server socket the rehearsal never recorded'
     for socket, entry in recorded.items():
+        alive = _start_time(entry['pid']) == entry['start']  # the recorded process itself, by pid and start time
         if not os.path.lexists(socket):
-            continue
+            if alive:
+                return 'a recorded server is still running though its socket is gone'
+            continue  # ended: proved by its process, never by a missing socket alone
         try:
             asked = _tmux(socket, 'display-message', '-p', '#{pid}')
         except (OSError, subprocess.TimeoutExpired):
             return 'its server could not be asked who it is'
         if asked.returncode != 0:
-            if 'no server running' in asked.stderr or 'error connecting' in asked.stderr:
-                continue  # a socket left by a server that has already ended
+            if ('no server running' in asked.stderr or 'error connecting' in asked.stderr) and not alive:
+                continue  # its process has ended and left its socket behind
             return 'its server could not be asked who it is'
         if asked.stdout.strip() != str(entry['pid']) or _start_time(entry['pid']) != entry['start']:
             return 'a server at its socket is not the one the rehearsal recorded'
@@ -614,6 +621,9 @@ def _run(origin, program, candidate, baseline, live, root, invoke, now, code, re
                 if starts[-1].get('launched') is False:
                     raise Refused(f"{bundle.program} {bundle.version}: held before its launch "
                                   f"({starts[-1]['reason']})")
+                if 'left' in starts[-1] and (why := cleanup_unresolved(starts[-1])) is not None:
+                    raise Refused(f"{bundle.program} {bundle.version}: a start's cleanup is unresolved ({why}); "
+                                  'held, no further start and no live turn')
     if live:
         if (why := grids_incomplete(result)) is not None:
             raise Refused(f'live turns hold: {why}')
@@ -649,6 +659,8 @@ def grids_incomplete(result: Result) -> str | None:
         launched = [reading for reading in version.get('startup', []) if 'left' in reading]
         if not launched:
             return f'the {side} account-free grid launched nothing'
+        if any(cleanup_unresolved(reading) for reading in launched):
+            return f'the {side} account-free grid left a cleanup unresolved'
         if any(reading.get('verdict') != 'passed' for reading in launched):
             return f'the {side} account-free grid did not pass whole'
         if any(reading.get('ran_matches') is not True for reading in launched):
@@ -749,11 +761,37 @@ def _startup(rehearsal, bundle: Bundle, sample, root: Path, result: Result, sett
     except Exception as error:
         reading.update(verdict='not-reached', reason=f'startup did not finish ({type(error).__name__})')
     finally:
-        removed = remove_disposable(place) if os.path.lexists(place) else dict(removed=True)
+        # The folder and its server record go only once the start's shutdown is proved: its own close answered
+        # yes, and every server it recorded has ended by its process. Otherwise both are kept whole and named.
+        if reading.get('closed') is False:
+            doubt = "the start's own server close did not finish"
+        else:
+            try:
+                doubt = close_servers(root, place)
+            except Exception as error:
+                doubt = f'its servers could not be proved ended ({type(error).__name__})'
+        if doubt is None:
+            removed = remove_disposable(place) if os.path.lexists(place) else dict(removed=True)
+            if removed.get('removed'):
+                with suppress(FileNotFoundError):
+                    (root / SERVERS / f'{place.name}.json').unlink()
+        else:
+            removed = dict(name=place.name, removed=False, retained=f'kept whole: {doubt}')
         reading['left'] = left(tracked, [place], sockets)
         reading['removed'] = removed
     reading['ran_matches'] = _ran_matches(reading, bundle)
     return reading
+
+
+def cleanup_unresolved(reading: dict) -> str | None:
+    """Why a start's cleanup is not proved, or None: its folder removed and nothing of it left."""
+    removed = reading.get('removed') or {}
+    if removed.get('removed') is False:
+        return removed.get('retained') or 'its folder was not removed'
+    if any((reading.get('left') or {}).values()):
+        return 'something of it was left: ' + ', '.join(f'{key} {value}' for key, value in reading['left'].items()
+                                                        if value)
+    return None
 
 
 def _ran_matches(reading: dict, bundle: Bundle) -> bool | None:

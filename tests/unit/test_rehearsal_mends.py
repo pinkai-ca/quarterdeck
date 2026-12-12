@@ -403,3 +403,128 @@ def test_what_ran_counts_only_the_proved_files_by_device_and_inode(tmp_path):
     assert found == ['d' * 64]
     renamed = rehearsal_jail.ran_executables({101: 's'}, program, 'd' * 64, (1, 99), stat=stat, realpath=realpath)
     assert renamed == ['other'], 'a file replaced since its check is not the bound program'
+
+
+# -- cleanup that is not proved holds, and recording never stands in the way of shutdown -----------------------------
+
+class Recorder:
+    """A server record whose every write fails."""
+    def __init__(self):
+        self.calls = 0
+
+    def started(self, socket, pid):
+        self.calls += 1
+        raise OSError('generated record failure')
+
+
+def test_a_failing_server_record_never_skips_the_codex_start_s_close(tmp_path):
+    from types import SimpleNamespace as NS
+    closed = []
+    pane = NS(id='%1', dead=False)
+
+    class Fake:
+        socket = str(tmp_path / 'socket')
+        def new_session(self, *a, **k): pass
+        def new_window(self, *a, **k): return pane
+        def read_pane(self, *a, **k): return pane, ''
+        def server_pid(self): return os.getpid()
+        def close(self): closed.append(True); return True
+    (tmp_path / 'bundle' / 'bin').mkdir(parents=True)
+    (tmp_path / 'bundle' / 'bin' / 'codex').write_text('generated')
+    bundle = NS(pin=NS(path=tmp_path / 'bundle' / 'bin' / 'codex'), digest='d' * 64)
+    place = tmp_path / 'place'
+    place.mkdir()
+    record = Recorder()
+    with pytest.raises(OSError):
+        cr.startup(bundle, cr.Sample(80, 40, 'fixed-80'), place, tracked={}, sockets=[], servers=record,
+                   tmux_factory=lambda *a, **k: Fake(), which=lambda name: '/usr/bin/bwrap', patience=1)
+    assert closed == [True] and record.calls == 2, 'the close ran though every record failed'
+
+
+def test_an_unchanged_server_is_recorded_once(tmp_path, monkeypatch):
+    root = rr.disposable_root(tmp_path / 'tmp')
+    place = plant(root, f'{rr.STARTUP_PREFIX}once-000000')
+    writes = []
+    real = os.replace
+    monkeypatch.setattr(os, 'replace', lambda a, b: writes.append(b) or real(a, b))
+    servers = rr.Servers(root, place)
+    for _ in range(5):
+        servers.started('/generated/socket', os.getpid())
+    assert len(writes) == 1
+
+
+class Unclosed(StandIn):
+    """A stand-in whose start reports that its server would not close, its recorded server still running."""
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.starts, self.processes = 0, []
+
+    def startup(self, bundle, sample, place, *, tracked, sockets, servers=None):
+        self.starts += 1
+        process = subprocess.Popen(['sleep', '600'])
+        self.processes.append(process)
+        servers.started(str(place / 't' / 's'), process.pid)
+        return dict(super().startup(bundle, sample, place, tracked=tracked, sockets=sockets), closed=False)
+
+
+def test_a_start_whose_close_is_not_proved_keeps_its_folder_and_holds_the_run(ship, tmp_path):
+    adapter = Unclosed()
+    invoke = stand_in_invoke()
+    try:
+        result = run(ship, tmp_path, adapter=adapter, live=True, invoke=invoke)
+    finally:
+        for process in adapter.processes:
+            process.kill()
+            process.wait()
+    assert "cleanup is unresolved" in result.held and 'close did not finish' in result.held
+    assert adapter.starts == 1, 'no further start'
+    assert invoke.calls == [] and result.paid_turns == 0 and adapter.pool_reads == 0, 'no live part, no pool read'
+    kept = [name for name in os.listdir(root_of(tmp_path)) if name.startswith(rr.STARTUP_PREFIX)]
+    assert len(kept) == 1, 'its folder is kept whole, through the final sweep too'
+    assert os.listdir(root_of(tmp_path) / rr.SERVERS) == [f'{kept[0]}.json'], 'and its server record'
+    assert any('still running' in entry.get('retained', '') for entry in result.cleanup['after'])
+    [start] = result.versions['candidate']['startup']
+    assert start['removed']['removed'] is False and start['left']['folders'] == 1
+
+
+def test_the_live_gate_also_refuses_an_unresolved_start_cleanup():
+    result = rr.Result('generated-run', 'codex', True)
+    good = dict(left=dict(processes=0, listeners=0, folders=0, sockets=0), removed=dict(removed=True), verdict='passed',
+                ran_matches=True)
+    result.versions = dict(candidate=dict(startup=[good]), baseline=dict(startup=[dict(good, removed=dict(
+        removed=False, retained='kept whole: generated'))]))
+    assert rr.grids_incomplete(result) == 'the baseline account-free grid left a cleanup unresolved'
+
+
+@pytest.fixture
+def recorded_process(tmp_path):
+    """A process recorded as a disposable's server, whose socket is missing (a short root: a socket path is bounded)."""
+    root = rr.disposable_root(Path('/tmp') / f'qd-g-{os.getpid()}')
+    place = plant(root, f'{rr.STARTUP_PREFIX}gone-000000')
+    process = subprocess.Popen(['sleep', '600'])
+    rr.Servers(root, place).started(str(place / 't' / 's'), process.pid)
+    yield root, place, process
+    process.kill()
+    process.wait()
+    subprocess.run(['rm', '-rf', str(root)])
+
+
+def test_a_missing_socket_alone_does_not_prove_a_recorded_server_ended(recorded_process):
+    root, place, process = recorded_process
+    assert 'still running though its socket is gone' in rr.close_servers(root, place)
+    process.kill()
+    process.wait()
+    assert rr.close_servers(root, place) is None, 'its process gone: proved by the process'
+
+
+def test_no_server_answering_proves_nothing_while_the_recorded_process_runs(recorded_process):
+    import socket as sockets
+    root, place, process = recorded_process
+    (place / 't').mkdir(mode=0o700)
+    stale = sockets.socket(sockets.AF_UNIX)
+    stale.bind(str(place / 't' / 's'))  # a socket file nobody listens on
+    stale.close()
+    assert rr.close_servers(root, place) == 'its server could not be asked who it is'
+    process.kill()
+    process.wait()
+    assert rr.close_servers(root, place) is None
