@@ -235,12 +235,16 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
     if servers is None:
         raise rehearsal.HeldBeforeLaunch('a start must record its private server; none to record it in')
 
+    def register(server):
+        tracked.update(rehearsal.descendants(server))
+        servers.started(tmux.socket, server)
+
     def follow():
         """What runs under the server, and the server's record: once, for good (Servers.started), so a server
-        that is not the recorded one holds the start."""
-        if (server := tmux.server_pid()) is not None:
-            tracked.update(rehearsal.descendants(server))
-            servers.started(tmux.socket, server)
+        that is not the recorded one, or one whose identity can no longer be read, holds the start."""
+        if (server := tmux.server_pid()) is None:
+            raise rehearsal.ServerUnproved("the private server's process could no longer be read during the start")
+        register(server)
 
     def ran():
         return rehearsal_jail.ran_executables(tracked, bundle.pin.path, bundle.digest, own,
@@ -248,11 +252,12 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
 
     try:
         tmux.new_session('rehearsal', default_size=f'{sample.width}x{sample.height}')
-        # The server exists: it is recorded before anything runs on it, or the start holds before its launch.
-        if tmux.server_pid() is None:
+        # The server exists: it is read once and recorded before anything runs on it, or the start holds before its
+        # launch. No second reading stands between the record and the window.
+        if (server := tmux.server_pid()) is None:
             raise rehearsal.HeldBeforeLaunch("the private server's process could not be read; held before launch")
         try:
-            follow()
+            register(server)
         except rehearsal.ServerUnproved as error:
             raise rehearsal.HeldBeforeLaunch(str(error)) from None
         pane = tmux.new_window('rehearsal', 'codex', workspace, command, env={}, retain_clean_exit=True)
@@ -282,6 +287,9 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
     finally:
         try:
             follow()  # the last reading of what runs; a failure to record it never skips the shutdown below
+        except rehearsal.ServerUnproved as error:
+            reading['followed'] = False
+            reading.setdefault('server_unproved', str(error))  # its end then is not proved: the run holds
         except Exception:
             reading['followed'] = False
         reading['closed'] = tmux.close()  # unconditional: its own answer is what the cleanup goes by

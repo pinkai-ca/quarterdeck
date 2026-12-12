@@ -641,3 +641,43 @@ def test_an_unresolved_candidate_teardown_stops_before_the_baseline(ship, tmp_pa
     result = run(ship, tmp_path, live=True, invoke=invoke)
     assert "candidate's live teardown is unresolved" in result.held and len(invoke.calls) == 1
     assert 'live' not in result.versions['baseline'], 'the baseline never started'
+
+
+@pytest.mark.parametrize('pids', [[None], ['pid', None], ['pid', None, None]],
+                         ids=['gone at once', 'gone after the record', 'gone through the readings'])
+def test_a_server_identity_that_disappears_never_leaves_an_unrecorded_window(tmp_path, pids):
+    from types import SimpleNamespace as NS
+    events, pane = [], NS(id='%1', dead=False)
+    sequence = [os.getpid() if value == 'pid' else value for value in pids]
+
+    class Fake:
+        socket = str(tmp_path / 'socket')
+        def new_session(self, *a, **k): events.append('session')
+        def new_window(self, *a, **k): events.append('window'); return pane
+        def read_pane(self, *a, **k): return pane, ''
+        def server_pid(self):
+            value = sequence.pop(0) if sequence else None
+            events.append(('pid', value is not None))
+            return value
+        def close(self): events.append('close'); return True
+
+    class Record:
+        def started(self, socket, pid):
+            events.append('recorded')
+    (tmp_path / 'bundle' / 'bin').mkdir(parents=True)
+    (tmp_path / 'bundle' / 'bin' / 'codex').write_text('generated')
+    bundle = NS(pin=NS(path=tmp_path / 'bundle' / 'bin' / 'codex'), digest='d' * 64)
+    place = tmp_path / 'place'
+    place.mkdir()
+    reading = {}
+    expected = rr.HeldBeforeLaunch if pids == [None] else rr.ServerUnproved
+    with pytest.raises(expected):
+        cr.startup(bundle, cr.Sample(80, 40, 'fixed-80'), place, tracked={}, sockets=[], servers=Record(),
+                   tmux_factory=lambda *a, **k: Fake(), which=lambda name: '/usr/bin/bwrap', patience=1)
+    if 'window' in events:
+        assert events.index('recorded') < events.index('window'), 'the window opens only after its server is recorded'
+        assert [e for e in events[:events.index('window')] if isinstance(e, tuple)] == [('pid', True)], (
+            'one reading of the server stands between its record and the window')
+    else:
+        assert 'recorded' not in events and pids == [None]
+    assert events[-1] == 'close', 'and the start still closes'
