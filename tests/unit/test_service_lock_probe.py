@@ -6,6 +6,7 @@ for a bounded moment, since a reader of an earlier copy still probes. A row whos
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import subprocess
@@ -16,13 +17,14 @@ import pytest
 from quarterdeck import lock_holders, servicectl
 from quarterdeck.ship import ShipError
 
+# Keep the descriptor open until the parent closes its pipe, even if the readings take minutes.
 HOLD = r"""
-import sys, time
+import sys
 from pathlib import Path
-from quarterdeck import lock_holders, servicectl
+from quarterdeck import servicectl
 lock = servicectl.acquire_lock(Path(sys.argv[1]))
 print('held', flush=True)
-time.sleep(120)
+sys.stdin.buffer.read(1)
 """
 
 # A reader of an earlier copy: it probes by taking the lock for an instant, over and over, wherever the file is.
@@ -45,14 +47,14 @@ while True:
 
 # A service started for an earlier copy's installer: it holds the lock and its earlier place too.
 HOLD_BOTH = r"""
-import sys, time
+import sys
 from pathlib import Path
-from quarterdeck import lock_holders, servicectl
+from quarterdeck import servicectl
 runtime = Path(sys.argv[1])
 lock = servicectl.acquire_lock(runtime)
 legacy = servicectl.hold_legacy(runtime)
 print('held', flush=True)
-time.sleep(120)
+sys.stdin.buffer.read(1)
 """
 
 # Eight processes each taking and releasing fifty locks of their own, over and over: rows come and go in the table.
@@ -83,15 +85,28 @@ def runtime(tmp_path):
 
 
 def started_child(marker, *argv):
-    process = subprocess.Popen([sys.executable, *argv], stdout=subprocess.PIPE, text=True)
-    assert process.stdout.readline().strip() == marker
+    control = subprocess.PIPE if marker == 'held' else None
+    process = subprocess.Popen([sys.executable, *argv], stdin=control, stdout=subprocess.PIPE, text=True)
+    try:
+        assert process.stdout.readline().strip() == marker
+    except BaseException:
+        end(process)
+        raise
     return process
 
 
 def end(process):
-    if process.poll() is None:
-        process.kill()
-    process.wait(timeout=10)
+    with process:
+        if process.stdin is not None:
+            process.stdin.close()
+            try:
+                process.wait(timeout=10)  # only a cleanup bound after the stop event
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=10)
 
 
 def start_many(runtime, before=None):
@@ -224,18 +239,20 @@ def test_a_held_lock_reads_held_while_other_locks_churn_in_the_table(runtime, tm
     """Rows removed above a held lock's row while the table is read shift it past the reader; measured, a lock held
     throughout went missing from about one reading in forty. Every one of READINGS readings still names its holder.
     Bounded by events: the churners have each churned once before the first reading, and the readings are counted."""
-    service = started_child('held', '-c', HOLD, str(runtime))
-    churners = []
-    try:
-        churners = [started_child('churning', '-c', CHURN, str(tmp_path)) for _ in range(8)]
+    with ExitStack() as children:
+        service = started_child('held', '-c', HOLD, str(runtime))
+        children.callback(end, service)
+        churners = []
+        for _ in range(8):
+            churner = started_child('churning', '-c', CHURN, str(tmp_path))
+            children.callback(end, churner)
+            churners.append(churner)
         path = servicectl.lock_path(runtime)
         readings = [lock_holders.reading(path) for _ in range(READINGS)]
         wrong = [found for found in readings if found != (True, service.pid)]
+        assert service.poll() is None, 'the holder exited before the readings finished'
         assert all(churner.poll() is None for churner in churners), 'the churn ran throughout'
         assert wrong == [], f'{len(wrong)} of {READINGS} readings missed the holder: {wrong[:3]}'
-    finally:
-        for process in [*churners, service]:
-            end(process)
 
 
 def test_in_a_nested_pid_namespace_an_empty_table_is_not_read_as_free(runtime, monkeypatch):
