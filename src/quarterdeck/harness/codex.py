@@ -744,6 +744,39 @@ def _framed_end(lines: list[str], start_at: int, status_at: int) -> tuple[int | 
     return status_at, bool(found)
 
 
+def _row_class(line: str, width: int | None) -> str:
+    """A footer-area row as a fixed class: blank, rule, two-space indented text (no wider than the pane), wide,
+    other indentation or unindented."""
+    if line == '':
+        return 'blank'
+    if COMPOSER_RULE.match(line.strip()):
+        return 'rule'  # a rule, at any indentation, is never a continuation
+    if re.fullmatch(r'  \S.*', line):
+        cells = _cells(line)
+        if cells is None:
+            return 'unmeasured'
+        return 'indented-2' if width is not None and cells <= width else 'wide'
+    return 'other-indent' if line.startswith(' ') else 'unindented'
+
+
+def _footer_shape(screen) -> dict:
+    """The rows between a resting composer's status row and its last row, as classes and bounded cell counts."""
+    lines = [line.rstrip() for line in screen.text.rstrip().split('\n')]
+    width = getattr(screen, 'frame_width', None)
+    start = next((i for i in range(len(lines) - 1, -1, -1) if BOX_START.match(lines[i])), None)
+    if start is None or start + 2 >= len(lines):
+        return dict(width=width, status=None, count=None, rows=[])
+    between = lines[start + 3:-1]
+    return dict(width=width, status=_bounded_cells(lines[start + 2]), count=min(len(between), 99),
+                rows=[dict(cls=_row_class(line, width), cells=_bounded_cells(line)) for line in between[:4]])
+
+
+def _bounded_cells(line: str) -> int | str:
+    """A row's display cells, bounded; 'unknown' where the width cannot be measured (0 is only the empty row)."""
+    cells = _cells(line)
+    return 'unknown' if cells is None else min(cells, 999)
+
+
 def _background_177_steps(screen, lines: list[str]) -> tuple[tuple[tuple[str, int], ...] | None, str]:
     """The 0.177.1 rest reading and the first of its checks that failed, as a fixed label ('passed' when none did).
 
@@ -766,9 +799,10 @@ def _background_177_steps(screen, lines: list[str]) -> tuple[tuple[tuple[str, in
         return None, 'status'
     if lines[upper - 1] != '':
         return None, 'rest-gap'
-    # Measured: the status row, at most one indented continuation row, then the footer last. Nothing else.
+    # Measured: the status row, then at most two two-space indented rows no wider than the frame, then the footer
+    # last. One row at a short workspace path; two at the qualification's own disposable path. Nothing else.
     between = lines[start + 3:-1]
-    if len(between) > 1 or any(not re.fullmatch(r'  \S.*', line) for line in between):
+    if len(between) > 2 or any(_row_class(line, screen.frame_width) != 'indented-2' for line in between):
         return None, 'continuation'
     if any('esc to interrupt' in line for line in lines):
         return None, 'activity'  # program activity, measured on rows the working pattern does not always match
@@ -1066,6 +1100,11 @@ class CodexHarness(Harness):
         if found is None or found[2] != ('terminal' if found[1] == '1' else 'terminals'):
             return None
         return (('terminal', int(found[1])),)
+
+    @staticmethod
+    def footer_shape(screen: Screen) -> dict:
+        """The footer-area shape the 0.177.1 rest reading judges, for diagnostics: classes and counts, no text."""
+        return _footer_shape(screen)
 
     def background_failure(self, screen: Screen | None, version: str | None) -> str:
         """Why background() read nothing, as a fixed label, through its own gates and steps; 'passed' if it did."""

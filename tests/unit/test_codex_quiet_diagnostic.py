@@ -25,7 +25,7 @@ def lines(text):
     (frames.framed('', footer='  ? for shortcuts'), 'footer'),
     (frames.framed('', box='synthetic draft'), 'placeholder'),
     (frames.framed('', gap='• generated'), 'rest-gap'),
-    (frames.framed('', status=('  GPT-6.2-Sol high · /w', '  a', '  b')), 'continuation'),
+    (frames.framed('', status=('  GPT-6.2-Sol high · /w', '  a', '  b', '  c')), 'continuation'),
     (frames.framed('', transcript='• Generated (3s • esc to interrupt)'), 'activity'),
     (frames.ONE + '\n' + frames.framed(frames.ONE), 'count-location'),
     (frames.framed('  1 background terminal running · /ps for details'), 'count-form'),
@@ -211,3 +211,20 @@ def test_an_unknown_queue_is_not_zero(tmp_path, monkeypatch):
     monkeypatch.setattr(NATIVE, 'state', lambda record: swap(real(record), queued=None))
     _, d, _ = run(tmp_path, monkeypatch, 'quiet', EXEC, frames.framed(''))
     assert d['record']['queued'] == 'unknown'
+
+
+
+def test_the_footer_shape_comes_from_the_screen_that_was_judged(tmp_path, monkeypatch):
+    """The first capture, the one idle.second judged, has three continuation rows and holds; the next would pass."""
+    held = frames.framed('', status=(frames_status := '  GPT-6.2-Sol high · /w', '  a', '  b', '  c'))
+    passed, d, reads = run(tmp_path, monkeypatch, 'quiet', EXEC, held, frames.framed(''))
+    assert not passed and reads == 1 and d['background']['first_failed'] == 'continuation'
+    assert d['footer'] == dict(width=frames.WIDTH, status=len(frames_status), count=3,
+                               rows=[dict(cls='indented-2', cells=3)] * 3)
+
+
+def test_the_measured_two_rows_pass_quiet_with_their_shape_kept(tmp_path, monkeypatch):
+    from . import test_codex_background_177 as measured
+    text = frames.framed('', status=(measured.STATUS, measured.WRAPPED, measured.TAIL))
+    passed, d, _ = run(tmp_path, monkeypatch, 'quiet', EXEC, text)
+    assert passed and d['footer']['count'] == 2 and d['background'] == dict(result='rest', first_failed='passed')

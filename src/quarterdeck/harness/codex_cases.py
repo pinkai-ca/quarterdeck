@@ -230,6 +230,8 @@ def _detail(observe, name, seat, verdict, events, screen, rest, turn=None, *, la
         detail['screen_path'] = path
         judged = events.get('screen', {}).get('screen')
         detail['judged_screen'] = None if judged is None else _screen_fields(judged)
+        shape = getattr(seat.harness, 'footer_shape', None)
+        detail['footer'] = 'not-read' if judged is None or shape is None else shape(judged)  # the same screen
         names = events['background']['names'] if 'background' in events else None
         detail['background'] = dict(
             result=('not-read' if 'background' not in events else 'none' if names is None else 'rest' if names == ()

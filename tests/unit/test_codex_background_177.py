@@ -58,7 +58,8 @@ def test_the_status_title_may_say_background_without_being_a_count():
     'another footer': framed(ONE, footer='  ? for shortcuts'),
     'a draft in the box': framed('', box='synthetic draft'),
     'an extra unknown footer row': framed('', status=('  GPT-6.2-Sol high · /generated/workspace',
-                                                     '  generated · title row', '  generated extra row')),
+                                                     '  generated · title row', '  generated wrapped row',
+                                                     '  generated extra row')),
     'an unindented continuation': framed('', status=('  GPT-6.2-Sol high · /generated/workspace', 'generated row')),
     'other text in place': framed('• Generated text without the word'),
     'activity marker in the transcript': framed('', transcript='• Generated status (13s • esc to interrupt)'),
@@ -152,3 +153,50 @@ def test_tool_still_needs_positive_timed_successful_evidence(monkeypatch, tools)
 def test_the_status_row_alone_or_with_one_continuation_is_measured():
     one = framed('', status=('  GPT-6.2-Sol high · /generated/workspace',))
     assert read(one) == () and read(framed('')) == ()
+
+
+STATUS = '  GPT-6.2-Sol high · /generated/' + 'w' * 40  # 72 cells, as measured
+WRAPPED = '  ' + 'v' * 73  # 75 cells
+TAIL = '  ' + 't' * 8  # 10 cells
+
+
+@pytest.mark.parametrize('row', ['', ONE])
+def test_the_measured_two_row_continuation_at_the_qualification_path(row):
+    """Measured on the subscription at the fixed qualification's own disposable path: two indented rows."""
+    assert len(STATUS) == 72 and len(WRAPPED) == 75 and len(TAIL) == 10
+    text = framed(row, status=(STATUS, WRAPPED, TAIL))
+    assert read(text) == ((('terminal', 1),) if row else ())
+    assert codex._background_177_steps(NATIVE.screen(text), [l.rstrip() for l in text.rstrip().split('\n')])[1] == 'passed'
+
+
+@pytest.mark.parametrize('rows', [
+    (WRAPPED, TAIL, TAIL),  # three rows
+    (WRAPPED, ''),  # a blank row
+    (WRAPPED, RULE),  # a rule
+    (WRAPPED, '  ' + '─' * 30),  # an indented rule is still a rule
+    (WRAPPED, '  generated\x07row'),  # a row whose width cannot be measured
+    (WRAPPED, '   three-space indented'),
+    (WRAPPED, 'unindented'),
+    ('  ' + 'x' * (WIDTH + 5), TAIL),  # wider than the pane
+], ids=['three rows', 'blank', 'rule', 'indented rule', 'unmeasured width', 'other indent', 'unindented', 'wider than pane'])
+def test_neighbouring_continuations_still_hold(rows):
+    text = framed('', status=(STATUS, *rows))
+    assert read(text) is None
+    assert codex._background_177_steps(NATIVE.screen(text), [l.rstrip() for l in text.rstrip().split('\n')])[1] in (
+        'continuation', 'rules', 'status')
+
+
+def test_the_footer_shape_is_classes_and_counts_only():
+    shape = NATIVE.footer_shape(NATIVE.screen(framed('', status=(STATUS, WRAPPED, TAIL))))
+    assert shape == dict(width=WIDTH, status=72, count=2,
+                         rows=[dict(cls='indented-2', cells=75), dict(cls='indented-2', cells=10)])
+    many = NATIVE.footer_shape(NATIVE.screen(framed('', status=(STATUS, WRAPPED, '', RULE, TAIL, TAIL))))
+    assert many['count'] == 5 and [row['cls'] for row in many['rows']] == ['indented-2', 'blank', 'rule', 'indented-2']
+
+
+
+def test_unknown_widths_stay_unknown_and_zero_is_only_the_empty_row():
+    shape = NATIVE.footer_shape(NATIVE.screen(framed('', status=(STATUS, '  generated\x07row', '  ' + '─' * 30))))
+    assert shape['rows'] == [dict(cls='unmeasured', cells='unknown'), dict(cls='rule', cells=32)]
+    blank = NATIVE.footer_shape(NATIVE.screen(framed('', status=(STATUS, '', TAIL))))
+    assert blank['rows'][0] == dict(cls='blank', cells=0)

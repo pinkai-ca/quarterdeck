@@ -1221,6 +1221,7 @@ def test_a_held_quiet_keeps_every_sub_condition_through_teardown(origin, monkeyp
     assert detail['screen_path'] == 'skipped:unmeasured-form' and detail['own_at_rest'] == 'not-run'
     assert detail['background'] == dict(result='none', first_failed='type')
     assert detail['judged_screen']['result'] is True
+    assert detail['footer'] == dict(width=None, status=None, count=None, rows=[])  # the judged screen had no composer
     assert 'private' not in data and 'generated' not in data
 
 
