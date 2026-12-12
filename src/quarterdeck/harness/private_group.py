@@ -42,6 +42,18 @@ def _text(path: str) -> str | None:
         os.close(fd)
 
 
+def _absent(path: str) -> bool:
+    """The path is proved absent: lstat answers that nothing is there (FileNotFoundError). Any other answer, an entry
+    of any kind, or an error of any other kind (a part that is not a folder, a refused search) is not proof."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+    return False
+
+
 def local_only() -> bool:
     """The name service answers accounts and groups from local sources alone, as its own configuration says."""
     if (text := _text(NSSWITCH)) is None:
@@ -64,7 +76,7 @@ def local_only() -> bool:
         for source in sources:
             if source in LOCAL_SOURCES:
                 continue
-            if source == 'sss' and not os.path.lexists(SSS_SOCKET):
+            if source == 'sss' and _absent(SSS_SOCKET):
                 continue  # sssd named but not answering: no lookup socket
             return False
     return True

@@ -455,3 +455,26 @@ def test_a_name_service_configuration_that_is_not_root_s_or_is_writable_is_no_pr
     monkeypatch.setattr(private_group, 'SYSTEM_UID', os.getuid())
     conf.chmod(0o666)
     assert private_group.local_only() is False, 'writable by others'
+
+
+
+@pytest.mark.parametrize(('answer', 'expected'), [
+    (FileNotFoundError, True), (PermissionError, False), (NotADirectoryError, False), (OSError, False),
+    ('present', False)], ids=['absent', 'search refused', 'a part not a folder', 'another error', 'present'])
+def test_only_a_proved_absence_of_the_sss_socket_counts(tmp_path, monkeypatch, answer, expected):
+    from quarterdeck.harness import private_group
+    conf = tmp_path / 'nsswitch.conf'
+    conf.write_text('passwd: files systemd sss\ngroup: files systemd sss\n')
+    conf.chmod(0o644)
+    monkeypatch.setattr(private_group, 'NSSWITCH', str(conf))
+    monkeypatch.setattr(private_group, 'SYSTEM_UID', os.getuid())
+    real = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if path == private_group.SSS_SOCKET:
+            if answer == 'present':
+                return real(tmp_path)
+            raise answer(13, 'generated')
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(private_group.os, 'lstat', lstat)
+    assert private_group.local_only() is expected
