@@ -16,6 +16,7 @@ import pytest
 
 from quarterdeck import harness, input_receipt, post, record_follow, record_owner, watch
 from quarterdeck.harness import codex, codex_rollout, codex_usage, record_file, resume_target
+from quarterdeck.harness.service_scans import background_scans
 from quarterdeck.ledger import Ledger
 from tests.unit.test_codex_checkpoint_metadata import checkpoint
 
@@ -224,7 +225,7 @@ def test_service_coalesces_without_waiting_and_checks_the_append(record, monkeyp
 
     monkeypatch.setattr(codex, '_extend', blocked)
     deferred = []
-    with codex.background_scans(lambda: deferred.append(True)) as scans:
+    with background_scans(lambda: deferred.append(True)) as scans:
         try:
             with pytest.raises(record_file.RecordError, match='pending'):
                 receipt(record, 'first')
@@ -246,6 +247,16 @@ def test_service_coalesces_without_waiting_and_checks_the_append(record, monkeyp
         assert receipt(record, 'more') == 'delivered'
         assert calls[1] == len(line('session_meta', id='session') + turn('first', 'one'))
     assert not scans.worker.is_alive()
+
+
+def test_service_scan_context_closes_on_error(record):
+    with pytest.raises(RuntimeError, match='pass interrupted'):
+        with background_scans(lambda: None) as scans:
+            with pytest.raises(record_file.RecordError, match='pending'):
+                receipt(record, 'first')
+            raise RuntimeError('pass interrupted')
+    assert not scans.worker.is_alive()
+    assert receipt(record, 'first') == 'delivered'
 
 
 @pytest.mark.parametrize('name', ['launch.json', 'record', 'record-readers.jsonl', 'record-launches.jsonl'])

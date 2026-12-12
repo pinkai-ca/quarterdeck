@@ -30,3 +30,16 @@ def authorized(program):
     from . import codex_release
 
     return codex_release if program == codex_release.PROGRAM else None
+
+
+def register_reviewed_retry(verb, run):
+    """Bind the program's reviewed retry command to its qualification adapter."""
+    def source():
+        from . import claude_qualification
+        return claude_qualification
+
+    p = verb('release-qualify-claude-retry', run,
+             "take a Claude Code release check's one reviewed retry, on the captain's review message")
+    p.add_argument('digest', help="the staged executable's SHA-256, as its first attempt names it")
+    p.add_argument('--review', required=True, metavar='MESSAGE', help="the captain's review message id")
+    p.set_defaults(retry_source=source)

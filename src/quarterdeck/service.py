@@ -252,8 +252,8 @@ class Service:
         if (observe := getattr(stop, 'observe', None)) is not None:
             observe(getattr(self, 'log_path', None))  # its stop's rows go to this log, by a writer of their own
         try:
-            from .harness import codex
-            with stop.installed(), codex.background_scans(lambda: service_wait.defer(self)):
+            from .harness.service_scans import background_scans
+            with stop.installed(), background_scans(lambda: service_wait.defer(self)):
                 self.claim_service_start = None
                 try:
                     info = servicectl.lock_path(self.runtime).lstat()

@@ -357,10 +357,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('tag', help="the publisher's exact tag")
     p.add_argument('archive_sha256', help="the published archive's SHA-256")
     p.add_argument('--retry-proof', metavar='REVIEW', help='use the next reviewed qualification of the exact retained artifact')
-    p = verb('release-qualify-claude-retry', cmd_release_qualify_claude_retry,
-             "take a Claude Code release check's one reviewed retry, on the captain's review message")
-    p.add_argument('digest', help="the staged executable's SHA-256, as its first attempt names it")
-    p.add_argument('--review', required=True, metavar='MESSAGE', help="the captain's review message id")
+    from .harness import release_sources
+    release_sources.register_reviewed_retry(verb, cmd_release_qualify_retry)
     p = verb('release-unfreeze', cmd_release_review, 'release a frozen wave after operator review')
     p.set_defaults(review_verb='release-unfreeze')
     p.add_argument('program')
@@ -840,10 +838,10 @@ def cmd_release_qualify_route(args: argparse.Namespace) -> str:
     return program_rollout.qualify_route(seat_of(ship, args.seat), args.pool, args.proof)
 
 
-def cmd_release_qualify_claude_retry(args: argparse.Namespace) -> str:
+def cmd_release_qualify_retry(args: argparse.Namespace) -> str:
     from . import tended_access
-    from .harness import claude_qualification as qualification
 
+    qualification = args.retry_source()
     if tended_access.caller() is not None:
         raise ShipError("a release check's reviewed retry is taken from an operator shell")
     ship = load_ship(args)
