@@ -1010,54 +1010,53 @@ class Seat:
         except (OSError, start_attempt.Damaged):
             return None
 
-    def _start_decided(self, result: Launched | None) -> None:
-        """A few small reads, no scan: the newest attempt ('latest'), its decision and its marks. A launch with no
-        attempt is an old one, read as today. Its answer is kept while those files and the launch stand as they were
-        read (their stamps): launched() is read very often."""
+    def _decision_key(self, result: Launched | None) -> tuple | None:
+        """Bind a decision to the attempt whose marks we sampled and the exact launch checked."""
         from . import start_attempt
-        base = start_attempt.folder(self.trusted)
         try:
-            stamps = [trusted_cache.stamp(base / start_attempt.LATEST)]
-            kept = _DECIDED.get(str(base))
-            if kept is not None and kept[0] == stamps[0] and stamps[0] is not None:
-                folder = kept[1]
-                stamps += [trusted_cache.stamp(folder / name) for name in
-                           (start_attempt.DECISION, start_attempt.RETIRED, start_attempt.OPENED)]
-                stamps += [trusted_cache.stamp(self.trusted / trusted_files.LAUNCH)]
-                identity = None if result is None else (result.pane, result.pid, result.start)
-                if kept[2] == (tuple(stamps), identity):
-                    if kept[3] is not None:
-                        refused = LaunchUnreadable(kept[3][0])
-                        refused.undecided = kept[3][1]
-                        raise refused
-                    return
-        except OSError:
-            pass  # read whole below, which says why
+            latest = trusted_cache.link_stamp(start_attempt.folder(self.trusted) / start_attempt.LATEST)
+            if latest is None:
+                return None
+            newest = start_attempt.latest(self.trusted)
+            if newest is None or newest.id in _IN_HAND:
+                return None
+            marks = tuple(trusted_cache.link_stamp(newest.path / name) for name in
+                          (start_attempt.DECISION, start_attempt.RETIRED, start_attempt.OPENED))
+            launch = trusted_cache.stamp(self.trusted / trusted_files.LAUNCH)
+            identity = None if result is None else (result.pane, result.pid, result.start, result.at)
+            return newest.id, identity, (latest, *marks, launch)
+        except (OSError, start_attempt.Damaged):
+            return None  # the ordinary read below decides, including the reason for a hold
+
+    def _start_decided(self, result: Launched | None) -> None:
+        """Never keep an answer under marks published after the read that gave it."""
+        from . import start_attempt
+        base = str(start_attempt.folder(self.trusted))
+        started = trusted_cache.now()
+        before = Seat._decision_key(self, result)
+        kept = _DECIDED.get(base)
+        if before is not None and kept is not None and kept[0] == before:
+            if kept[1] is not None:
+                refused = LaunchUnreadable(kept[1][0])
+                refused.undecided = kept[1][1]
+                raise refused
+            return
+
+        _DECIDED.pop(base, None)
+
+        def keep(outcome):
+            if (before is not None and trusted_cache.certified(before[2], started)
+                    and before == Seat._decision_key(self, result)):
+                _DECIDED[base] = (before, outcome)
+
         try:
             Seat._start_decided_read(self, result)
         except LaunchUnreadable as refused:
             if start_attempt.MISMATCHED in str(refused):
-                _DECIDED.pop(str(base), None)  # it rests on a live process, whose end moves no stamp: read again
-            else:
-                Seat._keep_decided(self, base, result, (str(refused), refused.undecided))
+                raise  # the live process can end without moving a stamp
+            keep((str(refused), refused.undecided))
             raise
-        Seat._keep_decided(self, base, result, None)
-
-    def _keep_decided(self, base, result, outcome) -> None:
-        from . import start_attempt
-        try:
-            newest = start_attempt.latest(self.trusted)
-            if newest is None or newest.id in _IN_HAND:
-                _DECIDED.pop(str(base), None)  # nothing to keep, or this start's own, never kept
-                return
-            stamps = [trusted_cache.stamp(base / start_attempt.LATEST)]
-            stamps += [trusted_cache.stamp(newest.path / name) for name in
-                       (start_attempt.DECISION, start_attempt.RETIRED, start_attempt.OPENED)]
-            stamps += [trusted_cache.stamp(self.trusted / trusted_files.LAUNCH)]
-            identity = None if result is None else (result.pane, result.pid, result.start)
-            _DECIDED[str(base)] = (stamps[0], newest.path, (tuple(stamps), identity), outcome)
-        except (OSError, start_attempt.Damaged):
-            _DECIDED.pop(str(base), None)
+        keep(None)
 
     def _start_decided_read(self, result: Launched | None) -> None:
         from . import start_attempt

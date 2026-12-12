@@ -105,6 +105,13 @@ def ship(drydock, monkeypatch, tmp_path):
         svc.ledger.close()
 
 
+@pytest.fixture
+def stable_files(monkeypatch):
+    """Make unchanged stamps old enough to cache, even for files just written by the test."""
+    now = seatmod.trusted_cache.now()
+    monkeypatch.setattr(seatmod.trusted_cache, 'now', lambda: now + 3600 * 10**9)
+
+
 # -- the measured wait itself -------------------------------------------------------------------------------------
 
 def test_the_wait_is_measured_from_the_attempts_own_files_to_the_gates_own_bound(ship):
@@ -261,7 +268,7 @@ def test_an_unrelated_selection_error_alarms_as_ever(ship):
     assert ship.lines('held')[0]['error'] == 'worker-2: selection unknown: synthetic' and ship.alarmed()
 
 
-def test_a_kept_g1_still_names_its_attempt(ship):
+def test_a_kept_g1_still_names_its_attempt(ship, stable_files):
     """launched() keeps its answer by its files' stamps: the second reading, from the keep, is the same refusal."""
     attempt = ship.start()
     seat = ship.seats['worker-2']
@@ -401,3 +408,57 @@ def test_the_status_line_still_names_a_start_inside_the_bound(ship, selection):
         assert 'worker-2' in shown and 'not yet given its go' in shown, shown
         if selection:
             assert 'worker-2' in facts.needs_human, shown
+
+
+def test_go_arriving_during_the_read_releases_the_next_pass(ship, monkeypatch, stable_files):
+    """The service sees an undecided start just before the launcher publishes go."""
+    seat = ship.seats['worker-2']
+    attempt = ship.start()
+    decision = sa.Attempt.decision
+
+    def publish_after_read(current):
+        made = decision(current)
+        if current.id == attempt.id and made is None:
+            ship.go(attempt)
+        return made
+
+    monkeypatch.setattr(sa.Attempt, 'decision', publish_after_read)
+    with pytest.raises(LaunchUnreadable) as caught:
+        seat.launched()
+    assert caught.value.undecided == attempt.id
+    assert decision(attempt)['word'] == sa.GO
+    with service.Service.seat_guard(ship.svc, 'deliveries', seat):
+        raise caught.value
+    assert not ship.holds() and not ship.alarmed()
+    assert seat.launched().pane == '%2'
+
+
+def test_successor_arriving_during_the_read_waits_for_its_own_go(ship, monkeypatch, stable_files):
+    seat = ship.seats['worker-2']
+    attempt = ship.start()
+    ship.go(attempt)
+    decision = sa.Attempt.decision
+    successors = []
+
+    def replace_after_read(current):
+        made = decision(current)
+        if current.id == attempt.id and not successors:
+            successors.append(ship.start())
+        return made
+
+    monkeypatch.setattr(sa.Attempt, 'decision', replace_after_read)
+    seat.launched()
+    with pytest.raises(LaunchUnreadable) as caught:
+        seat.launched()
+    assert caught.value.undecided == successors[0].id
+
+
+def test_a_kept_go_checks_the_launch_time_even_for_the_same_process(ship, monkeypatch, stable_files):
+    seat = ship.seats['worker-2']
+    ship.go(ship.start())
+    launch = seat.launched()
+    monkeypatch.setattr(sa, 'ended', lambda made: False)
+    # A caller can have read an older record just before the launch file was updated.
+    older = replace(launch, at='2001-01-01T00:00:00+00:00')
+    with pytest.raises(LaunchUnreadable, match='not the one on file'):
+        seat._start_decided(older)
