@@ -120,24 +120,28 @@ class Timings:
     def measure(self, name, *, status=None):
         # New Service methods are carried automatically; other labels cannot
         # put runtime identities into the summary or create unbounded rows.
-        name = duty_name(name)
         wall, cpu = time.monotonic(), time.process_time()
         written = self.written()
         try:
             yield
         finally:
             elapsed, used = max(0.0, time.monotonic() - wall), max(0.0, time.process_time() - cpu)
-            row = self.rows.setdefault(name, dict(calls=0, wall=0.0, cpu=0.0, max_wall=0.0, max_cpu=0.0))
             after = self.written()
-            if written is not None and after is not None and after >= written:
-                row['ledger_writes'] = row.get('ledger_writes', 0) + after - written
-            row['calls'] += 1
-            row['wall'] += elapsed
-            row['cpu'] += used
-            row['max_wall'] = max(row['max_wall'], elapsed)
-            row['max_cpu'] = max(row['max_cpu'], used)
-            if status is not None:
-                self.record_status(status, elapsed, used)
+            count = after - written if written is not None and after is not None and after >= written else None
+            self.record_duration(name, elapsed, used, status=status, writes=count)
+
+    def record_duration(self, name, elapsed, used, *, status=None, writes=None):
+        """Record a completed duty, including a reader whose CPU clock belongs to another process."""
+        row = self.rows.setdefault(duty_name(name), dict(calls=0, wall=0.0, cpu=0.0, max_wall=0.0, max_cpu=0.0))
+        if writes is not None:
+            row['ledger_writes'] = row.get('ledger_writes', 0) + writes
+        row['calls'] += 1
+        row['wall'] += elapsed
+        row['cpu'] += used
+        row['max_wall'] = max(row['max_wall'], elapsed)
+        row['max_cpu'] = max(row['max_cpu'], used)
+        if status is not None:
+            self.record_status(status, elapsed, used)
 
     def record_status(self, sample, wall, cpu):
         modes = self.status_requests.setdefault(sample.trigger.value, {})

@@ -37,8 +37,18 @@ def synthetic_disk_room():
 
 
 def run_service(folder, release_fd):
-    with synthetic_disk_room():
+    from quarterdeck import status_worker
+    # The exec'd collector needs the same synthetic filesystem reading as both comparison clients.
+    code = ('import sys; sys.path.insert(0, sys.argv.pop(1)); '
+            'from tests.integration.test_status_service_reading_ordinary import run_collector; run_collector()')
+    with synthetic_disk_room(), patch.object(status_worker, 'COMMAND', (sys.executable, '-I', '-c', code, str(Path.cwd()))):
         serve(folder, release_fd)
+
+
+def run_collector():
+    from quarterdeck import status_worker
+    with synthetic_disk_room(), os.fdopen(int(sys.argv[1]), 'r+b') as channel:
+        status_worker._worker(channel, int(sys.argv[2]))
 
 
 def serve(folder, release_fd):

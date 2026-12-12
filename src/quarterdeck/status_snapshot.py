@@ -159,15 +159,30 @@ def publish(ship, reading, *, wall, monotonic, framework, stamp, post_observatio
         return
     envelope = dict(format=1, wall=wall, monotonic=monotonic, pid=os.getpid(), process_start=start,
                     ship=stamp, framework=framework)
-    _write(ship.runtime, NAME, dict(envelope, reading=value))
+    publish_documents(ship.runtime, documents(ship, value, post_observation, envelope))
+
+
+def documents(ship, value, post_observation, envelope):
+    """Make both projections from one reading, including its own title evidence. No publication here."""
+    result = {NAME: dict(envelope, reading=value)}
     try:
         titles, coverage, clock = _title_proof(ship, value, post_observation, envelope)
-        public = _projection(value, wall, titles, coverage)
+        public = _projection(value, envelope['wall'], titles, coverage)
         publication = dict(envelope, reading=public, title_clock=clock)
         if value['facts']['service'] == 'ok' and _public_complete(publication):
-            _write(ship.runtime, PUBLIC, publication)
+            result[PUBLIC] = publication
     except (OSError, KeyError, TypeError):
-        pass  # an unavailable companion does not stop ordinary status
+        pass
+    return result
+
+
+def publish_documents(runtime, prepared):
+    _write(runtime, NAME, prepared[NAME])
+    if PUBLIC in prepared:
+        try:
+            _write(runtime, PUBLIC, prepared[PUBLIC])
+        except OSError:
+            pass  # an unavailable companion does not stop ordinary status
 
 
 def _title_proof(ship, value, observation, envelope):

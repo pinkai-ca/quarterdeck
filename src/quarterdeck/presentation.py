@@ -350,7 +350,18 @@ def publish_collected(ship, tmux, framework, store, attempts, *, kept=None, door
 
 
 def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only, observed, metadata):
-    """Only the service writes this rendering, dating collection and publication separately."""
+    from . import status_snapshot
+    if kept is None and not (line_only or metadata):
+        status_snapshot.invalidate(ship.runtime)
+    prepared, collection = prepare(ship, tmux, framework, store, attempts, kept, door_seats, line_only, metadata,
+                                   os.getpid())
+    if not prepared:
+        return prepared, collection
+    return commit(ship, prepared, observed), collection
+
+
+def prepare(ship, tmux, framework, store, attempts, kept, door_seats, line_only, metadata, owner):
+    """Collect and render together. Only the owning service may commit the resulting documents."""
     from . import post, record_owner, ship as shipmod, status_snapshot, watch
     from .harness import reading_scope
 
@@ -361,8 +372,6 @@ def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only
         if metadata and not isinstance(kept, watch.Collection):
             return None, kept
         whole = not (line_only or metadata)
-        if whole:
-            status_snapshot.invalidate(ship.runtime)
         current = shipmod.load(ship.folder)
         observe_store = (((current.runtime / 'post' / 'store').absolute(),
                          lambda: status_snapshot.post_generation(current.runtime)) if whole else None)
@@ -384,34 +393,64 @@ def _publish(ship, tmux, framework, store, attempts, kept, door_seats, line_only
             return None, kept
     headline = headlines.cache_document(facts) if isinstance(facts, watch.Facts) else None
     line = headlines.render(headline) if headline is not None else headlines.bound_text(facts.line())
-    beat = servicectl.read_heartbeat(ship.runtime)
-    start = process_start(os.getpid())
-    if (facts.service != 'ok' or beat is None or beat[0] != os.getpid() or start is None
-            or not servicectl.alive(ship.runtime) or fingerprint(ship.file) != stamp):
+    start = process_start(owner)
+    if facts.service != 'ok' or start is None or fingerprint(ship.file) != stamp:
         return False, None
-    data = dict(format=1, wall=wall, written=time.time_ns(), monotonic=monotonic, pid=os.getpid(), process_start=start,
-                ship=stamp, framework=framework, line=line, headline=headline, accounting=getattr(facts, 'accounting', None),
+    envelope = dict(format=1, wall=wall, monotonic=monotonic, pid=owner, process_start=start,
+                    ship=stamp, framework=framework)
+    data = dict(envelope, line=line, headline=headline, accounting=getattr(facts, 'accounting', None),
                 ledger_recovery=getattr(facts, 'ledger_recovery', []),
                 retirement=getattr(facts, 'retirement', None),
                 operational_notices=getattr(facts, 'operational_notices', []))
     if headline is not None:
         data['alerts'] = headlines.details(facts)
+    documents = None
+    if whole_reading is not None:
+        from . import output
+        value = output.value(whole_reading)
+        if status_snapshot._complete(value) and value['service'] == 'ok':
+            documents = status_snapshot.documents(current, value, post_observation, envelope)
+    return dict(data=data, documents=documents, whole=whole_reading is not None, metadata=metadata), collection
+
+
+def mark_pending_post(data):
+    """Keep both local and tended readers aware of unverified post alerts without redating the reading."""
+    note = 'post alerts updating'
+    headline = headlines.recover_document(data['headline'])
+    headline = headline._replace(immediate=(headlines.note(note, note), *headline.immediate))
+    data['headline'] = headline
+    data['line'] = headlines.render(headline)
+    data['alerts'].insert(0, note)
+
+
+def commit(ship, prepared, observed=None):
+    from . import status_snapshot
+
+    data = prepared['data']
+    beat = servicectl.read_heartbeat(ship.runtime)
+    if (beat is None or beat[0] != os.getpid() or data['pid'] != os.getpid()
+            or process_start(os.getpid()) != data['process_start']
+            or not servicectl.alive(ship.runtime) or fingerprint(ship.file) != data['ship']):
+        return False
+    data['written'] = time.time_ns()
     text = json.dumps(data, allow_nan=False) + '\n'
     if len(text.encode('utf-8')) > MAX_BYTES and 'alerts' in data:
         del data['alerts']  # the bounded headline remains usable on unusually crowded ships
         text = json.dumps(data, allow_nan=False) + '\n'
-    if metadata:
+    if prepared['metadata'] or prepared['whole']:
         status_snapshot.invalidate(ship.runtime)
     path = ship.runtime / NAME
     temporary = path.with_suffix('.tmp')
     temporary.write_text(text)
     os.replace(temporary, path)
-    if whole_reading is not None:
-        status_snapshot.publish(current, whole_reading, wall=wall, monotonic=monotonic,
-                                framework=framework, stamp=stamp, post_observation=post_observation)
+    if prepared['whole']:
+        beat = servicectl.read_heartbeat(ship.runtime)
+        if (prepared['documents'] is not None and beat is not None and beat[0] == os.getpid()
+                and servicectl.alive(ship.runtime) and fingerprint(ship.file) == data['ship']):
+            status_snapshot.publish_documents(ship.runtime, prepared['documents'])
     if observed is not None:
-        observed.line = line
-    return True, collection
+        observed.line = data['line']
+    return True
 
 
 def command_folder(argv):

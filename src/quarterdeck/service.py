@@ -147,6 +147,7 @@ class Service:
                                if follow_geometry.disposable(ship, tmux) else None)
         self.drop_filer = post.FilingSlice()
         self.filed_recipients = {}  # insertion order, one hint per recipient, never delivery authority
+        self.batch_tried = {}  # IDs already visited in an interrupted automatic sweep, never saved messages
         self.delivery_ready = False
         self.quick_request_scan = None
         self.quick_request_retry = None
@@ -243,6 +244,10 @@ class Service:
         coverage = getattr(arrivals, 'coverage', None)
         if coverage is not None:
             arrivals.pace()
+        from .status_worker import Reader
+        # A standalone ship always has an explicit socket. An embedded, in-memory transport cannot
+        # be reconstructed in another interpreter and must retain its own synchronous publisher.
+        self.status_reader = Reader() if getattr(getattr(self, 'tmux', None), 'socket', None) else None
         stop = Stop(self.runtime, self.lock)
         if (observe := getattr(stop, 'observe', None)) is not None:
             observe(getattr(self, 'log_path', None))  # its stop's rows go to this log, by a writer of their own
@@ -279,6 +284,7 @@ class Service:
                     self.timings().publish(self.log)
         finally:
             try:
+                status_closed = self.status_reader is None or self.status_reader.close()
                 arrival_status.clear()
                 arrivals.close()
                 beat_stop.set()
@@ -293,7 +299,7 @@ class Service:
             if (unwound := getattr(stop, 'unwound', None)) is not None:
                 observations_closed = unwound(ledger_close_ms=ledger_close_ms)
                 self.shutdown_complete = (
-                    observations_closed is True and accounting_closed and ledger_closed
+                    observations_closed is True and accounting_closed and ledger_closed and status_closed
                     and shutdown.journals_clear(self.runtime))
 
     def _rest(self, arrivals, started, covered):
@@ -303,6 +309,7 @@ class Service:
         rest = self.rest
         driver = getattr(self, 'account_driver', None)
         if (getattr(self, 'pass_had_work', True)
+                or getattr(getattr(self, 'status_reader', None), 'job', None) is not None
                 or getattr(self, 'filed_recipients', None)
                 or getattr(self, 'quick_request_scan', None) is not None
                 or getattr(self, 'stale_claims_pending', False)
@@ -625,6 +632,8 @@ class Service:
                 self.heartbeat()
                 self.drain_drops()
                 self.drain_deliveries()
+                if getattr(self, 'status_reader', None) is not None:
+                    self.status_due()
         finally:
             self.next_mail_check = time.monotonic() + MAIL_CHECK_SECONDS
             self.loop_stamp(duty)
@@ -755,6 +764,10 @@ class Service:
 
     def _status_due(self) -> None:
         now = time.monotonic()
+        reader = getattr(self, 'status_reader', None)
+        if reader is not None and reader.job is not None:
+            self.finish_status(reader, now)
+            return
         if self.status_checked is not None and self.status_checked <= now < self.next_status:
             return
         reversed_clock = self.status_checked is not None and now < self.status_checked
@@ -763,7 +776,7 @@ class Service:
             sessions = [session.title for session in self.ship.sessions.values()]
             demand = self.tmux.clients_attached(sessions) if hasattr(self.tmux, 'clients_attached') else None
             profile = getattr(self, 'status_profile', None)  # an asked profile collects whether or not anyone watches
-            from . import status_snapshot
+            from . import status_snapshot, status_worker
 
             headless = demand is False and profile is None
             whole_stale = getattr(self, 'status_whole_stale', False)
@@ -774,7 +787,8 @@ class Service:
             whole_owed = not line_only and (getattr(self, 'status_last_line_only', False)
                                             or whole_stale and requested)
             # Headless readers use the periodic publication. A newly requested whole reading is due at once.
-            if (headless and not whole_owed and not reversed_clock and self.status_inputs is not None
+            pending_post = reader is not None and reader.pending_post
+            if (headless and not pending_post and not whole_owed and not reversed_clock and self.status_inputs is not None
                     and now < getattr(self, 'status_refresh', 0.0)):
                 return
             files = service_status.inputs(self.ship)
@@ -783,8 +797,8 @@ class Service:
             # Accounting transitions are post refreshes. Non-post changes keep their own guard;
             # the periodic deadline is renewed only by a full collection.
             accounting = accounting_health.visible(self).shown()
-            post_now, other_now = (service_status.split(self.ship, files) if isinstance(files, tuple)
-                                   else ((), files))
+            split = service_status.split if reader is None else status_worker.split
+            post_now, other_now = split(self.ship, files) if isinstance(files, tuple) else ((), files)
             last = getattr(self, 'status_inputs', None)
             # (A post refresh with no kept collection collects in full: publish_status falls back.)
             periodic_due = now >= getattr(self, 'status_refresh', 0.0)
@@ -794,7 +808,11 @@ class Service:
             if isinstance(other_now, tuple) and (last is None or before != other_now) and facts is not None:
                 before = facts.before(self, before, other_now)
             other_due = last is not None and other_now != before and now >= getattr(self, 'status_full_after', 0.0)
-            post_changed = last is not None and (post_now != last[0] or accounting != last[2])
+            post_changed = last is not None and (pending_post or post_now != last[0] or accounting != last[2])
+            # An asynchronous post result must never reinstall a line from before an already observed alarm.
+            if reader is not None and last is not None and before != other_now and not other_due:
+                (self.runtime / presentation.NAME).unlink(missing_ok=True)
+                other_due = post_changed
             if forced or other_due:
                 request = ('full', frozenset())
                 trigger = next(reason for applies, reason in (
@@ -832,6 +850,14 @@ class Service:
                 (sample.metadata_sources, sample.metadata_unknown_families,
                  sample.metadata_trusted_other_kinds) = service_status.metadata_attribution(
                     self.ship, before, other_now)
+            if reader is not None:
+                try:
+                    reader.start(self, files, (post_now, other_now, accounting), sample, line_only, profile)
+                except Exception:
+                    reader.close()
+                    service_wait.defer(self)
+                    raise
+                return
             duty = {'full': 'status', 'post': 'status_post', 'metadata': 'status_metadata'}[request[0]]
             with self.timings().measure(duty, status=sample):
                 if profile is not None and request[0] == 'full':
@@ -843,23 +869,8 @@ class Service:
             if published is False:
                 service_wait.defer(self)
                 return
-            if getattr(getattr(self, 'status_kept', None), 'pending_work', False):
-                service_wait.defer(self)
-            # Remember the inputs observed before collection. A post refresh still owes all metadata changes.
-            done = self.status_done or request[0]
-            finished = time.monotonic()
-            if done == 'full':
-                self.status_last_line_only = line_only
-                self.status_refresh = finished + self.ship.status_refresh
-            if done in ('full', 'metadata'):
-                self.status_whole_stale = done == 'metadata'
-                self.status_full_after = finished + FULL_STATUS_INTERVAL
-            if done != 'post' and facts is not None:
-                if isinstance(other_now, tuple):
-                    facts.accept()
-                else:
-                    facts.clear()
-            self.status_inputs = (post_now, last[1] if done == 'post' else other_now, accounting)
+            self.accept_status(self.status_done or request[0], line_only, (post_now, other_now, accounting),
+                               getattr(getattr(self, 'status_kept', None), 'pending_work', False))
         except Exception as error:
             self.log('error', step='publish_status', error=repr(error), trace=traceback.format_exc())
         finally:
@@ -868,8 +879,81 @@ class Service:
             # here prevents the next duty/resting loop from being already overdue.
             self.next_status = time.monotonic() + STATUS_INTERVAL
 
+    def finish_status(self, reader, now):
+        job = reader.job
+        sample = job.sample
+        duty = {'full': 'status', 'post': 'status_post', 'metadata': 'status_metadata'}[sample.mode.value]
+        cpu = 0.0
+        try:
+            packet = reader.poll(self, now)
+            if packet is None:
+                return
+            cpu = packet['cpu']
+            sample.mode = service_timing.StatusMode(packet['observed'])
+            prepared = packet['prepared']
+            if job.obsolete:
+                self.status_checked = None  # take the newest request at the next boundary
+                self.status_refresh = 0
+                service_wait.defer(self)
+                return
+            if not prepared or prepared['data']['framework'] != self.status_framework:
+                raise ValueError('status collection refused or copy changed')
+            if job.traffic:
+                presentation.mark_pending_post(prepared['data'])
+            self.status_sample = sample
+            self.status_prepared = prepared
+            self.status_done = packet['mode']
+            try:
+                if not self.publish_status():
+                    raise ValueError('status owner or declaration changed')
+            finally:
+                self.status_prepared = self.status_sample = None
+            reader.reuse = job.generation
+            reader.pending_post = job.traffic
+            sample.failed = False
+            self.accept_status(packet['mode'], job.line_only, job.inputs, packet['pending'])
+        except Exception as error:
+            reader.close()
+            self.status_refresh = 0
+            service_wait.defer(self)
+            try:
+                from .status_worker import publications
+                if publications(self.runtime) == job.outputs:
+                    (self.runtime / presentation.NAME).unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.log('error', step='publish_status', error=repr(error))
+        finally:
+            if reader.job is None:
+                if job.profile is not None and getattr(self, 'status_profile', None) is job.profile:
+                    self.status_profile = None
+                self.timings().record_duration(duty, max(0, time.monotonic() - job.started), cpu, status=sample)
+                self.next_status = time.monotonic() + STATUS_INTERVAL
+
+    def accept_status(self, done, line_only, inputs, pending):
+        """Only a successful publication accepts input stamps and renews the corresponding deadlines."""
+        if pending:
+            service_wait.defer(self)
+        post_now, other_now, accounting = inputs
+        finished = time.monotonic()
+        if done == 'full':
+            self.status_last_line_only = line_only
+            self.status_refresh = finished + self.ship.status_refresh
+        if done in ('full', 'metadata'):
+            self.status_whole_stale = done == 'metadata'
+            self.status_full_after = finished + FULL_STATUS_INTERVAL
+            facts = getattr(self, 'status_facts', None)
+            if facts is not None:
+                if isinstance(other_now, tuple):
+                    facts.accept()
+                else:
+                    facts.clear()
+        self.status_inputs = (post_now, self.status_inputs[1] if done == 'post' else other_now, accounting)
+
     def publish_status(self) -> bool:
         """Publish a full or partial collection. A declined refresh falls back to a full read."""
+        if (prepared := getattr(self, 'status_prepared', None)) is not None:
+            return presentation.commit(self.ship, prepared, self.status_sample)
         if getattr(self, 'journal_reader', None) is None:
             self.journal_reader = pending_delivery.JournalReader()
         mode, door_seats = getattr(self, 'status_request', ('full', frozenset()))
@@ -1438,6 +1522,8 @@ class Service:
                     if pending and seat.is_up:
                         service_wait.defer(self)
                         self.deliver(seat, pending)
+                    elif getattr(self, 'batch_tried', None):
+                        self.batch_tried.pop(seat.name, None)
                     self.needs_human(seat)
 
     def human_wake_error(self, seat: Seat, phase: str, error: Exception, *, publish: bool = True) -> None:
@@ -1632,12 +1718,29 @@ class Service:
             messages = [message for message in messages if not message_held(self.runtime, seat.name, message.id)]
         latest = self.attempts.last_results(seat.name)
         ordered = sorted(messages, key=lambda message: latest.get(message.id) == "withheld")
+        automatic = not resend and getattr(self, 'delivery_ready', False)
+        if automatic:
+            deadline = time.monotonic() + MAIL_CHECK_SECONDS
+            tried = self.batch_tried.pop(seat.name, set())
+            if tried:
+                # A held first item can remain due. Finish the sweep before trying it again.
+                tried.intersection_update(message.id for message in ordered)
+                ordered = [message for message in ordered if message.id not in tried]
         lines = []
-        for message in ordered:
+        for index, message in enumerate(ordered):
             lines.append(self._deliver_current(seat, message, resend, carried_head))
             reading = Door(seat).reading()
             if not reading.open and reading.clears != "dismissable":
                 break  # an occupied or uncertain door holds every remaining item
+            if automatic and index + 1 < len(ordered):
+                tried.add(message.id)
+                another = len(self.filed_recipients) > int(seat.name in self.filed_recipients)
+                if another or time.monotonic() >= deadline:
+                    # Only queue the continuation here. Exit the claim before filing or opening any door.
+                    self.batch_tried[seat.name] = tried
+                    self.filed_recipients.pop(seat.name, None)
+                    self.filed_recipients[seat.name] = None
+                    break
         return "\n".join(lines)
 
     def _deliver(self, seat: Seat, message: post.Message, resend: bool = False) -> str:
