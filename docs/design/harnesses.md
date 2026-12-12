@@ -223,6 +223,27 @@ binding is dropped once the private folder is gone. A ship found anywhere in a d
 is refused, never run as an ordinary ship. No ordinary reseed writes over a
 staged link.
 
+Before any input, the collector checks each start's launch record against the
+seat's own adapter: the version, pin, program, remote control, resume and
+arguments. A fresh start's arguments include the one conversation argument its
+launch adds: `--session-id` with the session of the seat's registered scratch
+binding, in the place the binding's `apply` puts it, and nothing else. Its joined
+baseline record must be that session's, or it holds as `baseline record
+contradictory`. A resume keeps the adapter's exact arguments.
+
+Each check that can end a start fails as `launch failed`, as before, with a
+second detail line `launch check: <cause>`. The cause is one fixed word from a
+closed set (`claude_qualification.LAUNCH_CAUSES`). Where the seat's own launch
+raised, the line adds the exception's class name when it is on a fixed list,
+and `other` when it is not. No message, path, argument or environment is kept.
+The hold report names the cause only when the line is exactly one of those
+labels. The record shapes of a failed start keep the cause, the class and the
+shared pool's sign-in as one word: `valid`, `renewable`, `expired`, `unknown` or
+`unreadable`. A result saved before these lines existed still reads as it did.
+
+From 3 December, when fresh Claude launches began to add the conversation
+argument, until this check took it in, every baseline start failed this way.
+
 | Stage | Input budget | Evidence |
 | --- | --- | --- |
 | Baseline start | Zero | Verified executable and version, fresh owned launch without an opening input, and an empty signed-in idle composer with measured geometry |

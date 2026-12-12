@@ -2,7 +2,7 @@
 
 import codecs
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -17,6 +17,7 @@ import time
 from ..door import Door
 from ..jail_environment import service_environment
 from ..seat import process_alive
+from ..ship import ShipError
 from ..tmux import PrivateTmuxPathTooLong, Tmux, TmuxError
 from . import claude_admission as forms
 from . import claude_qualification_evidence as evidence
@@ -28,6 +29,7 @@ from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, PRIVATE_PATH_
                                    CANDIDATE_COMPOSER_UNPROVED, STATUSLINE_FAILED,
                                    REMOTE_TEARDOWN, REMOTE_UNREADABLE, SAFE_STOPS, Stop, WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, capture_bound, private_seat
+from . import claude_qualification as qualification
 from .claude_qualification_hook import FOREGROUND
 from .claude_children import child_paths
 from .record_file import MiB, PastBound, open_record, read_bytes
@@ -163,6 +165,48 @@ def private_retained(folder: Path) -> bool:
                or os.path.lexists(runtime / 'seats' / name / 'home') for name in seats)
 
 
+def launched_argv(seat, saved, expected):
+    """The argv the seat's own launch gives: the adapter's, and for a new Claude conversation the scratch binding's
+    session argument, which the launch adds (harness/scratch.py) and the seat's registry proves is its own."""
+    from . import scratch
+
+    argv = list(expected.argv)
+    if saved.resume is not None or saved.argv[1:2] != ['--session-id'] or len(saved.argv) < 3:
+        return argv, None  # a resume keeps the adapter's exact arguments
+    try:
+        bound = scratch.choose(seat, saved.argv[2])  # only this seat's registered binding of that session
+    except ShipError:
+        bound = None
+    if bound is None or str(bound.session) != saved.argv[2]:
+        raise qualification.LaunchFailed(qualification.CAUSE_SCRATCH)
+    return list(replace(bound, fresh=True).apply(expected).argv), str(bound.session)
+
+
+def same_session(recorded, bound) -> bool:
+    from uuid import UUID
+
+    try:
+        return UUID(str(recorded)) == UUID(bound)
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+SIGN_IN_WORDS = ('valid', 'renewable', 'expired', 'unknown')
+
+
+def pool_sign_in(host) -> str:
+    """The shared pool's sign-in as a fixed word, read after a failed start: never a token, path or account."""
+    from .. import credential
+
+    try:
+        pool = host.baseline.pool
+        source = credential.pool_file(pool)
+        word = credential.sign_in_status(pool, source, datetime.now(timezone.utc)) if source is not None else 'unknown'
+    except Exception:
+        return 'unreadable'
+    return word if word in SIGN_IN_WORDS else 'unknown'
+
+
 @contextmanager
 def open_collector(origin, candidate, executable):
     parent = forms.location(origin.runtime, candidate.sha256)
@@ -183,8 +227,9 @@ def open_collector(origin, candidate, executable):
             tmux = Tmux.private(origin.runtime, use_environment=False, environment=service_environment(os.environ))
         except TmuxError as error:
             scratch.rmdir()
-            reason = PRIVATE_PATH_TOO_LONG if isinstance(error, PrivateTmuxPathTooLong) else 'launch failed'
-            raise Stop(reason) from None
+            if isinstance(error, PrivateTmuxPathTooLong):
+                raise Stop(PRIVATE_PATH_TOO_LONG) from None
+            raise qualification.LaunchFailed(qualification.CAUSE_PRIVATE_SERVER, error) from None
 
         def close_server():
             if not tmux.close():
@@ -211,6 +256,7 @@ def open_collector(origin, candidate, executable):
             yield collector
         finally:
             stopped = sys.exception()
+            collector.note_launch(stopped)  # before finish.close saves the shapes: a failed start is named in them
             if (isinstance(stopped, Stop) and str(stopped) in GUARD_STOPS and collector.baseline_ready
                     and collector.baseline_attempt['stage'] == 'not reached'):
                 # The coordinator checked its guard before it could issue the baseline input reservation.
@@ -283,6 +329,8 @@ class Collector:
         self.origin = origin  # the ship whose pool the private seat shares: its ledger is the allowance status reads
         self.model_selection = None  # the current model the screen step re-selected, proved at the wrapped input
         self.composer_frames = {}  # 'empty', 'held', 'folded': the frames the inputs already showed (composer)
+        self.launch_failure = None  # the fixed cause of a failed start, and the pool's sign-in read after it
+        self.bound_session = None  # a new conversation's session, as its launch named it: its record must be it
 
     def wait(self, ticket, observe, *, deadline=None):
         next_guard = time.monotonic()
@@ -345,18 +393,34 @@ class Collector:
                 return frame
         return None
 
+    def note_launch(self, stopped):
+        """After a start that failed: its one fixed cause, and the shared pool's sign-in as a fixed word."""
+        if not isinstance(stopped, qualification.LaunchFailed) or self.launch_failure is not None:
+            return
+        self.launch_failure = dict(stopped.fields(), pool_sign_in=pool_sign_in(self.host))
+
     def started(self, seat, artifact, resumed):
         self.seat, self.door = seat, Door(seat)
+        failed = qualification.LaunchFailed
         saved = seat.launched()
         pin = seat.ship.program_pins[forms.PROGRAM]
-        if (saved is None or saved.version != artifact.version or pin.sha256 != artifact.sha256
-                or saved.harness != forms.PROGRAM or not seat.spec.remote_control
-                or (saved.resume is not None) != resumed):
-            raise Stop('launch failed')
+        if saved is None:
+            raise failed(qualification.CAUSE_NO_RECORD)
+        for cause, wrong in ((qualification.CAUSE_VERSION, saved.version != artifact.version),
+                             (qualification.CAUSE_PIN, pin.sha256 != artifact.sha256),
+                             (qualification.CAUSE_HARNESS, saved.harness != forms.PROGRAM),
+                             (qualification.CAUSE_REMOTE_CONTROL, not seat.spec.remote_control),
+                             (qualification.CAUSE_RESUME, (saved.resume is not None) != resumed)):
+            if wrong:
+                raise failed(cause)
         brief = seat.ship.runtime / 'brief' / f'{seat.name}.md'
         expected = seat.harness.launch(seat.adapter_spec(), seat.pool, seat.home, brief, saved.resume, None)
-        if saved.argv != list(expected.argv) or saved.argv[0] != str(pin.path):
-            raise Stop('launch failed')
+        if saved.argv[:1] != [str(pin.path)]:
+            raise failed(qualification.CAUSE_PROGRAM)
+        argv, session = launched_argv(seat, saved, expected)
+        if saved.argv != argv:
+            raise failed(qualification.CAUSE_ARGUMENTS)
+        self.bound_session = session
         self.saved = saved
         self.require_launch()
         self.launch = dict(pane=saved.pane, pid=saved.pid, start=saved.start, at=saved.at, version=saved.version,
@@ -389,7 +453,7 @@ class Collector:
             prefix=self.prefix, baseline=self.baseline_record, baseline_launch=self.baseline_launch,
             turn=self.baseline_turn, ready=self.baseline_ready, resume=self.resume_record,
             resume_checked=self.resume_checked, cleanup=found[0] if found else None, attempt=self.baseline_attempt,
-            failures=self.failures, frames=self.frames, remote=self.remote)
+            failures=self.failures, frames=self.frames, remote=self.remote, launch_failure=self.launch_failure)
 
     def capture(self, name, fields):
         case = forms.BY_NAME[name]
@@ -564,6 +628,8 @@ class Collector:
             snapshot = joined_record(self.seat, path)
             if snapshot is None:
                 raise Stop('baseline record unavailable')
+            if self.bound_session is not None and not same_session(snapshot[2], self.bound_session):
+                raise Stop('baseline record contradictory')  # not the conversation its launch named
             if self.baseline_seen is not None and not self.same_prefix(snapshot, self.baseline_seen):
                 raise Stop('baseline record changed')
             if self.seat.join().record != path or inventory() != paths:
@@ -1093,7 +1159,7 @@ class Collector:
         except (OSError, ValueError, TmuxError, Exception) as error:
             if isinstance(error, Stop):
                 raise
-            raise Stop('launch failed') from None
+            raise qualification.LaunchFailed(qualification.CAUSE_RESTART, error) from None
         self.started(self.seat, self.candidate, resumed=True)
         if self.wait(ticket, lambda: self.ready('candidate ready')) is None:
             raise Stop(CANDIDATE_COMPOSER_UNPROVED)

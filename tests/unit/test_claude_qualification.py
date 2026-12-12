@@ -1659,6 +1659,11 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             reason = START_HOLDS[missing]
             assert state.result.details[0] == reason
             assert state.result.stage == forms.Step.BASELINE_START
+            if missing == 'implicit-opening':  # which launch check failed, by its fixed word, in result and report
+                assert state.result.details[1] == 'launch check: arguments'
+                assert all('The launch check that failed was arguments.' in message.body for message in reports)
+            else:
+                assert not any(line.startswith('launch check:') for line in state.result.details)
         elif missing in TURN_HOLDS:
             reason = TURN_HOLDS[missing]
             assert state.result.details[0] == reason
@@ -1726,6 +1731,11 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                 assert connected['branch'] == 'connected' and connected['triples']
                 assert all(part['measured_pointer'] and part['status'] and part['event']
                            for part in connected['triples'])
+        if missing == 'implicit-opening':
+            assert shapes['launch_failure']['cause'] == 'arguments' and shapes['launch_failure']['error_class'] is None
+            assert shapes['launch_failure']['pool_sign_in'] in (*collector.SIGN_IN_WORDS, 'unreadable')
+        else:
+            assert 'launch_failure' not in shapes
         if missing in START_HOLDS:
             assert saved['status'] == 'unavailable'
             assert shapes['baseline_input_time'] == 'unavailable'

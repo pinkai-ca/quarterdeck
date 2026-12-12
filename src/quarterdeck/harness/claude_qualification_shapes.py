@@ -207,7 +207,7 @@ def failure(item, *, aliases):
 
 def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False, ready=False,
                 resume=None, resume_checked=False, cleanup=None, attempt=None, failures=None, frames=None,
-                remote=None):
+                remote=None, launch_failure=None):
     base_lines, baseline_lines, resume_lines, cleanup_lines = map(_lines, (prefix, baseline, resume, cleanup))
     zero = _input_time(baseline_launch, prefix, base_lines) or _input_time(baseline_launch, baseline, baseline_lines)
     aliases = {}
@@ -223,4 +223,5 @@ def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False,
             'baseline_turn_proved': turn, 'baseline_ready_proved': ready,
             'saved_prefix': saved, 'resume_comparison': resumed, 'before_cleanup': final,
             'failures': {name: failure(item, aliases=aliases) for name, item in sorted((failures or {}).items())},
-            'frames': dict(sorted((frames or {}).items())), 'remote': dict(sorted((remote or {}).items()))}
+            'frames': dict(sorted((frames or {}).items())), 'remote': dict(sorted((remote or {}).items())),
+            **({'launch_failure': dict(launch_failure)} if launch_failure is not None else {})}

@@ -130,6 +130,55 @@ class Stop(Exception):
     """The transport may stop at any action boundary without retrying it."""
 
 
+LAUNCH_FAILED = 'launch failed'
+# Which step or check ended a start, each a fixed word: never an exception's text, a path, an argument or the
+# environment. 'start' and 'restart' are the seat's own launch raising; the rest are the launch record's checks.
+CAUSE_PRIVATE_SERVER = 'private server'
+CAUSE_START = 'start'
+CAUSE_RESTART = 'restart'
+CAUSE_NO_RECORD = 'no launch record'
+CAUSE_VERSION = 'version'
+CAUSE_PIN = 'pin'
+CAUSE_HARNESS = 'harness'
+CAUSE_REMOTE_CONTROL = 'remote control'
+CAUSE_RESUME = 'resume'
+CAUSE_SCRATCH = 'conversation binding'
+CAUSE_ARGUMENTS = 'arguments'
+CAUSE_PROGRAM = 'program'
+LAUNCH_CAUSES = (CAUSE_PRIVATE_SERVER, CAUSE_START, CAUSE_RESTART, CAUSE_NO_RECORD, CAUSE_VERSION, CAUSE_PIN,
+                 CAUSE_HARNESS, CAUSE_REMOTE_CONTROL, CAUSE_RESUME, CAUSE_SCRATCH, CAUSE_ARGUMENTS, CAUSE_PROGRAM)
+# An exception's class is kept only by one of these names; any other is 'other'.
+ERROR_CLASSES = ('ShipError', 'KeyRefused', 'OSError', 'FileNotFoundError', 'FileExistsError', 'PermissionError',
+                 'TimeoutError', 'TmuxError', 'TmuxNoServer', 'TmuxUnanswered', 'PrivateTmuxError', 'ValueError')
+LAUNCH_CHECK = 'launch check: '  # the result detail's prefix; its value is a cause, with a class in brackets
+# Every detail line a failed start can leave, exactly: a report renders only a line that is one of these.
+LAUNCH_LABELS = frozenset([LAUNCH_CHECK + cause for cause in LAUNCH_CAUSES]
+                          + [f'{LAUNCH_CHECK}{cause} ({name})' for cause in LAUNCH_CAUSES
+                             for name in (*ERROR_CLASSES, 'other')])
+
+
+def error_class(error) -> str | None:
+    if error is None:
+        return None
+    name = type(error).__name__
+    return name if name in ERROR_CLASSES else 'other'
+
+
+class LaunchFailed(Stop):
+    """'launch failed', with the one fixed cause that ended the start."""
+
+    def __init__(self, cause: str, error: BaseException | None = None):
+        super().__init__(LAUNCH_FAILED)
+        self.cause = cause if cause in LAUNCH_CAUSES else 'other'
+        self.error_class = error_class(error)
+
+    def detail(self) -> str:
+        return LAUNCH_CHECK + self.cause + (f' ({self.error_class})' if self.error_class else '')
+
+    def fields(self) -> dict:
+        return dict(cause=self.cause, error_class=self.error_class)
+
+
 def _blocked(sweep, clock) -> str | None:
     try:
         reading = sweep()
@@ -394,6 +443,8 @@ def _measure(runtime, folder, candidate, baseline, *, prior, transport, executab
     except Stop as error:
         reason = str(error)
         reasons = (reason if reason in SAFE_STOPS else 'witness held',)
+        if isinstance(error, LaunchFailed):
+            reasons += (error.detail(),)  # which check ended the start, by its fixed word
         previous = error.__cause__ or error.__context__
         if (reason == PRIVATE_RENEWAL_HELD or stage == Step.BASELINE_INPUT) and isinstance(previous, Stop):
             # The cleanup's hold names itself first; retain the reason that began the cleanup.
@@ -596,8 +647,8 @@ class PrivateSeat:
             if self.baseline.first_message()[0] is not None:
                 raise Stop('unreserved launch opening')
             self.baseline.up(resume=False)
-        except (OSError, ShipError, TmuxError):
-            raise Stop('launch failed') from None
+        except (OSError, ShipError, TmuxError) as error:
+            raise LaunchFailed(CAUSE_START, error) from None
         return self.baseline
 
     def resume(self):
@@ -619,8 +670,8 @@ class PrivateSeat:
             if not target or resumed.first_message(resume_id=target)[0] is not None:
                 raise Stop('unreserved launch opening')
             resumed.restart(strict=(forms.PROGRAM, self.candidate_pin.sha256))
-        except (OSError, ShipError, TmuxError):
-            raise Stop('launch failed') from None
+        except (OSError, ShipError, TmuxError) as error:
+            raise LaunchFailed(CAUSE_RESTART, error) from None
         return resumed
 
 
@@ -776,6 +827,9 @@ def report_hold(ship, digest, result):
             names = [name for name in forms.BY_NAME if any(line.startswith(name + ':') for line in result.details)]
             reason = next((line for line in result.details if line in SAFE_STOPS), None)
             details = f' The reason was {reason}.' if reason else ''
+            cause = next((line.removeprefix(LAUNCH_CHECK) for line in result.details if line in LAUNCH_LABELS), None)
+            if cause is not None:
+                details += f' The launch check that failed was {cause}.'
             if names:
                 details += f' Evidence is still needed for {", ".join(names)}.'
             for name in ('remote-resume', 'remote-cleanup'):
