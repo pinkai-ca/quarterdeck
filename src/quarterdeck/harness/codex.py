@@ -744,6 +744,58 @@ def _framed_end(lines: list[str], start_at: int, status_at: int) -> tuple[int | 
     return status_at, bool(found)
 
 
+# 0.177.1's status line at rest, as its source composes it: the default items model-with-reasoning, current-dir and
+# thread-name, joined by ' · '. Read only where it wraps, and only as a whole.
+STATUS_FIELDS = re.compile(r"(\S+) (low|medium|high|xhigh|max|ultra) · ([~/]\S*)(?: · (\S.*))?")
+# The activity row's own elapsed form (status_indicator_widget.rs: '(5s', '(1m 05s', '(1h 02m 05s', then ')' or the
+# interrupt hint). The program draws that row above the composer, never in the status area; a row under the status
+# that carries it is activity however its marker or interrupt key reads, never more of a thread title.
+ACTIVITY_ELAPSED = re.compile(r"\((?:\d+s|\d+m \d{2}s|\d+h \d{2}m \d{2}s)(?:\)| • )")
+# A wrapped row's first piece: up to a space, or through a '/' or '-' that stands before a letter or sign (the program
+# breaks a path there, never before a digit), or the whole rest.
+_PIECE = re.compile(r"[^ ]*?(?:[/-](?=[^\d ])|(?= )|$)")
+
+
+def _status_wrapped(rows: list[str], frame_width: int | None) -> bool:
+    """Whether the status row and the rows under it are that line's own wrap, as the program makes it.
+
+    Measured with the source (status_line.rs, wrapping.rs): the rows sit two columns in from the frame, the text is
+    filled first-fit to the width left, breaking at spaces, and inside the path after a '/' or '-' that stands before
+    a non-digit. So each row but the last ended because the next piece would not fit, and the rows, joined back at
+    their breaks, read as the status fields. Indented text that is not that wrap holds.
+
+    What this proves is the wrap's shape, not the title: the thread name is free text the reader cannot know, so once
+    it has begun, a further row of the right width reads as more of it. An activity row never does: it is refused by
+    its marker or by its own elapsed form, and the program draws it above the composer in any case.
+    """
+    if frame_width is None or frame_width <= 2:
+        return False
+    width = frame_width - 2
+    texts = [row[2:] for row in rows]
+    if any(not row.startswith('  ') or not text or text[0] == ' ' for row, text in zip(rows, texts)):
+        return False
+    widths = [_cells(text) for text in texts]
+    if any(cells is None or cells > width for cells in widths):
+        return False
+    if any(text.startswith('•') or ACTIVITY_ELAPSED.search(text) for text in texts[1:]):
+        return False  # an activity row, marked or not, is never a wrapped status field
+
+    def joins(index: int, joined: str):
+        if index == len(texts):
+            yield joined
+            return
+        piece = _cells(_PIECE.match(texts[index])[0])
+        if piece is None:
+            return
+        previous = widths[index - 1]
+        if texts[index - 1][-1] in '/-' and not texts[index][0].isdigit() and previous + piece > width:
+            yield from joins(index + 1, joined + texts[index])  # broken inside a word or path
+        if previous + 1 + piece > width:
+            yield from joins(index + 1, joined + ' ' + texts[index])  # broken at a space
+
+    return any(STATUS_FIELDS.fullmatch(joined) for joined in joins(1, texts[0]))
+
+
 def _row_class(line: str, width: int | None) -> str:
     """A footer-area row as a fixed class: blank, rule, two-space indented text (no wider than the pane), wide,
     other indentation or unindented."""
@@ -800,9 +852,11 @@ def _background_177_steps(screen, lines: list[str]) -> tuple[tuple[tuple[str, in
     if lines[upper - 1] != '':
         return None, 'rest-gap'
     # Measured: the status row, then at most two two-space indented rows no wider than the frame, then the footer
-    # last. One row at a short workspace path; two at the qualification's own disposable path. Nothing else.
+    # last. One row at a short workspace path; two at the qualification's own disposable path. Those rows must be the
+    # status line's own wrap (_status_wrapped): any other indented text, an activity line among it, holds.
     between = lines[start + 3:-1]
-    if len(between) > 2 or any(_row_class(line, screen.frame_width) != 'indented-2' for line in between):
+    if (len(between) > 2 or any(_row_class(line, screen.frame_width) != 'indented-2' for line in between)
+            or between and not _status_wrapped([lines[start + 2], *between], screen.frame_width)):
         return None, 'continuation'
     if any('esc to interrupt' in line for line in lines):
         return None, 'activity'  # program activity, measured on rows the working pattern does not always match

@@ -25,8 +25,18 @@ ONE = '  1 background terminal running · /ps to view · /stop to close'
 TWO = '  2 background terminals running · /ps to view · /stop to close'
 
 
-def framed(count_row='', *, gap='', box='Ask Codex to do anything', status=('  GPT-6.2-Sol high · /generated/workspace',
-                                                                          '  generated · title row'), footer=FOOTER,
+# The status area at rest in two measured geometries (pane width 80), rebuilt from Codex 0.177.1's own composition
+# and wrap (model-with-reasoning, current-dir, thread-name; first fit two columns in; a path broken after '/' or '-'
+# before a non-digit). A short disposable path: the status row, then one row whose masked form was 'xxx · xxx xxx xxx'.
+SHORT = ('  GPT-6.2-Sol high · /tmp/qd-measure-0123/qd-daily-live-0123456789abcdef/',
+         '  workspace · generated title row')
+# The qualification's own disposable path: 72, 75 and 10 cells, as measured.
+LONG = ('  GPT-6.2-Sol high · ~/dev/quarterdeck/ships/enterprise/runtime/release-',
+        '  qualifications/qd-daily-live-0123456789abcdef/workspace · Generated title',
+        '  fixtures')
+
+
+def framed(count_row='', *, gap='', box='Ask Codex to do anything', status=SHORT, footer=FOOTER,
            transcript='• Generated reply.'):
     rows = [transcript, '', count_row, gap, RULE, '› ' + box, RULE, *status, footer]
     return '\n'.join(rows) + '\n'
@@ -43,7 +53,7 @@ def test_the_measured_rest_forms(row, expected):
 
 def test_the_status_title_may_say_background_without_being_a_count():
     """Measured: the thread title on the second status row carried the word."""
-    assert read(framed('', status=('  GPT-6.2-Sol high · /generated/workspace', '  start · background generated'))) == ()
+    assert read(framed('', status=(SHORT[0], '  workspace · start background generated'))) == ()
 
 
 @pytest.mark.parametrize('text', {
@@ -57,10 +67,8 @@ def test_the_status_title_may_say_background_without_being_a_count():
     'working line with a count': framed('• Working (13s • esc to interrupt) · 1 background terminal running…'),
     'another footer': framed(ONE, footer='  ? for shortcuts'),
     'a draft in the box': framed('', box='synthetic draft'),
-    'an extra unknown footer row': framed('', status=('  GPT-6.2-Sol high · /generated/workspace',
-                                                     '  generated · title row', '  generated wrapped row',
-                                                     '  generated extra row')),
-    'an unindented continuation': framed('', status=('  GPT-6.2-Sol high · /generated/workspace', 'generated row')),
+    'an extra unknown footer row': framed('', status=(*LONG, '  generated extra row')),
+    'an unindented continuation': framed('', status=(SHORT[0], 'workspace · generated row')),
     'other text in place': framed('• Generated text without the word'),
     'activity marker in the transcript': framed('', transcript='• Generated status (13s • esc to interrupt)'),
 }.values(), ids=['wording', 'plural', 'zero', 'gap', 'higher', 'second count', 'background words', 'working line',
@@ -153,11 +161,10 @@ def test_tool_still_needs_positive_timed_successful_evidence(monkeypatch, tools)
 def test_the_status_row_alone_or_with_one_continuation_is_measured():
     one = framed('', status=('  GPT-6.2-Sol high · /generated/workspace',))
     assert read(one) == () and read(framed('')) == ()
+    assert [len(row) for row in SHORT] == [73, 33]
 
 
-STATUS = '  GPT-6.2-Sol high · /generated/' + 'w' * 40  # 72 cells, as measured
-WRAPPED = '  ' + 'v' * 73  # 75 cells
-TAIL = '  ' + 't' * 8  # 10 cells
+STATUS, WRAPPED, TAIL = LONG
 
 
 @pytest.mark.parametrize('row', ['', ONE])
@@ -184,6 +191,71 @@ def test_neighbouring_continuations_still_hold(rows):
     assert read(text) is None
     assert codex._background_177_steps(NATIVE.screen(text), [l.rstrip() for l in text.rstrip().split('\n')])[1] in (
         'continuation', 'rules', 'status')
+
+
+FULL = '  GPT-6.2-Sol high · /srv/generated/workspace · generated thread title is filled'  # 78 of 78 columns
+FULL_PATH = '  GPT-6.2-Sol high · /srv/generated/' + 'w' * 44  # a path alone, to the edge
+
+
+def steps(status):
+    text = framed('', status=status)
+    return read(text), codex._background_177_steps(NATIVE.screen(text), [l.rstrip() for l in text.rstrip().split('\n')])[1]
+
+
+@pytest.mark.parametrize('status', [
+    ('  GPT-6.2-Sol high · /generated/workspace', '  • Working (5s)'),  # the reported form, after a short status
+    (FULL, '  • Working (5s)'),  # after a status row filled to the edge: the activity marker opens its own row
+    (STATUS, WRAPPED, '  • Working (5s)'),  # in place of the measured tail
+    ('  GPT-6.2-Sol high · /generated/workspace', '  Working (5s)'),  # unmarked, after a status that fit
+    (FULL_PATH, '  Working (5s)'),  # unmarked, after a full path: no ' · ' field joins it
+], ids=['marked after short', 'marked after full', 'marked as tail', 'unmarked after short', 'unmarked after path'])
+def test_an_activity_line_under_the_status_is_never_its_continuation(status):
+    assert steps(status) == (None, 'continuation')
+
+
+BEGUN = '  GPT-6.2-Sol high · /srv/generated/workspace · generated thread title wraps'  # 74 of 78: a title begun
+
+
+@pytest.mark.parametrize('row', [
+    '  Working (5s)',  # unmarked, as drawn with animations off
+    '  • Working (5s)',
+    '  Working (1m 05s • esc to interrupt)',
+    '  Working (1m 05s • f12 to interrupt)',  # an interrupt key mapped away from Esc
+    '  Thinking (1h 02m 03s)',  # another header
+    '  Working (5s) · generated detail',
+], ids=['unmarked', 'marked', 'minutes with esc', 'remapped key', 'other header', 'with detail'])
+def test_after_a_title_has_begun_an_activity_row_still_holds(row):
+    """The reader cannot know the title, so the width test alone would let a further row read as more of it once it
+    has begun on a nearly full row. An activity row carries its own elapsed form, and holds there too."""
+    assert len(BEGUN) - 2 + 1 + len('Working') > WIDTH - 2  # the width test alone would let it through
+    assert steps((BEGUN, row)) == (None, 'continuation')
+
+
+def test_after_a_title_has_begun_other_text_reads_as_more_of_it():
+    """What is proved is the wrap's shape: further text of the right width reads as more of a free-text title."""
+    assert steps((BEGUN, '  onward')) == ((), 'passed')
+
+
+@pytest.mark.parametrize(('status', 'label'), [
+    (('  GPT-6.2-Sol high · /generated/workspace', '  generated · title row'), 'continuation'),  # it fit on one row
+    ((SHORT[1], SHORT[0]), 'type'),  # the measured rows in the wrong order: no status row, so no frame is read
+    (('  GPT-6.2-Sol high · ~/dev/quarterdeck/ships/enterprise/runtime/release-qualifications/', '  2026/workspace'),
+     'continuation'),  # the program never breaks a path before a digit
+    ((STATUS[:-len('release-')], '  release-' + WRAPPED[2:], TAIL), 'continuation'),  # 'release-' would have fit
+    ((STATUS, WRAPPED, '  fix'), 'continuation'),  # 'fix' would have fit on the row above it
+    (('  GPT-6.2-Sol high · not-a-path ' + 'x' * 47, '  generated row'), 'continuation'),  # no path field
+], ids=['fit on one row', 'rows swapped', 'break before a digit', 'break too early', 'tail would fit', 'no path field'])
+def test_rows_that_are_not_the_status_lines_own_wrap_hold(status, label):
+    assert steps(status) == (None, label)
+
+
+def test_the_derived_rows_fill_first_fit_exactly():
+    """Each wrapped row ended because its next piece would not fit in the 78 columns left beside the two-space inset."""
+    width = WIDTH - 2
+    assert len(STATUS) - 2 + len('qualifications/') > width
+    assert len(WRAPPED) - 2 + 1 + len('fixtures') > width
+    assert len(SHORT[0]) - 2 + len('workspace') > width
+    assert len(FULL) - 2 == width == len(FULL_PATH) - 2 and steps((FULL,)) == ((), 'passed')
 
 
 def test_the_footer_shape_is_classes_and_counts_only():
