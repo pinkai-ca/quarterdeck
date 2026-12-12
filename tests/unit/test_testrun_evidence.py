@@ -292,3 +292,160 @@ def test_failure_files_are_complete_and_the_report_summary_points_at_them(tmp_pa
     assert '````\nconsole ``` text' in rendered  # a fence longer than any run of backticks inside
     assert json.loads((folder / 'result.json').read_text())['format'] == 1
     assert sorted(path.name for path in folder.iterdir()) == ['failures', 'report.md', 'result.json']
+
+
+def test_a_serial_run_records_its_collection_interval_and_phase_totals():
+    main = [
+        {'kind': 'start', 'at': 10.0},
+        {'kind': 'collected', 'at': 46.5, 'complete': True, 'nodeids': ['tests/a.py::one', 'tests/a.py::two']},
+        {'kind': 'report', 'nodeid': 'tests/a.py::one', 'when': 'setup', 'duration': 0.5, 'at': 50, 'node': None},
+        {'kind': 'report', 'nodeid': 'tests/a.py::one', 'when': 'call', 'duration': 2.0, 'at': 52, 'node': None},
+        {'kind': 'report', 'nodeid': 'tests/a.py::one', 'when': 'teardown', 'duration': 0.25, 'at': 53, 'node': None},
+        {'kind': 'report', 'nodeid': 'tests/b.py::two', 'when': 'setup', 'duration': 0.0, 'at': 54, 'node': None},
+        {'kind': 'report', 'nodeid': 'tests/b.py::two', 'when': 'call', 'duration': 1.0, 'at': 55, 'node': None},
+        {'kind': 'report', 'nodeid': 'tests/b.py::two', 'when': 'teardown', 'duration': 0.0, 'at': 56, 'node': None},
+    ]
+    found = evidence.timing(main)
+    assert found['workers'] == {'main': {'busy': 3.75, 'tests': 2, 'last': 46.0}}
+    assert found['groups'] == {'tests/a.py': 2.75, 'tests/b.py': 1.0}
+    assert found['collection'] == {'mode': 'serial', 'serial': {'seconds': 36.5, 'complete': True},
+                                   'workers': {}, 'controller': {}}
+    assert found['phases']['suite'] == {'setup': {'seconds': 0.5, 'complete': True},
+                                        'call': {'seconds': 3.0, 'complete': True},
+                                        'teardown': {'seconds': 0.25, 'complete': True}}
+    assert found['phases']['files']['tests/a.py'] == {'setup': {'seconds': 0.5, 'complete': True},
+                                                      'call': {'seconds': 2.0, 'complete': True},
+                                                      'teardown': {'seconds': 0.25, 'complete': True}}
+    assert found['phases']['files']['tests/b.py']['setup'] == {'seconds': 0.0, 'complete': True}
+    assert 'tests/a.py::one' not in json.dumps(found) and 'nodeids' not in json.dumps(found)
+
+
+def test_missing_negative_and_nonfinite_times_are_not_stored_as_zero_or_complete():
+    main = [
+        {'kind': 'start', 'at': float('nan')},
+        {'kind': 'collected', 'at': 20.0, 'complete': True, 'nodeids': ['tests/a.py::t']},
+        {'kind': 'report', 'nodeid': 'tests/a.py::t', 'when': 'setup', 'duration': None, 'node': 'main'},
+        {'kind': 'report', 'nodeid': 'tests/a.py::t', 'when': 'call', 'duration': -1.0, 'node': 'main'},
+        {'kind': 'report', 'nodeid': 'tests/a.py::t', 'when': 'teardown', 'duration': float('inf'), 'node': 'main'},
+        {'kind': 'report', 'nodeid': 'tests/b.py::u', 'when': 'call', 'duration': 1.5, 'node': 'main'},
+        {'kind': 'report', 'nodeid': 'tests/b.py::u', 'when': 'call', 'duration': float('nan'), 'node': 'main'},
+        {'kind': 'report', 'nodeid': 'tests/c.py::v', 'when': 'setup', 'duration': 0.0, 'node': 'main'},
+        {'kind': 'report', 'nodeid': 'tests/c.py::v', 'when': 'setup', 'duration': None, 'node': 'main'},
+    ]
+    found = evidence.timing(main)
+    assert found['collection']['mode'] == 'serial'
+    assert found['collection']['serial'] == {'seconds': None, 'complete': False}
+    assert found['phases']['suite']['setup'] == {'seconds': 0.0, 'complete': False}
+    assert found['phases']['suite']['call'] == {'seconds': 1.5, 'complete': False}
+    assert found['phases']['suite']['teardown'] == {'seconds': None, 'complete': False}
+    assert found['phases']['files']['tests/a.py'] == {
+        'setup': {'seconds': None, 'complete': False},
+        'call': {'seconds': None, 'complete': False},
+        'teardown': {'seconds': None, 'complete': False}}
+    assert found['groups']['tests/a.py'] == 0.0
+    assert found['groups']['tests/b.py'] == 1.5
+    assert found['workers']['main']['busy'] == 1.5
+
+
+def test_a_negative_or_repeated_collection_span_is_not_an_interval():
+    negative = evidence.timing([{'kind': 'start', 'at': 50.0},
+                                {'kind': 'collected', 'at': 40.0, 'complete': True, 'nodeids': []}])
+    assert negative['collection']['serial'] == {'seconds': None, 'complete': False}
+    repeated = evidence.timing([{'kind': 'start', 'at': 1.0},
+                                {'kind': 'collected', 'at': 2.0, 'complete': True, 'nodeids': []},
+                                {'kind': 'collected', 'at': 3.0, 'complete': True, 'nodeids': []}])
+    assert repeated['collection']['serial'] == {'seconds': None, 'complete': False}
+
+
+def test_a_partial_or_unmarked_collection_keeps_its_span_without_calling_it_complete():
+    partial = evidence.timing([{'kind': 'start', 'at': 10.0},
+                               {'kind': 'collected', 'at': 12.25, 'complete': False, 'nodeids': ['tests/a.py::t']}])
+    assert partial['collection']['serial'] == {'seconds': 2.25, 'complete': False}
+    unmarked = evidence.timing([{'kind': 'start', 'at': 1.0},
+                                {'kind': 'collected', 'at': 4.0, 'nodeids': ['t::a']}])
+    assert unmarked['collection']['serial'] == {'seconds': 3.0, 'complete': False}
+
+
+def test_a_node_collection_without_a_name_is_not_read_as_a_serial_run():
+    main = [{'kind': 'start', 'at': 1.0},
+            {'kind': 'collected', 'at': 5.0, 'complete': True, 'nodeids': []},
+            {'kind': 'node_collected', 'node': None, 'at': 4.0, 'nodeids': ['t::a']}]
+    found = evidence.timing(main)
+    assert found['collection'] == {'mode': 'workers', 'serial': None, 'workers': {}, 'controller': {}}
+
+
+def test_worker_collection_is_separate_from_the_controller_and_ignores_worker_reports():
+    main = [
+        {'kind': 'start', 'at': 100.0},
+        {'kind': 'node_collected', 'node': 'gw0', 'at': 136.963, 'nodeids': ['tests/a.py::one']},
+        {'kind': 'node_collected', 'node': 'gw1', 'at': 140.0, 'nodeids': ['tests/a.py::one']},
+        {'kind': 'node_collected', 'node': 'gw2', 'at': 138.0, 'nodeids': ['secret']},
+        {'kind': 'node_collected', 'node': 'gw2', 'at': 139.0, 'nodeids': ['secret']},
+        {'kind': 'node_collected', 'node': 'gw4', 'at': 90.0, 'nodeids': ['tests/a.py::one']},
+        {'kind': 'report', 'nodeid': 'tests/a.py::one', 'when': 'call', 'duration': 2.0, 'at': 150.0, 'node': 'gw0'},
+    ]
+    events = {
+        'main': main,
+        'gw0': [{'kind': 'start', 'at': 101.0},
+                {'kind': 'collected', 'at': 137.963, 'complete': True, 'nodeids': ['tests/a.py::one']},
+                {'kind': 'report', 'nodeid': 'tests/a.py::one', 'when': 'call', 'duration': 1000.0, 'node': 'gw0'}],
+        'gw1': [{'kind': 'start', 'at': 101.5},
+                {'kind': 'collected', 'at': 130.0, 'complete': False, 'nodeids': ['tests/a.py::one']}],
+        'gw3': [{'kind': 'start', 'at': 102.0}],
+    }
+    found = evidence.timing(main, events)
+    assert found['collection']['mode'] == 'workers' and found['collection']['serial'] is None
+    assert found['collection']['workers']['gw0'] == {'seconds': 36.963, 'complete': True}
+    assert found['collection']['controller']['gw0'] == {'seconds': 36.963, 'complete': True}
+    assert found['collection']['workers']['gw1'] == {'seconds': 28.5, 'complete': False}
+    assert found['collection']['controller']['gw1'] == {'seconds': 40.0, 'complete': True}
+    assert found['collection']['workers']['gw2'] == {'seconds': None, 'complete': False}
+    assert found['collection']['controller']['gw2'] == {'seconds': None, 'complete': False}
+    assert found['collection']['workers']['gw3'] == {'seconds': None, 'complete': False}
+    assert found['collection']['controller']['gw3'] == {'seconds': None, 'complete': False}
+    assert found['collection']['workers']['gw4'] == {'seconds': None, 'complete': False}
+    assert found['collection']['controller']['gw4'] == {'seconds': None, 'complete': False}
+    assert found['phases']['suite'] == {'setup': {'seconds': None, 'complete': False},
+                                        'call': {'seconds': 2.0, 'complete': True},
+                                        'teardown': {'seconds': None, 'complete': False}}
+    assert found['groups'] == {'tests/a.py': 2.0}
+    assert found['workers'] == {'gw0': {'busy': 2.0, 'tests': 0, 'last': 50.0}}
+    text = json.dumps(found)
+    assert 'secret' not in text and 'tests/a.py::one' not in text and 'nodeids' not in text
+
+
+def test_analyse_reads_collection_from_the_recorded_files_and_still_judges_the_run(tmp_path):
+    write(tmp_path / 'e', 'main',
+          {'kind': 'start', 'plugin': 2, 'at': 100.0, 'pytest': '9', 'xdist': '3', 'python': '3'},
+          {'kind': 'node_collected', 'node': 'gw0', 'at': 138.0, 'nodeids': ['t::a']},
+          {'kind': 'report', 'nodeid': 't::a', 'when': 'setup', 'outcome': 'passed', 'wasxfail': False,
+           'longrepr': '', 'sections': [], 'duration': 0.4, 'at': 140.0, 'node': 'gw0'},
+          {'kind': 'report', 'nodeid': 't::a', 'when': 'call', 'outcome': 'passed', 'wasxfail': False,
+           'longrepr': '', 'sections': [], 'duration': 1.0, 'at': 141.0, 'node': 'gw0'},
+          {'kind': 'report', 'nodeid': 't::a', 'when': 'teardown', 'outcome': 'passed', 'wasxfail': False,
+           'longrepr': '', 'sections': [], 'duration': 0.1, 'at': 142.0, 'node': 'gw0'},
+          {'kind': 'finish', 'exitstatus': 0})
+    write(tmp_path / 'e', 'gw0',
+          {'kind': 'start', 'plugin': 2, 'at': 101.0, 'pytest': '9', 'xdist': '3', 'python': '3'},
+          {'kind': 'collected', 'nodeids': ['t::a'], 'complete': True, 'at': 137.5},
+          {'kind': 'report', 'nodeid': 't::a', 'when': 'call', 'duration': 1000.0, 'outcome': 'passed',
+           'wasxfail': False, 'longrepr': '', 'sections': [], 'node': 'gw0'})
+    found = evidence.analyse(tmp_path / 'e', 0)
+    assert found['complete'], found['causes']
+    timing = found['timing']
+    assert timing['collection']['workers']['gw0'] == {'seconds': 36.5, 'complete': True}
+    assert timing['collection']['controller']['gw0'] == {'seconds': 38.0, 'complete': True}
+    assert timing['collection']['serial'] is None
+    assert timing['phases']['files']['t'] == {'setup': {'seconds': 0.4, 'complete': True},
+                                              'call': {'seconds': 1.0, 'complete': True},
+                                              'teardown': {'seconds': 0.1, 'complete': True}}
+    assert timing['groups'] == {'t': 1.5}
+    assert 't::a' not in json.dumps(timing)
+    write(tmp_path / 'serial', 'main', START, {'kind': 'collected', 'nodeids': ['t::a']},
+          *phases('t::a'), {'kind': 'finish', 'exitstatus': 0})
+    serial = evidence.analyse(tmp_path / 'serial', 0)
+    assert serial['complete']
+    assert serial['timing']['collection'] == {'mode': 'serial', 'serial': {'seconds': None, 'complete': False},
+                                              'workers': {}, 'controller': {}}
+    assert serial['timing']['phases']['suite']['call'] == {'seconds': None, 'complete': False}
+    assert serial['timing']['groups'] == {'t': 0.0}

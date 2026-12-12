@@ -104,16 +104,68 @@ def start_summaries(starts: list[dict]) -> tuple[list, list, list[str]]:
     return ordered_tools, sorted(plugins), list(dict.fromkeys(problems))
 
 
-def timing(main: list[dict]) -> dict:
+def timing(main: list[dict], events: dict | None = None) -> dict:
     """Each worker's busy seconds (its reports' durations), tests and last report, and seconds per test file.
 
     Times are the reports the controller received, in seconds from the controller's own start. Evidence that lacks
-    a field still analyses: a missing duration counts nothing, a missing time leaves the last report unknown."""
+    a field still analyses: a missing duration counts nothing, a missing time leaves the last report unknown.
+
+    Those same controller reports also sum setup, call and teardown, for the suite and for each file. A duration
+    that is missing, negative or not finite is left out of that sum. The sum is then not complete, and when every
+    duration was left out the seconds are absent rather than zero. Worker logs are not added: a report is counted
+    once, from the controller.
+
+    Collection intervals use events the run already records. A serial run, one with no worker log and no
+    node_collected event, is the controller's start to its own collected event. With workers, each worker's
+    session start to its collected event is kept apart from the controller's start to each node_collected event.
+    The span is recorded only when both times are finite and the end is not before the start. A missing endpoint,
+    a repeated end, or a negative or nonfinite span is not stored as zero and is not a complete interval. A
+    collected event that does not mark itself complete stays a partial interval: the span may be present, and
+    complete stays false. No node id, section or output is kept."""
     def number(value):
         return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
+    def phase(durations):
+        if not durations:
+            return {'seconds': None, 'complete': False}
+        total, kept, complete = 0.0, False, True
+        for value in durations:
+            seconds = number(value)
+            if seconds is None:
+                complete = False
+                continue
+            total += seconds
+            kept = True
+        if not kept:
+            return {'seconds': None, 'complete': False}
+        return {'seconds': round(total, 3), 'complete': complete}
+
+    def stamp(event):
+        return number(event.get('at')) if isinstance(event, dict) else None
+
+    def span(start_event, end_event, ended_completely):
+        if not isinstance(start_event, dict) or not isinstance(end_event, dict):
+            return {'seconds': None, 'complete': False}
+        began, ended = stamp(start_event), stamp(end_event)
+        if began is None or ended is None or ended < began:
+            return {'seconds': None, 'complete': False}
+        return {'seconds': round(ended - began, 3), 'complete': ended_completely is True}
+
+    def first(items, kind):
+        for event in items:
+            if isinstance(event, dict) and event.get('kind') == kind:
+                return event
+        return None
+
+    def only(items, kind):
+        found = [event for event in items if isinstance(event, dict) and event.get('kind') == kind]
+        return found[0] if len(found) == 1 else None
+
     start = next((number(event.get('at')) for event in main if event.get('kind') == 'start'), None)
     workers, groups = {}, {}
+    phase_names = ('setup', 'call', 'teardown')
+    suite_raw = {name: [] for name in phase_names}
+    file_raw = {}
     for event in main:
         if event.get('kind') != 'report':
             continue
@@ -128,10 +180,57 @@ def timing(main: list[dict]) -> dict:
         if isinstance(event.get('nodeid'), str):
             name = event['nodeid'].split('::', 1)[0]
             groups[name] = groups.get(name, 0.0) + seconds
+        when = event.get('when')
+        if when in suite_raw:
+            suite_raw[when].append(event.get('duration'))
+            if isinstance(event.get('nodeid'), str):
+                name = event['nodeid'].split('::', 1)[0]
+                bucket = file_raw.setdefault(name, {phase_name: [] for phase_name in phase_names})
+                bucket[when].append(event.get('duration'))
     for row in workers.values():
         row['busy'] = round(row['busy'], 3)
+    roles = {}
+    if events is not None:
+        for role, items in events.items():
+            if role == 'main' or not isinstance(items, list):
+                continue
+            roles[role] = items
+    by_node = {}
+    saw_node_event = False
+    for event in main:
+        if not isinstance(event, dict) or event.get('kind') != 'node_collected':
+            continue
+        saw_node_event = True
+        node = event.get('node')
+        if isinstance(node, str) and node:
+            by_node.setdefault(node, []).append(event)
+    if roles or saw_node_event:
+        controller_start = first(main, 'start')
+        worker_intervals, controller_intervals = {}, {}
+        for node in sorted(set(roles) | set(by_node)):
+            items = roles.get(node)
+            if items is None:
+                worker_intervals[node] = {'seconds': None, 'complete': False}
+            else:
+                collected = only(items, 'collected')
+                marked = isinstance(collected, dict) and collected.get('complete') is True
+                worker_intervals[node] = span(first(items, 'start'), collected, marked)
+            ends = by_node.get(node, [])
+            end = ends[0] if len(ends) == 1 else None
+            controller_intervals[node] = span(controller_start, end, end is not None)
+        collection = {'mode': 'workers', 'serial': None, 'workers': worker_intervals,
+                      'controller': controller_intervals}
+    else:
+        collected = only(main, 'collected')
+        marked = isinstance(collected, dict) and collected.get('complete') is True
+        collection = {'mode': 'serial', 'serial': span(first(main, 'start'), collected, marked),
+                      'workers': {}, 'controller': {}}
     return {'workers': dict(sorted(workers.items())),
-            'groups': {name: round(seconds, 3) for name, seconds in sorted(groups.items())}}
+            'groups': {name: round(seconds, 3) for name, seconds in sorted(groups.items())},
+            'phases': {'suite': {name: phase(suite_raw[name]) for name in phase_names},
+                       'files': {name: {phase_name: phase(buckets[phase_name]) for phase_name in phase_names}
+                                 for name, buckets in sorted(file_raw.items())}},
+            'collection': collection}
 
 
 def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None) -> dict:
@@ -241,7 +340,7 @@ def analyse(folder: Path, pytest_exit: int | None, *, parent_fd=None) -> dict:
             causes.append(f'session exit status {status} disagrees with the recorded reports')
     complete = not causes
     return {
-        'timing': timing(main),
+        'timing': timing(main, events),
         'complete': complete,
         'causes': causes,
         'xdist': xdist,
