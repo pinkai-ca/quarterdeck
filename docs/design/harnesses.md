@@ -686,9 +686,13 @@ The data-only entry points `verify_counted_json(claim, proof)` and
 `verify_ordinary_json(claim, proof, counted)` take plain JSON values.
 Each record must include every field, even those with defaults. The ordinary
 check takes the retained counted result with exactly `outcome`, `claim` and
-`sha256`. Both verifiers return these three fields. The last two are null
-unless the result passed. Each proof has a 12 KiB limit on the same sorted,
+`sha256`. The chain must first call `verify_counted_json` on the retained
+counted proof and check that its result still matches the unchanged record
+before reserving ordinary. A result alone cannot establish that prerequisite.
+Both verifiers return these three fields. The last two are null unless the
+result passed. Each claim, result and proof has a 12 KiB limit on the same sorted,
 compact ASCII JSON bytes used for its SHA-256, excluding the journal wrapper.
+An iterative size and depth check precedes recursive decoding or copying.
 Pool names allow up to 128 characters and relative entry paths up to 256.
 The Codex verifier also checks the exact bundle path.
 
@@ -704,11 +708,29 @@ The ordinary reservation must bind the separately reverified counted result.
 
 Both phases compare the clean code, copied pin, selected pool and actual
 launch while the seat exists. The counted measurements must match the unique
-terminal campaign and its readback. The ordinary check also observes the wake
+terminal campaign and its readback. The `written` observation retains the
+insertion order of the state supplied to the writer. Its digest covers the
+exact spaced ASCII JSON and final newline from `write_record`. The independent
+`campaign` observation supplies the raw file bytes decoded as ASCII. The
+proof keeps that text intact across journal key sorting. Reverification
+checks its digest, writer encoding, complete state and ordered measurements.
+The ordinary check also observes the wake
 seat and captures the full outcome and unique new mark before the copy goes
 away. The mark may cross midnight without changing the look day. Both phases
 require clean seat exits, confirmed removal, a successful run return and
 the same verified origin receipt and code after cleanup.
+
+The proof retains both origin code and receipt observations, the verified
+copy, the task launch and the phase-specific consumption or wake evidence.
+Times must match UTC `datetime.isoformat()` with the explicit `+00:00`
+offset and six fractional digits only for nonzero microseconds. The chain
+supplies each claim's `started_at` from its independent `spend[phase].at`.
+The counted reservation cannot predate the look day. The ordinary reservation
+must be at least as late as the counted one. Each run must start at or after
+its own reservation, with full precision. The ordinary check must start within the run,
+and its definitive completion must fall between check start and copy readback.
+Only the tested mark can round down to the starting second, as the writer
+does. It must never follow completion.
 
 Only a JSON verifier pass returns its result plus `proof`. A truncated list
 returns only `outcome` set to `incomplete`. Conflicts, duplicates and unknown

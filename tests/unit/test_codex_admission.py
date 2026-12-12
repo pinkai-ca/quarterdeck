@@ -3,11 +3,12 @@
 from dataclasses import asdict, replace
 import hashlib
 import json
+from types import SimpleNamespace
 import warnings
 
 import pytest
 
-from quarterdeck import release_qualification as qualification
+from quarterdeck import release_discovery, release_qualification as qualification
 from quarterdeck.harness import codex_admission as admission, codex_cases, codex_collection as collection
 
 
@@ -19,6 +20,11 @@ PATH = f'runtime/programs/codex-{VERSION}-{TARGET}-{DIGEST}/bin/codex'
 CONTRACT = '2' * 64
 IDENTITY = '3' * 64
 POOL = 'synthetic'
+SPEND = dict(counted='2030-12-31T23:59:51.134000+00:00', ordinary='2030-12-31T23:59:57.420000+00:00')
+START = dict(counted='2030-12-31T23:59:52+00:00', ordinary='2030-12-31T23:59:58+00:00')
+CHECK_START = '2031-01-01T00:00:00.158000+00:00'
+OBSERVED = '2031-01-01T00:01:16+00:00'
+FINISH = dict(counted='2030-12-31T23:59:55+00:00', ordinary='2031-01-01T00:01:17+00:00')
 
 
 def campaign():
@@ -38,19 +44,39 @@ def check_history():
     return dict(format=1, harness='codex', latest_attempt=event, definitive=event.copy())
 
 
+def run_evidence(claim):
+    pin = dict(path=claim.candidate.path, digest=claim.candidate.digest, version=claim.candidate.version)
+    code = dict(commit=claim.commit, tree=claim.tree, contract=claim.contract, clean=True, verified=True)
+    origin = dict(**code, receipt_sha256='a'*64)
+    launch = dict(**pin, entry=pin['path'], pool=claim.pool,
+                  provider_route=dict(provider='openai', address='default'), notice=False)
+    counted = claim.phase == 'counted'
+    return dict(started_at=START[claim.phase], finished_at=FINISH[claim.phase],
+                origin_before=origin, origin_after=origin.copy(),
+                copy=dict(**code, pin=pin), task=launch, wake=None if counted else launch.copy(),
+                consumption=dict(day=DAY, consumed=True, history='unused') if counted else None)
+
+
 def fake_run(phase):
     staged = admission.Staged(VERSION, DIGEST, TARGET, PATH, IDENTITY)
     token = ('4' if phase == 'counted' else '5') * 32
-    claim = admission.Claim(phase, token, DAY, POOL, CONTRACT, '6' * 40, '7' * 40, staged)
+    claim = admission.Claim(phase, token, DAY, POOL, CONTRACT, '6' * 40, '7' * 40, staged, SPEND[phase])
     cleanup = admission.Cleanup(token, 0, False, False, True, False)
     route = dict(name=POOL, route=dict(provider='openai', address='default'),
                  kind='subscription', paid_by_key=False)
-    return admission.Run(claim, staged, staged, PATH, DIGEST, VERSION, route, cleanup)
+    return admission.Run(claim, staged, staged, PATH, DIGEST, VERSION, route, cleanup, **run_evidence(claim))
+
+
+def counted_proof(run, state, admitted):
+    text = json.dumps(asdict(state), allow_nan=False) + '\n'
+    measured = [[key, state.cases[key]] for key in state.required]
+    return admission.Counted(run, state, admitted, hashlib.sha256(text.encode('ascii')).hexdigest(), text,
+                             hashlib.sha256(encoded(measured)).hexdigest(), True)
 
 
 @pytest.fixture
 def counted():
-    return admission.Counted(fake_run('counted'), *campaign())
+    return counted_proof(fake_run('counted'), *campaign())
 
 
 @pytest.fixture
@@ -63,7 +89,8 @@ def passed(counted):
 @pytest.fixture
 def ordinary(passed):
     return admission.Ordinary(fake_run('ordinary'), passed.sha256, False, 0, check_history(),
-                              True, PATH, DIGEST, VERSION, '2031-01-01T00:01:14+00:00')
+                              True, PATH, DIGEST, VERSION, '2031-01-01T00:01:14+00:00',
+                              CHECK_START, OBSERVED, True, True, passed.claim.token)
 
 
 def test_replay_on_original_day_with_reviewed_state(counted, passed, ordinary):
@@ -243,13 +270,13 @@ def test_counted_evidence_fits_the_chain_and_hashes_the_same_bytes(counted, wide
         staged = replace(proof.run.before, version=version, target=target, path=path)
         claim = replace(proof.run.claim, candidate=staged, commit='6'*64, tree='7'*64, pool='p'*128)
         run = replace(proof.run, claim=claim, before=staged, after=staged, version=version,
-                      path=path, pool_route=dict(proof.run.pool_route, name=claim.pool))
-        proof = replace(proof, run=run)
+                      path=path, pool_route=dict(proof.run.pool_route, name=claim.pool), **run_evidence(claim))
         for release in (proof.state.release, proof.admitted['release']):
             release.update(version=version, platform=target)
         for cases in (proof.state.cases, proof.admitted['cases']):
             for case in cases.values():
                 case['bytes'] = qualification.SAVED_EVIDENCE_BYTES
+        proof = counted_proof(run, proof.state, proof.admitted)
 
     def canonical(value):
         return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('ascii')
@@ -261,7 +288,7 @@ def test_counted_evidence_fits_the_chain_and_hashes_the_same_bytes(counted, wide
     assert len(data['state']['cases']) == len(data['admitted']['cases']) == 13
     sizes = {key: len(canonical(value)) for key, value in data.items()}
     sizes.update(path=len(proof.run.path.encode('ascii')), total=len(raw))
-    assert sizes['path'] <= 256 and sizes['total'] <= 8192, sizes
+    assert sizes['path'] <= 256 and sizes['total'] <= admission.PROOF_BYTES, sizes
     if any('test_codex_admission.py' in str(arg) for arg in request.config.args):
         warnings.warn(f'Codex counted canonical bytes {sizes}')
 
@@ -415,15 +442,15 @@ def test_json_pool_and_path_boundaries(counted):
     proof = wire(counted)
     claim = proof['run']['claim']
     route = proof['run']['pool_route']
-    claim['pool'] = route['name'] = 'P' * 128
+    claim['pool'] = route['name'] = proof['run']['task']['pool'] = 'P' * 128
     assert admission.verify_counted_json(claim, proof)['outcome'] == 'passed'
-    claim['pool'] = route['name'] = 'P' * 129
+    claim['pool'] = route['name'] = proof['run']['task']['pool'] = 'P' * 129
     assert admission.verify_counted_json(claim, proof) == wire(admission.UNCERTAIN)
     staged = wire(counted.run.before)
     staged['path'] = 'a/' + 'b'*254
     assert admission._from_json(admission.Staged, staged).path == staged['path']
     # A structurally admissible length must still match the exact staged bundle.
-    claim['pool'] = route['name'] = POOL
+    claim['pool'] = route['name'] = proof['run']['task']['pool'] = POOL
     claim['candidate'] = proof['run']['before'] = proof['run']['after'] = staged
     proof['run']['path'] = staged['path']
     assert admission.verify_counted_json(claim, proof) == wire(admission.UNCERTAIN)
@@ -447,16 +474,16 @@ def observations(proof, passed):
     launch = dict(**pin, entry=PATH, pool=POOL, provider_route=run.pool_route['route'])
     qualifying = claim['phase'] == 'counted'
     if qualifying:
-        observe('reserved', claim=claim, history='unused')
+        observe('reserved', claim=claim, started_at=run.started_at, history='unused')
     else:
-        observe('reserved', claim=claim, reverified=wire(passed))
+        observe('reserved', claim=claim, started_at=run.started_at, reverified=wire(passed))
     observe('origin_before', staged=wire(run.before), **origin)
     if qualifying:
         observe('consumed', day=DAY, consumed=True)
     observe('copy', **code, pin=pin, verified=True, pool_route=run.pool_route)
     if not qualifying:
         observe('check_start', minimal=False, mark_absent_before=True, previous_sequence=0,
-                started_at='2031-01-01T00:00:00.158+00:00')
+                started_at=CHECK_START)
     observe('task_launch', **launch)
     if qualifying:
         observe('measured', cases=[[case, proof.state.cases[case]] for case in proof.state.required])
@@ -464,16 +491,15 @@ def observations(proof, passed):
     if not qualifying:
         observe('wake_launch', **launch)
         observe('wake_exit', notice=False)
-        observe('check_result', passed=True, notice=False, unique=True, history=proof.history,
+        observe('check_result', passed=True, notice=False, unique=True, history=proof.history, observed_at=OBSERVED,
                 tested_path=PATH, tested_digest=DIGEST, tested_version=VERSION, checked=proof.checked)
     observe('teardown', removed=True)
     observe('returned', exit_code=0, skipped=False, retained=False)
-    observe('origin_after', staged=wire(run.after), **origin)
     if qualifying:
-        state = wire(proof.state)
-        observe('campaign', unique=True, state=state, admitted=proof.admitted,
-                readback_sha256=hashlib.sha256(encoded(state)).hexdigest())
-    return json.loads(encoded(events))
+        observe('written', state=asdict(proof.state))
+        observe('campaign', unique=True, readback=proof.readback, admitted=proof.admitted)
+    observe('origin_after', staged=wire(run.after), finished_at=run.finished_at, **origin)
+    return json.loads(json.dumps(events))
 
 
 @pytest.fixture(params=['counted', 'ordinary'])
@@ -549,7 +575,7 @@ def test_collection_requires_independent_identity_and_cleanup(trace, step, chang
     ('reserved', dict(history=history)) for history in ('passed', 'prior-day', 'reviewed', 'legacy', 'ambiguous')
 ] + [
     ('consumed', dict(consumed=False)), ('consumed', dict(consumed=1)), ('consumed', dict(day='2031-01-01')),
-    ('campaign', dict(unique=False)), ('campaign', dict(readback_sha256='0'*64)),
+    ('campaign', dict(unique=False)), ('campaign', dict(readback='{}\n')),
     ('campaign', dict(admitted={})), ('measured', dict(cases=[])),
 ])
 def test_cached_or_ambiguous_counted_pass_cannot_supply_fresh_work(counted, passed, step, change):
@@ -592,3 +618,208 @@ def test_separate_ordinary_reservation_must_bind_reverified_pass(ordinary, passe
         other = dict(prior, claim=dict(prior['claim'], **changed))
         sample(events, 'reserved')['reverified'] = other
         assert collection.collect_ordinary(claim, events, other) == {'outcome': 'uncertain'}
+
+
+def test_written_state_and_independent_raw_readback_survive_canonical_replay(tmp_path, counted, passed):
+    # Deliberately vary nested insertion order. The actual writer does not
+    # sort mappings, even though the journal sorts all object keys later.
+    state = counted.state
+    state.cases['launch'] = dict(reversed(list(state.cases['launch'].items())))
+    release_discovery.write_record(tmp_path, 'state.json', asdict(state))
+    raw = (tmp_path / 'state.json').read_bytes()
+    assert raw.endswith(b'\n') and raw != encoded(asdict(state)) + b'\n'
+    events = observations(counted, passed)
+    readback = sample(events, 'campaign')
+    readback['readback'] = raw.decode('ascii')
+    claim = wire(passed.claim)
+    collected = collection.collect_counted(claim, events)
+    assert collected['outcome'] == 'passed'
+    retained = json.loads(encoded(collected.pop('proof')))
+    assert retained['written_sha256'] == hashlib.sha256(raw).hexdigest()
+    assert retained['readback'].encode('ascii') == raw
+    assert admission.verify_counted_json(claim, retained) == collected
+    for other in (raw.rstrip(), raw + b'\n', encoded(asdict(state)), counted.readback.encode(),
+                  raw.replace(b'"passed"', b'"held"')):
+        readback['readback'] = other.decode('ascii')
+        assert collection.collect_counted(claim, events) == {'outcome': 'uncertain'}
+        changed = dict(retained, readback=readback['readback'])
+        assert admission.verify_counted_json(claim, changed) == wire(admission.UNCERTAIN)
+    # Even matching hashes cannot turn a different state into the one admitted.
+    other = raw.replace(b'"passed"', b'"held"')
+    wrong = dict(retained, readback=other.decode(), written_sha256=hashlib.sha256(other).hexdigest())
+    assert admission.verify_counted_json(claim, wrong) == wire(admission.UNCERTAIN)
+    readback['readback'] = raw.decode('ascii')
+    sample(events, 'written')['state'] = wire(state)
+    assert collection.collect_counted(claim, events) == {'outcome': 'uncertain'}
+
+
+@pytest.mark.parametrize('path, bad', [
+    ('run.origin_before.commit', 'a'*40), ('run.origin_after.tree', 'a'*40),
+    ('run.origin_after.receipt_sha256', 'f'*64), ('run.origin_before.verified', 1),
+    ('run.copy.pin.digest', 'a'*64), ('run.copy.clean', 1), ('run.copy.contract', '0'*64),
+    ('run.task.entry', 'other'), ('run.task.pool', 'other'), ('run.task.notice', 0),
+    ('run.started_at', '2030-12-30T23:59:59+00:00'), ('run.finished_at', '2030-12-30T00:00:00+00:00'),
+])
+def test_retained_observations_checked_again(trace, passed, path, bad):
+    collect, events, proof = trace
+    retained = json.loads(encoded(collect(events)['proof']))
+    *parents, field = path.split('.')
+    data = retained
+    for key in parents:
+        data = data[key]
+    data[field] = bad
+    claim = wire(proof.run.claim)
+    if claim['phase'] == 'counted':
+        result = admission.verify_counted_json(claim, retained)
+    else:
+        result = admission.verify_ordinary_json(claim, retained, wire(passed))
+    assert result == wire(admission.UNCERTAIN)
+
+
+@pytest.mark.parametrize('change', [dict(consumed=1), dict(day='2031-01-01'), dict(history='reviewed')])
+def test_retained_counted_consumption_and_measurement(counted, change):
+    claim = wire(counted.run.claim)
+    prior = wire(counted)
+    prior['run']['consumption'].update(change)
+    assert admission.verify_counted_json(claim, prior) == wire(admission.UNCERTAIN)
+    for bad in (dict(unique=1), dict(measured_sha256='0'*64), dict(written_sha256='1'*64)):
+        assert admission.verify_counted_json(claim, dict(wire(counted), **bad)) == wire(admission.UNCERTAIN)
+
+
+def test_ordinary_requires_matching_reverified_result_and_both_seats(ordinary, counted):
+    earlier = admission.verify_counted_json(wire(counted.run.claim), wire(counted))
+    claim, proof = wire(ordinary.run.claim), wire(ordinary)
+    assert admission.verify_ordinary_json(claim, proof, earlier)['outcome'] == 'passed'
+    for change in (dict(counted_token='a'*32), dict(passed=False), dict(unique=False)):
+        assert admission.verify_ordinary_json(claim, dict(proof, **change), earlier) == wire(admission.UNCERTAIN)
+    for change in (dict(pool='other'), dict(entry=PATH+'2'), dict(notice=True), dict(provider_route={})):
+        other = wire(ordinary)
+        other['run']['wake'].update(change)
+        assert admission.verify_ordinary_json(claim, other, earlier) == wire(admission.UNCERTAIN)
+    assert 'verify_counted_json' in admission.verify_ordinary.__doc__
+    assert 'verify_counted_json' in admission.verify_ordinary_json.__doc__
+
+
+@pytest.mark.parametrize('mark, end, ok', [
+    ('2031-01-01T00:00:00+00:00', CHECK_START, True),
+    (CHECK_START, CHECK_START, True),
+    ('2031-01-01T00:00:00.157999+00:00', CHECK_START, False),
+    ('2030-12-31T23:59:59+00:00', CHECK_START, False),
+    ('2031-01-01T00:00:00+00:00', '2031-01-01T00:00:00.157999+00:00', False),
+    ('2030-12-30T23:59:59+00:00', '2030-12-31T00:00:01+00:00', False),
+    (OBSERVED, OBSERVED, True),
+    ('2031-01-01T00:01:16.000001+00:00', OBSERVED, False),
+    (OBSERVED, '2031-01-01T00:01:16.000001+00:00', False),
+])
+def test_ordinary_utc_bounds_even_when_sequence_restarts(ordinary, passed, mark, end, ok):
+    raw = wire(ordinary)
+    raw['checked'] = mark
+    for event in ('latest_attempt', 'definitive'):
+        raw['history'][event]['at'] = end
+    result = admission.verify_ordinary_json(wire(ordinary.run.claim), raw, wire(passed))
+    assert result['outcome'] == ('passed' if ok else 'uncertain')
+
+
+@pytest.mark.parametrize('bad', [
+    '2031-01-01T00:01:14Z', '2031-01-01T00:01:14', '2031-01-01T01:01:14+01:00',
+    '2031-01-01 00:01:14+00:00', '2031-01-01T00:01:14.000000+00:00',
+    '2031-01-01T00:01:14.100+00:00', '20310101T000114+0000', '2031-01-01T00:01:14-00:00',
+])
+def test_noncanonical_times_never_reach_proof_hash(ordinary, passed, bad, monkeypatch):
+    def unexpected(*args):
+        pytest.fail('hashed a noncanonical time')
+    monkeypatch.setattr(admission, '_hash', unexpected)
+    for field in ('checked', 'history', 'started_at', 'check_started_at', 'finished_at', 'observed_at'):
+        raw = wire(ordinary)
+        if field == 'history':
+            for event in ('latest_attempt', 'definitive'):
+                raw['history'][event]['at'] = bad
+        elif field in ('started_at', 'finished_at'):
+            raw['run'][field] = bad
+        else:
+            raw[field] = bad
+        assert admission.verify_ordinary_json(wire(ordinary.run.claim), raw, wire(passed)) == wire(admission.UNCERTAIN)
+
+
+def test_oversized_inputs_refused_before_rebuilding_or_copying(counted, passed, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail('copied or recursively processed unbounded input')
+    claim, prior, proof = wire(counted.run.claim), wire(passed), wire(counted)
+    monkeypatch.setattr(admission, '_rebuild', unexpected)
+    # Only the collector's copy operation. The runner also needs json.dumps
+    # to report this very test before fixture teardown.
+    monkeypatch.setattr(collection, 'json', SimpleNamespace(dumps=unexpected, loads=unexpected))
+    cycle = []
+    cycle.append(cycle)
+    for data in (dict(claim, pool='x'*12288), dict(prior, sha256='é'*2048),
+                 dict(proof, state=[None]*12288), cycle, [1 << 65536]):
+        for kind in (admission.Claim, admission.Result, admission.Counted):
+            with pytest.raises(ValueError):
+                admission._from_json(kind, data)
+        with pytest.raises(ValueError):
+            collection._snapshot(data)
+
+
+def test_retained_digest_binds_the_observed_receipt_and_interval(trace, passed, request):
+    collect, events, proof = trace
+    original = collect(events)
+    assert original['outcome'] == 'passed'
+    for step in ('origin_before', 'origin_after'):
+        sample(events, step)['receipt_sha256'] = '7'*64
+    changed = collect(events)
+    assert changed['outcome'] == 'passed' and changed['sha256'] != original['sha256']
+    sample(events, 'reserved')['started_at'] = ('2030-12-31T23:59:53+00:00' if proof.run.claim.phase == 'counted'
+                                               else '2030-12-31T23:59:59+00:00')
+    later = collect(events)
+    assert later['outcome'] == 'passed' and later['sha256'] != changed['sha256']
+    size = len(encoded(original['proof']))
+    assert size <= admission.PROOF_BYTES
+    if any('test_codex_admission.py' in str(arg) for arg in request.config.args):
+        warnings.warn(f'Codex {proof.run.claim.phase} retained proof {size} bytes')
+
+
+def test_jointly_backdated_ordinary_proof_cannot_move_the_independent_spend(ordinary, passed):
+    claim, prior = wire(ordinary.run.claim), wire(passed)
+    events = observations(ordinary, passed)
+    reserved = sample(events, 'reserved')
+    start = sample(events, 'check_start')
+    result = sample(events, 'check_result')
+    # A self-consistent run on the right day, after counted but before this spend.
+    early = '2030-12-31T23:59:57.419999+00:00'
+    reserved['started_at'] = start['started_at'] = early
+    result['checked'] = '2030-12-31T23:59:57+00:00'
+    for event in ('latest_attempt', 'definitive'):
+        result['history'][event]['at'] = early
+    result['observed_at'] = sample(events, 'origin_after')['finished_at'] = early
+    assert reserved['claim'] == claim
+    assert collection.collect_ordinary(claim, events, prior) == {'outcome': 'uncertain'}
+
+    # Only the mark can round down. Equality at the exact spend tick succeeds.
+    tick = claim['started_at']
+    reserved['started_at'] = start['started_at'] = tick
+    result['observed_at'] = sample(events, 'origin_after')['finished_at'] = tick
+    for event in ('latest_attempt', 'definitive'):
+        result['history'][event]['at'] = tick
+    retained = collection.collect_ordinary(claim, events, prior)['proof']
+    retained['run']['started_at'] = early
+    assert admission.verify_ordinary_json(claim, retained, prior) == wire(admission.UNCERTAIN)
+
+
+def test_claim_time_is_independent_canonical_and_phase_specific(counted, ordinary, passed):
+    first, second = wire(counted.run.claim), wire(ordinary.run.claim)
+    proof, prior = wire(counted), wire(passed)
+    proof['run']['started_at'] = '2030-12-31T23:59:51+00:00'
+    assert admission.verify_counted_json(first, proof) == wire(admission.UNCERTAIN)
+    proof['run']['started_at'] = first['started_at']
+    assert admission.verify_counted_json(first, proof)['outcome'] == 'passed'
+    for bad in ('2030-12-30T23:59:51+00:00', '2030-12-31T23:59:51Z', '2030-12-31T23:59:51.134+00:00'):
+        changed = dict(first, started_at=bad)
+        proof['run']['claim'] = changed
+        assert admission.verify_counted_json(changed, proof) == wire(admission.UNCERTAIN)
+    assert first['started_at'] != second['started_at']
+    for when, expected in [(first['started_at'], 'passed'), ('2030-12-31T23:59:51.133999+00:00', 'uncertain')]:
+        changed = dict(second, started_at=when)
+        other = wire(ordinary)
+        other['run']['claim'] = changed
+        assert admission.verify_ordinary_json(changed, other, prior)['outcome'] == expected
+        assert admission.verify_ordinary_json(second, other, prior) == wire(admission.UNCERTAIN)
