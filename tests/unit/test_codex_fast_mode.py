@@ -168,6 +168,85 @@ def test_any_other_unframed_fast_arrangement_reads_as_without_the_tier(text):
     assert read.box is None and read == NATIVE._screen(text, fast=False)[0]
 
 
+# With text in the box the measured unframed composer blanks the footer's row: the box's rows, one blank row, the
+# fast status and that blank row last (measured with one row, three, twelve, a pasted summary and the door's own
+# message, whose trailing newline stands as an empty box row). The blank row may be spaces or nothing.
+def unframed_draft(*rows, last=' ' * 32, above='• Generated reply.'):
+    status = '  GPT-6.3-Astra max fast · ~/work/project'
+    return '\n'.join([above, '  generated detail', '', '', *rows, '', status, last]) + '\n'
+
+
+@pytest.mark.parametrize(('rows', 'box'), [
+    (['› generated draft'], 'generated draft'),
+    (['› generated first', '  generated second', '  generated third'], 'generated first\ngenerated second\ngenerated third'),
+    (['› generated row 1', *[f'  generated row {n}' for n in range(2, 13)]],
+     '\n'.join(f'generated row {n}' for n in range(1, 13))),
+    (['› [Pasted Content 1259 chars]'], '[Pasted Content 1259 chars]'),
+    (['› qd > generated head', '  generated body', ''], 'qd > generated head\ngenerated body'),
+    (['› qd > generated head', '  generated list:', '      - an indented item', '', '  generated after a blank'],
+     'qd > generated head\ngenerated list:\n    - an indented item\n\ngenerated after a blank'),
+], ids=['one row', 'three rows', 'twelve rows', 'pasted summary', 'message ending in a newline',
+        'indented body and an intentional blank line'])
+@pytest.mark.parametrize('last', [' ' * 32, ''], ids=['blank row of spaces', 'empty row'])
+def test_the_measured_unframed_fast_composer_reads_the_text_in_its_box(rows, box, last):
+    read = NATIVE.screen(unframed_draft(*rows, last=last))
+    assert not isinstance(read, FramedScreen) and read.box == box and read.working is False and not read.unknown
+    assert read.shows == {'model': 'GPT-6.3-Astra', 'effort': 'max'}
+
+
+QUEUE = '  tab to queue message'
+
+
+@pytest.mark.parametrize('last', [QUEUE, ' ' * 32], ids=['queue hint, as measured while working', 'blank row'])
+def test_text_in_the_unframed_fast_box_while_working_is_read_with_its_activity(last):
+    read = NATIVE.screen(unframed_draft('› generated draft', above=WORKING, last=last))
+    assert read.box == 'generated draft' and read.working is True and not read.unknown
+
+
+@pytest.mark.parametrize('text', [
+    unframed_draft('› generated draft', last=QUEUE),  # the hint without the working sign
+    unframed_draft('› generated draft', above=WORKING, last='  tab to queue messages'),  # another wording
+    unframed_draft('› generated draft', above=WORKING, last=QUEUE + ' · generated'),
+], ids=['hint at rest', 'another wording', 'more after the hint'])
+def test_the_queue_hint_is_read_only_as_measured(text):
+    read = NATIVE.screen(text)
+    assert read.box is None and read == NATIVE._screen(text, fast=False)[0]
+
+
+@pytest.mark.parametrize('text', [
+    unframed(box='generated draft'),  # text beside the footer: the program blanks the footer once the box holds text
+    unframed_draft('› Ask Codex to do anything'),  # the placeholder beside a blanked footer
+    unframed_draft('› generated draft', last='  generated row'),  # a row where the footer's row stands blank
+    unframed_draft('› generated draft') + '\n',  # a second row after the blanked one
+    unframed_draft('› generated draft', '• generated transcript row'),  # a row that is no box row
+    unframed_draft('› generated draft').replace('› generated', '─' * 80 + '\n› generated'),  # a rule of a frame
+    unframed_draft('› generated draft').replace('\n\n  GPT', '\n  GPT'),  # no blank row above the status
+    unframed_draft('› generated draft').replace('max fast', 'max flex'),  # another tier word
+], ids=['text beside the footer', 'placeholder', 'a row in the blanked row', 'a row after it', 'a transcript row',
+        'a rule', 'no blank row above the status', 'another tier'])
+def test_any_other_unframed_fast_draft_arrangement_reads_as_without_the_tier(text):
+    read = NATIVE.screen(text)
+    assert read.box is None and read == NATIVE._screen(text, fast=False)[0]
+
+
+def test_ultra_keeps_its_own_marker_in_both_unframed_forms():
+    ultra = '  GPT-6.3-Astra ultra fast · ~/work/project'
+    empty = unframed(box='Ask Codex to do anything', status=ultra).replace('› Ask', '» Ask')
+    assert NATIVE.screen(empty).box == '' and NATIVE.screen(empty).shows['effort'] == 'ultra'
+    draft = '\n'.join(['• Generated reply.', '', '» generated draft', '', ultra, ' ' * 32]) + '\n'
+    assert NATIVE.screen(draft).box == 'generated draft'
+    placeholder = '\n'.join(['• Generated reply.', '', '» Ask Codex to do anything', '', ultra, ' ' * 32]) + '\n'
+    assert NATIVE.screen(placeholder).box is None, 'the ultra placeholder beside a blanked footer is never a draft'
+
+
+def test_a_framed_fast_draft_is_read_through_its_frame():  # generated: measured framed with text, plus the fast row
+    rule = '─' * 319
+    text = '\n'.join(['', '• Generated reply.', '', rule, '› generated first', '  generated second', rule,
+                      '  GPT-6.3-Astra max fast · ~/work/project', ' ' * 32]) + '\n'
+    read = NATIVE.screen_at_width(text, 319)
+    assert isinstance(read, FramedScreen) and read.box == 'generated first\ngenerated second'
+
+
 def test_the_unframed_ordinary_composer_is_unchanged():
     text = unframed(status='  GPT-6.3-Astra max · ~/work/project')
     assert NATIVE.screen(text) == NATIVE._screen(text, fast=False)[0] and NATIVE.screen(text).box == ''

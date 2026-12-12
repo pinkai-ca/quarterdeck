@@ -732,21 +732,54 @@ class FramedScreen(Screen):
 
 
 UNFRAMED_FOOTER = "  ← for agents · ? for shortcuts"
+# While a turn runs with text in the box, 0.177.1 draws this hint where the footer stood (measured, unframed fast).
+QUEUE_HINT = "  tab to queue message"
 
 
 def _unframed_fast(text: str) -> bool:
-    """0.177.1's fast-mode composer as measured on seats that draw no frame (structure only, five seats at rest):
-    the box's one row, one blank row, the fast status row, and the agents footer as the last row, with no rule
-    of a frame anywhere in the composer's rows. Any other arrangement, a frame's rule, a second box row, the older
-    footer, is no measured fast form and is read as without the tier."""
+    """0.177.1's fast-mode composer as measured on seats that draw no frame (structure only, at 319x78), in its two forms.
+
+    Empty, at rest (five seats): the box's one row, one blank row, the fast status row, and the agents footer as the
+    last row. With text in the box (a throwaway seat: one row, three, twelve, a pasted summary, and the door's own
+    message ending in a newline): the program blanks the footer's row instead, so the box's rows, one blank row, the
+    fast status row, and that blank row last; while a turn runs that row holds the queue hint (QUEUE_HINT), read only
+    beside the working sign. Every box row after the first is indented two, with the text's own indentation after,
+    or blank; the
+    first is the box's own row and holds text, never the placeholder. Any other arrangement, a frame's rule, the older
+    footer, a footer beside text, a row after the blanked footer, is no measured fast form and is read as without the
+    tier."""
     lines = [line.rstrip() for line in text.rstrip().split("\n")]
-    if len(lines) < 4 or lines[-1] != UNFRAMED_FOOTER or not FAST_STATUS_LINE.match(lines[-2]) or lines[-3] != "":
+    status = lines[-2] if lines[-1:] in ([UNFRAMED_FOOTER], [QUEUE_HINT]) and len(lines) > 1 else lines[-1]
+    if len(lines) < 4 or not FAST_STATUS_LINE.match(status):
         return False
-    effort = FAST_STATUS_LINE.match(lines[-2]).group(2)
+    effort = FAST_STATUS_LINE.match(status).group(2)
     box_start = ULTRA_BOX_START if effort == "ultra" else BOX_START
-    if not box_start.match(lines[-4]):
+    if lines[-1] == UNFRAMED_FOOTER:  # the empty form alone shows the footer: text beside it is no measured form
+        found = box_start.match(lines[-4])
+        if lines[-3] != "" or not found or found.group(1).rstrip(" ") != PLACEHOLDER:
+            return False
+        return not any(COMPOSER_RULE.match(line) for line in lines[-6:])
+    return _unframed_fast_draft(text, box_start)
+
+
+def _unframed_fast_draft(text: str, box_start: re.Pattern) -> bool:
+    """The measured form with text in the box: ..., box rows, blank, fast status, the blanked footer row last."""
+    # Only the capture's own final newline is dropped, so the blanked row stands whether it holds spaces or nothing.
+    rows = [line.rstrip() for line in (text[:-1] if text.endswith("\n") else text).split("\n")]
+    # The footer's row: blank at rest, or the queue hint while the program shows its working sign.
+    last = rows[-1] if rows else None
+    if last != "" and not (last == QUEUE_HINT and WORKING.search(text)):
         return False
-    return not any(COMPOSER_RULE.match(line) for line in lines[-6:])
+    if len(rows) < 5 or not FAST_STATUS_LINE.match(rows[-2]) or rows[-3] != "":
+        return False
+    at = len(rows) - 4
+    while at >= 0 and not box_start.match(rows[at]):
+        if rows[at] != "" and not rows[at].startswith("  "):
+            return False  # neither a box row (indented two, its own indentation after) nor blank: no box above the status
+        at -= 1
+    if at < 0 or box_start.match(rows[at]).group(1).rstrip(" ") in ("", PLACEHOLDER):
+        return False  # the placeholder is the empty form, which shows its footer
+    return not any(COMPOSER_RULE.match(row) for row in rows[max(0, at - 1):])
 
 
 def _framed_end(lines: list[str], start_at: int, status_at: int) -> tuple[int | None, bool]:
