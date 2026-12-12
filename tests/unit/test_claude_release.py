@@ -1086,3 +1086,79 @@ def test_service_staging_is_opt_in_and_a_pending_fetch_does_not_wait_on_tick(tmp
     finally:
         release.set()
         service.release_schedule.worker.join()
+
+
+def _switch_the_look_off_and_on(world):
+    """As a look switched off before the dated claims left it: the receipt kept, no used date (the legacy form)."""
+    saved = json.loads((world.folder / 'state.json').read_text())
+    saved.pop('used_date')
+    (world.folder / 'state.json').write_text(json.dumps({**saved, 'boot': 'old', 'due_wall': 1, 'due_monotonic': 2}))
+
+
+def test_a_first_day_deferral_still_offers_its_intact_receipt_until_a_look_rewrites_it(world):
+    world.poll()
+    staged = releases.staged_candidate(world.runtime)
+    assert staged is not None and world.state().result == 'staged'
+    _switch_the_look_off_and_on(world)
+    world.net.calls.clear()
+    world.advance()
+    assert world.poll() == world.tomorrow()
+    state = world.state()
+    assert (state.result, state.error, state.version) == ('deferred', None, VERSION)
+    assert not world.net.calls  # the deferral is no look: nothing is fetched and the day is spent as before
+    assert releases.staged_candidate(world.runtime) == staged
+    with releases.verified_executable(world.runtime, staged) as stream:  # the bytes are still checked before use
+        assert stream.read() == ARTIFACT
+
+    world.clock.now = world.tomorrow()  # the next look fails: it rewrites the state, and nothing is offered
+    world.net.set(LATEST, status=503)
+    world.poll()
+    assert world.state().result == 'held' and world.state().pending == staged.receipt()
+    assert releases.staged_candidate(world.runtime) is None
+
+    world.clock.now = world.tomorrow()  # a verified look on the same release offers it again
+    world.net.set(LATEST, status=304)
+    world.poll()
+    assert world.state().result == 'unchanged'
+    assert releases.staged_candidate(world.runtime) == staged
+
+
+def test_a_deferral_after_a_held_look_offers_nothing(world):
+    world.poll()
+    world.clock.now = world.tomorrow()
+    world.net.set(LATEST, status=503)
+    world.poll()
+    assert world.state().result == 'held' and world.state().error is not None
+    _switch_the_look_off_and_on(world)
+    world.advance()
+    world.poll()
+    assert world.state().result == 'deferred' and world.state().error is not None
+    assert releases.staged_candidate(world.runtime) is None
+
+
+def _saved(world, **fields):
+    with releases._directory(world.runtime) as root, releases._state_folder(root, create=True) as folder:
+        releases._write_state(folder, releases.State(**fields))
+
+
+@pytest.mark.parametrize('case', ['no receipt', 'another version', 'held'])
+def test_a_deferral_without_an_intact_agreeing_receipt_offers_nothing(world, case):
+    world.poll()
+    receipt = world.state().pending
+    fields = dict(used_date='2026-12-02', result='deferred', version=VERSION, pending=receipt)
+    if case == 'no receipt':
+        fields['pending'] = None
+    elif case == 'another version':
+        fields['version'] = '9.8.8'
+    else:
+        fields['error'] = releases.Reason.INTERRUPTED
+    _saved(world, **fields)
+    assert releases.staged_candidate(world.runtime) is None
+
+
+def test_a_deferral_with_a_malformed_receipt_holds(world):
+    world.poll()
+    receipt = {**world.state().pending, 'sha256': 'f' * 64}  # the provenance no longer agrees with its own path
+    _saved(world, used_date='2026-12-02', result='deferred', version=VERSION, pending=receipt)
+    with pytest.raises(releases.Held):
+        releases.staged_candidate(world.runtime)

@@ -165,7 +165,11 @@ release channel or new origins require review. [Candidate record and adoption](s
 An optional `[release_qualification]` declaration enables the service’s
 background qualification pass. It reads the current verified publisher
 receipt and checks both binaries. A throwaway can use an existing staged
-receipt with publisher discovery off. One attempted digest gets a durable `started.json`
+receipt with publisher discovery off. The first day a look is switched on only
+defers, and that deferral keeps the receipt as it was: it still offers that
+receipt when the receipt is whole, names the state's own version and no error
+stands beside it. A deferral without a receipt, with another version, or after
+a held look offers nothing. One attempted digest gets a durable `started.json`
 claim under `runtime/program-releases/claude/qualifications/<binary-sha256>/`
 before the transport opens. Each stage publishes its numbered reservation before
 the transport can use that stage's input budget. `claude_qualification._publish`

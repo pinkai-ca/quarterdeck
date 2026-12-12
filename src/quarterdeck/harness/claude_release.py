@@ -779,11 +779,21 @@ class Schedule(release_discovery.Schedule):
 
 
 def staged_candidate(runtime: Path) -> Candidate | None:
-    """Qualification starts from the publisher's current good pending receipt."""
+    """Qualification starts from the publisher's current good pending receipt.
+
+    The first day a look is switched on, the look only defers (release_discovery.claim_day): it keeps the state's
+    receipt, version and error as they were and fetches nothing. Such a deferral still offers the receipt it carries,
+    for qualification as evidence only, when that receipt is whole, names the state's own version and no error
+    stands beside it. The deferral is no publisher look: the budget, the claim and the wait are unchanged, and the
+    executable is verified byte for byte before any use, as for every receipt."""
     try:
         with _directory(runtime) as root, _state_folder(root) as folder:
             state = _read_state(folder.path)
-            if state.result not in ('staged', 'duplicate', 'unchanged'):
+            if state.result == 'deferred':
+                if (state.error is not None or not isinstance(state.pending, dict)
+                        or state.pending.get('version') != state.version):
+                    return None
+            elif state.result not in ('staged', 'duplicate', 'unchanged'):
                 return None
             return state.candidate()
     except FileNotFoundError:

@@ -2371,3 +2371,58 @@ def test_the_paid_ceiling_is_eight_turns_and_two_candidate_launches():
     assert qualification.CANDIDATE_LAUNCHES == 2
     assert qualification.COSTS[forms.Step.CANDIDATE_RESTART] == (0, 1, 0)
     assert forms.BY_NAME['bash-restart'].form == 'acknowledged background Bash followed by the same-version stop join'
+
+
+def _defer_the_first_look(world):
+    """The look switched on: its first day only defers, keeping the saved receipt (release_discovery.claim_day)."""
+    first_day = datetime(2031, 3, 1, 17, tzinfo=timezone.utc)
+    release.poll(world.origin.runtime, world.pin, clock=lambda: first_day)
+    with release._directory(world.origin.runtime) as root, release._state_folder(root) as source:
+        state = release._read_state(source.path)
+    assert (state.result, state.used_date, state.error) == ('deferred', '2031-03-01', None)
+    return state
+
+
+def test_a_first_day_deferral_reaches_the_one_qualification_with_its_saved_receipt(world, monkeypatch):
+    state = _defer_the_first_look(world)
+    assert state.candidate() == world.candidate
+    attempts = []
+
+    def qualify(origin, *, digest, sweep, clock, transport, prior=None):
+        attempts.append(digest)
+        return qualification.Result('deferred', 'preflight', ('synthetic',))
+
+    monkeypatch.setattr(qualification, 'qualify', qualify)
+    configured = SimpleNamespace(**vars(world.origin), release_qualification=SimpleNamespace(
+        sweep_timer='harness-sweep.timer', captain='captain', desk='desk', witnesses={}))
+    assert qualification.run_pending(configured, clock=lambda: 1000).state == 'deferred'
+    assert attempts == [world.candidate.sha256]
+
+
+def test_a_spent_digest_is_not_attempted_again_after_a_deferral(world):
+    _defer_the_first_look(world)
+    world.folder.mkdir(parents=True)
+    (world.folder / 'started.json').write_bytes(b'{}\n')
+
+    def transport(candidate, executable):
+        raise AssertionError('a spent digest never opens a transport')
+
+    result = qualification.qualify(world.origin, digest=world.candidate.sha256, sweep=lambda: world.sweep,
+                                   clock=lambda: world.now, transport=transport)
+    assert result.state == 'already attempted'
+
+
+@pytest.mark.parametrize('saved', ['held', 'no receipt'])
+def test_a_deferral_without_a_good_receipt_reaches_no_qualification(world, monkeypatch, saved):
+    with release._directory(world.origin.runtime) as root, release._state_folder(root) as source:
+        fields = dict(result='staged', version=world.candidate.version, pending=world.candidate.receipt())
+        if saved == 'held':
+            fields.update(result='held', error=release.Reason.INTERRUPTED)
+        else:
+            fields.update(pending=None)
+        release._write_state(source, release.State(**fields))
+    release.poll(world.origin.runtime, world.pin, clock=lambda: datetime(2031, 3, 1, 17, tzinfo=timezone.utc))
+    monkeypatch.setattr(qualification, 'qualify', lambda *a, **k: pytest.fail('nothing to qualify'))
+    configured = SimpleNamespace(**vars(world.origin), release_qualification=SimpleNamespace(
+        sweep_timer='harness-sweep.timer', captain='captain', desk='desk', witnesses={}))
+    assert qualification.run_pending(configured) is None
