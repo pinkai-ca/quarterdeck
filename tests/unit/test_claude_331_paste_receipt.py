@@ -51,6 +51,11 @@ def test_wrapped_idle_user_paste_confirms_all_three_measured_changes(tmp_path):
     ('first\n\tIndented\nlast', 'first\n    Indented\nlast'),
     ('first\nZWSP\u200bLINE\nlast', 'first\nZWSPLINE\nlast'),
     ('first\n<pasted_content id="example">\nlast', 'first\n<\\pasted_content id="example">\nlast'),
+    # Measured in a delivered message: a tab between words, and a bare opening tag inside a line.
+    ('a\nbefore\tafter\nz', 'a\nbefore    after\nz'),
+    ('a\nfile.md\t2030-01-01 x\nz', 'a\nfile.md    2030-01-01 x\nz'),
+    ('a\nshown in <pasted_content>. z', 'a\nshown in <\\pasted_content>. z'),
+    ('a <pasted_content id="example">\nz', 'a <\\pasted_content id="example">\nz'),
 ])
 def test_each_measured_change_can_confirm_a_paste(tmp_path, typed, recorded):
     assert receipt(record(tmp_path, pasted(recorded)), typed) == 'delivered'
@@ -68,14 +73,17 @@ def test_unmeasured_changes_do_not_confirm_the_witness_row(tmp_path, typed):
 
 
 @pytest.mark.parametrize(('typed', 'recorded'), [
-    ('a\nbefore\tafter\nz', 'a\nbefore    after\nz'),
     ('a\n\t\tIndented\nz', 'a\n        Indented\nz'),
+    ('a\nbefore\t\tafter\nz', 'a\nbefore        after\nz'),
+    ('a\nends\t\nz', 'a\nends    \nz'),
+    ('a\nbefore\tafter\nz', 'a\nbefore\tafter\nz'.replace('\t', '  ')),
     ('a\n\tIndented\nz', 'a\n        Indented\nz'),
     ('a\n\tIndented\nz', 'a\n  Indented\nz'),
     ('a\nZWSPLINE\nz', 'a\nZWSP\u200bLINE\nz'),
     ('a\n</pasted_content id="example">\nz', 'a\n<\\/pasted_content id="example">\nz'),
-    ('a <pasted_content id="example">\nz', 'a <\\pasted_content id="example">\nz'),
     ('a\n<pasted_content_example>\nz', 'a\n<\\pasted_content_example>\nz'),
+    ('a <pasted_content class="x">\nz', 'a <\\pasted_content class="x">\nz'),
+    ('a </pasted_content>\nz', 'a <\\/pasted_content>\nz'),
 ])
 def test_unmeasured_tab_tag_and_zws_renderings_stay_unconfirmed(tmp_path, typed, recorded):
     assert receipt(record(tmp_path, pasted(recorded)), typed) is None

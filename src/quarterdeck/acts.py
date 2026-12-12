@@ -637,7 +637,7 @@ def set_aside(service, seat, name: str, caller: str | None) -> str:
             message = data.get("message") if data else None
             act = dict(act=uuid.uuid4().hex[:12], verb="set-aside", at=_now(), caller=caller, seat=seat.name,
                        journal=name, size=len(raw), sha256=digest, message=message, outcome="setting aside",
-                       **_marking(service, seat, message))
+                       **_marking(service, seat, message, data))
             try:
                 write(seat, act)
             except (OSError, seat_files.LinkRefused) as error:
@@ -670,7 +670,7 @@ def set_aside(service, seat, name: str, caller: str | None) -> str:
     if act["mark"]:
         try:
             told = _settle_aside(service, seat, act)
-            proof += f"; marked {MARK_RESULT}" + (f", its sender told once ({told})" if told else
+            proof += f"; marked {act.get('result', MARK_RESULT)}" + (f", its sender told once ({told})" if told else
                                                   ", its sender is no seat and is not told")
         except (ShipError, OSError, ValueError) as error:  # the move stands; each pass completes the rest
             proof += f"; its mark and notice wait for the next pass ({type(error).__name__})"
@@ -693,6 +693,9 @@ def _aside_finish(seat, act: dict, outcome: str, detail: str) -> str:
 # the act's own record.
 MARK_RESULT = "abandoned"
 MARK_DETAIL = "set aside with its journal by a systems seat; never typed again"
+# A message the seat's record shows is marked delivered instead, and its sender told so.
+SHOWN_RESULT = "delivered"
+SHOWN_DETAIL = "its record shows it"
 
 
 def _acts(seat) -> dict[str, dict]:
@@ -712,34 +715,57 @@ def _acts(seat) -> dict[str, dict]:
     return found
 
 
-def _marking(service, seat, message: str | None) -> dict:
-    """What the act will do for its message, decided and recorded before the journal moves: mark it, and the one
-    notice to its sender, by a fixed id prepared now, or the one an earlier act of the same message prepared."""
+def _shown(seat, data: dict | None, message) -> bool:
+    """Whether the seat's record shows the journal's message, as the door reads a receipt: the exact message, its id
+    and full payload, plain or in its program's measured pasted form, in the record the journal was typed into, from
+    the message's first attempt (the journal's ``at``) on. A record that cannot be read, or another record, shows
+    nothing."""
+    from .pending import _in_record
+    if data is None or not isinstance(data.get("at"), str) or not data.get("record"):
+        return False
+    try:
+        record = seat.record()
+        return (record is not None and str(record) == data["record"]
+                and _in_record(seat, message, data["at"]) == "delivered")
+    except (OSError, ValueError, TypeError, KeyError, ShipError):
+        return False
+
+
+def _marking(service, seat, message: str | None, data: dict | None = None) -> dict:
+    """What the act will do for its message, decided and recorded before the journal moves: mark it, delivered where
+    the seat's record shows it (``_shown``) and abandoned otherwise, and the one notice to its sender, by a fixed id
+    prepared now, or the result and notice an earlier act of the same message decided."""
     from . import post
     from . import refusal
     if not message or service.attempts.latest().get(message) not in post.HELD:
         return dict(mark=False, notice=None)  # never typed, so the door may deliver it; or no message is known
-    earlier = next((a["notice"] for a in _acts(seat).values()
+    earlier = next((a for a in _acts(seat).values()
                     if a.get("verb") == "set-aside" and a.get("message") == message and a.get("notice")), None)
     if earlier is not None:
-        return dict(mark=True, notice=earlier)
+        return dict(mark=True, notice=earlier["notice"], result=earlier.get("result", MARK_RESULT))
     try:
         found = service.store.get(message)
     except ShipError:
         return dict(mark=False, notice=None)  # not in the post: held by its attempt all the same, named in the act
+    result = SHOWN_RESULT if _shown(seat, data, found) else MARK_RESULT
     if not refusal.sender_seat(service.ship, found.sender):
-        return dict(mark=True, notice=None)
+        return dict(mark=True, notice=None, result=result)
     intent = service.store.prepare("report", post.SHIP, found.sender, "", re=found.id)
-    return dict(mark=True, notice=dict(id=intent.id, at=intent.at.isoformat(), to=found.sender))
+    return dict(mark=True, notice=dict(id=intent.id, at=intent.at.isoformat(), to=found.sender), result=result)
 
 
 def _notice(service, seat, act: dict, message) -> "post.Message":
     """The notice, the same words at every stage, so a republication matches the published one."""
     from . import post
     from datetime import datetime
-    body = (f"Your {message.kind} {message.short} to {seat.name} could not be settled: a systems seat set its stuck "
-            f"delivery journal aside. It may not have reached {seat.name}. The ship will not type it to {seat.name} "
-            f"again: if it matters, send it again, or close it.")
+    if act.get("result", MARK_RESULT) == SHOWN_RESULT:
+        body = (f"Your {message.kind} {message.short} to {seat.name} was delivered: {seat.name}'s record shows it. "
+                f"Its delivery journal could not be settled, so a systems seat set it aside. The ship will not type "
+                f"it to {seat.name} again.")
+    else:
+        body = (f"Your {message.kind} {message.short} to {seat.name} could not be settled: a systems seat set its "
+                f"stuck delivery journal aside. It may not have reached {seat.name}. The ship will not type it to "
+                f"{seat.name} again: if it matters, send it again, or close it.")
     notice = act["notice"]
     sender, to = post.SHIP, notice["to"]
     from .fleet_post import wire_parties  # a seat of another ship is told as the fleet post carries it
@@ -757,7 +783,10 @@ def _settle_aside(service, seat, act: dict) -> str | None:
     if not any(a.seat == seat.name and (a.detail or "").startswith(MARK_DETAIL)
                for a in service.attempts.for_message(message.id)):
         attempt = service.attempts.open(message, seat.name, None, None, None)
-        service.attempts.close(attempt, MARK_RESULT, f"{MARK_DETAIL} (act {act['act']})")
+        if act.get("result", MARK_RESULT) == SHOWN_RESULT:
+            service.attempts.close(attempt, SHOWN_RESULT, f"{MARK_DETAIL}; {SHOWN_DETAIL} (act {act['act']})")
+        else:
+            service.attempts.close(attempt, MARK_RESULT, f"{MARK_DETAIL} (act {act['act']})")
     if not act.get("notice"):
         return None
     notice = _notice(service, seat, act, message)
