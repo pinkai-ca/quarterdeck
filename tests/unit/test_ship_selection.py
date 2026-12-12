@@ -96,19 +96,49 @@ def test_discovery_uses_one_project_and_only_direct_declarations(project, tmp_pa
     assert ship_selection.by_name('enterprise') == own
 
 
-def test_an_unanchored_executable_uses_the_nearest_checkout(project, tmp_path, monkeypatch, capsys):
-    crew = declare(project / 'ships/hull', name='enterprise')
+def checkout(project):
     (project / '.git').touch()
     (project / 'pyproject.toml').touch()
     (project / 'src/quarterdeck').mkdir(parents=True)
     (project / 'src/quarterdeck/install.py').touch()
+
+
+def bounded_path(root):
+    """Let enclosing_checkout inspect real files, including root, but never a parent of root."""
+    class ScratchPath(type(root)):
+        @property
+        def parents(self):
+            depth = len(Path(self).relative_to(root).parts)
+            return super().parents[:depth]
+
+    return ScratchPath
+
+
+def test_an_unanchored_executable_uses_the_nearest_checkout(project, monkeypatch, capsys):
+    outer = project
+    checkout(outer)
+    scratch = outer / 'scratch'
+    inner = scratch / 'project'
+    crew = declare(inner / 'ships/hull', name='enterprise')
+    checkout(inner)
     monkeypatch.setattr(standing, 'checkout_dir', lambda: None)
-    monkeypatch.chdir(project / 'src')
+    monkeypatch.setattr(sys, 'prefix', str(scratch))
+    monkeypatch.chdir(scratch)
+    # Reproduce the old lookup under a fake enclosing checkout. Even this climb is bounded.
+    monkeypatch.setattr(ship_inventory, 'Path', bounded_path(outer))
+    assert ship_inventory.enclosing_checkout() == outer
+    monkeypatch.chdir(inner / 'src')
+    assert ship_inventory.enclosing_checkout() == inner  # nearer of two visible checkouts
+
+    monkeypatch.setattr(ship_inventory, 'Path', bounded_path(scratch))
+    assert ship_inventory.project_anchor() == inner
     assert ship_selection.by_name('enterprise') == crew
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(scratch)
+    assert ship_selection.installed_ship() is None
+    assert ship_inventory.project_anchor() is None
     assert cli.main(['--ship', 'enterprise', 'status']) == 2
     assert '/path/to/ship status' in capsys.readouterr().err
-    standalone = declare(tmp_path / 'standalone', name='enterprise')
+    standalone = declare(scratch / 'standalone', name='enterprise')
     monkeypatch.setattr(sys, 'prefix', str(standalone / 'runtime/venv'))
     assert ship_selection.by_name('enterprise') == standalone
 
