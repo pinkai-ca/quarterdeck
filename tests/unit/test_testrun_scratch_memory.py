@@ -95,7 +95,7 @@ def make_run(root):
     run = new_run_id()
     selected = scratch.prepare(root, run)
     fd = scratch.child(root, run)
-    state = {'run': run, 'change': 'synthetic-change', 'scratch': identity(os.fstat(fd)),
+    state = {'run': run, 'change': 'synthetic-change', 'boot': selected['boot'], 'scratch': identity(os.fstat(fd)),
              'owner': owned.mark(fd)}
     clean.record(root, run, state)
     os.close(fd)

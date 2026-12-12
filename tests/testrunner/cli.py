@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 import sys
 
-from . import clean, resources, run, schedule, selection_check, socket_roots
-from .layout import Refused
+from . import clean, gitops, resources, run, schedule, selection_check, socket_roots
+from .layout import Refused, Root
 
 
 def parser() -> argparse.ArgumentParser:
@@ -54,6 +54,7 @@ def parser() -> argparse.ArgumentParser:
                                     'know start before them, in collection order.')
     p.add_argument('run', help='the exact saved run id')
     p.add_argument('--output', required=True, help='where to write it (the tool\'s own: tests/testrunner/durations.json)')
+    verbs.add_parser('reservations', help='list outstanding memory reservations and why each is held or releasable')
     p = verbs.add_parser('clean', help='retire a registered change that is merged, or deliberately dropped')
     p.add_argument('--change', required=True, help='the change: its branch name')
     p.add_argument('--drop', action='store_true', help='discard the unmerged branch; needs --reason')
@@ -93,6 +94,13 @@ def main(argv: list[str] | None, runner_files: list[Path]) -> int:
             return schedule.write(args.run, args.output)
         if args.verb == 'check-selection':
             return selection_check.check(args.run, args.files)
+        if args.verb == 'reservations':
+            root = Root(gitops.resolve(Path.cwd()).project, create=False)
+            try:
+                clean.reservations(root)
+            finally:
+                root.close()
+            return 0
         if args.verb == 'clean':
             return clean.clean(args)
         if args.verb in ('retire', 'release'):

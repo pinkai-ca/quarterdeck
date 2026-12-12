@@ -178,9 +178,10 @@ def test_absent_memory_after_a_reboot_retires_only_admin_and_records(tmp_path, c
     case = abandoned(tmp_path)
     remove(case.root)  # a reboot clears tmpfs
     folder = case.project / '.testruns' / 'results' / case.run
-    for name in ('ownership.json', 'storage.json'):
+    for name in ('ownership.json', 'storage.json', 'result.json'):
         data = json.loads((folder / name).read_text())
-        data['boot'] = 'synthetic-earlier-boot'
+        record = data['working_storage'] if name == 'result.json' else data
+        record['boot'] = 'synthetic-earlier-boot'
         (folder / name).write_text(json.dumps(data))
     before = first_result(case)
     admin_before = admin_entries(case.project)
@@ -214,7 +215,7 @@ def test_another_changes_absent_memory_run_is_left_alone(tmp_path, cleanup_memor
     cleanup_memory(Path(newest['working_storage']['path']).parent.parent)
 
 
-def test_a_kept_memory_run_keeps_its_reservation_and_the_next_run_takes_memory_beside_it(tmp_path, cleanup_memory):
+def test_a_kept_memory_run_keeps_its_scratch_and_the_next_run_reclaims_its_reservation(tmp_path, cleanup_memory):
     hold = tmp_path / 'hold'
     hold.write_text('hold')
     project, worktree = make(tmp_path, {'test_wait.py': HOLDING.format(hold=str(hold))})
@@ -236,7 +237,9 @@ def test_a_kept_memory_run_keeps_its_reservation_and_the_next_run_takes_memory_b
     assert 'working files on disk' not in nxt.stdout
     assert result(project)['working_storage']['kind'] in ('tmpfs', 'ramfs')
     assert run in scratch(project), 'the kept run is untouched'
-    assert (project / '.testruns' / 'results' / run / 'storage.json').exists(), 'and keeps its reservation'
+    folder = project / '.testruns' / 'results' / run
+    assert json.loads((folder / 'storage.json').read_text()) == record
+    assert json.loads((folder / storage.RELEASE).read_text())['storage'] == record
 
 
 # -- several runs in memory at once ---------------------------------------------------------------------------------
@@ -276,16 +279,18 @@ def holding(project, worktree, hold, *, kill=True, live=False):
         process.wait()
         if not live:
             stop_groups(state)
+            wait_for(lambda: not alive(state))
             hold.unlink()
     return SimpleNamespace(project=project, run=run, folder=folder, root=root, record=record, state=state,
                            hold=hold, process=process, marker=marker,
                            storage=(project / '.testruns' / 'results' / run / 'storage.json').read_bytes())
 
 
-def untouched(case):
+def untouched(case, *, released):
     assert case.folder.is_dir() and case.marker.exists(), f'{case.run}: its memory scratch stands'
     assert (case.project / '.testruns' / 'results' / case.run / 'storage.json').read_bytes() == case.storage, \
-        f'{case.run}: its reservation stands'
+        f'{case.run}: its storage locator stands'
+    assert (case.project / '.testruns' / 'results' / case.run / storage.RELEASE).exists() == released
 
 
 def alive(state):
@@ -380,7 +385,7 @@ def test_two_runs_hold_memory_at_once_and_each_retires_only_its_own(tmp_path, cl
     assert 'working files on disk' not in out, 'the second run took memory beside the first'
     assert not second.folder.exists(), 'the second run retired its own scratch'
     assert not (project / '.testruns' / 'results' / second.run / 'storage.json').exists(), 'and its reservation'
-    untouched(first)
+    untouched(first, released=False)
     assert alive(first.state), "the first run's test was never touched"
     stop_groups(first.state)
     first_hold.unlink()
@@ -390,7 +395,7 @@ def test_two_runs_hold_memory_at_once_and_each_retires_only_its_own(tmp_path, cl
     assert result(project, project / '.testruns' / 'results' / second.run)['outcome']['status'] == 'passed'
 
 
-def test_a_dead_runs_reservation_is_retired_alone_while_its_peers_stays(tmp_path, cleanup_memory):
+def test_run_and_retire_reclaim_dead_peers_promises_without_retiring_their_scratch(tmp_path, cleanup_memory):
     first_hold, second_hold = tmp_path / 'hold-first', tmp_path / 'hold-second'
     project, worktree = make(tmp_path, {'test_wait.py': HOLDING.format(hold=str(first_hold))})
     own_roots(project, cleanup_memory)
@@ -398,11 +403,12 @@ def test_a_dead_runs_reservation_is_retired_alone_while_its_peers_stays(tmp_path
     cleanup_memory(first.root)
     other = add_worktree(project, 'other', {'test_wait.py': HOLDING.format(hold=str(second_hold))})
     second = holding(project, other, second_hold)
-    untouched(first)
+    untouched(first, released=True)
+    untouched(second, released=False)
     retired = tool('retire', first.run, cwd=project)
     assert retired.returncode == 0, retired.stdout + retired.stderr
     assert not first.folder.exists() and not (project / '.testruns' / 'results' / first.run / 'storage.json').exists()
-    untouched(second)
+    untouched(second, released=True)
     assert tool('retire', second.run, cwd=project).returncode == 0
     assert not second.folder.exists()
 
@@ -422,8 +428,8 @@ def test_a_third_run_falls_back_to_disk_with_its_one_line_when_the_room_is_gone(
     lines = [line for line in done.stdout.splitlines() if 'working files' in line]
     assert len(lines) == 1 and 'working files on disk' in lines[0] and NO_ROOM in lines[0], done.stdout
     assert ran['working_storage']['kind'] == 'disk'
-    untouched(first)
-    untouched(second)
+    untouched(first, released=True)
+    untouched(second, released=True)
     for path in standing:
         path.unlink()  # the stand-in promises are this test's own records
     for case in (first, second):

@@ -7,6 +7,7 @@ These need real memory, as a --ci-layout run does; the unit tests cover the same
 import pytest
 
 from tests.integration import testrun_synthetic as synth
+from tests.testrunner import scratch as storage
 
 
 def acting(flag: bool) -> dict:
@@ -46,6 +47,7 @@ def test_a_recorded_memory_run_is_reopened_by_keep_release_and_clean(tmp_path, v
             assert done.returncode == 0, done.stdout + done.stderr
             assert f'run {run}: kept by note; left alone' in done.stdout
             assert scratch.is_dir(), 'clean reopened the kept run and left it alone'
+            assert (project / '.testruns' / 'results' / run / storage.RELEASE).is_file()
     finally:
         if process.poll() is None:
             if marker is not None:

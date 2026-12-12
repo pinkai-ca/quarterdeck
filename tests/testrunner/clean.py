@@ -12,7 +12,7 @@ import stat
 import sys
 import time
 
-from . import evidence, gitops, owned, procs, report, resources, services, sessions, scratch as storage
+from . import evidence, gitops, layout, owned, procs, report, resources, services, sessions, scratch as storage
 from .layout import (CHANGES, DIRECTORY, KEEPS, RESULTS, RETIREMENTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, RunBusy, Slot, change_file,
                      identity, read_json, run_active, run_name, write_json)
 
@@ -286,6 +286,8 @@ def retire(args, *, releasing=False) -> int:
         slot.acquire({'verb': 'release' if releasing else 'retire', 'run': run, 'seat': os.environ.get('QD_SEAT')}, args.wait)
         acquired = True
         with timer.alarm(FINALIZATION_SECONDS, timer.on_finalization_timeout):
+            if not releasing:
+                reservations(root, release=True, exclude=run)
             return retire_within(root, run, releasing=releasing)
     except FinalizationTimeout:
         where = root.path / RESULTS / run
@@ -315,6 +317,11 @@ def retire_within(root: Root, run: str, *, releasing=False) -> int:
         raise Refused(f'run {run}: no recorded result directory; nothing removed') from None
     try:
         guard.acquire()
+        try:
+            if line := reconcile(root, guard, release=True):
+                print(line)
+        except (Refused, OSError) as error:
+            raise Refused(f'run {run}: reservation held ({error})') from None
         return _retire_within(root, run, releasing=releasing)
     finally:
         guard.release()
@@ -431,15 +438,21 @@ def _retire_within(root: Root, run: str, *, releasing=False) -> int:
 def try_lock(fd: int) -> int | None:
     """The run's lock if no process of the run holds it, else None."""
     try:
-        lock = os.open('lock', os.O_RDWR | os.O_NOFOLLOW, dir_fd=fd)
+        lock = os.open('lock', os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
         return -1  # made before its lock: nothing of it can be running
     try:
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise Refused('unverified run lock')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return lock
     except BlockingIOError:
         os.close(lock)
         return None
+    except BaseException:
+        os.close(lock)
+        raise
 
 
 def require_gone(state: dict, where: Path) -> None:
@@ -455,8 +468,135 @@ def require_gone(state: dict, where: Path) -> None:
         raise Refused(f'{where}: recorded group still has live processes; held, never signalled')
 
 
+def reservation_ending(root, guard, data, states):
+    """Positive evidence of an ended controller. A live controller or step vetoes even a result."""
+    from .run import EXIT
+
+    run = guard.run
+    where = root.path / RESULTS / run
+    result = read_json(guard.fd, 'result.json', where / 'result.json')
+    try:
+        retired = root.child(RETIREMENTS, create=False)
+    except FileNotFoundError:
+        receipt = None
+    else:
+        try:
+            receipt = read_json(retired, run + '.json', root.path / RETIREMENTS / (run + '.json'))
+        finally:
+            os.close(retired)
+    if any(item is not None and item.get('run') != run for item in [result, receipt, *states]):
+        raise Refused('run identity differs')
+    boot = data.get('boot')
+    if not isinstance(boot, str) or not boot or any(s.get('boot', boot) != boot for s in states):
+        raise Refused('boot identity missing or inconsistent')
+    current = procs.boot_id()
+    if not current:
+        raise Refused('cannot read boot identity')
+    saved = result.get('working_storage') if result else None
+    if saved is not None and any(saved.get(k) != v for k, v in data.items() if k != 'format'):
+        raise Refused('first result names different storage')
+    if boot != current:
+        if not any(s.get('boot') == boot for s in states) and not (saved and saved.get('boot') == boot):
+            raise Refused('uncorroborated boot identity')
+        return 'previous boot'
+    legacy = not any(key in data for key in ('pid', 'pid_start', 'pidns'))
+    if not legacy and (not data.get('pidns') or data['pidns'] != layout._pid_namespace()):
+        raise Refused('cannot verify PID namespace')
+    reason = None
+    owner = None
+    for source in ([data] if not legacy else []) + states:
+        if source is not data and 'pid' not in source and 'pid_start' not in source:
+            continue
+        pid, start = source.get('pid'), source.get('pid_start')
+        if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start.isdecimal():
+            raise Refused('runner PID or start tick unproved')
+        if owner and owner != (pid, start):
+            raise Refused('recorded runner identities disagree')
+        if not owner:
+            owner = pid, start
+            actual = layout._process_lifetime(pid)
+            if actual is None or actual[0] in procs.EXITED:
+                reason = f'runner {pid} exited'
+            elif actual[1] != int(start):
+                reason = f'PID {pid} reused'
+            else:
+                raise Refused(f'runner {pid} still live')
+    for state in states:
+        for group, _ in state.get('groups', []):
+            if type(group) is not int or group <= 0:
+                raise Refused('unverified step group')
+            if procs.group_members(group) or procs.session_groups(group):
+                raise Refused(f'live step in group or session {group}')
+    if receipt and receipt.get('cleanup', {}).get('outcome') == 'complete':
+        return 'retirement complete'
+    if result and result.get('outcome', {}).get('status') in EXIT:
+        return 'run finished'
+    if legacy:
+        raise Refused('legacy reservation without an ending or verified PID namespace')
+    return reason
+
+
+def reconcile(root, guard, *, release):
+    """Called under the same run guard as retirement. No session or scratch cleanup here."""
+    run = guard.run
+    data = storage.record(root, run)
+    if data is None or storage.released(root, data):
+        return None
+    bound = data.get('bound_bytes', storage.BOUND)
+    if type(bound) is not int or bound <= 0:
+        raise Refused('invalid reservation bound')
+    with ExitStack() as stack:
+        state = read_json(guard.fd, 'ownership.json', root.path / RESULTS / run / 'ownership.json')
+        states = [] if state is None else [state]
+        try:
+            fd = storage.child(root, run, create=False)
+        except FileNotFoundError:
+            pass
+        else:
+            stack.callback(os.close, fd)
+            lock = try_lock(fd)
+            if lock is None:
+                raise Refused('run lock is held')
+            if lock != -1:
+                stack.callback(os.close, lock)
+            local = read_json(fd, 'state.json', storage.path(root, run) / 'state.json')
+            if local is not None and local != state:
+                states.append(local)
+            if any(s.get('scratch') != identity(os.fstat(fd)) for s in states):
+                raise Refused('scratch identity changed')
+            if lock == -1 and states:
+                raise Refused('recorded scratch lacks its run lock')
+        try:
+            reason = reservation_ending(root, guard, data, states)
+        except (ValueError, IndexError, TypeError, AttributeError) as error:
+            raise Refused(f'unverifiable owner or ending ({error})') from None
+        if release:
+            storage.end_reservation(root, guard, data, reason)
+        return f'run {run}: reservation {"released" if release else "releasable"} ({reason})'
+
+
+def reservations(root, *, release=False, exclude=None):
+    """Inspect all outstanding promises, taking one nonblocking run guard at a time."""
+    errors = {}
+    for run in storage.pending(root, errors=errors):
+        if run == exclude:
+            continue
+        try:
+            if run in errors:
+                raise Refused('invalid or unreadable storage record')
+            guard = RunGuard(root, run)
+            try:
+                guard.acquire()
+                if line := reconcile(root, guard, release=release):
+                    print(line)
+            finally:
+                guard.release()
+        except (Refused, OSError) as error:
+            print(f'run {run}: reservation held ({error})')
+
+
 def recover(root: Root, change: str | None) -> list[str]:
-    """Finish and remove this change's abandoned runs; report every other leftover and touch none of it."""
+    """Reconcile promises for all runs. Only this change's abandoned runs can have scratch removed."""
     lines = []
     runs_fd = root.child(RUNS)
     try:
@@ -477,6 +617,13 @@ def recover(root: Root, change: str | None) -> list[str]:
             try:
                 if name in errors:
                     continue
+                if name in pending:
+                    try:
+                        if line := reconcile(root, guard, release=True):
+                            lines.append(line)
+                    except (Refused, OSError) as error:
+                        lines.append(f'runs/{name}: left alone (reservation held: {error})')
+                        continue
                 try:
                     run_name(name)
                     fd = storage.child(root, name, create=False)
@@ -505,8 +652,7 @@ def recover(root: Root, change: str | None) -> list[str]:
                         retirement_result(root, name, cleanup)
                         lines.append(f"run {name}: absent memory scratch retired; cleanup {cleanup['outcome']}")
                     else:
-                        storage.discard(root, name)
-                        lines.append(f"run {name}: memory setup never created scratch; storage reservation retired")
+                        lines.append(f"run {name}: no scratch or ownership record; locator left alone")
                     continue
                 except Refused as refused:
                     lines.append(f'runs/{name}: left alone ({refused})')
@@ -603,6 +749,7 @@ def clean_within(root: Root, args) -> int:
         if data is None:
             raise Refused(f'change {change} is not registered (no run of it was made by this tool); nothing touched')
         if data.get('retired'):
+            reservations(root, release=True)
             print(f'change {change} was already retired {data["retired"]["at"]}; nothing to do')
             return 0
         branch, worktree = data['branch'], Path(data['worktree'])

@@ -2,7 +2,7 @@
 
 Linux statfs establishes the filesystem type. Names such as /tmp never establish that a folder is
 in memory. The CI child deliberately models a disk-only filesystem view; the controller admits actual
-memory through a separate physical observer. Each run has its own reservation, including a crashed or kept run.
+memory through a separate physical observer. A reservation can end before its scratch is retired.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import stat
 import time
 
 from .layout import DIRECTORY, RESULTS, RUNS, Refused, identity, open_child, read_json, write_json
-from . import resources
+from . import layout, procs, resources
 
 BOUND = 4 * 1024 ** 3
 MARGIN = 8 * 1024 ** 3
@@ -26,6 +26,7 @@ UNREADABLE_GRACE = 5 * INTERVAL
 METADATA_ALLOWANCE = 4096  # conservative inode/dentry allowance per directory entry, including empty files
 MEMORY_TYPES = {0x01021994: 'tmpfs', 0x858458f6: 'ramfs'}
 RECORD = 'storage.json'
+RELEASE = 'reservation-ended.json'
 NO_CI_MEMORY = (
     'CI layout needs real memory working storage; no eligible memory reservation is free; no drive fallback'
 )
@@ -130,7 +131,6 @@ def parent(root, run, *, create=True):
     data = record(root, run)
     if data is None:
         return root.child(RUNS, create=create)
-    from . import procs
     where = Path(data['base']) / data['root']
     try:
         # A recorded reservation is reopened by its real filesystem: the disk flag decides only where NEW storage
@@ -170,7 +170,10 @@ def child(root, run, *, create=True):
 
 def pending(root, *, errors=None):
     """Recorded memory runs only: no scanning or guessing ownership in a shared temporary folder."""
-    fd = root.child(RESULTS)
+    try:
+        fd = root.child(RESULTS, create=False)
+    except FileNotFoundError:
+        return []
     try:
         names = os.listdir(fd)
     finally:
@@ -221,6 +224,35 @@ def reservation_lock(root):
         os.close(fd)
 
 
+def released(root, data):
+    """An ending applies only to the exact promise. The locator remains usable by older runners."""
+    run = data['run']
+    fd = root.child(RESULTS, run, create=False)
+    try:
+        note = read_json(fd, RELEASE, root.path / RESULTS / run / RELEASE)
+        if note is None:
+            return False
+        if note.get('storage') != data or not note.get('reason'):
+            raise Refused(f'run {run}: reservation ending differs from storage record; held')
+        return True
+    finally:
+        os.close(fd)
+
+
+def end_reservation(root, guard, data, reason):
+    """Caller holds the run guard and any scratch lock. Serialize with publication and admission."""
+    run = guard.run
+    with reservation_lock(root):
+        current = root.child(RESULTS, run, create=False)
+        try:
+            if (identity(os.fstat(current)) != identity(os.fstat(guard.fd))
+                    or record(root, run) != data or released(root, data)):
+                raise Refused(f'run {run}: reservation changed while read; held')
+            write_json(guard.fd, RELEASE, {'storage': data, 'reason': reason})
+        finally:
+            os.close(current)
+
+
 def reserved(root, device):
     """Charge each outstanding promise in full, even if some bytes are already used.
 
@@ -235,7 +267,7 @@ def reserved(root, device):
         data = record(root, run)
         if data is None:
             continue
-        if data['identity'][0] == device:
+        if data['identity'][0] == device and not released(root, data):
             bound = data.get('bound_bytes', BOUND)  # older reservations used the fixed bound
             if type(bound) is not int or bound <= 0:
                 raise Refused(f'{root.path / RESULTS / run / RECORD}: invalid reservation bound; ' + CLEAR.format(run=run))
@@ -276,10 +308,14 @@ def prepare(root, run, *, memory_required=False):
             where, fd = (memory_root(root.project, base, physical=True) if memory_required
                          else memory_root(root.project, base))
             try:
-                from . import procs
+                pid = os.getpid()
+                owner = layout._slot_owner(pid)
+                if not owner:
+                    raise Refused('cannot record the runner process identity for a memory reservation')
                 data = {'run': run, 'base': str(base), 'root': where.name,
                         'identity': identity(os.fstat(fd)), 'kind': kind,
-                        'boot': procs.boot_id(), 'bound_bytes': BOUND}
+                        'pid': pid, 'pid_start': owner['start'], 'pidns': owner['pidns'],
+                        'boot': owner['boot'], 'bound_bytes': BOUND}
                 result = root.child(RESULTS, run)
                 try:
                     write_json(result, RECORD, data)
@@ -300,7 +336,10 @@ def discard(root, run):
     with reservation_lock(root):
         fd = root.child(RESULTS, run, create=False)
         try:
-            if record(root, run) is not None:
+            data = record(root, run)
+            if data is not None:
+                if released(root, data):
+                    os.unlink(RELEASE, dir_fd=fd)
                 os.unlink(RECORD, dir_fd=fd)
         finally:
             os.close(fd)

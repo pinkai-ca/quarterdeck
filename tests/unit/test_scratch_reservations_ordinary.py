@@ -1,14 +1,16 @@
 """Capacity and lifecycle examples using small modeled filesystems, never memory pressure."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import json
 import os
+import socket
 import subprocess
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-from tests.testrunner import clean, owned, procs, scratch
+from tests.testrunner import clean, cli, layout, owned, procs, scratch
 from tests.testrunner.layout import RESULTS, Root, identity, new_run_id, reserve_run_id, write_json
 from tests.unit.test_testrun_scratch_memory import stand_in_memory
 
@@ -82,7 +84,7 @@ def test_capacity_measurement_is_inside_reservation_lock(capacity, monkeypatch):
     assert len(observed) >= 2  # selection and the fresh admission check
 
 
-def test_dead_run_retirement_releases_only_its_own_reservation(capacity):
+def test_dead_run_retirement_releases_only_its_own_reservation(capacity, monkeypatch):
     root, free = capacity
     dead, live, next_run = [new_run_id() for _ in range(3)]
     scratch.prepare(root, dead)
@@ -95,6 +97,7 @@ def test_dead_run_retirement_releases_only_its_own_reservation(capacity):
     live_file.write_text('still working\n')
     dead_fd = scratch.child(root, dead)
     try:
+        (scratch.path(root, dead) / 'lock').touch()
         token = owned.mark(dead_fd)
         state = {'run': dead, 'change': 'finished-example', 'scratch': identity(os.fstat(dead_fd)),
                  'owner': token, 'boot': procs.boot_id(), 'groups': []}
@@ -104,7 +107,9 @@ def test_dead_run_retirement_releases_only_its_own_reservation(capacity):
             write_json(result_fd, 'result.json', {'run': dead, 'outcome': {'status': 'passed'}})
         finally:
             os.close(result_fd)
-        assert clean.retire_within(root, dead) == 0
+        with monkeypatch.context() as patch:
+            patch.setattr(layout, '_process_lifetime', lambda pid: None)
+            assert clean.retire_within(root, dead) == 0
         assert not scratch.path(root, dead).exists()
         assert scratch.record(root, dead) is None
         assert (root.path / RESULTS / live / scratch.RECORD).read_bytes() == live_storage
@@ -146,3 +151,197 @@ def test_capacity_fallback_leaves_unused_candidate_bases_empty(capacity, monkeyp
     assert scratch.prepare(root, new_run_id())['kind'] == 'disk'
     assert all(list(base.iterdir()) == [] for base in bases)
     assert scratch.pending(root) == [first]
+
+
+def promise(root, *, legacy=False):
+    run = reserve_run_id(root)
+    scratch.prepare(root, run)
+    folder = root.path / RESULTS / run
+    if legacy:
+        data = scratch.record(root, run)
+        for key in ('pid', 'pid_start', 'pidns'):
+            del data[key]
+        (folder / scratch.RECORD).write_text(json.dumps(data))
+    return run, folder
+
+
+def charge(root):
+    return scratch.reserved(root, root.device)
+
+
+@pytest.mark.parametrize('conflict', ['identity', 'boot', None])
+def test_previous_boot_requires_consistent_storage_even_with_matching_ownership(capacity, monkeypatch, conflict):
+    root, _ = capacity
+    run, folder = promise(root)
+    locator = folder / scratch.RECORD
+    before = locator.read_bytes()
+    saved = scratch.record(root, run)
+    clean.record(root, run, {key: saved[key] for key in ('run', 'boot', 'pid', 'pid_start')})
+    if conflict == 'identity':
+        saved['identity'][1] += 1
+    elif conflict == 'boot':
+        saved['boot'] = 'different-recorded-boot'
+    fd = root.child(RESULTS, run)
+    try:
+        write_json(fd, 'result.json', {'run': run, 'working_storage': saved, 'outcome': {'status': 'running'}})
+    finally:
+        os.close(fd)
+    monkeypatch.setattr(procs, 'boot_id', lambda: 'new-boot')
+    monkeypatch.setattr(layout, '_process_lifetime', lambda pid: pytest.fail('PID belongs to another boot'))
+    lines = clean.recover(root, 'another-change')
+    assert locator.read_bytes() == before
+    if conflict:
+        assert any('first result names different storage' in line for line in lines)
+        assert charge(root) == scratch.BOUND
+        assert not (folder / scratch.RELEASE).exists()
+    else:
+        assert f'run {run}: reservation released (previous boot)' in lines
+        assert charge(root) == 0
+
+
+def test_lock_only_session_and_socket_survive_a_finished_legacy_run(capacity, monkeypatch, capsys):
+    root, free = capacity
+    free.bytes = scratch.MARGIN + scratch.BOUND
+    run, folder = promise(root, legacy=True)
+    scratch_fd = scratch.child(root, run)
+    os.close(scratch_fd)
+    work = scratch.path(root, run)
+    (work / 'lock').touch()
+    (work / 'retained').write_text('kept')
+    session = folder / 'sessions' / 'one'
+    session.mkdir(parents=True)
+    (session / 'lock').touch()
+    fd = root.child(RESULTS, run)
+    try:
+        write_json(fd, 'result.json', {'run': run, 'outcome': {'status': 'failed'},
+                                      'cleanup': {'outcome': 'held'}})
+    finally:
+        os.close(fd)
+    (folder / 'report.md').write_text('first report')
+    evidence = [folder / scratch.RECORD, folder / 'result.json', folder / 'report.md',
+                session / 'lock', work / 'lock', work / 'retained']
+    before = [(p.stat().st_ino, p.read_bytes()) for p in evidence]
+    monkeypatch.chdir(work)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind('endpoint')
+        endpoint = (work / 'endpoint').stat().st_ino
+        with (session / 'lock').open() as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            clean.reservations(root)
+            assert f'run {run}: reservation releasable (run finished)' in capsys.readouterr().out
+            assert charge(root) == scratch.BOUND
+            lines = clean.recover(root, 'different-change')
+            assert f'run {run}: reservation released (run finished)' in lines
+            assert charge(root) == 0
+            assert scratch.prepare(root, reserve_run_id(root))['kind'] == 'tmpfs'
+            with (session / 'lock').open() as peer, pytest.raises(BlockingIOError):
+                fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert (work / 'endpoint').stat().st_ino == endpoint
+        assert list(session.iterdir()) == [session / 'lock']
+        assert [(p.stat().st_ino, p.read_bytes()) for p in evidence] == before
+
+
+def test_dead_runner_before_setup_frees_only_its_own_capacity(capacity, monkeypatch, capsys):
+    root, _ = capacity
+    dead, folder = promise(root)
+    live, peer = promise(root)
+    data = scratch.record(root, dead)
+    assert data['pid_start'] == procs.start_time(data['pid'])
+    assert data['pidns'] == layout._pid_namespace() and data['boot'] == procs.boot_id()
+    data['pid'] = os.getpid() + 1
+    (folder / scratch.RECORD).write_text(json.dumps(data))
+    lifetime = layout._process_lifetime
+    monkeypatch.setattr(layout, '_process_lifetime', lambda pid: None if pid == data['pid'] else lifetime(pid))
+    monkeypatch.setattr(cli.gitops, 'resolve', lambda cwd: SimpleNamespace(project=root.project))
+    assert cli.main(['reservations'], []) == 0
+    lines = capsys.readouterr().out
+    assert f'run {dead}: reservation releasable (runner {data["pid"]} exited)' in lines
+    assert f'run {live}: reservation held (runner {os.getpid()} still live)' in lines
+    assert charge(root) == 2 * scratch.BOUND
+    clean.recover(root, 'other')
+    assert charge(root) == scratch.BOUND
+    assert not (peer / scratch.RELEASE).exists()
+    assert scratch.released(root, data)
+    assert not scratch.path(root, dead).exists()
+
+
+def test_reused_pid_is_not_a_live_owner_and_a_live_owner_overrides_a_result(capacity, capsys):
+    root, _ = capacity
+    run, folder = promise(root)
+    fd = root.child(RESULTS, run)
+    try:
+        write_json(fd, 'result.json', {'run': run, 'outcome': {'status': 'passed'}})
+    finally:
+        os.close(fd)
+    clean.reservations(root, release=True)
+    assert charge(root) == scratch.BOUND
+    assert 'still live' in capsys.readouterr().out
+    (folder / 'result.json').unlink()
+    data = scratch.record(root, run)
+    data['pid_start'] = str(int(data['pid_start']) - 1)
+    (folder / scratch.RECORD).write_text(json.dumps(data))
+    clean.reservations(root, release=True)
+    assert f'PID {os.getpid()} reused' in capsys.readouterr().out
+    assert charge(root) == 0
+
+
+@pytest.mark.parametrize('case', ['legacy', 'namespace', 'start', 'unreadable', 'guard', 'slot', 'child',
+                                  'group', 'changed', 'conflict'])
+def test_uncertain_or_busy_promises_stay_charged(capacity, monkeypatch, case):
+    root, _ = capacity
+    run, folder = promise(root, legacy=case == 'legacy')
+    data = scratch.record(root, run)
+    path = folder / scratch.RECORD
+    guard = layout.RunGuard(root, run)
+    lock = slot = None
+    try:
+        if case == 'namespace':
+            path.write_text(json.dumps({**data, 'pidns': [-1, -1]}))
+        if case == 'start':
+            path.write_text(json.dumps({**data, 'pid_start': None}))
+        if case == 'unreadable':
+            monkeypatch.setattr(procs, 'stat_fields', lambda pid: None)
+        else:
+            monkeypatch.setattr(layout, '_process_lifetime', lambda pid: None)
+        if case == 'guard':
+            guard.acquire()
+        if case == 'slot':
+            slot = layout.Slot(root)
+            slot.acquire({'verb': 'run', 'run': run})
+        if case == 'conflict':
+            clean.record(root, run, {'run': run, 'pid': data['pid'] + 1, 'pid_start': data['pid_start']})
+        if case == 'child':
+            os.close(scratch.child(root, run))
+            lock = (scratch.path(root, run) / 'lock').open('w')
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if case == 'group':
+            clean.record(root, run, {'run': run, 'groups': [[os.getpgrp(), None]]})
+        if case == 'changed':
+            original = scratch.end_reservation
+            def replace(root, guard, data, reason):
+                path.write_text(json.dumps({**data, 'pid': data['pid'] + 1}))
+                original(root, guard, data, reason)
+            monkeypatch.setattr(scratch, 'end_reservation', replace)
+        lines = clean.recover(root, 'other')
+        assert any(run in line and 'left alone' in line for line in lines)
+        assert charge(root) == scratch.BOUND and not (folder / scratch.RELEASE).exists()
+    finally:
+        guard.release()
+        if slot is not None:
+            slot.release()
+        if lock is not None:
+            lock.close()
+
+
+def test_completed_retirement_is_proof_for_the_exact_legacy_run_only(capacity):
+    root, _ = capacity
+    run, folder = promise(root, legacy=True)
+    other, peer = promise(root, legacy=True)
+    clean.retirement_result(root, run, {'outcome': 'complete'})
+    clean.retirement_result(root, other, {'outcome': 'held'})
+    clean.reservations(root, release=True)
+    assert charge(root) == scratch.BOUND and not (peer / scratch.RELEASE).exists()
+    assert json.loads((folder / scratch.RELEASE).read_text())['reason'] == 'retirement complete'
+    (peer / scratch.RELEASE).write_bytes((folder / scratch.RELEASE).read_bytes())
+    with pytest.raises(layout.Refused, match='ending differs'):
+        charge(root)
