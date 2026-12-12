@@ -695,7 +695,7 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
             return False
         return s.turns is not None and s.turns >= before_turns + 1 and s.turn_open is False
 
-    stage('first-joined-record')
+    stage('turn-end-wait')
     ended = wait_for(_turn_ended, min(60, patience))
     checks.append(_probe_record_check(seat, requested_model, bool(ended)))
     if requested_model is not None:

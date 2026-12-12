@@ -176,6 +176,8 @@ def test_a_stop_after_the_spend_and_before_the_fixed_claim_cannot_repeat(
     ('composer-wait', 'door', 'composer-not-ready', 'Held'),
     ('delivery', 'paste', 'delivery-unconfirmed', 'Held'),
     ('first-joined-record', None, 'record-unjoined-or-unfinished', 'Held'),
+    ('turn-end-wait', 'record', 'turn-end-unconfirmed', 'Held'),
+    ('turn-end-wait', None, 'turn-end-unconfirmed', 'ShipError'),
 ])
 def test_first_case_diagnostic_survives_teardown_and_keeps_only_structural_fields(
         origin, authorized, disposable, monkeypatch, phase, failed, reason, exception):
@@ -183,9 +185,10 @@ def test_first_case_diagnostic_survives_teardown_and_keeps_only_structural_field
     saved_during_cleanup = []
 
     @contextmanager
-    def temporary(ship, *_args, **_kwargs):
+    def temporary(ship, tmux, spec, *_args, **_kwargs):
         try:
-            yield SimpleNamespace(ship=ship, record=lambda: None)
+            yield SimpleNamespace(ship=ship, name=spec.name, record=lambda: None, is_up=True,
+                                  harness=SimpleNamespace(opening_prompt_turn=False), launched=lambda: None)
         finally:
             found, = root(origin).glob('fixed-qualification-*/first-failure.json')
             saved_during_cleanup.append(found.read_bytes())
@@ -202,7 +205,27 @@ def test_first_case_diagnostic_survives_teardown_and_keeps_only_structural_field
         return rows
 
     monkeypatch.setattr(codex_cases, 'temporary_seat', temporary)
-    monkeypatch.setattr(codex_cases.check, 'probe', probe)
+    if phase == 'turn-end-wait':
+        # Run the actual probe so both the late stage and the failed record verdict come from production.
+        waits = iter((True, SimpleNamespace(short='generated', body=private)))
+
+        def wait_for(predicate, patience):
+            if predicate.__name__ != '_turn_ended':
+                return next(waits)
+            if failed is None:
+                raise ShipError(private)
+            return False
+
+        monkeypatch.setattr(check, 'wait_for', wait_for)
+        monkeypatch.setattr(check, '_probe_launch', lambda *_: private)
+        monkeypatch.setattr(check, 'Door', lambda seat: SimpleNamespace(
+            reading=lambda: private, deliver=lambda *a, **k: check.Delivery('delivered', private)))
+        monkeypatch.setattr(check.pending, 'current_identity', lambda seat: {
+            'pane': '%1', 'pid': 5, 'launch': TOMORROW.isoformat()})
+        monkeypatch.setattr(check.pending.Proof, 'begin', lambda *a: SimpleNamespace(finish=lambda result: None))
+        monkeypatch.setattr(check, 'proof_check', lambda *a: check.ProbeCheck(private, True, private, 'file'))
+    else:
+        monkeypatch.setattr(codex_cases.check, 'probe', probe)
     # The observer reads only the projected screen. The stand-in has no native door.
     monkeypatch.setattr('quarterdeck.harness.codex_qualification_diagnostics.Door',
                         lambda seat: SimpleNamespace(screen=lambda: Screen(
@@ -216,6 +239,8 @@ def test_first_case_diagnostic_survives_teardown_and_keeps_only_structural_field
     data = path.with_name('first-failure.json').read_bytes()
     assert saved_during_cleanup == [data] and private.encode() not in data and len(data) < 1024
     names = [] if phase == 'seat-startup' else [dict(name='launch', passed=True)]
+    if phase == 'turn-end-wait':
+        names.extend(dict(name=name, passed=True) for name in ('door', 'paste', 'report', 'file'))
     if failed:
         names.append(dict(name=failed, passed=False))
     assert json.loads(data) == dict(format=1, case='launch', phase=phase, reason=reason, exception=exception,

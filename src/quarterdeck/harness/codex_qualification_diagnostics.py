@@ -61,6 +61,7 @@ class Observation:
             'delivery': 'delivery-unconfirmed',
             'task-completion': 'task-unconfirmed',
             'first-joined-record': 'record-unjoined-or-unfinished',
+            'turn-end-wait': 'turn-end-unconfirmed',
         }[phase]
         self.checks = checks
 
@@ -68,6 +69,8 @@ class Observation:
         for probe in self.checks:
             known = _PROBES.get(getattr(probe, 'reason', None))
             if known is not None and probe.passed is not True:
+                if probe.reason == 'record' and self.phase == 'turn-end-wait':
+                    return  # this record verdict summarizes the later wait
                 self.phase, self.reason = known
                 return
 
