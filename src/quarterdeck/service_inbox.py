@@ -263,6 +263,8 @@ def render_seats(service, store, names, context, cutoff):
     for name, spec in service.ship.seats.items():
         if name not in names:
             continue
+        if getattr(service, '_accounting_tick', False) is True:
+            service.mail_checkpoint('inboxes')
         try:
             hand = getattr(spec, 'role', None) == 'hand'
             data = post.inbox_reading(store, name, recent=True, open_only=hand, context=context,

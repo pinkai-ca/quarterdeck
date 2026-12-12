@@ -109,6 +109,19 @@ def reading_pass(*, store=None, attempts=None, delivery_candidates=False, observ
         _READING.reset(token)
 
 
+@contextmanager
+def suspend_reading():
+    """An inbox walk may yield between seats. Its snapshot cannot authorize writes or outlive the yield."""
+    reading = _READING.get()
+    token = _READING.set(None)
+    try:
+        yield
+    finally:
+        _READING.reset(token)
+        if reading is not None:
+            reading.values.clear()
+
+
 def reading_value(kind, key, read):
     """Share successful observations only inside the current presentation."""
     reading = _READING.get()
@@ -229,6 +242,7 @@ _ADMISSION_OWNERS: ContextVar[tuple] = ContextVar('admission_owners', default=()
 POST_WAIT = 90.0
 PASS_WAIT = 1.0  # a service pass waits at most this long in all for one seat's admission, then skips that seat
 _PASS: ContextVar[dict | None] = ContextVar('service_pass_admission', default=None)
+_FILED = ContextVar('service_filed_recipients', default=None)
 _LIMIT: ContextVar[dict | None] = ContextVar('shared_admission_limit', default=None)
 
 
@@ -247,15 +261,17 @@ def shared_limit(seconds: float):
 
 
 @contextmanager
-def service_pass():
+def service_pass(*, filed=None):
     """One service pass: an admission taken with the ordinary wait waits at most PASS_WAIT in all per seat. Once one
     seat's share is spent, each later admission of it in the pass makes one try without waiting: it is taken if the
     post has freed, else Busy at once. A caller that must keep an order (the drops of one sender) holds back its later
     acts itself; the next pass gives every seat its share again."""
     token = _PASS.set({})
+    observing = _FILED.set(filed)
     try:
         yield
     finally:
+        _FILED.reset(observing)
         _PASS.reset(token)
 
 
@@ -493,6 +509,11 @@ class Store:
             published = publish()
             # Only a published handoff arms a hold, under the same admission: a failed publication arms nothing.
             delivery_hold.admitting(runtime, self, viewed)
+            # A scheduling hint only. Never enter a door, read attempts or take another lock here.
+            # Include service posts through a second Store, but never another ship's traffic.
+            filed = _FILED.get()
+            if filed is not None and runtime == filed[0] and viewed.kind != 'ack':
+                filed[1].setdefault(viewed.to, None)
             return published
 
     def _write(self, message: Message) -> Path:

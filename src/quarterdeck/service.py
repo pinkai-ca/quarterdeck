@@ -57,6 +57,7 @@ ACCOUNT_RETRY = 60.0  # unchanged transient source failures, never provider paci
 RELAUNCH_RETRY = 30.0  # transient automatic lifecycle failures, per seat and decision
 SCRATCH_REPORT_INTERVAL = 60 * 60
 REQUEST_BUSY = 'its post is busy for the moment, so nothing was ended; the request waits for the next pass'
+MAIL_CHECK_SECONDS = 0.25  # cooperative, only between independent seats
 QUICK_REQUEST_SECONDS = 0.02
 QUICK_REQUEST_OPERATIONS = 128
 
@@ -145,6 +146,8 @@ class Service:
         self.follow_windows = (follow_geometry.ServiceWindows(self.runtime)
                                if follow_geometry.disposable(ship, tmux) else None)
         self.drop_filer = post.FilingSlice()
+        self.filed_recipients = {}  # insertion order, one hint per recipient, never delivery authority
+        self.delivery_ready = False
         self.quick_request_scan = None
         self.quick_request_retry = None
         self.stale_claims_pending = True
@@ -300,6 +303,7 @@ class Service:
         rest = self.rest
         driver = getattr(self, 'account_driver', None)
         if (getattr(self, 'pass_had_work', True)
+                or getattr(self, 'filed_recipients', None)
                 or getattr(self, 'quick_request_scan', None) is not None
                 or getattr(self, 'stale_claims_pending', False)
                 or getattr(getattr(self, 'drop_filer', None), 'steps', None) is not None
@@ -445,7 +449,8 @@ class Service:
         self._accounting_tick = True
         try:
             with self._track_usage_pass():
-                with post.service_pass():  # one seat's busy post costs a pass at most PASS_WAIT, then waits a pass
+                filed = (self.ship.runtime, self.__dict__.setdefault('filed_recipients', {}))
+                with post.service_pass(filed=filed):  # one busy seat costs a pass at most PASS_WAIT
                     self._tick_steps()
         finally:
             self._accounting_tick = False
@@ -517,6 +522,7 @@ class Service:
     def _tick_steps(self):
         # Operational duties keep their order and never wait behind the slice. Every stretch of the loop is stamped
         # under its own name: the drain and the status work between duties too, so neither reads as the duty before.
+        self.delivery_ready = False  # recover the prior pass's journals before opening a new attempt
         self.loop_stamp('drain')
         self._drain_between_duties()
         follow_windows = (self.update_follow_windows,) if self.__dict__.get('follow_windows') is not None else ()
@@ -528,6 +534,8 @@ class Service:
             try:
                 with self.timings().measure(step.__name__), Service.non_accounting(self, step.__name__):
                     step()
+                    if step == self.reconcile:
+                        self.delivery_ready = True
             except Exception as error:  # one failing step never stops the others
                 self.log("error", step=step.__name__, error=repr(error), trace=traceback.format_exc())
             self.loop_stamp('drain')
@@ -576,9 +584,50 @@ class Service:
                 self.non_accounting_writes = getattr(self, 'non_accounting_writes', 0) + after - before
 
     def _drain_between_duties(self):
-        for name in ('drain_drops', 'drain_accounting', 'drain_requests'):
+        for name in ('drain_drops', 'drain_deliveries', 'drain_accounting', 'drain_requests'):
+            if name == 'drain_deliveries' and not getattr(self, 'filed_recipients', None):
+                continue
             with self.timings().measure(name):
                 getattr(self, name)()
+        self.next_mail_check = time.monotonic() + MAIL_CHECK_SECONDS
+
+    def drain_deliveries(self):
+        """Spend one turn on one newly filed address. Re-read its entire queue in normal delivery order.
+
+        The regular walk still handles earlier waits, changed screens, unobserved writes and recovery. A
+        failed or busy seat cannot retain the front of this queue. No lock spans the turn boundary.
+        """
+        if not self.delivery_ready or not getattr(self, 'filed_recipients', None):
+            return
+        name = next(iter(self.filed_recipients))
+        del self.filed_recipients[name]
+        if name not in self.ship.seats or name in getattr(self.ship, 'forward', {}):
+            return
+        try:
+            seat = self.seat(name)
+            with post.reading_pass(store=self.store, fresh=True):
+                post.render_inbox(self.runtime, self.store, name, open_only=seat.spec.role == 'hand')
+            if name in self._viewed_seats():
+                self._refresh_views([name])
+            self.deliveries(only=seat)
+        except SelectionError as error:
+            self.hold_selection(error)
+        except Exception as error:
+            self.log('error', step='drain_deliveries', seat=name, error=repr(error))
+
+    def mail_checkpoint(self, duty):
+        """Long seat walks yield only between seats, outside lifecycle, delivery and post admission."""
+        if getattr(self, '_accounting_tick', False) is not True or time.monotonic() < self.next_mail_check:
+            return
+        self.loop_stamp('drain')
+        try:
+            with post.suspend_reading():
+                self.heartbeat()
+                self.drain_drops()
+                self.drain_deliveries()
+        finally:
+            self.next_mail_check = time.monotonic() + MAIL_CHECK_SECONDS
+            self.loop_stamp(duty)
 
     def drain_drops(self) -> None:
         """Give queued post a bounded turn between duties, independently of pass length."""
@@ -1332,7 +1381,15 @@ class Service:
             except (ShipError, OSError, TmuxError) as error:
                 self.log('opening held', seat=seat.name, reason=str(error))
 
-    def deliveries(self) -> None:
+    def delivery_seats(self, only):
+        if only is not None:
+            yield only
+            return
+        for seat in self.resolved_seats():
+            yield seat
+            Service.mail_checkpoint(self, 'deliveries')
+
+    def deliveries(self, *, only=None) -> None:
         from . import program_rollout
 
         with post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers:
@@ -1342,7 +1399,7 @@ class Service:
             results = select_results()
             if not getattr(self.attempts, 'inventory_complete', lambda: False)():
                 service_wait.defer(self)
-            for seat in self.resolved_seats():
+            for seat in Service.delivery_seats(self, only):
                 with Service.seat_guard(self, 'deliveries', seat):
                     if seat.name in getattr(self.ship, 'forward', {}):
                         continue  # the old address cannot take delivery
@@ -2867,6 +2924,7 @@ class Service:
         resize the window shown.
         """
         for seat in self.resolved_seats():
+            Service.mail_checkpoint(self, 'follow')
             with Service.seat_guard(self, 'follow', seat):
                 if seat.session.human:
                     continue  # law: one-door; the human's session is theirs
@@ -3045,6 +3103,7 @@ class Service:
         if not fresh_handoff.folder(self.runtime).is_dir():
             return
         for seat in self.resolved_seats():
+            Service.mail_checkpoint(self, 'fresh_handoffs')
             with Service.seat_guard(self, 'fresh_handoffs', seat):
                 fresh_handoff.tick(self, seat)
 
@@ -3055,6 +3114,7 @@ class Service:
 
         attempts = getattr(self, 'attempts', None)
         for seat in self.resolved_seats():
+            Service.mail_checkpoint(self, 'fresh_after_order')
             with Service.seat_guard(self, 'fresh_after_order', seat):
                 def candidate_ready():
                     return program_rollout.fresh_candidate_ready(seat, self.store, attempts)
@@ -3559,6 +3619,7 @@ class Service:
     def failover(self) -> None:
         """At a wall, try eligible later choices first, then earlier choices in declared order."""
         for seat in self.resolved_seats():
+            Service.mail_checkpoint(self, 'failover')
             with Service.seat_guard(self, 'failover', seat):
                 Service._failover_seat(self, seat)
 
