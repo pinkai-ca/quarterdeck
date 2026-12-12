@@ -685,6 +685,12 @@ BOX_START = re.compile(r"^› (.*)$")
 ULTRA_BOX_START = re.compile(r"^» (.*)$")
 PLACEHOLDER = "Ask Codex to do anything"
 STATUS_LINE = re.compile(r"^\s+(\S+) (low|medium|high|xhigh|max|ultra) · ")
+# Fast mode adds the processing tier's name, lowercased, after the effort (status_surfaces.rs,
+# model_with_reasoning_display_name: '{model} {effort} {tier}'). Measured on 0.177.1 on the subscription, structure only,
+# with service_tier 'fast' from launch at 319x78: 'GPT-6.3-Astra max fast · …' at start, working and rest, the framed
+# composer otherwise unchanged. Only that measured tier word is read, and only where the composer's 0.177.1 frame
+# matches (CodexHarness.screen): an unframed screen with it reads as it always did. Any other tier name stays unknown.
+FAST_STATUS_LINE = re.compile(r"^\s+(\S+) (low|medium|high|xhigh|max|ultra) fast · ")
 # 0.177.1 frames its composer between two full-width rules of ─ at column 0: one directly above the first `› ` row
 # and one directly above the status row (measured empty, credential-free, at 120 columns). Composer rows are indented,
 # so a rule typed into a draft never starts at column 0. 0.166.0 draws neither.
@@ -744,9 +750,10 @@ def _framed_end(lines: list[str], start_at: int, status_at: int) -> tuple[int | 
     return status_at, bool(found)
 
 
-# 0.177.1's status line at rest, as its source composes it: the default items model-with-reasoning, current-dir and
-# thread-name, joined by ' · '. Read only where it wraps, and only as a whole.
-STATUS_FIELDS = re.compile(r"(\S+) (low|medium|high|xhigh|max|ultra) · ([~/]\S*)(?: · (\S.*))?")
+# 0.177.1's status line at rest, as its source composes it: the default items model-with-reasoning (with the
+# measured fast tier where it is on), current-dir and thread-name, joined by ' · '. Read only where it wraps, and only
+# as a whole.
+STATUS_FIELDS = re.compile(r"(\S+) (low|medium|high|xhigh|max|ultra)(?: fast)? · ([~/]\S*)(?: · (\S.*))?")
 # The activity row's own elapsed form (status_indicator_widget.rs: '(5s', '(1m 05s', '(1h 02m 05s', then ')' or the
 # interrupt hint). The program draws that row above the composer, never in the status area; a row under the status
 # that carries it is activity however its marker or interrupt key reads, never more of a thread title.
@@ -847,7 +854,7 @@ def _background_177_steps(screen, lines: list[str]) -> tuple[tuple[tuple[str, in
     upper = start - 1
     if not COMPOSER_RULE.match(lines[upper]) or lines[start + 1] != lines[upper]:
         return None, 'rules'
-    if not STATUS_LINE.match(lines[start + 2]):
+    if not (STATUS_LINE.match(lines[start + 2]) or FAST_STATUS_LINE.match(lines[start + 2])):  # framed: fast is read
         return None, 'status'
     if lines[upper - 1] != '':
         return None, 'rest-gap'
@@ -1088,14 +1095,29 @@ class CodexHarness(Harness):
         return screen
 
     def screen(self, text: str) -> Screen:
-        """The box is the last ``› `` block above the status line, blank lines inside it and all (``» `` at ultra)."""
+        """The box is the last ``› `` block above the status line, blank lines inside it and all (``» `` at ultra).
+
+        A status row with the measured fast tier is read only through a matched 0.177.1 frame; where it gives no
+        such frame, the screen is read exactly as it would be without that row's tier being known."""
+        read, tiered = self._screen(text, fast=True)
+        if tiered and not isinstance(read, FramedScreen):
+            return self._screen(text, fast=False)[0]
+        return read
+
+    def _screen(self, text: str, *, fast: bool) -> tuple[Screen, bool]:
+        """The screen, and whether its status row was read by the fast tier."""
         lines = text.rstrip("\n").split("\n")
-        status_at = next((i for i in range(len(lines) - 1, -1, -1) if STATUS_LINE.match(lines[i])), None)
+        patterns = (STATUS_LINE, FAST_STATUS_LINE) if fast else (STATUS_LINE,)
+        status_at = next((i for i in range(len(lines) - 1, -1, -1)
+                          if any(pattern.match(lines[i]) for pattern in patterns)), None)
         if status_at is None and _starting(lines):
-            return Screen(text, box=None, starting=True)
+            return Screen(text, box=None, starting=True), False
         shows = {}
+        tiered = False
         if status_at is not None:
             status = STATUS_LINE.match(lines[status_at])
+            tiered = status is None
+            status = status or FAST_STATUS_LINE.match(lines[status_at])
             shows = {"model": status.group(1), "effort": status.group(2)}
         box = None
         frame = None  # (rule width, model name as shown) of a matched composer frame
@@ -1105,7 +1127,7 @@ class CodexHarness(Harness):
             if start_at is not None:
                 end_at, lone = _framed_end(lines, start_at, status_at)
                 if end_at is None:  # two rules that do not match: never read as a box
-                    return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows)
+                    return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows), tiered
                 if end_at < status_at:  # the matched 0.177.1 frame alone names its model by the measured display name
                     frame = (len(lines[end_at].rstrip(" ")), shows["model"])
                     shows["model"] = SCREEN_MODEL_NAMES.get(shows["model"], shows["model"])
@@ -1113,13 +1135,13 @@ class CodexHarness(Harness):
                 body = trimmed(body)
                 box = "" if len(body) == 1 and body[0].rstrip(" ") == PLACEHOLDER else "\n".join(body)
                 if lone and not box.strip():  # a lone rule beside what would read empty: a possible partial frame
-                    return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows)
+                    return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows), tiered
         working = bool(WORKING.search(text))
         read = dict(box=box, working=working, interruption=self.recognize(text) if box is None else None,
                     shows=shows, echoes=self.echoes(lines) if working else ())
         if frame is not None:
-            return FramedScreen(text, **read, frame_width=frame[0], shown_model=frame[1])
-        return Screen(text, **read)
+            return FramedScreen(text, **read, frame_width=frame[0], shown_model=frame[1]), tiered
+        return Screen(text, **read), tiered
 
     background_rest_versions = frozenset({'0.166.0', '0.177.1'})
     background_versions = background_rest_versions | {'0.172.0'}
