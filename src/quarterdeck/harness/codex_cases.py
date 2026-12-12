@@ -175,11 +175,15 @@ def _case(name, seat, selected, record, state, turn, order, release):
         screen = Door(seat).screen()
         _require(screen is not None and screen.box == '' and screen.working is False and not screen.unknown, name)
     elif name == 'quiet':
-        _require(idle.check(state, seat) is None and idle.at_rest(Door(seat).screen()), name)
+        # The ship's own verdict: record first, and the measured background reading second only where the record
+        # leaves the tools unknown (idle.reading). A known pending tool, a queue or an open turn still holds.
+        verdict = idle.reading(seat)
+        _require(verdict.state is not None and verdict.hold is None and idle.at_rest(Door(seat).screen()), name)
     elif name == 'queued-input':
         _require(state.queued == () and not state.queue_error, name)
     elif name == 'tool':
-        _require(state.pending_tools == () and turn.tools
+        verdict = idle.reading(seat)
+        _require(verdict.state is not None and verdict.hold is None and turn.tools
                  and all(tool.seconds is not None and tool.failed is False for tool in turn.tools), name)
     elif name == 'turn':
         _require(state.turn_open is False and turn.timed and turn.ended is not None, name)

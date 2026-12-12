@@ -1079,9 +1079,14 @@ def test_the_fixed_cases_observe_one_bounded_generated_order(origin, monkeypatch
         assert spec.harness == 'codex' and spec.pools == ('subscription',)
         home = ship.runtime / 'generated-case'
         home.mkdir(parents=True)
-        launch = SimpleNamespace(argv=[str(ship.program_pins['codex'].path)], version=installed_version, when=at)
+        launch = SimpleNamespace(argv=[str(ship.program_pins['codex'].path)], version=installed_version, when=at,
+                                 pane=pane.id, pid=pane.pid, at=at.isoformat(), harness='codex')
+        trusted = ship.runtime / 'generated-trusted'
+        trusted.mkdir(mode=0o700)
+        # What the ship's own idle verdict (idle.reading) reads of a seat: its launch, session and trusted folder.
         seat = SimpleNamespace(name=spec.name, ship=ship, home=home, tmux=tmux, harness=CodexHarness(), is_up=True,
-                               launched=lambda: launch, pane=lambda: pane, record=lambda: home / 'rollout.jsonl')
+                               launched=lambda: launch, pane=lambda: pane, record=lambda: home / 'rollout.jsonl',
+                               trusted=trusted, session=SimpleNamespace(human=False))
         yield seat
 
     def probe(ship, seat, orders, *, minimal, input_bytes, patience, observe):

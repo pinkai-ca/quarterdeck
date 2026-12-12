@@ -692,7 +692,7 @@ COMPOSER_RULE = re.compile(r"^─+$")
 FRAME_UNMATCHED = "Codex composer frame not matched"
 # A model's display name, measured beside a matched 0.177.1 composer frame, read as the declared name it stands for:
 # that frame's status row shows GPT-6.2-Sol for gpt-6.2-sol. Unframed and unmatched screens keep the name they show.
-SCREEN_MODEL_NAMES = {"GPT-6.2-Sol": "gpt-6.2-sol"}
+SCREEN_MODEL_NAMES = {"GPT-6.2-Sol": "gpt-6.2-sol", "GPT-6.3-Astra": "gpt-6.3-astra"}
 WORKING = re.compile(r"• Working \([^)]*esc to interrupt")  # the elapsed time reads 10s, then 1m 05s
 # Complete logo captured on 0.166.0, not a Braille character class. Its position
 # varies with pane size; a ready composer may still have this logo above it.
@@ -991,7 +991,7 @@ class CodexHarness(Harness):
             return FramedScreen(text, **read, frame_width=frame[0], shown_model=frame[1])
         return Screen(text, **read)
 
-    background_rest_versions = frozenset({'0.166.0'})
+    background_rest_versions = frozenset({'0.166.0', '0.177.1'})
     background_versions = background_rest_versions | {'0.172.0'}
 
     def background(self, screen: Screen, version: str | None) -> tuple[tuple[str, int], ...] | None:
@@ -1006,6 +1006,8 @@ class CodexHarness(Harness):
         lines = [line.rstrip() for line in screen.text.rstrip().split('\n')]
         if version == '0.172.0':
             return self._background_172(lines)
+        if version == '0.177.1':
+            return self._background_177(screen, lines)
         if (len(lines) < 7 or lines[-4] != '› ' + PLACEHOLDER or lines[-3] != ''
                 or not re.fullmatch(r'  \S+ (?:low|medium|high|xhigh|max) · \S.*', lines[-2])
                 or lines[-1] != '  ? for shortcuts' or lines[-6:-4] != ['', '']):
@@ -1022,6 +1024,43 @@ class CodexHarness(Harness):
         if found is None or found[2] != ('terminal' if found[1] == '1' else 'terminals'):
             return None
         return (('terminal', int(found[1])),)
+
+    @staticmethod
+    def _background_177(screen: Screen, lines: list[str]) -> tuple[tuple[str, int], ...] | None:
+        """0.177.1's framed composer at rest names live terminals two rows above its upper rule.
+
+        Measured on the subscription: the whole count row stands above one blank row and the matched frame while a
+        terminal runs, and that row is blank again once it ends; the footer is last. Only the exact count row, or the
+        exact blank row, in that place is read. Any other row there, a count elsewhere, or a row carrying the
+        program's 'esc to interrupt' activity marker is no measured rest form. A status title that says background
+        is not activity.
+        """
+        if not isinstance(screen, FramedScreen) or lines[-1:] != ['  ← for agents · ? for shortcuts']:
+            return None
+        start = next((i for i in range(len(lines) - 1, -1, -1) if BOX_START.match(lines[i])), None)
+        if start is None or start < 3 or lines[start] != '› ' + PLACEHOLDER or start + 2 >= len(lines):
+            return None
+        upper = start - 1
+        if (not COMPOSER_RULE.match(lines[upper]) or lines[start + 1] != lines[upper]
+                or not STATUS_LINE.match(lines[start + 2]) or lines[upper - 1] != ''):
+            return None
+        # Measured: the status row, at most one indented continuation row, then the footer last. Nothing else.
+        between = lines[start + 3:-1]
+        if len(between) > 1 or any(not re.fullmatch(r'  \S.*', line) for line in between):
+            return None
+        if any('esc to interrupt' in line for line in lines):
+            return None  # program activity, measured on rows the working pattern does not always match
+        row = upper - 2
+        counts = [at for at, line in enumerate(lines) if re.match(r'^\s*\d+\s+background\b', line)]
+        if counts:
+            if counts != [row]:
+                return None
+            found = re.fullmatch(r'  ([1-9]\d*) background (terminals?) running · /ps to view · /stop to close',
+                                 lines[row])
+            if found is None or found[2] != ('terminal' if found[1] == '1' else 'terminals'):
+                return None  # any other count form holds: no label is guessed
+            return (('terminal', int(found[1])),)
+        return () if lines[row] == '' else None  # only the measured blank rest row names nothing
 
     @staticmethod
     def _background_172(lines: list[str]) -> tuple[tuple[str, int], ...] | None:

@@ -120,7 +120,7 @@ def test_the_framed_empty_composer_reads_empty_and_idle_with_the_declared_model(
     ('GPT-6.2-Sol', 'gpt-6.2-sol'),  # measured on 0.177.1
     ('gpt-6.2-sol', 'gpt-6.2-sol'),  # the slug, as 0.166.0 shows it
     ('GPT-6.2-Astra', 'GPT-6.2-Astra'),  # no inferred alias: read as it stands
-    ('GPT-6.3-Astra', 'GPT-6.3-Astra'),
+    ('GPT-6.3-Astra', 'gpt-6.3-astra'),  # measured on 0.177.1 (11 December)
     ('gpt-6.2-Sol', 'gpt-6.2-Sol'),
     ('GPT-6.2-Sol-Mini', 'GPT-6.2-Sol-Mini'),
 ])
@@ -157,9 +157,9 @@ def test_the_comparators_are_unchanged():
 
 @pytest.fixture
 def seat_on(drydock, monkeypatch):
-    def make(text):
+    def make(text, model='gpt-6.2-sol'):
         ship = shipmod.load(drydock)
-        spec = replace(ship.seat('worker-1'), harness='codex', model='gpt-6.2-sol', effort='high')
+        spec = replace(ship.seat('worker-1'), harness='codex', model=model, effort='high')
         ship.seats[spec.name] = spec
         pane = SimpleNamespace(id='%1', pid=123, dead=False, width=WIDTH, height=40, in_mode=False)
 
@@ -306,3 +306,27 @@ def test_only_a_matched_frame_is_read_as_framed():
     assert type(NATIVE.screen(UNFRAMED_SOL)) is codex.Screen
     for path in sorted((FIXTURES / 'codex' / '0.166.0').glob('*.txt')):
         assert not isinstance(NATIVE.screen(path.read_text()), codex.FramedScreen), path.name
+
+
+ASTRA = framed('› Ask Codex to do anything', status=[STATUS[0].replace('GPT-6.2-Sol', 'GPT-6.3-Astra'), *STATUS[1:]])
+
+
+@pytest.mark.parametrize('recorded', ['gpt-6.3-astra', None], ids=['exact record', 'screen before a record joins'])
+def test_the_launch_model_check_passes_on_the_measured_astra_footer(seat_on, monkeypatch, recorded):
+    seat = seat_on(ASTRA, model='gpt-6.3-astra')
+    if recorded is not None:
+        monkeypatch.setattr(seat, 'record', lambda: Path('synthetic-record'))
+        monkeypatch.setattr(seat.harness, 'state', lambda record: SimpleNamespace(model=recorded))
+    assert NATIVE.screen(ASTRA).shows['model'] == 'gpt-6.3-astra'
+    assert check.model_confirmation(seat, 'gpt-6.3-astra').passed is True
+
+
+@pytest.mark.parametrize(('frame', 'requested'), [
+    (ASTRA, 'gpt-6.2-sol'),  # the Astra footer never confirms Sol
+    (EMPTY, 'gpt-6.3-astra'),  # nor the Sol footer Astra
+    (UNFRAMED_SOL.replace('GPT-6.2-Sol', 'GPT-6.3-Astra'), 'gpt-6.3-astra'),  # unframed: the name as shown
+    (framed('› Ask Codex to do anything', status=[STATUS[0].replace('GPT-6.2-Sol', 'GPT-6.3-Astra-Pro'), *STATUS[1:]]),
+     'gpt-6.3-astra'),
+])
+def test_the_astra_alias_is_exact_and_framed(seat_on, frame, requested):
+    assert check.model_confirmation(seat_on(frame, model=requested), requested).passed is False
