@@ -50,4 +50,7 @@ def rehearsal(program):
     if program == 'codex':
         from . import codex_rehearsal
         return codex_rehearsal
+    if program == 'claude':
+        from . import claude_rehearsal
+        return claude_rehearsal
     return None

@@ -827,6 +827,49 @@ start sweeps any disposable a cut left. The ship file, the release claims and th
 fleet's declarations are digested before and after, and any difference fails
 the run. The report is written on every path, and posted with `--to SEAT --re ID`.
 
+#### Claude Code's adapter, offline
+
+`claude_rehearsal` binds a Claude Code executable by its own SHA-256 through the
+adapter's `bind`, from exactly one of two sources:
+- `retained-pin`: the digest is the declared `[programs.claude]` pin, verified
+  by that pin's own `check_entry` and `verified`;
+- `signature-verified`: the release look's whole pending receipt names the
+  digest (`claude_release.staged_candidate`), verified by
+  `claude_release.verified_executable`.
+Anything else binds nothing. A staged folder without a receipt is never taken
+for a retained pin. Each check runs before the run and again before every
+launch, and keeps the device and inode of the file it proved. What ran counts as
+the bound digest only where `/proc/<pid>/exe` is that path and that very file.
+The identity says `digest_kind: executable-sha256`; Claude Code has no archive
+digest and no tree manifest.
+
+A start runs under bwrap and nothing else:
+- `--clearenv`, then only HOME and CLAUDE_CONFIG_DIR inside the start's own
+  place, TERM, LANG, a minimal PATH and the switches that turn off updates and
+  nonessential traffic;
+- `--unshare-net`, `--unshare-pid`, `--die-with-parent` and `--new-session`;
+- `/usr` and `/etc` and the one executable read-only, the usr-merged links as
+  the host has them, and the start's own place read-write. The home folder is
+  never bound.
+No bwrap, or a sandbox that does not start, holds the start: it never falls back
+to an unsandboxed one. A missing bwrap, or a check that fails just before a
+launch, raises `HeldBeforeLaunch`: the start is kept as `held` and never counted
+as launched, the whole run holds and no comparison is made. Signed out, Claude
+Code shows a sign-in, a folder-trust or an account question, or a composer. The
+first screen is kept by fixed label and box state only, never its text, an
+address or a code. Each sample's reading is kept, and a start that read none is
+kept as what stopped it. The offline observations are compared only when every
+sample of both versions read its first screen and was read from the process to
+be the bound executable. Otherwise they are `unknown`, with what was incomplete
+named (the adapter's `incomplete`), even where both versions missed the same
+sample. Every observation that needs a sign-in or the live part is `unknown`,
+with that prerequisite named. The report names a Claude Code version by its
+executable's SHA-256 and, where a receipt holds one, the signed release
+manifest's. Its `ran` line says the bound program only where every launched
+start was read to be it; otherwise it says how many were.
+The live part is not built: a live request holds before its one attempt is
+spent.
+
 ### Selections and explicit defaults
 
 `harness/capabilities.py` owns pure effort/default metadata. Capabilities distinguish levels, none, unknown and synthetic unrestricted text; complete vocabulary and exact-version measurement are separate. Pi's complete vocabulary is off/minimal/low/medium/high/xhigh, measured on 0.74.2; OpenCode has no seat effort control. Other CLI vocabularies remain unmeasured until established. Catalog/model support cannot be inferred from a level.
