@@ -690,10 +690,18 @@ claim, and the proof against its digest. It also checks that the two tokens
 differ and that the ordinary claim never starts before the counted one.
 
 Before the ordinary claim, the kept counted proof is verified again outside the
-lock. The claim is then made under the lock only on the very record that was
-verified. A changed record is left as it is, and a proof that no longer
-verifies holds. A route without ordinary work writes exactly the fields it
-always did.
+lock. Straight after the locked read, before anything is created, applied, held,
+reported or claimed, the record must be byte for byte the one that was verified.
+A record that is gone or changed is left exactly as it is, and the entry returns
+`changed`. A proof that no longer verifies holds.
+
+A journal that is gone while its candidate's completion or delivery files remain
+reads as unreadable, and is never recreated to spend again. On an ordinary route,
+every spend time is canonical UTC, and a running phase's owner token is its own
+spend's claim. A proof or a verifier's answer is walked without recursion and
+refused as soon as its least serialized size passes its bound (`PROOF_BYTES`,
+`ANSWER_BYTES`), before it is ever serialized. A route without ordinary work
+writes exactly the fields it always did.
 
 The largest ordinary record measured 45,056 bytes: 64 cases, a 128-character
 pool, a 256-character path and both proofs at the full 12 KiB. Held with the

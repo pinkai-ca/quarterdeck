@@ -72,6 +72,7 @@ PATH_CHARS = 256
 ENTRIES = ('daily', 'manual')
 RESULTS = ('passed', 'incomplete', 'uncertain')  # a verifier's word for one phase's proof
 JSON_DEPTH = 32
+ANSWER_BYTES = 4096  # a verifier's answer: its word, the claim it passed and a digest
 
 # Minutes from the look. The hour is the target; two hours bound every test.
 DEADLINES = {'verified': 10, 'rehearsed': 30, 'counted': 50, 'checked': 58, 'published': 60, 'outer': 120}
@@ -368,19 +369,46 @@ def _route_of(program: str, identity: dict) -> Route:
 
 # ---- an ordinary route's proofs -----------------------------------------------------------------------------------
 
-def _exact_json(value, depth: int = 0) -> bool:
-    """Plain JSON by exact type, all the way down: dicts with string keys, lists, strings, integers that are not
-    booleans, booleans and None. No float, tuple or other type, so nothing two readings could equate differently."""
-    if depth > JSON_DEPTH:
-        return False
-    kind = type(value)
-    if kind in (str, int, bool) or value is None:
-        return True
-    if kind is list:
-        return all(_exact_json(item, depth + 1) for item in value)
-    if kind is dict:
-        return all(type(key) is str and _exact_json(item, depth + 1) for key, item in value.items())
-    return False
+def _json_walk(value, limit: int) -> str:
+    """'ok', 'shape' or 'size'. Plain JSON by exact type, all the way down: dicts with string keys, lists, strings,
+    integers that are not booleans, booleans and None; no float, tuple or other type, so nothing two readings could
+    equate differently. Walked without recursion, and stopped as soon as the least its serialized form could take
+    passes LIMIT bytes, so a vast or deep value from a callback is never walked or serialized whole."""
+    stack, size = [(value, 0)], 0
+    while stack:
+        item, depth = stack.pop()
+        if depth > JSON_DEPTH:
+            return 'shape'
+        kind = type(item)
+        if item is None or kind is bool:
+            size += 4
+        elif kind is int:
+            size += max(1, item.bit_length() * 3 // 10)  # no fewer digits than this
+        elif kind is str:
+            size += len(item) + 2
+        elif kind is list or kind is dict:
+            size += 1 + max(1, len(item))  # its brackets and separators, before any member is looked at
+            if size > limit:
+                return 'size'
+            if kind is dict:
+                for key, member in item.items():
+                    if type(key) is not str:
+                        return 'shape'
+                    size += len(key) + 3
+                    if size > limit:
+                        return 'size'
+                    stack.append((member, depth + 1))
+            else:
+                stack.extend((member, depth + 1) for member in item)
+        else:
+            return 'shape'
+        if size > limit:
+            return 'size'
+    return 'ok'
+
+
+def _exact_json(value, limit: int = RECORD_BYTES) -> bool:
+    return _json_walk(value, limit) == 'ok'
 
 
 def canonical(value) -> bytes:
@@ -401,9 +429,9 @@ def _same(left, right) -> bool:
 
 
 def claim_of(record: Record, phase: str) -> dict:
-    """The claim one phase was made under, projected from the record alone: its own token, the look's day, and
-    the identity's pool, contract, code and candidate with its staged identity. Baseline, entry, time and program
-    stay in the chain."""
+    """The claim one phase was made under, projected from the record alone: its own token, the time its spend was
+    claimed (started_at, canonical UTC), the look's day, and the identity's pool, contract, code and candidate with
+    its staged identity. Baseline, entry and program stay in the chain."""
     identity = record.identity
     candidate = identity['candidate']
     return dict(phase=phase, token=record.spend[phase]['claim'], started_at=record.spend[phase]['at'],
@@ -513,9 +541,14 @@ def _moment(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
+def _canonical_utc(value) -> bool:
+    return _aware(value) and _moment(value).astimezone(UTC).isoformat() == value
+
+
 def _valid_claim_spend(spend: dict, record: Record) -> bool:
-    """One phase's claim on an ordinary route: when, the look's day, which entry, and the claim's own token."""
-    return (isinstance(spend, dict) and set(spend) == {'at', 'day', 'entry', 'claim'} and _aware(spend['at'])
+    """One phase's claim on an ordinary route: when (canonical UTC), the look's day, which entry, and the claim's
+    own token."""
+    return (isinstance(spend, dict) and set(spend) == {'at', 'day', 'entry', 'claim'} and _canonical_utc(spend['at'])
             and spend['day'] == _look_day(record) and spend['entry'] in ENTRIES
             and isinstance(spend['claim'], str) and bool(TOKEN.fullmatch(spend['claim'])))
 
@@ -532,8 +565,14 @@ def _valid_spend(record: Record) -> bool:
     if 'counted' in spend and 'rehearsal' not in spend:
         return False
     if ordinary:
+        if 'rehearsal' in spend and not _canonical_utc(spend['rehearsal']['at']):
+            return False
         if 'counted' in spend and not _valid_claim_spend(spend['counted'], record):
             return False
+        running = {COUNTING: 'counted', CHECKING: 'ordinary'}.get(record.stage)
+        if running is not None and (not isinstance(record.owner, dict) or running not in spend
+                                    or record.owner.get('token') != spend[running]['claim']):
+            return False  # a running phase is owned by the very claim its spend names
         if 'ordinary' in spend and ('counted' not in spend or not _valid_claim_spend(spend['ordinary'], record)
                                     or spend['ordinary']['claim'] == spend['counted']['claim']
                                     or _moment(spend['ordinary']['at']) < _moment(spend['counted']['at'])):
@@ -839,7 +878,13 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
             record = _read(place, route.program, candidate.digest)
         except (Unreadable, OSError):
             return Step('unreadable')
+        if reverified is not None and (record is None or canonical(_fields(record)) != reverified[0]):
+            # The record verified outside the lock is gone or another now: nothing is created, applied, held,
+            # reported or claimed on what was not verified. The next entry reads it anew.
+            return Step('changed', record)
         if record is None:
+            if _completions_left(place, candidate.digest):
+                return Step('unreadable')  # a journal gone with its stages' outcomes still on disk: never respent
             record = Record(route.program, candidate.version, candidate.digest, look.at.astimezone(UTC).isoformat())
             _write(place, record)
         try:
@@ -882,6 +927,14 @@ def _reverify(runtime, route, candidate, identity, proved) -> tuple[bytes, bool]
     except Exception:
         return seen, False
     return seen, _same(said, counted_of(record))
+
+
+def _completions_left(place: Path, digest: str) -> bool:
+    """Whether any stage of this candidate has recorded an outcome or a delivery: its record was written first."""
+    try:
+        return any(name.startswith(f'{digest}.') and name.endswith('.done.json') for name in os.listdir(place))
+    except OSError:
+        return True
 
 
 def held_reason(reasons) -> str:
@@ -1088,7 +1141,10 @@ def _proof_outcome(phase, claim, counted, produce, verify) -> dict:
     except Exception:
         return held('incomplete', 'incomplete: its run did not finish')
     try:
-        if type(proof) is not dict or not _exact_json(proof):
+        shape = _json_walk(proof, PROOF_BYTES) if type(proof) is dict else 'shape'
+        if shape == 'size':
+            return held('uncertain', f'uncertain: it is larger than {PROOF_BYTES} bytes')
+        if shape != 'ok':
             return held('uncertain', 'uncertain: it is not plain JSON')
         raw = canonical(proof)
     except (TypeError, ValueError, RecursionError):
@@ -1101,7 +1157,7 @@ def _proof_outcome(phase, claim, counted, produce, verify) -> dict:
         said = verify(*args)
     except Exception:
         return held('uncertain', 'uncertain: its verifier did not answer')
-    if (type(said) is not dict or not _exact_json(said) or set(said) != {'outcome', 'claim', 'sha256'}
+    if (type(said) is not dict or not _exact_json(said, ANSWER_BYTES) or set(said) != {'outcome', 'claim', 'sha256'}
             or said['outcome'] not in RESULTS):
         return held('uncertain', 'uncertain: its verifier gave no result')
     if said['outcome'] != 'passed':

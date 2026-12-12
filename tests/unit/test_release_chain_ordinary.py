@@ -1,7 +1,7 @@
 """An ordinary route's two proved phases in the release chain: a counted test and an ordinary check, each under a
 claim of its own, each proof kept only once its verifier passed it. Fakes only: no program, run or publication."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -266,7 +266,7 @@ def test_a_record_changed_after_its_reverification_is_left_as_it_is(tmp_path, mo
     step(tmp_path, calls, proofs)
     before = (tmp_path / chain.FOLDER / 'codex' / f'{A}.json').read_bytes()
     monkeypatch.setattr(chain, '_reverify', lambda *args: (b'another reading', False))
-    assert step(tmp_path, calls, proofs).action == chain.QUALIFIED
+    assert step(tmp_path, calls, proofs).action == 'changed'
     assert (tmp_path / chain.FOLDER / 'codex' / f'{A}.json').read_bytes() == before
     assert proofs.checks == []
 
@@ -452,3 +452,135 @@ def test_the_largest_ordinary_record_fits_with_room_for_its_report(tmp_path):
                 report=dict(key='k' * 32, state='dispatching', owner=dict(pid=2 ** 22, start='9' * 20, token='t' * 32),
                             attempts=2 ** 31))
     assert size <= len(chain.canonical(held)) + 1 <= chain.RECORD_BYTES, (size, len(chain.canonical(held)))
+
+
+# ---- the record verified is the record claimed on -----------------------------------------------------------------
+
+def journal(runtime):
+    return runtime / chain.FOLDER / 'codex' / f'{A}.json'
+
+
+def qualified(runtime):
+    calls, proofs = Calls(), Proofs()
+    earlier = None
+    step(runtime, calls, proofs)
+    earlier = journal(runtime).read_bytes()  # the rehearsed record, before the counted claim
+    step(runtime, calls, proofs)
+    assert chain.read(runtime, 'codex', A).stage == chain.QUALIFIED
+    return earlier
+
+
+def test_a_record_removed_while_its_proof_is_verified_fails_closed_and_is_never_respent(tmp_path):
+    qualified(tmp_path)
+
+    def verify(claim, proof):
+        journal(tmp_path).unlink()  # another hand removes the journal between the reading and the lock
+        return dict(outcome='passed', claim=claim, sha256=digest(proof))
+
+    calls, proofs = Calls(), Proofs(counted=verify)
+    assert step(tmp_path, calls, proofs).action == 'changed'
+    assert not journal(tmp_path).exists()  # nothing created in its place
+    later_calls, later = Calls(), Proofs()
+    assert step(tmp_path, later_calls, later).action == 'unreadable'  # its stages' outcomes are still on disk
+    assert not journal(tmp_path).exists()
+    assert later_calls.rehearsed == calls.rehearsed == [] and later.counts == later.checks == proofs.checks == []
+
+
+def test_a_record_switched_back_while_its_proof_is_verified_is_left_untouched(tmp_path):
+    earlier = qualified(tmp_path)
+
+    def verify(claim, proof):
+        journal(tmp_path).write_bytes(earlier)  # the record is replaced by an earlier stage of itself
+        return dict(outcome='passed', claim=claim, sha256=digest(proof))
+
+    calls, proofs = Calls(), Proofs(counted=verify)
+    assert step(tmp_path, calls, proofs).action == 'changed'
+    assert journal(tmp_path).read_bytes() == earlier
+    assert calls.rehearsed == [] and proofs.counts == proofs.checks == []
+
+
+def test_a_record_switched_to_another_identity_is_not_overwritten_as_held(tmp_path):
+    qualified(tmp_path)
+    raw = saved(tmp_path)
+    counted = dict(raw['counted_result'], claim=dict(raw['counted_result']['claim'], pool='another-pool'))
+    switched = json.dumps(dict(raw, identity=dict(raw['identity'], pool='another-pool'), counted_result=counted))
+    journal(tmp_path).write_text(switched)
+    chain.read(tmp_path, 'codex', A)  # a consistent record of another identity
+    journal(tmp_path).write_text(json.dumps(raw))
+
+    def verify(claim, proof):
+        journal(tmp_path).write_text(switched)
+        return dict(outcome='passed', claim=claim, sha256=digest(proof))
+
+    proofs = Proofs(counted=verify)
+    assert step(tmp_path, Calls(), proofs).action == 'changed'
+    assert journal(tmp_path).read_text() == switched and proofs.checks == []
+
+
+@pytest.mark.parametrize('ordinary', [True, False])
+def test_a_journal_gone_with_its_completions_left_is_never_recreated(tmp_path, ordinary):
+    from .test_release_chain import step as old_step
+    if ordinary:
+        to_counted(tmp_path)
+    else:
+        old_step(tmp_path, Calls())
+    journal(tmp_path).unlink()
+    calls, proofs = Calls(), Proofs()
+    action = step(tmp_path, calls, proofs).action if ordinary else old_step(tmp_path, calls).action
+    assert action == 'unreadable' and not journal(tmp_path).exists() and calls.rehearsed == []
+
+
+@pytest.mark.parametrize('field', ['rehearsal', 'counted', 'ordinary'])
+@pytest.mark.parametrize('spelling', [lambda at: at.replace('+00:00', 'Z'),
+                                      lambda at: datetime.fromisoformat(at).astimezone(
+                                          timezone(timedelta(hours=-7))).isoformat()])
+def test_spend_times_are_canonical_utc_on_an_ordinary_route(tmp_path, field, spelling):
+    to_counted(tmp_path)
+    raw = saved(tmp_path)
+    raw['spend'][field]['at'] = spelling(raw['spend'][field]['at'])
+    if field != 'rehearsal':
+        raw[f'{field}_result']['claim']['started_at'] = raw['spend'][field]['at']
+    journal(tmp_path).write_text(json.dumps(raw))
+    with pytest.raises(chain.Unreadable):
+        chain.read(tmp_path, 'codex', A)
+
+
+@pytest.mark.parametrize('stage, phase', [(chain.COUNTING, 'counted'), (chain.CHECKING, 'ordinary')])
+def test_a_running_phase_is_owned_by_its_own_claim(tmp_path, stage, phase):
+    calls, proofs = Calls(), Proofs()
+    step(tmp_path, calls, proofs)
+    step(tmp_path, calls, proofs)
+    raw = saved(tmp_path)
+    spend = dict(raw['spend'])
+    if phase == 'ordinary':
+        spend['ordinary'] = dict(at=raw['spend']['counted']['at'], day='2030-01-01', entry='daily', claim='6' * 32)
+    else:
+        raw['counted_result'] = None
+    rewrite(tmp_path, stage=stage, owner=dict(pid=6, start='x', token='5' * 32), spend=spend,
+            counted_result=raw['counted_result'])
+    with pytest.raises(chain.Unreadable):
+        chain.read(tmp_path, 'codex', A)
+
+
+def test_a_vast_or_deep_proof_is_refused_before_it_is_walked_whole_or_serialized(tmp_path, monkeypatch):
+    vast = dict(items=list(range(10 ** 6)))
+    deep = {}
+    for _ in range(200):
+        deep = dict(inner=deep)
+    for proof in (vast, deep):
+        runtime = tmp_path / str(id(proof))
+        runtime.mkdir()
+        serialized = []
+        real = chain.canonical
+        monkeypatch.setattr(chain, 'canonical', lambda value: serialized.append(value is proof) or real(value))
+        to_counted(runtime, proofs=Proofs(counted_proof=lambda claim, proof=proof: proof))
+        monkeypatch.setattr(chain, 'canonical', real)
+        assert chain.read(runtime, 'codex', A).counted_result == dict(outcome='uncertain')
+        assert not any(serialized)
+
+
+def test_a_vast_verifier_answer_is_uncertain(tmp_path):
+    answer = lambda claim, proof: dict(outcome='passed', claim=dict(claim, padding='x' * chain.ANSWER_BYTES),
+                                       sha256=digest(proof))
+    to_counted(tmp_path, proofs=Proofs(counted=answer))
+    assert chain.read(tmp_path, 'codex', A).counted_result == dict(outcome='uncertain')
