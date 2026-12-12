@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +27,77 @@ def test_the_scope_is_named_for_the_ship_and_expands_nothing(tmp_path):
     unit = servicectl.scope_unit(words)
     assert unit.startswith('qd-service-enter_prise-') and unit.endswith('.scope')
     assert 'qd-probe-enter_prise-' in (tmp_path / 'bin' / 'calls').read_text(), 'probed before it is used'
+    assert '--property=CPUWeight=1000' in words
+    assert '--property=CPUWeight=1000' in (tmp_path / 'bin' / 'calls').read_text()
+
+
+def test_only_service_asks_for_cpu_shares(tmp_path):
+    program = stand_in(tmp_path / 'bin', 0)
+    for kind in ('tmux-server', 'lifetime'):
+        words, why = servicectl.scoped(SimpleNamespace(name='x'), {'PATH': str(program.parent)}, kind=kind)
+        assert words and why is None and not any('Weight=' in word for word in words)
+    assert 'Weight=' not in (tmp_path / 'bin' / 'calls').read_text()
+
+
+def test_weight_refused_still_requests_its_own_scope_and_reports_the_fallback(tmp_path):
+    program = stand_in(tmp_path / 'bin', 0)
+    probes = []
+
+    def probe(words, **kwargs):
+        probes.append(words)
+        return SimpleNamespace(returncode=int('--property=CPUWeight=1000' in words), stderr='unknown property')
+
+    env = {'PATH': str(program.parent)}
+    words, why = servicectl.scoped(SimpleNamespace(name='x'), env, run=probe)
+    assert len(probes) == 2 and all(p[-1] == 'true' for p in probes)
+    assert '--property=CPUWeight=1000' not in probes[1] and '--property=CPUWeight=1000' not in words
+    assert servicectl.scope_unit(words).startswith('qd-service-x-')
+    assert why == 'CPUWeight=1000 unavailable (unknown property)'
+
+
+def test_manager_timeout_falls_back_without_launching_another_probe(tmp_path):
+    program = stand_in(tmp_path / 'bin', 0)
+    calls = []
+
+    def timeout(command, **kwargs):
+        calls.append(command)
+        raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+
+    words, why = servicectl.scoped(SimpleNamespace(name='x'), {'PATH': str(program.parent)}, run=timeout)
+    assert words == [] and 'did not answer' in why and len(calls) == 1
+
+
+def test_console_started_directly_or_by_an_earlier_installer_enters_once(tmp_path, monkeypatch):
+    program = stand_in(tmp_path / 'bin', 0)
+    ship = SimpleNamespace(name='tended', folder=tmp_path)
+    command = [str(tmp_path / 'qd'), 'service']
+    monkeypatch.setattr(sys, 'argv', command)
+    monkeypatch.setattr(sys, 'orig_argv', [sys.executable, '-I', *command])
+    monkeypatch.setattr(servicectl, '_scoped_console', False)
+    calls = []
+    monkeypatch.setattr(os, 'execve', lambda path, argv, env: calls.append((path, argv, env)))
+    for startup in ({}, {'QD_COPY_START': 'generated'}):
+        calls.clear()
+        monkeypatch.setattr(os, 'environ', {'PATH': str(program.parent), **startup})
+        servicectl.enter_service_scope(ship)
+        [(path, words, env)] = calls
+        assert path == str(program) and '--property=CPUWeight=1000' in words
+        assert words[-6:] == [sys.executable, '-I', command[0], '--ship', str(tmp_path), 'service']
+        assert env.get('QD_COPY_START') == startup.get('QD_COPY_START')
+        assert env[servicectl.SCOPE_ATTEMPT] == servicectl.scope_unit(words)
+        monkeypatch.setattr(os, 'environ', env)
+        servicectl.enter_service_scope(ship)
+        assert len(calls) == 1 and servicectl.SCOPE_ATTEMPT not in os.environ
+        assert servicectl.in_service_scope()
+
+
+def test_weight_proof_reads_the_kernel_and_never_assumes_success(tmp_path, monkeypatch):
+    monkeypatch.setattr(servicectl, 'service_scope', lambda pid: tmp_path)
+    assert 'unknown' in servicectl.weight_proof(8)
+    (tmp_path / 'cpu.weight').write_text('100\n')
+    assert servicectl.weight_proof(8) == 'CPUWeight=100 (requested 1000)'
+    (tmp_path / 'cpu.weight').write_text('1000\n')
+    assert servicectl.weight_proof(8) == 'CPUWeight=1000'
 
 
 def test_without_systemd_run_or_its_manager_the_service_starts_as_today_and_says_why(tmp_path):

@@ -96,6 +96,12 @@ New seat windows copy the shown window's size while their placeholder runs when 
 
 Tmux runs `qd status --line` on its own timer, independent of service and doors. Kernel service-lock ownership proves liveness: late heartbeat means busy, missing/invalid heartbeat unknown, released lock down. The heartbeat comes from a thread of its own and proves only that the process is alive; the main loop also stamps `heartbeat/service.pass` as it begins each pass, each duty, the drain and the status work between duties, the pass's end, and its rest. A stamp older than 30 seconds (`servicectl.BUSY_SECONDS`, above the routine status work) reads `busy <age> in <duty>`, and one older than five minutes (`servicectl.LOOP_STUCK_SECONDS`, five times the longest duty the service has logged) adds `main loop stuck, nothing is delivered`; no stamp from the beating process reads `busy (main loop not yet seen)`. A stuck loop never reads ok. Up restarts a dead service. A blocked desk door cannot hide a service alarm.
 
+### Service priority and shutdown
+
+Each ship starts its service in a transient user scope with `CPUWeight=1000`. This gives the service ten times the CPU share of an ordinary sibling of weight 100 when they contend. Filing, delivery and the accounting worker share it. It guarantees no deadline. The launcher reads back `cpu.weight` for the startup line and names an unknown or different reading. If the manager rejects the property, the launcher tries the ordinary separate scope and explains the fallback. Without a working manager it names the reason and uses the caller’s scope. Only probes can retry.
+
+A direct `qd service` or the first sync from an earlier launcher enters the scope before service bootstrap, keeping the same PID and installer token. The earlier launcher can only name its initial scope. The replacement scope lasts until empty. No unit file or persistent setting is needed. The [terminal server](seats.md) and lifetime timer request no extra shares.
+
 An atomic stop barrier under `runtime/locks` retains all observed identities before they are signalled. A stop run again while the barrier records the live service's own owner (an earlier stop interrupted, or one running beside it) gives that owner SIGTERM and its grace as a first stop does; only what the earlier stop recorded outside the owner's tree and scope is ended at once, and the line names it.
 
 An owner proven gone, whose lock is already free, before its scope is bound has an empty scope, not an unreadable one.
@@ -106,7 +112,7 @@ Before confirming a stop, it reads the service's private systemd cgroup again, i
 
 A newly discovered process enters the barrier before the same tree kill runs; an incomplete reading or an unconfirmed exit refuses the stop.
 
-A tmux server in that scope (a process named `tmux: server`, which a seat's relaunch from the service may start there) and every process under it are never ended: the proof line names it as left running with its panes, and the stop is judged on the rest. A tmux server a barrier recorded, and everything under it, is never waited for, since no stop ends one: the proof line names it as left running.
+A tmux server in that scope (a process named `tmux: server`, possible after an older launch) and every process under it are never ended: the proof line names it as left running with its panes, and the stop is judged on the rest. A tmux server a barrier recorded, and everything under it, is never waited for, since no stop ends one: the proof line names it as left running.
 
 The service's scope is started with `--collect`, so systemd removes its folder once it is empty: a cgroup read whole earlier in this stop whose folder is gone once its owner is proved gone is an empty scope, and the line says `service cgroup ended with it`; a folder never read in this stop still falls back.
 

@@ -459,12 +459,20 @@ class Tmux:
         env = self._environment
         if start:
             env = {**(os.environ if env is None else env), OWNER: self._owned.nonce}
+            from .servicectl import in_service_scope
+            if in_service_scope():
+                command = self._in_own_scope(command, env)
         if self.ship and not self.legacy and args and args[0] == 'new-session':
             # The ship's own server starts, and tmux copies a client's desktop variables into each new session, from
             # a declared environment, never the caller's: every seat it runs inherits it.
             from .jail_environment import unjailed_environment
             env = unjailed_environment(os.environ)
-            if not self._answers(env):
+            if self._answers(env):
+                # The server can disappear between the read and the client. Never let that race create
+                # the replacement in the service's scope.
+                if '-N' not in address:
+                    command = ['tmux', '-u', *address, '-N', *args]
+            else:
                 command = self._in_own_scope(command, env)
         bound = self.command_timeout if self.command_timeout is not None else (PRIVATE_COMMAND_WAIT if self._private else None)
         try:
@@ -498,11 +506,13 @@ class Tmux:
     def _in_own_scope(self, command: list[str], env) -> list[str]:
         """The ship's server is born in a transient systemd scope of its own, as the service is, never in its caller's
         (the service's own scope, or a person's pane): it belongs to neither, and outlives both. Where systemd-run or
-        the user's manager cannot be reached, it starts in the caller's scope as before, and says so."""
+        the user's manager cannot be reached, only an ordinary caller can supply the fallback scope."""
         from types import SimpleNamespace
-        from .servicectl import scope_unit, scoped
+        from .servicectl import in_service_scope, scope_unit, scoped
         scope, why = scoped(SimpleNamespace(name=self.name or 'ship'),
                             env, kind='tmux-server', run=self._runner)
+        if not scope and in_service_scope():
+            raise TmuxError(f'tmux server needs a separate scope to keep seats out of the service scope: {why}')
         self.started_server = (f"tmux server started in its own scope {scope_unit(scope)}" if scope else
                                f"tmux server started in the caller's scope: {why}")
         return [*scope, *command]

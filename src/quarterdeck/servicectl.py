@@ -439,7 +439,8 @@ def start(ship: Ship, qd: Path | None = None, *, expected: dict | None = None,
     if startup_token:
         environment['QD_COPY_START'] = startup_token
     command = [str(qd or qd_bin() / 'qd'), '--ship', str(ship.folder), 'service']
-    scope, unscoped = scoped(ship, environment)
+    scope, reason = scoped(ship, environment)
+    environment[SCOPE_ATTEMPT] = scope_unit(scope) if scope else 'caller'
     with (log_dir / 'service.out').open('ab') as out:
         process = subprocess.Popen(
             [*scope, *command],
@@ -471,12 +472,17 @@ def start(ship: Ship, qd: Path | None = None, *, expected: dict | None = None,
                 process.wait(timeout=2)
         raise ShipError(f'service startup identity/heartbeat not confirmed within {START_SECONDS:.0f}s; '
                         f'see {log_dir / "service.out"}')
-    where = f"in its own scope {scope_unit(scope)}" if scope else f"in the caller's scope: {unscoped}"
+    where = f"in its own scope {scope_unit(scope)}" if scope else f"in the caller's scope: {reason}"
+    if scope:
+        where += f" · {reason or weight_proof(process.pid)}"
     return (f"service started · pid {process.pid} · heartbeat {heartbeat_path(ship.runtime).relative_to(ship.folder)}"
             f" · {where}")
 
 
 SCOPE_PROGRAM = 'systemd-run'
+SERVICE_CPU_WEIGHT = 1000  # ten shares to an ordinary sibling's one, only while they contend
+SCOPE_ATTEMPT = 'QD_SERVICE_SCOPE_ATTEMPT'
+_scoped_console = False
 TEST_RUN_RECORDS = 'TESTRUN_SERVICE_RECORDS'  # tests/testrunner/services.py: a test run's folder of the services it started
 
 
@@ -503,6 +509,58 @@ def scope_unit(scope: list[str]) -> str:
     return next(word.partition('=')[2] for word in scope if word.startswith('--unit='))
 
 
+def service_scope(pid: int) -> Path | None:
+    from .service_processes import cgroup
+    try:
+        return cgroup(pid)
+    except (OSError, ValueError, StopIteration):
+        return None
+
+
+def in_service_scope() -> bool:
+    """Remember the console's placement even if the cgroup files become unreadable. Children can read their own."""
+    return _scoped_console or service_scope(os.getpid()) is not None
+
+
+def weight_proof(pid: int) -> str:
+    folder = service_scope(pid)
+    if folder is not None:
+        try:
+            weight = int((folder / 'cpu.weight').read_text())
+        except (OSError, ValueError):
+            pass
+        else:
+            if weight == SERVICE_CPU_WEIGHT:
+                return f'CPUWeight={weight}'
+            return f'CPUWeight={weight} (requested {SERVICE_CPU_WEIGHT})'
+    return f'CPUWeight={SERVICE_CPU_WEIGHT} requested, effective weight unknown'
+
+
+def enter_service_scope(ship: Ship) -> None:
+    """A foreground console or an older sync parent has not requested priority. Exec once before bootstrap,
+    preserving the PID, the installer's parentage and startup token. A failed probe never loops."""
+    import sys
+
+    global _scoped_console
+    attempted = os.environ.pop(SCOPE_ATTEMPT, None)
+    if attempted:
+        _scoped_console = attempted != 'caller'
+        return
+    # Only a real console script can be re-executed. Never replay a host embedding the console.
+    if Path(sys.argv[0]).name != 'qd' or sys.argv[0] not in sys.orig_argv[1:]:
+        return
+    script = sys.orig_argv.index(sys.argv[0], 1)
+    options = sys.orig_argv[1:script]
+    if '-c' in options or '-m' in options:
+        return
+    scope, reason = scoped(ship, dict(os.environ))
+    if reason:
+        print(f'qd service: {reason}', file=sys.stderr, flush=True)
+    if scope:
+        os.execve(scope[0], [*scope, sys.executable, *options, sys.argv[0], '--ship', str(ship.folder), 'service'],
+                  {**os.environ, SCOPE_ATTEMPT: scope_unit(scope)})
+
+
 def scoped(ship: Ship, environment: dict[str, str], *, kind: str = 'service',
            run=subprocess.run) -> tuple[list[str], str | None]:
     """The words that start the service in a transient systemd scope of its own, named for the ship, so that a stop of
@@ -510,7 +568,8 @@ def scoped(ship: Ship, environment: dict[str, str], *, kind: str = 'service',
     manager cannot be reached. systemd-run --scope execs the command itself, so the pid is the service's.
 
     ``kind`` names what starts there: 'service', or 'tmux-server' for the ship's own terminal server, whose unit
-    (qd-tmux-server-*) the stop's service pattern never matches. ``run`` runs the probe."""
+    (qd-tmux-server-*) the stop's service pattern never matches, or 'lifetime' for a timer. Only the service
+    asks for CPU shares. The reason names any fallback, including a scope without the weight. ``run`` runs the probe."""
     import re
     import secrets
     import shutil
@@ -521,17 +580,26 @@ def scoped(ship: Ship, environment: dict[str, str], *, kind: str = 'service',
     name = re.sub(r'[^A-Za-z0-9_.-]', '_', ship.name)[:64] or 'ship'
     unit = f"qd-{kind}-{name}-{secrets.token_hex(4)}.scope"
     what = 'tmux server' if kind == 'tmux-server' else kind
-    words = [program, '--user', '--scope', '--quiet', '--collect', '--expand-environment=no', f'--unit={unit}',
-             f'--description=qd {what} of {ship.name}', '--']
-    try:
-        probe = run([*words[:-1], f'--unit=qd-probe-{name}-{secrets.token_hex(4)}.scope', '--', 'true'],
-                    env=environment, capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return [], f"{SCOPE_PROGRAM} --user did not answer ({type(error).__name__})"
-    if probe.returncode:
+    words = [program, '--user', '--scope', '--quiet', '--collect', '--expand-environment=no',
+             f'--description=qd {what} of {ship.name}']
+    # Probe the exact property before launching anything long lived. An older manager may still provide
+    # the independent scope without weights. Never retry a real service launch.
+    weight = [f'--property=CPUWeight={SERVICE_CPU_WEIGHT}'] if kind == 'service' else []
+    fallback = None
+    while True:
+        probe_unit = f'qd-probe-{name}-{secrets.token_hex(4)}.scope'
+        try:
+            probe = run([*words, *weight, f'--unit={probe_unit}', '--', 'true'],
+                        env=environment, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return [], f"{SCOPE_PROGRAM} --user did not answer ({type(error).__name__})"
+        if not probe.returncode:
+            return [*words, *weight, f'--unit={unit}', '--'], fallback
         reason = ' '.join(probe.stderr.split())[:160] or f'exit {probe.returncode}'
-        return [], f"{SCOPE_PROGRAM} --user cannot reach the user's service manager ({reason})"
-    return words, None
+        if not weight:
+            return [], f"{SCOPE_PROGRAM} --user cannot reach the user's service manager ({reason})"
+        fallback = f'CPUWeight={SERVICE_CPU_WEIGHT} unavailable ({reason})'
+        weight = []
 
 
 def recorded_owner(runtime: Path, left: dict[int, str]) -> tuple[int, str] | None:

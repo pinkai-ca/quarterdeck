@@ -54,6 +54,14 @@ def qd(capsys, *argv: str) -> str:
 def test_up_starts_the_service_and_the_service_delivers(ship: shipmod.Ship, tmux: Tmux, capsys):
     out = qd(capsys, "up")
     assert "service started · pid" in out and service.alive(ship.runtime)
+    if "in its own scope qd-service-" in out:
+        assert 'CPUWeight=1000' in out or '(requested 1000)' in out
+        pid, _ = servicectl.read_heartbeat(ship.runtime)
+        folder = servicectl.service_scope(pid)
+        if folder and (folder / 'cpu.weight').exists() and 'CPUWeight=1000 unavailable' not in out:
+            assert (folder / 'cpu.weight').read_text().strip() == '1000'
+            assert folder.name in out
+            assert servicectl.service_scope(seatmod.Seat(ship, ship.seat("captain"), tmux).pane().pid) is None
     assert "service ok" in qd(capsys, "status").splitlines()[0]
     proof = qd(capsys, "post", "order", "--to", "captain", "--subject", "Stars", "Count the stars.\n$ echo counted")
     assert proof.startswith("Posted ") and "Nothing more to do: the ship delivers it." in proof

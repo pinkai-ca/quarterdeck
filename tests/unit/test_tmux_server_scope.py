@@ -11,7 +11,7 @@ import pytest
 
 from quarterdeck import servicectl, service_processes
 from quarterdeck.jail_environment import unjailed_environment
-from quarterdeck.tmux import Tmux
+from quarterdeck.tmux import Tmux, TmuxError
 
 
 class Runner:
@@ -82,7 +82,27 @@ def test_a_new_session_on_a_running_server_is_not_wrapped(tmp_path, systemd_run)
     tmux._run(*NEW)
     [(command, env)] = runner.commands('new-session')
     assert command[0] == 'tmux' and not runner.commands('true')
+    assert '-N' in command[:command.index('new-session')], 'the server could exit after it answered'
     assert env == unjailed_environment(os.environ) and tmux.started_server is None
+
+
+def test_service_never_starts_a_server_in_its_own_scope_if_the_manager_stops(tmp_path, systemd_run, monkeypatch):
+    monkeypatch.setattr(servicectl, 'in_service_scope', lambda: True)
+    runner = Runner(manager=1)
+    with pytest.raises(TmuxError, match='needs a separate scope'):
+        ship_tmux(tmp_path, runner)._run(*NEW)
+    assert not runner.commands('new-session')
+
+
+def test_private_server_started_by_service_also_has_ordinary_weight(tmp_path, systemd_run, monkeypatch):
+    monkeypatch.setattr(servicectl, 'in_service_scope', lambda: True)
+    runner = Runner()
+    tmux = Tmux(str(tmp_path / 'private' / 'server'), _owned=SimpleNamespace(nonce='generated'))
+    tmux._runner = runner
+    tmux._run(*NEW, start=True)
+    [(command, _)] = runner.commands('new-session')
+    assert servicectl.scope_unit(command).startswith('qd-tmux-server-')
+    assert not any('Weight=' in word for word in command)
 
 
 def test_other_commands_never_ask_and_are_never_wrapped(tmp_path, systemd_run):

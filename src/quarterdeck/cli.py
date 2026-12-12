@@ -2053,6 +2053,9 @@ def cmd_service(args: argparse.Namespace) -> str | None:
     if getattr(args, 'settle_delivery', False):
         from . import delivery_boundary
         return delivery_boundary.settle(ship, Tmux.for_ship(ship), os.environ.get('QD_SEAT') or None)
+    if getattr(args, 'standalone', False):
+        from .servicectl import enter_service_scope
+        enter_service_scope(ship)
     # Recovery/exec precedes construction (and therefore the ledger and service lock).
     install.bootstrap_service(ship, ['--ship', str(ship.folder), 'service'])
     running = service.Service(ship, Tmux.for_ship(ship))
