@@ -76,30 +76,47 @@ def test_qd_post_to_a_busy_seat_is_saved_at_once_and_filed_once_in_order(drydock
     _cli(monkeypatch, ship, tmux)
     svc = _service(ship, tmux, monkeypatch)
     bodies = [f'Made-up order {n} to a busy seat' for n in range(3)]
+    # Force the walk to span slices even on a quiet machine.
+    svc.drop_filer.operations = 1
+
+    def scan():
+        for _ in range(100):  # safety bound for four drops, not a count of slices needed to file them
+            svc.file_drops()
+            if svc.drop_filer.steps is None:
+                return
+        pytest.fail('filing scan did not finish')
+
+    # Observe the wait requested from the real lock, independent of scheduling delays.
+    waits, held = [], ship_locks.held
+    busy_lock = post._admission_lock(ship.runtime, 'worker-1')
+
+    def observe(lock, what, **kwargs):
+        if lock == busy_lock:
+            waits.append(kwargs['wait'])
+        return held(lock, what, **kwargs)
+
+    monkeypatch.setattr(ship_locks, 'held', observe)
     try:
         holder = Holder(ship.runtime, 'worker-1')
         try:
             for body in bodies:
-                out, took = _qd(capsys, 'post', 'order', '--from', 'captain', '--to', 'worker-1', body)
-                assert out.startswith('Posted ') and took < 10, (out, took)  # saved as a drop, never waiting
+                out, _ = _qd(capsys, 'post', 'order', '--from', 'captain', '--to', 'worker-1', body)
+                assert out.startswith('Posted '), out
+            assert not waits, 'saving a drop does not wait for the busy seat'
             _qd(capsys, 'post', 'order', '--from', 'desk', '--to', 'captain', 'Made-up order to a free seat')
-            slices = []
-
-            def drains():  # the pass files drops in short slices, between its duties; the busy seat costs one share
-                for _ in range(4):
-                    svc.file_drops()
-                    slices.append(len(_stored(ship, 'Made-up order to a free seat')))
-            took = _pass(svc, drains)
-            print(f'\nDROPS one pass with worker-1 held: {took:.2f} s; free post filed after slices {slices}')
-            assert slices[-1] == 1, 'a post to another seat is filed in the same pass'
+            with post.service_pass():
+                scan()
+                assert len(_stored(ship, 'Made-up order to a free seat')) == 1
+                scan()
+            assert waits == [post.PASS_WAIT, 0], 'the busy seat costs one share across the pass'
             assert all(not _stored(ship, body) for body in bodies), 'nothing to the busy seat is filed meanwhile'
-            assert took < 2 * post.PASS_WAIT + 5, took
             assert not list(post._hold_dir(ship.runtime).glob('*.json')), 'a busy post is no refusal of the drop'
         finally:
             holder.release()
-        _pass(svc, svc.file_drops)
-        _pass(svc, svc.file_drops)  # a second pass files nothing again
-        assert [len(_stored(ship, body)) for body in bodies] == [1, 1, 1]
+        for _ in range(2):  # the first complete scan files all three, the second files nothing again
+            _pass(svc, scan)
+            assert len(_stored(ship, 'Made-up order to a free seat')) == 1
+            assert [len(_stored(ship, body)) for body in bodies] == [1, 1, 1]
         inbox = [m.body.strip() for m in post.Store(ship.runtime).for_seat('worker-1') if m.body.strip() in bodies]
         assert inbox == bodies, 'the busy seat reads them in the order they were posted'
     finally:

@@ -4,6 +4,7 @@ The client's words say only what it knows: an answer printed as the service wrot
 waiting and the result is unknown. An answer file is removed only after it was printed in full, and only the
 very file that was read. qd status lists an answer file that remains by request id and age, never its text.
 """
+from datetime import datetime
 import errno
 import hashlib
 import os
@@ -671,16 +672,16 @@ def test_the_listing_reaches_only_qd_status_in_its_own_client():
     assert 'request_answers' not in service_text and 'remaining_answers' not in service_text
 
 
-def test_two_requests_in_one_second_never_share_a_name_while_an_answer_waits_to_be_printed(client):
+def test_two_requests_in_one_second_never_share_a_name_while_an_answer_waits_to_be_printed(client, monkeypatch):
     """qd set with several keys: each control has its own answer, even before the first is printed."""
+    monkeypatch.setattr(servicectl, 'datetime', SimpleNamespace(now=lambda: datetime(2025, 1, 1, 12, 34, 56)))
     client.at(2, lambda: request_queue.settle(only(client.runtime), 'synthetic first control'))
     client.at(4, lambda: request_queue.settle(only(client.runtime), 'synthetic second control'))
     first = servicectl.request(client.runtime, 'control', seat='synthetic', name='model', value='a')
     second = servicectl.request(client.runtime, 'control', seat='synthetic', name='effort', value='b')
     assert (first, second) == ('synthetic first control', 'synthetic second control')
-    names = sorted(path.name for path in (client.runtime / 'requests').glob('*.done'))
-    assert len(names) == 2 and names[0].removesuffix('.done') + '-2.done' == names[1] or \
-        names[1].removesuffix('.done') + '-2.done' == names[0]
+    base = f'123456-control-{os.getpid()}'
+    assert {path.name for path in (client.runtime / 'requests').glob('*.done')} == {f'{base}.done', f'{base}-2.done'}
     servicectl.answers_printed(f'  {first}\n  {second}\n')
     assert not list((client.runtime / 'requests').glob('*.done'))
 
