@@ -120,6 +120,23 @@ def _relaunch_holds(items):
     return resting, other
 
 
+def _seat_holds(items, *, detailed):
+    if detailed:
+        return (_named(items, 'seats held', singular='seat held'),)
+    local, other, by_pool = [], [], {}
+    for item in items:
+        seat, _, cause = item.partition(': ')
+        pool, _, retry = cause.partition(' unavailable; retry qd up ')
+        if pool.startswith('pool ') and retry == seat:
+            local.append(item)
+            by_pool.setdefault(pool, []).append(seat)
+        else:
+            other.append(item)
+    group = _named(local, 'local pool holds', singular='local pool hold')
+    compact = SEPARATOR.join(f'{pool} unavailable: {", ".join(seats)}' for pool, seats in by_pool.items())
+    return (group._replace(fallback=compact), _named(other, 'seats held', singular='seat held'))
+
+
 def sections(facts, *, detailed=False) -> Headline:
     """Presentation only. Categories keep their full items and a shorter count."""
     past, near = [], []
@@ -141,7 +158,7 @@ def sections(facts, *, detailed=False) -> Headline:
     immediate = (
         humans,
         _pane_exits(facts.pane_exits, detailed=detailed),
-        _named(seat_holds, 'seats held', singular='seat held'),
+        *_seat_holds(seat_holds, detailed=detailed),
         *resting,
         _named(facts.sign_in_failures, 'sign-in failures', singular='sign-in failure'),
         _named(facts.usage_errors, 'usage evidence needs human'),

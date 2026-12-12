@@ -13,6 +13,7 @@ import re
 import stat
 
 from . import alarms, compaction, human_wake, pending, post, stalled_turn, trusted_files, turn_failure
+from .seat import LOCAL_ENDPOINT_HELD
 from .harness.scratch import BINDINGS as SCRATCH_BINDINGS
 from .move_hold import WALL_MOVE
 from .service_timing import StatusMetadataFamily, StatusMetadataSource, StatusTrustedInputKind
@@ -87,6 +88,7 @@ TRUSTED_WAKE_INPUTS = frozenset({
     trusted_files.HUMAN_WAKE_HISTORY,
 })
 TRUSTED_ALARM_OR_HOLD_INPUTS = frozenset({
+    LOCAL_ENDPOINT_HELD,
     *trusted_files.ALARMS, trusted_files.REFUSAL, trusted_files.REFUSED_RELAUNCH, trusted_files.RETIRING,
     trusted_files.JAIL_HELD, trusted_files.JAIL_STOPPING, trusted_files.JAIL_SWEPT, trusted_files.MODEL_MISMATCH,
     alarms.PROVIDER_WAIT_FILE,

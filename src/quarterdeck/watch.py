@@ -1228,6 +1228,8 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
                 ops.append(('ending', words, 'append'))  # law: nothing-waits-silently
         elif step == 'launch':
             ctx['launched'] = launched = seat.launched()
+            if (startup_hold := getattr(seat, 'local_endpoint_hold', None)) and (words := startup_hold()):
+                ops.append(('seat_holds', words, 'append'))  # law: nothing-waits-silently
             if (resume_hold := getattr(seat, 'route_resume_hold', None)) and (words := resume_hold()):
                 ops.append(('seat_holds', words, 'append'))  # law: nothing-waits-silently
                 ops.append(('needs_human', name, 'once'))

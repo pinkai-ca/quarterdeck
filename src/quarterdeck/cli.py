@@ -649,7 +649,7 @@ def cmd_up(args: argparse.Namespace) -> list[str] | str:
 
 @resting_failover.reading_pass()
 def _up_by_name(seat: seatmod.Seat, *, resume: bool, pool: str | None) -> list[str]:
-    from . import compaction, disposable_lease, fresh_handoff, write_bound
+    from . import compaction, disposable_lease, endpoint, fresh_handoff, write_bound
     from .harness import resume_target
 
     runtime = seat.ship.runtime
@@ -685,6 +685,8 @@ def _up_by_name(seat: seatmod.Seat, *, resume: bool, pool: str | None) -> list[s
                 else:
                     disposable_lease.admit(seat.ship, f"qd up {seat.name}")
                     proof = seat._up_with_pool_choice(resume, pool=pool, fresh_after_order=True)
+        except endpoint.LocalUnavailable as error:
+            raise ShipError(f'{seat.name}: {error}') from None
         except resume_target.Unproved as error:
             if error.pool is None:
                 raise

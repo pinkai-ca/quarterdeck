@@ -51,6 +51,7 @@ RETIRING = trusted_files.RETIRING
 TEMPORARY = 'temporary.json'  # in a temporary seat's trusted folder: its raising, for qd down if it is left behind
 REFUSED_RELAUNCH = trusted_files.REFUSED_RELAUNCH  # a relaunch refused while the old program was ending, until up succeeds
 ROUTE_RESUME_HELD = 'route-resume-held'  # in the seat's trusted folder until a launch succeeds
+LOCAL_ENDPOINT_HELD = 'local-endpoint-held.json'  # a whole-ship startup left this seat waiting for its pool
 
 
 def process_start(pid: int) -> str | None:
@@ -1771,6 +1772,7 @@ class Seat:
             from . import credential
             credential.drop_plain_copy(self.ship, self.harness, self.home)
         self.harness.build_home(self.home, spec, pool, ship_home if ship_home.is_dir() else None)
+        (self.trusted / LOCAL_ENDPOINT_HELD).unlink(missing_ok=True)
         key_route = keyfile.route(self.harness.name, pool)
         key_file = None
         if key_route is not None:
@@ -1973,6 +1975,23 @@ class Seat:
         if self.defer_opening:
             return launched
         return launch_opening.deliver(self, launched, readiness=self._check_opening_readiness)
+
+    def local_endpoint_hold(self) -> str | None:
+        """Read the latest startup hold against the declaration, without probing the pool."""
+        if not self.spec.up:
+            return None
+        from . import endpoint
+        try:
+            data = json.loads((self.trusted / LOCAL_ENDPOINT_HELD).read_text())
+            name, url = data['pool'], data['endpoint']
+            pool = self.ship.pools.get(name) if name in self.spec.pools else None
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return f'{self.name}: startup pool hold unreadable; run qd up {self.name}'
+        if pool is not None and endpoint.is_local(pool) and pool.endpoint == url:
+            return f'{self.name}: pool {pool.name} unavailable; retry qd up {self.name}'
+        return None
 
     def route_resume_hold(self) -> str | None:
         if (self.trusted / ROUTE_RESUME_HELD).exists():
@@ -2486,6 +2505,7 @@ class Seat:
                 return lifted  # a person's down on a seat its files move held: its own window alone
             cancelled = self._cancel_undecided_start() or getattr(self, '_start_cancelled', False)
             proof = self._down()
+            (self.trusted / LOCAL_ENDPOINT_HELD).unlink(missing_ok=True)
             from . import start_attempt
             return (f'{self.name}{start_attempt.CANCELLED}\n{proof}' if cancelled
                     else proof)
@@ -3579,7 +3599,7 @@ def bring_up(ship: Ship, tmux: Tmux) -> list[str]:
     proofs = [shipmod.fence(ship)]
     if not ship.is_repository:
         proofs.append(f"{ship.folder.name} is not its own repository: its declaration travels with the folder above")
-    from . import disposable_lease, fresh_handoff, write_bound
+    from . import disposable_lease, endpoint, fresh_handoff, write_bound
     disposable_lease.admit(ship, "ship startup")
     for seat in seats(ship, tmux, launching=True):
         if seat.is_up:
@@ -3595,7 +3615,13 @@ def bring_up(ship: Ship, tmux: Tmux) -> list[str]:
                     elif held := write_bound.reason(ship.runtime, seat.name):
                         proof = f"{seat.name} left down: {held}"  # only a word for this seat lifts it
                     else:
-                        proof = seat._up_with_pool_choice(True, fresh_after_order=True)
+                        try:
+                            proof = seat._up_with_pool_choice(True, fresh_after_order=True)
+                        except endpoint.LocalUnavailable as error:
+                            pool = error.pool
+                            durable.replace_file(seat.trusted / LOCAL_ENDPOINT_HELD,
+                                                 json.dumps({'pool': pool.name, 'endpoint': pool.endpoint}) + '\n')
+                            proof = f'{seat.name} left down: {error}; retry qd up {seat.name}'
             except shipmod.KeyRefused as refused:
                 proof = str(refused)  # that seat alone stays down; the rest of the ship comes up
             except resume_target.Unproved as error:

@@ -10,8 +10,10 @@ conservative default, and the home says which.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
+import socket
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, replace
@@ -20,7 +22,7 @@ from pathlib import Path
 from . import key_proof, keyfile
 from . import durable
 from .harness.key_routes import ZAI_CHAT, ZAI_MODELS, zai_model, zai_route
-from .ship import Pool, ShipError
+from .ship import Pool, ShipError, loopback_endpoint
 from .pricing import save_price, saved_price
 
 KEY_VARIABLE = "QD_ENDPOINT_KEY"  # the variable a keyed endpoint's program reads; the key itself is never written
@@ -33,6 +35,23 @@ TIMEOUT = 5.0
 ZAI_LISTING_BYTES = 256 * 1024
 ZAI_LISTING_ROWS = 256
 CHOICE_FILE = "model.json"  # written in the seat home when it is built, read at launch
+
+
+class _ModelsUnavailable(ShipError):
+    """The listing could not be reached or the server reported temporary unavailability."""
+
+
+class LocalUnavailable(ShipError):
+    """A local pool could not be reached for launch, with its exact destination."""
+
+    def __init__(self, pool: Pool, reason: str):
+        super().__init__(reason)
+        self.pool = pool
+
+
+def is_local(pool: Pool) -> bool:
+    return bool(pool.endpoint and not pool.paid_by_key
+                and (pool.provider == 'local' or loopback_endpoint(pool.endpoint)))
 
 
 def openai_responses(url: str | None) -> bool:
@@ -88,12 +107,17 @@ def models(url: str, timeout: float = TIMEOUT, *, api_key: str | None = None,
         with error:
             if api_key and key_proof.zai_exhausted(request.full_url, error):
                 raise ShipError(key_proof.ZAI_EXHAUSTED) from None
-            raise ShipError(f"{url} answered {error.code} to /models") from None
+            refusal = _ModelsUnavailable if error.code in (502, 503, 504) else ShipError
+            raise refusal(f"{url} answered {error.code} to /models") from None
     except (OSError, ValueError, http.client.HTTPException, RecursionError) as error:
         # Header validation errors can quote the Authorization value. Never echo
         # exception payloads from an authenticated request into doctor or a post.
-        detail = type(error).__name__ if api_key else (getattr(error, "reason", None) or error)
-        raise ShipError(f"{url} does not answer: {detail}") from None
+        cause = getattr(error, 'reason', None) or error
+        detail = type(error).__name__ if api_key else cause
+        transient = (isinstance(cause, (ConnectionError, TimeoutError, socket.gaierror))
+                     or getattr(cause, 'errno', None) in (errno.EHOSTUNREACH, errno.ENETUNREACH))
+        refusal = _ModelsUnavailable if transient else ShipError
+        raise refusal(f"{url} does not answer: {detail}") from None
     rows = data.get("data") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise ShipError(f"{url}/models answered with something other than a model listing")
@@ -150,7 +174,10 @@ def choose(pool: Pool, wanted: str | None) -> Choice:
     except ShipError as error:
         if zai:
             raise ShipError(f"pool {pool.name}: {error}; could not discover models for launch") from None
-        raise ShipError(f"pool {pool.name}: {error}; start the server, or point the pool at one that answers") from None
+        reason = f"pool {pool.name}: {error}; start the server, or point the pool at one that answers"
+        if isinstance(error, _ModelsUnavailable) and is_local(pool):
+            raise LocalUnavailable(pool, reason) from None
+        raise ShipError(reason) from None
     if not served:
         raise ShipError(f"pool {pool.name}: {pool.endpoint} serves no model")
     if wanted is None:
