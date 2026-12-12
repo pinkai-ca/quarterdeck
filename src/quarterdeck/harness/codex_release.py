@@ -66,6 +66,7 @@ class Reason(StrEnum):
     VERIFIER = 'release verifier or trust root unavailable'
     LAYOUT = 'package archive layout refused'
     DISK = 'insufficient disk headroom'
+    ZSTD = 'compression.zstd is unavailable'
     STORAGE = 'release storage or a required system tool was unavailable'
     EXISTING = 'existing release directory did not verify'
     INTERRUPTED = 'release attempt interrupted'
@@ -237,7 +238,7 @@ def unpack(archive, destination: Path, candidate: Candidate) -> str:
     try:
         from compression import zstd
     except ImportError:
-        raise Held(Reason.STORAGE) from None
+        raise Held(Reason.ZSTD) from None
     files, directories, listed, unpacked = {}, set(), set(), 0
     try:
         with zstd.ZstdFile(archive, 'rb') as raw, tarfile.open(fileobj=_Bounded(raw, UNPACKED_BYTES + 1024 ** 2),

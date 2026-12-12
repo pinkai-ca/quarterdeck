@@ -500,6 +500,10 @@ command prints them on its held line; the status line shows only the reason.
 Changing the verifier, the trust root, the identity or an origin is a
 reviewed change.
 
+Unpacking a verified Codex archive requires Python's `compression.zstd` module.
+If the module is unavailable, the release check reports `compression.zstd is
+unavailable` and keeps the current pin. No other unpacker runs.
+
 The archive unpacks into a new private directory: plain relative names only,
 no links or devices, no setuid, setgid or sticky bits, at most 4096 entries
 and 2 GiB unpacked, read through a bounded zstd stream. Executables become

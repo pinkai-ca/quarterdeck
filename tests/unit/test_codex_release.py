@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 from types import SimpleNamespace
 
@@ -450,7 +451,10 @@ def package_members(version=NEWER, layout=None):
 
 
 def package(members):
-    from compression import zstd
+    try:
+        from compression import zstd
+    except ImportError:
+        pytest.skip(codex.Reason.ZSTD.value)
 
     raw = BytesIO()
     with tarfile.open(fileobj=raw, mode='w', format=tarfile.PAX_FORMAT) as archive:
@@ -459,16 +463,20 @@ def package(members):
     return zstd.compress(raw.getvalue())
 
 
+# Tests that stop before unpacking still exercise real length, digest and signature checks.
+OPAQUE = b'generated archive bytes'
+
+
 class Publisher:
     """The release API, asset host and a redirect-free transport stand-in, with every URL checked against the list."""
 
-    def __init__(self, version=NEWER, members=None, signed=None):
+    def __init__(self, version=NEWER, members=None, signed=None, *, archive=None):
         self.seen, self.version = [], version
-        self.set(version, members, signed)
+        self.set(version, members, signed, archive=archive)
 
-    def set(self, version, members=None, signed=None):
+    def set(self, version, members=None, signed=None, *, archive=None):
         self.version = version
-        self.archive = package(members or package_members(version))
+        self.archive = archive if archive is not None else package(members or package_members(version))
         digest = hashlib.sha256(self.archive).hexdigest()
         self.bundle = encoded(signed(digest) if signed else bundle(digest, version))
         base = f'{signing.REPOSITORY}/releases/download/rust-v{version}/codex-package-{TARGET}.tar.zst'
@@ -739,7 +747,7 @@ def test_an_interrupted_batch_holds_and_is_never_claimed_twice_in_a_day(origin, 
 
 
 def test_a_clock_moved_before_the_window_starts_nothing(origin):
-    publisher = Publisher()
+    publisher = Publisher(archive=OPAQUE)
     poll(origin, publisher, TODAY)
     origin.ship = load(origin.folder)
     codex.poll(origin.ship, clock=clock_at(TOMORROW, TOMORROW - timedelta(hours=1)), fetcher=publisher.fetcher,
@@ -785,8 +793,20 @@ def test_a_batch_refusal_keeps_the_verifier_s_tail_on_its_hold_until_the_next_lo
     assert (state(origin)['result'], state(origin)['detail'], len(calls)) == ('staged', None, 1)
 
 
+def test_unavailable_zstd_holds_the_verified_archive_before_qualification(origin, monkeypatch):
+    publisher = Publisher(archive=OPAQUE)
+    poll(origin, publisher, TODAY)
+    monkeypatch.setitem(sys.modules, 'compression', None)
+    _, calls = poll(origin, publisher, TOMORROW)
+    saved = state(origin)
+    assert (saved['result'], saved['error'], saved['candidate'], calls) == (
+        'held', 'compression.zstd is unavailable', None, [])
+    assert codex.status(origin.ship)[0] == ['codex release look held (compression.zstd is unavailable)']
+    assert releases(origin) == [f'codex-{STABLE}-{TARGET}-{origin.stable["sha256"]}']
+
+
 def test_a_staging_folder_the_verifier_cannot_be_given_holds_as_storage(origin, monkeypatch):
-    publisher = Publisher()
+    publisher = Publisher(archive=OPAQUE)
     poll(origin, publisher, TODAY)
     monkeypatch.setattr(signing.Scratch, 'named', lambda self: (_ for _ in ()).throw(signing.Unowned('moved')))
     _, calls = poll(origin, publisher, TOMORROW)
@@ -810,7 +830,7 @@ def test_a_saved_detail_must_be_short_printable_text(origin):
     ('archive digest', 'archive length or SHA-256 did not match'),
 ])
 def test_a_refused_signature_or_digest_holds_with_nothing_unpacked(origin, monkeypatch, defect, reason):
-    publisher = Publisher()
+    publisher = Publisher(archive=OPAQUE)
     unpacked = []
     monkeypatch.setattr(codex, 'unpack', lambda *a: unpacked.append(a))
     if defect == 'signature':
@@ -822,7 +842,7 @@ def test_a_refused_signature_or_digest_holds_with_nothing_unpacked(origin, monke
         old = load(origin.folder).release_verifier.cosign_sha256
         (origin.folder / 'ship.toml').write_text(text.replace(old, failing.cosign_sha256))
     elif defect == 'identity':
-        publisher = Publisher(signed=lambda digest: bundle(digest, cert=certificate(ref='refs/heads/main')))
+        publisher = Publisher(archive=OPAQUE, signed=lambda digest: bundle(digest, cert=certificate(ref='refs/heads/main')))
     elif defect == 'verifier':
         (origin.folder / 'runtime/programs/sigstore-trusted-root.json').chmod(0o600)
     else:
@@ -881,7 +901,7 @@ def test_unpacking_stops_at_its_byte_bound(origin, monkeypatch):
 
 @pytest.mark.parametrize('latest,result', [(STABLE, 'at-active'), ('0.160.0', 'publisher-rollback')])
 def test_an_equal_or_older_release_is_reported_never_installed(origin, latest, result):
-    publisher = Publisher(version=latest)
+    publisher = Publisher(archive=OPAQUE, version=latest)
     poll(origin, publisher, TODAY)
     _, calls = poll(origin, publisher, TOMORROW)
     assert publisher.seen == [codex.LATEST] and calls == [] and state(origin)['result'] == result
@@ -892,7 +912,7 @@ def test_an_equal_or_older_release_is_reported_never_installed(origin, latest, r
 @pytest.mark.parametrize('defect', ['prerelease', 'another repository', 'another asset host', 'another tag form',
                                     'no bundle', 'oversized archive'])
 def test_release_metadata_outside_the_contract_holds(origin, defect):
-    publisher = Publisher()
+    publisher = Publisher(archive=OPAQUE)
     data = json.loads(publisher.urls[codex.LATEST])
     if defect == 'prerelease':
         data['prerelease'] = True
@@ -917,7 +937,7 @@ def test_an_undeclared_pin_or_tended_ship_starts_nothing(origin):
     text = (origin.folder / 'ship.toml').read_text()
     start = text.index('[programs.codex]')
     (origin.folder / 'ship.toml').write_text(text[:start] + text[text.index('[release_verifier]'):])
-    publisher = Publisher()
+    publisher = Publisher(archive=OPAQUE)
     poll(origin, publisher, TODAY)
     poll(origin, publisher, TOMORROW)
     assert state(origin)['error'] == 'active pin version is unknown' and publisher.seen == []
@@ -1268,7 +1288,7 @@ def test_the_service_pass_only_starts_the_batch_in_the_background(origin):
 def test_an_undeclared_verifier_holds_before_any_request(origin):
     text = (origin.folder / 'ship.toml').read_text()
     (origin.folder / 'ship.toml').write_text(text[:text.index('[release_verifier]')])
-    publisher = Publisher()
+    publisher = Publisher(archive=OPAQUE)
     poll(origin, publisher, TODAY)
     poll(origin, publisher, TOMORROW)
     assert state(origin)['error'] == 'release verifier or trust root unavailable' and publisher.seen == []
@@ -1283,7 +1303,10 @@ BY_TAG = f'{codex.API}/tags/{TAG}'
 @pytest.fixture
 def authorized(origin, monkeypatch):
     """A generated publisher for the exact tag, an authorization naming its archive, and a deferred daily state."""
-    publisher = Publisher()
+    return authorize(origin, monkeypatch, Publisher())
+
+
+def authorize(origin, monkeypatch, publisher):
     publisher.urls[BY_TAG] = publisher.urls.pop(codex.LATEST)  # the tag is the only listing the entry may read
     digest = hashlib.sha256(publisher.archive).hexdigest()
     monkeypatch.setattr(codex, 'AUTHORIZED', ((TAG, TARGET, digest),))
@@ -1336,7 +1359,8 @@ def test_the_authorized_release_is_read_by_its_tag_and_spent_once_before_its_att
     assert (origin.folder / 'runtime/program-releases/codex/state.json').read_bytes() == authorized.daily
 
 
-def test_the_one_use_entry_reaches_the_same_verifier_and_a_refusal_leaves_it_unspent(origin, authorized):
+def test_the_one_use_entry_reaches_the_same_verifier_and_a_refusal_leaves_it_unspent(origin, monkeypatch):
+    authorized = authorize(origin, monkeypatch, Publisher(archive=OPAQUE))
     failing_verifier(origin, b'Error: open archive: refused\n')
     origin.ship = load(origin.folder)
     with pytest.raises(codex.Held) as held:
@@ -1387,13 +1411,15 @@ def test_no_attempt_due_or_a_failure_before_it_leaves_the_authorization_unspent(
     (TAG, '0' * 64, 'no reviewed authorization'),
     (TAG.upper(), None, 'no reviewed authorization'),
 ])
-def test_only_the_reviewed_tag_and_archive_are_taken(origin, authorized, tag, digest, reason):
+def test_only_the_reviewed_tag_and_archive_are_taken(origin, monkeypatch, tag, digest, reason):
+    authorized = authorize(origin, monkeypatch, Publisher(archive=OPAQUE))
     with pytest.raises(codex.Refused, match=reason):
         use(origin, authorized, lambda *a: pytest.fail('not authorized'), digest=digest, tag=tag)
     assert authorized.publisher.seen == [] and record(origin) is None
 
 
-def test_the_authorization_holds_before_any_request_without_its_preconditions(origin, authorized, monkeypatch):
+def test_the_authorization_holds_before_any_request_without_its_preconditions(origin, monkeypatch):
+    authorized = authorize(origin, monkeypatch, Publisher(archive=OPAQUE))
     monkeypatch.setattr(codex.platform, 'machine', lambda: 'aarch64')
     with pytest.raises(codex.Refused, match='no reviewed authorization'):
         use(origin, authorized, lambda *a: pytest.fail('another target'))
