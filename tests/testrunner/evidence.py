@@ -110,16 +110,19 @@ def timing(main: list[dict], events: dict | None = None) -> dict:
     Times are the reports the controller received, in seconds from the controller's own start. Evidence that lacks
     a field still analyses: a missing duration counts nothing, a missing time leaves the last report unknown.
 
-    Those same controller reports also sum setup, call and teardown, for the suite and for each file. A duration
-    that is missing, negative or not finite is left out of that sum. The sum is then not complete, and when every
-    duration was left out the seconds are absent rather than zero. Worker logs are not added: a report is counted
-    once, from the controller.
+    Those same controller reports also sum setup, call and teardown, for the suite and for each file. The phase
+    is used only when it is one of those strings. A list, a dict, or any other phase stays out of the totals.
+    A duration that is missing, negative or not finite is left out of that sum. The sum is then not complete,
+    and when every duration was left out the seconds are absent rather than zero. Worker logs are not added:
+    a report is counted once, from the controller. Busy time, the test count and the per-file total are unchanged.
 
-    Collection intervals use events the run already records. A serial run, one with no worker log and no
-    node_collected event, is the controller's start to its own collected event. With workers, each worker's
-    session start to its collected event is kept apart from the controller's start to each node_collected event.
-    The span is recorded only when both times are finite and the end is not before the start. A missing endpoint,
-    a repeated end, or a negative or nonfinite span is not stored as zero and is not a complete interval. A
+    Collection intervals use events the run already records. A serial run, one with no worker log, no
+    node_collected event and no named node_down, is the controller's start to its own collected event. With
+    workers, each worker's session start to its collected event is kept apart from the controller's start to
+    each node_collected event. A worker named only by node_down is included, with both intervals absent: that
+    event is never an endpoint. The span is recorded only when both times are finite and the end is not before
+    the start, and only when the start and the end each occur once. A missing endpoint, a repeated start, a
+    repeated end, or a negative or nonfinite span is not stored as zero and is not a complete interval. A
     collected event that does not mark itself complete stays a partial interval: the span may be present, and
     complete stays false. No node id, section or output is kept."""
     def number(value):
@@ -151,12 +154,6 @@ def timing(main: list[dict], events: dict | None = None) -> dict:
             return {'seconds': None, 'complete': False}
         return {'seconds': round(ended - began, 3), 'complete': ended_completely is True}
 
-    def first(items, kind):
-        for event in items:
-            if isinstance(event, dict) and event.get('kind') == kind:
-                return event
-        return None
-
     def only(items, kind):
         found = [event for event in items if isinstance(event, dict) and event.get('kind') == kind]
         return found[0] if len(found) == 1 else None
@@ -181,7 +178,7 @@ def timing(main: list[dict], events: dict | None = None) -> dict:
             name = event['nodeid'].split('::', 1)[0]
             groups[name] = groups.get(name, 0.0) + seconds
         when = event.get('when')
-        if when in suite_raw:
+        if isinstance(when, str) and when in suite_raw:
             suite_raw[when].append(event.get('duration'))
             if isinstance(event.get('nodeid'), str):
                 name = event['nodeid'].split('::', 1)[0]
@@ -196,25 +193,31 @@ def timing(main: list[dict], events: dict | None = None) -> dict:
                 continue
             roles[role] = items
     by_node = {}
+    down_nodes = set()
     saw_node_event = False
     for event in main:
-        if not isinstance(event, dict) or event.get('kind') != 'node_collected':
+        if not isinstance(event, dict):
             continue
-        saw_node_event = True
+        kind = event.get('kind')
         node = event.get('node')
-        if isinstance(node, str) and node:
-            by_node.setdefault(node, []).append(event)
-    if roles or saw_node_event:
-        controller_start = first(main, 'start')
+        named = node if isinstance(node, str) and node else None
+        if kind == 'node_collected':
+            saw_node_event = True
+            if named is not None:
+                by_node.setdefault(named, []).append(event)
+        elif kind == 'node_down' and named is not None:
+            down_nodes.add(named)  # a name only: node_down is never an endpoint
+    if roles or saw_node_event or down_nodes:
+        controller_start = only(main, 'start')
         worker_intervals, controller_intervals = {}, {}
-        for node in sorted(set(roles) | set(by_node)):
+        for node in sorted(set(roles) | set(by_node) | down_nodes):
             items = roles.get(node)
             if items is None:
                 worker_intervals[node] = {'seconds': None, 'complete': False}
             else:
                 collected = only(items, 'collected')
                 marked = isinstance(collected, dict) and collected.get('complete') is True
-                worker_intervals[node] = span(first(items, 'start'), collected, marked)
+                worker_intervals[node] = span(only(items, 'start'), collected, marked)
             ends = by_node.get(node, [])
             end = ends[0] if len(ends) == 1 else None
             controller_intervals[node] = span(controller_start, end, end is not None)
@@ -223,7 +226,7 @@ def timing(main: list[dict], events: dict | None = None) -> dict:
     else:
         collected = only(main, 'collected')
         marked = isinstance(collected, dict) and collected.get('complete') is True
-        collection = {'mode': 'serial', 'serial': span(first(main, 'start'), collected, marked),
+        collection = {'mode': 'serial', 'serial': span(only(main, 'start'), collected, marked),
                       'workers': {}, 'controller': {}}
     return {'workers': dict(sorted(workers.items())),
             'groups': {name: round(seconds, 3) for name, seconds in sorted(groups.items())},

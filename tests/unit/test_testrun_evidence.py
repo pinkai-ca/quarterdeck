@@ -449,3 +449,112 @@ def test_analyse_reads_collection_from_the_recorded_files_and_still_judges_the_r
                                               'workers': {}, 'controller': {}}
     assert serial['timing']['phases']['suite']['call'] == {'seconds': None, 'complete': False}
     assert serial['timing']['groups'] == {'t': 0.0}
+
+
+def _started(at):
+    return {'kind': 'start', 'plugin': 2, 'at': at, 'pytest': '9', 'xdist': '3', 'python': '3'}
+
+
+def _report(nodeid, when, duration, at, node='main'):
+    return {'kind': 'report', 'nodeid': nodeid, 'when': when, 'outcome': 'passed', 'wasxfail': False,
+            'longrepr': '', 'sections': [], 'duration': duration, 'at': at, 'node': node}
+
+
+def test_a_worker_known_only_by_node_down_is_timed_with_both_intervals_absent(tmp_path):
+    absent = {'seconds': None, 'complete': False}
+    write(tmp_path / 'beside', 'main', _started(10.0),
+          {'kind': 'node_collected', 'node': 'gw0', 'at': 20.0, 'nodeids': ['t::a']},
+          {'kind': 'node_down', 'node': 'gw1', 'at': 40.0, 'error': 'worker gone before its log'},
+          {'kind': 'node_down', 'node': 'gw0', 'at': 50.0, 'error': 'late notice'},
+          _report('t::a', 'setup', 0.2, 21.0, 'gw0'),
+          _report('t::a', 'call', 1.0, 22.0, 'gw0'),
+          _report('t::a', 'teardown', 0.1, 23.0, 'gw0'),
+          {'kind': 'finish', 'exitstatus': 1})
+    write(tmp_path / 'beside', 'gw0', _started(11.0),
+          {'kind': 'collected', 'nodeids': ['t::a'], 'complete': True, 'at': 18.0},
+          _report('t::a', 'call', 1000.0, 19.0, 'gw0'))
+    found = evidence.analyse(tmp_path / 'beside', 1)
+    assert not found['complete'] and found['collection'] == 'partial' and found['xdist']
+    assert found['workers_lost'] == [{'node': 'gw1', 'error': 'worker gone before its log'},
+                                     {'node': 'gw0', 'error': 'late notice'}]
+    timing = found['timing']
+    assert timing['collection']['mode'] == 'workers' and timing['collection']['serial'] is None
+    assert timing['collection']['workers']['gw0'] == {'seconds': 7.0, 'complete': True}
+    assert timing['collection']['controller']['gw0'] == {'seconds': 10.0, 'complete': True}
+    assert timing['collection']['workers']['gw1'] == absent
+    assert timing['collection']['controller']['gw1'] == absent
+    assert timing['phases']['suite']['call'] == {'seconds': 1.0, 'complete': True}
+    assert timing['groups'] == {'t': 1.3}
+    write(tmp_path / 'alone', 'main', _started(10.0),
+          {'kind': 'node_down', 'node': 'gw0', 'at': 25.0, 'error': 'died before collection'},
+          {'kind': 'finish', 'exitstatus': 5})
+    alone = evidence.analyse(tmp_path / 'alone', 5)
+    assert not alone['complete'] and alone['collection'] == 'none' and not alone['xdist']
+    assert alone['workers_lost'] == [{'node': 'gw0', 'error': 'died before collection'}]
+    assert alone['timing']['collection'] == {'mode': 'workers', 'serial': None,
+                                             'workers': {'gw0': absent}, 'controller': {'gw0': absent}}
+
+
+def test_a_repeated_start_is_not_a_collection_interval(tmp_path):
+    write(tmp_path / 'worker', 'main', _started(100.0),
+          {'kind': 'node_collected', 'node': 'gw0', 'at': 110.0, 'nodeids': ['t::a']},
+          _report('t::a', 'call', 1.0, 120.0, 'gw0'),
+          _report('t::a', 'teardown', 0.2, 121.0, 'gw0'),
+          {'kind': 'finish', 'exitstatus': 0})
+    write(tmp_path / 'worker', 'gw0', _started(101.0), _started(103.0),
+          {'kind': 'collected', 'nodeids': ['t::a'], 'complete': True, 'at': 108.0})
+    worker = evidence.analyse(tmp_path / 'worker', 0)
+    assert worker['complete'], worker['causes']
+    assert worker['timing']['collection']['workers']['gw0'] == {'seconds': None, 'complete': False}
+    assert worker['timing']['collection']['controller']['gw0'] == {'seconds': 10.0, 'complete': True}
+    assert worker['timing']['workers']['gw0']['last'] == 21.0
+
+    write(tmp_path / 'controller', 'main', _started(100.0), _started(104.0),
+          {'kind': 'node_collected', 'node': 'gw0', 'at': 110.0, 'nodeids': ['t::a']},
+          _report('t::a', 'call', 2.0, 130.0, 'gw0'),
+          _report('t::a', 'teardown', 0.25, 131.0, 'gw0'),
+          {'kind': 'finish', 'exitstatus': 0})
+    write(tmp_path / 'controller', 'gw0', _started(102.0),
+          {'kind': 'collected', 'nodeids': ['t::a'], 'complete': True, 'at': 109.0})
+    controller = evidence.analyse(tmp_path / 'controller', 0)
+    assert controller['complete'], controller['causes']
+    assert controller['timing']['collection']['workers']['gw0'] == {'seconds': 7.0, 'complete': True}
+    assert controller['timing']['collection']['controller']['gw0'] == {'seconds': None, 'complete': False}
+    assert controller['timing']['workers']['gw0']['last'] == 31.0
+
+    write(tmp_path / 'serial', 'main', _started(10.0), _started(12.0),
+          {'kind': 'collected', 'nodeids': ['t::a'], 'complete': True, 'at': 40.0},
+          _report('t::a', 'call', 1.0, 48.0),
+          _report('t::a', 'teardown', 0.5, 50.0),
+          {'kind': 'finish', 'exitstatus': 0})
+    serial = evidence.analyse(tmp_path / 'serial', 0)
+    assert serial['complete'], serial['causes']
+    assert serial['timing']['collection'] == {'mode': 'serial', 'serial': {'seconds': None, 'complete': False},
+                                              'workers': {}, 'controller': {}}
+    assert serial['timing']['workers']['main']['last'] == 40.0
+    assert serial['timing']['workers']['main']['busy'] == 1.5
+
+
+def test_a_phase_that_is_not_a_string_stays_out_of_the_phase_totals(tmp_path):
+    write(tmp_path / 'e', 'main', _started(1.0),
+          {'kind': 'collected', 'nodeids': ['tests/kept.py::t'], 'complete': True, 'at': 2.0},
+          _report('tests/odd.py::t', ['call'], 1.25, 3.0),
+          _report('tests/odd.py::t', {'phase': 'call'}, 2.5, 4.0),
+          _report('tests/odd.py::t', 'not-a-phase', 0.4, 5.0),
+          _report('tests/kept.py::t', 'setup', 0.2, 6.0),
+          _report('tests/kept.py::t', 'call', 0.5, 7.0),
+          _report('tests/kept.py::t', 'teardown', 0.1, 8.0),
+          {'kind': 'finish', 'exitstatus': 0})
+    found = evidence.analyse(tmp_path / 'e', 0)
+    assert found['complete'], found['causes']
+    assert found['counts'] == {'passed': 1, 'failed': 0, 'error': 0, 'skipped': 0, 'xfailed': 0, 'xpassed': 0}
+    timing = found['timing']
+    assert timing['collection']['serial'] == {'seconds': 1.0, 'complete': True}
+    assert timing['workers']['main'] == {'busy': 4.95, 'tests': 1, 'last': 7.0}
+    assert timing['groups'] == {'tests/kept.py': 0.8, 'tests/odd.py': 4.15}
+    kept = {'setup': {'seconds': 0.2, 'complete': True},
+            'call': {'seconds': 0.5, 'complete': True},
+            'teardown': {'seconds': 0.1, 'complete': True}}
+    assert timing['phases']['suite'] == kept
+    assert timing['phases']['files'] == {'tests/kept.py': kept}
+    assert 'not-a-phase' not in json.dumps(timing)
