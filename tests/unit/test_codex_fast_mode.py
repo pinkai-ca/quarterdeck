@@ -91,9 +91,8 @@ UNFRAMED = '\n'.join(['• Generated reply.', '', '› Ask Codex to do anything'
 
 @pytest.mark.parametrize('text', [
     UNFRAMED,
-    UNFRAMED.replace('  ? for shortcuts', FOOTER),
     screen(80, START).replace('─' * 80 + '\n› ', '› ', 1),  # only the lower rule: no matched frame
-], ids=['0.166.0 layout', 'framed footer without rules', 'one rule'])
+], ids=['0.166.0 layout', 'one rule'])  # the agents footer with no rules is the measured unframed form, read below
 def test_an_unframed_fast_status_reads_exactly_as_without_the_tier(text):
     read = NATIVE.screen(text)
     assert not isinstance(read, FramedScreen) and read.box is None
@@ -139,3 +138,36 @@ def test_a_status_row_without_its_inset_is_not_read():
     assert not codex.FAST_STATUS_LINE.match(TITLED_FAST) and not codex.STATUS_LINE.match(TITLED_FAST)
     read = NATIVE.screen_at_width(screen(319, (TITLED_FAST,)), 319)
     assert not isinstance(read, FramedScreen) and read.box is None
+
+
+# The unframed 0.177.1 composer with fast mode, as measured at rest (structure only): no rule of a frame, the box's
+# one row, one blank row, the fast status row and the agents footer last. The working form adds the program's activity
+# row above, generated from the measured rest form.
+def unframed(box='Ask Codex to do anything', *, above='• Generated reply.', footer=FOOTER, status=None):
+    status = status or '  GPT-6.3-Astra max fast · ~/work/project · Sort the green paper piles'
+    return '\n'.join([above, '  generated detail', '', '', '› ' + box, '', status, footer]) + '\n'
+
+
+@pytest.mark.parametrize(('above', 'working'), [('• Generated reply.', False), (WORKING, True)], ids=['rest', 'working'])
+def test_the_measured_unframed_fast_composer_reads_its_empty_box(above, working):
+    read = NATIVE.screen(unframed(above=above))
+    assert not isinstance(read, FramedScreen) and read.box == '' and read.working is working and not read.unknown
+    assert read.shows == {'model': 'GPT-6.3-Astra', 'effort': 'max'}
+
+
+@pytest.mark.parametrize('text', [
+    unframed(footer='  ? for shortcuts'),
+    unframed().replace('› Ask', '─' * 80 + '\n› Ask'),
+    unframed().replace('\n\n  GPT', '\n\n\n  GPT'),
+    unframed(box='line one\n  line two'),
+    unframed(status='  GPT-6.3-Astra max flex · ~/work/project'),
+    unframed().replace(FOOTER, FOOTER + '\n  generated extra row'),
+], ids=['older footer', 'one rule of a frame', 'two blank rows', 'two box rows', 'another tier', 'a row after the footer'])
+def test_any_other_unframed_fast_arrangement_reads_as_without_the_tier(text):
+    read = NATIVE.screen(text)
+    assert read.box is None and read == NATIVE._screen(text, fast=False)[0]
+
+
+def test_the_unframed_ordinary_composer_is_unchanged():
+    text = unframed(status='  GPT-6.3-Astra max · ~/work/project')
+    assert NATIVE.screen(text) == NATIVE._screen(text, fast=False)[0] and NATIVE.screen(text).box == ''

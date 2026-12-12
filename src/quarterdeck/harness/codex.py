@@ -731,6 +731,24 @@ class FramedScreen(Screen):
     shown_model: str = ""
 
 
+UNFRAMED_FOOTER = "  ← for agents · ? for shortcuts"
+
+
+def _unframed_fast(text: str) -> bool:
+    """0.177.1's fast-mode composer as measured on seats that draw no frame (structure only, five seats at rest):
+    the box's one row, one blank row, the fast status row, and the agents footer as the last row, with no rule
+    of a frame anywhere in the composer's rows. Any other arrangement, a frame's rule, a second box row, the older
+    footer, is no measured fast form and is read as without the tier."""
+    lines = [line.rstrip() for line in text.rstrip().split("\n")]
+    if len(lines) < 4 or lines[-1] != UNFRAMED_FOOTER or not FAST_STATUS_LINE.match(lines[-2]) or lines[-3] != "":
+        return False
+    effort = FAST_STATUS_LINE.match(lines[-2]).group(2)
+    box_start = ULTRA_BOX_START if effort == "ultra" else BOX_START
+    if not box_start.match(lines[-4]):
+        return False
+    return not any(COMPOSER_RULE.match(line) for line in lines[-6:])
+
+
 def _framed_end(lines: list[str], start_at: int, status_at: int) -> tuple[int | None, bool]:
     """Where the composer's rows end, and whether a lone column-0 rule makes the reading uncertain.
 
@@ -1097,10 +1115,11 @@ class CodexHarness(Harness):
     def screen(self, text: str) -> Screen:
         """The box is the last ``› `` block above the status line, blank lines inside it and all (``» `` at ultra).
 
-        A status row with the measured fast tier is read only through a matched 0.177.1 frame; where it gives no
-        such frame, the screen is read exactly as it would be without that row's tier being known."""
+        A status row with the measured fast tier is read only through a matched 0.177.1 frame, or in the measured
+        unframed form (_unframed_fast); anywhere else the screen is read exactly as it would be without that row's tier
+        being known."""
         read, tiered = self._screen(text, fast=True)
-        if tiered and not isinstance(read, FramedScreen):
+        if tiered and not isinstance(read, FramedScreen) and not _unframed_fast(text):
             return self._screen(text, fast=False)[0]
         return read
 
