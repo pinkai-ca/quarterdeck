@@ -60,21 +60,22 @@ def world(tmp_path):
     return world
 
 
-def review(world, *, sender='pike', at=NOW - timedelta(hours=1), mend=MEND, started=None, result=None, digest=None,
-           extra=''):
-    digest = digest or world.candidate.sha256
-    line = qualification.RETRY_REVIEW.format(
-        digest=digest, started=started or sha256(world.first['started.json']).hexdigest(),
+def approval(world, *, mend=MEND, started=None, result=None, digest=None):
+    return qualification.RETRY_REVIEW.format(
+        digest=digest or world.candidate.sha256, started=started or sha256(world.first['started.json']).hexdigest(),
         result=result or sha256(world.first['result.json']).hexdigest(), mend=mend, contract=forms.CONTRACT)
+
+
+def review(world, *, sender='pike', at=NOW - timedelta(hours=1), body=None, **line):
     store = post.Store(world.origin.runtime)
-    message = store.prepare('answer', sender, 'worker', f'Reviewed and approved.\n{line}\n{extra}')
+    message = store.prepare('answer', sender, 'worker', approval(world, **line) + '\n' if body is None else body)
     message = post.Message(**{**message.__dict__, 'at': at})
     store.write(message)
     return message.id
 
 
 def retry(world, message, transport=None, **options):
-    options.setdefault('now', NOW)
+    options.setdefault('now', lambda: NOW)
     options.setdefault('running', lambda: RUNNING)
     options.setdefault('contains', lambda mend, commit: (mend, commit) == (MEND, RUNNING))
     return qualification.retry(world.origin, world.candidate.sha256, message,
@@ -180,15 +181,86 @@ def test_a_stale_or_wrong_review_takes_nothing(world, change, words):
     assert transport.opened == 0 and not (world.folder / forms.RETRY_FOLDER).exists()
 
 
-def test_a_review_naming_two_retries_or_none_takes_nothing(world):
-    second = qualification.RETRY_REVIEW.format(digest=world.candidate.sha256,
-                                               started=sha256(world.first['started.json']).hexdigest(),
-                                               result=sha256(world.first['result.json']).hexdigest(), mend='4' * 40,
-                                               contract=forms.CONTRACT)
-    with pytest.raises(qualification.RetryRefused, match='exactly this retry'):
-        retry(world, review(world, extra=second))
+@pytest.mark.parametrize('body', [
+    lambda line: f'Reviewed and approved.\n{line}\n',  # embedded in other text
+    lambda line: f'{line}\n{line.replace(MEND, "4" * 40)}\n',  # two approvals
+    lambda line: f'{line}\n\n',  # more than the one final newline
+    lambda line: f' {line}',
+    lambda line: line.replace('attempt 2', 'attempt 3'),
+])
+def test_only_a_body_that_is_exactly_one_approval_line_approves(world, body):
+    with pytest.raises(qualification.RetryRefused, match='exactly one approval'):
+        retry(world, review(world, body=body(approval(world))))
+    assert not (world.folder / forms.RETRY_FOLDER).exists()
+
+
+def test_the_approval_line_alone_or_with_one_final_newline_approves(world):
+    assert retry(world, review(world, body=approval(world))).state == EVIDENCE_STATE
+
+
+def test_an_unknown_short_or_foreign_review_takes_nothing(world):
     with pytest.raises(qualification.RetryRefused, match='cannot be read'):
         retry(world, 'ans-20310302-1100-pike-000000')
+    message = review(world)
+    with pytest.raises(qualification.RetryRefused, match='full message id'):
+        retry(world, post.short_of(message))
+    with pytest.raises(qualification.RetryRefused, match="this ship's captain"):
+        retry(world, review(world, sender='other-ship:pike'))
+
+
+def test_a_review_dated_even_a_minute_ahead_approves_nothing(world):
+    with pytest.raises(qualification.RetryRefused, match='last 24 hours'):
+        retry(world, review(world, at=NOW + timedelta(minutes=1)))
+
+
+def test_a_review_that_expires_before_the_claim_claims_nothing(world):
+    times = iter([NOW, NOW + timedelta(hours=qualification.REVIEW_HOURS)])
+    transport = RetryTransport(world)
+    with pytest.raises(qualification.RetryRefused, match='last 24 hours'):
+        retry(world, review(world), transport, now=lambda: next(times))
+    assert transport.opened == 0 and not (world.folder / forms.RETRY_FOLDER / 'started.json').exists()
+
+
+@pytest.mark.parametrize('name, change', [
+    ('00.json', lambda data: dict(data, baseline_inputs=False)),
+    ('00.json', lambda data: dict(data, children=0.0)),
+    ('result.json', lambda data: dict(data, contract=4.0)),
+    ('result.json', lambda data: dict(data, details='launch failed')),
+    ('result.json', lambda data: ['not', 'an', 'object']),
+    ('started.json', lambda data: dict(data, candidate=None)),
+])
+def test_a_first_attempt_is_compared_exactly_and_refuses_cleanly_when_malformed(world, name, change):
+    path = world.folder / name
+    path.chmod(0o600)
+    path.write_text(json.dumps(change(json.loads(path.read_bytes()))))
+    path.chmod(0o400)
+    world.first = {key: (world.folder / key).read_bytes() for key in world.first}  # a review of the changed files
+    with pytest.raises(qualification.RetryRefused, match='first attempt'):
+        retry(world, review(world))
+    assert not (world.folder / forms.RETRY_FOLDER).exists()
+
+
+def test_an_overlap_on_a_consumed_retry_never_says_it_is_unspent(world):
+    folder = world.folder / forms.RETRY_FOLDER
+    lock = os.open(world.folder.parent / 'attempt.lock', os.O_RDWR)
+    message = review(world)
+    real = qualification._first_attempt
+
+    def first_then_claimed(runtime, digest):
+        found = real(runtime, digest)
+        folder.mkdir(mode=0o700, exist_ok=True)  # another entry consumes the retry and holds the lock
+        (folder / 'started.json').write_text('{}')
+        return found
+
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        qualification._first_attempt = first_then_claimed
+        with pytest.raises(qualification.RetryRefused) as refused:
+            retry(world, message)
+        assert refused.value.spent and 'consumed by another entry' in str(refused.value)
+    finally:
+        qualification._first_attempt = real
+        os.close(lock)
 
 
 def test_running_code_without_the_mend_takes_nothing(world):
@@ -217,7 +289,7 @@ def test_only_a_held_zero_input_baseline_launch_is_retried(world, tmp_path):
     assert first.state == EVIDENCE_STATE
     with pytest.raises(qualification.RetryRefused, match='zero-input baseline launch'):
         qualification.retry(other.origin, other.candidate.sha256, 'ans-x', transport=RetryTransport(other).open,
-                            now=NOW, running=lambda: RUNNING, contains=lambda *a: True)
+                            now=lambda: NOW, running=lambda: RUNNING, contains=lambda *a: True)
 
 
 def test_another_pending_release_or_baseline_takes_nothing(world, monkeypatch):

@@ -851,14 +851,19 @@ def cmd_release_qualify_claude_retry(args: argparse.Namespace) -> str:
         result = qualification.retry(ship, args.digest, args.review)
     except qualification.RetryRefused as refusal:
         args.exit_code = 2
+        if refusal.spent:
+            return f'refused: {refusal}; the retry is already claimed, and both attempts are kept'
         return f'refused: {refusal}; nothing was claimed or launched'
-    if result.state in ('deferred',):
+    if result.state == 'deferred':
         args.exit_code = 3
-        return f'not started: {result.details[0]}; the retry is not spent'
+        return f'not started: {result.details[0]}; nothing was claimed'
+    if result.state == qualification.EVIDENCE_ONLY:
+        return f'the reviewed retry ended {result.state}: {result.details[0]}; both attempts are kept'
+    args.exit_code = 1  # only a terminal result of the retry's own evidence succeeds
     if result.state == 'held':
-        args.exit_code = 1
         return f'the reviewed retry held at {result.stage} ({result.details[0]}); it is spent, and both attempts are kept'
-    return f'the reviewed retry ended {result.state}: {result.details[0]}; both attempts are kept'
+    return (f'the reviewed retry is claimed and its result is not known ({result.details[0]}); it is spent, and '
+            'running this command again settles it')
 
 
 def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:

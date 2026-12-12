@@ -136,9 +136,14 @@ and the declared pin stays in use.
 
 A Claude Code release check has one attempt per staged digest, and at most one
 reviewed retry. From an operator shell, `qd release-qualify-claude-retry DIGEST
---review MESSAGE` takes it, and the service never does. MESSAGE is the
-captain's own message in the post store, from the last 24 hours. Its body has
-exactly one line of this form:
+--review MESSAGE` takes it, and the service never does. It runs only from the
+ship's own installed copy, recorded as good with no copy operation pending, and
+only when the command's own process is that copy. The mend is looked up in the
+ship's own framework checkout. MESSAGE is the full id of the captain's own
+message in the post store, from a captain seat of this ship. It must be from the
+last 24 hours and never dated ahead, both when the command starts and again at
+its claim. Its whole body is exactly one line, with at most one final newline,
+of this form:
 
     claude release retry approved: digest DIGEST attempt 2 started STARTED result RESULT mend COMMIT contract N
 
@@ -152,6 +157,10 @@ digest's `retry-2/` folder. The first attempt's folder is never written. The
 claim is consumed under the attempt lock, held to its terminal result, before
 any launch. A cut or overlapping retry therefore never gives a third attempt:
 a cut one settles as `qualification interrupted`. Status names both attempts.
+The command exits 0 only for the retry's own evidence. It exits 1 for a held
+retry, or a claimed one whose result is not known; 2 for a refusal, which says
+whether the retry was already claimed; and 3 when it did not start, with nothing
+claimed.
 
 For the next reviewed attempt on this exact artifact, use
 `qd release-qualify-authorized codex TAG ARCHIVE_SHA256 --retry-proof REVIEW`

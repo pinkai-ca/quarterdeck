@@ -912,7 +912,15 @@ RETRY_SPENT = 'the reviewed retry was spent; another attempt needs a new review 
 
 
 class RetryRefused(ValueError):
-    """The retry cannot be taken: nothing was claimed or launched. Its text names no path, key or native value."""
+    """The retry cannot be taken here. ``spent`` says whether its one claim was already made, by this entry or an
+    earlier one; otherwise nothing was claimed or launched. Its text names no path, key or native value."""
+
+    def __init__(self, reason: str, *, spent: bool = False):
+        super().__init__(reason)
+        self.spent = spent
+
+
+RETRY_RUNNING = 'the reviewed retry was consumed by another entry, which still holds the attempt'
 
 
 def _attempt_files(folder):
@@ -931,73 +939,106 @@ def _attempt_files(folder):
 
 
 def _first_attempt(runtime, digest):
-    """The first attempt's two digests and its claim, only when it held at a zero-input baseline launch."""
+    """The first attempt's two digests and its claim, only when it held at a zero-input baseline launch. Every field
+    is compared by its exact canonical bytes, so neither false for 0 nor 4.0 for 4 passes."""
     folder = forms.location(runtime, digest)
     try:
         raws, tickets = _attempt_files(folder)
         started, result = (json.loads(raws[name]) for name in ('started.json', 'result.json'))
         ticket = _saved_metadata(folder / '00.json') if tickets == ['00.json'] else None
-    except (OSError, ValueError, TypeError, RecursionError, releases.Held):
+        zero = dict(contract=forms.CONTRACT, stage=Step.BASELINE_START.value, baseline_inputs=0, candidate_inputs=0,
+                    children=0)
+        details = result['details']
+        exact = (isinstance(started, dict) and isinstance(result, dict) and isinstance(ticket, dict)
+                 and forms.canonical(ticket) == forms.canonical(zero)
+                 and forms.canonical([started['contract'], result['contract'], result['state'], result['stage'],
+                                      result['admission']])
+                 == forms.canonical([forms.CONTRACT, forms.CONTRACT, 'held', Step.BASELINE_START.value, None])
+                 and isinstance(details, list) and details[:1] == [LAUNCH_FAILED]
+                 and all(type(line) is str for line in details)
+                 and isinstance(started['candidate'], dict) and isinstance(started['baseline'], dict))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, releases.Held):
         raise RetryRefused('the first attempt cannot be read whole') from None
-    zero = dict(contract=forms.CONTRACT, stage=Step.BASELINE_START.value, baseline_inputs=0, candidate_inputs=0,
-                children=0)
-    if (started.get('contract') != forms.CONTRACT or result.get('contract') != forms.CONTRACT
-            or result.get('state') != 'held' or result.get('stage') != Step.BASELINE_START.value
-            or not isinstance(result.get('details'), list) or result['details'][:1] != [LAUNCH_FAILED]
-            or result.get('admission') is not None or ticket != zero):
+    if not exact:
         raise RetryRefused('the first attempt is not a held zero-input baseline launch')
     return dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
                 result=hashlib.sha256(raws['result.json']).hexdigest()), started
 
 
-def _reviewed(ship, review, digest, first, *, now, running, contains):
-    """The captain's review message, recent, naming this digest, these first-attempt files, the contract and a mend
-    the running code contains. Returns the mend's commit."""
+def _review(ship, review):
+    """The captain's own message, by its full id, from a captain seat of this ship (never another ship's)."""
     from .. import post
-    import re
 
     captains = {name for name, spec in ship.seats.items() if getattr(spec, 'role', None) == 'captain'}
     try:
         message = post.Store(ship.runtime).get(review)
     except (ShipError, OSError, ValueError):
         raise RetryRefused('the review message cannot be read') from None
-    if message.id != review or message.sender not in captains or message.kind not in ('answer', 'order', 'report'):
-        raise RetryRefused("the review is not the captain's own message")
+    if message.id != review:
+        raise RetryRefused('the review is named by its full message id')
+    if message.sender not in captains or message.kind not in ('answer', 'order', 'report'):
+        raise RetryRefused("the review is not this ship's captain's own message")
+    return message
+
+
+def _approval(digest, first, mend):
+    return RETRY_REVIEW.format(digest=digest, started=first['started'], result=first['result'], mend=mend,
+                               contract=forms.CONTRACT)
+
+
+def _recent(message, now) -> bool:
     at = message.at if message.at.tzinfo is not None else None
-    if at is None or not (now - timedelta(hours=REVIEW_HOURS) <= at <= now + timedelta(minutes=5)):
+    return at is not None and now - timedelta(hours=REVIEW_HOURS) <= at <= now
+
+
+def _reviewed(ship, review, digest, first, *, now, running, contains):
+    """The captain's review message: its whole body exactly one approval line (a final newline allowed), naming this
+    digest, these first-attempt files and the contract, and a mend the running code contains; never dated ahead,
+    and from the last REVIEW_HOURS. Returns the message, the mend's commit and the running commit."""
+    import re
+
+    message = _review(ship, review)
+    if not _recent(message, now()):
         raise RetryRefused(f'the review is not from the last {REVIEW_HOURS} hours')
-    pattern = re.escape(RETRY_REVIEW.format(digest=digest, started=first['started'], result=first['result'],
-                                            mend='MEND', contract=forms.CONTRACT)).replace('MEND', '([0-9a-f]{40})')
-    found = [match[1] for line in message.body.splitlines() if (match := re.fullmatch(pattern, line.strip()))]
-    if len(found) != 1:
-        raise RetryRefused('the review does not approve exactly this retry of exactly this first attempt')
-    mend = found[0]
+    body = message.body[:-1] if message.body.endswith('\n') else message.body
+    match = re.fullmatch(re.escape(_approval(digest, first, 'MEND')).replace('MEND', '([0-9a-f]{40})'), body)
+    if match is None:
+        raise RetryRefused('the review is not exactly one approval of exactly this retry of this first attempt')
+    mend = match[1]
+    commit = running()
     try:
-        commit = running()
-        inside = commit is not None and contains(mend, commit)
+        inside = contains(mend, commit)
     except Exception:
         inside = False
     if not inside:
         raise RetryRefused('the running code does not contain the reviewed mend')
-    return mend, commit
+    return message, mend, commit
 
 
 def _running_commit(ship):
-    from .. import install
-    fact = install.installed(ship.runtime)
-    return fact.get('commit') if fact else None
+    """The commit of the code running this retry: only the ship's own installed copy, recorded as good, with no copy
+    operation pending, and only when this very process runs from it."""
+    from .. import copy_state, install
+
+    selected = copy_state.select(ship.folder)
+    if selected.checkout or selected.qd is None or selected.warning is not None or selected.fact is None:
+        raise RetryRefused("the retry runs only from the ship's own installed copy, with no copy operation pending")
+    if not install.running_from(selected.qd.parent):
+        raise RetryRefused("this process is not the ship's installed copy")
+    return selected.fact['commit']
 
 
-def _contains(mend, commit):
+def _contains(ship):
+    """Whether the mend is the running commit or one of its ancestors, in the ship's own framework checkout."""
     import subprocess
     from .. import install
-    try:
-        repo = install.source_repo()
-    except ShipError:
-        return False
-    done = subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', mend, commit],
-                          capture_output=True, timeout=30)
-    return done.returncode == 0
+
+    def contains(mend, commit):
+        repo = install.source_repo(ship)
+        done = subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', mend, commit],
+                              capture_output=True, timeout=30)
+        return done.returncode == 0
+    return contains
 
 
 def retry(ship, digest, review, *, transport=None, sweep=None, clock=time.time, now=None, running=None,
@@ -1011,9 +1052,9 @@ def retry(ship, digest, review, *, transport=None, sweep=None, clock=time.time, 
         raise RetryRefused('release qualification is not declared')
     if not forms.valid_digest(digest):
         raise RetryRefused('invalid candidate digest')
-    now = now or datetime.now(UTC)
+    now = now or (lambda: datetime.now(UTC))
     running = running or (lambda: _running_commit(ship))
-    contains = contains or _contains
+    contains = contains or _contains(ship)
     sweep = sweep or (lambda: observe_sweep(config.sweep_timer, clock))
     if transport is None:
         from .claude_qualification_seat import open_collector
@@ -1025,9 +1066,9 @@ def retry(ship, digest, review, *, transport=None, sweep=None, clock=time.time, 
             saved = _settle_interrupted(ship.runtime, digest, attempt=2) or saved
         if saved is not None and saved.state == 'held':
             report_hold(ship, digest, saved, attempt=2)
-        raise RetryRefused(RETRY_SPENT)
+        raise RetryRefused(RETRY_SPENT, spent=True)
     first, claim = _first_attempt(ship.runtime, digest)
-    mend, commit = _reviewed(ship, review, digest, first, now=now, running=running, contains=contains)
+    message, mend, commit = _reviewed(ship, review, digest, first, now=now, running=running, contains=contains)
     try:
         candidate = releases.staged_candidate(ship.runtime)
         pin = ship.program_pins.get(forms.PROGRAM)
@@ -1044,7 +1085,7 @@ def retry(ship, digest, review, *, transport=None, sweep=None, clock=time.time, 
         raise RetryRefused(str(refusal)) from None
     try:
         result = _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline,
-                               transport=transport, sweep=sweep, clock=clock)
+                               transport=transport, sweep=sweep, clock=clock, fresh=lambda: _recent(message, now()))
     except RetryRefused:
         raise
     except (OSError, releases.Held, ValueError, ProgramPinError):
@@ -1057,7 +1098,8 @@ def retry(ship, digest, review, *, transport=None, sweep=None, clock=time.time, 
     return result
 
 
-def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline, *, transport, sweep, clock):
+def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline, *, transport, sweep, clock,
+                  fresh):
     with releases._directory(ship.runtime) as root, releases._state_folder(root) as source:
         with releases._directory(source.path / 'qualifications', 0o700, create_in=source) as parent:
             lock = releases._owned_file(parent.path / 'attempt.lock', os.O_RDWR | os.O_CREAT, 0o600)
@@ -1065,14 +1107,18 @@ def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, bas
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    if os.path.lexists(forms.location(ship.runtime, digest, 2) / 'started.json'):
+                        raise RetryRefused(RETRY_RUNNING, spent=True) from None
                     return Result('deferred', 'preflight', ('qualification already running',))
                 # Held to the terminal result: everything below is decided again under the lock.
                 if _first_attempt(ship.runtime, digest)[0] != first:
                     raise RetryRefused('the first attempt changed since its review')
+                if not fresh():
+                    raise RetryRefused(f'the review is not from the last {REVIEW_HOURS} hours')
                 with releases._directory(parent.path / digest, 0o700) as attempted, \
                         releases._directory(attempted.path / forms.RETRY_FOLDER, 0o700, create_in=attempted) as folder:
                     if os.path.lexists(folder.path / 'started.json'):
-                        raise RetryRefused(RETRY_SPENT)
+                        raise RetryRefused(RETRY_SPENT, spent=True)
                     pin.verified()  # both artifacts are verified again before the claim
                     with releases.verified_executable(ship.runtime, candidate) as executable:
                         if reason := _blocked(sweep, clock):
