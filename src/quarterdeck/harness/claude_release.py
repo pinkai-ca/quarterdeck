@@ -317,8 +317,8 @@ def _audit(folder: Path, **receipt) -> None:
         stream.write(json.dumps(receipt) + '\n')
 
 
-def _header(value: object) -> bool:
-    return isinstance(value, str) and 0 < len(value) <= 256 and all(' ' <= char <= '~' for char in value)
+def _header(value: object, limit: int = 256) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= limit and all(' ' <= char <= '~' for char in value)
 
 
 def _allowed(url: str) -> bool:
@@ -387,6 +387,10 @@ class Response:
 
 
 class Fetch:
+    # Another publisher's fetch keeps this transport and names its own fixed origins (codex_release.Fetch).
+    allowed = staticmethod(_allowed)
+    location_bytes = 256
+
     def __init__(self, folder: Path, stage: Directory):
         self.folder, self.stage = folder, stage
         self.budget = release_discovery.Budget(time.monotonic, seconds=ATTEMPT_SECONDS)
@@ -394,7 +398,7 @@ class Fetch:
     def get(self, url: str, target, limit: int, *, headers=None, expected: int | None = None,
             missing: Reason = Reason.HTTP) -> Response:
         for _ in range(4):
-            if not _allowed(url):
+            if not self.allowed(url):
                 raise Held(Reason.ORIGIN)
             response = self._get(url, target, limit, headers or {}, expected)
             if response.status == 404:
@@ -404,7 +408,7 @@ class Fetch:
                     raise Held(Reason.HTTP)
                 return response
             location = response.headers.get('Location', '')
-            if not _header(location):
+            if not _header(location, self.location_bytes):
                 raise Held(Reason.ORIGIN)
             try:
                 url = urljoin(url, location)

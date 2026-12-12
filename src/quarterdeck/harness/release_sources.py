@@ -1,12 +1,12 @@
 """Adapter registry for opt-in release discovery."""
 
-NAMES = ('claude', 'opencode')
+NAMES = ('claude', 'opencode', 'codex')
 
 
 def adapters():
-    from . import claude_release, opencode_release
+    from . import claude_release, codex_release, opencode_release
 
-    return claude_release, opencode_release
+    return claude_release, opencode_release, codex_release
 
 
 def rollout(program):
@@ -16,6 +16,6 @@ def rollout(program):
 
 
 def qualification_suite(program):
-    from . import opencode_cases
+    from . import codex_cases, opencode_cases
 
-    return opencode_cases if program == opencode_cases.PROGRAM else None
+    return {opencode_cases.PROGRAM: opencode_cases, codex_cases.PROGRAM: codex_cases}.get(program)

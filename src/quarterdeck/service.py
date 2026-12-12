@@ -488,8 +488,13 @@ class Service:
             self.release_schedule = claude_release.Schedule()
         if getattr(self, 'opencode_release_schedule', None) is None:
             self.opencode_release_schedule = opencode_release.Schedule()
+        if getattr(self, 'codex_release_schedule', None) is None:
+            from .harness import codex_release
+
+            self.codex_release_schedule = codex_release.Schedule()
         self.release_schedule.tick(self.ship)
         self.opencode_release_schedule.tick(self.ship)
+        self.codex_release_schedule.tick(self.ship)  # its background batch discovers, verifies and qualifies
         if getattr(self.ship, 'release_qualification', None):
             from .harness.claude_qualification import Schedule as QualificationSchedule
 

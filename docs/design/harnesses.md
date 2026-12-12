@@ -442,6 +442,86 @@ the Claude reader stamp set. Qualification still reports "qualified as
 evidence; not eligible": admitting a release, declaring its admission in a
 pin and moving seats onto it are separate steps.
 
+### Codex release provenance
+
+OpenAI signs each Codex package archive in openai/codex's release workflow
+with keyless cosign. Beside `codex-package-<target>.tar.zst` the release lists
+`codex-package-<target>.tar.zst.sigstore`, cosign's own JSON bundle: the
+signature, a Fulcio certificate and Rekor's signed entry. The certificate's
+identity is `https://github.com/openai/codex/.github/workflows/rust-release.yml@refs/tags/rust-v<version>`
+and its issuer is `https://token.actions.githubusercontent.com`. The release's
+own SHA-256 listing and GitHub's asset digest come from the same host as the
+archive, so they prove integrity only.
+
+The batch reads `https://api.github.com/repos/openai/codex/releases/latest`
+and downloads from `github.com/openai/codex/releases/download/` and GitHub's
+asset host, nothing else (`codex_release.allowed`). A redirect is followed
+only within that list. Requests use the Claude stager's transport: system curl
+over HTTPS only, no proxy from the environment, bounded responses and one
+shared transfer budget, each request logged in
+`runtime/program-releases/codex/requests.jsonl`. The release metadata is
+parsed strictly: the tag must be a stable `rust-v<version>` that is neither a
+draft nor a prerelease, the asset names and URLs must be exactly those the tag
+implies, and each asset appears once. The archive's length and SHA-256 must
+match the listing.
+
+Two checks run on the downloaded archive before anything of it is
+decompressed, and both must pass (`codex_signature`):
+
+1. The bundle is read as data. The certificate's subject, build signer,
+   source repository, source ref and issuer must be exactly the identity
+   above for the requested tag. The Rekor entry must be a `hashedrekord` for
+   this archive's SHA-256, this signature and this certificate.
+2. The declared cosign (`[release_verifier]`, checked by SHA-256 and by its
+   reported version v3.1.4, which OpenAI's workflow signs with) runs
+   `verify-blob` offline with the same identity and issuer required. It checks
+   the signature, the certificate chain, the certificate's CT timestamp and
+   Rekor's signed entry timestamp. The keys come only from the declared
+   Sigstore trust root, whose SHA-256 is checked before it is read: the Fulcio
+   chains, the Rekor key and the CT log key that this bundle names, each valid
+   when the entry was logged. cosign runs offline, with a private home and the
+   system path. Its zero exit is the only passing status.
+
+A failed signature holds the candidate and never falls back to a digest. A
+missing or changed verifier or trust root holds with its own reason. Changing
+the verifier, the trust root, the identity or an origin is a reviewed change.
+
+The archive unpacks into a new private directory: plain relative names only,
+no links or devices, no setuid, setgid or sticky bits, at most 4096 entries
+and 2 GiB unpacked, read through a bounded zstd stream. Executables become
+mode `0500`, other files `0400`. The package's own `codex-package.json` must
+name `bin/codex`, the version and the target. The tree on disk must equal the
+manifest computed while unpacking, and is published once by a no-replace
+rename to `runtime/programs/codex-<version>-<target>-<bundle digest>`. An
+existing directory of that name is used only after it verifies whole. The
+receipt keeps the archive SHA-256, the signing identity and log entry, the
+verifier and trust root digests and the installed tree's digest apart.
+
+### Codex release qualification
+
+The batch that verified a candidate qualifies it on the same claimed day, in
+the service's background, never on its pass. Only that batch enters this
+qualification: the candidate and the bundle must be exactly the saved
+receipt's, verified whole again. The disposable ship alone declares the
+candidate as its `[programs.codex]` pin, staged like any pin. The origin keeps
+its declaration, and its seats keep launching the declared pin.
+
+The case contract (`codex_cases`) binds the Codex reader and attribution
+stamps, the source of the files that read and run the candidate, the case
+names and their input limits. One check seat on the ship's ordinary Codex
+subscription receives one ordinary order of at most 1 KiB. Each case is a
+reading of that one turn by the ship's own readers: the launch on the
+candidate's entry point and its version; the startup record; the screen as
+the door reads it, empty and at rest; no queued input; the tool call and its
+end; the turn; the delivery receipt; no limit and no refusal; the record read
+twice with the same result; the subscription allowance shape; and the turn's
+attribution to its order. A case that does not hold stops the attempt, and the
+case stays reserved for review.
+
+A passed receipt proves the exact candidate for an explicitly chosen
+throwaway launch. Moving seats onto it, or changing the declared pin, is a
+separate step.
+
 ### Selections and explicit defaults
 
 `harness/capabilities.py` owns pure effort/default metadata. Capabilities distinguish levels, none, unknown and synthetic unrestricted text; complete vocabulary and exact-version measurement are separate. Pi's complete vocabulary is off/minimal/low/medium/high/xhigh, measured on 0.74.2; OpenCode has no seat effort control. Other CLI vocabularies remain unmeasured until established. Catalog/model support cannot be inferred from a level.

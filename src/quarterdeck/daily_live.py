@@ -426,11 +426,14 @@ def week_used(program: str, runtime: Path) -> str | None:
 
 
 def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
-           exercise=None, after_teardown=None, artifact=None, pool_name=None) -> CheckRun:
+           exercise=None, after_teardown=None, artifact=None, pool_name=None, discovered=False) -> CheckRun:
     """``qd check PROGRAM --minimal`` with every copied seat's workspace inside the throwaway.
 
     The workspace sits beside the copied ship, outside its folder and away from the originating project.
     Remove both with the throwaway and its server afterward.
+
+    ``discovered`` marks ``artifact`` as a publisher candidate the origin has verified but not declared: only the
+    throwaway declares it, as its program's pin, staged and verified like any pin. The origin's file is unchanged.
     """
     from .check import check_pool
 
@@ -440,6 +443,9 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
 
     if pool_name is not None and exercise is None:
         raise ShipError('a named pool requires a fixed qualification exercise')
+    if discovered and (exercise is None or artifact is None or pool_name is not None
+                       or origin.program_pins.get(program) is None or origin.artifact(program, artifact.sha256)):
+        raise ShipError('a discovered candidate needs a fixed exercise, the declared stable pin and its own digest')
     pool, _ = check_pool(scoped(origin), adapter)
     if pool is None:
         return CheckRun(program, None, '', not_tested=_no_pool_reason(program))
@@ -483,7 +489,18 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
             shipmod._stage_program_pin(copied, program, artifact, copied.program_pins.get(program))
         else:
             shipmod.stage_program_pin(origin, copied, program)
-        if artifact is not None and origin.program_pins.get(program) != artifact:
+        if discovered:
+            staged = artifact.for_ship(folder)
+            shipmod._stage_program_pin(copied, program, artifact, staged)
+            declaration = copied.file.read_text()  # includes the staged pool locations
+            declaration = shipmod.edit(declaration, f'programs.{program}', 'path',
+                                       f'runtime/programs/{staged.program_path}')
+            declaration = shipmod.edit(declaration, f'programs.{program}', 'sha256', staged.sha256)
+            durable.replace_file(folder / 'ship.toml', declaration)
+            copied = shipmod.load(folder)
+            if copied.program_pins.get(program) != staged:
+                raise ShipError('the throwaway does not declare the discovered candidate')
+        elif artifact is not None and origin.program_pins.get(program) != artifact:
             if origin.program_candidates.get(program) != artifact:
                 raise ShipError('qualification names an undeclared artifact')
             stable = copied.program_pins[program]

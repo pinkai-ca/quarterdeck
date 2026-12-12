@@ -1,0 +1,1028 @@
+"""Generated Codex packages, signing certificates, bundles and a stand-in verifier: no download, no sign-in.
+
+Every certificate, bundle, archive and verifier here is made by the test. Tampered and forged ones prove the
+refusals; none is a real publisher artifact and nothing reaches the network or a provider.
+"""
+
+from contextlib import nullcontext
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+import base64
+import hashlib
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import tarfile
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import daily_live, disposable_lease, program_bundle, release_discovery, release_qualification
+from quarterdeck import ship as shipmod
+from quarterdeck.harness import codex_cases, codex_release as codex, codex_signature as signing
+from quarterdeck.harness.codex import CodexHarness
+from quarterdeck.harness.codex_program import PinnedCodex
+from quarterdeck.ship import ProgramPinError, ShipError, load, program_adapter
+
+pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
+
+TODAY = datetime(2030, 1, 1, 16, tzinfo=UTC)
+TOMORROW = TODAY + timedelta(days=1)
+STABLE, NEWER, TARGET = '0.166.0', '0.177.1', 'x86_64-unknown-linux-musl'
+
+
+# ---- generated certificates and bundles ----------------------------------------------------------------------
+
+
+def der(tag, body):
+    size = len(body)
+    length = bytes([size]) if size < 0x80 else bytes([0x80 | (size.bit_length() + 7) // 8]) + size.to_bytes(
+        (size.bit_length() + 7) // 8, 'big')
+    return bytes([tag]) + length + body
+
+
+def sequence(*items):
+    return der(0x30, b''.join(items))
+
+
+def oid(dotted):
+    first, second, *rest = map(int, dotted.split('.'))
+    out = bytearray([40 * first + second])
+    for value in rest:
+        chunk = [value & 0x7f]
+        value >>= 7
+        while value:
+            chunk.append(0x80 | value & 0x7f)
+            value >>= 7
+        out += bytes(reversed(chunk))
+    return der(0x06, bytes(out))
+
+
+def utf8(text):
+    return der(0x0c, text.encode())
+
+
+CT_LOG = 'd2' * 32
+REKOR_LOG = 'c0' * 32
+
+
+def sct_list(*logs):
+    items = b''.join(len(sct).to_bytes(2, 'big') + sct for sct in (
+        b'\0' + bytes.fromhex(log) + b'\0' * 8 + b'\0\0' + b'\x04\x03' + b'\0\x02sg' for log in logs))
+    return der(0x04, len(items).to_bytes(2, 'big') + items)
+
+
+def certificate(version=NEWER, **override):
+    """A DER certificate carrying Fulcio's GitHub Actions extensions; the signature bytes are not a signature."""
+    identity = signing.identity(version)
+    values = {
+        signing.SCT_LIST: override.pop('sct', sct_list(CT_LOG)),
+        signing.SUBJECT_ALTERNATIVE_NAME: sequence(der(0x86, override.pop('san', identity).encode())),
+        signing.ISSUER_V1: override.pop('issuer_v1', signing.ISSUER).encode(),
+        signing.ISSUER_V2: utf8(override.pop('issuer', signing.ISSUER)),
+        signing.BUILD_SIGNER: utf8(override.pop('signer', identity)),
+        signing.SOURCE_REPOSITORY: utf8(override.pop('repository', signing.REPOSITORY)),
+        signing.SOURCE_REF: utf8(override.pop('ref', f'refs/tags/rust-v{version}')),
+    }
+    for name in override.pop('drop', ()):
+        values.pop(name)
+    assert not override
+    extensions = sequence(*(sequence(oid(name), der(0x04, value)) for name, value in values.items()))
+    algorithm = sequence(oid('1.2.840.10045.4.3.3'))
+    tbs = sequence(der(0xa0, der(0x02, b'\x02')), der(0x02, b'\x01'), algorithm, sequence(), sequence(), sequence(),
+                   sequence(), der(0xa3, extensions))
+    return sequence(tbs, algorithm, der(0x03, b'\x00generated'))
+
+
+def b64(raw):
+    return base64.b64encode(raw).decode()
+
+
+def pem(raw):
+    lines = [b64(raw)[i:i + 64] for i in range(0, len(b64(raw)), 64)]
+    return ('-----BEGIN CERTIFICATE-----\n' + '\n'.join(lines) + '\n-----END CERTIFICATE-----\n').encode()
+
+
+def bundle(archive_sha256, version=NEWER, *, cert=None, body=None, **top):
+    cert_field = b64(pem(cert if cert is not None else certificate(version)))
+    signed = b64(b'generated-signature')
+    entry = {'apiVersion': '0.0.1', 'kind': 'hashedrekord', 'spec': {
+        'data': {'hash': {'algorithm': 'sha256', 'value': archive_sha256}},
+        'signature': {'content': signed, 'publicKey': {'content': cert_field}}}}
+    if body is not None:
+        body(entry)
+    value = {'base64Signature': signed, 'cert': cert_field, 'rekorBundle': {
+        'SignedEntryTimestamp': b64(b'generated-promise'),
+        'Payload': {'body': b64(json.dumps(entry).encode()), 'integratedTime': 1893513600, 'logIndex': 7,
+                    'logID': 'c0' * 32}}}
+    value.update(top)
+    return {key: item for key, item in value.items() if item is not None}
+
+
+def encoded(value):
+    return json.dumps(value).encode()
+
+
+ARCHIVE_SHA = hashlib.sha256(b'generated archive').hexdigest()
+
+
+def test_the_exact_release_identity_is_read_from_the_bundle():
+    signed = signing.statement(encoded(bundle(ARCHIVE_SHA)), ARCHIVE_SHA, NEWER)
+    assert signed.identity == ('https://github.com/openai/codex/.github/workflows/rust-release.yml'
+                               '@refs/tags/rust-v0.177.1')
+    assert signed.issuer == 'https://token.actions.githubusercontent.com'
+    assert (signed.log_index, signed.log_id, signed.sct_logs) == (7, REKOR_LOG, (CT_LOG,))
+
+
+TAMPERED = {
+    'another tag': lambda: bundle(ARCHIVE_SHA, cert=certificate(san=signing.identity('0.177.0'))),
+    'another workflow': lambda: bundle(ARCHIVE_SHA, cert=certificate(
+        san=f'{signing.REPOSITORY}/.github/workflows/other.yml@refs/tags/rust-v{NEWER}')),
+    'another repository': lambda: bundle(ARCHIVE_SHA, cert=certificate(repository='https://github.com/forked/codex')),
+    'another ref': lambda: bundle(ARCHIVE_SHA, cert=certificate(ref='refs/heads/main')),
+    'another issuer': lambda: bundle(ARCHIVE_SHA, cert=certificate(issuer='https://accounts.example.invalid')),
+    'another legacy issuer': lambda: bundle(ARCHIVE_SHA, cert=certificate(issuer_v1='https://accounts.example.invalid')),
+    'another build signer': lambda: bundle(ARCHIVE_SHA, cert=certificate(signer=signing.identity('0.1.0'))),
+    'no issuer': lambda: bundle(ARCHIVE_SHA, cert=certificate(drop=(signing.ISSUER_V2,))),
+    'no source ref': lambda: bundle(ARCHIVE_SHA, cert=certificate(drop=(signing.SOURCE_REF,))),
+    'no CT timestamp': lambda: bundle(ARCHIVE_SHA, cert=certificate(drop=(signing.SCT_LIST,))),
+    'a malformed CT timestamp': lambda: bundle(ARCHIVE_SHA, cert=certificate(sct=der(0x04, b'\0\x05abc'))),
+    'no log entry': lambda: bundle(ARCHIVE_SHA, rekorBundle=None),
+    'log entry for another archive': lambda: bundle(ARCHIVE_SHA, body=lambda entry: entry['spec']['data'].update(
+        hash={'algorithm': 'sha256', 'value': '0' * 64})),
+    'log entry for another signature': lambda: bundle(ARCHIVE_SHA, body=lambda entry: entry['spec']['signature'].update(
+        content=b64(b'other'))),
+    'log entry for another certificate': lambda: bundle(ARCHIVE_SHA, body=lambda entry: entry['spec']['signature'].update(
+        publicKey={'content': b64(pem(certificate(version='0.1.0')))})),
+    'log entry of another kind': lambda: bundle(ARCHIVE_SHA, body=lambda entry: entry.update(kind='intoto')),
+    'an unknown field': lambda: bundle(ARCHIVE_SHA, extra='generated'),
+    'a new bundle format': lambda: {'mediaType': 'application/vnd.dev.sigstore.bundle.v0.3+json'},
+}
+
+
+@pytest.mark.parametrize('defect', TAMPERED)
+def test_a_forged_or_tampered_bundle_is_refused_before_the_verifier_runs(defect):
+    with pytest.raises(signing.Refused):
+        signing.statement(encoded(TAMPERED[defect]()), ARCHIVE_SHA, NEWER)
+
+
+def test_an_archive_signed_for_another_release_or_bytes_is_refused():
+    with pytest.raises(signing.Refused):
+        signing.statement(encoded(bundle(ARCHIVE_SHA)), ARCHIVE_SHA, '0.177.0')
+    with pytest.raises(signing.Refused):
+        signing.statement(encoded(bundle(ARCHIVE_SHA)), hashlib.sha256(b'other').hexdigest(), NEWER)
+
+
+def test_duplicate_and_oversized_bundles_are_refused():
+    duplicated = encoded(bundle(ARCHIVE_SHA))[:-1] + b', "cert": "x"}'
+    with pytest.raises(signing.Refused):
+        signing.statement(duplicated, ARCHIVE_SHA, NEWER)
+    with pytest.raises(signing.Refused):
+        signing.statement(b' ' * (signing.BUNDLE_BYTES + 1), ARCHIVE_SHA, NEWER)
+
+
+# ---- the declared verifier ------------------------------------------------------------------------------------
+
+
+def stand_in_verifier(programs, log, *, status=0, version='v3.1.4'):
+    """A generated cosign: it records its arguments and environment and answers with the given status."""
+    script = programs / 'cosign-v3.1.4'
+    script.write_text(f'''#!/bin/sh
+if [ "$1" = version ]; then printf '{{"gitVersion":"{version}"}}\\n'; exit 0; fi
+printf '%s\\n' "$@" > {log}
+env > {log}.env
+exit {status}
+''')
+    script.chmod(0o500)
+    root = programs / 'sigstore-trusted-root.json'
+    root.write_bytes(trust_root())
+    root.chmod(0o400)
+    return signing.Verifier(script, hashlib.sha256(script.read_bytes()).hexdigest(), root,
+                            hashlib.sha256(root.read_bytes()).hexdigest())
+
+
+def trust_root(**changes):
+    """A generated Sigstore trust root: one Fulcio chain, two Rekor keys and two CT keys, made-up key bytes."""
+    log = lambda log_id, key, start, end=None: {
+        'baseUrl': 'https://log.example.invalid', 'hashAlgorithm': 'SHA2_256',
+        'publicKey': {'rawBytes': b64(key), 'keyDetails': 'PKIX_ECDSA_P256_SHA_256',
+                      'validFor': {'start': start, **({'end': end} if end else {})}},
+        'logId': {'keyId': b64(bytes.fromhex(log_id))}}
+    value = {
+        'mediaType': 'application/vnd.dev.sigstore.trustedroot+json;version=0.1',
+        'tlogs': [log(REKOR_LOG, b'rekor key', '2021-01-12T11:53:27Z'), log('aa' * 32, b'other rekor', '2021-01-01T00:00:00Z')],
+        'ctlogs': [log(CT_LOG, b'ct key', '2022-10-20T00:00:00Z'), log('bb' * 32, b'old ct', '2021-03-14T00:00:00Z',
+                                                                       '2022-10-31T00:00:00Z')],
+        'certificateAuthorities': [
+            {'uri': 'https://fulcio.example.invalid', 'certChain': {'certificates': [
+                {'rawBytes': b64(b'intermediate')}, {'rawBytes': b64(b'root')}]},
+             'validFor': {'start': '2022-04-13T20:06:15Z'}},
+            {'uri': 'https://fulcio.example.invalid', 'certChain': {'certificates': [{'rawBytes': b64(b'expired')}]},
+             'validFor': {'start': '2021-03-07T03:20:29Z', 'end': '2022-12-31T23:59:59.999Z'}},
+        ],
+        'timestampAuthorities': [],
+    }
+    for name, change in changes.items():
+        change(value)
+    return json.dumps(value).encode()
+
+
+@pytest.fixture
+def programs(tmp_path):
+    folder = tmp_path / 'runtime/programs'
+    folder.mkdir(parents=True, mode=0o700)
+    folder.chmod(0o700)
+    return folder
+
+
+def verify(tmp_path, verifier):
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir(mode=0o700)
+    (scratch / 'a.sigstore').write_bytes(b'{}')
+    (scratch / 'a.tar.zst').write_bytes(b'archive')
+    signed = signing.statement(encoded(bundle(ARCHIVE_SHA)), ARCHIVE_SHA, NEWER)
+    signing.verify(verifier, scratch, scratch / 'a.sigstore', scratch / 'a.tar.zst', NEWER, signed)
+    return scratch
+
+
+def test_the_pinned_verifier_runs_offline_with_the_exact_identity_and_trust_root(tmp_path, programs):
+    log = tmp_path / 'verifier.log'
+    scratch = verify(tmp_path, stand_in_verifier(programs, log))
+    argv = log.read_text().splitlines()
+    assert argv[:2] == ['verify-blob', '--bundle']
+    flags = {flag: argv[argv.index(flag) + 1] for flag in argv if flag.startswith('--') and '=' not in flag
+             and flag != '--'}
+    assert flags['--certificate-identity'] == signing.identity(NEWER)
+    assert flags['--certificate-oidc-issuer'] == signing.ISSUER
+    assert flags['--certificate-github-workflow-repository'] == 'openai/codex'
+    assert flags['--certificate-github-workflow-ref'] == 'refs/tags/rust-v0.177.1'
+    assert '--offline=true' in argv and '--new-bundle-format=false' in argv
+    assert '--insecure-ignore-tlog' not in ' '.join(argv) and '--trusted-root' not in argv  # refused by v3.1.4 here
+    assert argv[-2:] == ['--', str(scratch / 'a.tar.zst')]
+    environment = dict(line.split('=', 1) for line in Path(f'{log}.env').read_text().splitlines() if '=' in line)
+    assert environment['HOME'] == str(scratch / 'verifier') and environment['PATH'] == os.defpath
+    assert not {name for name in environment if 'proxy' in name.lower()}
+
+    def pem_values(name):
+        text = Path(environment[name]).read_text()
+        assert Path(environment[name]).parent == scratch / 'verifier'
+        return [base64.b64decode(''.join(block.split('-----')[1].split())) for block in text.split('-----BEGIN ')[1:]]
+
+    assert pem_values('SIGSTORE_REKOR_PUBLIC_KEY') == [b'rekor key']  # the key of the log the entry names
+    assert pem_values('SIGSTORE_CT_LOG_PUBLIC_KEY_FILE') == [b'ct key']  # the key of the certificate's SCT
+    assert pem_values('SIGSTORE_ROOT_FILE') == [b'intermediate', b'root']  # authorities valid at the entry's time
+
+
+UNTRUSTED = {
+    'no key for the entry log': dict(tlogs=lambda root: root['tlogs'].pop(0)),
+    'the entry log key not yet valid': dict(tlogs=lambda root: root['tlogs'][0]['publicKey']['validFor'].update(
+        start='2031-01-01T00:00:00Z')),
+    'the entry log key retired': dict(tlogs=lambda root: root['tlogs'][0]['publicKey']['validFor'].update(
+        end='2029-01-01T00:00:00Z')),
+    'no key for the CT log': dict(ctlogs=lambda root: root['ctlogs'].pop(0)),
+    'no valid authority': dict(cas=lambda root: root['certificateAuthorities'][0]['validFor'].update(
+        end='2029-01-01T00:00:00Z')),
+    'another file': dict(kind=lambda root: root.update(mediaType='application/json')),
+}
+
+
+@pytest.mark.parametrize('defect', UNTRUSTED)
+def test_a_trust_root_without_this_bundle_s_keys_refuses(tmp_path, programs, defect):
+    log = tmp_path / 'verifier.log'
+    verifier = stand_in_verifier(programs, log)
+    verifier.trusted_root.chmod(0o600)
+    verifier.trusted_root.write_bytes(trust_root(**UNTRUSTED[defect]))
+    verifier.trusted_root.chmod(0o400)
+    verifier = replace(verifier, trusted_root_sha256=hashlib.sha256(verifier.trusted_root.read_bytes()).hexdigest())
+    with pytest.raises(signing.Refused, match='trust root'):
+        verify(tmp_path, verifier)
+    assert not log.exists()
+
+
+@pytest.mark.parametrize('defect', ['fails', 'another version', 'changed verifier', 'changed trust root',
+                                    'writable trust root', 'not declared'])
+def test_the_verifier_refuses_and_never_falls_back(tmp_path, programs, defect):
+    log = tmp_path / 'verifier.log'
+    verifier = stand_in_verifier(programs, log, status=1 if defect == 'fails' else 0,
+                                 version='v2.0.0' if defect == 'another version' else 'v3.1.4')
+    if defect == 'changed verifier':
+        verifier = replace(verifier, cosign_sha256='0' * 64)
+    elif defect == 'changed trust root':
+        verifier = replace(verifier, trusted_root_sha256='0' * 64)
+    elif defect == 'writable trust root':
+        verifier.trusted_root.chmod(0o600)
+    elif defect == 'not declared':
+        verifier = None
+    with pytest.raises(signing.Refused):
+        verify(tmp_path, verifier)
+    assert defect == 'fails' or not log.exists()  # nothing verified on a verifier that is not the pinned one
+
+
+@pytest.mark.parametrize('table', [
+    {'cosign': 'runtime/programs/cosign'},
+    {'cosign': 'runtime/programs/a/cosign', 'cosign_sha256': '0' * 64, 'trusted_root': 'runtime/programs/r',
+     'trusted_root_sha256': '1' * 64},
+    {'cosign': '/usr/bin/cosign', 'cosign_sha256': '0' * 64, 'trusted_root': 'runtime/programs/r',
+     'trusted_root_sha256': '1' * 64},
+    {'cosign': 'runtime/programs/c', 'cosign_sha256': 'A' * 64, 'trusted_root': 'runtime/programs/r',
+     'trusted_root_sha256': '1' * 64},
+])
+def test_the_verifier_declaration_is_exact(tmp_path, table):
+    with pytest.raises(ShipError):
+        signing.declaration(table, tmp_path)
+
+
+# ---- generated packages and a generated ship -------------------------------------------------------------------
+
+
+def entry(path, data=b'', mode=0o644, kind=tarfile.REGTYPE, **fields):
+    member = tarfile.TarInfo(path)
+    member.type, member.mode, member.size = kind, mode, len(data) if kind == tarfile.REGTYPE else 0
+    for name, value in fields.items():
+        setattr(member, name, value)
+    return member, data
+
+
+def package_members(version=NEWER, layout=None):
+    layout = layout or {'layoutVersion': 1, 'version': version, 'target': TARGET, 'variant': 'codex',
+                        'entrypoint': 'bin/codex'}
+    return [
+        entry('bin/', mode=0o755, kind=tarfile.DIRTYPE),
+        entry('bin/codex', f'#!/bin/sh\nprintf "codex-cli {version}\\n"\n'.encode(), 0o755),
+        entry('bin/codex-code-mode-host', b'#!/bin/sh\nexit 0\n', 0o755),
+        entry('codex-package.json', json.dumps(layout).encode()),
+        entry('codex-path/rg', b'#!/bin/sh\n', 0o755),
+        entry('codex-resources/voice/NOTICE.md', b'generated\n'),
+    ]
+
+
+def package(members):
+    from compression import zstd
+
+    raw = BytesIO()
+    with tarfile.open(fileobj=raw, mode='w', format=tarfile.PAX_FORMAT) as archive:
+        for member, data in members:
+            archive.addfile(member, BytesIO(data) if member.isreg() else None)
+    return zstd.compress(raw.getvalue())
+
+
+class Publisher:
+    """The release API, asset host and a redirect-free transport stand-in, with every URL checked against the list."""
+
+    def __init__(self, version=NEWER, members=None, signed=None):
+        self.seen, self.version = [], version
+        self.set(version, members, signed)
+
+    def set(self, version, members=None, signed=None):
+        self.version = version
+        self.archive = package(members or package_members(version))
+        digest = hashlib.sha256(self.archive).hexdigest()
+        self.bundle = encoded(signed(digest) if signed else bundle(digest, version))
+        base = f'{signing.REPOSITORY}/releases/download/rust-v{version}/codex-package-{TARGET}.tar.zst'
+        self.urls = {codex.LATEST: encoded(self.release(version, base, digest)), base: self.archive,
+                     f'{base}.sigstore': self.bundle}
+
+    def release(self, version, base, digest):
+        return {'tag_name': f'rust-v{version}', 'html_url': f'{signing.REPOSITORY}/releases/tag/rust-v{version}',
+                'draft': False, 'prerelease': False, 'assets': [
+                    {'name': f'codex-package-{TARGET}.tar.zst', 'browser_download_url': base,
+                     'size': len(self.archive), 'digest': 'sha256:' + digest},
+                    {'name': f'codex-package-{TARGET}.tar.zst.sigstore', 'browser_download_url': f'{base}.sigstore',
+                     'size': len(self.bundle), 'digest': 'sha256:' + hashlib.sha256(self.bundle).hexdigest()},
+                    {'name': 'codex-x86_64-unknown-linux-musl.zst', 'browser_download_url': f'{base}.other',
+                     'size': 1, 'digest': 'sha256:' + '0' * 64},
+                ]}
+
+    def fetcher(self, folder, stage):
+        publisher = self
+
+        class Fetch:
+            def get(self, url, target, limit, *, headers=None, expected=None, missing=None):
+                assert codex.allowed(url), url
+                publisher.seen.append(url)
+                data = publisher.urls[url]
+                assert len(data) <= limit and (expected is None or len(data) == expected)
+                target.write(data)
+                return SimpleNamespace(status=200, sha256=hashlib.sha256(data).hexdigest(), received=len(data))
+
+            def metadata(self, url, *, limit, missing=None, headers=None):
+                target = BytesIO()
+                return self.get(url, target, limit), target.getvalue()
+
+        return Fetch()
+
+
+def standalone(folder, version=STABLE):
+    """A generated standalone release directory in the installed form: exactly bin/codex and its companion."""
+    release = folder / f'{version}-{TARGET}'
+    (release / 'bin').mkdir(parents=True)
+    (release / 'bin/codex').write_text(f'#!/bin/sh\nprintf "codex-cli {version}\\n"\n')
+    (release / 'bin/codex-code-mode-host').write_text('#!/bin/sh\nexit 0\n')
+    for path in (release / 'bin').iterdir():
+        path.chmod(0o755)
+    return release
+
+
+DECLARATION = '''[ship]
+name = "generated"
+code = "checkout"
+release_sources = ["codex"]
+
+[pools.subscription]
+provider = "openai"
+config_dir = "{config}"
+
+[sessions.crew]
+
+[seats.worker]
+session = "crew"
+harness = "codex"
+pool = "subscription"
+model = "generated-model"
+
+[programs.codex]
+path = "{path}"
+sha256 = "{sha256}"
+
+[release_verifier]
+cosign = "runtime/programs/cosign-v3.1.4"
+cosign_sha256 = "{cosign}"
+trusted_root = "runtime/programs/sigstore-trusted-root.json"
+trusted_root_sha256 = "{root}"
+'''
+
+
+@pytest.fixture
+def origin(tmp_path, monkeypatch):
+    monkeypatch.setattr(codex.platform, 'machine', lambda: 'x86_64')
+    folder = tmp_path / 'origin'
+    runtime = folder / 'runtime'
+    runtime.mkdir(parents=True)
+    (runtime / 'programs').mkdir(mode=0o700)
+    stable = codex.stage_installed(runtime, standalone(tmp_path / 'installed'))
+    log = tmp_path / 'verifier.log'
+    verifier = stand_in_verifier(runtime / 'programs', log)
+    config = tmp_path / 'subscription'
+    config.mkdir()
+    (folder / 'ship.toml').write_text(DECLARATION.format(config=config, path=stable['path'], sha256=stable['sha256'],
+                                                         cosign=verifier.cosign_sha256, root=verifier.trusted_root_sha256))
+    return SimpleNamespace(ship=load(folder), folder=folder, log=log, stable=stable, tmp=tmp_path)
+
+
+def state(origin):
+    return json.loads((origin.folder / 'runtime/program-releases/codex/state.json').read_text())
+
+
+def releases(origin):
+    return sorted(path.name for path in (origin.folder / 'runtime/programs').glob('codex-*'))
+
+
+# ---- the pin and its bootstrap ---------------------------------------------------------------------------------
+
+
+def test_the_installed_release_becomes_the_pin_without_writing_its_source(origin):
+    source = origin.tmp / f'installed/{STABLE}-{TARGET}'
+    before = {path.name: path.stat() for path in (source / 'bin').iterdir()}
+    pin = origin.ship.program_pins['codex']
+    assert origin.stable['version'] == STABLE and pin.sha256 == origin.stable['sha256']
+    assert pin.path.relative_to(pin.bundle) == Path('bin/codex')
+    assert pin.bundle.name == f'codex-{STABLE}-{TARGET}-{pin.sha256}'
+    assert {path.name: oct(path.stat().st_mode & 0o777) for path in (pin.bundle / 'bin').iterdir()} == {
+        'codex': '0o500', 'codex-code-mode-host': '0o500'}
+    assert codex.stage_installed(origin.folder / 'runtime', source) == origin.stable  # the same copy, verified
+    assert {path.name: path.stat() for path in (source / 'bin').iterdir()} == before
+    assert codex.active_version(pin) == STABLE
+
+
+@pytest.mark.parametrize('defect', ['extra file', 'link', 'missing companion', 'not a release directory'])
+def test_bootstrap_refuses_anything_but_the_installed_pair(tmp_path, defect):
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    source = standalone(tmp_path / 'installed')
+    if defect == 'extra file':
+        (source / 'bin/codex-other').write_text('generated')
+    elif defect == 'link':
+        (source / 'bin/codex-code-mode-host').unlink()
+        (source / 'bin/codex-code-mode-host').symlink_to('/bin/true')
+    elif defect == 'missing companion':
+        (source / 'bin/codex-code-mode-host').unlink()
+    else:
+        source = source.rename(tmp_path / 'installed/current')
+    with pytest.raises((ValueError, OSError)):
+        codex.stage_installed(runtime, source)
+    assert not list((runtime / 'programs').glob('codex-*'))
+
+
+def test_every_managed_launch_and_version_uses_the_verified_copy(origin):
+    pin = origin.ship.program_pins['codex']
+    adapter = program_adapter(origin.ship, CodexHarness())
+    assert isinstance(adapter, PinnedCodex) and adapter.program_pin == pin
+    assert adapter.selected_program() == pin.path
+    assert adapter.version() == STABLE
+    spec = origin.ship.seats['worker'].for_pool('subscription')
+    home = origin.tmp / 'home'
+    home.mkdir()
+    brief = origin.tmp / 'brief.md'
+    brief.write_text('generated brief')
+    launch = adapter.launch(spec, origin.ship.pool('subscription'), home, brief, None, None)
+    assert launch.argv[0] == str(pin.path) and launch.argv[1:3] == ('--no-daemon', '-c')
+    assert launch.argv[1:] == CodexHarness().launch(spec, origin.ship.pool('subscription'), home, brief, None, None).argv[1:]
+    assert adapter.owns_launch(('codex', '--no-daemon')) and adapter.owns_launch(launch.argv)  # earlier launches
+
+
+def test_an_unreadable_or_changed_pin_holds(origin):
+    pin = origin.ship.program_pins['codex']
+    (pin.bundle / 'bin').chmod(0o700)
+    host = pin.bundle / 'bin/codex-code-mode-host'
+    host.chmod(0o700)
+    host.write_text('#!/bin/sh\nexit 1\n')
+    host.chmod(0o500)
+    adapter = program_adapter(origin.ship, CodexHarness())
+    with pytest.raises(ProgramPinError):
+        adapter.selected_program()
+    with pytest.raises(ProgramPinError):
+        adapter.version()
+    with pytest.raises(ProgramPinError):
+        PinnedCodex(replace(pin, path=pin.bundle / 'bin/codex-code-mode-host'))
+
+
+# ---- one day's batch -------------------------------------------------------------------------------------------
+
+
+def clock_at(*moments):
+    values = list(moments)
+    return lambda: values.pop(0) if len(values) > 1 else values[0]
+
+
+def poll(origin, publisher, now, qualify=None, **options):
+    calls = []
+
+    def recorded(ship, row, pin, day):
+        calls.append((row, pin, day))
+        return 'passed' if qualify is None else qualify(ship, row, pin, day)
+
+    origin.ship = load(origin.folder)
+    result = codex.poll(origin.ship, clock=lambda: now, fetcher=publisher.fetcher, qualify=recorded, **options)
+    return result, calls
+
+
+def test_first_day_defers_then_one_claimed_batch_verifies_stages_and_qualifies(origin, monkeypatch):
+    publisher = Publisher()
+    order = []
+    real_statement, real_verify, real_unpack = signing.statement, signing.verify, codex.unpack
+    monkeypatch.setattr(signing, 'statement', lambda *a: order.append('statement') or real_statement(*a))
+    monkeypatch.setattr(signing, 'verify', lambda *a, **k: order.append('verify') or real_verify(*a, **k))
+    monkeypatch.setattr(codex, 'unpack', lambda *a: order.append('unpack') or real_unpack(*a))
+
+    assert poll(origin, publisher, TODAY) == (TOMORROW, [])
+    assert publisher.seen == [] and state(origin)['result'] == 'deferred'
+    assert poll(origin, publisher, TODAY + timedelta(hours=3))[1] == []  # the deferral is that day's look
+
+    original_fetcher = publisher.fetcher
+
+    def claimed_first(folder, stage):
+        saved = state(origin)
+        assert (saved['used_date'], saved['result']) == (TOMORROW.date().isoformat(), 'attempting')
+        return original_fetcher(folder, stage)
+
+    publisher.fetcher = claimed_first
+    wake, calls = poll(origin, publisher, TOMORROW)
+    assert wake == TOMORROW + timedelta(days=1)
+    assert order == ['statement', 'verify', 'unpack']  # signature, then verifier, then the first decompressed byte
+    assert publisher.seen == [codex.LATEST, publisher.urls and f'{signing.REPOSITORY}/releases/download/rust-v{NEWER}'
+                              f'/codex-package-{TARGET}.tar.zst.sigstore',
+                              f'{signing.REPOSITORY}/releases/download/rust-v{NEWER}/codex-package-{TARGET}.tar.zst']
+    saved = state(origin)
+    assert (saved['result'], saved['qualification'], saved['error']) == ('staged', 'passed', None)
+    row = saved['candidate']
+    assert row['archive_sha256'] == hashlib.sha256(publisher.archive).hexdigest()
+    assert row['bundle_digest'] != row['archive_sha256'] != row['release_identity']
+    assert row['signing_identity'] == signing.identity(NEWER) and row['verifier_version'] == 'v3.1.4'
+    pin = codex.staged(origin.folder / 'runtime', row)
+    assert program_bundle.bundle_digest(pin.bundle, Path('bin/codex')) == row['bundle_digest']
+    assert PinnedCodex(pin).version() == NEWER
+    assert [(r['version'], p, day) for r, p, day in calls] == [(NEWER, pin, TOMORROW.date().isoformat())]
+    assert load(origin.folder).program_pins['codex'].sha256 == origin.stable['sha256']  # the pin stays in use
+    modes = {str(path.relative_to(pin.bundle)): oct(path.stat().st_mode & 0o777) for path in pin.bundle.rglob('*')}
+    assert modes['bin/codex'] == modes['codex-path/rg'] == '0o500'
+    assert modes['codex-package.json'] == modes['codex-resources/voice/NOTICE.md'] == '0o400'
+    assert modes['codex-resources'] == '0o700'
+
+    publisher.seen.clear()
+    assert poll(origin, publisher, TOMORROW + timedelta(hours=5)) == (TOMORROW + timedelta(days=1), [])
+    assert publisher.seen == []  # one batch a day, by hand or after a restart
+
+
+def test_the_next_day_reuses_the_verified_candidate_and_qualifies_once(origin):
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+    _, first = poll(origin, publisher, TOMORROW, qualify=lambda *a: 'held')
+    publisher.seen.clear()
+    _, second = poll(origin, publisher, TOMORROW + timedelta(days=1))
+    assert publisher.seen == [codex.LATEST]  # the same listed archive and bundle: no new download
+    assert state(origin)['result'] == 'unchanged' and second[0][1] == first[0][1]
+
+
+def test_an_interrupted_batch_holds_and_is_never_claimed_twice_in_a_day(origin, tmp_path):
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+
+    def stop(*_):
+        raise KeyboardInterrupt  # the service stopped while qualifying
+
+    with pytest.raises(KeyboardInterrupt):
+        poll(origin, publisher, TOMORROW, qualify=stop)
+    assert state(origin)['result'] == 'attempting'
+    publisher.seen.clear()
+    _, calls = poll(origin, publisher, TOMORROW + timedelta(hours=1))
+    assert calls == [] and publisher.seen == []
+    saved = state(origin)
+    assert (saved['result'], saved['error'], saved['used_date']) == ('held', 'release attempt interrupted',
+                                                                       TOMORROW.date().isoformat())
+    assert saved['candidate']['version'] == NEWER  # the verified candidate is kept for the next day
+    assert not (origin.folder / 'runtime/programs' / codex.STAGE).exists()
+    _, calls = poll(origin, publisher, TOMORROW + timedelta(days=1))
+    assert len(calls) == 1 and state(origin)['result'] == 'unchanged'
+
+
+def test_a_clock_moved_before_the_window_starts_nothing(origin):
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+    origin.ship = load(origin.folder)
+    codex.poll(origin.ship, clock=clock_at(TOMORROW, TOMORROW - timedelta(hours=1)), fetcher=publisher.fetcher,
+               qualify=lambda *a: pytest.fail('qualified'))
+    assert publisher.seen == [] and state(origin)['error'] == 'release attempt interrupted'
+
+
+@pytest.mark.parametrize('defect,reason', [
+    ('signature', 'archive signature did not verify'),
+    ('identity', 'archive signature did not verify'),
+    ('verifier', 'release verifier or trust root unavailable'),
+    ('archive digest', 'archive length or SHA-256 did not match'),
+])
+def test_a_refused_signature_or_digest_holds_with_nothing_unpacked(origin, monkeypatch, defect, reason):
+    publisher = Publisher()
+    unpacked = []
+    monkeypatch.setattr(codex, 'unpack', lambda *a: unpacked.append(a))
+    if defect == 'signature':
+        programs = origin.folder / 'runtime/programs'
+        for name in ('cosign-v3.1.4', 'sigstore-trusted-root.json'):
+            (programs / name).unlink()
+        failing = stand_in_verifier(programs, origin.log, status=1)  # a verifier that finds the signature bad
+        text = (origin.folder / 'ship.toml').read_text()
+        old = load(origin.folder).release_verifier.cosign_sha256
+        (origin.folder / 'ship.toml').write_text(text.replace(old, failing.cosign_sha256))
+    elif defect == 'identity':
+        publisher = Publisher(signed=lambda digest: bundle(digest, cert=certificate(ref='refs/heads/main')))
+    elif defect == 'verifier':
+        (origin.folder / 'runtime/programs/sigstore-trusted-root.json').chmod(0o600)
+    else:
+        base = f'{signing.REPOSITORY}/releases/download/rust-v{NEWER}/codex-package-{TARGET}.tar.zst'
+        publisher.urls[base] = publisher.archive[:-1] + bytes([publisher.archive[-1] ^ 1])
+    poll(origin, publisher, TODAY)
+    _, calls = poll(origin, publisher, TOMORROW)
+    saved = state(origin)
+    assert (saved['result'], saved['error'], saved['candidate']) == ('held', reason, None)
+    assert calls == [] and unpacked == [] and releases(origin) == [f'codex-{STABLE}-{TARGET}-{origin.stable["sha256"]}']
+    assert not (origin.folder / 'runtime/programs' / codex.STAGE).exists()
+    assert codex.status(load(origin.folder))[0] == [f'codex release look held ({reason})']
+
+
+LAYOUTS = {
+    'a link': lambda m: m + [entry('bin/link', kind=tarfile.SYMTYPE, linkname='/bin/sh')],
+    'a hard link': lambda m: m + [entry('bin/hard', kind=tarfile.LNKTYPE, linkname='bin/codex')],
+    'a device': lambda m: m + [entry('bin/device', kind=tarfile.CHRTYPE)],
+    'a parent path': lambda m: m + [entry('bin/../../escape', b'x')],
+    'an absolute path': lambda m: m + [entry('/tmp/escape', b'x')],
+    'a setuid file': lambda m: m + [entry('bin/raised', b'x', 0o4755)],
+    'a setgid directory': lambda m: m + [entry('shared/', mode=0o2755, kind=tarfile.DIRTYPE)],
+    'a repeated file': lambda m: m + [entry('bin/codex', b'again', 0o755)],
+    'a file under a file': lambda m: m + [entry('bin/codex/inner', b'x')],
+    'no package layout': lambda m: [row for row in m if row[0].name != 'codex-package.json'],
+    'another version': lambda m: package_members(layout={'version': '0.177.0', 'target': TARGET,
+                                                         'entrypoint': 'bin/codex'}),
+    'another entry point': lambda m: package_members(layout={'version': NEWER, 'target': TARGET,
+                                                             'entrypoint': 'bin/other'}),
+    'an entry point that is not executable': lambda m: [entry('bin/codex', b'x') if row[0].name == 'bin/codex' else row
+                                                        for row in m],
+    'too many entries': lambda m: m + [entry(f'many/{index}', b'') for index in range(codex.ENTRIES)],
+}
+
+
+@pytest.mark.parametrize('defect', LAYOUTS)
+def test_a_refused_layout_publishes_nothing(origin, defect):
+    publisher = Publisher(members=LAYOUTS[defect](package_members()))
+    poll(origin, publisher, TODAY)
+    _, calls = poll(origin, publisher, TOMORROW)
+    saved = state(origin)
+    assert (saved['result'], saved['error']) == ('held', 'package archive layout refused') and calls == []
+    assert releases(origin) == [f'codex-{STABLE}-{TARGET}-{origin.stable["sha256"]}']
+    assert not (origin.folder / 'runtime/programs' / codex.STAGE).exists()
+    assert not (origin.tmp / 'escape').exists() and not Path('/tmp/escape').exists()
+
+
+def test_unpacking_stops_at_its_byte_bound(origin, monkeypatch):
+    monkeypatch.setattr(codex, 'UNPACKED_BYTES', 64 * 1024)
+    publisher = Publisher(members=package_members() + [entry('codex-resources/large', b'\0' * (2 * 1024 ** 2))])
+    assert len(publisher.archive) < 64 * 1024  # a small archive that unpacks far beyond its bound
+    poll(origin, publisher, TODAY)
+    poll(origin, publisher, TOMORROW)
+    assert state(origin)['error'] == 'package archive layout refused'
+
+
+@pytest.mark.parametrize('latest,result', [(STABLE, 'at-active'), ('0.160.0', 'publisher-rollback')])
+def test_an_equal_or_older_release_is_reported_never_installed(origin, latest, result):
+    publisher = Publisher(version=latest)
+    poll(origin, publisher, TODAY)
+    _, calls = poll(origin, publisher, TOMORROW)
+    assert publisher.seen == [codex.LATEST] and calls == [] and state(origin)['result'] == result
+    if result == 'publisher-rollback':
+        assert codex.status(load(origin.folder)) == ([], ['codex publisher rollback: latest 0.160.0'])
+
+
+@pytest.mark.parametrize('defect', ['prerelease', 'another repository', 'another asset host', 'another tag form',
+                                    'no bundle', 'oversized archive'])
+def test_release_metadata_outside_the_contract_holds(origin, defect):
+    publisher = Publisher()
+    data = json.loads(publisher.urls[codex.LATEST])
+    if defect == 'prerelease':
+        data['prerelease'] = True
+    elif defect == 'another repository':
+        data['assets'][0]['browser_download_url'] = data['assets'][0]['browser_download_url'].replace('openai', 'forked')
+    elif defect == 'another asset host':
+        data['assets'][1]['browser_download_url'] = 'https://releases.example.invalid/codex.sigstore'
+    elif defect == 'another tag form':
+        data['tag_name'] = f'v{NEWER}'
+    elif defect == 'no bundle':
+        data['assets'].pop(1)
+    else:
+        data['assets'][0]['size'] = codex.ARCHIVE_BYTES + 1
+    publisher.urls[codex.LATEST] = encoded(data)
+    poll(origin, publisher, TODAY)
+    _, calls = poll(origin, publisher, TOMORROW)
+    assert (state(origin)['error'], calls) == ('publisher release has the wrong version, tag or shape', [])
+    assert publisher.seen == [codex.LATEST]
+
+
+def test_an_undeclared_pin_or_tended_ship_starts_nothing(origin):
+    text = (origin.folder / 'ship.toml').read_text()
+    start = text.index('[programs.codex]')
+    (origin.folder / 'ship.toml').write_text(text[:start] + text[text.index('[release_verifier]'):])
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+    poll(origin, publisher, TOMORROW)
+    assert state(origin)['error'] == 'active pin version is unknown' and publisher.seen == []
+    tended = replace(load(origin.folder), tended_by='tender')
+    schedule = codex.Schedule(poll=lambda ship: pytest.fail('tended ships do not look'))
+    schedule.tick(tended)
+    schedule.tick(replace(tended, tended_by=None, release_sources=()))
+    assert schedule.worker is None
+    assert codex.status(tended) == (['codex release look held (this ship is tended)'], [])
+
+
+@pytest.mark.parametrize('url,allowed', [
+    (codex.LATEST, True),
+    ('https://api.github.com/repos/openai/codex/releases/tags/rust-v0.177.1', True),
+    ('https://github.com/openai/codex/releases/download/rust-v0.177.1/codex-package-x86_64-unknown-linux-musl.tar.zst',
+     True),
+    ('https://github.com/openai/codex/releases/download/rust-v0.177.1/'
+     'codex-package-x86_64-unknown-linux-musl.tar.zst.sigstore', True),
+    ('https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sig=generated', True),
+    ('http://api.github.com/repos/openai/codex/releases/latest', False),
+    ('https://api.github.com:8443/repos/openai/codex/releases/latest', False),
+    ('https://github.com/openai/codex/releases/download/rust-v0.177.1/install.sh', False),
+    ('https://github.com/forked/codex/releases/download/rust-v0.177.1/codex-package-x.tar.zst', False),
+    ('https://objects.example.invalid/codex.tar.zst', False),
+    ('https://user@release-assets.githubusercontent.com/a', False),
+])
+def test_only_the_fixed_origins_are_requested_or_followed(url, allowed):
+    assert codex.allowed(url) is allowed
+    assert codex.Fetch.allowed(url) is allowed and codex.Fetch.location_bytes >= 1024
+
+
+# ---- the batch's one qualification, in a disposable that declares the candidate ----------------------------------
+
+
+@pytest.fixture
+def disposable(monkeypatch):
+    paths = []
+
+    def private(parent):
+        paths.append(parent)
+        return SimpleNamespace(socket=str(parent / 'private'), close=lambda: True)
+
+    monkeypatch.setattr(daily_live, 'open_private', private)
+    monkeypatch.setattr(daily_live, 'start_private', lambda server: None)
+    monkeypatch.setattr(disposable_lease, 'ensure_timer', lambda root: None)
+    monkeypatch.setattr(disposable_lease, 'pin_server', lambda *args: None)
+    return paths
+
+
+def test_the_batch_qualifies_the_exact_candidate_in_the_disposable_only(origin, monkeypatch, disposable):
+    publisher = Publisher()
+    declaration = (origin.folder / 'ship.toml').read_bytes()
+    measured = []
+
+    def measure(case, copied, *_):
+        candidate = copied.program_pins['codex']
+        assert candidate.sha256 == state(origin)['candidate']['bundle_digest'] != origin.stable['sha256']
+        assert candidate.path.is_relative_to(copied.folder) and candidate.verified().is_file()
+        assert PinnedCodex(candidate).version() == NEWER
+        measured.append(case)
+        return case.encode()
+
+    monkeypatch.setattr(codex_cases, 'driver', lambda *args: nullcontext((None, measure)))
+    origin.ship = load(origin.folder)
+    assert codex.poll(origin.ship, clock=lambda: TODAY, fetcher=publisher.fetcher) == TOMORROW
+    codex.poll(origin.ship, clock=lambda: TOMORROW, fetcher=publisher.fetcher)
+    assert measured == list(codex_cases.CASES) and state(origin)['qualification'] == 'passed'
+    assert (origin.folder / 'ship.toml').read_bytes() == declaration
+    assert len(disposable) == 1 and not disposable[0].exists()
+    row = state(origin)['candidate']
+    release = codex.release(row, codex_cases.contract())
+    receipt = release_qualification.retained_receipt(origin.ship, release, 'codex-release')
+    assert receipt is not None and set(receipt['cases']) == set(codex_cases.CASES)
+
+
+def test_the_batch_qualification_is_one_attempt_a_day_and_has_no_other_entry(origin, monkeypatch, disposable):
+    publisher = Publisher()
+    attempts = []
+
+    def measure(case, *_):
+        attempts.append(case)
+        raise release_qualification.Held('generated hold')
+
+    monkeypatch.setattr(codex_cases, 'driver', lambda *args: nullcontext((None, measure)))
+    origin.ship = load(origin.folder)
+    codex.poll(origin.ship, clock=lambda: TODAY, fetcher=publisher.fetcher)
+    codex.poll(origin.ship, clock=lambda: TOMORROW, fetcher=publisher.fetcher)
+    assert attempts == ['launch'] and state(origin)['qualification'] == 'held'
+    row, pin = codex.saved_candidate(origin.folder / 'runtime')
+    release = codex.release(row, codex_cases.contract())
+    day = TOMORROW.date().isoformat()
+    again = release_qualification.qualify_fixed(origin.ship, origin.tmp / 'by-hand', release, 'codex-release',
+                                                claimed_day=day, discovered=pin)
+    assert again == 'held' and attempts == ['launch']  # the case it stopped in stays reserved for review
+    with pytest.raises(release_qualification.Held):  # no entry but the batch's own, whoever asks
+        release_qualification.qualify_fixed(origin.ship, origin.tmp / 'by-hand', release, 'codex-release')
+    for options in ({'claimed_day': day}, {'discovered': pin}):
+        with pytest.raises(release_qualification.Held):
+            release_qualification.qualify_fixed(origin.ship, origin.tmp / 'by-hand', release, 'codex-release',
+                                                **options)
+    assert attempts == ['launch'] and len(disposable) == 1
+
+
+def test_a_second_ask_on_the_claimed_day_is_deferred(origin, monkeypatch, disposable):
+    publisher = Publisher()
+    monkeypatch.setattr(codex_cases, 'driver', lambda *args: nullcontext((None, lambda case, *_: case.encode())))
+    origin.ship = load(origin.folder)
+    codex.poll(origin.ship, clock=lambda: TODAY, fetcher=publisher.fetcher)
+    codex.poll(origin.ship, clock=lambda: TOMORROW, fetcher=publisher.fetcher, qualify=lambda *a: 'deferred')
+    row, pin = codex.saved_candidate(origin.folder / 'runtime')
+    release = codex.release(row, codex_cases.contract())
+    day = TOMORROW.date().isoformat()
+    ask = lambda day: release_qualification.qualify_fixed(origin.ship, origin.tmp / 'q', release, 'codex-release',
+                                                          claimed_day=day, discovered=pin)
+    assert ask(day) == 'passed' and ask(day) == 'passed' and len(disposable) == 1
+    path = next((origin.folder / 'runtime/program-releases/codex').glob('fixed-qualification-*/state.json'))
+    saved = json.loads(path.read_text())
+    assert (saved['used_date'], saved['failures']) == (day, 0)
+
+
+def test_a_discovered_candidate_must_be_the_saved_verified_one(origin):
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+    poll(origin, publisher, TOMORROW)
+    row, pin = codex.saved_candidate(origin.folder / 'runtime')
+    release = codex.release(row, codex_cases.contract())
+    stable = origin.ship.program_pins['codex']
+    for wrong_release, wrong_pin in ((replace(release, version='0.177.0'), pin), (release, stable)):
+        with pytest.raises(release_qualification.Held):
+            codex_cases.require_discovered(origin.ship, wrong_release, wrong_pin)
+    codex_cases.require_discovered(origin.ship, release, pin)
+    with pytest.raises(ShipError):
+        daily_live.invoke(origin.ship, 'codex', origin.tmp / 'x', artifact=stable, discovered=True,
+                          exercise=lambda *a: None)
+
+
+def test_the_fixed_cases_observe_one_bounded_generated_order(origin, monkeypatch, disposable):
+    """The registered driver itself, on a generated Codex record: every case reads the ship's own readers."""
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    from quarterdeck import post, record_owner
+    from quarterdeck.harness.types import Screen
+    from . import test_codex_completed_items_ordinary as shape
+
+    at = datetime(2030, 1, 2, 16, 5, tzinfo=UTC)
+    stamp = lambda seconds: (at + timedelta(seconds=seconds)).isoformat()
+    probed = Mock()
+    pane = SimpleNamespace(id='%1', pid=5)
+    clock = [at + timedelta(seconds=1)]
+    monkeypatch.setattr(post, 'now', lambda: clock[0])
+    monkeypatch.setattr('quarterdeck.door.Door.screen', lambda self: Screen('', box='', working=False))
+    monkeypatch.setattr(record_owner, 'pinned_reader', lambda seat, record: 'codex')
+    monkeypatch.setattr(codex_cases, '_now', lambda: at + timedelta(seconds=10))
+
+    @contextmanager
+    def temporary(ship, tmux, spec, orders, purpose, *, installed_version, check_inbox):
+        assert disposable_lease.refusal(ship) is None and check_inbox and purpose == 'release qualification'
+        assert spec.harness == 'codex' and spec.pools == ('subscription',)
+        home = ship.runtime / 'generated-case'
+        home.mkdir(parents=True)
+        launch = SimpleNamespace(argv=[str(ship.program_pins['codex'].path)], version=installed_version, when=at)
+        seat = SimpleNamespace(name=spec.name, ship=ship, home=home, tmux=tmux, harness=CodexHarness(), is_up=True,
+                               launched=lambda: launch, pane=lambda: pane, record=lambda: home / 'rollout.jsonl')
+        yield seat
+
+    def probe(ship, seat, orders, *, minimal, input_bytes, patience):
+        assert minimal and input_bytes == codex_cases.LIMITS.order_bytes
+        assert seat._startup_input_bytes == codex_cases.LIMITS.opening_bytes
+        probed()
+        store = post.Store(ship.runtime)
+        order = store.new('order', 'ship', seat.name, 'Write the generated proof.')
+        orders.append(order)
+        rows = [
+            {'type': 'session_meta', 'timestamp': stamp(1), 'payload': {'id': 'generated-session'}},
+            {'type': 'event_msg', 'timestamp': stamp(2), 'payload': {'type': 'task_started'}},
+            {'type': 'response_item', 'timestamp': stamp(2), 'payload': {
+                'type': 'message', 'role': 'user',
+                'content': [{'type': 'input_text', 'text': post.delivered_forms(order)[0]}]}},
+            {'type': 'response_item', 'timestamp': stamp(3), 'payload': {
+                'type': 'function_call', 'call_id': 'generated-call', 'name': 'shell', 'arguments': '{}'}},
+            {'type': 'response_item', 'timestamp': stamp(4), 'payload': {
+                'type': 'function_call_output', 'call_id': 'generated-call', 'output': 'generated'}},
+            {'type': 'event_msg', 'timestamp': stamp(5), 'payload': {'type': 'token_count', 'rate_limits': {
+                'limit_id': 'codex', 'primary': {'window_minutes': 300, 'used_percent': 1,
+                                                 'resets_at': int((at + timedelta(hours=5)).timestamp())},
+                'secondary': {'window_minutes': 10080, 'used_percent': 2,
+                              'resets_at': int((at + timedelta(days=7)).timestamp())}}}},
+            {'type': 'event_msg', 'timestamp': stamp(6), 'payload': {'type': 'task_complete'}},
+        ]
+        (seat.home / 'rollout.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        clock[0] = at + timedelta(seconds=4)  # the report the seat sends inside its turn
+        store.new('report', seat.name, 'ship', 'Written.', re=order.id)
+        return [SimpleNamespace(passed=True)]
+
+    monkeypatch.setattr(codex_cases, 'temporary_seat', temporary)
+    monkeypatch.setattr(codex_cases.check, 'probe', probe)
+    publisher = Publisher()
+    origin.ship = load(origin.folder)
+    codex.poll(origin.ship, clock=lambda: TODAY, fetcher=publisher.fetcher)
+    codex.poll(origin.ship, clock=lambda: TOMORROW, fetcher=publisher.fetcher)
+    campaign = next((origin.folder / 'runtime/program-releases/codex').glob('fixed-qualification-*/state.json'))
+    assert state(origin)['qualification'] == 'passed', campaign.read_text()
+    probed.assert_called_once()
+    row = state(origin)['candidate']
+    receipt = release_qualification.retained_receipt(origin.ship, codex.release(row, codex_cases.contract()),
+                                                     'codex-release')
+    assert set(receipt['cases']) == set(codex_cases.CASES)
+
+
+@pytest.mark.parametrize('activated,first', [
+    (datetime(2026, 12, 12, 23, 59, tzinfo=UTC), datetime(2026, 12, 13, 16, tzinfo=UTC)),  # Sat 16:59 MST: Sun 09:00
+    (datetime(2026, 12, 13, 0, 0, tzinfo=UTC), datetime(2026, 12, 14, 16, tzinfo=UTC)),  # Sat 17:00 MST: Mon 09:00
+    (datetime(2026, 12, 13, 15, 0, tzinfo=UTC), datetime(2026, 12, 14, 16, tzinfo=UTC)),
+])
+def test_the_first_eligible_batch_follows_the_first_day_deferral(origin, activated, first):
+    publisher = Publisher()
+    assert poll(origin, publisher, activated)[0] == first
+    for before in (first - timedelta(minutes=1), first.replace(hour=0)):
+        if before.date() > activated.date():
+            assert poll(origin, publisher, before)[0] == first and publisher.seen == []
+    _, calls = poll(origin, publisher, first)
+    assert len(calls) == 1 and calls[0][2] == first.date().isoformat() and publisher.seen
+
+
+def test_the_service_pass_only_starts_the_batch_in_the_background(origin):
+    import threading
+
+    started, release, seen = threading.Event(), threading.Event(), []
+    due = TOMORROW
+
+    def slow(ship):
+        seen.append(ship)
+        started.set()
+        assert release.wait(10)
+        return due
+
+    schedule = codex.Schedule(poll=slow, now=lambda: TODAY)
+    ship = load(origin.folder)
+    schedule.tick(ship)  # returns while the batch is still running
+    assert started.wait(10) and schedule.worker.is_alive()
+    schedule.tick(ship)  # one batch at a time
+    release.set()
+    schedule.worker.join(10)
+    assert seen == [ship] and schedule.next_due == due
+    schedule.tick(ship)  # not due again before its next window
+    assert seen == [ship]
+
+
+def test_an_undeclared_verifier_holds_before_any_request(origin):
+    text = (origin.folder / 'ship.toml').read_text()
+    (origin.folder / 'ship.toml').write_text(text[:text.index('[release_verifier]')])
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+    poll(origin, publisher, TOMORROW)
+    assert state(origin)['error'] == 'release verifier or trust root unavailable' and publisher.seen == []

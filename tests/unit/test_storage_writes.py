@@ -125,6 +125,8 @@ def test_only_the_four_fixed_call_sites_can_reach_the_forced_storage_helper():
                              'harness/claude_release.py:_directory', 'harness/claude_release.py:_publish',
                              'harness/claude_release.py:_publish', 'harness/claude_release.py:_publish',
                              'harness/claude_release.py:_write_state', 'harness/claude_release.py:_write_state',
+                             # The Codex publisher's one barrier: its unpacked tree, publication and daily claim.
+                             'harness/codex_release.py:_sync',
                              'post_dir.py:_replace_bytes', 'post_dir.py:_replace_bytes',
                              'seat_files.py:_write', 'seat_files.py:_write',
                              # A start's attempt: each file created whole and synced with its folder, and the gate's

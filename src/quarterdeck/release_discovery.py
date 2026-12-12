@@ -160,12 +160,16 @@ class Schedule:
             return
         if self.worker is not None and self.worker.is_alive() or self.next_due is not None and self.now() < self.next_due:
             return
-        self.worker = threading.Thread(target=self._work, args=(ship.runtime, ship.program_pins.get(self.source)),
+        self.worker = threading.Thread(target=self._work, args=self.arguments(ship),
                                        name='program-release-discovery', daemon=True)
         self.worker.start()
 
-    def _work(self, runtime, pin):
+    def arguments(self, ship):
+        """What the poll reads, taken on the service pass; a source that also qualifies takes the whole ship."""
+        return ship.runtime, ship.program_pins.get(self.source)
+
+    def _work(self, *arguments):
         try:
-            self.next_due = self.poll(runtime, pin)
+            self.next_due = self.poll(*arguments)
         except self.errors:
             self.next_due = self.now() + RETRY

@@ -25,13 +25,17 @@ def provider_wait_reader(harness: str):
 
 
 def supports_program_pin(adapter) -> bool:
-    return adapter.name == 'opencode' or hasattr(adapter, 'with_program_pin')
+    return adapter.name in ('opencode', 'codex') or hasattr(adapter, 'with_program_pin')
 
 
 def with_program_pin(adapter, pin):
     if adapter.name == 'opencode':
         from .opencode_program import PinnedOpenCode
         return PinnedOpenCode(pin)
+    if adapter.name == 'codex':
+        # Launch-only: the pinned entry point leaves the Codex record reader (harness/codex.py) unchanged.
+        from .codex_program import PinnedCodex
+        return PinnedCodex(pin)
     return adapter.with_program_pin(pin)
 
 

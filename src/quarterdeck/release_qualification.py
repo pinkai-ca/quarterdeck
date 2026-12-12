@@ -198,24 +198,47 @@ def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None,
     return _run(origin, scratch, release, campaign, cases, driver, now=now, qd=qd)
 
 
-def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool=None):
-    """Use only the registered adapter's fixed driver and case contract."""
+def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool=None, claimed_day=None,
+                  discovered=None):
+    """Use only the registered adapter's fixed driver and case contract.
+
+    A publisher batch that has already claimed its day passes that day (``claimed_day``) and the verified bundle
+    it staged (``discovered``): the attempt then belongs to that claim, at most one a day, and never defers again.
+    """
     from .harness.release_sources import qualification_suite
 
     suite = qualification_suite(release.program)
     if suite is None or (contract := suite.contract()) != release.contract:
         raise Held('fixed qualification contract is unavailable or changed')
-    if pool is None:
+    if (claimed_day is None) != (discovered is None) or discovered is not None and pool is not None:
+        raise Held('a discovered candidate is qualified only inside its own claimed batch')
+    if discovered is not None:
+        suite.require_discovered(origin, release, discovered)
+    elif pool is None:
         suite.require_origin(origin, release)
     else:
         suite.require_origin(replace(origin, pools={pool: origin.pool(pool)}), release)
     if not LABEL.fullmatch(campaign):
         raise ValueError('invalid release campaign')
     return _run(origin, scratch, release, campaign, suite.CASES, suite.driver,
-                measurement_contract=contract, now=now, qd=qd, pool=pool)
+                measurement_contract=contract, now=now, qd=qd, pool=pool, claimed_day=claimed_day,
+                discovered=discovered)
 
 
-def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None, pool=None):
+def _batch_claim(day):
+    """The claim a publisher batch already made for ``day``: one attempt that day, recorded before it starts."""
+    def claim(state, now, write):
+        used = discovery.used_day(state.used_date)
+        if discovery.used_day(day) is None or used is not None and used >= discovery.used_day(day):
+            return None
+        claimed = replace(state, used_date=day, result='attempting', failures=min(state.failures + 1, 6))
+        write(claimed)
+        return claimed
+    return claim
+
+
+def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None, pool=None,
+         claimed_day=None, discovered=None):
     names = _cases(cases)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     fixed = measurement_contract is not None
@@ -251,7 +274,7 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                 return 'held'
             elif state.result == 'passed':
                 return 'passed'
-            elif discovery.claim_day(state, now, save) is None:
+            elif (discovery.claim_day if claimed_day is None else _batch_claim(claimed_day))(state, now, save) is None:
                 return 'deferred'
 
             def exercise(copied, tmux, executable, env):
@@ -275,10 +298,18 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                 save(replace(state, result=outcome, teardown_pending=not removed))
 
             try:
-                pin = _check_pin(origin, release)
+                if discovered is None:
+                    pin = _check_pin(origin, release)
+                else:
+                    pin = discovered
+                    if pin.sha256 != release.bundle_digest:
+                        raise Held('the discovered bundle is not the release under qualification')
+                    pin.verified()
                 save(replace(state, teardown_pending=True))
                 run = daily_live.invoke(origin, release.program, scratch, qd, exercise=exercise,
-                                        after_teardown=teardown, artifact=pin, **({'pool_name': pool} if pool else {}))
+                                        after_teardown=teardown, artifact=pin,
+                                        **({'pool_name': pool} if pool else {}),
+                                        **({'discovered': True} if discovered is not None else {}))
             except (OSError, ShipError):
                 save(replace(state, result='held'))
                 return 'held'

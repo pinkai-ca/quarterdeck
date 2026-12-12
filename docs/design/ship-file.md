@@ -8,7 +8,7 @@ A page of [the design](../DESIGN.md).
 
 ### Program executables
 
-Claude Code, Grok Build and OpenCode 1 support optional program pins. Copy the release's executable into `runtime/programs/` beside `ship.toml`. The directory must belong to the ship's user and have mode `0700`. The copy must be an owned regular file with mode `0500`. Compute its SHA-256 with `sha256sum` and use all 64 hexadecimal digits in the declaration.
+Claude Code, Codex, Grok Build and OpenCode 1 support optional program pins. Copy the release's executable into `runtime/programs/` beside `ship.toml`. The directory must belong to the ship's user and have mode `0700`. The copy must be an owned regular file with mode `0500`. Compute its SHA-256 with `sha256sum` and use all 64 hexadecimal digits in the declaration.
 
 ```toml
 [programs.claude]
@@ -28,17 +28,25 @@ sha256 = "<64 hexadecimal digits from bundle_digest>"
 
 Launch, resume, version probes and native checks use the verified entry point. The OpenCode updater is disabled for launch and version probes. A disposable or tended ship stages the complete verified tree and uses its own copy. A jailed launch mounts its verified bundle or single executable read-only at the declared location.
 
+Codex is pinned as its package bundle, with `bin/codex` as the entry and its companions beside it in the same verified tree. The bundle root is named `codex-<version>-<target>-<digest>`, and the version a release look compares with comes from that name. To pin the standalone release already in use, copy it with `quarterdeck.harness.codex_release.stage_installed(runtime, source)`. The source is a directory such as `~/.codex/packages/standalone/releases/0.166.0-x86_64-unknown-linux-musl`, holding exactly `bin/codex` and `bin/codex-code-mode-host`. The copy reads the source and never writes it, runs nothing, and returns the path and digest for the declaration. Once `[programs.codex]` is declared, every managed launch and version probe of Codex uses that copy, never the standalone `current` link. A version probe runs it with an empty environment. A missing or changed bundle holds the launch.
+
+```toml
+[programs.codex]
+path = "runtime/programs/codex-0.166.0-x86_64-unknown-linux-musl-<digest>/bin/codex"
+sha256 = "<the same 64 hexadecimal digits>"
+```
+
 ### Publisher release staging
 
-A ship can opt in to staging releases from Claude Code's native `latest` channel
-and the OpenCode 1 publisher.
+A ship can opt in to staging releases from Claude Code's native `latest` channel,
+the OpenCode 1 publisher and openai/codex's signed releases.
 
 ```toml
 [ship]
 release_sources = ["claude"]
 ```
 
-The list accepts `claude` and `opencode` once each. An omitted or empty list leaves
+The list accepts `claude`, `opencode` and `codex` once each. An omitted or empty list leaves
 discovery off. Claude uses the versioned active pin, for example
 `runtime/programs/claude-2.1.317`, to decide which releases are newer. The
 service of an untended ship can look once per UTC date, at or after 16:00 UTC.
@@ -72,6 +80,44 @@ match the exact candidate, reader contract, and route and the copy is cleaned
 up. An interrupted case remains reserved for review. A startup record can be
 read up to 4 MiB. Each case can supply at most 256 KiB of evidence, of which
 the receipt keeps the length and digest.
+
+Codex runs one batch per due UTC day, under the same daily claim and first-day
+deferral: discovery and qualification together, in the service's background,
+never on its pass. It needs a declared `[programs.codex]` pin, whose version is
+the one a release must exceed, and a declared verifier:
+
+```toml
+[release_verifier]
+cosign = "runtime/programs/cosign-v3.1.4"
+cosign_sha256 = "<SHA-256 of that cosign executable>"
+trusted_root = "runtime/programs/sigstore-trusted-root.json"
+trusted_root_sha256 = "<SHA-256 of that Sigstore trusted_root.json>"
+```
+
+Both files lie directly in `runtime/programs`: cosign as an owned executable in
+mode `0500`, the trust root as an owned file in mode `0400`. Without them the
+batch holds before any request. The batch records its day in `runtime/program-releases/codex/state.json` before any request. A
+batch that stops holds with `release attempt interrupted`, and a restart does
+not claim that day again. The batch takes the release that GitHub lists as
+openai/codex's latest stable `rust-v<version>`. A release at or below the pin
+is reported, never installed. The batch downloads the package archive
+`codex-package-<target>.tar.zst` and its `.sigstore` bundle, verifies both
+([Codex release provenance](harnesses.md#codex-release-provenance)), and
+unpacks the archive into a new private tree. It publishes the tree once as
+`runtime/programs/codex-<version>-<target>-<digest>`. The saved `candidate`
+keeps the archive's SHA-256, the signing identity and log entry, the verifier
+and trust root digests and the installed tree's bundle digest apart. On a later
+day, the same listed archive and bundle reuse the verified tree after a full
+verification.
+
+The same batch then qualifies that exact candidate once in a disposable ship,
+on the [Codex case contract](harnesses.md#codex-release-qualification). The
+disposable alone declares the candidate as its `[programs.codex]` pin, and the
+origin's file is not changed. An attempt is recorded by artifact digest and
+contract, at most one a day. A case it stopped in stays reserved for review.
+A passed receipt proves the exact candidate for an explicitly chosen throwaway
+launch. The declared pin stays in use until a reviewed declaration changes it.
+There is no other entry to this qualification.
 
 A staged Claude Code release can be qualified in a disposable ship through the
 [Claude Code case contract](harnesses.md#claude-code-release-qualification).

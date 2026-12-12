@@ -358,6 +358,7 @@ class Ship:
     public_title_withheld_terms: tuple[str, ...] = ()
     program_candidates: dict[str, ProgramPin] = field(default_factory=dict)
     release_qualification: object | None = None  # [release_qualification], opt-in disposable witness
+    release_verifier: object | None = None  # [release_verifier], the pinned signature verifier and trust root
 
     def artifact(self, program: str, digest: str) -> ProgramPin | None:
         for pin in (self.program_pins.get(program), self.program_candidates.get(program)):
@@ -647,6 +648,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         raise ShipError("ship.post_index must be true or false")
     pins, candidates = _programs(data.get('programs', {}), folder)
     from .harness.claude_qualification import declaration as qualification_declaration
+    from .harness.codex_signature import declaration as verifier_declaration
     return Ship(
         folder=folder,
         name=head.get("name", folder.name),
@@ -671,6 +673,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         program_candidates=candidates,
         release_sources=_release_sources(head.get("release_sources", [])),
         release_qualification=qualification_declaration(data.get("release_qualification"), seats),
+        release_verifier=verifier_declaration(data.get("release_verifier"), folder),
         resting_subscription_hold_unit=_resting_subscription_hold_unit(head.get("resting_subscription_hold_unit")),
         tended_by=_tender_name(head.get("tended_by"), folder),
         public_title_withheld_terms=_public_title_withheld_terms(head.get("public_title_withheld_terms", [])),

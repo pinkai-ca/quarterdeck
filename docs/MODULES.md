@@ -15,7 +15,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `compaction_alert.py` | an idle seat that is ready for a fresh start by hand: one report to the systems seats for each such reading, and a named alarm while no systems seat is up |
 | `cost_evidence.py` | a turn's cost evidence, kept beside the Ledger's turns |
 | `credential.py` | the one link a seat shares with its pool, reseeded and relinked on the tick, never from a jailed seat, a seat on an endpoint pool, or a launch naming a pool not declared for the seat. Directory locking for subscription refreshes across ships. Metadata-only review holds and their audited release |
-| `daily_live.py` | daily live checks and disposable qualification setup, including staging an exact promoted artifact for a named route |
+| `daily_live.py` | daily live checks and disposable qualification setup, including staging an exact promoted artifact for a named route, or a verified discovered candidate declared only in the throwaway |
 | `delivery_hold.py` | the per-seat hold of ordinary deliveries between a qualifying handoff and the seat's fresh start: the drop-time proof `qd post` writes beside a self-handoff (the posting process's descent and its open turn), consumed once under the seat's admission; the hold armed only once the handoff is published, one per request and per handoff, bound to its launch and boot for ten minutes; the gate the door, a resend, the inbox watch and its wake consult, which ship messages, alarms and the operator's own posts pass; the held posts carried in the successor's index; the takeover by a fresh start under the admission it owns; and its end by the deadline, a new boot or launch, the matching refusal before start, another unusable request or `qd fresh --cancel` |
 | `desk_request.py` | parses terminal requests, resolves the desk, reads bounded UTF-8 input, and finds and receipts replies |
 | `doctor.py` | `qd doctor`, the installation checked and handed to a seat to fix |
@@ -226,7 +226,7 @@ The modules that the framework table does not list, the module of each part amon
 | `receipt_refresh.py` | the service's progress through one closed-record receipt pass per framework revision |
 | `recovery.py` | one native continuation after a proved thinking exhaustion, through the door's journal |
 | `release_discovery.py` | shared publisher polling schedule, daily claims, bounded downloads and release state files |
-| `release_qualification.py` | disposable qualification runs, bounded case evidence and exact eligibility receipts |
+| `release_qualification.py` | disposable qualification runs, bounded case evidence and exact eligibility receipts, including one attempt inside a publisher batch's claimed day |
 | `relaunch_intent.py` | a relaunch the service makes as one section a stop waits out: its intent written and a line logged before the down, a line after the up, and an intent a killed service left finished once by the next service, or said on the status line |
 | `request_answers.py` | a request's answer file: read whole by its own waiting client, removed only while its name still holds the file that was read, and listed by `qd status` for the last hour without its text |
 | `request_queue.py` | one owner for queued seat requests, their visible waits and their answers |
@@ -298,6 +298,10 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `closed_record.py` | whether a payload is absent from a closed launch's record |
 | `codex_editor.py` | Codex's measured curly quote wraps in the whole composer, for the door |
 | `codex_screen_forms.py` | Codex's measured provider-wait menu, bound to the launch and read by the door |
+| `codex_program.py` | Codex launch and version probes using the verified package bundle in `[programs.codex]` |
+| `codex_release.py` | the Codex package bundle's bootstrap, and the daily batch that discovers, verifies, unpacks, publishes and qualifies a signed release |
+| `codex_signature.py` | the Codex release signature: the pinned verifier and trust root, and the exact signing identity read from the bundle |
+| `codex_cases.py` | the fixed Codex qualification cases on one bounded ordinary order, and the contract that binds them |
 | `opencode_cases.py` | fixed ordinary OpenCode qualification cases and the input limits bound to their contract |
 | `opencode_program.py` | OpenCode 1 launch and version probes using a verified executable or bundle |
 | `opencode_release.py` | OpenCode publisher verification, candidate staging and local-route qualification |
