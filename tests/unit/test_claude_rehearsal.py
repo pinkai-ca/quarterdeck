@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,17 +26,36 @@ BUNDLE = SimpleNamespace(pin=SimpleNamespace(path=Path('/synthetic/claude-9.9.9-
 
 
 NO_SUCH_PID = 4194305  # above Linux's pid_max: a server identity no real process can have
+STAND_INS = []  # every stand-in server process started, ended after each test whatever it did
+
+
+@pytest.fixture(autouse=True)
+def _stand_in_servers_end():
+    yield
+    while STAND_INS:
+        process = STAND_INS.pop()
+        if process.poll() is None:
+            process.kill()
+        process.wait()
 
 
 class Tmux:
-    """A private tmux server's stand-in: it records the window it is asked for and shows scripted screens."""
+    """A private tmux server's stand-in: it records the window it is asked for and shows scripted screens. Its server
+    is one real process of its own, started at the first look and ended by close, so a registration of it is proved
+    and its end is proved too: a pid that never ends would rightly keep the start's folder."""
 
     def __init__(self, screens, dead=False):
         self.screens, self.dead, self.windows, self.closed = list(screens), dead, [], False
-        self.socket = '/synthetic/socket'
+        self.socket, self.process = '/synthetic/socket', None
 
     def server_pid(self):
-        return NO_SUCH_PID
+        if self.closed:
+            return None
+        if self.process is None:
+            self.process = subprocess.Popen(['sleep', '600'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL, start_new_session=True)
+            STAND_INS.append(self.process)
+        return self.process.pid
 
     def new_session(self, name, *, default_size):
         self.size = default_size
@@ -50,6 +70,9 @@ class Tmux:
 
     def close(self):
         self.closed = True
+        if self.process is not None and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
         return 'closed'
 
 
@@ -439,7 +462,9 @@ class Recorded(Tmux):
 
     def server_pid(self):
         self.observed += 1
-        return self.pids.pop(0) if len(self.pids) > 1 else (self.pids[0] if self.pids else NO_SUCH_PID)
+        if not self.pids:
+            return super().server_pid()
+        return self.pids.pop(0) if len(self.pids) > 1 else self.pids[0]
 
     def new_window(self, *args, **kwargs):
         self.order.append('window')
@@ -470,7 +495,7 @@ def test_the_server_is_registered_once_before_its_window_through_every_observati
     tmux = Recorded([SCREENS['sign-in-screen']])
     reading = recorded_start(tmp_path, tmux, Servers(tmux), 'once')
     assert reading['verdict'] == 'passed' and reading['closed'] == 'closed'
-    assert tmux.order == [('server', '/synthetic/socket', NO_SUCH_PID), 'window']  # once, and before the window
+    assert tmux.order == [('server', '/synthetic/socket', tmux.process.pid), 'window']  # once, and before the window
     assert tmux.observed >= 3  # observed again after the window, at each read and at the close, never re-recorded
 
 
