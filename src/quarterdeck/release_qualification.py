@@ -199,11 +199,13 @@ def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None,
 
 
 def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool=None, claimed_day=None,
-                  discovered=None):
+                  discovered=None, consume=None):
     """Use only the registered adapter's fixed driver and case contract.
 
     A publisher batch that has already claimed its day passes that day (``claimed_day``) and the verified bundle
     it staged (``discovered``): the attempt then belongs to that claim, at most one a day, and never defers again.
+    ``consume`` is called once the attempt is due and before its claim is written: a one-use authorization that
+    must be spent, durably, before the native attempt. Nothing calls it when no attempt begins.
     """
     from .harness.release_sources import qualification_suite
 
@@ -212,6 +214,8 @@ def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool
         raise Held('fixed qualification contract is unavailable or changed')
     if (claimed_day is None) != (discovered is None) or discovered is not None and pool is not None:
         raise Held('a discovered candidate is qualified only inside its own claimed batch')
+    if consume is not None and claimed_day is None:
+        raise Held('a one-use authorization is spent only inside a claimed batch')
     if discovered is not None:
         suite.require_discovered(origin, release, discovered)
     elif pool is None:
@@ -222,15 +226,17 @@ def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool
         raise ValueError('invalid release campaign')
     return _run(origin, scratch, release, campaign, suite.CASES, suite.driver,
                 measurement_contract=contract, now=now, qd=qd, pool=pool, claimed_day=claimed_day,
-                discovered=discovered)
+                discovered=discovered, consume=consume)
 
 
-def _batch_claim(day):
+def _batch_claim(day, consume=None):
     """The claim a publisher batch already made for ``day``: one attempt that day, recorded before it starts."""
     def claim(state, now, write):
         used = discovery.used_day(state.used_date)
         if discovery.used_day(day) is None or used is not None and used >= discovery.used_day(day):
             return None
+        if consume is not None:
+            consume()  # spent before the claim: a stop between the two loses the authorization, never repeats it
         claimed = replace(state, used_date=day, result='attempting', failures=min(state.failures + 1, 6))
         write(claimed)
         return claimed
@@ -238,7 +244,7 @@ def _batch_claim(day):
 
 
 def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None, pool=None,
-         claimed_day=None, discovered=None):
+         claimed_day=None, discovered=None, consume=None):
     names = _cases(cases)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     fixed = measurement_contract is not None
@@ -274,7 +280,7 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                 return 'held'
             elif state.result == 'passed':
                 return 'passed'
-            elif (discovery.claim_day if claimed_day is None else _batch_claim(claimed_day))(state, now, save) is None:
+            elif (discovery.claim_day if claimed_day is None else _batch_claim(claimed_day, consume))(state, now, save) is None:
                 return 'deferred'
 
             def exercise(copied, tmux, executable, env):

@@ -117,7 +117,22 @@ origin's file is not changed. An attempt is recorded by artifact digest and
 contract, at most one a day. A case it stopped in stays reserved for review.
 A passed receipt proves the exact candidate for an explicitly chosen throwaway
 launch. The declared pin stays in use until a reviewed declaration changes it.
-There is no other entry to this qualification.
+The one other entry is a reviewed, one-use authorization. The code names each
+authorization by its exact official tag, target and published archive SHA-256;
+today there is one, `rust-v0.177.1` for `x86_64-unknown-linux-musl` with
+archive `1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587`.
+From an operator shell, `qd release-qualify-authorized codex TAG ARCHIVE_SHA256`
+takes the same lock as the daily batch and reads that tag's release by name,
+never the latest listing. It downloads, verifies, unpacks and publishes through the same
+path and keeps the same receipt in
+`runtime/program-releases/codex/authorized/<tag>-<target>.json`. The fixed
+qualification then runs once on the current day. The authorization is spent
+in that record, synchronized, when the attempt is due and before its claim is
+written, so before the native attempt. A stop after that leaves it spent, and a
+second use is refused. A failure before it, or no attempt due, leaves it
+unspent. The daily claim, its state and its schedule are not touched. The
+qualification receipt is the same one, keyed by the artifact and the contract,
+and the declared pin stays in use.
 
 A staged Claude Code release can be qualified in a disposable ship through the
 [Claude Code case contract](harnesses.md#claude-code-release-qualification).

@@ -1026,3 +1026,213 @@ def test_an_undeclared_verifier_holds_before_any_request(origin):
     poll(origin, publisher, TODAY)
     poll(origin, publisher, TOMORROW)
     assert state(origin)['error'] == 'release verifier or trust root unavailable' and publisher.seen == []
+
+
+# ---- the one reviewed, one-use operator qualification -----------------------------------------------------------
+
+TAG = f'rust-v{NEWER}'
+BY_TAG = f'{codex.API}/tags/{TAG}'
+
+
+@pytest.fixture
+def authorized(origin, monkeypatch):
+    """A generated publisher for the exact tag, an authorization naming its archive, and a deferred daily state."""
+    publisher = Publisher()
+    publisher.urls[BY_TAG] = publisher.urls.pop(codex.LATEST)  # the tag is the only listing the entry may read
+    digest = hashlib.sha256(publisher.archive).hexdigest()
+    monkeypatch.setattr(codex, 'AUTHORIZED', ((TAG, TARGET, digest),))
+    origin.ship = load(origin.folder)
+    codex.poll(origin.ship, clock=lambda: TODAY, fetcher=lambda *a: pytest.fail('the deferred day requests nothing'))
+    daily = (origin.folder / 'runtime/program-releases/codex/state.json').read_bytes()
+    return SimpleNamespace(publisher=publisher, digest=digest, daily=daily)
+
+
+def record(origin):
+    path = origin.folder / f'runtime/program-releases/codex/authorized/{TAG}-{TARGET}.json'
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def use(origin, authorized, qualify, digest=None, tag=TAG):
+    return codex.qualify_authorized(origin.ship, tag, digest or authorized.digest, fetcher=authorized.publisher.fetcher,
+                                    qualify=qualify, clock=lambda: TOMORROW)
+
+
+def test_the_authorized_release_is_read_by_its_tag_and_spent_once_before_its_attempt(origin, authorized, monkeypatch):
+    order, calls = [], []
+    real_unpack = codex.unpack
+    monkeypatch.setattr(codex, 'unpack', lambda *a: order.append('unpack') or real_unpack(*a))
+
+    def attempt(ship, row, pin, day, consume):
+        assert record(origin)['state'] == 'verified' and record(origin)['candidate'] == row
+        codex_cases.require_discovered(ship, codex.release(row, codex_cases.contract()), pin)  # the canonical check
+        consume()
+        assert record(origin)['state'] == 'consumed'  # durable before the native attempt
+        order.append('attempt')
+        calls.append((row, pin, day))
+        return 'passed'
+
+    result = use(origin, authorized, attempt)
+    base = f'{signing.REPOSITORY}/releases/download/{TAG}/codex-package-{TARGET}.tar.zst'
+    assert authorized.publisher.seen == [BY_TAG, f'{base}.sigstore', base]  # never the latest listing
+    assert order == ['unpack', 'attempt']
+    row, pin, day = calls[0]
+    assert day == TOMORROW.date().isoformat() and row['archive_sha256'] == authorized.digest
+    assert row['signing_identity'] == signing.identity(NEWER) and codex.staged(origin.folder / 'runtime', row) == pin
+    assert (result['state'], result['outcome'], result['qualification']) == ('consumed', 'passed', 'passed')
+    assert record(origin) == {k: v for k, v in result.items() if k != 'outcome'}
+    assert (origin.folder / 'runtime/program-releases/codex/state.json').read_bytes() == authorized.daily
+    assert load(origin.folder).program_pins['codex'].sha256 == origin.stable['sha256']
+
+    authorized.publisher.seen.clear()
+    with pytest.raises(codex.Refused, match='spent'):
+        use(origin, authorized, lambda *a: pytest.fail('a spent authorization never qualifies again'))
+    assert authorized.publisher.seen == [] and len(calls) == 1
+    assert (origin.folder / 'runtime/program-releases/codex/state.json').read_bytes() == authorized.daily
+
+
+def test_an_attempt_interrupted_after_it_starts_keeps_its_authorization_spent(origin, authorized):
+    def interrupted(ship, row, pin, day, consume):
+        consume()
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        use(origin, authorized, interrupted)
+    assert (record(origin)['state'], record(origin)['qualification']) == ('consumed', None)
+    with pytest.raises(codex.Refused, match='outcome unknown'):
+        use(origin, authorized, lambda *a: pytest.fail('no second attempt'))
+    assert (origin.folder / 'runtime/program-releases/codex/state.json').read_bytes() == authorized.daily
+
+
+def test_no_attempt_due_or_a_failure_before_it_leaves_the_authorization_unspent(origin, authorized, monkeypatch):
+    result = use(origin, authorized, lambda ship, row, pin, day, consume: 'deferred')
+    assert (result['state'], result['outcome']) == ('verified', 'deferred')
+    authorized.publisher.seen.clear()
+    authorized.publisher.urls[f'{signing.REPOSITORY}/releases/download/{TAG}/codex-package-{TARGET}.tar.zst'
+                              '.sigstore'] = encoded(bundle(authorized.digest, '0.177.0'))  # another release's signer
+    with pytest.raises(codex.Held) as held:
+        use(origin, authorized, lambda *a: pytest.fail('nothing is qualified that did not verify'))
+    assert held.value.reason is codex.Reason.SIGNATURE and record(origin)['state'] == 'verified'
+    assert (origin.folder / 'runtime/program-releases/codex/state.json').read_bytes() == authorized.daily
+    authorized.publisher.set(NEWER)
+    authorized.publisher.urls[BY_TAG] = authorized.publisher.urls.pop(codex.LATEST)
+    monkeypatch.setattr(codex, 'AUTHORIZED', ((TAG, TARGET, hashlib.sha256(authorized.publisher.archive).hexdigest()),))
+
+    def spent(ship, row, pin, day, consume):
+        consume()
+        return 'held'
+
+    assert use(origin, authorized, spent, digest=codex.AUTHORIZED[0][2])['state'] == 'consumed'
+
+
+@pytest.mark.parametrize('tag,digest,reason', [
+    ('rust-v0.177.0', None, 'no reviewed authorization'),
+    (TAG, '0' * 64, 'no reviewed authorization'),
+    (TAG.upper(), None, 'no reviewed authorization'),
+])
+def test_only_the_reviewed_tag_and_archive_are_taken(origin, authorized, tag, digest, reason):
+    with pytest.raises(codex.Refused, match=reason):
+        use(origin, authorized, lambda *a: pytest.fail('not authorized'), digest=digest, tag=tag)
+    assert authorized.publisher.seen == [] and record(origin) is None
+
+
+def test_the_authorization_holds_before_any_request_without_its_preconditions(origin, authorized, monkeypatch):
+    monkeypatch.setattr(codex.platform, 'machine', lambda: 'aarch64')
+    with pytest.raises(codex.Refused, match='no reviewed authorization'):
+        use(origin, authorized, lambda *a: pytest.fail('another target'))
+    monkeypatch.setattr(codex.platform, 'machine', lambda: 'x86_64')
+    with pytest.raises(codex.Refused, match='tended'):
+        codex.qualify_authorized(replace(origin.ship, tended_by='tender'), TAG, authorized.digest)
+    monkeypatch.setattr(codex, 'AUTHORIZED', (('rust-v0.166.0', TARGET, authorized.digest),))
+    with pytest.raises(codex.Refused, match='not newer'):
+        use(origin, authorized, lambda *a: pytest.fail('no downgrade'), tag='rust-v0.166.0')
+    monkeypatch.setattr(codex, 'AUTHORIZED', ((TAG, TARGET, authorized.digest),))
+    with release_discovery.poll_lock(origin.folder / 'runtime/program-releases/codex/poll.lock') as held:
+        assert held
+        with pytest.raises(codex.Refused, match='lock is held'):
+            use(origin, authorized, lambda *a: pytest.fail('the batch holds the lock'))
+    text = (origin.folder / 'ship.toml').read_text()
+    (origin.folder / 'ship.toml').write_text(text[:text.index('[release_verifier]')])
+    origin.ship = load(origin.folder)
+    with pytest.raises(codex.Held):
+        use(origin, authorized, lambda *a: pytest.fail('no verifier'))
+    assert authorized.publisher.seen == [] and record(origin) is None
+
+
+def test_the_one_use_attempt_runs_the_real_fixed_cases_in_the_disposable_only(origin, authorized, monkeypatch,
+                                                                              disposable):
+    declaration = (origin.folder / 'ship.toml').read_bytes()
+    measured = []
+
+    def measure(case, copied, *_):
+        assert record(origin)['state'] == 'consumed'
+        candidate = copied.program_pins['codex']
+        assert candidate.sha256 == record(origin)['candidate']['bundle_digest'] != origin.stable['sha256']
+        measured.append(case)
+        return case.encode()
+
+    monkeypatch.setattr(codex_cases, 'driver', lambda *args: nullcontext((None, measure)))
+    result = codex.qualify_authorized(origin.ship, TAG, authorized.digest, fetcher=authorized.publisher.fetcher,
+                                      clock=lambda: TOMORROW)
+    assert measured == list(codex_cases.CASES) and result['qualification'] == 'passed'
+    assert (origin.folder / 'ship.toml').read_bytes() == declaration and len(disposable) == 1
+    assert (origin.folder / 'runtime/program-releases/codex/state.json').read_bytes() == authorized.daily
+    release = codex.release(result['candidate'], codex_cases.contract())
+    receipt = release_qualification.retained_receipt(origin.ship, release, 'codex-release')
+    assert receipt is not None and set(receipt['cases']) == set(codex_cases.CASES)  # the one canonical receipt
+    with pytest.raises(codex.Refused):
+        codex.qualify_authorized(origin.ship, TAG, authorized.digest, fetcher=authorized.publisher.fetcher)
+    assert len(disposable) == 1
+
+
+def test_a_spent_claim_comes_before_the_qualification_claim_and_only_when_an_attempt_is_due():
+    from quarterdeck.release_qualification import _batch_claim
+
+    events = []
+    state = SimpleNamespace(used_date=None, failures=0, result='')
+    claim = _batch_claim('2030-01-02', lambda: events.append('spent'))
+    with pytest.raises(TypeError):  # SimpleNamespace is no dataclass: only the order matters here
+        claim(state, None, lambda value: events.append('claimed'))
+    assert events == ['spent']
+    events.clear()
+    assert _batch_claim('2030-01-02', lambda: events.append('spent'))(
+        SimpleNamespace(used_date='2030-01-02', failures=0, result=''), None, events.append) is None
+    assert events == []
+    with pytest.raises(release_qualification.Held):
+        release_qualification.qualify_fixed(None, None, SimpleNamespace(program='codex', contract=codex_cases.contract()),
+                                            'codex-release', consume=lambda: None)
+
+
+@pytest.mark.parametrize('outcome,code,words', [
+    ({'state': 'consumed', 'outcome': 'passed'}, 0, 'qualification passed: Codex 0.177.1'),
+    ({'state': 'consumed', 'outcome': 'held'}, 1, 'qualification held'),
+    ({'state': 'verified', 'outcome': 'deferred'}, 3, 'not spent'),
+    (codex.Refused('this authorization was spent at x'), 2, 'refused: this authorization was spent'),
+    (codex.Held(codex.Reason.SIGNATURE), 2, 'held: archive signature did not verify; the authorization is not spent'),
+])
+def test_the_operator_command_names_what_happened(monkeypatch, outcome, code, words):
+    from quarterdeck import cli
+
+    row = {'path': 'runtime/programs/x/bin/codex', 'bundle_digest': 'b' * 64, 'version': NEWER, 'target': TARGET,
+           'archive_sha256': 'a' * 64}
+
+    def qualify(ship, tag, digest):
+        assert (tag, digest) == (TAG, 'a' * 64)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return {**outcome, 'candidate': row, 'consumed_at': 'then'}
+
+    monkeypatch.setattr(cli, 'load_ship', lambda args: SimpleNamespace())
+    monkeypatch.setattr('quarterdeck.tended_access.caller', lambda: None)
+    monkeypatch.setattr(codex, 'qualify_authorized', qualify)
+    args = SimpleNamespace(program='codex', tag=TAG, archive_sha256='a' * 64)
+    assert words in cli.cmd_release_qualify_authorized(args) and getattr(args, 'exit_code', 0) == code
+    with pytest.raises(ShipError, match='no reviewed one-use'):
+        cli.cmd_release_qualify_authorized(SimpleNamespace(program='opencode', tag=TAG, archive_sha256='a' * 64))
+    monkeypatch.setattr('quarterdeck.tended_access.caller', lambda: 'worker')
+    with pytest.raises(ShipError, match='operator shell'):
+        cli.cmd_release_qualify_authorized(args)
+
+
+def test_the_reviewed_authorization_is_exactly_the_witnessed_release():
+    assert codex.AUTHORIZED == (('rust-v0.177.1', 'x86_64-unknown-linux-musl',
+                                 '1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587'),)

@@ -351,6 +351,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('seat')
     p.add_argument('pool')
     p.add_argument('proof', help='the completed wave’s native release-pair proof name')
+    p = verb('release-qualify-authorized', cmd_release_qualify_authorized,
+             'take and qualify one reviewed release, once, by its program, exact tag and archive digest')
+    p.add_argument('program')
+    p.add_argument('tag', help="the publisher's exact tag")
+    p.add_argument('archive_sha256', help="the published archive's SHA-256")
     p = verb('release-unfreeze', cmd_release_review, 'release a frozen wave after operator review')
     p.set_defaults(review_verb='release-unfreeze')
     p.add_argument('program')
@@ -826,6 +831,39 @@ def cmd_release_qualify_route(args: argparse.Namespace) -> str:
         raise ShipError('release route qualification is requested from an operator shell')
     ship = load_ship(args)
     return program_rollout.qualify_route(seat_of(ship, args.seat), args.pool, args.proof)
+
+
+def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:
+    from . import tended_access
+    from .harness import release_sources
+
+    if tended_access.caller() is not None:
+        raise ShipError('an authorized release is qualified from an operator shell')
+    source = release_sources.authorized(args.program)
+    if source is None:
+        raise ShipError(f'no reviewed one-use release authorization exists for {args.program}')
+    ship = load_ship(args)
+    try:
+        result = source.qualify_authorized(ship, args.tag, args.archive_sha256)
+    except source.Refused as refusal:
+        args.exit_code = 2
+        return f'refused: {refusal}'
+    except source.Held as hold:
+        args.exit_code = 2
+        return f'held: {hold.reason.value}; the authorization is not spent'
+    except OSError:
+        args.exit_code = 2
+        return 'held: release storage was unavailable; read the authorization record before trying again'
+    row = result['candidate']
+    if result['state'] != 'consumed':
+        args.exit_code = 3
+        return (f"verified {row['path']} (bundle {row['bundle_digest']}); no attempt began "
+                f"(qualification {result['outcome']}); the authorization is not spent")
+    if result['outcome'] != 'passed':
+        args.exit_code = 1
+    return (f"qualification {result['outcome']}: {source.DISPLAY_NAME} {row['version']} {row['target']}, archive "
+            f"{row['archive_sha256']}, bundle {row['path']} ({row['bundle_digest']}); "
+            f"authorization spent at {result['consumed_at']}")
 
 
 def cmd_release_review(args: argparse.Namespace) -> str:

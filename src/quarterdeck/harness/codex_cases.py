@@ -59,15 +59,27 @@ def require_origin(ship, release):
 
 
 def require_discovered(ship, release, pin):
-    """The release and bundle must be exactly the candidate the publisher batch saved, verified whole again."""
-    from .codex_release import release as candidate_release, saved_candidate
+    """The release and bundle must be exactly a verified candidate the ship saved, verified whole again.
 
-    saved = saved_candidate(ship.runtime)
-    if saved is None:
-        raise qualification.Held('no verified Codex candidate is saved')
-    row, staged = saved
-    if staged != pin or candidate_release(row, contract()) != release:
-        raise qualification.Held('fixed qualification differs from the verified publisher candidate')
+    That is the daily batch's saved candidate, or the candidate of a reviewed one-use authorization; both are the
+    same receipt from the same install path, and each is verified whole again here.
+    """
+    from .codex_release import Held, authorized_candidates, release as candidate_release, saved_candidate, staged
+
+    def rows():
+        for source in (lambda: [saved_candidate(ship.runtime)[0]], lambda: authorized_candidates(ship.runtime)):
+            try:
+                yield from source()
+            except (Held, OSError, TypeError):
+                continue
+
+    for row in rows():
+        try:
+            if candidate_release(row, contract()) == release and staged(ship.runtime, row) == pin:
+                return
+        except (Held, KeyError, TypeError):
+            continue
+    raise qualification.Held('fixed qualification differs from every verified Codex candidate')
 
 
 def _now():

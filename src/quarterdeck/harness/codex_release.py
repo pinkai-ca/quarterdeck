@@ -569,19 +569,24 @@ def _discover(ship, folder: discovery.Directory, programs: discovery.Directory, 
                 with suppress(Held):
                     return replace(state, version=candidate.version, result='unchanged', error=None,
                                    failures=0), staged(ship.runtime, previous)
-            archive, signed = _download(fetch, scratch.path, candidate, verifier_of(ship), run)
+            row, pin, result = _install(ship, fetch, scratch, programs, candidate, run)
         except transport.Held as error:
             raise _translate(error) from None
-        real = ship.runtime / 'programs'
-        prepared = real / STAGE / 'bundle'
-        prepared.mkdir(mode=0o700)
-        with open(archive, 'rb') as stream:
-            digest = unpack(stream, prepared, candidate)
-        existing = real / bundle_name(candidate.version, candidate.target, digest)
-        result = 'duplicate' if os.path.lexists(existing) else 'staged'
-        pin = _publish(programs, real, candidate.version, candidate.target, digest)
-        row = receipt(candidate, signed, pin, verifier_of(ship))
         return replace(state, version=candidate.version, result=result, error=None, failures=0, candidate=row), pin
+
+
+def _install(ship, fetch, scratch, programs, candidate: Candidate, run) -> tuple[dict, ProgramPin, str]:
+    """Download, verify, unpack and publish one exact candidate; the one path for every entry that installs."""
+    archive, signed = _download(fetch, scratch.path, candidate, verifier_of(ship), run)
+    real = ship.runtime / 'programs'
+    prepared = real / STAGE / 'bundle'
+    prepared.mkdir(mode=0o700)
+    with open(archive, 'rb') as stream:
+        digest = unpack(stream, prepared, candidate)
+    existing = real / bundle_name(candidate.version, candidate.target, digest)
+    result = 'duplicate' if os.path.lexists(existing) else 'staged'
+    pin = _publish(programs, real, candidate.version, candidate.target, digest)
+    return receipt(candidate, signed, pin, verifier_of(ship)), pin, result
 
 
 def verifier_of(ship):
@@ -650,6 +655,146 @@ def _poll(ship, root, folder, clock, fetcher, run, qualify) -> datetime:
             outcome = outcome if outcome in ('deferred', 'passed', 'held', 'busy', 'unresolved') else 'held'
         _write(folder, replace(found, qualification=outcome))
     return discovery.window(now.date() + DAY)
+
+
+# ---- one reviewed, one-use operator qualification ---------------------------------------------------------------
+
+# Each row is one reviewed authorization: an exact official tag, target and published archive SHA-256. It is spent
+# once, durably, before its native attempt, and never again. The daily batch, its claim and its state are untouched.
+AUTHORIZED = (
+    ('rust-v0.177.1', 'x86_64-unknown-linux-musl', '1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587'),
+)
+AUTHORIZATIONS = 'authorized'
+
+
+class Refused(Exception):
+    """The operator entry did nothing that needs undoing: not authorized, already spent, or busy."""
+
+
+def _authorization_name(tag: str, target: str) -> str:
+    return f'{tag}-{target}.json'
+
+
+def _record(folder: discovery.Directory, name: str, fields: dict) -> None:
+    """Publish one owned JSON record whole: the file and its folder synchronized before the rename is relied on."""
+    temporary = folder.path / f'.{name.removesuffix(".json")}.tmp'
+    temporary.unlink(missing_ok=True)
+    fd = discovery.owned_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    with os.fdopen(fd, 'w', encoding='ascii') as stream:
+        json.dump(fields, stream, allow_nan=False, sort_keys=True)
+        stream.write('\n')
+        stream.flush()
+        _sync(stream.fileno())
+    temporary.replace(folder.path / name)
+    _sync(folder.fd)
+
+
+def _read_record(folder: discovery.Directory, name: str) -> dict | None:
+    try:
+        fd = discovery.owned_file(folder.path / name, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    except discovery.UnownedFile:
+        raise Held(Reason.STORAGE) from None
+    with os.fdopen(fd, 'rb') as stream:
+        raw = stream.read(discovery.METADATA_BYTES + 1)
+    try:
+        if len(raw) > discovery.METADATA_BYTES:
+            raise ValueError('oversized')
+        row = json.loads(raw, object_pairs_hook=_unique)
+        if not isinstance(row, dict) or row.get('state') not in ('verified', 'consumed'):
+            raise ValueError('not an authorization record')
+        return row
+    except (ValueError, RecursionError):
+        raise Held(Reason.STORAGE) from None
+
+
+def authorized_candidates(runtime: Path) -> list[dict]:
+    """The verified candidate rows of authorizations, for the fixed qualification's identity check."""
+    try:
+        with _directory(runtime) as root, _state_folder(root) as folder, \
+                _directory(folder.path / AUTHORIZATIONS, 0o700) as records:
+            names = sorted(name for name in os.listdir(records.path) if name.endswith('.json'))
+            rows = [_read_record(records, name) for name in names]
+    except FileNotFoundError:
+        return []
+    return [row['candidate'] for row in rows if row is not None and isinstance(row.get('candidate'), dict)]
+
+
+def qualify_authorized(ship, tag: str, archive_sha256: str, *, fetcher=Fetch, run=None, qualify=None,
+                       clock=None) -> dict:
+    """Fetch, verify, publish and qualify the one exact authorized release, once.
+
+    The release is read by its tag, never by the latest listing. The authorization is spent inside the
+    qualification's own claim, before the native attempt: a stop after that leaves it spent, and a second use is
+    refused. A failure before it (fetch, signature, layout, a busy lock or no attempt due) leaves it unspent.
+    """
+    import subprocess
+
+    run = run or subprocess.run
+    clock = clock or (lambda: datetime.now(UTC))
+    qualify = qualify or _qualify_once
+    if getattr(ship, 'tended_by', None) is not None:
+        raise Refused('a tended ship takes no release')
+    target = _target()
+    if (tag, target, archive_sha256) not in AUTHORIZED:
+        raise Refused('no reviewed authorization names this tag, target and archive')
+    version = tag.removeprefix('rust-v')
+    active = active_version(ship.program_pins.get(PROGRAM))
+    if _version_parts(version) <= _version_parts(active):
+        raise Refused(f'{version} is not newer than the declared pin {active}')
+    if verifier_of(ship) is None:
+        raise Held(Reason.VERIFIER)
+    name = _authorization_name(tag, target)
+    with _directory(ship.runtime) as root, _state_folder(root, create=True) as folder:
+        with discovery.poll_lock(folder.path / 'poll.lock') as held:
+            if not held:
+                raise Refused('the Codex release lock is held')
+            with _directory(folder.path / AUTHORIZATIONS, 0o700, create=True) as records:
+                previous = _read_record(records, name)
+                if previous is not None and previous['state'] == 'consumed':
+                    raise Refused(f'this authorization was spent at {previous.get("consumed_at")}'
+                                  f' (qualification {previous.get("qualification") or "outcome unknown"})')
+                with _directory(root.path / 'programs', 0o700, create=True) as programs:
+                    with _staging(programs) as stage, _directory(stage.path / 'fetch', 0o700, create=True) as scratch:
+                        fetch = fetcher(folder.path, scratch)
+                        try:
+                            _, raw = fetch.metadata(f'{API}/tags/{tag}', limit=RELEASE_BYTES,
+                                                    missing=transport.Reason.HTTP)
+                            candidate = release_candidate(raw, target, version)
+                            if candidate.archive_sha256 != archive_sha256:
+                                raise Held(Reason.DIGEST)
+                            row, pin, _ = _install(ship, fetch, scratch, programs, candidate, run)
+                        except transport.Held as error:
+                            raise _translate(error) from None
+                record = {'tag': tag, 'target': target, 'archive_sha256': archive_sha256, 'state': 'verified',
+                          'candidate': row, 'consumed_at': None, 'qualification': None}
+                _record(records, name, record)
+                day = clock().date().isoformat()
+
+                def consume():
+                    nonlocal record
+                    record = {**record, 'state': 'consumed', 'consumed_at': clock().isoformat()}
+                    _record(records, name, record)
+
+                try:
+                    outcome = qualify(ship, row, pin, day, consume)
+                except Exception:
+                    outcome = 'held'
+                outcome = outcome if outcome in ('deferred', 'passed', 'held', 'busy', 'unresolved') else 'held'
+                if record['state'] == 'consumed':
+                    record = {**record, 'qualification': outcome}
+                    _record(records, name, record)
+                return {**record, 'outcome': outcome}
+
+
+def _qualify_once(ship, row: dict, pin: ProgramPin, day: str, consume) -> str:
+    from .. import release_qualification
+    from . import codex_cases
+
+    return release_qualification.qualify_fixed(
+        ship, ship.runtime / 'release-qualifications', release(row, codex_cases.contract()), 'codex-release',
+        claimed_day=day, discovered=pin, consume=consume)
 
 
 def saved_candidate(runtime: Path) -> tuple[dict, ProgramPin] | None:
