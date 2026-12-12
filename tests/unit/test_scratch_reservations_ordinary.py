@@ -345,3 +345,54 @@ def test_completed_retirement_is_proof_for_the_exact_legacy_run_only(capacity):
     (peer / scratch.RELEASE).write_bytes((folder / scratch.RELEASE).read_bytes())
     with pytest.raises(layout.Refused, match='ending differs'):
         charge(root)
+
+
+@pytest.fixture
+def busy_then_free(capacity, monkeypatch):
+    """A run of change 'mine' with a promise, scratch and its state, and original storage that conflicts with its
+    first result. Its lock is seen held on the first try and free on every later one: a run that ends a moment
+    after the reservation's judgment saw it live."""
+    root, _ = capacity
+    run, folder = promise(root)
+    saved = scratch.record(root, run)
+    fd = scratch.child(root, run)
+    try:
+        write_json(fd, 'state.json', {'run': run, 'change': 'mine', 'scratch': identity(os.fstat(fd)), 'owner': 'generated'})
+    finally:
+        os.close(fd)
+    clean.record(root, run, {'run': run, 'change': 'mine', 'pid': saved['pid'], 'pid_start': saved['pid_start']})
+    results = root.child(RESULTS, run)
+    try:
+        write_json(results, 'result.json', {'run': run, 'working_storage': {**saved, 'boot': 'a-conflicting-boot'},
+                                            'outcome': {'status': 'running'}})
+    finally:
+        os.close(results)
+    tries, acted = [], []
+    monkeypatch.setattr(clean, 'try_lock', lambda fd: tries.append(fd) or (None if len(tries) == 1 else -1))
+    for name in ('require_gone', 'record', 'finish_abandoned', 'retire_run', 'discard_records'):
+        monkeypatch.setattr(clean, name, lambda *a, _name=name, **k: acted.append(_name) or {'outcome': 'complete'})
+    monkeypatch.setattr(scratch, 'end_reservation', lambda *a, **k: acted.append('end_reservation'))
+    return root, run, folder, tries, acted
+
+
+def test_a_lock_seen_busy_keeps_recovery_read_only_though_it_frees_a_moment_later(busy_then_free):
+    root, run, folder, tries, acted = busy_then_free
+    lines = clean.recover(root, 'mine')
+    assert len(tries) == 1, 'the lock is never tried again once it was seen held'
+    assert acted == [], 'nothing of the run is changed'
+    assert any(f'runs/{run}: left alone (reservation held: run lock is held)' == line for line in lines)
+    assert any(f'run {run}: live (its lock is held by a run process); left alone' == line for line in lines)
+    assert charge(root) == scratch.BOUND and not (folder / scratch.RELEASE).exists(), 'its conflicting storage stays held'
+    assert scratch.path(root, run).is_dir() and (folder / 'ownership.json').is_file()
+
+
+def test_a_lock_seen_busy_keeps_retirement_read_only_though_it_frees_a_moment_later(busy_then_free):
+    root, run, folder, tries, acted = busy_then_free
+    guard = layout.RunGuard(root, run)
+    with pytest.raises(layout.Refused, match='run lock is held; nothing removed'):
+        clean.retire_within(root, run)
+    assert len(tries) == 1 and acted == []
+    assert charge(root) == scratch.BOUND and not (folder / scratch.RELEASE).exists()
+    assert scratch.path(root, run).is_dir() and (folder / 'ownership.json').is_file()
+    guard.acquire()  # the invocation released its guard: nothing of the run is left held by it
+    guard.release()

@@ -321,7 +321,10 @@ def retire_within(root: Root, run: str, *, releasing=False) -> int:
             if line := reconcile(root, guard, release=True):
                 print(line)
         except ReservationLive:
-            pass  # a live run: retirement's own check refuses it in its own words
+            # Its lock was seen held: that ends the run's handling for this pass, in retirement's own words. The
+            # lock is never tried again, since one that comes free a moment later proves nothing the reservation's
+            # own judgment did not.
+            raise Refused(f'{storage.path(root, run)}: run lock is held; nothing removed') from None
         except ReservationHeld as error:
             raise Refused(f'run {run}: reservation held ({error})') from None
         except OSError as error:
@@ -637,9 +640,11 @@ def recover(root: Root, change: str | None) -> list[str]:
                         if line := reconcile(root, guard, release=True):
                             lines.append(line)
                     except ReservationLive as error:
-                        # Its promise stays charged; the run itself goes on to its ordinary handling, which reports
-                        # it live in its own words and touches nothing.
+                        # Its lock was seen held: its promise stays charged and that ends its handling for this pass,
+                        # reported as its ordinary handling reports a live run. Its lock is never tried again.
                         lines.append(f'runs/{name}: left alone (reservation held: {error})')
+                        lines.append(f'run {name}: live (its lock is held by a run process); left alone')
+                        continue
                     except (ReservationHeld, OSError) as error:
                         lines.append(f'runs/{name}: left alone (reservation held: {error})')
                         continue
