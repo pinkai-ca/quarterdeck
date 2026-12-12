@@ -126,6 +126,7 @@ def test_a_ship_file_that_stops_loading_keeps_the_last_valid_tick(monkeypatch, t
     ship = load(tmp_path, 'tick = 0.2')
     service = servicemod.Service.__new__(servicemod.Service)
     service.ship = ship
+    service.runtime = ship.runtime
     logged = []
     service.log = lambda kind, **fields: logged.append((kind, fields.get('step'), fields.get('error')))
     service.heartbeat = lambda: None

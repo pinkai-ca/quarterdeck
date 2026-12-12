@@ -79,7 +79,7 @@ def assert_owner_available(runtime):
 def test_busy_owner_does_not_stall_tick_or_dispatch(runtime, busy_owner, monkeypatch):
     path = enqueue(runtime)
     runner = service(runtime, lambda data: pytest.fail('busy request dispatched'))
-    runner.ship = SimpleNamespace(folder=runtime)
+    runner.ship = SimpleNamespace(folder=runtime.parent, runtime=runtime)
     monkeypatch.setattr('quarterdeck.service.shipmod.load', lambda folder: runner.ship)
     runner.structure_passes = SimpleNamespace(begin=lambda: None, finish=lambda: None)
     steps = []
