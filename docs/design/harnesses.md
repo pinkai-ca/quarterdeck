@@ -660,6 +660,28 @@ target, late or stalled, and an unreadable journal as unreadable. The chain take
 its rehearsal, counted test and report as arguments: it has no schedule, wiring
 or publication of its own.
 
+### Verification of Codex release evidence
+
+`codex_admission` has no caller. Its inputs are observations supplied by the
+release chain. It cannot reserve a phase, start a check, write a journal, mark
+a program tested or select a pin. The chain remains responsible for the
+original discovery day, the complete rehearsal and one durable claim per
+phase before any spend. Rechecking evidence costs no further turn.
+
+The counted qualification and ordinary check each need their own claim and
+cleanup proof. A fixed qualification receipt omits the day. Verify it against
+the exact campaign state, including the day, all fixed cases, no outstanding
+reservation and completed teardown. A reviewed pass needs its corresponding
+state. The discovered campaign has no pool scope, so verify the actual
+subscription independently. An ordinary check needs the full check in a
+disposable copy, the latest and definitive passing outcome, and a fresh,
+unique tested mark for that same program. A minimal check cannot supply it.
+
+An absent claim, run or required receipt leaves verification incomplete.
+A contradictory claim or a run whose exit or cleanup is uncertain returns
+`uncertain`. Neither result authorizes another attempt. Only a pass carries
+the claim and a digest of the supplied evidence for the chain to retain.
+
 ### Selections and explicit defaults
 
 `harness/capabilities.py` owns pure effort/default metadata. Capabilities distinguish levels, none, unknown and synthetic unrestricted text; complete vocabulary and exact-version measurement are separate. Pi's complete vocabulary is off/minimal/low/medium/high/xhigh, measured on 0.74.2; OpenCode has no seat effort control. Other CLI vocabularies remain unmeasured until established. Catalog/model support cannot be inferred from a level.
