@@ -1585,7 +1585,7 @@ class Seat:
         """A down seat with one declared pool whose saved choice or retained launch names another pool or program:
         its declaration changed while it was down. Its launch then moves as a chosen launch does (the new pool's
         selection and home, the old launch retained), and a launch on the same program may still resume."""
-        if self.is_up or len(self.spec.pools) != 1:
+        if len(self.spec.pools) != 1:
             return False  # a seat with several choices already takes the chosen path, and keeps its saved one
         declared = self.spec.pools[0]
         saved = self._saved_name()
@@ -1593,11 +1593,13 @@ class Seat:
             launched = self.launched()
         except LaunchUnreadable:
             return False  # the ordinary path reports it
-        if saved is not None and saved != declared:
-            return True
         # The retained launch's program by its own record (record_owner), never by the declaration that replaced it.
-        return launched is not None and (launched.pool != declared
-                                         or record_owner.launch_reader(launched) != self.spec.harness)
+        changed = (saved is not None and saved != declared
+                   or launched is not None and (launched.pool != declared
+                                                or record_owner.launch_reader(launched) != self.spec.harness))
+        # The pane last, and only for a changed declaration: an unchanged seat reads nothing live here, so its
+        # ordinary path refuses a pool it cannot use before any reading of its pane, as it did before.
+        return changed and not self.is_up
 
     def _up_on_recorded_pool(self, pool: str, harness: str, *, resume: bool,
                              expected: resume_target.Target | None = None) -> str:

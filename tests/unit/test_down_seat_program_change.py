@@ -123,3 +123,26 @@ def test_an_old_launch_is_retired_before_the_new_home_whatever_the_saved_selecti
     again = Seat(r.ship, r.ship.seat('worker'), r.tmux)
     assert ((again.trusted / 'pool').read_text().strip(), again.pool.name, again.harness.name) == (
         'second', 'second', 'claude')
+
+
+def test_a_redeclared_down_seat_on_a_pool_its_program_cannot_use_keeps_its_launch(tmp_path, monkeypatch):
+    """The chosen path refuses the new pool before the old launch is retired, as the ordinary path does."""
+    from types import SimpleNamespace
+    from quarterdeck import post
+    from quarterdeck.seat import Launched
+    from quarterdeck.ship import Pool, SeatSpec, Session, Ship, ShipError
+    spec = SeatSpec("worker", "crew", "worker", "codex", ("bad",))
+    ship = Ship(tmp_path, "synthetic", "operator", tmp_path,
+                {"bad": Pool("bad", "anthropic"), "old": Pool("old", "openai")},
+                {"crew": Session("crew", "crew")}, {"worker": spec})
+    seat = Seat(ship, spec, SimpleNamespace(pane=lambda name: None))  # its pane is gone: the seat is down
+    launch = Launched("%1", 101, post.now().isoformat(), "old", None, ["codex"], "synthetic", "codex")
+    seat.folder.mkdir(parents=True)
+    seat.trusted.mkdir(parents=True, exist_ok=True)
+    launch.write(seat.trusted / "launch.json")
+    assert seat._redeclared_while_down()
+    monkeypatch.setattr(seat, "_down", lambda: pytest.fail("refusal retired the existing launch"))
+    monkeypatch.setattr(Seat, "_relaunch_down", lambda *a, **k: pytest.fail("refusal retired the existing launch"))
+    with pytest.raises(ShipError, match="native harness claude"):
+        seat.up(resume=False)
+    assert seat.launched() == launch
