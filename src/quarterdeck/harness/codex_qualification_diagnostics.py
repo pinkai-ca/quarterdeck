@@ -52,6 +52,11 @@ class Observation:
         self.phase = 'seat-startup'
         self.reason = 'seat-startup-unproved'
         self.checks = ()
+        self.details = {}
+
+    def detail(self, case, fields):
+        """A fixed case's own sub-conditions (codex_cases._detail): labels, booleans and bounded counts only."""
+        self.details[case] = fields
 
     def observe(self, phase, checks):
         self.phase = phase
@@ -81,4 +86,4 @@ class Observation:
                     exception=kind if len(kind) <= 64 and kind.isidentifier() else 'Unknown',
                     probes=[dict(name=probe.reason, passed=probe.passed is True) for probe in self.checks
                             if getattr(probe, 'reason', None) in _PROBES][:_PROBE_BOUND],
-                    screen=_screen(seat))
+                    screen=_screen(seat), **({'detail': self.details[case]} if case in self.details else {}))

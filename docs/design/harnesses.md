@@ -539,6 +539,25 @@ screen's recognized footer, box presence and bounded length, activity, and
 prompt class. The turn-end wait has its own phase alongside the first
 record join. The diagnostic contains only these structural observations.
 
+For the quiet and tool cases it also keeps `detail`: every sub-condition of the
+ship's own idle verdict, as that verdict's own path decided it. idle.reading and
+idle.second take an optional in-process observer and report, where each decision
+is made, the record state and hold they used, the hold left once the tools are
+cleared, the launch version, the screen they captured, the background reading,
+and the reason for any skipped screen read. The detail is built from those alone,
+with no further record or screen read. That covers the verdict's hold, reason label
+and witness; the record's turn, queue and pending tools with its own hold; the
+version and its background gate; whether the screen was read or why it was
+skipped; the at-rest fields of the judged screen; and the background reading and
+the first failing step of the same reader, on that same screen. Quiet's own at-rest
+read keeps its short-circuit: 'not-run' after a held verdict, and 'no-screen'
+when it ran and found none. The launch version comes from the launch the case
+read, with the gate marked as reached or skipped. An unknown queue is never read
+as zero. For tool, the
+bounded tool evidence counts are kept too. `first_failed` names the condition that
+held, or none. A diagnostic that cannot be read is named as such and never decides
+the case.
+
 A passed receipt proves the exact candidate for an explicitly chosen
 throwaway launch. Moving seats onto it, or changing the declared pin, is a
 separate step.

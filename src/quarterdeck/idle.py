@@ -171,8 +171,14 @@ def own_watch_call(seat, state: State) -> bool:
             and inbox_watch.current(seat, newest[0].inbox_watch_started))
 
 
+def _tell(observe, event, **fields):
+    """An optional in-process observer of a decision where it is made; it never alters one."""
+    if observe is not None:
+        observe(event, **fields)
+
+
 def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_watch_only=False,
-           handoff_closed_at: datetime | None = None):
+           handoff_closed_at: datetime | None = None, observe=None):
     """The screen, read second, where the record cannot say whether a tool is open (law: record-first).
 
     Returns the state, its hold and what the screen showed, in words, or None where it was not read. The screen
@@ -189,13 +195,16 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
     A requested refresh can supply its already-proved native handoff closure for that single-watch reading.
     """
     if hold.dimension != 'tools-unknown' or state is None or state.pending_tools is not None:
+        _tell(observe, 'skip', reason='not-tools-unknown')
         return state, hold, None
     rest = replace(state, pending_tools=(), active_tools=())
     left = check(rest, explicit=explicit)
     if (left is not None and left.dimension == 'completion' and own_watch_only
             and isinstance(handoff_closed_at, datetime) and handoff_closed_at.utcoffset() is not None):
         left = None
+    _tell(observe, 'left', hold=left)
     if left is not None and left.dimension != 'queue-unrecorded':
+        _tell(observe, 'skip', reason='record-after-tools')
         return state, hold, None  # the record itself must show everything else at rest
     # Unrecorded queued input alone stands beside the tool state: the screen settles the tools as it would without
     # it, and the input stays held (left), whatever the screen says of the tools.
@@ -209,7 +218,9 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
     try:
         launched = seat.launched()
         version = getattr(launched, 'version', None)
+        _tell(observe, 'version', version=version)
         if version is None or version not in getattr(seat.harness, 'background_versions', ()):
+            _tell(observe, 'skip', reason='version')
             return state, hold, None
         if screen is None:
             screen = Door(seat).screen()
@@ -217,11 +228,16 @@ def second(seat, state: State, hold: Hold, *, explicit=False, screen=None, own_w
         # The capture goes through the tmux wrapper: a pane gone between the check and the capture, a server that
         # does not answer or a line it cannot parse is that wrapper's own error. It never leaves the proof and it
         # is never rest: the record's unknown stands.
+        _tell(observe, 'skip', reason='unreadable')
         return unknown('its screen could not be read')
+    _tell(observe, 'screen', screen=screen, version=version)
     if not at_rest(screen):
+        _tell(observe, 'skip', reason='not-at-rest')
         return unknown('its screen is not the composer at rest')
     names = seat.harness.background(screen, version)
+    _tell(observe, 'background', names=names)
     if names is None:
+        _tell(observe, 'skip', reason='unmeasured-form')
         return unknown("its screen's bottom line is not a measured form")
     rest_versions = getattr(seat.harness, 'background_rest_versions', seat.harness.background_versions)
     if version not in rest_versions and not own_watch_only:
@@ -315,7 +331,7 @@ def release(seat, state: State | None, hold: Hold | None, asked, *, ignore_waiti
     return None if at_rest(screen) else BOX
 
 
-def reading(seat, *, explicit=False, relaunch=False):
+def reading(seat, *, explicit=False, relaunch=False, observe=None):
     """Read the shared proof; only relaunch may request a launch-scoped adapter view."""
     from . import move_hold
     binding = move_hold.generation(seat)
@@ -339,9 +355,10 @@ def reading(seat, *, explicit=False, relaunch=False):
                 pass
             state = execution(seat, reader(record, launched_at))
         hold = check(state, seat=seat if state is None else None, explicit=explicit)
+        _tell(observe, 'record', state=state, hold=hold)
         if hold is not None and hold.dimension == 'tools-unknown':
             # The screen says the same of the launch-scoped view and of the ordinary one: what runs now.
-            state, hold, saw = second(seat, state, hold, explicit=explicit)
+            state, hold, saw = second(seat, state, hold, explicit=explicit, observe=observe)
             if hold is None or hold.dimension == 'tools-pending':
                 witness = RECORD_AND_SCREEN
                 if published_hold is not None and published_hold.dimension == 'tools-unknown':

@@ -148,7 +148,7 @@ def driver(ship, tmux, release, executable, env):
                 evidence.observe('first-joined-record', evidence.checks)
             else:
                 evidence.phase, evidence.reason = 'fixed-case', 'case-unproved'
-            _case(name, seat, selected, record, state, turn, orders[0], release)
+            _case(name, seat, selected, record, state, turn, orders[0], release, observe=evidence.detail)
             return json.dumps({'case': name, 'observation': 'ordinary-subscription-task'}, sort_keys=True).encode()
 
         yield prepare, measure, lambda case, error: evidence.failure(case, error, seat)
@@ -164,7 +164,99 @@ def _task_turns(harness, record, turns, order, since):
     return [turn for turn in turns if turn.input is not None and input_receipt.same_input(turn.input, forms, ignoring)]
 
 
-def _case(name, seat, selected, record, state, turn, order, release):
+def _label(hold):
+    if hold is None:
+        return None, None
+    dimension = hold.dimension if hold.dimension in idle.REASONS else 'other'
+    standard = idle.REASONS.get(hold.dimension)
+    reason = ('standard' if hold.reason == standard else 'detail' if standard and hold.reason.startswith(standard)
+              else 'other')
+    return dimension, reason
+
+
+_SAW = (("its screen could not be read", 'unreadable'), ("its screen is not the composer at rest", 'not-at-rest'),
+        ("its screen's bottom line is not a measured form", 'unmeasured-form'), ('nothing in the background', 'nothing'),
+        ('only its inbox watch', 'own-watch'), ('in the background', 'terminals'))
+
+
+def _pending(state):
+    if state is None:
+        return None
+    return 'unknown' if state.pending_tools is None else 'empty' if state.pending_tools == () else min(len(state.pending_tools), 99)
+
+
+def _collect(events):
+    def observe(event, **fields):
+        events[event] = fields
+    return observe
+
+
+def _screen_fields(screen):
+    return dict(result=idle.at_rest(screen), box=('none' if screen.box is None else 'empty' if screen.box == '' else 'text'),
+                working=screen.working, queued=bool(screen.queued), unknown=bool(screen.unknown),
+                interruption=screen.interruption is not None, starting=bool(screen.starting), fresh=bool(screen.fresh))
+
+
+def _detail(observe, name, seat, verdict, events, screen, rest, turn=None, *, launch=None):
+    """Every sub-condition of the quiet or tool verdict as the production path decided it (idle.reading's own
+    observations): fixed labels, booleans and bounded counts, with no further record or screen read. The background
+    reading and its first failing step are taken from the very screen idle.second judged. It never changes the
+    verdict."""
+    if observe is None:
+        return
+    detail = {}
+    try:
+        dimension, reason = _label(verdict.hold)
+        detail['verdict'] = dict(state=verdict.state is not None, hold=dimension, reason=reason,
+                                 witness='record-and-screen' if verdict.witness == idle.RECORD_AND_SCREEN else 'record')
+        recorded = events.get('record')
+        state = recorded['state'] if recorded else None
+        detail['record'] = None if state is None else dict(
+            turn_open=state.turn_open, queued='unknown' if state.queued is None else min(len(state.queued), 99),
+            queue_error=bool(state.queue_error), pending=_pending(state))
+        detail['record_hold'] = _label(recorded['hold'])[0] if recorded else 'not-read'
+        detail['left'] = _label(events['left']['hold'])[0] if 'left' in events else 'not-run'
+        # The launch _case already read; the gate itself is idle.second's, labelled skipped where it was not reached.
+        version = events['version']['version'] if 'version' in events else getattr(launch, 'version', None)
+        detail['version'] = dict(launched=version, gate=('reached' if 'version' in events else 'skipped'),
+                                 measured=version in seat.harness.background_versions,
+                                 rest=version in getattr(seat.harness, 'background_rest_versions', ()))
+        if 'skip' in events:
+            path = f"skipped:{events['skip']['reason']}"
+        elif 'background' in events:
+            path = 'read'
+        else:
+            path = 'not-called'  # the record's own hold was not tools-unknown, or there was no record
+        detail['screen_path'] = path
+        judged = events.get('screen', {}).get('screen')
+        detail['judged_screen'] = None if judged is None else _screen_fields(judged)
+        names = events['background']['names'] if 'background' in events else None
+        detail['background'] = dict(
+            result=('not-read' if 'background' not in events else 'none' if names is None else 'rest' if names == ()
+                    else f'terminals:{min(sum(n for _, n in names), 99)}'),
+            first_failed='not-read' if judged is None else seat.harness.background_failure(judged, version))
+        if name == 'quiet':
+            detail['own_at_rest'] = ('not-run' if rest is None else 'no-screen' if screen is None
+                                     else _screen_fields(screen))
+        if name == 'tool':
+            tools = list(getattr(turn, 'tools', None) or ())
+            detail['tools'] = dict(count=min(len(tools), 99), untimed=sum(t.seconds is None for t in tools),
+                                   failed=sum(t.failed is True for t in tools), unmeasured=sum(t.failed is None for t in tools))
+        failed = ('state-absent' if verdict.state is None else f'hold:{dimension}' if verdict.hold is not None
+                  else None)
+        if failed is None and name == 'quiet' and not rest:
+            failed = 'composer-not-at-rest'
+        if failed is None and name == 'tool':
+            t = detail['tools']
+            failed = ('no-tools' if not t['count'] else 'tool-untimed' if t['untimed'] else 'tool-failed' if t['failed']
+                      else 'tool-unmeasured' if t['unmeasured'] else None)
+        detail['first_failed'] = failed
+    except Exception as error:  # the diagnostic never decides the case
+        detail['unreadable'] = type(error).__name__ if type(error).__name__.isidentifier() else 'Unknown'
+    observe(name, detail)
+
+
+def _case(name, seat, selected, record, state, turn, order, release, observe=None):
     launch = seat.launched()
     if name == 'launch':
         _require(launch is not None and seat.is_up and launch.version == release.version
@@ -177,12 +269,20 @@ def _case(name, seat, selected, record, state, turn, order, release):
     elif name == 'quiet':
         # The ship's own verdict: record first, and the measured background reading second only where the record
         # leaves the tools unknown (idle.reading). A known pending tool, a queue or an open turn still holds.
-        verdict = idle.reading(seat)
-        _require(verdict.state is not None and verdict.hold is None and idle.at_rest(Door(seat).screen()), name)
+        events = {}
+        verdict = idle.reading(seat, **({'observe': _collect(events)} if observe is not None else {}))
+        screen = rest = None
+        if verdict.state is not None and verdict.hold is None:  # the original short-circuit: read only if needed
+            screen = Door(seat).screen()
+            rest = idle.at_rest(screen)
+        _detail(observe, name, seat, verdict, events, screen, rest, launch=launch)
+        _require(verdict.state is not None and verdict.hold is None and rest, name)
     elif name == 'queued-input':
         _require(state.queued == () and not state.queue_error, name)
     elif name == 'tool':
-        verdict = idle.reading(seat)
+        events = {}
+        verdict = idle.reading(seat, **({'observe': _collect(events)} if observe is not None else {}))
+        _detail(observe, name, seat, verdict, events, None, None, turn, launch=launch)
         _require(verdict.state is not None and verdict.hold is None and turn.tools
                  and all(tool.seconds is not None and tool.failed is False for tool in turn.tools), name)
     elif name == 'turn':

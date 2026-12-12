@@ -744,6 +744,48 @@ def _framed_end(lines: list[str], start_at: int, status_at: int) -> tuple[int | 
     return status_at, bool(found)
 
 
+def _background_177_steps(screen, lines: list[str]) -> tuple[tuple[tuple[str, int], ...] | None, str]:
+    """The 0.177.1 rest reading and the first of its checks that failed, as a fixed label ('passed' when none did).
+
+    The one implementation: CodexHarness._background_177 returns its reading, and the fixed qualification's
+    diagnostics record its label, so the two cannot drift apart.
+    """
+    if not isinstance(screen, FramedScreen):
+        return None, 'type'
+    if lines[-1:] != ['  ← for agents · ? for shortcuts']:
+        return None, 'footer'
+    start = next((i for i in range(len(lines) - 1, -1, -1) if BOX_START.match(lines[i])), None)
+    if start is None or start < 3 or lines[start] != '› ' + PLACEHOLDER:
+        return None, 'placeholder'
+    if start + 2 >= len(lines):
+        return None, 'status'
+    upper = start - 1
+    if not COMPOSER_RULE.match(lines[upper]) or lines[start + 1] != lines[upper]:
+        return None, 'rules'
+    if not STATUS_LINE.match(lines[start + 2]):
+        return None, 'status'
+    if lines[upper - 1] != '':
+        return None, 'rest-gap'
+    # Measured: the status row, at most one indented continuation row, then the footer last. Nothing else.
+    between = lines[start + 3:-1]
+    if len(between) > 1 or any(not re.fullmatch(r'  \S.*', line) for line in between):
+        return None, 'continuation'
+    if any('esc to interrupt' in line for line in lines):
+        return None, 'activity'  # program activity, measured on rows the working pattern does not always match
+    row = upper - 2
+    counts = [at for at, line in enumerate(lines) if re.match(r'^\s*\d+\s+background\b', line)]
+    if counts:
+        if counts != [row]:
+            return None, 'count-location'
+        found = re.fullmatch(r'  ([1-9]\d*) background (terminals?) running · /ps to view · /stop to close', lines[row])
+        if found is None or found[2] != ('terminal' if found[1] == '1' else 'terminals'):
+            return None, 'count-form'  # any other count form holds: no label is guessed
+        return (('terminal', int(found[1])),), 'passed'
+    if lines[row] != '':
+        return None, 'rest-row'  # only the measured blank rest row names nothing
+    return (), 'passed'
+
+
 def _starting(lines: list[str]) -> bool:
     """The observed initial header, logo and untouched placeholder, before a ready footer."""
     rows = [line.rstrip() for line in lines if line.strip()]
@@ -1025,6 +1067,20 @@ class CodexHarness(Harness):
             return None
         return (('terminal', int(found[1])),)
 
+    def background_failure(self, screen: Screen | None, version: str | None) -> str:
+        """Why background() read nothing, as a fixed label, through its own gates and steps; 'passed' if it did."""
+        if version not in self.background_versions:
+            return 'version'
+        if screen is None:
+            return 'no-screen'
+        if screen.box != '':
+            return 'box'
+        if screen.working is not False:
+            return 'activity'
+        if version == '0.177.1':
+            return _background_177_steps(screen, [line.rstrip() for line in screen.text.rstrip().split('\n')])[1]
+        return 'passed' if self.background(screen, version) is not None else 'form'
+
     @staticmethod
     def _background_177(screen: Screen, lines: list[str]) -> tuple[tuple[str, int], ...] | None:
         """0.177.1's framed composer at rest names live terminals two rows above its upper rule.
@@ -1035,32 +1091,7 @@ class CodexHarness(Harness):
         program's 'esc to interrupt' activity marker is no measured rest form. A status title that says background
         is not activity.
         """
-        if not isinstance(screen, FramedScreen) or lines[-1:] != ['  ← for agents · ? for shortcuts']:
-            return None
-        start = next((i for i in range(len(lines) - 1, -1, -1) if BOX_START.match(lines[i])), None)
-        if start is None or start < 3 or lines[start] != '› ' + PLACEHOLDER or start + 2 >= len(lines):
-            return None
-        upper = start - 1
-        if (not COMPOSER_RULE.match(lines[upper]) or lines[start + 1] != lines[upper]
-                or not STATUS_LINE.match(lines[start + 2]) or lines[upper - 1] != ''):
-            return None
-        # Measured: the status row, at most one indented continuation row, then the footer last. Nothing else.
-        between = lines[start + 3:-1]
-        if len(between) > 1 or any(not re.fullmatch(r'  \S.*', line) for line in between):
-            return None
-        if any('esc to interrupt' in line for line in lines):
-            return None  # program activity, measured on rows the working pattern does not always match
-        row = upper - 2
-        counts = [at for at, line in enumerate(lines) if re.match(r'^\s*\d+\s+background\b', line)]
-        if counts:
-            if counts != [row]:
-                return None
-            found = re.fullmatch(r'  ([1-9]\d*) background (terminals?) running · /ps to view · /stop to close',
-                                 lines[row])
-            if found is None or found[2] != ('terminal' if found[1] == '1' else 'terminals'):
-                return None  # any other count form holds: no label is guessed
-            return (('terminal', int(found[1])),)
-        return () if lines[row] == '' else None  # only the measured blank rest row names nothing
+        return _background_177_steps(screen, lines)[0]
 
     @staticmethod
     def _background_172(lines: list[str]) -> tuple[tuple[str, int], ...] | None:

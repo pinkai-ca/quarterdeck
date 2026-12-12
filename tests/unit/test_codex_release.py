@@ -1134,6 +1134,97 @@ def test_the_fixed_cases_observe_one_bounded_generated_order(origin, monkeypatch
     assert set(receipt['cases']) == set(codex_cases.CASES)
 
 
+def test_a_held_quiet_keeps_every_sub_condition_through_teardown(origin, monkeypatch, disposable):
+    """The registered driver, on a generated code-mode record whose screen is no measured rest form: quiet holds,
+    and first-failure.json, written before teardown, keeps its sub-conditions as labels only."""
+    from contextlib import contextmanager
+    from unittest.mock import Mock
+
+    from quarterdeck import post, record_owner
+    from quarterdeck.harness.types import Screen
+    from . import test_codex_completed_items_ordinary as shape
+
+    at = datetime(2030, 1, 2, 16, 5, tzinfo=UTC)
+    stamp = lambda seconds: (at + timedelta(seconds=seconds)).isoformat()
+    probed = Mock()
+    pane = SimpleNamespace(id='%1', pid=5)
+    clock = [at + timedelta(seconds=1)]
+    monkeypatch.setattr(post, 'now', lambda: clock[0])
+    monkeypatch.setattr('quarterdeck.door.Door.screen', lambda self: Screen('', box='', working=False))
+    monkeypatch.setattr(record_owner, 'pinned_reader', lambda seat, record: 'codex')
+    monkeypatch.setattr(codex_cases, '_now', lambda: at + timedelta(seconds=10))
+
+    @contextmanager
+    def temporary(ship, tmux, spec, orders, purpose, *, installed_version, check_inbox):
+        assert disposable_lease.refusal(ship) is None and check_inbox and purpose == 'release qualification'
+        assert spec.harness == 'codex' and spec.pools == ('subscription',)
+        home = ship.runtime / 'generated-case'
+        home.mkdir(parents=True)
+        launch = SimpleNamespace(argv=[str(ship.program_pins['codex'].path)], version=installed_version, when=at,
+                                 pane=pane.id, pid=pane.pid, at=at.isoformat(), harness='codex')
+        trusted = ship.runtime / 'generated-trusted'
+        trusted.mkdir(mode=0o700)
+        # What the ship's own idle verdict (idle.reading) reads of a seat: its launch, session and trusted folder.
+        seat = SimpleNamespace(name=spec.name, ship=ship, home=home, tmux=tmux, harness=CodexHarness(), is_up=True,
+                               launched=lambda: launch, pane=lambda: pane, record=lambda: home / 'rollout.jsonl',
+                               trusted=trusted, session=SimpleNamespace(human=False))
+        yield seat
+
+    def probe(ship, seat, orders, *, minimal, input_bytes, patience, observe):
+        assert minimal and input_bytes == codex_cases.LIMITS.order_bytes
+        assert seat._startup_input_bytes == codex_cases.LIMITS.opening_bytes
+        assert callable(observe)
+        probed()
+        store = post.Store(ship.runtime)
+        order = store.new('order', 'ship', seat.name, 'Write the generated proof.')
+        orders.append(order)
+        rows = [
+            {'type': 'session_meta', 'timestamp': stamp(1), 'payload': {'id': 'generated-session'}},
+            {'type': 'event_msg', 'timestamp': stamp(2), 'payload': {'type': 'task_started'}},
+            {'type': 'response_item', 'timestamp': stamp(2), 'payload': {
+                'type': 'message', 'role': 'user',
+                'content': [{'type': 'input_text', 'text': post.delivered_forms(order)[0]}]}},
+            {'type': 'response_item', 'timestamp': stamp(3), 'payload': {
+                'type': 'custom_tool_call', 'call_id': 'generated-call', 'name': 'exec', 'status': 'completed',
+                'input': 'void 0'}},
+            {'type': 'response_item', 'timestamp': stamp(4), 'payload': {
+                'type': 'custom_tool_call_output', 'call_id': 'generated-call',
+                'output': [{'type': 'text', 'text': 'private generated output'}]}},
+            {'type': 'event_msg', 'timestamp': stamp(5), 'payload': {'type': 'token_count', 'rate_limits': {
+                'limit_id': 'codex', 'primary': {'window_minutes': 300, 'used_percent': 1,
+                                                 'resets_at': int((at + timedelta(hours=5)).timestamp())},
+                'secondary': {'window_minutes': 10080, 'used_percent': 2,
+                              'resets_at': int((at + timedelta(days=7)).timestamp())}}}},
+            {'type': 'event_msg', 'timestamp': stamp(6), 'payload': {'type': 'task_complete'}},
+        ]
+        (seat.home / 'rollout.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        clock[0] = at + timedelta(seconds=4)  # the report the seat sends inside its turn
+        store.new('report', seat.name, 'ship', 'Written.', re=order.id)
+        return [SimpleNamespace(passed=True)]
+
+    monkeypatch.setattr(codex_cases, 'temporary_seat', temporary)
+    monkeypatch.setattr(codex_cases.check, 'probe', probe)
+    publisher = Publisher()
+    origin.ship = load(origin.folder)
+    codex.poll(origin.ship, clock=lambda: TODAY, fetcher=publisher.fetcher)
+    codex.poll(origin.ship, clock=lambda: TOMORROW, fetcher=publisher.fetcher)
+    campaign = next((origin.folder / 'runtime/program-releases/codex').glob('fixed-qualification-*/state.json'))
+    assert state(origin)['qualification'] == 'held', campaign.read_text()
+    saved = json.loads(campaign.read_text())
+    assert saved['reserved'] == 'quiet' and not saved['teardown_pending']
+    data = campaign.with_name('first-failure.json').read_text()
+    failure = json.loads(data)
+    detail = failure['detail']
+    assert failure['case'] == 'quiet' and detail['first_failed'] == 'hold:tools-unknown'
+    assert detail['version'] == dict(launched='0.177.1', gate='reached', measured=True, rest=True)
+    assert (detail['record_hold'], detail['left']) == ('tools-unknown', None)
+    assert detail['screen_path'] == 'skipped:unmeasured-form' and detail['own_at_rest'] == 'not-run'
+    assert detail['background'] == dict(result='none', first_failed='type')
+    assert detail['judged_screen']['result'] is True
+    assert 'private' not in data and 'generated' not in data
+
+
+
 @pytest.mark.parametrize('activated,first', [
     (datetime(2026, 12, 12, 23, 59, tzinfo=UTC), datetime(2026, 12, 13, 16, tzinfo=UTC)),  # Sat 16:59 MST: Sun 09:00
     (datetime(2026, 12, 13, 0, 0, tzinfo=UTC), datetime(2026, 12, 14, 16, tzinfo=UTC)),  # Sat 17:00 MST: Mon 09:00
