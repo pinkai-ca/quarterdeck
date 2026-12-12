@@ -200,7 +200,7 @@ def test_the_approval_line_alone_or_with_one_final_newline_approves(world):
 
 def test_an_unknown_short_or_foreign_review_takes_nothing(world):
     with pytest.raises(qualification.RetryRefused, match='cannot be read'):
-        retry(world, '-'.join(('ans', '20310302', '1100', 'pike', '000000')))  # built here: the leak test refuses the literal form
+        retry(world, 'unknown-review')
     message = review(world)
     with pytest.raises(qualification.RetryRefused, match='full message id'):
         retry(world, post.short_of(message))

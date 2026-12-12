@@ -36,7 +36,7 @@ if [ -n "$session" ]; then
 fi
 printf "stand-in ready\\n"; exec sleep 30
 '''
-FOREIGN = '-'.join(('00000000', '0000', '4000', '8000', '000000000000'))  # built here: the leak test refuses a literal UUID
+FOREIGN = 'foreign-conversation'  # another conversation's session, named plainly: no UUID shape is needed here
 
 
 @pytest.fixture
