@@ -589,10 +589,17 @@ def _probe_task_opening(seat: Seat, opening: str, *, requested_model: str | None
 
 
 def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, requested_model: str | None = None,
-          minimal: bool = False, input_bytes: int | None = None, patience: float | None = None) -> list[Check]:
+          minimal: bool = False, input_bytes: int | None = None, patience: float | None = None,
+          observe=None) -> list[Check]:
     patience = PATIENCE if patience is None else patience
-    sandbox.ensure_check_proof_folder(ship.runtime, seat.name)  # a link refuses the check before any launch
     checks: list[Check] = []
+
+    def stage(name):
+        if observe is not None:
+            observe(name, checks)
+
+    stage('seat-startup')
+    sandbox.ensure_check_proof_folder(ship.runtime, seat.name)  # a link refuses the check before any launch
     proof_line = f"qd-check-{secrets.token_hex(4)}"
     proof_file = sandbox.check_proof_file(ship.runtime, seat.name)
     launched = _probe_launch(seat, checks)
@@ -600,6 +607,7 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
         return checks
     checks.append(ProbeCheck("launch", seat.is_up, launched, 'launch'))
     door = Door(seat)
+    stage('composer-wait')
     opened = wait_for(lambda: ready_for_probe(seat, door), patience if seat.harness.opening_prompt_turn else patience / 3)
     for done in getattr(seat.launched(), "answered", None) or []:
         checks.append(ProbeCheck(f"answered for the account holder: {done.get('question')}", done.get("outcome") == "cleared",
@@ -615,11 +623,13 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
         if reason := account_question(door):
             checks.append(ProbeCheck('account-holder question', False, check_outcome.REASONS[reason][1], reason))
         return checks
+    stage('first-joined-record')
     try:
         initial = seat.harness.state(record) if (record := seat.record()) else None
         before_turns = initial.turns if initial and initial.turns is not None else 0
     except OSError:
         before_turns = 0  # a minimum bound only; the later receipt and ended task are still required
+    stage('delivery')
     store, attempts = post.Store(ship.runtime), post.Attempts(ship.runtime)
     target = None if minimal else tended_target(ship)
     tended = (target, tended_read_file(ship.runtime, seat.name)) if target is not None else None
@@ -669,6 +679,7 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
         if reason := account_question(door):
             checks.append(ProbeCheck('account-holder question', False, check_outcome.REASONS[reason][1], reason))
         return checks
+    stage('task-completion')
     closed = wait_for(lambda: closing_report(seat, store, order), patience)
     checks.append(ProbeCheck("task: the report closed the order", closed is not None,
                              f"report {closed.short}: {closed.body[:40]!r}" if closed else "no report within the patience", 'report'))  # law: can-post
@@ -684,6 +695,7 @@ def probe(ship: Ship, seat: Seat, orders: list[post.Message] | None = None, *, r
             return False
         return s.turns is not None and s.turns >= before_turns + 1 and s.turn_open is False
 
+    stage('first-joined-record')
     ended = wait_for(_turn_ended, min(60, patience))
     checks.append(_probe_record_check(seat, requested_model, bool(ended)))
     if requested_model is not None:

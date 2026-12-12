@@ -356,6 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('program')
     p.add_argument('tag', help="the publisher's exact tag")
     p.add_argument('archive_sha256', help="the published archive's SHA-256")
+    p.add_argument('--retry-proof', metavar='REVIEW', help='use the separate reviewed second qualification of the exact retained artifact')
     p = verb('release-unfreeze', cmd_release_review, 'release a frozen wave after operator review')
     p.set_defaults(review_verb='release-unfreeze')
     p.add_argument('program')
@@ -846,7 +847,10 @@ def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:
         raise ShipError(f'no reviewed one-use release authorization exists for {args.program}')
     ship = load_ship(args)
     try:
-        result = source.qualify_authorized(ship, args.tag, args.archive_sha256)
+        if (review := getattr(args, 'retry_proof', None)) is not None:
+            result = source.qualify_reviewed_retry(ship, args.tag, args.archive_sha256, review)
+        else:
+            result = source.qualify_authorized(ship, args.tag, args.archive_sha256)
     except source.Refused as refusal:
         args.exit_code = 2
         return f'refused: {refusal}'

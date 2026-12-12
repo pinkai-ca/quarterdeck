@@ -20,13 +20,14 @@ from .. import release_qualification as qualification
 from ..door import Door
 from ..seat import temporary_seat
 from ..ship import SeatSpec, program_adapter
-from . import reader_stamp
+from . import codex_qualification_diagnostics, reader_stamp
 from .codex import CodexHarness
 
 PROGRAM = 'codex'
 CASES = ('launch', 'startup-record', 'screen', 'quiet', 'queued-input', 'tool', 'turn', 'receipt', 'limit',
          'refusal', 'record-read', 'allowance', 'attribution')
 FILES = ('harness/codex_cases.py', 'harness/codex_program.py', 'harness/codex_release.py',
+         'harness/codex_qualification_diagnostics.py',
          'harness/codex_signature.py', 'release_qualification.py', 'daily_live.py', 'check.py', 'seat.py',
          'door.py', 'idle.py', 'ledger.py', 'order_attribution.py', 'sandbox.py', 'key_launch.py')
 
@@ -94,15 +95,18 @@ def _require(proved, case):
 @contextmanager
 def driver(ship, tmux, release, executable, env):
     """One adapter-owned check seat and at most one bounded ordinary order per disposable."""
-    _require(env.get('QD_TMUX_SOCKET') == tmux.socket and disposable_lease.refusal(ship) is None, 'disposable lease')
-    selected = program_adapter(ship, CodexHarness())
-    _require(getattr(selected, 'program_pin', None) is not None
-             and selected.program_pin.sha256 == release.bundle_digest, 'candidate declared in the disposable')
+    evidence = codex_qualification_diagnostics.Observation()
     orders = []
-    seat = record = state = turn = None
+    selected = seat = record = state = turn = None
     with ExitStack() as lifetime:
         def prepare(name, copied, server, qd, environment):
+            nonlocal selected
             if seat is None:
+                _require(env.get('QD_TMUX_SOCKET') == tmux.socket and disposable_lease.refusal(ship) is None,
+                         'disposable lease')
+                selected = program_adapter(ship, CodexHarness())
+                _require(getattr(selected, 'program_pin', None) is not None
+                         and selected.program_pin.sha256 == release.bundle_digest, 'candidate declared in the disposable')
                 _require(selected.version() == release.version, 'exact version')
 
         def measure(name, copied, server, qd, environment):
@@ -122,9 +126,12 @@ def driver(ship, tmux, release, executable, env):
                                                              installed_version=release.version, check_inbox=True))
                 seat._startup_input_bytes = LIMITS.opening_bytes
                 checks = check.probe(seat.ship, seat, orders, minimal=True, input_bytes=LIMITS.order_bytes,
-                                     patience=LIMITS.patience_seconds)
+                                     patience=LIMITS.patience_seconds, observe=evidence.observe)
+                evidence.checks = checks
+                evidence.rejected_probe()
                 _require(len(orders) == LIMITS.orders and checks and all(item.passed is True for item in checks),
                          'bounded task')
+                evidence.observe('first-joined-record', checks)
                 record = seat.record()
                 _require(record is not None, 'owned record')
                 state, turns = seat.harness.read(record)
@@ -132,10 +139,16 @@ def driver(ship, tmux, release, executable, env):
                 matches = [candidate for candidate in turns if candidate.input in forms]
                 _require(len(matches) == 1, 'one record-confirmed task turn')
                 turn = matches[0]
+            if name == 'launch':
+                evidence.observe('seat-startup', evidence.checks)
+            elif name == 'startup-record':
+                evidence.observe('first-joined-record', evidence.checks)
+            else:
+                evidence.phase, evidence.reason = 'fixed-case', 'case-unproved'
             _case(name, seat, selected, record, state, turn, orders[0], release)
             return json.dumps({'case': name, 'observation': 'ordinary-subscription-task'}, sort_keys=True).encode()
 
-        yield prepare, measure
+        yield prepare, measure, lambda case, error: evidence.failure(case, error, seat)
 
 
 def _case(name, seat, selected, record, state, turn, order, release):

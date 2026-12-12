@@ -76,7 +76,8 @@ def _campaign(runtime, release, campaign, *, create=False, fixed=False):
                     yield folder
 
 
-def _read(folder, release, cases, measurement_contract=None, *, optional=False, legacy=False, pool_route=None):
+def _read(folder, release, cases, measurement_contract=None, *, optional=False, legacy=False, pool_route=None,
+          reviewed_sha256=None):
     try:
         fd = discovery.owned_file(folder.path / 'state.json', os.O_RDONLY)
     except FileNotFoundError:
@@ -87,6 +88,8 @@ def _read(folder, release, cases, measurement_contract=None, *, optional=False, 
         raw = stream.read(discovery.METADATA_BYTES + 1)
     if len(raw) > discovery.METADATA_BYTES:
         raise Held('qualification state oversized')
+    if reviewed_sha256 is not None and hashlib.sha256(raw).hexdigest() != reviewed_sha256:
+        raise Held('the fixed state differs from the reviewed bytes')
     state = State(**json.loads(raw))
     if legacy:
         if state.measurement_contract != measurement_contract:
@@ -199,7 +202,7 @@ def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None,
 
 
 def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool=None, claimed_day=None,
-                  discovered=None, consume=None):
+                  discovered=None, consume=None, initial_only=False):
     """Use only the registered adapter's fixed driver and case contract.
 
     A publisher batch that has already claimed its day passes that day (``claimed_day``) and the verified bundle
@@ -216,6 +219,8 @@ def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool
         raise Held('a discovered candidate is qualified only inside its own claimed batch')
     if consume is not None and claimed_day is None:
         raise Held('a one-use authorization is spent only inside a claimed batch')
+    if initial_only and consume is None:
+        raise Held('a reviewed initial claim needs a one-use authorization')
     if discovered is not None:
         suite.require_discovered(origin, release, discovered)
     elif pool is None:
@@ -226,7 +231,7 @@ def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool
         raise ValueError('invalid release campaign')
     return _run(origin, scratch, release, campaign, suite.CASES, suite.driver,
                 measurement_contract=contract, now=now, qd=qd, pool=pool, claimed_day=claimed_day,
-                discovered=discovered, consume=consume)
+                discovered=discovered, consume=consume, initial_only=initial_only)
 
 
 def _batch_claim(day, consume=None):
@@ -244,7 +249,7 @@ def _batch_claim(day, consume=None):
 
 
 def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None, pool=None,
-         claimed_day=None, discovered=None, consume=None):
+         claimed_day=None, discovered=None, consume=None, initial_only=False):
     names = _cases(cases)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     fixed = measurement_contract is not None
@@ -254,8 +259,13 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
         with discovery.poll_lock(folder.path / 'poll.lock') as owned:
             if not owned:
                 return 'busy'
-            state = _read(folder, release, names, measurement_contract, pool_route=route)
-            if fixed and pool is None and state.used_date is None and state.result == '':
+            state = _read(folder, release, names, measurement_contract, pool_route=route, optional=initial_only)
+            if initial_only and (state is not None or _legacy_state(origin.runtime, release, campaign, names,
+                                                                    measurement_contract) is not None):
+                raise Held('the current fixed campaign already has a claim')
+            if state is None:
+                state = State(asdict(release), list(names), measurement_contract=measurement_contract, pool_route=route)
+            if not initial_only and fixed and pool is None and state.used_date is None and state.result == '':
                 legacy = _legacy_state(origin.runtime, release, campaign, names, measurement_contract)
                 if legacy is not None:
                     discovery.write_state(folder.path, legacy)
@@ -284,18 +294,24 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                 return 'deferred'
 
             def exercise(copied, tmux, executable, env):
-                with driver(copied, tmux, release, executable, env) as (prepare, measure):
+                with driver(copied, tmux, release, executable, env) as (prepare, measure, *diagnostics):
                     for name in names:
                         if name in state.cases:
                             continue
-                        if prepare is not None:
-                            prepare(name, copied, tmux, executable, env)
-                        save(replace(state, reserved=name))
                         try:
+                            if prepare is not None:
+                                prepare(name, copied, tmux, executable, env)
+                            save(replace(state, reserved=name))
                             observed = _evidence(measure(name, copied, tmux, executable, env))
                         except BaseException as error:
-                            reason = 'baseline record oversized' if isinstance(error, StartupOversized) else 'case outcome unknown'
-                            save(replace(state, result='held', reason=reason))
+                            if state.reserved == name:
+                                reason = 'baseline record oversized' if isinstance(error, StartupOversized) else 'case outcome unknown'
+                                save(replace(state, result='held', reason=reason))
+                            if fixed and diagnostics and not os.path.lexists(folder.path / 'first-failure.json'):
+                                try:
+                                    discovery.write_record(folder.path, 'first-failure.json', diagnostics[0](name, error))
+                                except (OSError, ValueError, TypeError):
+                                    pass  # diagnostic storage cannot replace the case failure or change its hold
                             raise
                         save(replace(state, reserved=None, cases={**state.cases, name: observed}))
 

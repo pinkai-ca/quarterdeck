@@ -117,7 +117,7 @@ origin's file is not changed. An attempt is recorded by artifact digest and
 contract, at most one a day. A case it stopped in stays reserved for review.
 A passed receipt proves the exact candidate for an explicitly chosen throwaway
 launch. The declared pin stays in use until a reviewed declaration changes it.
-The one other entry is a reviewed, one-use authorization. The code names each
+The operator entry uses a reviewed, one-use authorization. The code names each
 authorization by its exact official tag, target and published archive SHA-256;
 today there is one, `rust-v0.177.1` for `x86_64-unknown-linux-musl` with
 archive `1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587`.
@@ -133,6 +133,37 @@ second use is refused. A failure before it, or no attempt due, leaves it
 unspent. The daily claim, its state and its schedule are not touched. The
 qualification receipt is the same one, keyed by the artifact and the contract,
 and the declared pin stays in use.
+
+For the reviewed second attempt on this exact artifact, use
+`qd release-qualify-authorized codex TAG ARCHIVE_SHA256 --retry-proof REVIEW`
+from an operator shell. It reads the staged, verified bundle saved by the
+first authorization. A reviewed attempt takes the same release lock and
+keeps the first authorization, first campaign and daily state as they were.
+
+Place the reviewed binding in `retry-reviews/REVIEW.json` under the ship's
+`runtime/program-releases/codex/`. The file must be an owned regular file
+with mode 0600 and its directory must have mode 0700. Give it these fields.
+
+- `format` is 1, `attempt` is 2, and `tag`, `target`, `archive_sha256` and
+  `bundle_digest` identify the exact first authorization and bundle.
+- `prior_authorization_sha256` is the SHA-256 of the original bytes of
+  `authorized/<tag>-<target>.json`. Read back its spent state, held outcome
+  and exact candidate. `prior_contract` is the contract recorded by that
+  first campaign.
+- `prior_state_sha256` is the SHA-256 of the original bytes of that
+  campaign's `state.json`. Its directory name starts with
+  `fixed-qualification-` followed by the SHA-256 of the UTF-8 string
+  `<bundle_digest>:<prior_contract>`. Read back one failure, a held
+  `launch` reservation, an empty case map, and completed teardown.
+- `contract` is the value of `harness.codex_cases.contract()` from the
+  installed framework that will run the retry. The current campaign must
+  be unused.
+
+The retry rechecks these observations and records its spend in
+`authorized-retries/<tag>-<target>.json` before the new claim starts
+native work. A stop after the spend leaves that authorization spent.
+Read back the spend and the current contract's canonical fixed state to
+confirm the outcome. A contract change alone authorizes no retry.
 
 A staged Claude Code release can be qualified in a disposable ship through the
 [Claude Code case contract](harnesses.md#claude-code-release-qualification).

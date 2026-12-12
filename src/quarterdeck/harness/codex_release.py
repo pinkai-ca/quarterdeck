@@ -685,6 +685,9 @@ AUTHORIZED = (
     ('rust-v0.177.1', 'x86_64-unknown-linux-musl', '1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587'),
 )
 AUTHORIZATIONS = 'authorized'
+REVIEWED_RETRY = ('rust-v0.177.1', 'x86_64-unknown-linux-musl', 2)
+RETRY_REVIEWS = 'retry-reviews'
+RETRY_AUTHORIZATIONS = 'authorized-retries'
 
 
 class Refused(Exception):
@@ -709,7 +712,7 @@ def _record(folder: discovery.Directory, name: str, fields: dict) -> None:
     _sync(folder.fd)
 
 
-def _read_record(folder: discovery.Directory, name: str) -> dict | None:
+def _private_record(folder: discovery.Directory, name: str) -> tuple[dict, str] | None:
     try:
         fd = discovery.owned_file(folder.path / name, os.O_RDONLY)
     except FileNotFoundError:
@@ -722,11 +725,21 @@ def _read_record(folder: discovery.Directory, name: str) -> dict | None:
         if len(raw) > discovery.METADATA_BYTES:
             raise ValueError('oversized')
         row = json.loads(raw, object_pairs_hook=_unique)
-        if not isinstance(row, dict) or row.get('state') not in ('verified', 'consumed'):
-            raise ValueError('not an authorization record')
-        return row
+        if not isinstance(row, dict):
+            raise ValueError('not a release record')
+        return row, hashlib.sha256(raw).hexdigest()
     except (ValueError, RecursionError):
         raise Held(Reason.STORAGE) from None
+
+
+def _read_record(folder: discovery.Directory, name: str) -> dict | None:
+    found = _private_record(folder, name)
+    if found is None:
+        return None
+    row, _ = found
+    if row.get('state') not in ('verified', 'consumed'):
+        raise Held(Reason.STORAGE)
+    return row
 
 
 def authorized_candidates(runtime: Path) -> list[dict]:
@@ -808,13 +821,112 @@ def qualify_authorized(ship, tag: str, archive_sha256: str, *, fetcher=Fetch, ru
                 return {**record, 'outcome': outcome}
 
 
-def _qualify_once(ship, row: dict, pin: ProgramPin, day: str, consume) -> str:
+def _qualify_once(ship, row: dict, pin: ProgramPin, day: str, consume, *, initial_only=False) -> str:
     from .. import release_qualification
     from . import codex_cases
 
     return release_qualification.qualify_fixed(
         ship, ship.runtime / 'release-qualifications', release(row, codex_cases.contract()), 'codex-release',
-        claimed_day=day, discovered=pin, consume=consume)
+        claimed_day=day, discovered=pin, consume=consume, initial_only=initial_only)
+
+
+def _retry_evidence(ship, folder, name, review, tag, target, archive_sha256, contract):
+    """The reviewed authorization and held campaign must both still be the exact recorded bytes."""
+    from .. import release_qualification as qualification
+    from . import codex_cases
+
+    try:
+        with _directory(folder.path / RETRY_REVIEWS, 0o700) as reviews, \
+                _directory(folder.path / AUTHORIZATIONS, 0o700) as originals:
+            accepted, review_sha256 = _private_record(reviews, f'{review}.json')
+            first, first_sha256 = _private_record(originals, name)
+        candidate = first['candidate']
+        old_contract = accepted['prior_contract']
+        old_state_sha256 = accepted['prior_state_sha256']
+        binding = dict(format=1, tag=tag, target=target, archive_sha256=archive_sha256, attempt=REVIEWED_RETRY[2],
+                       prior_authorization_sha256=first_sha256, prior_state_sha256=old_state_sha256,
+                       prior_contract=old_contract, contract=contract, bundle_digest=candidate['bundle_digest'])
+        if (type(accepted['format']) is not int or type(accepted['attempt']) is not int or accepted != binding
+                or not signature.DIGEST.fullmatch(old_state_sha256) or old_contract == contract):
+            raise Refused('the retry review differs from the original authorization or current contract')
+        if ((first['tag'], first['target'], first['archive_sha256'], first['state'], first['qualification'])
+                != (tag, target, archive_sha256, 'consumed', 'held')
+                or (candidate['tag'], candidate['target'], candidate['archive_sha256'], candidate['version'])
+                != (tag, target, archive_sha256, tag.removeprefix('rust-v'))
+                or (candidate['signing_identity'], candidate['signing_issuer'])
+                != (signature.identity(candidate['version']), signature.ISSUER)):
+            raise Refused('the first authorization does not prove the exact held candidate')
+        consumed = datetime.fromisoformat(first['consumed_at'])
+        if consumed.tzinfo is None:
+            raise ValueError('missing time zone')
+        previous = release(candidate, old_contract)
+        with qualification._campaign(ship.runtime, previous, qualification._fixed_key(previous), fixed=True) as old:
+            state = qualification._read(
+                old, previous, codex_cases.CASES, old_contract, optional=True, reviewed_sha256=old_state_sha256)
+        if (state is None or state.result != 'held' or state.reserved != 'launch' or state.reason != 'case outcome unknown'
+                or type(state.failures) is not int or state.failures != 1 or state.cases or state.teardown_pending
+                or state.used_date != consumed.astimezone(UTC).date().isoformat()):
+            raise Refused('the first campaign does not prove its held launch and completed teardown')
+        return candidate, {**binding, 'review': review, 'review_sha256': review_sha256}
+    except qualification.Held as error:
+        raise Refused(str(error)) from None
+    except (Held, OSError, KeyError, ValueError, TypeError):
+        raise Refused('the reviewed first authorization and fixed state are unavailable or invalid') from None
+
+
+def qualify_reviewed_retry(ship, tag: str, archive_sha256: str, review: str, *, clock=None) -> dict:
+    """Spend the exact second authorization before any native work on the new fixed contract."""
+    from .. import release_qualification as qualification
+    from . import codex_cases
+
+    clock = clock or (lambda: datetime.now(UTC))
+    if getattr(ship, 'tended_by', None) is not None:
+        raise Refused('a tended ship takes no release')
+    target = _target()
+    if (tag, target) != REVIEWED_RETRY[:2] or (tag, target, archive_sha256) not in AUTHORIZED:
+        raise Refused('no reviewed retry names this tag, target and archive')
+    if not isinstance(review, str) or not qualification.LABEL.fullmatch(review):
+        raise Refused('the retry review name is invalid')
+    active = active_version(ship.program_pins.get(PROGRAM))
+    if _version_parts(tag.removeprefix('rust-v')) <= _version_parts(active):
+        raise Refused('the reviewed release is not newer than the declared pin')
+    name = _authorization_name(tag, target)
+    with _directory(ship.runtime) as root, _state_folder(root) as folder:
+        with discovery.poll_lock(folder.path / 'poll.lock') as held:
+            if not held:
+                raise Refused('the Codex release lock is held')
+            with _directory(folder.path / RETRY_AUTHORIZATIONS, 0o700, create=True) as records:
+                if _private_record(records, name) is not None:
+                    raise Refused('the reviewed retry authorization is already spent')
+                contract = codex_cases.contract()
+                args = (ship, folder, name, review, tag, target, archive_sha256, contract)
+                candidate, binding = _retry_evidence(*args)
+                pin = staged(ship.runtime, candidate)
+                record = {**binding, 'candidate': candidate, 'state': 'verified', 'consumed_at': None,
+                          'qualification': None}
+                day = clock().astimezone(UTC).date().isoformat()
+
+                def consume():
+                    nonlocal record
+                    if _retry_evidence(*args) != (candidate, binding):
+                        raise Refused('the reviewed retry evidence changed before the claim')
+                    if staged(ship.runtime, candidate) != pin:
+                        raise Refused('the verified retry artifact changed before the claim')
+                    spent = {**record, 'state': 'consumed', 'consumed_at': clock().isoformat()}
+                    _record(records, name, spent)
+                    _sync(folder.fd)  # the new authorization directory must survive with the spent record
+                    record = spent
+
+                try:
+                    outcome = _qualify_once(ship, candidate, pin, day, consume, initial_only=True)
+                except qualification.Held as error:
+                    if record['state'] != 'consumed':
+                        raise Refused(str(error)) from None
+                    outcome = 'held'
+                if record['state'] == 'consumed':
+                    record = {**record, 'qualification': outcome}
+                    _record(records, name, record)
+                return {**record, 'outcome': outcome}
 
 
 def saved_candidate(runtime: Path) -> tuple[dict, ProgramPin] | None:

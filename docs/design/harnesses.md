@@ -532,6 +532,12 @@ twice with the same result; the subscription allowance shape; and the turn's
 attribution to its order. A case that does not hold stops the attempt, and the
 case stays reserved for review.
 
+The first failing case also saves `first-failure.json` beside the fixed
+campaign's state before the disposable is removed. It records the case,
+phase, fixed reason, exception class, named probe verdicts, and the final
+screen's recognized footer, box presence and bounded length, activity, and
+prompt class. The diagnostic contains only these structural observations.
+
 A passed receipt proves the exact candidate for an explicitly chosen
 throwaway launch. Moving seats onto it, or changing the declared pin, is a
 separate step.

@@ -1084,9 +1084,10 @@ def test_the_fixed_cases_observe_one_bounded_generated_order(origin, monkeypatch
                                launched=lambda: launch, pane=lambda: pane, record=lambda: home / 'rollout.jsonl')
         yield seat
 
-    def probe(ship, seat, orders, *, minimal, input_bytes, patience):
+    def probe(ship, seat, orders, *, minimal, input_bytes, patience, observe):
         assert minimal and input_bytes == codex_cases.LIMITS.order_bytes
         assert seat._startup_input_bytes == codex_cases.LIMITS.opening_bytes
+        assert callable(observe)
         probed()
         store = post.Store(ship.runtime)
         order = store.new('order', 'ship', seat.name, 'Write the generated proof.')
