@@ -36,7 +36,8 @@ LIVE_HOLD = 'live-part-not-built'
 # The first screen of an offline start, by fixed label. A known one is the start's reading; nothing is typed into it.
 FIRST = {'login': 'sign-in-screen', 'trust dialog': 'trust-question', 'permission prompt': 'account-question'}
 STOP = {'unknown': 'unfamiliar-screen', 'timeout': 'no-screen-within-patience', 'exited': 'program-exited',
-        'no-bwrap': 'offline start needs bwrap; held'}
+        'no-bwrap': 'offline start needs bwrap; held', 'no-server': 'private server identity unknown; held',
+        'server-changed': 'private-server-changed'}
 
 OBSERVATIONS = ('first-screen', 'first-screen-structure', 'composer-framing', 'input-boundary', 'record-row-kinds',
                 'idle-footer-shape', 'tool-join', 'finished-turn-shape')
@@ -231,44 +232,19 @@ def environment(home: Path) -> dict:
             'LANG': 'C.UTF-8', 'PATH': '/usr/bin:/bin', **QUIET}
 
 
-SYSTEM = ('/usr', '/etc')  # read-only: the system's programs, libraries and settings; nothing of the home folder
-
-
-def offline_command(executable: Path, place: Path, workspace: Path, home: Path, *, which=shutil.which,
-                    exists=os.path.lexists, islink=os.path.islink, readlink=os.readlink) -> list[str]:
-    """The program under bwrap: its environment built from nothing, no network, its own process group and session,
-    read-only system folders and the one executable, and the start's own place read-write. Nothing else of the
-    machine is bound, the home folder above all. A missing bwrap holds the start."""
-    bwrap = which('bwrap')
-    if bwrap is None:
-        raise rehearsal.HeldBeforeLaunch(STOP['no-bwrap'])
-    command = [bwrap, '--clearenv']
-    for name, value in environment(home).items():
-        command += ['--setenv', name, value]
-    command += ['--unshare-net', '--unshare-pid', '--die-with-parent', '--new-session']
-    for folder in SYSTEM:
-        command += ['--ro-bind', folder, folder]
-    for name in ('/bin', '/sbin', '/lib', '/lib64', '/lib32'):  # usr-merged links, or folders, as the host has them
-        if islink(name):
-            command += ['--symlink', readlink(name), name]
-        elif exists(name):
-            command += ['--ro-bind', name, name]
-    command += ['--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
-                '--ro-bind', str(executable), str(executable),
-                '--bind', str(place), str(place), '--chdir', str(workspace), str(executable)]
-    return command
-
-
 def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list, setting: Setting | None = None,
-            tmux_factory=None, which=shutil.which, ran=None, patience: float = STARTUP_PATIENCE,
+            servers=None, tmux_factory=None, which=shutil.which, ran=None, patience: float = STARTUP_PATIENCE,
             clock=time.monotonic, sleep=time.sleep) -> dict:
-    """Start BUNDLE's executable offline, signed out, at the sample's size and path length, and read its first screen
-    as structure. Nothing is typed into it."""
+    """Start BUNDLE's executable offline (harness.rehearsal_jail), signed out, at the sample's size and path length,
+    and read its first screen as structure. Nothing is typed into it. The private server is given to SERVERS the
+    moment it exists, before anything runs on it."""
     from ..tmux import Tmux
+    from . import rehearsal_jail
     from .claude import ClaudeHarness
     workspace = synthetic_workspace(place, sample.path_cells)
     home = place / 'home'
-    command = offline_command(bundle.pin.path, place, workspace, home, which=which)
+    command = rehearsal_jail.offline_command(bundle.pin.path, place, workspace, environment(home), which=which,
+                                             held=STOP['no-bwrap'])
     (home / '.claude').mkdir(parents=True, mode=0o700)
     home.chmod(0o700)
     socket_folder = place / 't'
@@ -278,14 +254,28 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
     native = ClaudeHarness()
     reading = dict(verdict='not-reached', path_cells=len(shown_path(workspace)),
                    setting=setting.name if setting else 'default')
-    ran = ran or (lambda: ran_executables(tracked, bundle.pin.path, bundle.digest, bundle.pin.file_id))
+    ran = ran or (lambda: rehearsal_jail.ran_executables(tracked, bundle.pin.path, bundle.digest, bundle.pin.file_id))
+
+    registered = {}
+
+    def register():
+        """The server's identity, recorded once, before any window: a server with none holds the start."""
+        if (server := tmux.server_pid()) is None:
+            raise rehearsal.HeldBeforeLaunch(STOP['no-server'])
+        if servers is not None:
+            servers.started(tmux.socket, server)  # a failure here propagates: no window is opened
+        registered['pid'] = server
+        tracked.update(rehearsal.descendants(server))
 
     def follow():
-        if (server := tmux.server_pid()) is not None:
-            tracked.update(rehearsal.descendants(server))
+        """The processes under the recorded server, never its record again; another server, or none, holds."""
+        if tmux.server_pid() != registered['pid']:
+            raise rehearsal.Refused(STOP['server-changed'])
+        tracked.update(rehearsal.descendants(registered['pid']))
 
     try:
         tmux.new_session('rehearsal', default_size=f'{sample.width}x{sample.height}')
+        register()
         pane = tmux.new_window('rehearsal', PROGRAM, workspace, command, env={}, retain_clean_exit=True)
         follow()
         deadline, screen = clock() + patience, None
@@ -310,8 +300,13 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
         if screen is not None:
             reading['screen'] = screen_structure(screen, reading.get('first_screen'))
     finally:
-        follow()
-        reading['closed'] = tmux.close()
+        try:
+            if 'pid' in registered:
+                follow()  # the last processes, read before the close
+        except Exception:
+            pass  # a start whose server changed or could not be read still closes its own
+        finally:
+            reading['closed'] = tmux.close()
     return reading
 
 
@@ -331,30 +326,11 @@ def screen_structure(screen, label: str | None) -> dict:
                 starting=bool(screen.starting), unknown=bool(screen.unknown), working=screen.working)
 
 
-def ran_executables(tracked: dict, path: Path, digest: str, file_id, *, stat=os.stat,
-                    realpath=os.path.realpath) -> list[str]:
-    """What the processes of a start ran, read from each one's executable: DIGEST only where it is the bound path AND
-    the very file its check proved just before the launch (device and inode, so a file renamed in between is caught);
-    'other' for any other program but bwrap, the shell and tmux; nothing where none could be read."""
-    bound = realpath(path)
-    found = []
-    for pid in tracked:
-        try:
-            exe = realpath(f'/proc/{pid}/exe')
-            info = stat(f'/proc/{pid}/exe')
-        except OSError:
-            continue
-        if exe == bound and file_id is not None and (info.st_dev, info.st_ino) == tuple(file_id):
-            found.append(digest)
-        elif os.path.basename(exe) not in ('bwrap', 'sh', 'bash', 'tmux'):
-            found.append('other')
-    return sorted(set(found))
-
-
 # -- the live part: not built ----------------------------------------------------------------------------------------
 
 def pool_sign_in(ship) -> str:
-    """No live part: the reading that makes a live request hold before its one attempt is spent (_admit_live)."""
+    """No live part: the pool reading that makes the live gate (release_rehearsal.LiveGate.admit) hold before its
+    one attempt is claimed."""
     return LIVE_HOLD
 
 
@@ -363,7 +339,8 @@ def alarm_signed_out(ship, reading: str) -> None:
     return None
 
 
-def exercise(origin, bundle, reading: dict, *, tracked: dict, sockets: list, guard):
+def exercise(origin, bundle, reading: dict, *, tracked: dict, sockets: list, guard, gate, servers=None):
+    """No live part is built: nothing is launched, so the gate is never admitted and no turn is ever taken."""
     raise rehearsal.Refused(LIVE)
 
 

@@ -1,7 +1,7 @@
 """Adapter registry for opt-in release discovery."""
 
 NAMES = ('claude', 'opencode', 'codex')
-REHEARSALS = ('codex',)  # programs with an adapter for the uncounted release rehearsal (release_rehearsal)
+REHEARSALS = ('codex', 'claude')  # programs with an adapter for the uncounted release rehearsal (release_rehearsal)
 
 
 def adapters():

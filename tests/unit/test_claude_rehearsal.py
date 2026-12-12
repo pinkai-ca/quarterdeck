@@ -9,7 +9,7 @@ import pytest
 
 from quarterdeck import release_rehearsal as rr
 from quarterdeck.harness import claude_rehearsal as adapter
-from quarterdeck.harness import release_sources
+from quarterdeck.harness import rehearsal_jail, release_sources
 
 from .test_release_rehearsal import CODE, SWEEP_HOLD, StandIn, run, ship  # noqa: F401 (fixture)
 
@@ -24,6 +24,9 @@ BUNDLE = SimpleNamespace(pin=SimpleNamespace(path=Path('/synthetic/claude-9.9.9-
                          digest='a' * 64, version='9.9.9')
 
 
+NO_SUCH_PID = 4194305  # above Linux's pid_max: a server identity no real process can have
+
+
 class Tmux:
     """A private tmux server's stand-in: it records the window it is asked for and shows scripted screens."""
 
@@ -32,7 +35,7 @@ class Tmux:
         self.socket = '/synthetic/socket'
 
     def server_pid(self):
-        return None
+        return NO_SUCH_PID
 
     def new_session(self, name, *, default_size):
         self.size = default_size
@@ -91,9 +94,11 @@ def test_the_start_runs_offline_from_a_cleared_environment_with_no_credential_ke
 
 def test_the_sandbox_binds_only_the_system_read_only_the_executable_and_its_own_place(tmp_path):
     place, workspace = tmp_path / 'place', tmp_path / 'place' / 'w'
-    command = adapter.offline_command(Path('/synthetic/claude'), place, workspace, place / 'home',
-                                      which=lambda name: '/usr/bin/bwrap', exists=lambda name: name == '/lib64',
-                                      islink=lambda name: name in ('/bin', '/lib'), readlink=lambda name: 'usr' + name)
+    command = rehearsal_jail.offline_command(Path('/synthetic/claude'), place, workspace,
+                                             adapter.environment(place / 'home'),
+                                             which=lambda name: '/usr/bin/bwrap', exists=lambda name: name == '/lib64',
+                                             islink=lambda name: name in ('/bin', '/lib'),
+                                             readlink=lambda name: 'usr' + name)
     binds = [(command[i], command[i + 1]) for i, word in enumerate(command)
              if word in ('--bind', '--ro-bind', '--dev-bind', '--symlink')]
     assert binds == [('--ro-bind', '/usr'), ('--ro-bind', '/etc'), ('--symlink', 'usr/bin'), ('--symlink', 'usr/lib'),
@@ -153,11 +158,17 @@ def test_a_live_request_holds_before_its_one_attempt_is_spent(tmp_path, monkeypa
     monkeypatch.setattr(rr, 'sweep_hold', lambda now=None: None)
     origin = SimpleNamespace(runtime=tmp_path)
     result = rr.Result('run', 'claude', True)
+    bundle = SimpleNamespace(digest='a' * 64)
+    gate = rr.LiveGate(origin, adapter, result, bundle, None)
+    gate.bind('candidate', bundle)
+    with pytest.raises(rr.Refused, match='no paid input before'):
+        gate.take('plain')  # no turn before the launch is admitted and the attempt claimed
     with pytest.raises(rr.Refused, match=adapter.LIVE_HOLD):
-        rr._admit_live(origin, adapter, SimpleNamespace(digest='a' * 64), result, None)
-    assert not (tmp_path / rr.EVIDENCE / 'claude' / 'attempts').exists()
+        gate.admit([bundle.digest])  # the pool reading holds even an exactly bound launch: nothing is claimed
+    assert not gate.claimed and not (tmp_path / rr.EVIDENCE / 'claude' / 'attempts').exists()
     with pytest.raises(rr.Refused):
-        adapter.exercise(origin, BUNDLE, {}, tracked={}, sockets=[], guard=None)
+        adapter.exercise(origin, BUNDLE, {}, tracked={}, sockets=[], guard=None, gate=gate, servers=None)
+    assert result.paid_turns in (None, 0) and not gate.claimed
 
 
 def test_the_adapter_is_registered_and_codex_keeps_its_own():
@@ -278,9 +289,9 @@ def test_what_ran_is_the_bound_digest_only_for_the_very_file_that_was_proved(tmp
     same = SimpleNamespace(st_dev=1, st_ino=2)
     renamed = SimpleNamespace(st_dev=1, st_ino=3)
     realpath = lambda value: str(path) if 'exe' in str(value) else str(value)
-    assert adapter.ran_executables({7: 's'}, path, 'a' * 64, (1, 2), stat=lambda _: same, realpath=realpath) == ['a' * 64]
-    assert adapter.ran_executables({7: 's'}, path, 'a' * 64, (1, 2), stat=lambda _: renamed, realpath=realpath) == ['other']
-    assert adapter.ran_executables({7: 's'}, path, 'a' * 64, None, stat=lambda _: same, realpath=realpath) == ['other']
+    assert rehearsal_jail.ran_executables({7: 's'}, path, 'a' * 64, (1, 2), stat=lambda _: same, realpath=realpath) == ['a' * 64]
+    assert rehearsal_jail.ran_executables({7: 's'}, path, 'a' * 64, (1, 2), stat=lambda _: renamed, realpath=realpath) == ['other']
+    assert rehearsal_jail.ran_executables({7: 's'}, path, 'a' * 64, None, stat=lambda _: same, realpath=realpath) == ['other']
 
 
 # ---- end to end through the common rehearsal: the real adapter, scripted starts, and the report ------------------
@@ -302,14 +313,15 @@ class Scripted:
     def geometry(self, ship):
         return SAMPLES
 
-    def startup(self, bundle, sample, place, *, tracked, sockets, setting=None):
+    def startup(self, bundle, sample, place, *, tracked, sockets, setting=None, servers=None):
         shown = self.screens.get((bundle.version, sample.label), 'sign-in-screen')
         tmux = Tmux([SCREENS.get(shown, READY)], dead=shown == 'exited')
         read = {'bound': [bundle.digest], 'other': ['other'], 'unread': []}[
             self.ran.get((bundle.version, sample.label), 'bound')]
         ticks = iter(range(1000))
         return adapter.startup(bundle, sample, place, tracked=tracked, sockets=sockets, setting=setting,
-                               tmux_factory=lambda *a, **k: tmux, which=self.which, ran=lambda: list(read),
+                               servers=servers, tmux_factory=lambda *a, **k: tmux, which=self.which,
+                               ran=lambda: list(read),
                                patience=5.0, clock=lambda: next(ticks), sleep=lambda s: None)
 
 
@@ -418,3 +430,96 @@ def test_a_check_that_fails_just_before_a_launch_holds_the_run(claude_ship, tmp_
     [reading] = result.versions['baseline']['startup']
     assert reading['verdict'] == 'held' and reading['launched'] is False and result.observations == {}
     assert '  startup: 0 of 0 launched starts read; held before launch, not counted: 1' in text
+
+
+class Recorded(Tmux):
+    def __init__(self, screens, pids=None, **options):
+        super().__init__(screens, **options)
+        self.order, self.pids, self.observed = [], list(pids or []), 0
+
+    def server_pid(self):
+        self.observed += 1
+        return self.pids.pop(0) if len(self.pids) > 1 else (self.pids[0] if self.pids else NO_SUCH_PID)
+
+    def new_window(self, *args, **kwargs):
+        self.order.append('window')
+        return super().new_window(*args, **kwargs)
+
+
+class Servers:
+    def __init__(self, tmux, failing=False):
+        self.tmux, self.failing = tmux, failing
+
+    def started(self, socket, pid):
+        self.tmux.order.append(('server', socket, pid))
+        if self.failing:
+            raise OSError('the record of the server could not be written')
+
+
+def recorded_start(tmp_path, tmux, servers, name):
+    bundle = SimpleNamespace(pin=SimpleNamespace(path=Path('/synthetic/claude'), file_id=None), digest='a' * 64)
+    place = tmp_path / name
+    place.mkdir(mode=0o700)
+    ticks = iter(range(1000))
+    return adapter.startup(bundle, SAMPLES[0], place, tracked={}, sockets=[], servers=servers,
+                           tmux_factory=lambda *a, **k: tmux, which=lambda name: '/usr/bin/bwrap', ran=lambda: [],
+                           patience=5.0, clock=lambda: next(ticks), sleep=lambda s: None)
+
+
+def test_the_server_is_registered_once_before_its_window_through_every_observation(tmp_path):
+    tmux = Recorded([SCREENS['sign-in-screen']])
+    reading = recorded_start(tmp_path, tmux, Servers(tmux), 'once')
+    assert reading['verdict'] == 'passed' and reading['closed'] == 'closed'
+    assert tmux.order == [('server', '/synthetic/socket', NO_SUCH_PID), 'window']  # once, and before the window
+    assert tmux.observed >= 3  # observed again after the window, at each read and at the close, never re-recorded
+
+
+def test_a_server_that_cannot_be_registered_opens_no_window_and_is_closed(tmp_path):
+    tmux = Recorded([SCREENS['sign-in-screen']])
+    with pytest.raises(OSError):
+        recorded_start(tmp_path, tmux, Servers(tmux, failing=True), 'failing')
+    assert 'window' not in tmux.order and tmux.closed
+
+
+def test_a_server_with_no_identity_holds_before_any_window(tmp_path):
+    tmux = Recorded([SCREENS['sign-in-screen']], pids=[None])
+    with pytest.raises(rr.HeldBeforeLaunch, match='identity unknown'):
+        recorded_start(tmp_path, tmux, Servers(tmux), 'none')
+    assert tmux.order == [] and tmux.closed
+
+
+def test_a_server_whose_identity_changes_holds_the_start_and_is_closed(tmp_path):
+    tmux = Recorded([SCREENS['sign-in-screen']], pids=[NO_SUCH_PID, NO_SUCH_PID + 1])
+    with pytest.raises(rr.Refused, match='private-server-changed'):
+        recorded_start(tmp_path, tmux, Servers(tmux), 'changed')
+    assert tmux.order == [('server', '/synthetic/socket', NO_SUCH_PID), 'window'] and tmux.closed
+
+
+def test_the_live_pool_reading_names_the_gate_not_an_old_entry():
+    assert '_admit_live' not in adapter.pool_sign_in.__doc__ and 'LiveGate' in adapter.pool_sign_in.__doc__
+
+
+def test_qd_rehearse_claude_runs_the_registered_adapter_from_the_command(claude_ship, tmp_path, monkeypatch, capsys):
+    """The command's parser takes 'claude' (REHEARSALS), and its handler reaches this adapter through the registry,
+    on stand-in starts: no program, sign-in or network."""
+    from quarterdeck import cli
+    assert 'claude' in release_sources.REHEARSALS and release_sources.rehearsal('claude') is adapter
+    scripted = Scripted()
+    monkeypatch.setattr(cli, 'load_ship', lambda args: claude_ship[0])
+    monkeypatch.setattr(adapter, 'geometry', scripted.geometry)
+    real = adapter.startup
+    monkeypatch.setattr(adapter, 'startup', lambda *args, **kwargs: Scripted.startup(
+        SimpleNamespace(screens={}, ran={}, which=lambda name: '/usr/bin/bwrap'), *args, **kwargs)
+        if 'tmux_factory' not in kwargs else real(*args, **kwargs))
+    monkeypatch.setattr(rr, 'bind_code', lambda: CODE)
+    original_root = rr.disposable_root
+    monkeypatch.setattr(rr, 'disposable_root', lambda root: original_root(tmp_path / 'tmp'))
+    code = cli.main(['--ship', str(claude_ship[0].folder), 'rehearse', 'claude', '--candidate', CANDIDATE,
+                     '--baseline', BASELINE])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert out.startswith('Release rehearsal ') and ' of claude' in out.splitlines()[0]
+    assert 'first-screen: shared' in out
+    with pytest.raises(SystemExit):
+        cli.main(['--ship', str(claude_ship[0].folder), 'rehearse', 'opencode', '--candidate', CANDIDATE,
+                  '--baseline', BASELINE])
