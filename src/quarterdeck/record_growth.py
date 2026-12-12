@@ -138,6 +138,10 @@ def observe(service, seat, now):
         return
     key, pressure = sample
     size, bound = pressure.size, pressure.first_bound
+    # A projected resource can happen to reach its limit at the same size. Only an actual
+    # ordinary or compatibility read bound warrants the half-size report.
+    at_half = (bound == record_file.LINES_BOUND and size >= bound // 2
+               and pressure.resource in ('raw size', record_file.COMPATIBILITY_READ))
     if launch is not None and (size >= bound or pressure.exhausted or seat.launched() != launch):
         launch = None  # a retry must prove its own current launch and pre-bound record
     path = seat.trusted / FOLDER / f'{key}.json'
@@ -145,7 +149,7 @@ def observe(service, seat, now):
     point = [now, size]
     if data is None:
         data = dict(version=1, first=point, last=point, report=None, published=False, crew_accepted=False)
-        if pressure.exhausted is None:
+        if pressure.exhausted is None and not at_half:
             _save(path, data)
             return
     if data['report'] is not None:  # the same immutable report survives a service restart or interrupted post
@@ -163,12 +167,11 @@ def observe(service, seat, now):
     elif pressure.exhausted is not None:
         body = (f'{seat.name}: the last {pressure.label} record read exceeded its {pressure.exhausted} limit. '
                 'Reading is unknown.')
-    elif forecast is None:
+    elif forecast is None and not at_half:
         if point != last:
             _save(path, data)
         return
     else:
-        rate, hours = forecast
         if pressure.resource == 'raw size':
             size_limit = f'of its {bound / record_file.MiB:.1f} MiB read bound'
         elif pressure.resource == record_file.COMPATIBILITY_READ:
@@ -176,9 +179,13 @@ def observe(service, seat, now):
         else:
             size_limit = (f'with {pressure.label} {pressure.resource} expected to reach its limit at about '
                           f'{bound / record_file.MiB:.1f} MiB')
-        body = (f'{seat.name}: record {size / record_file.MiB:.1f} MiB {size_limit}. '
-                f'It grew at {rate:.1f} MiB/h over {(now - first[0]) / 3600:.2f} h. '
-                f'At that rate it could reach the bound in {hours:.1f} h.')
+        body = f'{seat.name}: record {size / record_file.MiB:.1f} MiB {size_limit}.'
+        if size > bound:
+            body += ' The record exceeds its read bound. Reading is unknown.'
+        elif forecast is not None:
+            rate, hours = forecast
+            body += (f' It grew at {rate:.1f} MiB/h over {(now - first[0]) / 3600:.2f} h. '
+                     f'At that rate it could reach the bound in {hours:.1f} h.')
     if human:
         body += '\nAsk the Admiral for his yes before starting it fresh at a natural break.'
     else:

@@ -72,7 +72,8 @@ def test_forecast_waits_for_time_and_size_unless_near_bound(world, mib, elapsed,
     record = seat.home / 'synthetic.jsonl'
     pointer.write_text(str(record))
     service = world.service()
-    sized(record, mib - 10.9 * elapsed / 3600)
+    rate = 144 if mib == 96 else 10.9  # start below half even for the 15-minute near-bound forecast
+    sized(record, mib - rate * elapsed / 3600)
     record_growth.observe(service, seat, AT + 60)
     sized(record, mib)
     record_growth.observe(service, seat, AT + 60 + elapsed)
@@ -80,8 +81,75 @@ def test_forecast_waits_for_time_and_size_unless_near_bound(world, mib, elapsed,
     assert bool(reports) is warns
     assert bool(world.calls) is warns
     if warns:
-        assert '10.9 MiB/h' in reports[0].body
+        assert f'{rate:.1f} MiB/h' in reports[0].body
     assert bool(record_file.alarms([seat])) is (mib >= 96)
+
+
+@pytest.mark.parametrize('human', [False, True], ids=['crew', 'operator'])
+@pytest.mark.parametrize('first', [True, False], ids=['first-sample', 'crossing'])
+@pytest.mark.parametrize('compatibility', [False, True], ids=['ordinary', 'compatibility'])
+def test_half_bound_warns_without_pace_once_across_restart(world, human, first, compatibility):
+    service = world.service()
+    if compatibility:
+        seat, path = claude_seat(world, human)
+    else:
+        seat, pointer = world.make('operator-media' if human else 'builder', human)
+        path = seat.home / 'synthetic.jsonl'
+        pointer.write_text(str(path))
+    sized(path, 64 if first else 64 - 1 / record_file.MiB)
+    if compatibility:
+        usage = projection(path, compatibility=True)
+        service.ledger = SimpleNamespace(projection_usage=lambda _: usage)
+    if not first:
+        record_growth.observe(service, seat, AT)
+        assert service.store.all() == [] and world.calls == []
+        with path.open('ab') as stream:
+            stream.truncate(64 * record_file.MiB)
+
+    record_growth.observe(service, seat, AT + 300)
+    [report] = service.store.all()
+    assert report.to == ('operator-desk' if human else 'systems-seat')
+    assert 'record 64.0 MiB of its 128.0 MiB' in report.body
+    assert ('Claude compatibility' in report.body) == compatibility
+    assert 'MiB/h' not in report.body and 'unknown' not in report.body
+    assert record_file.alarms([seat], owned=human_wake.owned_record,
+                              observation=getattr(getattr(service, 'ledger', None), 'projection_usage', None)) == []
+    restarted = world.service()
+    if compatibility:
+        restarted.ledger = service.ledger
+    sized(path, 96)
+    record_growth.observe(restarted, seat, AT + 3900)
+    assert restarted.store.all() == [report]
+    assert world.calls == ([] if human else [('builder', report.body.splitlines()[0], seat.launch)])
+
+
+@pytest.mark.parametrize('extra', [0, 1], ids=['at-bound', 'past-bound'])
+def test_first_sample_at_or_above_bound_never_stages_handoff(world, extra):
+    seat, pointer = world.make('builder', False)
+    path = seat.home / 'synthetic.jsonl'
+    pointer.write_text(str(path))
+    sized(path, 128 + extra / record_file.MiB)
+    record_growth.observe(world.service(), seat, AT)
+    record_growth.observe(world.service(), seat, AT + 300)
+    [notice] = world.service().store.all()
+    assert ('Reading is unknown' in notice.body) == bool(extra)
+    assert 'MiB/h' not in notice.body and not world.calls
+
+
+def test_larger_or_projected_bounds_do_not_trigger_half_size_notice(world):
+    service = world.service()
+    seat, pointer = world.make('builder', False)
+    path = seat.home / 'synthetic.db'
+    pointer.write_text(str(path))
+    sized(path, 256)
+    record_growth.observe(service, seat, AT)
+    seat, path = claude_seat(world, False)
+    sized(path, 64)
+    usage = projection(path, lines=record_file.CLAUDE_STREAM_ROWS // 2, retained=1, memory=1)
+    service.ledger = SimpleNamespace(projection_usage=lambda _: usage)
+    assert record_file.pressure(seat, path, service.ledger.projection_usage).first_bound == record_file.LINES_BOUND
+    record_growth.observe(service, seat, AT)
+    assert service.store.all() == [] and world.calls == []
 
 
 def test_record_near_bound_is_visible_on_its_first_sample(world):
@@ -122,7 +190,7 @@ def test_growing_current_record_warns_before_threshold_and_routes_once(world, na
         assert world.calls == [(name, report.body.splitlines()[0], seat.launch)]
 
     restarted = world.service()
-    sized(record, 55)
+    sized(record, 65)  # the earlier forecast already warned for this record
     record_growth.observe(restarted, seat, AT + 7200)
     assert [report.id] == [message.id for message in restarted.store.all()]
     assert len(world.calls) == (0 if human else 1)
@@ -267,7 +335,9 @@ def test_sparse_oversize_record_is_visible_without_a_forecast_or_move_hold(world
     sized(record, 295)
     service = world.service()
     record_growth.observe(service, seat, AT)
-    assert service.store.all() == []
+    [report] = service.store.all()
+    assert report.to == 'operator-desk' and 'Reading is unknown' in report.body
+    assert 'MiB/h' not in report.body and not world.calls
     [alarm] = record_file.alarms([seat], owned=human_wake.owned_record)
     facts = watch.Facts('ok', 0, 0, 0, record_bounds=[alarm],
                         needs_human=[f'synthetic-long-seat-{i}' for i in range(15)])
@@ -370,7 +440,7 @@ def test_past_projection_limit_reports_once_from_accounted_scalars(world, human)
 def test_compatibility_forecast_and_96_mib_warning_follow_appends(world, human):
     seat, path = claude_seat(world, human)
     service = world.service()
-    sized(path, 92)
+    sized(path, 60)  # below the independent size trigger, so the forecast gets a real second sample
     usage = projection(path, compatibility=True)
     service.ledger = SimpleNamespace(projection_usage=lambda _: usage)
 
@@ -392,7 +462,7 @@ def test_compatibility_forecast_and_96_mib_warning_follow_appends(world, human):
     [report] = service.store.all()
     assert report.to == ('operator-desk' if human else 'systems-seat')
     assert '96.0 MiB of its 128.0 MiB Claude compatibility read bound' in report.body
-    assert 'in 8.0 h' in report.body
+    assert '36.0 MiB/h' in report.body and 'in 0.9 h' in report.body
     assert len(world.calls) == (0 if human else 1)
 
     extend(128)
@@ -482,7 +552,8 @@ def test_forecast_requires_a_recent_positive_rate_for_the_same_file(world):
 
 
 @pytest.mark.parametrize('live', [True, False], ids=['live-crew', 'stopped-crew'])
-def test_forecast_uses_the_real_service_handoff_entry(running, monkeypatch, live):
+@pytest.mark.parametrize('size_only', [False, True], ids=['forecast', 'size'])
+def test_warning_uses_the_real_service_handoff_entry(running, monkeypatch, live, size_only):
     r = running
     seat, service = r.seat, r.svc
     systems = 'synthetic-systems'
@@ -494,9 +565,10 @@ def test_forecast_uses_the_real_service_handoff_entry(running, monkeypatch, live
     monkeypatch.setattr(record_growth, 'time', SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0]))
     monkeypatch.setattr(seat.harness, 'state', lambda *a: pytest.fail('the forecast and staging only need metadata'))
 
-    sized(record, 48)
-    service.record_growth()
-    sized(record, 56)
+    if not size_only:
+        sized(record, 48)
+        service.record_growth()
+    sized(record, 64 if size_only else 56)
     if not live:
         r.live['pane'] = None
         monkeypatch.setattr(server_recovery, 'pid_dead', lambda pid: True)
@@ -505,13 +577,14 @@ def test_forecast_uses_the_real_service_handoff_entry(running, monkeypatch, live
         service.record_growth()
 
     [notice] = service.store.for_seat(systems)
-    assert notice.kind == 'report' and '8.0 MiB/h' in notice.body
+    detail = '64.0 MiB of its 128.0 MiB' if size_only else '8.0 MiB/h'
+    assert notice.kind == 'report' and detail in notice.body
     orders = service.store.for_seat(seat.name)
     episode = fresh_handoff.load(service.runtime, seat.name)
     if live:
         [order] = orders
         assert order.kind == 'order' and order.subject == fresh_handoff.SUBJECT
-        assert 'Update the notes' in order.body and '8.0 MiB/h' in order.body
+        assert 'Update the notes' in order.body and detail in order.body
         assert episode['phase'] == 'waiting' and episode['launch']['at'] == launch.at
     else:
         assert orders == [] and episode is None

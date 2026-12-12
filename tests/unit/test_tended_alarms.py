@@ -213,9 +213,12 @@ def test_weekly_forecast_keeps_its_deduplication_on_the_fleet_route(source_servi
     assert_one_relay(source_service)
 
 
-def test_crew_record_growth_keeps_one_qualified_report(source_service, monkeypatch):
+@pytest.mark.parametrize('pressure', [
+    record_file.Pressure(10, 16, 8, record_file.COMPATIBILITY_READ, record_file.COMPATIBILITY_READ, 'synthetic'),
+    record_file.Pressure(64 * record_file.MiB, record_file.LINES_BOUND, record_file.LINES_BOUND),
+], ids=['exhausted', 'half-size'])
+def test_crew_record_growth_keeps_one_qualified_report(source_service, monkeypatch, pressure):
     service = source_service
-    pressure = SimpleNamespace(size=10, first_bound=8, exhausted=record_file.COMPATIBILITY_READ, label='synthetic')
     seat = SimpleNamespace(session=SimpleNamespace(human=False), name='worker', launched=lambda: None,
                            trusted=service.runtime / 'synthetic-worker')
     monkeypatch.setattr(record_growth, '_sample', lambda *args: ('synthetic', pressure))
