@@ -9,9 +9,7 @@ from threading import Thread
 
 import pytest
 
-from quarterdeck import seat, service, ship
-
-from .waiting import wait_for
+from quarterdeck import seat, service, ship, watch
 
 
 class Models(BaseHTTPRequestHandler):
@@ -134,14 +132,23 @@ def test_whole_up_continues_past_a_refused_local_endpoint_and_named_up_recovers(
     serve(503)
     assert 'answered 503 to /models' in qd('up')
     assert alert in qd('status', '--line')
+    for held in (local, helper, checker):
+        assert held.local_endpoint_hold()
+    # The CLI can reuse an earlier publication. Collect the line from the
+    # current holds on both sides of recovery, independent of the service tick.
+    assert alert in watch.line(declared, tmux)
     serve(200)
     recovered = qd('up', 'local-worker')
     assert 'local-worker up in' in recovered and 'pool loading' in recovered
     assert local.is_up and later.is_up and sleeping.pane() is None
     assert not helper.is_up and not checker.is_up
+    assert local.local_endpoint_hold() is None
+    assert helper.local_endpoint_hold() and checker.local_endpoint_hold()
     assert 'local-helper up in' in qd('up') and helper.is_up and checker.is_up
     assert service.alive(declared.runtime)
-    wait_for(lambda: 'pool loading unavailable' not in qd('status', '--line'), seconds=45)
+    for recovered_seat in (local, helper, checker):
+        assert recovered_seat.local_endpoint_hold() is None
+    assert 'pool loading unavailable' not in watch.line(declared, tmux)
 
 
 def test_whole_up_still_refuses_a_working_server_with_a_bad_models_route(local_ship, tmux):
