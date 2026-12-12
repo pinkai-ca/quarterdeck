@@ -77,7 +77,7 @@ def staged_world(folder):
 
 
 AT = datetime(2031, 3, 1, tzinfo=timezone.utc)
-SESSION = 'session'
+SESSION = '5e551011-0000-4000-8000-000000000001'  # a native session is a UUID, as its launch binds it
 READY = '────────────\n❯ \n────────────\n'
 WORKING = READY + '✽ Working… (1s)\nctrl+x ctrl+s to send now'
 OPERATOR = ['/synthetic/bin/claude', '/synthetic/claude-2.1.317', '2.1.317']
@@ -975,7 +975,10 @@ START_HOLDS = {
     'login-screen': 'sign-in required',
     'launch-changed-at-ready': 'qualification launch changed',
     'implicit-opening': 'launch failed',
+    'unbound-fresh-launch': 'launch failed',
 }
+# A fresh launch without its conversation pair is not the seat's own launch, whatever else matches.
+LAUNCH_CAUSES = {'implicit-opening': 'arguments', 'unbound-fresh-launch': 'conversation binding'}
 TURN_HOLDS = {
     'guard-before-reservation': 'old sweep is running',
     'join-lost-before-submit': 'baseline record changed',
@@ -1172,6 +1175,14 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             native_launch = self.harness.launch(spec, self.pool, self.home, brief, seen['resume'], None)
             assert spec.cwd == self.ship.workspace
             assert Path(native_launch.env['CLAUDE_CONFIG_DIR']) == self.raw.parents[2]
+            if seen['resume'] is None and missing != 'unbound-fresh-launch':
+                # As the seat's own fresh launch does: the new conversation's scratch binding, registered first.
+                from quarterdeck.harness import scratch
+                from uuid import UUID
+                binding = scratch.Binding(self.folder, self.trusted / scratch.BINDINGS, UUID(SESSION), True)
+                if not binding.marker.exists():
+                    binding.prepare(self.name)
+                native_launch = binding.apply(native_launch)
             receipt = seat.Launched(seen['pane'], seen['pid'], seen['at'], self.pool.name, seen['resume'],
                                     list(native_launch.argv), seen['version'], self.spec.harness, start=seen['start'])
             if missing == 'implicit-opening':
@@ -1659,9 +1670,10 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             reason = START_HOLDS[missing]
             assert state.result.details[0] == reason
             assert state.result.stage == forms.Step.BASELINE_START
-            if missing == 'implicit-opening':  # which launch check failed, by its fixed word, in result and report
-                assert state.result.details[1] == 'launch check: arguments'
-                assert all('The launch check that failed was arguments.' in message.body for message in reports)
+            if missing in LAUNCH_CAUSES:  # which launch check failed, by its fixed word, in result and report
+                word = LAUNCH_CAUSES[missing]
+                assert state.result.details[1] == f'launch check: {word}'
+                assert all(f'The launch check that failed was {word}.' in message.body for message in reports)
             else:
                 assert not any(line.startswith('launch check:') for line in state.result.details)
         elif missing in TURN_HOLDS:
@@ -1731,8 +1743,9 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                 assert connected['branch'] == 'connected' and connected['triples']
                 assert all(part['measured_pointer'] and part['status'] and part['event']
                            for part in connected['triples'])
-        if missing == 'implicit-opening':
-            assert shapes['launch_failure']['cause'] == 'arguments' and shapes['launch_failure']['error_class'] is None
+        if missing in LAUNCH_CAUSES:
+            assert shapes['launch_failure']['cause'] == LAUNCH_CAUSES[missing]
+            assert shapes['launch_failure']['error_class'] is None
             assert shapes['launch_failure']['pool_sign_in'] in (*collector.SIGN_IN_WORDS, 'unreadable')
         else:
             assert 'launch_failure' not in shapes

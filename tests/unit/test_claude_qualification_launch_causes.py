@@ -102,15 +102,25 @@ def test_a_pin_other_than_the_baseline_names_the_pin(tmp_path, collector):
     assert cause_of(collector, seat, artifact=forms.Artifact('2.1.331', 'f' * 64)) == qualification.CAUSE_PIN
 
 
-@pytest.mark.parametrize('argv', [
-    lambda pin, session: [pin, '--session-id', str(session), *ADAPTER, '--extra'],
-    lambda pin, session: [pin, '--session-id', str(session), *ADAPTER[2:]],
-    lambda pin, session: [pin, *ADAPTER[:2], '--session-id', str(session), *ADAPTER[2:]],
+@pytest.mark.parametrize('argv, cause', [
+    (lambda pin, session: [pin, '--session-id', str(session), *ADAPTER, '--extra'], qualification.CAUSE_ARGUMENTS),
+    (lambda pin, session: [pin, '--session-id', str(session), *ADAPTER[2:]], qualification.CAUSE_ARGUMENTS),
+    (lambda pin, session: [pin, *ADAPTER[:2], '--session-id', str(session), *ADAPTER[2:]],
+     qualification.CAUSE_SCRATCH),
 ])
-def test_any_other_difference_beside_the_conversation_argument_still_fails(tmp_path, collector, argv):
+def test_any_other_difference_beside_the_conversation_argument_still_fails(tmp_path, collector, argv, cause):
     seat, session = stand_in(tmp_path)
     seat.launched().argv[:] = argv(str(seat.ship.program_pins[forms.PROGRAM].path), session)
-    assert cause_of(collector, seat) in (qualification.CAUSE_ARGUMENTS, )
+    assert cause_of(collector, seat) == cause
+
+
+def test_a_fresh_launch_without_its_conversation_pair_fails_even_with_the_exact_adapter_argv(tmp_path, collector):
+    """A fresh Claude launch always binds its new conversation: the bare adapter argv is not the seat's launch, and it
+    would skip the joined-session check."""
+    seat, _ = stand_in(tmp_path)
+    seat.launched().argv[:] = [str(seat.ship.program_pins[forms.PROGRAM].path), *ADAPTER]
+    assert cause_of(collector, seat) == qualification.CAUSE_SCRATCH
+    assert collector.bound_session is None
 
 
 def test_a_session_argument_in_another_spelling_is_not_the_bound_one(tmp_path, collector):

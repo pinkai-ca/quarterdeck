@@ -171,8 +171,12 @@ def launched_argv(seat, saved, expected):
     from . import scratch
 
     argv = list(expected.argv)
-    if saved.resume is not None or saved.argv[1:2] != ['--session-id'] or len(saved.argv) < 3:
+    if saved.resume is not None:
         return argv, None  # a resume keeps the adapter's exact arguments
+    # A fresh Claude launch always binds its new conversation (scratch.choose): one without the pair is not this
+    # seat's launch, whatever else matches.
+    if saved.argv[1:2] != ['--session-id'] or len(saved.argv) < 3:
+        raise qualification.LaunchFailed(qualification.CAUSE_SCRATCH)
     try:
         bound = scratch.choose(seat, saved.argv[2])  # only this seat's registered binding of that session
     except ShipError:
