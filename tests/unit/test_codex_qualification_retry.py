@@ -176,7 +176,7 @@ def test_a_stop_after_the_spend_and_before_the_fixed_claim_cannot_repeat(
     ('seat-startup', None, 'seat-startup-unproved', 'ShipError'),
     ('composer-wait', 'door', 'composer-not-ready', 'Held'),
     ('delivery', 'paste', 'delivery-unconfirmed', 'Held'),
-    ('first-joined-record', None, 'record-unjoined-or-unfinished', 'Held'),
+    ('first-joined-record', None, 'record-repeat-join-absent', 'Held'),  # the stand-in seat has no record
     ('turn-end-wait', 'record', 'turn-end-unconfirmed', 'Held'),
     ('turn-end-wait', None, 'turn-end-unconfirmed', 'ShipError'),
 ])

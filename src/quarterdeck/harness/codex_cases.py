@@ -132,11 +132,14 @@ def driver(ship, tmux, release, executable, env):
                 _require(len(orders) == LIMITS.orders and checks and all(item.passed is True for item in checks),
                          'bounded task')
                 evidence.observe('first-joined-record', checks)
-                record = seat.record()
-                _require(record is not None, 'owned record')
+                record, launched = seat.record(), seat.launched()
+                if record is None or launched is None:
+                    evidence.reason = 'record-repeat-join-absent'
+                _require(record is not None and launched is not None, 'owned record')
                 state, turns = seat.harness.read(record)
-                forms = post.delivered_forms(orders[0])
-                matches = [candidate for candidate in turns if candidate.input in forms]
+                matches = _task_turns(seat.harness, record, turns, orders[0], launched.when)
+                if len(matches) != 1:
+                    evidence.reason = 'record-task-turn-unmatched' if not matches else 'record-task-turn-ambiguous'
                 _require(len(matches) == 1, 'one record-confirmed task turn')
                 turn = matches[0]
             if name == 'launch':
@@ -149,6 +152,16 @@ def driver(ship, tmux, release, executable, env):
             return json.dumps({'case': name, 'observation': 'ordinary-subscription-task'}, sort_keys=True).encode()
 
         yield prepare, measure, lambda case, error: evidence.failure(case, error, seat)
+
+
+def _task_turns(harness, record, turns, order, since):
+    """The whole-read turns whose input is this order, by the receipt's own rule.
+
+    Codex records a submitted input without the final newline that every delivered form ends in (measured on
+    0.166.0 and 0.177.1, credential-free). The receipt's boundary rule reads past that; the text between stays exact.
+    """
+    forms, ignoring = input_receipt.read_forms(harness, record, post.delivered_forms(order), since)
+    return [turn for turn in turns if turn.input is not None and input_receipt.same_input(turn.input, forms, ignoring)]
 
 
 def _case(name, seat, selected, record, state, turn, order, release):
