@@ -612,9 +612,22 @@ def seat_reading(seat: Seat | UnresolvedSeat) -> dict:
             "record_limits": getattr(seat.harness, "record_limits", None),
             "screen": screen, "answered": list((launched.answered or []) if (launched := seat.launched()) else []),
             "act": acts.last(seat),
+            "unread_delivery": unread_delivery(seat, launched),
             "launch_notice": launched.notice if launched else None,
             "usage": headline_readings(seat.ship, pools={r.pool}),
             **providers.identities(seat.ship)}
+
+
+def unread_delivery(seat, launched) -> dict | None:
+    """The latest delivery the door typed into this launch without reading its screen (law: one-door), or None."""
+    from .door import UNREAD_NOTE
+    try:
+        note = json.loads((seat.trusted / UNREAD_NOTE).read_text())
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    if not isinstance(note, dict) or launched is None or note.get('launch') != launched.at:
+        return None
+    return dict(at=note.get('at'), message=note.get('message'))
 
 
 def render_full(data: dict) -> list[str]:
@@ -633,6 +646,9 @@ def render_full(data: dict) -> list[str]:
         lines.append(f"  {r.wake}")
     if r.person_quiet:
         lines.append(f"  {r.person_quiet['text']}")
+    if note := data.get("unread_delivery"):
+        lines.append(f"  last delivery typed without reading the screen: {note.get('message') or 'a message'} at "
+                     f"{note.get('at')}; the record confirms it")
     record, state = data["record"], data["state"]
     if record:
         if data["record_error"] is not None:

@@ -28,7 +28,10 @@ def alarms(drydock):
         if systems != 'absent':
             ship.seats['sentry'] = replace(ship.seat('captain'), name='sentry', role='systems', persona=None)
         whole = (FIXTURES / 'pi/0.74.2/fresh.txt').read_text()
-        frame = [whole.replace('qwen3.8-27b • medium', '')]  # the partial frame reads as an unknown dialog
+        # The partial frame reads as an unknown dialog; a crew seat is typed into all the same (law: one-door) unless
+        # a sign of harm stands on its bottom rows, as this plan prompt's does: that one still needs a human.
+        held = whole.replace('qwen3.8-27b • medium', '') + '\n  Upgrade your plan to continue\n'
+        frame = [held]
         panes = {WORKER.id: WORKER, **({SENTRY.id: SENTRY} if systems == 'up' else {})}
         def forbidden(*args, **kwargs):
             pytest.fail('an alarm never pastes, submits or presses a key')
@@ -53,7 +56,7 @@ def alarms(drydock):
                 frame[0] = 'Sign in to continue'
             else:
                 seat.harness.interruptions = lambda: ()
-                frame[0] = whole.replace('qwen3.8-27b • medium', '') if reason == 'unknown' else reason
+                frame[0] = held if reason == 'unknown' else reason
 
         def told():
             """Who was told what since the last call, as (addressee, reason) pairs."""
@@ -89,7 +92,8 @@ def test_each_alarm_reaches_its_addressees_once_and_a_changed_reason_once_more(a
     a.svc.needs_human(a.seat)
     first = a.told()
     assert [to for to, _ in first] == EXPECTED[systems, reason]
-    assert all(said.startswith('login' if reason == 'login' else 'unknown dialog: ') for _, said in first)
+    assert all(said.startswith('login' if reason == 'login' else 'screen not read, and it may be a sign-in')
+               for _, said in first)
 
     a.svc.needs_human(a.seat)
     assert a.told() == [], 'an identical second reading tells no one'
