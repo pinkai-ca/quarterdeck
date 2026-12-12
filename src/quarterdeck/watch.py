@@ -25,7 +25,7 @@ from .door import PROVIDER_WAIT_ALARM, Door, Reading
 from .harness.capabilities import provider_wait_reader, selection_label
 from .harness import operational_models, reading_scope, scratch as scratchmod
 from .harness.base import record_fingerprint
-from . import resting_failover
+from . import pool_plan, resting_failover
 from .provenance import owning_launch_evidence
 from .seat import SEAT_HOLDS, LaunchUnreadable, Seat, SelectionChanging, UnresolvedSeat, launch_pool_refusal, leftover_seats, seats
 from .ship import Ship, ShipError
@@ -167,6 +167,19 @@ class SeatReading:
     model_screen_effort: str | None = None  # only from the same footer as the observed model
     scratch: scratchmod.Reading | None = None
     model_source: str | None = None  # record or screen that supplied the observed model
+    saved_pool: str | None = None
+    pool_once: bool = False
+    pool_plan_unknown: bool = False
+
+    @property
+    def pool_note(self):
+        if self.pool_plan_unknown:
+            return 'saved pool unknown, selection unreadable'
+        if self.pool_once:
+            saved = f'saved pool {self.saved_pool}' if self.saved_pool else 'no saved manual choice'
+            return f'pool {self.pool} for this launch only, {saved}'
+        if self.saved_pool:
+            return f'saved pool {self.saved_pool}'
 
     @property
     def selection_text(self) -> str | None:
@@ -261,9 +274,15 @@ def reading(seat: Seat | UnresolvedSeat, store: post.Store | None = None, *, sum
     from . import human_wake
     from .person_quiet import summary as person_quiet
     wake = human_wake.status(seat) if seat.session.human else None
+    try:
+        plan = pool_plan.read(seat) if isinstance(seat, Seat) else pool_plan.Plan()
+    except (OSError, ShipError):
+        plan = None
     return SeatReading(seat.name, act, door, order, tokens_today(seat), pool, running,
                        seat.harness.name, seat.spec.model, version, compaction_status(seat, summary=summary),
                        provider, providers.display(provider) if provider is not None else None, seat.harness.program,
+                       saved_pool=plan.saved if plan else None, pool_plan_unknown=plan is None,
+                       pool_once=bool(launched and plan and (plan.once or getattr(launched, 'pool_selected', None))),
                        effort=observed.get('effort'), declared_effort=seat.spec.effort,
                        model_mode=seat.spec.model_mode, effort_mode=seat.spec.effort_mode, wake=wake,
                        selection_warning=observed.get('selection_warning'),
@@ -511,6 +530,8 @@ def render_table(data: dict) -> list[str]:
         rows.insert(1, data['accounting_note'])
     for r in data["seats"]:
         rows.append(f"{r.name:<10} {str(r.activity):<24} {str(r.door):<40} {r.order_text:<10} {str(r.today):>12}  {r.harness_text} · {r.provider_name or 'unknown'} · {r.pool} · {r.model_text} · {r.effort_text}")
+        if note := getattr(r, 'pool_note', None):
+            rows.append(f"  {note}")
         if warning := getattr(r, 'selection_text', None):
             rows.append(f"  {warning}")
         if (scratch := getattr(r, 'scratch', None)) and (issue := scratch.issue_text()):
@@ -635,6 +656,8 @@ def render_full(data: dict) -> list[str]:
     today = f"{r.today} tokens today" + (" (+: some turns were not measured)" if r.today.unmeasured else "")
     lines = [f"{r.name}: {r.activity} · door {r.door} · order {r.order_text} · {today}",
              f"  {r.harness_text} · provider {r.provider_name or 'unknown'} · pool {r.pool} · model {r.model_text} · effort {r.effort_text}"]
+    if note := getattr(r, 'pool_note', None):
+        lines.append(f"  {note}")
     if warning := getattr(r, 'selection_text', None):
         lines.append(f"  {warning}")
     if scratch := getattr(r, 'scratch', None):

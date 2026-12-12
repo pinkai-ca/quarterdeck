@@ -1,9 +1,5 @@
-"""At launch, the ship file is the Operator's order: a down seat takes its first declared choice with room.
+"""Manual subscriptions persist. Older selections remain hints subject to declared pool order."""
 
-A saved choice later in the list than a choice with room gives way, and so does one the ship file no longer
-declares; a person's explicit choice for the next launch, by ``qd set pool=`` on a down seat or ``qd up
---pool``, is taken as it is; with no choice that has room the saved choice stays.
-"""
 
 import json
 from types import SimpleNamespace
@@ -101,24 +97,61 @@ def test_an_undeclared_saved_choice_with_a_launch_on_file_is_still_refused(migra
         Seat(r.ship, r.ship.seat('worker'), r.tmux, launching=True)
 
 
-def test_qd_set_on_a_down_seat_chooses_the_next_launch_and_it_is_taken_once(migrated, monkeypatch):
+def test_qd_set_on_a_down_seat_saves_the_choice_across_launches(migrated, monkeypatch):
     r = migrated
     walls(monkeypatch)  # room known on both
     r.worker.down()
     seat = Seat(r.ship, r.ship.seat('worker'), r.tmux, launching=True)
     answer = cli.select(r.ship, seat, ['pool=second'])
-    assert answer == 'worker: pool second chosen for its next launch (it is down); qd up worker launches it there'
+    assert answer == 'worker: pool second chosen for its next launch and saved for later starts (it is down); qd up worker launches it there'
     assert (seat.trusted / 'pool').read_text() == 'second\n' and (seat.trusted / EXPLICIT).read_text() == 'second\n'
     seat = Seat(r.ship, r.ship.seat('worker'), r.tmux, launching=True)
     proof = seat.up()
     assert proof.startswith('worker: launched on second (chosen for this launch by qd set)')
-    assert not (seat.trusted / EXPLICIT).exists(), 'the choice is taken by one launch'
+    assert not (seat.trusted / EXPLICIT).exists(), 'the next-launch marker is consumed'
     assert Seat(r.ship, r.ship.seat('worker'), r.tmux).launched().pool == 'second'
     r.live.clear()
     again = Seat(r.ship, r.ship.seat('worker'), r.tmux, launching=True)
     again.down()
     proof = Seat(r.ship, r.ship.seat('worker'), r.tmux, launching=True).up()
-    assert proof.startswith('worker: launched on first'), 'the next launch reads the ship file again'
+    assert proof.startswith('worker: launched on second (its saved manual choice)')
+    assert Seat(r.ship, r.ship.seat('worker'), r.tmux).launched().pool == 'second'
+
+
+@pytest.mark.parametrize('override', [False, True])
+def test_redeclaring_a_down_seat_reconciles_the_actual_pool_and_the_saved_plan(migrated, override):
+    from quarterdeck import pool_plan, ship as shipmod
+    from .test_pool_choices import declaration
+    from .test_saved_pool_selection import CHOICES
+
+    r = migrated
+    seat = down_on(r, 'first')
+    cli.select(r.ship, seat, ['pool=second'])
+    if override:
+        seat.up(resume=False, pool='first', pool_once=True)
+        seat.down()
+    assert pool_plan.read(seat).saved == 'second'
+    assert seat._selection_name() == ('first' if override else 'second')
+
+    # With an override the new declaration matches the preference but not
+    # the last home. Without one it supersedes a still-pending qd set.
+    declared, program = ('second', 'claude') if override else ('first', 'codex')
+    text = shipmod.edit(r.ship.file.read_text(), 'seats.worker', 'pool', declared)
+    r.ship.file.write_text(shipmod.edit(text, 'seats.worker', 'harness', program))
+    changed = shipmod.load(r.ship.folder)
+    moved = Seat(changed, changed.seat('worker'), r.tmux, launching=True)
+    assert moved._redeclared_while_down()
+    expected = 'second' if override else None
+    assert pool_plan.read(moved).saved == expected
+    moved.up(resume=False)
+    assert (moved.launched().pool, moved.launched().harness) == (declared, program)
+    assert moved._selection_name() == declared
+    assert not (moved.trusted / EXPLICIT).exists()
+    moved.down()
+    restored = declaration(r.ship.folder, CHOICES)
+    again = Seat(restored, restored.seat('worker'), r.tmux, launching=True)
+    assert pool_plan.read(again) == pool_plan.Plan(expected)
+    assert again.launch_choice()[0] == declared
 
 
 def test_a_refused_launch_keeps_the_qd_set_choice_and_the_next_up_takes_it(migrated, monkeypatch):
@@ -168,7 +201,7 @@ def test_qd_set_on_an_up_seat_still_asks_the_service(migrated, monkeypatch):
     assert not (r.worker.trusted / EXPLICIT).exists()
 
 
-def test_qd_up_pool_takes_a_declared_choice_for_one_launch_and_refuses_another(migrated):
+def test_qd_up_pool_saves_a_declared_choice_and_refuses_another(migrated):
     r = migrated
     seat = down_on(r, 'first')
     with pytest.raises(ShipError, match="--pool 'elsewhere' is not one of its declared choices"):
@@ -181,7 +214,7 @@ def test_qd_up_pool_takes_a_declared_choice_for_one_launch_and_refuses_another(m
 
 def test_qd_up_pool_names_a_seat(migrated):
     r = migrated
-    with pytest.raises(ShipError, match='--pool names one launch: give the seat'):
+    with pytest.raises(ShipError, match='--pool names one seat: give the seat'):
         cli.cmd_up(SimpleNamespace(ship=str(r.ship.folder), seat=None, pool='second', fresh=False))
 
 
@@ -216,6 +249,9 @@ def test_the_delegated_up_carries_the_pool_and_never_drops_it(vessel, monkeypatc
     assert calls[0][-3:] == ['synthetic-worker', '--pool', 'synthetic-choice']
     install.delegate_up(vessel, seat='synthetic-worker', fresh=True, reload_required=True)
     assert '--pool' not in calls[1]
+    install.delegate_up(vessel, seat='synthetic-worker', fresh=True, reload_required=True,
+                        pool='synthetic-choice', pool_once=True)
+    assert calls[2][-4:] == ['synthetic-worker', '--fresh', '--pool-once', 'synthetic-choice']
 
 
 def test_qd_set_on_a_down_seat_through_the_cli_keeps_the_ship_file(migrated, capsys, monkeypatch):
@@ -312,3 +348,159 @@ def test_a_dropped_running_pool_names_the_launch_choice_not_always_the_first(tmp
     else:
         assert said.startswith('  pool order written; third is no longer declared: worker keeps running there, '
                                f'and its next launch takes {choice}')
+
+
+def test_selecting_the_running_override_saves_it_only_for_the_matching_launch(running):
+    from quarterdeck import pool_plan, request_queue
+    r = running
+    usage(r.svc, 'first', 0.1)
+    previous = request_queue.launch_binding(r.seat)
+    r.seat.down()
+    cli.select(r.seat.ship, r.seat, ['pool=first'])
+    r.seat.up(resume=False, pool='second', pool_once=True)
+    current = request_queue.launch_binding(r.seat)
+    assert 'changed or ended' in r.svc.select_request(r.seat, 'second', dict(origin=previous))
+    assert pool_plan.read(r.seat) == pool_plan.Plan('first', once='first')
+    assert 'saved for later starts' in r.svc.select_request(r.seat, 'second', dict(origin=current))
+    assert request_queue.launch_binding(r.seat) == current
+    assert pool_plan.read(r.seat) == pool_plan.Plan('second')
+    r.seat.down()
+    assert r.seat.launch_choice() == ('second', 'its saved manual choice')
+
+
+def test_live_selection_moves_its_preference_only_after_successful_failover(running):
+    from quarterdeck import pool_plan
+    r = running
+    usage(r.svc, 'first', 0.1)
+    r.svc.select(r.seat, 'second')
+    assert r.seat.launched().pool == pool_plan.read(r.seat).saved == 'second'
+    usage(r.svc, 'second', 1.0)
+    usage(r.svc, 'third', 1.0)
+    usage(r.svc, 'first', 1.0)
+    r.svc.failover()
+    assert r.seat.launched().pool == pool_plan.read(r.seat).saved == 'second'
+    usage(r.svc, 'third', 0.2)
+    r.svc.failover()
+    assert r.seat.launched().pool == pool_plan.read(r.seat).saved == 'third'
+    usage(r.svc, 'first', 0.1)
+    assert r.seat.launch_choice() == ('third', 'its saved manual choice')
+
+
+@pytest.mark.parametrize('how', ['set', 'up', 'once', 'live'])
+def test_explicit_key_launch_preserves_saved_subscription(running, key_file, how):
+    from quarterdeck import pool_plan
+    from .test_key_pool_doors import KEY, keyed
+    r = running
+    key_file.write(paid=KEY)
+    keyed(r, 'third')
+    usage(r.svc, 'first', 0.1)
+    r.svc.select(r.seat, 'second')
+    assert pool_plan.read(r.seat).saved == 'second'
+    if how == 'live':
+        r.svc.select(r.seat, 'third')
+    else:
+        r.seat.down()
+        if how == 'set':
+            cli.select(r.seat.ship, r.seat, ['pool=third'])
+            r.seat.up(resume=False)
+        else:
+            r.seat.up(resume=False, pool='third', pool_once=how == 'once')
+    launch = r.seat.launched()
+    assert launch.pool == launch.pool_selected == 'third'
+    assert not (r.seat.trusted / EXPLICIT).exists()
+    assert pool_plan.read(r.seat).saved == 'second'
+    r.seat.down()
+    assert r.seat.launch_choice() == ('second', 'its saved manual choice')
+    r.seat.up(resume=False)
+    assert r.seat.launched().pool == 'second'
+
+
+@pytest.mark.parametrize('once', [False, True])
+def test_refused_named_start_retains_the_previous_manual_choice(migrated, monkeypatch, once):
+    from quarterdeck import write_bound
+    r = migrated
+    walls(monkeypatch)
+    seat = down_on(r, 'first')
+    cli.select(r.ship, seat, ['pool=second'])
+    seat = Seat(r.ship, r.ship.seat('worker'), r.tmux)
+    with monkeypatch.context() as patch:
+        def refuse(_):
+            raise ShipError('synthetic refusal')
+        patch.setattr(write_bound, 'require_clear', refuse)
+        with pytest.raises(ShipError, match='synthetic refusal'):
+            seat.up(pool='first', pool_once=once)
+    after = Seat(r.ship, r.ship.seat('worker'), r.tmux)
+    assert after.pool.name == after.launch_choice()[0] == 'second'
+    assert after.launched() is None
+    after.up(resume=False)
+    assert after.launched().pool == 'second'
+
+
+@pytest.mark.parametrize('once', [False, True])
+def test_cut_after_start_decision_remembers_exactly_what_was_chosen(migrated, monkeypatch, once):
+    from quarterdeck import pool_plan
+    r = migrated
+    walls(monkeypatch)
+    seat = down_on(r, 'first')
+    cli.select(r.ship, seat, ['pool=first'])
+    go = seat._go
+
+    def cut(*args):
+        go(*args)
+        raise SystemExit('synthetic interruption')
+
+    monkeypatch.setattr(seat, '_go', cut)
+    with pytest.raises(SystemExit, match='synthetic interruption'):
+        seat.up(pool='second', pool_once=once)
+    current = Seat(r.ship, r.ship.seat('worker'), r.tmux)
+    assert current.launched().pool == 'second'
+    expected = 'first' if once else 'second'
+    assert pool_plan.read(current).saved == expected
+    current.down()
+    assert pool_plan.read(current).saved == expected
+    assert current.launch_choice()[0] == expected
+
+
+def test_flags_are_exclusive_and_help_names_both(capsys):
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit) as error:
+        parser.parse_args(['up', 'worker', '--pool', 'second', '--pool-once', 'first'])
+    assert error.value.code == 2
+    with pytest.raises(SystemExit) as help_exit:
+        parser.parse_args(['up', '--help'])
+    assert help_exit.value.code == 0
+    help_text = ' '.join(capsys.readouterr().out.split())
+    assert '--pool CHOICE' in help_text and 'save its declared pool' in help_text
+    assert 'a key applies only to this launch' in help_text
+    assert '--pool-once CHOICE' in help_text and 'this launch only' in help_text
+
+
+@pytest.mark.parametrize('how', ['restart', 'fresh'])
+@pytest.mark.usefixtures('program_at_rest')
+def test_ordinary_relaunch_ends_the_override_and_uses_the_saved_subscription(migrated, monkeypatch, how):
+    from quarterdeck import pool_plan
+    r = migrated
+    walled_now(monkeypatch)
+    seat = down_on(r, 'first')
+    cli.select(r.ship, seat, ['pool=second'])
+    seat = Seat(r.ship, r.ship.seat('worker'), r.tmux)
+    seat.up(resume=False, pool='first', pool_once=True)
+    assert seat.launched().pool == 'first'
+    assert pool_plan.read(seat).saved == 'second'
+    proof = getattr(seat, how)()
+    assert 'one-launch choice ended' in proof
+    assert seat.launched().pool == 'second'
+    assert pool_plan.read(seat) == pool_plan.Plan('second')
+
+
+def test_temporary_choice_never_turns_a_legacy_hint_into_a_preference(migrated, monkeypatch):
+    from quarterdeck import pool_plan
+    r = migrated
+    walls(monkeypatch)
+    seat = down_on(r, 'second')
+    seat.up(resume=False, pool='first', pool_once=True)
+    assert seat.launched().pool == 'first'
+    seat.down()
+    assert seat._saved_name() == 'second'
+    assert pool_plan.read(seat).saved is None
+    assert seat.launch_choice()[0] == 'first'

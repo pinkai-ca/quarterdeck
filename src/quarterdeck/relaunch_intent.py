@@ -174,6 +174,7 @@ def read(runtime, name: str, seats) -> dict:
             or type(data.get('needs_destination', False)) is not bool
             or ('destination' in data and not _destination_valid(data['destination']))
             or type(data.get('explicit_act', False)) is not bool
+            or type(data.get('pool_once', False)) is not bool
             or data.get('source_program') not in (None, *NAMES)
             or data.get('program_hold_destination') not in (None, *NAMES)
             # An explicit pool names its recorded destination's pool. Where that destination is gone, the intent is
@@ -399,6 +400,10 @@ def record_destination(seat, resume: bool, *, pool: str | None = None, harness: 
         if current != intent:
             raise ShipError(f'{seat.name}: relaunch intent changed before its destination was recorded')
         current.update(destination=destination, resume=resume)
+        if one_launch(seat, destination['pool']):
+            current['pool_once'] = True
+        else:
+            current.pop('pool_once', None)
         if explicit or explicit_pool(seat, destination['pool']) is not None:
             current.update(explicit_act=True, explicit_pool=destination['pool'])
         else:
@@ -417,8 +422,8 @@ def destination_recorded(seat) -> bool:
 
 
 @contextmanager
-def selecting_pool(seat, pool):
-    token = _selection.set((seat, pool))
+def selecting_pool(seat, pool, *, once=False):
+    token = _selection.set((seat, pool, once))
     try:
         yield
     finally:
@@ -427,14 +432,19 @@ def selecting_pool(seat, pool):
 
 def explicit_pool(seat, pool: str) -> str | None:
     """The operator's choice applies only to the launch being built for this seat and pool."""
-    return pool if _selection.get() == (seat, pool) else None
+    selection = _selection.get()
+    return pool if selection and selection[:2] == (seat, pool) else None
+
+
+def one_launch(seat, pool):
+    return _selection.get() == (seat, pool, True)
 
 
 @contextmanager
-def section(service, seat, kind: str, *, resume, selected_pool=None, automatic=False, explicit=False,
+def section(service, seat, kind: str, *, resume, selected_pool=None, pool_once=False, automatic=False, explicit=False,
             operation=None):
     from . import resting_failover
-    with (resting_failover.reading_pass(), selecting_pool(seat, selected_pool),
+    with (resting_failover.reading_pass(), selecting_pool(seat, selected_pool, once=pool_once),
           program_holds.explicit_act(seat, explicit=explicit or kind in ('relaunch', 'select')),
           _section(service, seat, kind, resume=resume, automatic=automatic, operation=operation)):
         yield
@@ -898,7 +908,7 @@ def _finish(service) -> None:
                             raise ShipError(left_down(kept['pool'], 'its readings changed before the start',
                                                       destination['harness']))
                         selected = destination['pool'] if explicit else None
-                        with selecting_pool(seat, selected):
+                        with selecting_pool(seat, selected, once=data.get('pool_once', False)):
                             proof = seat._up_on_recorded_pool(**destination, resume=data['resume'], expected=expected)
                     if destination is not None and not data['resume'] and data['kind'] in ('failover', 'select', 'server-recovery'):
                         service.store.new('report', 'ship', seat.name,

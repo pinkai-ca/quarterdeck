@@ -38,7 +38,7 @@ from . import key_launch, keyfile, version_reading
 from .harness.base import Harness, Join, Launch, _version_in_runtime
 from .harness.capabilities import validate_selection
 from .pricing import binding as price_binding, save_price
-from . import launch_records, trusted_cache, trusted_files
+from . import launch_records, pool_plan, trusted_cache, trusted_files
 from .harness import resume_target
 from .ship import Pool, SeatSpec, Ship, ShipError
 from .tmux import Pane, Tmux, TmuxError, check_private_folder
@@ -716,7 +716,51 @@ class Seat:
         None leaves it as it is, for a selection made before a launch that can still be refused."""
         self.declaration.for_pool(pool)
         self._save_pool(pool, explicit)
+        if explicit:
+            self.save_plan(pool)
         self._withdrawn_launch = None
+
+    def save_plan(self, pool: str) -> None:
+        # A key's next-launch marker is separate from the saved subscription.
+        saved = pool_plan.read(self).saved if self.ship.pool(pool).paid_by_key else pool
+        pool_plan.Plan(saved).write(self)
+
+    @contextmanager
+    def _starting_on(self, pool):
+        """Publish the destination for the briefing. Only the start decision saves a new preference."""
+        from . import relaunch_intent
+        selected = self.declaration.for_pool(pool)
+        manual = relaunch_intent.explicit_pool(self, pool) is not None
+        if manual:
+            previous = self._selection_name()
+            plan = pool_plan.read(self, settle=True)
+            if not plan.saved and not plan.once and not (previous == pool and self.ship.pool(pool).paid_by_key):
+                # Even a killed first override must leave an ordinary routing hint, never a manual choice.
+                pool_plan.Plan(once=previous or self.spec.pools[0]).write(self)
+            old = self.spec, self.harness, self._withdrawn_launch
+        try:
+            if manual:
+                self.move_to(pool, explicit=None)  # keep the pending choice until the start is decided
+            else:
+                self.move_to(pool)
+            self.spec = selected
+            if selected.harness != self.harness.name:
+                self.harness = self._adapter_for(selected)
+            yield
+        except BaseException:
+            if manual:
+                try:
+                    started = self.launched()
+                except LaunchUnreadable:
+                    started = True  # an unsettled launch still needs its selected program
+                if started is None:
+                    if previous is None:
+                        (self.trusted / trusted_files.POOL).unlink(missing_ok=True)
+                    else:
+                        self._save_pool(previous, None)
+                    plan.write(self)
+                    self.spec, self.harness, self._withdrawn_launch = old
+            raise
 
     def _save_pool(self, pool: str, explicit: bool | None) -> None:
         trusted_files.make(self.ship.runtime, self.name)
@@ -734,21 +778,26 @@ class Seat:
             return None
 
     def _saved_name(self) -> str | None:
-        return self._selection_name() or None
+        plan = pool_plan.read(self)
+        return plan.saved or plan.once or self._selection_name() or None
 
     def _explicit_launch_pool(self) -> str | None:
         try:
             chosen = (self.trusted / EXPLICIT).read_text().strip()
         except FileNotFoundError:
             return None
-        return chosen if chosen in self.spec.pools and chosen == self.pool.name else None
+        if chosen not in self.spec.pools:
+            return None
+        if self.ship.pool(chosen).paid_by_key:
+            # A decided key launch has consumed its marker even if cleanup was interrupted.
+            return chosen if chosen == self.pool.name and not pool_plan.read(self).once else None
+        return chosen if chosen == self._saved_name() else None
 
     def launch_choice(self, *, current_walled: bool = False, program=None) -> tuple[str, str]:
         """The pool a launch of this down seat takes, and why: the ship file is the Admiral's order.
 
-        A person's explicit choice for this launch (``qd set pool=`` on a down seat) is taken while declared. Otherwise
-        the first declared choice with room wins over the saved choice: a saved choice later in the list than a
-        choice with room, or one the ship file no longer declares, gives way. Room is what the service routes by
+        A saved manual subscription stays while declared, eligible and unspent. Without one, an earlier
+        declared choice with room may replace a legacy hint. Room is what the service routes by
         (``quota.cached_open``): a choice whose room is unknown, with no ledger, its usage not yet read or its
         history still catching up, is never taken over the saved one. The saved choice stays while the ledger does
         not show it walled; with no choice that has room, the saved choice stays, or the first declared one. A
@@ -759,12 +808,13 @@ class Seat:
         every key is: it is taken only once every subscription the seat lists is proved spent for it (``quota.key_wait``).
         While it waits, an ordinary launch keeps a saved subscription not proved spent; a saved subscription proved spent,
         a saved key no one chose for this launch, or a saved choice no longer declared gives way to the first subscription
-        not proved spent, its room not proved. A list without such a key launches exactly as before.
+        not proved spent, its room not proved.
         """
         pools = self.spec.pools
         current = self.pool.name
-        saved = self._saved_name() or current
-        if (explicit := self._explicit_launch_pool()) is not None:
+        plan = pool_plan.read(self)
+        saved = plan.saved or plan.once or self._selection_name() or current
+        if not current_walled and (explicit := self._explicit_launch_pool()) is not None:
             return explicit, 'chosen for this launch by qd set'
         from . import ledger, program_holds, quota
         program = program if program is not None else program_holds.policy(self)
@@ -796,6 +846,9 @@ class Seat:
                 if quota.by_key(self.ship.pool(chosen)):
                     return chosen, 'its key: every subscription it lists is proved spent'
                 return chosen, f'the next choice with room after its walled {current}'
+            if (plan.saved in pools and saved_counts and keyfile.usable(self.ship.pool(saved))
+                    and (book is None or not book.walled(saved, self.ship, scope=quota.model_scope(self, saved)))):
+                return saved, 'its saved manual choice'
             for name in pools:
                 if not keyfile.usable(self.ship.pool(name)):
                     continue  # never a launch's choice, saved or not: its launch would be refused
@@ -856,7 +909,7 @@ class Seat:
                                     f'shown walled, its room unknown{waiting}')
             return unknown[0], (f'its saved key {saved} is a fallback no one chose for this launch; the first declared '
                                 f'choice not shown walled, its room not proved{waiting}')
-        retained = current if not program.hold.restricts or current in pools else saved
+        retained = saved if plan.once or plan.saved or (program.hold.restricts and current not in pools) else current
         if unknown:
             return retained, f"saved choice retained; room unknown on {', '.join(unknown)}{waiting}"
         if not saved_counts and waits is not None:
@@ -944,11 +997,8 @@ class Seat:
             else:
                 self._accept_pool(selected, self.ship.pool(pool))
         stopped = self._relaunch_down()
-        self.move_to(pool)
-        self.spec = selected
-        if not same_program:
-            self.harness = self._adapter_for(selected)
-        proof = stopped + '\n' + self._up(resume=resume, observation=observation, target=target)
+        with self._starting_on(pool):
+            proof = stopped + '\n' + self._up(resume=resume, observation=observation, target=target)
         return proof if resume else f'{proof} · {resume_target.NEW_CONVERSATION}'
 
     def launch_stamp(self) -> tuple | None:
@@ -1484,26 +1534,27 @@ class Seat:
         except (OSError, start_attempt.Damaged, LaunchUnreadable):
             pass  # unreadable: the act's own reading holds, in its words
 
-    def up(self, resume: bool = True, *, pool: str | None = None) -> str:
+    def up(self, resume: bool = True, *, pool: str | None = None, pool_once: bool = False) -> str:
         """Bring the seat up. A seat with declared choices, being down, launches on ``launch_choice``, or on
-        ``pool`` for this one launch; a move to another program starts it fresh, as failover does."""
+        ``pool`` (saved unless ``pool_once``); a move to another program starts it fresh, as failover does."""
         with self._lifecycle(resting_clear=True):
-            return self._up_with_pool_choice(resume, pool=pool, fresh_after_order=True)
+            return self._up_with_pool_choice(resume, pool=pool, fresh_after_order=True, pool_once=pool_once)
 
-    def require_declared_pool(self, pool: str) -> None:
-        """Refuse a one-launch choice the seat does not declare; a plain list declares its choices as tables do."""
+    def require_declared_pool(self, pool: str, *, once: bool = False) -> None:
+        """Refuse a choice the seat does not declare, in a list or in tables."""
         if pool not in self.spec.pools:
-            raise ShipError(f"{self.name}: --pool {pool!r} is not one of its declared choices "
+            option = '--pool-once' if once else '--pool'
+            raise ShipError(f"{self.name}: {option} {pool!r} is not one of its declared choices "
                             f"({', '.join(self.spec.pools)})")
 
     @_transitional
     def _up_with_pool_choice(self, resume: bool, *, pool: str | None = None, fresh_after_order: bool = False,
-                             recorded: bool = False, require_resume_target: bool = False,
+                             pool_once: bool = False, recorded: bool = False, require_resume_target: bool = False,
                              expected: resume_target.Target | None = None) -> str:
         """Choose and launch while the caller holds the seat's lifecycle claim."""
         self.migrate()  # before the launch choice reads the pool selection in its new place
         if pool is not None:
-            self.require_declared_pool(pool)
+            self.require_declared_pool(pool, once=pool_once)
         reported = (fresh_after_order and resume and self.spec.fresh == 'after-order' and not self.is_up
                     and self._last_delivered_order_reported())
         if reported:
@@ -1513,10 +1564,16 @@ class Seat:
         if not recorded:
             explicit = pool if pool is not None else self._explicit_launch_pool()
 
-        def start(*args, **kwargs):
-            selection = relaunch_intent.selecting_pool(self, explicit) if explicit is not None else nullcontext()
-            with selection:
+        def start(*args, destination=None, **kwargs):
+            selection = (relaunch_intent.selecting_pool(self, explicit, once=pool_once)
+                         if explicit is not None else nullcontext())
+            with selection, self._starting_on(destination) if destination is not None else nullcontext():
                 text = self._up(*args, **kwargs)
+            if pool is not None and not recorded:
+                if pool_once or self.ship.pool(pool).paid_by_key:
+                    text += ' · this launch only, saved choice unchanged'
+                else:
+                    text += f' · saved pool {pool}'
             return text + (' · fresh: its last order is reported' if reported else '')
 
         resume = resume and self.resumable()
@@ -1538,6 +1595,8 @@ class Seat:
         else:
             target = pool
             why = 'recorded relaunch destination' if recorded else 'chosen for this launch by qd up --pool'
+            if pool_once:
+                why += '-once'
         current = self.pool.name
         saved = self._saved_name()
         selected = self.declaration.for_pool(target)
@@ -1568,13 +1627,7 @@ class Seat:
             self._relaunch_down()  # retain the old record and reseed its source pool before changing selection
             if recorded and self.launched() is not None:
                 raise ShipError(self.relaunch_refused() or f'{self.name}: old launch still retained')
-        # A person's choice is used up only by a launch that starts: _up clears it once its pane is open, and a
-        # launch refused at one of _up's doors leaves it as the person set it.
-        self.move_to(target, explicit=None)
-        self.spec = selected
-        if not same_program:
-            self.harness = self._adapter_for(selected)
-        started = start(resume=resume, observation=observation, target=prepared)
+        started = start(resume=resume, observation=observation, target=prepared, destination=target)
         if not resume and target != current:
             started += f' · {resume_target.NEW_CONVERSATION}'
         moved = f"{self.name}: launched on {target} ({why})" + (
@@ -1588,7 +1641,9 @@ class Seat:
         if len(self.spec.pools) != 1:
             return False  # a seat with several choices already takes the chosen path, and keeps its saved one
         declared = self.spec.pools[0]
-        saved = self._saved_name()
+        # The home follows the actual selection, which a one-launch override
+        # can leave different from the preference for the next start.
+        saved = self._selection_name()
         try:
             launched = self.launched()
         except LaunchUnreadable:
@@ -1928,6 +1983,7 @@ class Seat:
         route = provenance.provider_route(pool)
         # One certain start (start_attempt, start_gate): the window runs only the gate, which waits; the launch record
         # is written whole; then one decision. The gate becomes the program only on this attempt's exact 'go'.
+        prior_plan, next_plan = pool_plan.for_start(self, pool)
         attempt = start_attempt.begin(self.trusted, self.name, server=None, copy=str(Path(__file__).resolve().parent))
         _IN_HAND.add(attempt.id)
         try:
@@ -1939,6 +1995,7 @@ class Seat:
             attempt.mark_opened(pane.id, pane.pid, process_start(pane.pid))
             launched = self._gated_launch(pane, at, pool, resume_id, argv, version, prior, launch, route,
                                           records_prefix, carried, program_evidence=program_evidence)
+            pool_plan.stage(self, launched, prior_plan, next_plan)
             self._go(attempt, pane, launched)
         except BaseException:
             try:
@@ -1950,9 +2007,11 @@ class Seat:
             raise
         finally:
             _IN_HAND.discard(attempt.id)
+        if next_plan != prior_plan:
+            next_plan.write(self)
         self._launch_recorded()  # on file and given its 'go': a relaunch's post admission is released here
-        start_attempt.prune(self.trusted, attempt)
         from . import relaunch_intent
+        start_attempt.prune(self.trusted, attempt)
         (self.trusted / REFUSED_RELAUNCH).unlink(missing_ok=True)  # up again: a refused relaunch is over
         from . import brief_change
         try:
@@ -1960,8 +2019,8 @@ class Seat:
         except OSError:
             pass  # unmarked, the next message carries the change once more: nothing is lost
         if self.spec.pool_choices:
-            self.move_to(pool.name)
-        else:
+            self.move_to(pool.name, explicit=None)
+        if not relaunch_intent.one_launch(self, pool.name):
             (self.trusted / EXPLICIT).unlink(missing_ok=True)
         if resume_id:
             self.record()  # retain the resumed record's new pool boundary immediately
@@ -2627,7 +2686,10 @@ class Seat:
             if self.withdrawn_pool is not None:
                 self._save_pool(self.withdrawn_pool, False)  # retain the source evidence through retirement
             elif self.spec.pool_choices:
-                self.move_to(self.pool.name)  # retain the corroborated selection before its launch disappears
+                if pool_plan.read(self).once:
+                    self.move_to(self.pool.name, explicit=None)
+                else:
+                    self.move_to(self.pool.name)  # retain the corroborated selection before its launch disappears
         # The program recorded at launch, by pid and start time; a launch without its start (written before
         # the start was recorded, or a stand-in's) is not waited for: no other process is taken for it.
         program = ((launched.pid, launched.start) if pane is not None and launched is not None and launched.start
@@ -2750,6 +2812,7 @@ class Seat:
         (self.trusted / RETIRING).unlink(missing_ok=True)
         if launched is not None:
             from . import program_rollout
+            pool_plan.read(self, settle=True)
             program_rollout.remember_retired(self, launched)
             self._mark_launch_retired()  # before the record goes: its start's 'go' is settled by proof
             (self.trusted / trusted_files.LAUNCH).unlink(missing_ok=True)
@@ -3054,11 +3117,8 @@ class Seat:
             if self.launched() is None:
                 self._reseed_for_launch()
             stopped = self._relaunch_down()
-            self.move_to(pool)
-            self.spec = selected
-            if selected.harness != self.harness.name:
-                self.harness = self._adapter_for(selected)
-            proof = stopped + '\n' + self._up(resume=False, observation=observation)
+            with self._starting_on(pool):
+                proof = stopped + '\n' + self._up(resume=False, observation=observation)
         return f'{proof} · {resume_target.NEW_CONVERSATION}'
 
     def _walled_now(self) -> bool:
@@ -3073,8 +3133,13 @@ class Seat:
             book.close()
 
     def _off_wall_destination(self) -> tuple[str, str] | None:
-        if self.withdrawn_pool is None and len(self.spec.pools) > 1 and self._walled_now():
-            target, why = self.launch_choice(current_walled=True)
+        if self.withdrawn_pool is None and len(self.spec.pools) > 1:
+            walled = self._walled_now()
+            if not walled and not pool_plan.read(self).once:
+                return None
+            target, why = self.launch_choice(current_walled=walled)
+            if not walled:
+                why = 'one-launch choice ended, ' + why
             if target != self.pool.name:
                 return target, why
         return None
@@ -3098,13 +3163,13 @@ class Seat:
         else:
             relaunch_intent.record_destination(self, True, pool=pool, harness=selected.harness, target=target)
         came_from = self.pool.name
+        temporary = pool is not None and pool_plan.read(self).once
         stopped = self._relaunch_down()
+        with self._starting_on(pool) if pool is not None else nullcontext():
+            proof = self._up(resume=True, observation=observation, target=target)
         if pool is not None:
-            self.move_to(pool)
-            self.spec = selected
-        proof = self._up(resume=True, observation=observation, target=target)
-        if pool is not None:
-            proof = f"{self.name}: relaunched on {pool}, not on its walled {came_from}\n" + proof
+            source = f'one-launch choice {came_from} ended' if temporary else f'not on its walled {came_from}'
+            proof = f"{self.name}: relaunched on {pool}, {source}\n" + proof
         return stopped + "\n" + proof
 
     def strict_resume(self, program: str, sha256: str, *, release_move: bool = False) -> tuple[str | None, resume_target.Target]:
@@ -3159,7 +3224,7 @@ class Seat:
     def _relaunch_off_wall(self, *, resume: bool) -> str | None:
         """A relaunch never lands on a walled pool while a declared choice has room: it takes the launch's choice.
 
-        Only a seat whose current pool is walled moves; one with room relaunches where it is. None: nothing moved.
+        A one-launch override also ends here. Ordinary seats with room relaunch where they are.
         """
         destination = self._off_wall_destination()
         if destination is None:
@@ -3178,16 +3243,14 @@ class Seat:
             # Its caller records its own destination over this one before it ends anything.
             return None
         stopped = self._relaunch_down()
-        self.move_to(target)
-        self.spec = selected
-        if not same_program:
-            self.harness = self._adapter_for(selected)
-        proof = self._up(resume=resume, observation=observation, target=prepared)
+        with self._starting_on(target):
+            proof = self._up(resume=resume, observation=observation, target=prepared)
         if not resume:
             proof += f' · {resume_target.NEW_CONVERSATION}'
             post.Store(self.ship.runtime).new('report', post.SHIP, self.name,
                                               f'Moved to pool {target} from {came_from} and {resume_target.NEW_CONVERSATION}.')
-        return (stopped + f"\n{self.name}: relaunched on {target}, not on its walled {came_from} ({why})\n" + proof)
+        source = f'from {came_from}' if why.startswith('one-launch') else f'not on its walled {came_from}'
+        return stopped + f"\n{self.name}: relaunched on {target}, {source} ({why})\n" + proof
 
 
 def _fallback_keys(seat) -> list[str]:

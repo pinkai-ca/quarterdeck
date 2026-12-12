@@ -43,6 +43,7 @@ def load(runtime, name):
             or not isinstance(data.get('callers'), list) or not all(isinstance(c, str) for c in data['callers'])
             or not isinstance(data.get('reason'), str) or type(data.get('restart')) is not bool
             or data['phase'] == 'waiting' and not isinstance(data.get('order'), str)
+            or type(data.get('pool_once', False)) is not bool
             or ('explicit_act' in data and type(data['explicit_act']) is not bool)
             or ('return_from' in data and (not isinstance(data['return_from'], str)
                                           or not isinstance(data.get('pool'), str)))):
@@ -111,16 +112,16 @@ def _unavailable(seat, launched, pane):
     return pid_dead(launched.pid) is True
 
 
-def resume_unproved(seat, error, *, caller=None, service=None, selected_pool=None):
+def resume_unproved(seat, error, *, caller=None, service=None, selected_pool=None, pool_once=False):
     """Recover an unproved resume on the selected route, with a handoff while the old program can run."""
     pool = selected_pool or (error.pool if error.pool is not None and error.pool != seat.pool.name else None)
     return request(seat, reason=error.reason, caller=caller, expected_launch=error.launch,
-                   service=service, restart=True, pool=pool, immediate=False, explicit=True)
+                   service=service, restart=True, pool=pool, immediate=False, explicit=True, pool_once=pool_once)
 
 
 @resting_failover.reading_pass()
 def request(seat, *, reason, caller=None, expected_launch=None, service=None, restart=False,
-            pool=None, enclosed=False, immediate=None, ready=None, return_from=None, explicit=None):
+            pool=None, enclosed=False, immediate=None, ready=None, return_from=None, explicit=None, pool_once=False):
     """Stage once per live launch, or start immediately when this program cannot take a turn.
 
     ``pool`` is a destination the caller already chose. ``immediate`` defaults to that choice being set, which is
@@ -182,6 +183,8 @@ def request(seat, *, reason, caller=None, expected_launch=None, service=None, re
                                 phase='waiting', reason=reason, callers=[], order=None, restart=False,
                                 explicit_act=explicit)
                 data['restart'] = data['restart'] or restart
+                if pool is not None:
+                    data['pool_once'] = pool_once
                 who = _caller(seat, caller)
                 if who and who not in data['callers']:
                     data['callers'].append(who)
@@ -335,7 +338,8 @@ def _start(service, seat, store, data, *, previous, unable=False, pool=None, enc
             proof = begin()
     else:
         with relaunch_intent.section(service, seat, 'fresh-handoff', resume=False, automatic=returning,
-                                     explicit=explicit, selected_pool=pool if data.get('explicit_act', True) and not returning else None):
+                                     explicit=explicit, pool_once=data.get('pool_once', False),
+                                     selected_pool=pool if data.get('explicit_act', True) and not returning else None):
             proof = begin()
     return f'{proof}\n{note}'
 

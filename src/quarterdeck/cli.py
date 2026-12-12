@@ -328,7 +328,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = verb("up", cmd_up, "bring up the ship (its service and every seat marked up, resuming) or one seat")
     p.add_argument("seat", nargs="?")
     p.add_argument("--fresh", action="store_true", help="without resume: a new conversation")
-    p.add_argument("--pool", help="for this one launch of a down seat: one of its declared pool choices")
+    pools = p.add_mutually_exclusive_group()
+    pools.add_argument("--pool", metavar="CHOICE", help="launch a down seat and save its declared pool for later starts "
+                       "(a key applies only to this launch and keeps the saved subscription)")
+    pools.add_argument("--pool-once", metavar="CHOICE", help="use a declared pool for this launch only, keeping the saved choice")
     p = verb("down", cmd_down, "end one seat, retire an abandoned temporary seat or check scratch, or bring down the ship")
     p.add_argument("seat", nargs="?")
     p = verb("restart", cmd_restart, "relaunch a seat with resume: the conversation continues")
@@ -631,17 +634,22 @@ def cmd_up(args: argparse.Namespace) -> list[str] | str:
     ship = load_ship(args)
     if args.seat:
         ship.seat(args.seat)
-    elif getattr(args, 'pool', None):
-        raise ShipError('--pool names one launch: give the seat, as in qd up <seat> --pool <choice>')
+    once = getattr(args, 'pool_once', None) is not None
+    pool = args.pool_once if once else getattr(args, 'pool', None)
+    if not args.seat and pool is not None:
+        option = '--pool-once' if once else '--pool'
+        raise ShipError(f'{option} names one seat: give the seat, as in qd up <seat> {option} <choice>')
     proofs, reload_required = install.prepare_up(ship)
     start = {'environment': args.environment} if getattr(args, 'environment', None) else {}  # a raise's own start
+    if once:
+        start['pool_once'] = True
     delegated = install.delegate_up(ship, seat=args.seat, fresh=args.fresh, reload_required=reload_required,
-                                    pool=getattr(args, 'pool', None), **start)
+                                    pool=pool, **start)
     if delegated is not None:
         return proofs + delegated
     if args.seat:
         seat = seat_of(ship, args.seat, launching=True)
-        return proofs + _up_by_name(seat, resume=not args.fresh, pool=getattr(args, 'pool', None))
+        return proofs + _up_by_name(seat, resume=not args.fresh, pool=pool, pool_once=once)
     tmux = Tmux.for_ship(ship)
     ups = seatmod.bring_up(ship, tmux)
     from . import server_recovery
@@ -651,7 +659,7 @@ def cmd_up(args: argparse.Namespace) -> list[str] | str:
 
 
 @resting_failover.reading_pass()
-def _up_by_name(seat: seatmod.Seat, *, resume: bool, pool: str | None) -> list[str]:
+def _up_by_name(seat: seatmod.Seat, *, resume: bool, pool: str | None, pool_once: bool = False) -> list[str]:
     from . import compaction, disposable_lease, endpoint, fresh_handoff, write_bound
     from .harness import resume_target
 
@@ -677,7 +685,7 @@ def _up_by_name(seat: seatmod.Seat, *, resume: bool, pool: str | None) -> list[s
         if pool is not None:  # a choice that cannot launch is refused before the hold, the arm or the row is touched
             if live and (attempt is None or attempt.phase != 'releasing'):
                 raise ShipError(f'{seat.name} is up in {pane.id}; qd restart {seat.name} relaunches it')
-            seat.require_declared_pool(pool)
+            seat.require_declared_pool(pool, once=pool_once)
         try:
             with resting_failover.releasing(seat, previous, attempt, live=live, caller=caller_of(seat.ship)):
                 write_bound.lift(runtime, seat.name, f'qd up by {caller_of(seat.ship)}')
@@ -687,7 +695,7 @@ def _up_by_name(seat: seatmod.Seat, *, resume: bool, pool: str | None) -> list[s
                     proof = already_up
                 else:
                     disposable_lease.admit(seat.ship, f"qd up {seat.name}")
-                    proof = seat._up_with_pool_choice(resume, pool=pool, fresh_after_order=True)
+                    proof = seat._up_with_pool_choice(resume, pool=pool, fresh_after_order=True, pool_once=pool_once)
         except endpoint.LocalUnavailable as error:
             raise ShipError(f'{seat.name}: {error}') from None
         except resume_target.Unproved as error:
@@ -698,12 +706,12 @@ def _up_by_name(seat: seatmod.Seat, *, resume: bool, pool: str | None) -> list[s
             relaunch_intent.clear(runtime, seat.name, 'qd up')
     if unproved is not None:
         if resting_failover.hold_state(seat) is not resting_failover.Hold.CLEAR:
-            choice = ['--pool', pool] if pool is not None else []
+            choice = ['--pool-once' if pool_once else '--pool', pool] if pool is not None else []
             retry = shlex.join(['qd', 'up', seat.name, '--fresh', *choice])
             return [f'{seat.name}: {unproved.reason}; resting release remains held. '
                     f'An authorized operator can start a new conversation with {retry}']
         proof = fresh_handoff.resume_unproved(seat, unproved, caller=caller_of(seat.ship).lower(),
-                                              selected_pool=pool).proof
+                                              selected_pool=pool, pool_once=pool_once).proof
     return [proof, service.start(seat.ship)]
 
 
@@ -1321,7 +1329,8 @@ def choose_for_launch(seat: seatmod.Seat, pool: str) -> str:
         selected = seat.declaration.for_pool(pool)
         seat._accept_pool(selected, seat.ship.pool(pool))
         seat.move_to(pool, explicit=True)
-    return f"{seat.name}: pool {pool} chosen for its next launch (it is down); qd up {seat.name} launches it there"
+    duration = 'for its next launch' if seat.ship.pool(pool).paid_by_key else 'for its next launch and saved for later starts'
+    return f"{seat.name}: pool {pool} chosen {duration} (it is down); qd up {seat.name} launches it there"
 
 
 def adopt(ship: shipmod.Ship, seat: seatmod.Seat) -> list[str]:

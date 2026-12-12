@@ -4053,6 +4053,13 @@ class Service:
         expected = data.get('origin', meta.get('select_origin', origin))
         if origin is None or expected != origin or not seat.is_up:
             return f'{seat.name} not moved: its launch changed or ended'
+        if pool == seat.pool.name and pool in seat.declaration.pools and not seat.pool.paid_by_key:
+            # Selecting the running subscription can make a one-launch override permanent.
+            with seat._lifecycle(automatic=True, resting_clear=True, disarm=False):
+                if request_queue.launch_binding(seat) != origin or not seat.is_up:
+                    return f'{seat.name} not moved: its launch changed or ended'
+                seat.save_plan(pool)
+                return f'{seat.name} is already on {pool}, saved for later starts'
         if pool not in seat.declaration.pools or pool == seat.pool.name:
             return self.select(seat, pool)
         if reason := relaunch_intent.held(seat):

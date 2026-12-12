@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import stat
 
-from . import alarms, compaction, human_wake, pending, post, stalled_turn, trusted_files, turn_failure
+from . import pool_plan, alarms, compaction, human_wake, pending, post, stalled_turn, trusted_files, turn_failure
 from .seat import LOCAL_ENDPOINT_HELD
 from .harness.scratch import BINDINGS as SCRATCH_BINDINGS
 from .move_hold import WALL_MOVE
@@ -79,7 +79,7 @@ RUNTIME_SOURCES = {
     'locks/service-stop.json': StatusMetadataSource.HINT,
 }
 LAUNCH_INPUTS = frozenset({
-    trusted_files.LAUNCH, trusted_files.LAUNCH_OPENINGS, trusted_files.PRICE, trusted_files.POOL, trusted_files.EXPLICIT,
+    trusted_files.LAUNCH, trusted_files.LAUNCH_OPENINGS, trusted_files.PRICE, trusted_files.POOL, trusted_files.EXPLICIT, pool_plan.FILE,
     trusted_files.RECORD, trusted_files.READERS, trusted_files.LAUNCHES, trusted_files.LAUNCH_SCRIPT,
 })
 SERVICE_OBSERVATIONS = frozenset({trusted_files.PERSON_QUIET, trusted_files.TURN_FAILURE})
