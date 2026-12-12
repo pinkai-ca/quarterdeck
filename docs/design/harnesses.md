@@ -696,7 +696,10 @@ A record that is gone or changed is left exactly as it is, and the entry returns
 `changed`. A proof that no longer verifies holds.
 
 A journal that is gone while its candidate's completion or delivery files remain
-reads as unreadable, and is never recreated to spend again. On an ordinary route,
+reads as unreadable, and is never recreated to spend again. Likewise, no phase is
+claimed again for a digest whose completion file for that phase stands, under
+any owner. A record restored to an earlier stage therefore holds as already
+spent instead of spending its rehearsal, counted test or ordinary check twice. On an ordinary route,
 every spend time is canonical UTC, and a running phase's owner token is its own
 spend's claim. A proof or a verifier's answer is walked without recursion and
 refused as soon as its least serialized size passes its bound (`PROOF_BYTES`,

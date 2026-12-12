@@ -929,6 +929,15 @@ def _reverify(runtime, route, candidate, identity, proved) -> tuple[bytes, bool]
     return seen, _same(said, counted_of(record))
 
 
+def _completed(place: Path, digest: str, stage: str) -> bool:
+    """Whether this candidate's STAGE has ever recorded an outcome, under any owner: a durable completion stands
+    for a spend made, whatever record now stands beside it."""
+    try:
+        return any(name.startswith(f'{digest}.{stage}.') and name.endswith('.done.json') for name in os.listdir(place))
+    except OSError:
+        return True
+
+
 def _completions_left(place: Path, digest: str) -> bool:
     """Whether any stage of this candidate has recorded an outcome or a delivery: its record was written first."""
     try:
@@ -985,7 +994,7 @@ def _claim(place, record, route, identity, at, me, starts, entry='daily', reveri
     if record.stage == QUALIFIED:
         return _claim_ordinary(place, record, at, me, entry, reverified)
     if record.stage == FOUND:
-        if 'rehearsal' in record.spend:
+        if 'rehearsal' in record.spend or _completed(place, record.digest, REHEARSING):
             return Step(HELD, _hold(place, record, FOUND, 'its one rehearsal was already spent'))
         record.stage, record.owner, record.identity = REHEARSING, _owned(me), identity
         record.spend['rehearsal'] = dict(at=at.astimezone(UTC).isoformat())
@@ -993,7 +1002,8 @@ def _claim(place, record, route, identity, at, me, starts, entry='daily', reveri
     verdict = judge(route, record.rehearsal.get('evidence'), identity)
     if not verdict.eligible:
         return Step(HELD, _hold(place, record, REHEARSED, held_reason(verdict.reasons)))
-    if 'counted' in record.spend:
+    if 'counted' in record.spend or _completed(place, record.digest, COUNTING):
+        # A record restored to before its counted claim never spends it again: its completion is on disk.
         return Step(HELD, _hold(place, record, REHEARSED, 'its one counted attempt was already spent'))
     record.stage, record.owner = COUNTING, _owned(me)
     record.spend['counted'] = dict(at=at.astimezone(UTC).isoformat(), day=_look_day(record))
@@ -1010,7 +1020,7 @@ def _claim_ordinary(place, record, at, me, entry, reverified) -> Step:
         return Step(QUALIFIED, record)
     if not reverified[1]:
         return Step(HELD, _hold(place, record, QUALIFIED, 'its counted proof no longer verifies; held for review'))
-    if 'ordinary' in record.spend:
+    if 'ordinary' in record.spend or _completed(place, record.digest, CHECKING):
         return Step(HELD, _hold(place, record, QUALIFIED, 'its one ordinary check was already spent'))
     if at < _moment(record.spend['counted']['at']):
         return Step(HELD, _hold(place, record, QUALIFIED, 'the clock went back before its counted claim; '

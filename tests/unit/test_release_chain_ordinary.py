@@ -497,6 +497,43 @@ def test_a_record_switched_back_while_its_proof_is_verified_is_left_untouched(tm
     assert step(tmp_path, calls, proofs).action == 'changed'
     assert journal(tmp_path).read_bytes() == earlier
     assert calls.rehearsed == [] and proofs.counts == proofs.checks == []
+    # The next entry finds the restored rehearsed record: its counted test has a completion on disk, so it is held,
+    # never spent again.
+    later_calls, later = Calls(), Proofs()
+    result = step(tmp_path, later_calls, later)
+    assert result.record.stage == chain.HELD and 'counted attempt was already spent' in result.record.hold['reason']
+    assert later.counts == later.checks == later_calls.rehearsed == []
+
+
+def test_a_qualified_record_restored_after_its_ordinary_check_never_checks_again(tmp_path):
+    calls, proofs = Calls(), Proofs()
+    step(tmp_path, calls, proofs)
+    step(tmp_path, calls, proofs)
+    restored = journal(tmp_path).read_bytes()  # qualified, before the ordinary claim
+    assert step(tmp_path, calls, proofs).action == chain.COUNTED and len(proofs.checks) == 1
+    journal(tmp_path).write_bytes(restored)
+    later = Proofs()
+    result = step(tmp_path, Calls(), later)
+    assert result.record.stage == chain.HELD and 'ordinary check was already spent' in result.record.hold['reason']
+    assert later.checks == [] and later.counts == []
+
+
+def test_a_found_record_restored_after_its_rehearsal_never_rehearses_again(tmp_path):
+    calls, proofs = Calls(), Proofs()
+    step(tmp_path, calls, proofs)
+    raw = saved(tmp_path)
+    found = dict(raw, stage=chain.FOUND, identity=None, rehearsal=None, spend={})
+    journal(tmp_path).write_text(json.dumps(found))
+    later_calls = Calls()
+    result = step(tmp_path, later_calls, Proofs())
+    assert result.record.stage == chain.HELD and later_calls.rehearsed == []
+
+
+def test_another_candidate_is_untouched_by_this_ones_completions(tmp_path):
+    to_counted(tmp_path)
+    place = tmp_path / chain.FOLDER / 'codex'
+    assert chain._completed(place, A, chain.COUNTING) and chain._completed(place, A, chain.CHECKING)
+    assert not chain._completed(place, B, chain.COUNTING) and not chain._completed(place, A[:-1] + 'b', chain.REHEARSING)
 
 
 def test_a_record_switched_to_another_identity_is_not_overwritten_as_held(tmp_path):
