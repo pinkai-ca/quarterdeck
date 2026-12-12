@@ -81,13 +81,13 @@ def rewrite(runtime, **fields):
 
 
 class Lock:
-    """The program's journal lock held from another open file, as another process would hold it."""
+    """The program's journal lock, its folder, held from another open descriptor, as another process would hold it."""
 
     def __init__(self, runtime):
         self.runtime, self.held = runtime, []
 
     def take(self):
-        fd = os.open(self.runtime / chain.FOLDER / 'codex.lock', os.O_RDWR)
+        fd = os.open(self.runtime / chain.FOLDER / 'codex', os.O_RDONLY | os.O_DIRECTORY)
         fcntl.flock(fd, fcntl.LOCK_EX)
         self.held.append(fd)
 

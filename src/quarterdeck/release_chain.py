@@ -97,6 +97,10 @@ class Unreadable(ValueError):
     """A journal record that is not one the chain wrote: it is reported, never repaired or overwritten."""
 
 
+class FolderChanged(PermissionError):
+    """The program's folder is no longer the one its claim was made in, or is not private: nothing is written."""
+
+
 class Oversized(ValueError):
     pass
 
@@ -283,27 +287,65 @@ def folder(runtime: Path, program: str) -> Path:
     return Path(runtime) / FOLDER / program
 
 
+LOCK_RETRIES = 8  # a folder replaced under its holder this often in one entry: the entry returns busy
+
+
+class Place(type(Path())):
+    """The program's folder as its lock holder found it: the path, and the device and inode the lock is held on.
+    Every write made through it (``_durable``) is made only into that very folder."""
+
+    def __init__(self, *parts, identity: tuple[int, int] | None = None):
+        super().__init__(*parts)
+        self.identity = identity
+
+
 @contextmanager
 def _locked(runtime: Path, program: str, *, wait: float = 0.0):
-    """The program's journal lock, tried until WAIT seconds pass: None when another entry holds it."""
+    """The program's journal lock, tried until WAIT seconds pass: None when another entry holds it.
+
+    The lock is the program's folder itself, held by a descriptor of it. The folder holds the journal, so it is not
+    replaced while records stand in it; and after the lock is taken, the folder now at the path must still be the one
+    locked, private and the caller's, or the lock is let go and the folder now there is taken instead. So two entries
+    never decide at once on two folders, as they could on a separate lock file that one removed and the other created
+    again. What the holder writes goes into the locked folder alone (``Place``)."""
     base = Path(runtime) / FOLDER
     _private_directory(base)
-    _private_directory(base / program)
-    fd = os.open(base / f'{program}.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    path = base / program
+    deadline = time.monotonic() + wait
+    fd, replaced = None, 0
     try:
-        deadline = time.monotonic() + wait
         while True:
+            _private_directory(path)
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            info = os.fstat(fd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise FolderChanged('release chain folder ownership or mode is wrong')
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
             except BlockingIOError:
+                os.close(fd)
+                fd = None
                 if time.monotonic() >= deadline:
                     yield None
                     return
                 time.sleep(0.02)
-        yield base / program
+                continue
+            try:
+                there = os.lstat(path)
+            except FileNotFoundError:
+                there = None
+            if there is not None and (there.st_dev, there.st_ino) == (info.st_dev, info.st_ino):
+                break
+            os.close(fd)  # the folder locked is no longer the program's folder
+            fd = None
+            replaced += 1
+            if replaced >= LOCK_RETRIES:
+                yield None
+                return
+        yield Place(path, identity=(info.st_dev, info.st_ino))
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _read_json(path: Path):
@@ -321,31 +363,48 @@ def _read_json(path: Path):
         raise Unreadable('release chain file is not JSON') from error
 
 
-def _durable(place: Path, name: str, value: dict, *, exclusive: bool = False) -> None:
+def _durable(place: Path, name: str, value: dict, *, exclusive: bool = False,
+             expected: tuple[int, int] | None = None) -> None:
     """Write one small file whole and durably: content, entry and rename. Oversized or unserializable values raise
-    before anything is replaced."""
+    before anything is replaced. Every step works from one descriptor of the folder, checked private first and, with
+    EXPECTED, checked to be the folder the claim was made in (``FolderChanged``): a folder replaced since is never
+    written into."""
     try:
         raw = (json.dumps(value, sort_keys=True, allow_nan=False, separators=(',', ':')) + '\n').encode('ascii')
     except (TypeError, ValueError) as error:
         raise Oversized('release chain value is not serializable') from error
     if len(raw) > RECORD_BYTES:
         raise Oversized('release chain value oversized')
-    temporary = place / f'.{name}.{secrets.token_hex(4)}.tmp'
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    if expected is None:
+        expected = getattr(place, 'identity', None)  # a locked folder: its writes go into it alone
+    folder_fd = os.open(place, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if exclusive:
-            os.link(temporary, place / name)  # an existing file stands: the first outcome recorded is the one
-            temporary.unlink()
-        else:
-            temporary.replace(place / name)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-    _fsync_directory(place)
+        info = os.fstat(folder_fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
+                or expected is not None and (info.st_dev, info.st_ino) != tuple(expected)):
+            raise FolderChanged('release chain folder is not the one claimed')
+        temporary = f'.{name}.{secrets.token_hex(4)}.tmp'
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder_fd)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if exclusive:
+                # an existing file stands: the first outcome recorded is the one
+                os.link(temporary, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+                os.unlink(temporary, dir_fd=folder_fd)
+            else:
+                os.replace(temporary, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=folder_fd)
+            except FileNotFoundError:
+                pass
+            raise
+        os.fsync(folder_fd)
+    finally:
+        os.close(folder_fd)
 
 
 EVIDENCE_KEYS = {'cases', 'case_list', 'teardown', 'fence_unchanged', 'delivered', 'held', 'candidate', 'baseline',
@@ -888,23 +947,24 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
             record = Record(route.program, candidate.version, candidate.digest, look.at.astimezone(UTC).isoformat())
             _write(place, record)
         try:
+            seen = place.identity
             step = _claim(place, record, route, identity, now(), me, starts, entry, reverified)
         except Unreadable:
             return Step('unreadable')  # a recorded outcome that is no legal transition: nothing written over it
     if step.action == REHEARSING:
         step = _run(runtime, route.program, step.record, REHEARSING,
-                    lambda: _rehearsal_outcome(route, identity, rehearse, candidate, baseline))
+                    lambda: _rehearsal_outcome(route, identity, rehearse, candidate, baseline), seen)
     elif step.action == COUNTING and route.ordinary:
         claim = claim_of(step.record, 'counted')
         step = _run(runtime, route.program, step.record, COUNTING,
-                    lambda: _proof_outcome('counted', claim, None, proved.count, proved.verify_counted))
+                    lambda: _proof_outcome('counted', claim, None, proved.count, proved.verify_counted), seen)
     elif step.action == COUNTING:
         step = _run(runtime, route.program, step.record, COUNTING,
-                    lambda: _counted_outcome(route, step.record, qualify))
+                    lambda: _counted_outcome(route, step.record, qualify), seen)
     elif step.action == CHECKING:
         claim, counted = claim_of(step.record, 'ordinary'), counted_of(step.record)
         step = _run(runtime, route.program, step.record, CHECKING,
-                    lambda: _proof_outcome('ordinary', claim, counted, proved.check, proved.verify_ordinary))
+                    lambda: _proof_outcome('ordinary', claim, counted, proved.check, proved.verify_ordinary), seen)
     if step.record is not None and step.record.stage == HELD:
         return _report(runtime, route.program, step.record, report, me, starts) or step
     return step
@@ -929,21 +989,32 @@ def _reverify(runtime, route, candidate, identity, proved) -> tuple[bytes, bool]
     return seen, _same(said, counted_of(record))
 
 
+def _marker_name(digest: str, stage: str) -> str:
+    """A stage's claim marker: one per digest and stage, created exclusively before the stage's claim is written,
+    and never removed by the chain. It stands for a spend started, whatever record stands beside it later."""
+    return f'{digest}.{stage}.claim.json'
+
+
 def _completed(place: Path, digest: str, stage: str) -> bool:
-    """Whether this candidate's STAGE has ever recorded an outcome, under any owner: a durable completion stands
-    for a spend made, whatever record now stands beside it."""
+    """Whether this candidate's STAGE was ever claimed or has ever recorded an outcome, under any owner: a claim
+    marker or a durable completion stands for a spend made, whatever record now stands beside it."""
     try:
-        return any(name.startswith(f'{digest}.{stage}.') and name.endswith('.done.json') for name in os.listdir(place))
+        return any(name == _marker_name(digest, stage)
+                   or name.startswith(f'{digest}.{stage}.') and name.endswith('.done.json')
+                   for name in os.listdir(place))
     except OSError:
         return True
 
 
 def _completions_left(place: Path, digest: str) -> bool:
-    """Whether any stage of this candidate has recorded an outcome or a delivery: its record was written first."""
+    """Whether any stage of this candidate was claimed, or has recorded an outcome or a delivery: its record was
+    written first."""
     try:
-        return any(name.startswith(f'{digest}.') and name.endswith('.done.json') for name in os.listdir(place))
+        return any(name.startswith(f'{digest}.') and name.endswith(('.done.json', '.claim.json'))
+                   for name in os.listdir(place))
     except OSError:
         return True
+
 
 
 def held_reason(reasons) -> str:
@@ -1032,7 +1103,14 @@ def _claim_ordinary(place, record, at, me, entry, reverified) -> Step:
 
 
 def _claimed(place, record, stage) -> Step:
+    """Mark the stage claimed, exclusively and durably, then write the claim: a record later restored, removed or
+    replaced still finds the marker, and the stage is never spent twice."""
     try:
+        try:
+            _durable(place, _marker_name(record.digest, stage), dict(stage=stage, token=record.owner['token']),
+                     exclusive=True)
+        except FileExistsError:
+            raise Unreadable('a claim marker already stands for this stage') from None
         _write(place, record)
     except BaseException:
         _release(record.owner['token'])
@@ -1179,16 +1257,17 @@ def _proof_outcome(phase, claim, counted, produce, verify) -> dict:
     return dict(stage=passed_stage, result=dict(outcome='passed', claim=_snapshot(claim), sha256=digest, proof=kept))
 
 
-def _run(runtime, program, record, stage, work) -> Step:
+def _run(runtime, program, record, stage, work, seen=None) -> Step:
     """Run a claimed stage outside the lock, record its outcome in its own completion file, then apply it if the
-    lock comes within FINISH_SECONDS. Whatever fails, the token is released, so the next entry settles the stage."""
+    lock comes within FINISH_SECONDS. Whatever fails, the token is released, so the next entry settles the stage.
+    The outcome is written only into the folder SEEN under the claim's lock, checked by descriptor."""
     token = record.owner['token']
     place = folder(runtime, program)
     try:
         outcome = work()
         name = _completion_name(record, stage, token)
         try:
-            _durable(place, name, outcome, exclusive=True)
+            _durable(place, name, outcome, exclusive=True, expected=seen)
         except Oversized:
             small = dict(stage=HELD, hold=dict(stage=stage, reason='its outcome was too large to keep'))
             if stage == REHEARSING:
@@ -1197,7 +1276,7 @@ def _run(runtime, program, record, stage, work) -> Step:
                 small['result'] = dict(outcome='uncertain')
             else:
                 small['outcome'] = 'unknown'
-            _durable(place, name, small, exclusive=True)
+            _durable(place, name, small, exclusive=True, expected=seen)
     except OSError:
         _release(token)
         return Step('pending', record)  # nothing recorded: the next entry finds the token ended and holds
@@ -1255,6 +1334,7 @@ def _report(runtime, program, record, report, me, starts) -> Step | None:
             return Step('unreadable')
         if saved is None or saved.stage != HELD:
             return None
+        seen = place.identity
         key = delivery_key(saved)
         intent = saved.report if saved.report is not None and saved.report['key'] == key else None
         attempts = intent['attempts'] if intent is not None else 0
@@ -1287,7 +1367,7 @@ def _report(runtime, program, record, report, me, starts) -> Step | None:
             delivered = False
         if delivered:
             try:
-                _durable(place, _delivered_name(saved, key), dict(key=key), exclusive=True)
+                _durable(place, _delivered_name(saved, key), dict(key=key), exclusive=True, expected=seen)
             except FileExistsError:
                 pass
             except OSError:

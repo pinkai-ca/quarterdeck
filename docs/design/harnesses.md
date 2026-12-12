@@ -603,9 +603,13 @@ separate step.
 counted test. Each program has one journal, `runtime/release-chain/<program>/`,
 with one record per candidate digest. The record is written under the program's
 lock and made durable before any spend: content, directory entry and rename. The
-lock is taken without waiting and held only to read, reconcile and claim, never
-across a rehearsal, a test or a report, so a second entry (the daily batch beside
-a manual one) finds the stage owned and returns.
+lock is the program's folder itself, held by a descriptor of it and checked private
+and the caller's: after it is taken, the folder now at the path must be the one
+locked, or the lock is let go and taken again on the folder now there. No separate
+lock file exists, so none can be removed and created again to let two entries
+decide at once. The lock is taken without waiting and held only to read, reconcile
+and claim, never across a rehearsal, a test or a report, so a second entry (the
+daily batch beside a manual one) finds the stage owned and returns.
 
 A digest has at most one rehearsal and one counted attempt started by the chain,
 each claimed in the journal before it runs. The evidence identity is bound when
@@ -695,11 +699,27 @@ reported or claimed, the record must be byte for byte the one that was verified.
 A record that is gone or changed is left exactly as it is, and the entry returns
 `changed`. A proof that no longer verifies holds.
 
-A journal that is gone while its candidate's completion or delivery files remain
-reads as unreadable, and is never recreated to spend again. Likewise, no phase is
-claimed again for a digest whose completion file for that phase stands, under
-any owner. A record restored to an earlier stage therefore holds as already
-spent instead of spending its rehearsal, counted test or ordinary check twice. On an ordinary route,
+Every spend is marked before it is claimed. Under the lock, a claim marker for the
+digest and stage (`<digest>.<stage>.claim.json`) is created exclusively and synced,
+and only then is the claim written into the record. The chain never removes a
+marker. A journal that is gone while any of its candidate's markers, completion or
+delivery files remain reads as unreadable, and is never recreated to spend again.
+Likewise, no phase is claimed again for a digest whose marker or completion file
+for that phase stands, under any owner. So a record restored to an earlier stage,
+or deleted, holds as already spent (or reads unreadable) instead of spending its
+rehearsal, counted test or ordinary check twice. That holds while the stage is
+still running, before any outcome exists, and when a claim's record write was
+lost after its marker. A running stage's own owner still reconciles its outcome
+as before. Outcome files and delivery markers are written outside the lock only
+into the folder the claim's lock was held on, checked by descriptor (device and
+inode, owner and mode) before anything is created. A folder replaced meanwhile
+takes no write: the outcome is left unrecorded and the stage holds at the next
+entry as interrupted, and a delivery stays unmarked, so it is sent again under
+the same key.
+
+A verifier that raises while a qualified record's counted proof is verified again
+holds the candidate for good: `its counted proof no longer verifies; held for
+review`. That fails safe. Nothing retries it, and only a review releases it. On an ordinary route,
 every spend time is canonical UTC, and a running phase's owner token is its own
 spend's claim. A proof or a verifier's answer is walked without recursion and
 refused as soon as its least serialized size passes its bound (`PROOF_BYTES`,

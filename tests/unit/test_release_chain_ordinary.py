@@ -621,3 +621,212 @@ def test_a_vast_verifier_answer_is_uncertain(tmp_path):
                                        sha256=digest(proof))
     to_counted(tmp_path, proofs=Proofs(counted=answer))
     assert chain.read(tmp_path, 'codex', A).counted_result == dict(outcome='uncertain')
+
+
+# ---- a stage's claim stands while it runs -------------------------------------------------------------------------
+
+def marker(runtime, stage):
+    return runtime / chain.FOLDER / 'codex' / chain._marker_name(A, stage)
+
+
+def test_every_stage_is_marked_claimed_and_the_marks_stay(tmp_path):
+    to_counted(tmp_path)
+    for stage in (chain.REHEARSING, chain.COUNTING, chain.CHECKING):
+        assert json.loads(marker(tmp_path, stage).read_text())['stage'] == stage
+        assert oct(os.stat(marker(tmp_path, stage)).st_mode & 0o777) == '0o600'
+    record = chain.read(tmp_path, 'codex', A)
+    assert json.loads(marker(tmp_path, chain.COUNTING).read_text())['token'] == record.spend['counted']['claim']
+    assert json.loads(marker(tmp_path, chain.CHECKING).read_text())['token'] == record.spend['ordinary']['claim']
+
+
+def test_a_record_restored_to_rehearsed_while_its_counted_test_runs_never_counts_again(tmp_path):
+    calls, proofs = Calls(), Proofs()
+    step(tmp_path, calls, proofs)
+    rehearsed = journal(tmp_path).read_bytes()
+    nested = []
+
+    def count(claim):  # DURING the counted test: the record goes back to before its claim, and another entry comes
+        journal(tmp_path).write_bytes(rehearsed)
+        later = Proofs()
+        nested.append((step(tmp_path, Calls(), later), later))
+        return dict(kind='counted', token=claim['token'], cases=13)
+
+    proofs.counted_proof = count
+    step(tmp_path, calls, proofs)
+    [(result, later)] = nested
+    assert result.record.stage == chain.HELD and 'counted attempt was already spent' in result.record.hold['reason']
+    assert later.counts == [] and len(proofs.counts) == 1
+
+
+def test_a_record_restored_to_rehearsed_while_its_only_counted_test_runs_never_counts_again(tmp_path):
+    from .test_release_chain import step as old_step
+    old_step(tmp_path, Calls())
+    rehearsed = journal(tmp_path).read_bytes()
+    nested = []
+
+    class During(Calls):
+        def qualify(self, candidate, day):
+            journal(tmp_path).write_bytes(rehearsed)
+            later = Calls()
+            nested.append((old_step(tmp_path, later), later))
+            return super().qualify(candidate, day)
+
+    during = During()
+    old_step(tmp_path, during)
+    [(result, later)] = nested
+    assert result.record.stage == chain.HELD and 'counted attempt was already spent' in result.record.hold['reason']
+    assert later.qualified == [] and len(during.qualified) == 1
+
+
+def test_a_record_restored_to_qualified_while_its_ordinary_check_runs_never_checks_again(tmp_path):
+    qualified(tmp_path)
+    restored = journal(tmp_path).read_bytes()
+    nested = []
+    proofs = Proofs()
+    real = proofs.ordinary_proof
+
+    def check(claim, counted):
+        journal(tmp_path).write_bytes(restored)
+        later = Proofs()
+        nested.append((step(tmp_path, Calls(), later), later))
+        return real(claim, counted)
+
+    proofs.ordinary_proof = check
+    step(tmp_path, Calls(), proofs)
+    [(result, later)] = nested
+    assert result.record.stage == chain.HELD and 'ordinary check was already spent' in result.record.hold['reason']
+    assert later.checks == [] and len(proofs.checks) == 1
+
+
+@pytest.mark.parametrize('ordinary', [True, False])
+def test_a_journal_removed_while_its_rehearsal_runs_is_never_rehearsed_again(tmp_path, ordinary):
+    from .test_release_chain import step as old_step
+    nested = []
+
+    def entry(calls):
+        return step(tmp_path, calls, Proofs()) if ordinary else old_step(tmp_path, calls)
+
+    class During(Calls):
+        def rehearse(self, candidate, baseline):
+            journal(tmp_path).unlink()  # before any outcome: only the claim's marker stands
+            later = Calls()
+            nested.append((entry(later).action, later))
+            return super().rehearse(candidate, baseline)
+
+    during = During()
+    entry(during)
+    [(action, later)] = nested
+    assert action == 'unreadable' and later.rehearsed == [] and len(during.rehearsed) == 1
+    assert not journal(tmp_path).exists()
+    assert entry(Calls()).action == 'unreadable' and not journal(tmp_path).exists()
+
+
+def test_a_claim_whose_record_was_never_written_still_counts_as_spent(tmp_path, monkeypatch):
+    calls, proofs = Calls(), Proofs()
+    step(tmp_path, calls, proofs)
+    real = chain._write
+
+    def write(place, record):
+        if record.stage == chain.COUNTING:
+            raise OSError('power lost between the mark and the claim')
+        return real(place, record)
+
+    monkeypatch.setattr(chain, '_write', write)
+    with pytest.raises(OSError):
+        step(tmp_path, calls, proofs)
+    monkeypatch.setattr(chain, '_write', real)
+    assert marker(tmp_path, chain.COUNTING).exists() and chain.read(tmp_path, 'codex', A).stage == chain.REHEARSED
+    result = step(tmp_path, calls, proofs)
+    assert result.record.stage == chain.HELD and 'counted attempt was already spent' in result.record.hold['reason']
+    assert proofs.counts == []
+
+
+def test_a_first_entry_beside_an_orphan_claim_marker_creates_nothing(tmp_path):
+    place = tmp_path / chain.FOLDER / 'codex'
+    place.parent.mkdir(mode=0o700)
+    place.mkdir(mode=0o700)
+    chain._durable(place, chain._marker_name(A, chain.REHEARSING), dict(stage=chain.REHEARSING, token='1' * 32),
+                   exclusive=True)
+    calls = Calls()
+    assert step(tmp_path, calls, Proofs()).action == 'unreadable'
+    assert not journal(tmp_path).exists() and calls.rehearsed == []
+    assert not chain._completed(place, B, chain.REHEARSING)  # another candidate is untouched by this one's marker
+
+
+# ---- one lock, on the folder itself --------------------------------------------------------------------------------
+
+def test_two_entries_never_hold_the_lock_at_once_whatever_is_removed_beside_it(tmp_path):
+    with chain._locked(tmp_path, 'codex') as first:
+        assert first is not None and first.identity is not None
+        for name in os.listdir(first.parent):
+            if name != 'codex':
+                os.unlink(first.parent / name)  # nothing beside the folder carries the lock
+        with chain._locked(tmp_path, 'codex') as second:
+            assert second is None
+    with chain._locked(tmp_path, 'codex') as again:
+        assert again is not None
+
+
+def test_a_held_lock_makes_every_other_entry_busy(tmp_path):
+    step(tmp_path, Calls(), Proofs())
+    lock = Lock(tmp_path)
+    lock.take()
+    try:
+        calls, proofs = Calls(), Proofs()
+        assert step(tmp_path, calls, proofs).action == 'busy' and proofs.counts == []
+    finally:
+        lock.release()
+
+
+def test_a_folder_of_the_wrong_mode_is_never_locked(tmp_path):
+    step(tmp_path, Calls(), Proofs())
+    (tmp_path / chain.FOLDER / 'codex').chmod(0o755)
+    with pytest.raises(PermissionError):
+        with chain._locked(tmp_path, 'codex'):
+            pass
+
+
+def test_a_folder_replaced_under_its_holder_takes_no_write_of_it(tmp_path):
+    with chain._locked(tmp_path, 'codex') as held:
+        held.rename(tmp_path / chain.FOLDER / 'moved')
+        held.mkdir(mode=0o700)
+        with pytest.raises(chain.FolderChanged):
+            chain._durable(held, 'probe.json', dict(probe=True))
+        assert list(held.iterdir()) == []
+
+
+# ---- writes outside the lock go into the claimed folder alone ------------------------------------------------------
+
+def test_an_outcome_is_never_written_into_a_folder_that_replaced_the_claimed_one(tmp_path):
+    from .test_release_chain import step as old_step
+    place = tmp_path / chain.FOLDER / 'codex'
+
+    class During(Calls):
+        def rehearse(self, candidate, baseline):
+            place.rename(tmp_path / chain.FOLDER / 'moved')
+            place.mkdir(mode=0o700)
+            return super().rehearse(candidate, baseline)
+
+    during = During()
+    assert old_step(tmp_path, during).action == 'pending'
+    assert list(place.iterdir()) == []  # nothing written into the folder that took its place
+    assert not [name for name in os.listdir(tmp_path / chain.FOLDER / 'moved') if name.endswith('.done.json')]
+    assert len(during.rehearsed) == 1
+
+
+def test_a_delivery_marker_is_never_written_into_a_folder_that_replaced_the_claimed_one(tmp_path):
+    from .test_release_chain import step as old_step
+    place = tmp_path / chain.FOLDER / 'codex'
+    moved = tmp_path / chain.FOLDER / 'moved'
+
+    class During(Calls):
+        def report(self, record, key):
+            if not moved.exists():
+                place.rename(moved)
+                place.mkdir(mode=0o700)
+            return super().report(record, key)
+
+    calls = During(rehearsal=evidence(fence_unchanged=False))  # an ineligible rehearsal holds and is reported
+    assert old_step(tmp_path, calls).action == 'pending' and len(calls.reports) == 1  # held at once, reported
+    assert list(place.iterdir()) == []
+    assert not [name for name in os.listdir(moved) if '.report.' in name]
