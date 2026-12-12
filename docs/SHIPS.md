@@ -229,6 +229,23 @@ provider = "local"
 endpoint = "http://127.0.0.1:8000/v1"
 ```
 
+A local engine the ship watches is separate from that pool. Under `local_engines`, each table names one systemd user service, the loopback origin of its health and metrics, and the card that service uses. With no tables, nothing is watched. Only a unit that systemd reports as enabled is checked, and the check sends no model request. `listen_seconds`, when set, is the time until the port answers, at least 150 seconds, and it is not the engine's initialization time.
+
+`local_media` names the reader and each card's uuid. The watch runs `/usr/bin/python3 -I` on that reader with `--once --uuid` and the uuid, and allows about 15 seconds. The restart proceeds only when stdout is the one word `free` and the exit is 0. `playing` exits 1 and `unknown` exits 2. Any other answer holds. Without this table the card is unknown and every restart is held.
+
+```toml
+[local_media]
+reader = "/opt/synthetic/media-reader.py"
+
+[local_media.cards]
+alpha = "11111111-1111-4111-8111-111111111111"
+
+[local_engines.model]
+unit = "model.service"
+endpoint = "http://127.0.0.1:8123"
+card = "alpha"
+```
+
 Commit your edits:
 
 ```sh

@@ -191,6 +191,7 @@ The modules that the framework table does not list, the module of each part amon
 | `keyfile.py` | the one file of API keys: where it is, whether it may be read, and what a pool's key is |
 | `ledger.py` | the Ledger: turns, tokens, tool calls and machine use, by pool, seat and order; the service writes the Ledger, and every reading opens the Ledger read-only. CPU sampling evidence is stored atomically in a companion table tied to the same turn and reading. |
 | `lifecycle.py` | the seat-transition claim that lifecycle acts and ordinary delivery share: an explicit act waits a bounded time for it, a delivery never waits |
+| `local_engines.py` | declared local model units, checked on a 30 second cadence from systemd identity, health and metrics. Integral prometheus totals, including decimal and scientific forms. A stall stays alarmed until a healthy reading. One restart is synced to disk, then the declared media reader must answer free and the same process must remain. A ship that declares no unit is not watched |
 | `model_mismatch.py` | differences between a seat's observed model and the ship file, and one fixed notice to the systems seats for each |
 | `move_hold.py` | expiring idle observations and the service's decision stage at a wall, kept for display only |
 | `resting_failover.py` | exceptional automatic subscription moves, proven usage eligibility and durable per-generation launch claims |

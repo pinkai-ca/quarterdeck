@@ -238,6 +238,9 @@ class Service:
         watch.start()
         from . import jail_end, write_bound  # noqa: F401  (jail_end registers its hold with relaunch_intent)
         bound = write_bound.Alarm(self).start()  # its own thread and period: a hung pass never delays it
+        from . import local_engines
+        # Its own cadence, off this pass. A ship that declares no local engine is not probed.
+        engines = local_engines.Watch(self).start()
         arrivals = service_wait.Arrivals(self.runtime)
         arrival_status = file_watch.Publication(self.runtime, file_watch.SERVICE)
         watch_status = getattr(arrivals, 'status', None)
@@ -293,6 +296,7 @@ class Service:
                 writer_watch.join(timeout=0.2)
                 watch.join(timeout=0.2)
                 bound.close()
+                engines.close()
                 driver = getattr(self, 'account_driver', None)
                 accounting_closed = driver is None or driver.close() is True
             finally:

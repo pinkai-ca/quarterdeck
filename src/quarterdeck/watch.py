@@ -785,6 +785,7 @@ class Facts:
     retirement: str | None = None
     accounting: str | None = None
     operational_notices: list[str] = field(default_factory=list)
+    local_engines: list[str] = field(default_factory=list)  # a declared local model unit that is stalled, down or only alerting
     ledger_recovery: list[str] = field(default_factory=list)
     check_failed: list[str] = field(default_factory=list)
     check_unknown: list[str] = field(default_factory=list)
@@ -1560,7 +1561,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     reading.suffix['pending'] = [f"request claimed: {path.name}; inspect requests/ before retrying"
                                  for path in sorted((ship.runtime / "requests").glob("*.claimed"))]
     now = post.now()
-    from . import brief_change, compaction_alert, jail_end, ledger_recovery, model_mismatch, pr_screen, stop_barrier, write_bound
+    from . import brief_change, compaction_alert, jail_end, ledger_recovery, local_engines, model_mismatch, pr_screen, stop_barrier, write_bound
     from . import program_holds, program_rollout, raise_notice
     from .harness import claude_release
     outcomes, outcome_errors = check_reading if check_reading is not None else check_outcome.collect(ship.runtime)
@@ -1599,6 +1600,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
         manual_fresh=compaction_alert.unrouted(ship, readable),
         server_recovery=server_recovery.status(ship.runtime) + stop_barrier.status(ship.runtime),
         write_bounds=write_bound.status(ship),
+        local_engines=local_engines.status(ship),
         jail_sweeps=jail_end.status(ship),
         record_bounds=_record_bounds(ship, readable),
         screening=pr_screen.status(ship.runtime),

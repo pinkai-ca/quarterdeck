@@ -127,6 +127,9 @@ def test_only_the_four_fixed_call_sites_can_reach_the_forced_storage_helper():
                              'harness/claude_release.py:_write_state', 'harness/claude_release.py:_write_state',
                              # The Codex publisher's one barrier: its unpacked tree, publication and daily claim.
                              'harness/codex_release.py:_sync',
+                             # The local-engine restart attempt is on disk before the command.
+                             # Ordinary readings and the status file are not synced.
+                             'local_engines.py:_replace', 'local_engines.py:_replace',
                              'post_dir.py:_replace_bytes', 'post_dir.py:_replace_bytes',
                              # The release journal: a claim is durable before its spend, and a completion, a
                              # transition and a report marker survive a power cut (DECISIONS.md).

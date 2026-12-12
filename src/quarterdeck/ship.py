@@ -331,6 +331,25 @@ class PullRequestScreen:
 
 
 @dataclass(frozen=True)
+class LocalEngine:
+    """One local model unit the ship watches. A ship that declares none is not watched."""
+
+    name: str
+    unit: str
+    endpoint: str
+    card: str
+    listen_seconds: int | None = None
+
+
+@dataclass(frozen=True)
+class LocalMedia:
+    """The reader path and each card uuid, both taken from the ship file alone."""
+
+    reader: str | None
+    cards: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
 class Ship:
     folder: Path
     name: str
@@ -361,6 +380,8 @@ class Ship:
     program_candidates: dict[str, ProgramPin] = field(default_factory=dict)
     release_qualification: object | None = None  # [release_qualification], opt-in disposable witness
     release_verifier: object | None = None  # [release_verifier], the pinned signature verifier and trust root
+    local_engines: tuple[LocalEngine, ...] = ()  # [local_engines], opt-in; absent means the watch stays idle
+    local_media: LocalMedia | None = None  # [local_media], the reader and card uuids; absent holds every restart
 
     def artifact(self, program: str, digest: str) -> ProgramPin | None:
         for pin in (self.program_pins.get(program), self.program_candidates.get(program)):
@@ -676,6 +697,8 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         release_sources=_release_sources(head.get("release_sources", [])),
         release_qualification=qualification_declaration(data.get("release_qualification"), seats),
         release_verifier=verifier_declaration(data.get("release_verifier"), folder),
+        local_engines=_local_engines(data.get("local_engines")),
+        local_media=_local_media(data.get("local_media")),
         resting_subscription_hold_unit=_resting_subscription_hold_unit(head.get("resting_subscription_hold_unit")),
         tended_by=_tender_name(head.get("tended_by"), folder),
         public_title_withheld_terms=_public_title_withheld_terms(head.get("public_title_withheld_terms", [])),
@@ -701,6 +724,77 @@ def _tender_name(value: object, folder: Path) -> str | None:
         if value == folder.name:
             raise ShipError("ship.tended_by cannot name the ship itself")
     return value
+
+
+_CARD = re.compile(r'[A-Za-z0-9_-]{1,16}\Z')
+_CARD_UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
+
+
+def _local_engine_origin(value, key: str) -> str:
+    """A loopback origin with a port and no path. Health and metrics are joined to it, and nothing else is requested."""
+    if not isinstance(value, str) or not endpoint_fits(value) or not loopback_endpoint(value):
+        raise ShipError(f'{key} must be an http loopback origin with a port')
+    parts = urlsplit(value)
+    if parts.scheme != 'http' or parts.hostname not in ('127.0.0.1', 'localhost') or parts.port is None or parts.path not in ('', '/'):
+        raise ShipError(f'{key} must be an http loopback origin with a port')
+    return f'http://{parts.hostname}:{parts.port}'
+
+
+def _local_engines(table: object) -> tuple[LocalEngine, ...]:
+    """Declared local model units. Absent, or an empty table, watches nothing."""
+    if table is None:
+        return ()
+    if not isinstance(table, dict):
+        raise ShipError('local_engines must be a table of engines')
+    from .unit_hold import valid_unit
+
+    engines = []
+    units = set()
+    for name, row in table.items():
+        key = f'local_engines.{name}'
+        if not re.fullmatch(r'[a-z][a-z0-9-]{0,31}', name):
+            raise ShipError(f'{key} must be a short name of lowercase letters, digits and hyphens')
+        if not isinstance(row, dict) or set(row) - {'unit', 'endpoint', 'card', 'listen_seconds'} or not {'unit', 'endpoint', 'card'} <= set(row):
+            raise ShipError(f'[{key}] requires unit, endpoint and card')
+        unit = row['unit']
+        if not valid_unit(unit) or not str(unit).endswith('.service'):
+            raise ShipError(f'{key}.unit must name a systemd user service')
+        if unit in units:
+            raise ShipError(f'{key}.unit repeats a unit already declared')
+        units.add(unit)
+        card = row['card']
+        if not isinstance(card, str) or not _CARD.fullmatch(card):
+            raise ShipError(f'{key}.card must be a short card name')
+        listen = row.get('listen_seconds')
+        if listen is not None and (type(listen) is not int or not 150 <= listen <= 86400):
+            raise ShipError(f'{key}.listen_seconds must be a whole number of seconds from 150 to 86400, the time until the port answers')
+        engines.append(LocalEngine(name, unit, _local_engine_origin(row['endpoint'], f'{key}.endpoint'), card, listen))
+    return tuple(engines)
+
+
+def _local_media(table: object) -> LocalMedia | None:
+    """The reader and the card uuids. Nothing here is a machine default."""
+    if table is None:
+        return None
+    if not isinstance(table, dict) or set(table) - {'reader', 'cards'}:
+        raise ShipError('[local_media] accepts reader and cards')
+    reader = table.get('reader')
+    if reader is not None and (not isinstance(reader, str) or not reader.startswith('/') or reader.endswith('/')
+                               or '\n' in reader or '\x00' in reader):
+        raise ShipError('local_media.reader must be an absolute path')
+    cards_table = table.get('cards', {})
+    if not isinstance(cards_table, dict):
+        raise ShipError('local_media.cards must be a table of uuids')
+    cards = []
+    for name, uuid in cards_table.items():
+        if not isinstance(name, str) or not _CARD.fullmatch(name):
+            raise ShipError('local_media.cards names must be short card names')
+        if not isinstance(uuid, str) or not _CARD_UUID.fullmatch(uuid):
+            raise ShipError(f'local_media.cards.{name} must be a lowercase uuid')
+        cards.append((name, uuid))
+    if reader is None and not cards:
+        return None
+    return LocalMedia(reader, tuple(cards))
 
 
 def _resting_subscription_hold_unit(value):
