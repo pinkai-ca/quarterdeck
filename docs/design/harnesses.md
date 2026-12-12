@@ -739,6 +739,72 @@ The chain must establish history, reserve each invocation, reverify retained
 evidence and hold interrupted spends for review. Replaying an existing verified
 result needs no new collection.
 
+### Rehearsing a release, uncounted
+
+`qd rehearse codex --candidate DIGEST --baseline DIGEST` rehearses one staged
+bundle beside another (`release_rehearsal`, with the program's adapter from
+`harness/release_sources.rehearsal`; Codex's is `codex_rehearsal`). It counts
+for nothing: it spends no one-use entry, makes no daily claim, writes no
+qualification state, moves no seat and changes no declaration. Nothing of it
+calls the fixed driver or its state writers. It shares the fixed cases' list
+and predicates (`codex_cases.CASES` and `_case`) and runs each case on its
+own: passed, failed with a fixed reason, or not reached with the prerequisite
+it lacked (the tool turn, the owned record, the record's state or the one
+matched task turn). One case's failure never hides the next.
+
+Both bundles are bound by identity: version, target, the verified tree's
+manifest digest, and the archive digest where a signature receipt holds one
+(`signature-verified`; a bundle staged from an installed copy is a
+`retained-pin`). Each is verified whole again just before every launch, and a
+changed byte holds the run. The code is bound too: a clean worktree by its
+commit and tree, or an installed copy by the commit its copy record proves;
+a worktree with any change refuses. Nothing is fetched, and nothing of the
+ship's declaration changes: a bundle in use goes to the leased path as the
+declared pin, any other as a discovered candidate that only the disposable
+declares.
+
+The account-free start runs each bundle by its absolute path in a private home
+(its own model provider at a local address, no credential, the program's update
+check off, a measured effort) on a private tmux server, at the narrowest and
+widest pane widths of the ship's Codex seats now up and the fixed 80 columns,
+each at the longest workspace path a Codex seat has as its status line shows it
+(a seat's own folder, or the fixed qualification's disposable). Nothing is
+typed into it. A sign-in screen, an account question, an unfamiliar screen, an
+exit or no composer within its patience stops that sample by a fixed label.
+
+`--live` adds, once per candidate digest and never retried by itself, one plain
+turn (fixed words, no tool) and the fixed probe's tool turn on each version: at
+most four paid turns. They run on the ship's own leased subscription path
+(`daily_live.invoke`), unchanged, which carries any renewal of the pool's copy
+home back before the disposable goes. The live part holds while the old
+system's release sweep runs or is due within five minutes, and while the pool
+does not read signed in. A pool that reads signed out afterwards is told to the
+systems seats and the desk at once; nothing signs in again.
+
+Only structure is kept: each screen's kind (framed or plain), box state and
+footer shape; each record line's kind, payload type, key names and, for the
+forms observed, fixed labels and bounded counts; the tool calls' joins, worked
+out from the values inside the disposable and kept as counts; and how the
+record holds each typed input (exact, final newline dropped, another boundary
+the receipt's rule reads, or absent). No screen text, record text, credential,
+header or environment is kept. The evidence lies under
+`runtime/release-rehearsals/<program>/<run>/`, folders 0700, files 0600, each
+file and the run bounded. Six observations are read from each version's
+structure and labelled `shared` or `differs` by that evidence alone, or
+`unknown` where either version gave no reading: the composer's framing, the
+input boundary, the counted finished messages, the reasoning summary's shape,
+the long-path status wrap and the opaque tool finish. Nothing is expected of
+any of them.
+
+The disposables lie under the system's temporary folder in a private root that
+one rehearsal owns at a time, never under `~/dev`, `~/data` or the scratch
+disk. Cleanup runs on every path, interruptions included. Afterwards the run
+proves that no process it started is alive (by pid and start time), that none of
+their listeners is left, that its tmux sockets and its folders are gone; the next
+start sweeps any disposable a cut left. The ship file, the release claims and the
+fleet's declarations are digested before and after, and any difference fails
+the run. The report is written on every path, and posted with `--to SEAT --re ID`.
+
 ### Selections and explicit defaults
 
 `harness/capabilities.py` owns pure effort/default metadata. Capabilities distinguish levels, none, unknown and synthetic unrestricted text; complete vocabulary and exact-version measurement are separate. Pi's complete vocabulary is off/minimal/low/medium/high/xhigh, measured on 0.74.2; OpenCode has no seat effort control. Other CLI vocabularies remain unmeasured until established. Catalog/model support cannot be inferred from a level.

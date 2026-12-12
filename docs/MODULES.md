@@ -230,6 +230,7 @@ The modules that the framework table does not list, the module of each part amon
 | `release_chain.py` | the one shared journal per program that gates a release's counted test on its exact, complete rehearsal and clean teardown: one rehearsal and one counted attempt per digest, holds for review, no wiring or publication of its own |
 | `release_discovery.py` | shared publisher polling schedule, daily claims, bounded downloads and release state files |
 | `release_qualification.py` | disposable qualification runs, bounded case evidence and exact eligibility receipts, including one attempt inside a publisher batch's claimed day |
+| `release_rehearsal.py` | the uncounted rehearsal of a verified release beside another: both bundles and the code bound by identity, the account-free start and the live turns in private disposables, cleanup proved on every path, the ship's state fenced, structure-only evidence and the report |
 | `relaunch_intent.py` | a relaunch the service makes as one section a stop waits out: its intent written and a line logged before the down, a line after the up, and an intent a killed service left finished once by the next service, or said on the status line |
 | `request_answers.py` | a request's answer file: read whole by its own waiting client, removed only while its name still holds the file that was read, and listed by `qd status` for the last hour without its text |
 | `request_queue.py` | one owner for queued seat requests, their visible waits and their answers |
@@ -310,6 +311,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `codex_cases.py` | the fixed Codex qualification cases on one bounded ordinary order, and the contract that binds them |
 | `codex_admission.py` | disabled verification of separately claimed Codex qualification and ordinary check evidence |
 | `codex_collection.py` | disabled collection of ordered synthetic observations for one fresh Codex check |
+| `codex_rehearsal.py` | the Codex adapter of the uncounted release rehearsal: the fleet's geometry, the account-free start, one plain and the fixed tool turn, every fixed case on its own, the record and screen read into structure, and the six observations |
 | `codex_qualification_diagnostics.py` | bounded probe and screen observations from the first failing Codex qualification case |
 | `codex_rollout.py` | the manual Codex release pair, native move and return evidence, and owned rollout continuity |
 | `opencode_cases.py` | fixed ordinary OpenCode qualification cases and the input limits bound to their contract |
@@ -329,7 +331,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `reader_stamp.py` | reader identities derived from files, independent of where Quarterdeck is installed |
 | `reading_scope.py` | one reading's own cache: a program's record that has not changed is read once within that reading, and nothing is kept beyond it |
 | `service_scans.py` | the service loop's context for background record scans and deferred reads |
-| `release_sources.py` | registry of adapters for release discovery, qualification and rollout |
+| `release_sources.py` | registry of adapters for release discovery, qualification, rollout and the uncounted rehearsal |
 | `thinking.py`, `opencode_thinking.py`, `pi_thinking.py` | the proved controls that turn a model's thinking off and back on in OpenCode and pi, and the values and checks the controls share |
 
 ### Under `ships/`

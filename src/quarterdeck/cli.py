@@ -530,6 +530,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", metavar="ID", help="launch the throwaway seat on this model; require observed confirmation")
     p.add_argument("--minimal", action="store_true",
                    help="minimal live check: one short task and report (spends tokens)")
+    p = verb("rehearse", cmd_rehearse,
+             "rehearse a verified program release beside another, uncounted, in private throwaways")
+    from .harness.release_sources import REHEARSALS
+    p.add_argument("program", choices=REHEARSALS)
+    p.add_argument("--candidate", required=True, metavar="DIGEST", help="the candidate bundle's manifest digest")
+    p.add_argument("--baseline", required=True, metavar="DIGEST", help="the bundle to compare it with")
+    p.add_argument("--live", action="store_true",
+                   help="also one plain and one tool turn per version on the subscription (spends tokens; once per candidate)")
+    p.add_argument("--to", metavar="SEAT", action="append", default=[], help="post the short report to this seat")
+    p.add_argument("--re", metavar="ID", help="the message the posted report answers")
     p = verb("daily-live", cmd_daily_live,
              "check programs the ship did not use today, on throwaway ships, and report once to the desk")
     p.add_argument("--units", action="store_true",
@@ -2155,6 +2165,26 @@ def cmd_check(args: argparse.Namespace) -> list[str]:
     checks = check.check(ship, args.harness, Tmux.for_ship(ship), **options)
     args.exit_code = 0 if all(c.passed is not False for c in checks) else 1
     return [str(c) for c in checks]
+
+
+def cmd_rehearse(args: argparse.Namespace) -> list[str]:
+    from . import release_rehearsal
+    ship = load_ship(args)
+    if args.to and not args.re:
+        raise ShipError("a posted rehearsal report answers a message: name it with --re")
+    deliver = None
+    if args.to:
+        sender = os.environ.get("QD_SEAT") or "ship"
+
+        def deliver(text):
+            store = post.Store(ship.runtime)
+            original = store.get(args.re)
+            for name in args.to:
+                store.new("answer", sender, name, text, re=original.id)
+    result = release_rehearsal.rehearse(ship, args.program, args.candidate, args.baseline, live=args.live,
+                                        deliver=deliver)
+    args.exit_code = 0 if result.held is None else 1
+    return release_rehearsal.report_text(result).rstrip("\n").split("\n")
 
 
 def cmd_doctor(args: argparse.Namespace) -> Reading | list[str]:

@@ -1,0 +1,683 @@
+"""The Codex adapter of the uncounted release rehearsal (release_rehearsal).
+
+It shares the fixed qualification's case list and predicates (codex_cases.CASES and codex_cases._case) and changes
+neither: each case runs on its own, so a failing case never hides the next, and a case whose prerequisite is missing
+is 'not reached' with that prerequisite named. Beside the fixed tool turn it adds an account-free start at the fleet's
+measured geometry and one plain turn, and the structural captures from which six observations are read on each
+version: the composer's framing, the input boundary, the counted finished messages, the reasoning summary's shape,
+the long-path status wrap and the opaque tool finish.
+
+Everything kept is structure: classes, fixed labels, booleans, bounded counts and lengths. No screen text, record
+text, credential, header or environment is kept in any form; the program's record is read inside the disposable into
+that form, and goes with the disposable.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import time
+from types import SimpleNamespace
+
+from .. import release_rehearsal as rehearsal
+from .codex_release import ENTRY, RELEASE_DIRECTORY  # noqa: F401 -- the runner names bundles by ENTRY too
+
+PROGRAM = 'codex'
+OBSERVATIONS = ('framing', 'input-boundary', 'counted-finished-messages', 'reasoning-summary-shape',
+                'long-path-status-wrap', 'opaque-tool-finish')
+SAMPLE_WIDTH = 80  # the fixed sample: the width at which 0.177.1 wrapped a long workspace path
+HEIGHT = 78  # the fleet's measured height, used where no Codex seat's pane can be read
+STARTUP_PATIENCE = 30.0
+LIVE_PATIENCE = 90.0
+RECORD_LINES = 4000  # at most this many record lines are read into structure
+PLAIN = 'Reply with the single word ready. Run no command and post nothing.'  # the plain turn's fixed words
+NO_ENDPOINT = 'http://127.0.0.1:9/v1'  # nothing listens there: a start without an account never reaches a model server
+TOOLS = ('exec', 'exec_command', 'write_stdin', 'apply_patch', 'shell', 'update_plan', 'view_image')
+KINDS = ('session_meta', 'turn_context', 'event_msg', 'response_item', 'compacted')
+NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,47}')  # a schema name: an event's type, an item's (AgentMessage), a key
+STOP = {  # a screen that stops the run, by fixed label; nothing is typed into it
+    'login': 'sign-in-screen', 'approval prompt': 'account-question', 'unknown': 'unfamiliar-screen',
+    'timeout': 'no-composer-within-patience', 'exited': 'program-exited', 'limit': 'usage-limit',
+    'refusal': 'refusal',
+}
+# Each fixed case and what it reads beyond the seat: a case whose prerequisite is missing is not reached.
+NEEDS = {'launch': (), 'startup-record': (), 'screen': (), 'quiet': (), 'queued-input': ('state',),
+         'tool': ('turn',), 'turn': ('state', 'turn'), 'receipt': ('record',), 'limit': ('state',),
+         'refusal': ('state', 'turn'), 'record-read': ('record', 'state', 'turn'), 'allowance': ('record',),
+         'attribution': ('turn',)}
+
+
+def receipts(ship) -> dict[str, str]:
+    """Manifest digest to archive digest, from the signature receipts the ship saved; read only."""
+    from .codex_release import Held, authorized_candidates, saved_candidate
+    rows = []
+    for source in (lambda: authorized_candidates(ship.runtime),
+                   lambda: [found[0]] if (found := saved_candidate(ship.runtime)) else []):
+        try:
+            rows += source()
+        except (Held, OSError, TypeError, ValueError, KeyError):
+            continue
+    return {row['bundle_digest']: row['archive_sha256'] for row in rows
+            if isinstance(row, dict) and isinstance(row.get('bundle_digest'), str)
+            and isinstance(row.get('archive_sha256'), str)}
+
+
+# -- geometry: what the fleet's Codex seats really have --------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Sample:
+    width: int
+    path_cells: int
+    label: str
+    height: int = HEIGHT
+
+
+@dataclass(frozen=True)
+class Setting:
+    """A setting a person can switch on in the program's own pane that changes its screen, set here in the private
+    home's config at launch (nothing is typed): top-level keys, keys of its [tui] table, or a prerequisite that keeps
+    it from an account-free start, named instead of a reading."""
+    name: str
+    top: tuple = ()
+    tui: tuple = ()
+    prerequisite: str | None = None
+
+
+# From both pins' source (tui/src/slash_command.rs and config/src/types.rs at rust-v0.166.0 and rust-v0.177.1): the
+# same display controls and the same keys. Fast mode has no command of its own; it is the service_tier key.
+SETTINGS = (
+    Setting('default'),
+    Setting('fast', top=(('service_tier', '"fast"'),),
+            prerequisite=None),  # launched; its tier word draws only from a signed-in model catalog (see the report)
+    Setting('effort-low', top=(('model_reasoning_effort', '"low"'),)),
+    Setting('effort-max', top=(('model_reasoning_effort', '"max"'),)),
+    Setting('statusline-long', tui=(('status_line', '["model-with-reasoning", "current-dir", "context-remaining", '
+                                                    '"codex-version", "thread-name"]'),)),
+    Setting('pet', tui=(('pet', '"codex"'),)),
+    Setting('vim', tui=(('vim_mode_default', 'true'),)),
+    Setting('raw-output', tui=(('raw_output_mode', 'true'),)),
+    Setting('tooltips-off', tui=(('show_tooltips', 'false'),)),
+    Setting('theme', prerequisite='colours only: the structural capture is text'),
+    Setting('title', prerequisite='drawn outside the pane: the terminal title is no capture'),
+)
+SETTING_OBSERVATIONS = tuple(f'setting:{setting.name}' for setting in SETTINGS if setting.name != 'default')
+SETTING_NOTES = {'fast': "the tier word draws only from a signed-in model catalog; an account-free start may "
+                               "show none, and the one subscription observation is reported separately"}
+
+
+def shown_path(path: Path) -> str:
+    """A folder as the status line shows it: the home folder as ~."""
+    home, text = str(Path.home()), str(path)
+    return '~' + text[len(home):] if text == home or text.startswith(home + '/') else text
+
+
+def geometry(ship, *, widths=None) -> list[Sample]:
+    """The narrowest and the widest pane of the ship's Codex seats now up, and the fixed 80-column sample, each at
+    the longest workspace path a Codex seat has as its status line shows it: a seat's own folder, or the folder of
+    the fixed qualification's disposable."""
+    seats = [spec for spec in ship.seats.values() if spec.harness == PROGRAM]
+    paths = [shown_path(Path(spec.cwd or ship.workspace)) for spec in seats]
+    paths.append(shown_path(ship.runtime / 'release-qualifications' / ('qd-daily-live-' + '0' * 16) / 'workspace'))
+    longest = max(len(path) for path in paths)
+    panes = sorted(set(_panes(ship, seats) if widths is None else
+                       ((width, HEIGHT) if isinstance(width, int) else tuple(width) for width in widths)))
+    samples = []
+    if panes:
+        samples.append(Sample(panes[0][0], longest, 'narrowest', panes[0][1]))
+        if panes[-1][0] != panes[0][0]:
+            samples.append(Sample(panes[-1][0], longest, 'widest', panes[-1][1]))
+    if SAMPLE_WIDTH not in [sample.width for sample in samples]:
+        height = max((pane[1] for pane in panes), default=HEIGHT)
+        samples.append(Sample(SAMPLE_WIDTH, longest, 'fixed-80', height))
+    return samples
+
+
+def _panes(ship, seats) -> list[tuple[int, int]]:
+    from ..seat import Seat
+    from ..tmux import Tmux
+    try:
+        tmux = Tmux.for_ship(ship)
+    except Exception:
+        return []
+    widths = []
+    for spec in seats:
+        try:
+            pane = Seat(ship, spec, tmux).pane()
+        except Exception:
+            continue
+        if (pane is not None and isinstance(pane.width, int) and 20 <= pane.width <= 1000
+                and isinstance(pane.height, int) and 10 <= pane.height <= 500):
+            widths.append((pane.width, pane.height))
+    return widths
+
+
+# -- the account-free start ------------------------------------------------------------------------------------------
+
+def home_config(workspace: Path, endpoint: str, setting: Setting | None = None) -> str:
+    """A private Codex home's settings for a start with no account: its own model provider at ENDPOINT, a measured
+    effort (the status line is read only with one), the program's update check off, the synthetic workspace trusted,
+    and the seats' own safety settings."""
+    from ..ship import literal
+    top = dict((('model_reasoning_effort', '"high"'),) + (setting.top if setting else ()))
+    extra_top = ''.join(f'{key} = {value}\n' for key, value in top.items() if key != 'model_reasoning_effort')
+    extra_tui = ''.join(f'{key} = {value}\n' for key, value in (setting.tui if setting else ()))
+    return (f'model = "rehearsal-local"\nmodel_provider = "rehearsal-local"\n'
+            f'model_reasoning_effort = {top["model_reasoning_effort"]}\n{extra_top}'
+            f'approval_policy = "never"\nsandbox_mode = "danger-full-access"\nallow_login_shell = false\n'
+            f'check_for_update_on_startup = false\nproject_doc_max_bytes = 0\n\n'
+            f'[projects.{literal(str(workspace))}]\ntrust_level = "trusted"\n\n'
+            f'[model_providers.rehearsal-local]\nname = "rehearsal-local"\nbase_url = {literal(endpoint)}\n'
+            f'wire_api = "responses"\n\n[features]\nmemories = false\nshell_snapshot = false\n'
+            f'local_thread_store_compression = false\n\n[tui]\nnotifications = false\n{extra_tui}')
+
+
+def synthetic_workspace(place: Path, cells: int) -> Path:
+    """A folder whose path, as the status line shows it, has CELLS characters, or the shortest it can."""
+    folder = place / 'w'
+    pad = cells - len(shown_path(folder))
+    while pad > 1:  # each part costs its length and one separator; a remainder of one is never left
+        part = min(pad - 1, 200)
+        if pad - part - 1 == 1:
+            part -= 1
+        folder = folder / ('p' * part)
+        pad -= part + 1
+    folder.mkdir(mode=0o700, parents=True)
+    return folder
+
+
+def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list, endpoint: str = NO_ENDPOINT,
+            setting: Setting | None = None, tmux_factory=None, patience: float = STARTUP_PATIENCE,
+            clock=time.monotonic, sleep=time.sleep) -> dict:
+    """Start BUNDLE's program with no account, in a private home on a private tmux server of its own, at the
+    sample's width, height and path length, with SETTING in its config, and read its first composer as structure.
+    Nothing is typed into it."""
+    from ..tmux import Tmux
+    from .codex import CodexHarness
+    workspace = synthetic_workspace(place, sample.path_cells)
+    home = place / 'home'
+    home.mkdir(mode=0o700)
+    (home / 'config.toml').write_text(home_config(workspace, endpoint, setting))
+    (home / 'config.toml').chmod(0o600)
+    env = {'CODEX_HOME': str(home), 'HOME': str(home), 'TERM': 'xterm-256color', 'LANG': 'C.UTF-8',
+           'PATH': f'{bundle.pin.path.parent}:/usr/bin:/bin'}
+    socket_folder = place / 't'
+    socket_folder.mkdir(mode=0o700)
+    tmux = (tmux_factory or Tmux.private)(socket_folder, use_environment=False, environment={})
+    sockets.append(tmux.socket)
+    native = CodexHarness()
+    reading = dict(verdict='not-reached', path_cells=len(shown_path(workspace)),
+                   setting=setting.name if setting else 'default')
+
+    def follow():
+        if (server := tmux.server_pid()) is not None:
+            tracked.update(rehearsal.descendants(server))
+
+    try:
+        tmux.new_session('rehearsal', default_size=f'{sample.width}x{sample.height}')
+        pane = tmux.new_window('rehearsal', 'codex', workspace,
+                               [str(bundle.pin.path), '--no-daemon', '-c',
+                                'features.local_thread_store_compression=false'],
+                               env=env, retain_clean_exit=True)
+        follow()
+        deadline, screen = clock() + patience, None
+        while True:
+            read = tmux.read_pane(pane.id)
+            follow()
+            if read is None or read[0].dead:
+                reading['reason'] = STOP['exited']
+                break
+            screen = native.screen_at_width(read[1], sample.width)
+            if (label := stop_label(native, screen, read[1])) is not None:
+                reading['reason'] = label
+                break
+            if not screen.starting and screen.box == '' and screen.working is False:
+                reading['verdict'] = 'passed'
+                break
+            reading['ran'] = rehearsal.ran(tracked, RELEASE_DIRECTORY)
+            if clock() >= deadline:
+                reading['reason'] = STOP['timeout']
+                break
+            sleep(0.5)
+        reading['ran'] = rehearsal.ran(tracked, RELEASE_DIRECTORY) or reading.get('ran', [])
+        if screen is not None:
+            reading['screen'] = screen_structure(native, screen, sample.width)
+    finally:
+        follow()
+        reading['closed'] = tmux.close()
+        settle(tracked)
+    return reading
+
+
+def stop_label(native, screen, text: str) -> str | None:
+    """The fixed label of a screen that stops the run, or None: a sign-in, an account question, or a screen the
+    adapter does not know."""
+    for interruption in native.interruptions():
+        if interruption.seen_in(text) and interruption.name in STOP:
+            return STOP[interruption.name]
+    if screen is not None and screen.interruption is not None:
+        return STOP.get(screen.interruption.name, STOP['unknown'])
+    if screen is not None and screen.unknown:
+        return STOP['unknown']
+    return None
+
+
+def settle(tracked: dict, wait: float = 5.0) -> None:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline and any(rehearsal._start_time(pid) == started for pid, started in tracked.items()):
+        time.sleep(0.1)
+
+
+def screen_structure(native, screen, width: int) -> dict:
+    """A screen as classes and bounded counts: framed or not, the box's state, the footer's shape."""
+    from .codex import FramedScreen
+    framed = isinstance(screen, FramedScreen)
+    return dict(kind='framed' if framed else 'plain', frame_matches_width=(screen.frame_width == width) if framed else None,
+                box='none' if screen.box is None else 'empty' if screen.box == '' else 'text',
+                starting=bool(screen.starting), unknown=bool(screen.unknown), working=screen.working,
+                footer=native.footer_shape(screen))
+
+
+# -- the live part: one plain turn and the fixed tool turn, then every case on its own -------------------------------
+
+def exercise(origin, bundle, reading: dict, *, tracked: dict, sockets: list, guard, patience: float = LIVE_PATIENCE):
+    """The callable that daily_live.invoke runs in its disposable, on the ship's own leased subscription path."""
+    from .codex_cases import CASES
+
+    def run(copied, tmux, qd, env):
+        guard(copied)
+        sockets.append(tmux.socket)
+        reading['paid_turns'] = 0
+        cases = reading.setdefault('cases', {})
+        try:
+            _exercise(copied, tmux, env, bundle, reading, cases, tracked, patience)
+        except Exception as error:  # the leased path catches it too; the reason stays with the cases
+            reading.setdefault('held', 'refused-real-ship' if isinstance(error, rehearsal.Refused)
+                               else f'exercise raised {type(error).__name__}')
+            raise
+        finally:
+            if (server := tmux.server_pid()) is not None:
+                tracked.update(rehearsal.descendants(server))
+            for name in CASES:
+                cases.setdefault(name, dict(verdict='not-reached', reason=reading.get('held') or 'not run'))
+
+    return run
+
+
+def _exercise(copied, tmux, env, bundle, reading, cases, tracked, patience):
+    from .. import check, disposable_lease, first_install
+    from ..door import Door
+    from ..seat import temporary_seat
+    from ..ship import SeatSpec, program_adapter
+    from . import codex_cases
+    from .codex import CodexHarness
+
+    if env.get('QD_TMUX_SOCKET') != tmux.socket or disposable_lease.refusal(copied) is not None:
+        reading['held'] = 'disposable-lease'
+        return
+    selected = program_adapter(copied, CodexHarness())
+    pin = getattr(selected, 'program_pin', None)
+    if pin is None or pin.sha256 != bundle.digest:
+        reading['held'] = 'bundle-not-declared-in-disposable'
+        return
+    if selected.version() != bundle.version:
+        reading['held'] = 'exact-version'
+        return
+    pool, _ = check.check_pool(copied, selected)
+    like = None if pool is None else next(
+        (spec.for_pool(pool.name) for spec in copied.seats.values()
+         if pool.name in spec.pools and spec.for_pool(pool.name).harness == PROGRAM), None)
+    if like is None:
+        reading['held'] = 'subscription-pool' if pool is None else 'codex-seat-declared'
+        return
+    run = secrets.token_hex(first_install.CHECK_RUN_BYTES)
+    spec = SeatSpec(first_install.check_seat_names(PROGRAM, run)[0], f'qd-check-{PROGRAM}-{run}', 'worker', PROGRAM,
+                    (pool.name,), model=like.model, effort=like.effort, cwd=copied.workspace, sandbox=like.sandbox,
+                    model_mode=like.model_mode, effort_mode=like.effort_mode)
+    orders = []
+    with temporary_seat(copied, tmux, spec, orders, 'release rehearsal', installed_version=bundle.version,
+                        check_inbox=True) as seat:
+        seat._startup_input_bytes = codex_cases.LIMITS.opening_bytes
+        if (server := tmux.server_pid()) is not None:
+            tracked.update(rehearsal.descendants(server))
+        launched = seat.launched()
+        reading['answered_at_launch'] = len(getattr(launched, 'answered', None) or [])
+        reading['ran'] = rehearsal.ran(tracked, RELEASE_DIRECTORY)  # read from the running process
+        reading['plain'] = plain = plain_turn(seat, orders, reading, patience)
+        if plain.get('stopped'):
+            reading['held'] = plain['stopped']
+            return
+        tool = tool_turn(seat, orders, reading, patience)
+        reading['tool'] = {key: value for key, value in tool.items() if key != 'order'}
+        if tool.get('stopped'):
+            reading['held'] = tool['stopped']
+        native = seat.harness
+        screen = Door(seat).screen()
+        reading['screen'] = None if screen is None else screen_structure(native, screen, getattr(seat.pane(), 'width', 0))
+        record, launched = seat.record(), seat.launched()
+        state = turns = turn = None
+        if record is not None:
+            try:
+                state, turns = native.read(record)
+            except (OSError, ValueError):
+                state = turns = None
+        typed = {'plain': plain.get('order'), 'tool': tool.get('order')}
+        if record is not None and launched is not None and tool.get('order') is not None and turns is not None:
+            matches = codex_cases._task_turns(native, record, turns, tool['order'], launched.when)
+            turn = matches[0] if len(matches) == 1 else None
+            reading['tool_turns_matched'] = min(len(matches), 9)
+        if record is not None:
+            reading['record'] = record_structure(record)
+            reading['input_boundary'] = input_boundary(native, record, typed)
+        have = dict(record=record is not None and launched is not None, state=state is not None, turn=turn is not None,
+                    order=tool.get('order') is not None)
+        cases.update(run_cases(have, lambda name: codex_cases._case(name, seat, selected, record, state, turn,
+                                                                     tool['order'], SimpleNamespace(version=bundle.version))))
+
+
+def run_cases(have: dict, predicate) -> dict:
+    """Every fixed case on its own, in the fixed order: passed, failed with a fixed reason, or not reached with the
+    prerequisites it lacked. One case's failure never hides the next."""
+    from .codex_cases import CASES
+    found = {}
+    for name in CASES:
+        missing = ([] if have.get('order') else ['tool-turn']) + [need for need in NEEDS[name] if not have.get(need)]
+        if missing:
+            found[name] = dict(verdict='not-reached', reason='missing: ' + ', '.join(missing))
+            continue
+        try:
+            predicate(name)
+            found[name] = dict(verdict='passed')
+        except Exception as error:
+            found[name] = dict(verdict='failed', reason=(f'unproved ({name})' if type(error).__name__ == 'Held'
+                                                         else f'raised {type(error).__name__}'))
+    return found
+
+
+def _deliver(seat, orders, body: str, subject: str):
+    """One order through the door, as the fixed probe delivers its own: returns the order, whether the paste was
+    typed (a paid turn) and the delivery's result."""
+    from .. import pending, post
+    from ..door import Door
+    store, attempts = post.Store(seat.ship.runtime), post.Attempts(seat.ship.runtime)
+    order = store.new('order', 'ship', seat.name, body, subject=subject)
+    orders.append(order)
+    text = post.typed([order])
+    bound = pending.current_identity(seat)
+    if bound is None:
+        return order, False, 'launch-unproved'
+    attempt = attempts.open(order, seat.name, bound['pane'], bound['pid'], bound['launch'])
+    proof = pending.Proof.begin(seat, attempt, text)
+    delivery = Door(seat).deliver(text, proof=proof)
+    proof.finish(delivery.result)
+    attempts.close(attempt, delivery.result, delivery.detail)
+    typed = proof.data.get('phase') not in ('prepared', None)
+    return order, typed, delivery.result
+
+
+def plain_turn(seat, orders, reading, patience: float) -> dict:
+    """The plain turn: one fixed order that asks for a one-word reply and no tool, once, after a composer at rest."""
+    from ..check import ready_for_probe
+    from ..door import Door
+    from ..drill import wait_for
+    door = Door(seat)
+    if not wait_for(lambda: ready_for_probe(seat, door), patience / 3):
+        screen = door.screen()
+        return dict(stopped=stop_label(seat.harness, screen, screen.text if screen else '') or STOP['timeout'])
+    before = _turns(seat)
+    order, typed, result = _deliver(seat, orders, PLAIN, 'qd rehearsal plain')
+    reading['paid_turns'] += int(typed)
+    ended = bool(typed) and bool(wait_for(lambda: _ended(seat, before), patience))
+    outcome = dict(order=order, typed=typed, delivered=result == 'delivered', ended=ended)
+    if not ended:
+        screen = door.screen()
+        outcome['stopped'] = stop_label(seat.harness, screen, screen.text if screen else '') or (
+            None if typed else 'plain-turn-not-typed')
+    return outcome
+
+
+def tool_turn(seat, orders, reading, patience: float) -> dict:
+    """The fixed probe's own minimal order, as the counted qualification sends it: the tool turn."""
+    from .. import check
+    from . import codex_cases
+    count = len(orders)
+    checks = check.probe(seat.ship, seat, orders, minimal=True, input_bytes=codex_cases.LIMITS.order_bytes,
+                         patience=patience)
+    order = orders[count] if len(orders) > count else None
+    typed = any(item.reason == 'paste' for item in checks if hasattr(item, 'reason'))
+    reading['paid_turns'] += int(typed)
+    outcome = dict(order=order, typed=typed, checks=[dict(kind=getattr(item, 'reason', None), passed=item.passed)
+                                                     for item in checks][:32])
+    question = next((item.reason for item in checks if getattr(item, 'reason', None) in ('account-login', 'account-permission')), None)
+    if question is not None:
+        outcome['stopped'] = STOP['login'] if question == 'account-login' else STOP['approval prompt']
+    return outcome
+
+
+def _turns(seat) -> int:
+    record = seat.record()
+    try:
+        state = seat.harness.state(record) if record else None
+    except OSError:
+        return 0
+    return state.turns if state is not None and state.turns is not None else 0
+
+
+def _ended(seat, before: int) -> bool:
+    record = seat.record()
+    if record is None:
+        return False
+    try:
+        state = seat.harness.state(record)
+    except OSError:
+        return False
+    return state.turns is not None and state.turns >= before + 1 and state.turn_open is False
+
+
+# -- structure from the record ---------------------------------------------------------------------------------------
+
+def _name(value) -> str:
+    return value if isinstance(value, str) and NAME.fullmatch(value) else 'other'
+
+
+def _keys(value) -> list[str]:
+    return sorted(key if NAME.fullmatch(key) else 'other' for key in value)[:32] if isinstance(value, dict) else []
+
+
+def line_shape(row) -> dict:
+    """One record line as structure: its kind, its payload's type and key names, and for the forms the
+    observations read, fixed labels and bounded counts. No value of the program's text is kept."""
+    kind = row.get('type') if isinstance(row, dict) and row.get('type') in KINDS else 'other'
+    payload = row.get('payload') if isinstance(row, dict) else None
+    shape = dict(kind=kind, sub=_name(payload.get('type')) if isinstance(payload, dict) else None, keys=_keys(payload))
+    if not isinstance(payload, dict):
+        return shape
+    item = payload.get('item')
+    if isinstance(item, dict):
+        shape['item'] = _name(item.get('type'))
+        shape['item_keys'] = _keys(item)
+        if item.get('type') == 'AgentMessage':
+            shape['phase'] = item.get('phase') if item.get('phase') in ('commentary', 'final_answer') else 'other'
+            shape['counted'] = 'content_token_count' in payload
+        if item.get('type') == 'Reasoning':
+            summary = item.get('summary_text')
+            shape['summary'] = ('absent' if summary is None else 'empty' if summary == [] else
+                                'strings' if isinstance(summary, list) and all(isinstance(p, str) and p for p in summary)
+                                else 'other')
+            shape['summary_parts'] = min(len(summary), 99) if isinstance(summary, list) else None
+            shape['raw'] = bool(item.get('raw_content'))
+        if item.get('type') == 'CommandExecution':
+            shape['status'] = item.get('status') if item.get('status') in ('completed', 'failed', 'in_progress') else 'other'
+    if shape['sub'] in ('function_call', 'custom_tool_call'):
+        name = payload.get('name')
+        short = name.rsplit('.', 1)[-1] if isinstance(name, str) else None
+        shape['tool'] = short if short in TOOLS else 'other'
+    if shape['sub'] in ('function_call_output', 'custom_tool_call_output'):
+        output = payload.get('output')
+        shape['output'] = 'text' if isinstance(output, str) else f'list:{min(len(output), 9)}' if isinstance(output, list) else 'other'
+    if shape['sub'] == 'reasoning':
+        summary = payload.get('summary')
+        shape['summary_parts'] = min(len(summary), 99) if isinstance(summary, list) else None
+        shape['encrypted'] = bool(payload.get('encrypted_content'))
+    return shape
+
+
+def record_structure(path: Path, limit: int = RECORD_LINES) -> dict:
+    """The record read into structure: its lines' shapes, consecutive repeats counted, and the tool calls'
+    joins worked out here, from the values, and kept only as counts."""
+    shapes, calls, outputs, completions = [], set(), [], []
+    count, truncated = 0, False
+    with open(path, 'rb') as stream:
+        for raw in stream:
+            if count >= limit:
+                truncated = True
+                break
+            count += 1
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                shapes.append(dict(kind='unreadable'))
+                continue
+            shape = line_shape(row)
+            payload = row.get('payload') if isinstance(row, dict) else None
+            if isinstance(payload, dict):
+                if shape['sub'] in ('function_call', 'custom_tool_call') and isinstance(payload.get('call_id'), str):
+                    calls.add(payload['call_id'])
+                if shape['sub'] in ('function_call_output', 'custom_tool_call_output'):
+                    outputs.append(payload.get('call_id'))
+                item = payload.get('item')
+                if isinstance(item, dict) and item.get('type') == 'CommandExecution':
+                    completions.append((item.get('id'), item.get('process_id')))
+            if shapes and shapes[-1].get('shape') == shape:
+                shapes[-1]['repeat'] += 1
+            else:
+                shapes.append(dict(shape=shape, repeat=1))
+    linked = sum(1 for identity, _ in completions if identity in calls)
+    return dict(lines=min(count, limit), truncated=truncated, shapes=shapes[:600],
+                tools=dict(calls=min(len(calls), 99), outputs=min(len(outputs), 99),
+                           outputs_joined=all(call in calls for call in outputs) if outputs else None,
+                           completions=min(len(completions), 99), completions_linked=min(linked, 99)))
+
+
+def input_boundary(native, record: Path, typed: dict) -> dict:
+    """How the record holds each order's input against the text the door typed, as a fixed class: exact, the
+    final newline dropped, another boundary the receipt's rule still reads, or absent."""
+    from .. import input_receipt, post
+    try:
+        inputs = [item.text for item in native.inputs(record)]
+    except (OSError, ValueError):
+        return {name: 'unreadable' for name in typed}
+    found = {}
+    for name, order in typed.items():
+        if order is None:
+            found[name] = 'not-sent'
+            continue
+        text = post.typed([order])
+        if text in inputs:
+            found[name] = 'exact'
+        elif text.endswith('\n') and text[:-1] in inputs:
+            found[name] = 'final-newline-dropped'
+        elif any(input_receipt.same_text(item, text) for item in inputs):
+            found[name] = 'other-boundary'
+        else:
+            found[name] = 'absent'
+    return found
+
+
+# -- observations: read from each version's structure alone ----------------------------------------------------------
+
+def _completed(record: dict, item: str) -> list[dict]:
+    return [entry['shape'] for entry in record.get('shapes', []) if 'shape' in entry
+            and entry['shape'].get('sub') == 'item_completed' and entry['shape'].get('item') == item]
+
+
+def setting_value(readings: list) -> dict | None:
+    """One setting's screen on one version, per sample, as structure: its kind, its box, whether the status row was
+    read, and its footer's rows and classes; None where no sample was read."""
+    found = {}
+    for reading in readings:
+        if reading.get('verdict') != 'passed':
+            continue
+        screen = reading['screen']
+        footer = screen.get('footer') or {}
+        found[reading.get('sample', {}).get('label')] = dict(
+            kind=screen.get('kind'), box=screen.get('box'), status_read=footer.get('status') is not None,
+            rows=footer.get('count'), classes=[row.get('cls') for row in footer.get('rows', [])])
+    return found or None
+
+
+def observations(version: dict) -> dict:
+    """The six observations of one version and one per setting, each a structural value, or None where its evidence
+    was not read."""
+    every = version.get('startup', [])
+    default = setting_value([reading for reading in every if reading.get('setting', 'default') == 'default'])
+    for setting in SETTINGS[1:]:
+        value = setting_value([reading for reading in every if reading.get('setting') == setting.name])
+        if value is not None:
+            # Whether the setting took effect on this version's screen: its screen differs from the same version's
+            # default at some sample. A setting that changes nothing the capture sees says so, never 'shared' alone.
+            value = dict(value, effective=default is not None and any(
+                value.get(label) != default.get(label) for label in value))
+        version.setdefault('_settings', {})[setting.name] = value
+    starts = [reading for reading in every if reading.get('verdict') == 'passed'
+              and reading.get('setting', 'default') == 'default']
+    live = version.get('live') or {}
+    record = live.get('record')
+    found = dict.fromkeys(OBSERVATIONS)
+    if starts:
+        found['framing'] = sorted({reading['screen']['kind'] for reading in starts})
+    fixed = next((reading for reading in starts if reading.get('sample', {}).get('label') == 'fixed-80'), None)
+    if fixed is not None:
+        footer = fixed['screen'].get('footer') or {}
+        found['long-path-status-wrap'] = dict(rows=footer.get('count'),
+                                              classes=[row.get('cls') for row in footer.get('rows', [])])
+    if live.get('input_boundary'):
+        found['input-boundary'] = live['input_boundary']
+    if record is not None:
+        messages = _completed(record, 'AgentMessage')
+        found['counted-finished-messages'] = (
+            'none' if not messages else sorted({'counted' if shape.get('counted') else 'uncounted' for shape in messages}))
+        reasoning = _completed(record, 'Reasoning')
+        found['reasoning-summary-shape'] = (
+            'none' if not reasoning else sorted({f"{shape.get('summary')}{'+raw' if shape.get('raw') else ''}"
+                                                 for shape in reasoning}))
+        tools = record.get('tools', {})
+        kinds = sorted({f"{entry['shape']['sub']}:{entry['shape'].get('tool')}" for entry in record.get('shapes', [])
+                        if 'shape' in entry and entry['shape'].get('sub') in ('function_call', 'custom_tool_call')})
+        found['opaque-tool-finish'] = dict(calls=kinds, outputs_joined=tools.get('outputs_joined'),
+                                           completions=bool(tools.get('completions')),
+                                           completions_linked=bool(tools.get('completions_linked')))
+    for name, value in version.pop('_settings', {}).items():
+        found[f'setting:{name}'] = value
+    return found
+
+
+# -- the pool, before and after --------------------------------------------------------------------------------------
+
+def pool_sign_in(ship) -> str:
+    """The Codex pool's sign-in as the ship reads it for recovery: valid, renewable, expired or unknown."""
+    from .. import credential
+    from ..check import check_pool
+    from ..ship import program_adapter
+    from .codex import CodexHarness
+    pool, _ = check_pool(ship, program_adapter(ship, CodexHarness()))
+    if pool is None:
+        return 'no-pool'
+    source = credential.pool_file(pool)
+    if source is None:
+        return 'no-credential'
+    return credential.sign_in_status(pool, source, datetime.now(UTC))
+
+
+def alarm_signed_out(ship, reading: str) -> None:
+    """The pool reads signed out after a rehearsal: the ship's systems seats are told at once. Nothing signs in."""
+    from .. import post
+    store = post.Store(ship.runtime)
+    for name in [spec.name for spec in ship.seats.values() if spec.role in ('systems', 'desk')]:
+        store.new('order', post.SHIP, name,
+                  f'The Codex pool reads {reading} after a release rehearsal. Nothing signed in again; '
+                  'it needs a human sign-in.', subject='Codex pool signed out after a release rehearsal')

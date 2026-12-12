@@ -1,6 +1,7 @@
 """Adapter registry for opt-in release discovery."""
 
 NAMES = ('claude', 'opencode', 'codex')
+REHEARSALS = ('codex',)  # programs with an adapter for the uncounted release rehearsal (release_rehearsal)
 
 
 def adapters():
@@ -43,3 +44,10 @@ def register_reviewed_retry(verb, run):
     p.add_argument('digest', help="the staged executable's SHA-256, as its first attempt names it")
     p.add_argument('--review', required=True, metavar='MESSAGE', help="the captain's review message id")
     p.set_defaults(retry_source=source)
+
+def rehearsal(program):
+    """The uncounted release rehearsal's adapter for PROGRAM, or None."""
+    if program == 'codex':
+        from . import codex_rehearsal
+        return codex_rehearsal
+    return None
