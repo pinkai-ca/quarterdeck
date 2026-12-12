@@ -474,6 +474,8 @@ budget = "200 USD/month"             # optional: a wall when spent
 provider = "local"
 endpoint = "http://127.0.0.1:8000/v1"  # a model served on this machine: no credential, no quota; a seat on it is jailed
 # output = 8192                     # optional response-token allowance, separate from the context window
+# start_gate = "runtime/model-wait.json"
+# start_gate_card = 0
 
 [sessions.bridge]
 title = "Ship's Bridge"

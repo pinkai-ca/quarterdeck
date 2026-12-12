@@ -239,6 +239,8 @@ class Pool:
     price: dict | None = None  # explicit USD rates per million tokens; validated on load
     output: int | None = None  # endpoint response allowance; omission preserves the native adapter default
     ship_folder: Path | None = field(default=None, compare=False)  # where its key file is decided (keyfile.path)
+    start_gate: Path | None = None
+    start_gate_card: int | None = None
 
     def __post_init__(self):
         if not isinstance(self.provider, str) or not self.provider.strip():
@@ -868,6 +870,19 @@ def pool_config_dir(table: dict, folder: Path | None) -> Path | None:
 
 def _pool(name: str, table: dict, folder: Path | None = None) -> Pool:
     endpoint = table.get("endpoint")
+    gate = table.get("start_gate")
+    card = table.get("start_gate_card")
+    if "start_gate" in table or "start_gate_card" in table:
+        if not endpoint_fits(endpoint) or not loopback_endpoint(endpoint):
+            raise ShipError(f"pool {name}: start_gate and start_gate_card require a local loopback endpoint")
+        if not isinstance(gate, str) or not gate.strip() or "\0" in gate:
+            raise ShipError(f"pool {name}: start_gate must be a nonempty file path")
+        if type(card) is not int or card < 0:
+            raise ShipError(f"pool {name}: start_gate_card must be a nonnegative integer")
+        try:
+            gate = _declared_path(gate, folder or Path('.'))  # the file need not exist yet
+        except RuntimeError:
+            raise ShipError(f"pool {name}: start_gate home directory unavailable") from None
     price = table.get("price")
     if price is not None:
         from dataclasses import asdict
@@ -890,6 +905,7 @@ def _pool(name: str, table: dict, folder: Path | None = None) -> Pool:
         budget=table.get("budget"),
         endpoint=str(endpoint).rstrip("/") if endpoint else None,
         context=table.get("context"), price=price, output=table.get("output"), ship_folder=folder,
+        start_gate=gate, start_gate_card=card,
     )
 
 

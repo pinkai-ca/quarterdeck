@@ -214,7 +214,7 @@ The modules that the framework table does not list, the module of each part amon
 | `retirement_proof.py` | read-only launch, trusted thread and native input evidence for individual retirement attempts |
 | `post_threads.py` | thread indexes, complete thread text, and bounded numbered output for `qd thread` |
 | `operational_notices.py` | status notices from ship-local tools, with bounded data, expiry and writer identity checks |
-| `presentation.py` | published operational text and whole status, independent service liveness, stale age and bounded fallback to current facts; never lifecycle, receipt or usage evidence |
+| `presentation.py` | published operational text and whole status, independent service liveness, local model start delays at display time, stale age and bounded fallback to current facts. Supplies no lifecycle, receipt or usage evidence |
 | `procstat.py` | the states `/proc` gives a process that has exited, each read as ended |
 | `program_holds.py` | timed program holds, which keep a seat's automatic moves on its current program until a set time: their runtime records and their lines |
 | `program_rollout.py` | verified release selection, same-conversation moves and returns, canary continuation and review, participant and fresh-only readiness, promoted route approvals, closed-wave catch-up and reviewed recovery |

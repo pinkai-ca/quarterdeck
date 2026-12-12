@@ -32,6 +32,28 @@ Text the door did not type is left untouched. It waits in the inbox and raises t
 
 **A person's stalled turn.** The status line names a seat in a human session whose turn is open, with no new step for `[ship] stalled_turn` seconds (default 900, from 300 to 86400), and whose inbox watch is off: `desk: turn open, no new step for 8h46m; inbox watch off`. A step is a change in the reader's own turn progress: a turn opened or ended, a tool called, a result returned, the tools it shows active, the count of ended turns. A queued input or notice, a tool state the reader cannot settle, bookkeeping rows and any other write are not steps and never restart the clock. The service reads the record in its person's-session pass, apart from the wake and the alarms, and keeps the fact in `runtime/trusted/<seat>/stalled-turn.json`: the launch, whether a turn is open, a digest of that progress and since when it has stood unchanged; status and the alarm read only the fact, the launch, the pane and the watch. A changed digest, and the first reading of a launch, are dated at the record's last write and never later than the pass, so the line can be late, never early. A new step, the turn's end, a running watch, a new launch, a dead or replaced pane or the seat down clears it; a turn the record cannot read names nothing here. The bound was measured on twelve days of the crew's records of one program, timings and row kinds only: with no tool open, the longest span between two changes of that progress was 162 s (p99.9 66 s over 35,199); with a tool open, 600 s, the shell's own bound. The same fact goes once, worded to stay the same while it stands, by the person's-seat alarm road to the systems seats and the desk; beside a reason already standing there it is added to the alarm's words, so a new report names both. It is a report for the systems seat's judgment, never a restart, a wake or any other act. The ordinary crew activity `stalled` keeps its own ten minutes.
 
+### Local model starts delayed by media
+
+When rendering `qd status --line`, the reader checks only the local endpoint
+pools that declare both `start_gate` and `start_gate_card` in this ship's
+[ship file](ship-file.md). Declare both keys together on a loopback endpoint.
+`start_gate` takes a nonempty file path, absolute or relative to the ship
+folder. The file need not exist at load time. `start_gate_card` takes a
+nonnegative integer, including zero. Omitting both keys disables this read.
+Each read is bounded to 4 KiB per regular file. Both fresh and cached lines
+reflect changes without a new publication.
+
+`holding` means the start is waiting. `held-bound` means it reached the
+wait limit. The line shows the local hour and minute from the
+offset timestamp and distinguishes playing media from unknown media state.
+Only the class before the first colon in `why` is used. The pool name and card
+come from the declaration. Private detail stays out of the line and the
+service publication. The usual width budget can shorten or count the alerts.
+For example, `GPU0 waits (playing)` and `GPU1 limit (unknown)` distinguish
+a waiting start from one that reached the limit even on a crowded line.
+A `free` reading clears the alert. Absent, unreadable, oversized or malformed
+entries supply no alert. This reader neither checks services nor starts them.
+
 ### Operational notices from ship-local tools
 
 A tool may publish one short status line in `runtime/notices/<tool>.json`. The tool chooses a stable name of up to 48 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter. It atomically replaces its file and unlinks it promptly when the condition clears. The directory and files belong to the ship's effective user and must prevent group and other writes. The reader accepts a real directory and regular files opened without following symbolic links.

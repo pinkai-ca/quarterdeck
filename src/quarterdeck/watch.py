@@ -1671,5 +1671,5 @@ def service_holds(runtime) -> list[str]:
 
 
 def line(ship: Ship, tmux: Tmux) -> str:
-    from .presentation import collected_line, fleet_reading
-    return collected_line(facts(ship, tmux), None, fleet=fleet_reading(ship))
+    from .presentation import collected_line, fleet_reading, media_gates
+    return collected_line(facts(ship, tmux), None, fleet=fleet_reading(ship), gates=media_gates(ship))

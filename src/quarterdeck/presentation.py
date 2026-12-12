@@ -1,5 +1,6 @@
 """Published status text, never evidence for a lifecycle or receipt decision."""
 
+from datetime import datetime
 import json
 import hashlib
 import os
@@ -15,6 +16,7 @@ NAME = 'status-line.json'
 MAX_BYTES = 65536
 MAX_AGE_NS = 3_000_000_000  # covers long actor duties; independent owner checks still run on every job
 CLOCK_SKEW_NS = 50_000_000
+MEDIA_GATE_BYTES = 4096
 
 
 def fingerprint(path):
@@ -47,22 +49,61 @@ def fresh(wall, monotonic):
     return 0 <= wall_age <= MAX_AGE_NS and 0 <= age <= MAX_AGE_NS and abs(wall_age - age) <= CLOCK_SKEW_NS
 
 
-def _render(data, *, lead=None, notes=(), fleet=None):
+def media_gates(ship):  # law: nothing-waits-silently
+    """Local start delays at display time. Never publish the gate's private explanation."""
+    from .status_snapshot import _bounded_bytes, _unique_object
+
+    groups = []
+    for pool in ship.pools.values():
+        if pool.start_gate is None:
+            continue
+        try:
+            raw = _bounded_bytes(pool.start_gate, MEDIA_GATE_BYTES, flags=os.O_NOFOLLOW)
+            data = json.loads(raw, object_pairs_hook=_unique_object)
+            state = data['state']
+            if state not in ('holding', 'held-bound'):
+                continue
+            why = data['why']
+            if not isinstance(why, str) or not why.startswith(('playing:', 'unknown:')):
+                continue
+            reason = 'playing' if why.startswith('playing:') else 'unknown'
+            since = datetime.fromisoformat(data['since'])
+            if since.utcoffset() is None:
+                continue
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+            continue
+        card = pool.start_gate_card
+        detail = f'{pool.name} {state} since {since:%H:%M}, card {card} media {reason}'
+        short = 'waits' if state == 'holding' else 'limit'
+        group = headlines.note(detail, f'GPU{card} {short} ({reason})')
+        groups.append(group._replace(fallback=f'card {card} {state}, media {reason}'))
+    return tuple(groups)
+
+
+def _render(data, *, lead=None, notes=(), fleet=None, gates=()):
     line = data['line']
-    if (lead is None and not notes and not fleet and line.endswith(headlines.SEPARATOR + headlines.POINTER)
+    if (lead is None and not notes and not fleet and not gates and line.endswith(headlines.SEPARATOR + headlines.POINTER)
             and headlines.columns(line) <= headlines.WIDTH):
         return line
     if data.get('headline') is not None:
         try:
             document = headlines.recover_document(data['headline'])
             if headlines.render(document) == line:
-                return _render_fleet(document, fleet, lead=lead, notes=notes)
+                return _render_fleet(document, fleet, lead=lead, notes=notes, gates=gates)
         except (ValueError, TypeError):
             pass  # an older or malformed layout still has its plain publication
-    return _render_fleet(headlines.text_document(line), fleet, lead=lead, notes=notes)
+    return _render_fleet(headlines.text_document(line), fleet, lead=lead, notes=notes, gates=gates)
 
 
-def cached_line(folder, *, fleet=None, notes=()):
+def _declared_gates(folder):
+    """Direct publication readers have only the ship folder."""
+    try:
+        return media_gates(shipmod.load(folder))
+    except (shipmod.ShipError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ()
+
+
+def cached_line(folder, *, fleet=None, notes=(), gates=None):
     """A fast presentation may never hide death, a busy owner or unverified freshness."""
     folder = Path(folder).expanduser().resolve()
     runtime = folder / 'runtime'
@@ -102,7 +143,9 @@ def cached_line(folder, *, fleet=None, notes=()):
         if ('accounting' not in data or current == accounting_health.UNKNOWN
                 or data['accounting'] != current):
             return None  # derived text cannot outrank changed or unavailable accounting evidence
-        return _render(data, fleet=fleet, notes=notes) if fresh(data['wall'], data['monotonic']) else None
+        if gates is None:
+            gates = _declared_gates(folder)
+        return _render(data, fleet=fleet, notes=notes, gates=gates) if fresh(data['wall'], data['monotonic']) else None
     except (OSError, ValueError, TypeError, KeyError, UnicodeError):
         return None
 
@@ -112,7 +155,7 @@ def published_line(folder):
     return published_reading(folder)[0]
 
 
-def published_reading(folder, *, status_refresh=None, notes=(), fleet=None):
+def published_reading(folder, *, status_refresh=None, notes=(), fleet=None, gates=None):
     """Return text and, when a publication expired, its age for the collector's lead.
 
     The lock/heartbeat are read independently even when the publication is old.
@@ -121,14 +164,16 @@ def published_reading(folder, *, status_refresh=None, notes=(), fleet=None):
     folder = Path(folder).expanduser().resolve()
     from . import accounting_health, stop_barrier
     runtime = folder / 'runtime'
+    if gates is None:
+        gates = _declared_gates(folder)
     if operational_notices.service_notice(runtime, accounting_health.WRITE_NOTICE) == accounting_health.WRITE_ALARM:
         # Both a fresh collection and an old publication can fail during a blocked commit.
         alarm = headlines.note(accounting_health.WRITE_ALARM, 'ledger write overdue')
         line = service_lead(runtime) + ' · other status unverified'
-        return collected_line(line, None, notes=(alarm, *notes), fleet=fleet), None
+        return collected_line(line, None, notes=(alarm, *notes), fleet=fleet, gates=gates), None
     if stop_barrier.status(runtime):
         return None, None
-    line = cached_line(folder, fleet=fleet, notes=notes)
+    line = cached_line(folder, fleet=fleet, notes=notes, gates=gates)
     if line is not None:
         return line, None
     lead = service_lead(runtime)
@@ -173,25 +218,25 @@ def published_reading(folder, *, status_refresh=None, notes=(), fleet=None):
                     and process_start(beat[0]) == data['process_start']
                     and data['ship'] == fingerprint(folder / 'ship.toml')
                     and data['framework'] == framework_stamp()):
-                return _render(data, notes=notes, fleet=fleet), None
+                return _render(data, notes=notes, fleet=fleet, gates=gates), None
         dated = f'published {age // 1_000_000_000}s ago'
         freshness = headlines.note(f'status stale: {dated}', 'status stale')
-        return _render(data, lead=lead, notes=(freshness, *notes), fleet=fleet), None
+        return _render(data, lead=lead, notes=(freshness, *notes), fleet=fleet, gates=gates), None
     except (OSError, ValueError, TypeError, KeyError, UnicodeError):
         return None, None
 
 
-def collected_line(value, publication_age, *, notes=(), fleet=None):
+def collected_line(value, publication_age, *, notes=(), fleet=None, gates=()):
     """Keep fresh alerts, explicitly saying why the independent collector ran."""
     if publication_age is not None:
         age = f'publication {publication_age}s old'
         freshness = headlines.note(f'{age}, collected here', 'collected here')
         notes = (freshness, *notes)
     if isinstance(value, str):
-        return _render_fleet(headlines.text_document(value), fleet, notes=notes)
+        return _render_fleet(headlines.text_document(value), fleet, notes=notes, gates=gates)
     from .watch import Facts
     document = headlines.cache_document(value) if isinstance(value, Facts) else headlines.text_document(value.line())
-    return _render_fleet(document, fleet, notes=notes)
+    return _render_fleet(document, fleet, notes=notes, gates=gates)
 
 
 def _peer_publication(ship, beat):
@@ -308,21 +353,21 @@ def fleet_groups(reading, *, shared=frozenset()):
     return groups
 
 
-def _render_fleet(document, fleet, *, lead=None, notes=()):
+def _render_fleet(document, fleet, *, lead=None, notes=(), gates=()):
     if not fleet:
-        return headlines.render(document, lead=lead, notes=notes)
+        return headlines.render(document, lead=lead, notes=notes, extra=gates)
     local = {item for group in (*document.immediate, *document.lower) if group.count
              for item in (*group.details, *group.short_details, group.fallback) if item}
     shared = local.intersection(alert for peer in fleet.get('tended_ships', {}).values() for alert in peer['alerts'])
     while shared:
         shown = set()
-        line = headlines.render(document, lead=lead, notes=notes, extra=fleet_groups(fleet, shared=shared),
+        line = headlines.render(document, lead=lead, notes=notes, extra=(*fleet_groups(fleet, shared=shared), *gates),
                                 shown_alerts=shown)
         if shared <= shown:
             return line
         # Restore peer alerts whose local wording was shortened or hidden to fit.
         shared.intersection_update(shown)
-    return headlines.render(document, lead=lead, notes=notes, extra=fleet_groups(fleet))
+    return headlines.render(document, lead=lead, notes=notes, extra=(*fleet_groups(fleet), *gates))
 
 
 def publish(ship, tmux, framework, store, attempts, keep: list | None = None, *, line_only=False, observed=None) -> bool:
@@ -501,14 +546,17 @@ def command_line(argv):
         return None
     fleet = fleet_reading(ship)
     notes = file_watch_notes(file_watch.readings(ship))
-    line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh, fleet=fleet, notes=notes)
+    gates = media_gates(ship)
+    line, publication_age = published_reading(ship.folder, status_refresh=ship.status_refresh, fleet=fleet,
+                                             notes=notes, gates=gates)
     if line is not None:
         return line
     from . import watch
     from .tmux import Tmux, TmuxError
 
     try:
-        return collected_line(watch.facts(ship, Tmux.for_ship(ship)), publication_age, fleet=fleet, notes=notes)
+        return collected_line(watch.facts(ship, Tmux.for_ship(ship)), publication_age,
+                              fleet=fleet, notes=notes, gates=gates)
     except (TmuxError, shipmod.ShipError):
         return None  # preserve the CLI's native failure exit and independent alarm
     except (OSError, ValueError, KeyError, TypeError):
@@ -535,13 +583,15 @@ def unavailable_line(argv, *, notes=()):
     folder = command_folder(argv)
     if folder is None or seat_elsewhere(folder):
         return None  # the CLI's refusal stands alone: no other ship's health is guessed for a seat
+    gates = ()
     try:
         folder = Path(folder).expanduser().resolve()
         if folder.is_file():
             folder = folder.parent
         lead = service_lead(folder / 'runtime')
-        publication_age = published_reading(folder)[1]
+        gates = _declared_gates(folder)
+        publication_age = published_reading(folder, gates=gates)[1]
     except OSError:
         lead = 'service unknown'
         publication_age = None
-    return collected_line(lead + ' · status unknown: reading unavailable', publication_age, notes=notes)
+    return collected_line(lead + ' · status unknown: reading unavailable', publication_age, notes=notes, gates=gates)
