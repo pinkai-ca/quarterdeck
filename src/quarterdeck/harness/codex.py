@@ -9,11 +9,22 @@ follows each model response with the usage of that response and the running tota
 
 from __future__ import annotations
 
-from .. import seat_files
+from .. import seat_files, trusted_files
+from ..record_location import resolve
+from . import json_record, record_file, reader_stamp
 from .base import SetupMetadata
 from .capabilities import DefaultMetadata, EffortCapability, SuggestedValue
 
+from collections import OrderedDict
+from contextlib import contextmanager, nullcontext
 import copy
+import ctypes
+import hashlib
+from functools import lru_cache
+import os
+import sys
+import threading
+from time import time_ns
 from dataclasses import dataclass
 import json
 import re
@@ -77,7 +88,18 @@ class EditorBox(Box):
 
 
 def compactions(record: Path):
-    from .compactions import History, identity, read
+    from .compactions import Compactions, read
+    try:
+        large = _stream(record)
+    except OSError:
+        return Compactions(reason='native compaction history unreadable or incomplete')
+    if large is not None:
+        return large.compactions
+    return read(record, _interpreter, _Reader)
+
+
+def _interpreter():
+    from .compactions import History, identity
 
     class Interpret:
         """The compaction history, fed rows in turn and kept with the record, so an append feeds only its new
@@ -124,7 +146,7 @@ def compactions(record: Path):
                 elif kind not in ('response_item', 'event_msg', 'turn_context', *INPUT_IGNORED):
                     raise ValueError('unknown native history')
 
-    return read(record, Interpret, _Reader)
+    return Interpret()
 
 
 def records(home: Path) -> list[Path]:
@@ -139,10 +161,14 @@ def compressed_record_path(record: Path) -> Path | None:
 
 
 def first_timestamp(record: Path) -> datetime | None:
+    if large := _stream(record):
+        return large.first
     return next((when(e["timestamp"]) for e in entries(record) if e.get("timestamp")), None)
 
 
 def session_id(record: Path) -> str | None:
+    if large := _stream(record):
+        return large.session
     for entry in entries(record):
         if entry.get("type") == "session_meta":
             return entry.get("payload", {}).get("id")
@@ -242,11 +268,23 @@ def _input_relevant(row):
             or kind == 'response_item' and payload.get('role') == 'user')
 
 
-@input_reader(_input_relevant)
 def inputs(record: Path) -> list[Input]:
+    if large := _stream(record):
+        found = Inputs()
+        found.extend(large.inputs)
+        return found
+    return _ordinary_inputs(record)
+
+
+@input_reader(_input_relevant)
+def _ordinary_inputs(record: Path) -> list[Input]:
     found = Inputs()
-    seen = False
-    for line, row in input_rows(record, _Reader.kinds, _Reader.label, found):
+    _take_inputs(found, False, input_rows(record, _Reader.kinds, _Reader.label, found))
+    return found
+
+
+def _take_inputs(found, seen, rows):
+    for line, row in rows:
         kind = row.get('type')
         if kind in INPUT_IGNORED or kind == 'compacted' and _compacted_row(row):
             continue  # normal metadata, not a program-format marker or receipt candidate
@@ -274,7 +312,7 @@ def inputs(record: Path) -> list[Input]:
             seen = True
         except (TypeError, ValueError, AttributeError, KeyError):
             found.skip(line, kind, 'malformed input row')
-    return found
+    return seen
 
 
 REFUSAL_CODES = {'cyber_policy'}  # law: record-first -- the one native refusal form these records are known to carry
@@ -419,6 +457,12 @@ def _root_turn_id(payload: dict) -> str | None:
 class _Reader(JsonLinesReader):
     kinds = ('event_msg', 'response_item', 'session_meta', 'turn_context')
     label = "Codex"
+
+    @classmethod
+    def read(cls, record):
+        if large := _stream(record):
+            return large.state, list(large.turns)
+        return super().read(record)
 
     @staticmethod
     def _unfinished_row(snapshot, *, materialize=False):
@@ -669,6 +713,452 @@ class _Reader(JsonLinesReader):
                 successful=successful,
             ), at if completed else None
         )
+
+
+# Above the ordinary JSONL limit keep interpreter state, never the output rows.
+# The checkpoint belongs to this process. An append must prove every earlier byte.
+ROW_BYTES = 16 * record_file.MiB
+STATE_BYTES = 96 * record_file.MiB
+CACHE_BYTES = 256 * record_file.MiB
+CACHE_RECORDS = 16
+
+
+class _Invalid(RecordError):
+    """A refusal specific to this generation, safe to repeat while its evidence stands."""
+
+
+def _unique(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return row
+
+
+def _structure(text):
+    """Limit decoder expansion from numerous tiny containers. Ignore punctuation in strings."""
+    if len(text) < 131072 or text.count(',') + text.count('[') + text.count('{') < 131072:
+        return
+    for count, _ in enumerate(re.finditer(r'"(?:[^"\\]++|\\.)*+"|[,\[{]', text)):
+        if count >= 262144:
+            raise _Invalid('Codex row structure exceeds its budget')
+
+
+def _retained(*roots):
+    """Measure the interpreter graph, counting an object shared by several views once."""
+    seen = set()
+
+    def measure(value):
+        if id(value) in seen:
+            return 0
+        seen.add(id(value))
+        size = sys.getsizeof(value)
+        if isinstance(value, dict):
+            return size + sum(measure(k) + measure(v) for k, v in value.items())
+        if isinstance(value, (list, tuple, set)):
+            return size + sum(map(measure, value))
+        if hasattr(value, '__dict__'):
+            size += measure(vars(value))
+        return size
+
+    return sum(map(measure, roots))
+
+
+class _Projection:
+    def __init__(self, record):
+        self.reader = _Reader(record, json_record._Snapshot('', (), [], [], None, 0, 0))
+        self.interpreter = _interpreter()
+        self.inputs = Inputs()
+        self.positions = []
+        self.seen = False
+        self.rates = []
+        self.first = self.session = None
+        self.lines = self.offset = self.charge = self.pending = 0
+        self.digest = hashlib.sha256()
+
+    def measure(self, reading=None):
+        try:
+            self.charge = _retained(self, reading)
+        except RecursionError:
+            raise _Invalid('Codex retained state is too deeply nested') from None
+        self.pending = 0
+        if self.charge > STATE_BYTES:
+            raise _Invalid('Codex retained state exceeds its budget')
+
+    def feed(self, raw):
+        self.lines += 1
+        if not raw.strip():
+            return
+        try:
+            text = raw.decode('utf-8')
+            _structure(text)
+            row = json.loads(text, object_pairs_hook=_unique)
+            del text
+            if not isinstance(row, dict) or not isinstance(row.get('payload'), dict):
+                raise ValueError
+            kind, payload = row.get('type'), row['payload']
+            sub = payload.get('type')
+            if self.session is None:
+                self.session = payload.get('id')
+                if kind != 'session_meta' or not isinstance(self.session, str) or not self.session:
+                    raise ValueError
+            elif kind == 'session_meta':
+                raise ValueError
+            if self.first is None and row.get('timestamp'):
+                self.first = when(row['timestamp'])
+            # The estimate schedules a recount only. Nothing discarded consumes the state budget.
+            if kind == 'response_item' and sub in OUTPUTS:
+                output = payload.get('output')
+                if not isinstance(output, (str, list)) or not isinstance(payload.get('call_id'), str):
+                    raise ValueError
+                body = _text(output)
+                if body.lstrip().startswith(('[', '{')):
+                    _structure(body)
+                self.pending += 512 + (len(raw) if payload['call_id'] in self.reader.process_inputs else 0)
+            elif kind == 'response_item' and sub == 'function_call':
+                if isinstance(arguments := payload.get('arguments'), str):
+                    _structure(arguments)
+                self.pending += 2048 + len(raw)
+            elif kind != 'response_item' or sub != 'reasoning':
+                self.pending += 1024 + len(raw)
+            if kind == 'event_msg' and sub == 'token_count' and 'rate_limits' in payload:
+                self.rates.append(dict(type=kind, timestamp=row.get('timestamp'),
+                                       payload=dict(type=sub, rate_limits=payload['rate_limits'])))
+            previous = len(self.inputs)
+            self.seen = _take_inputs(self.inputs, self.seen, ((self.lines, row),))
+            if self.inputs.skip_counts:
+                raise ValueError
+            if len(self.inputs) != previous:
+                self.positions.append((self.lines, self.offset))
+            self.interpreter.feed((row,))
+            self.reader.take(row)
+            if self.pending >= 4 * record_file.MiB:
+                self.measure()
+        except (ValueError, TypeError, AttributeError, LookupError, RecursionError, OverflowError):
+            raise _Invalid(f'Codex record ambiguous or malformed at line {self.lines}') from None
+
+    def result(self, record, source, stamp, previous):
+        from .compactions import Compactions, PrefixProof, digest
+
+        state = self.reader.state()
+        history = self.interpreter.history
+        if not history.turn or not history.origin:
+            compacted = Compactions(reason='native compaction history unreadable or incomplete')
+        else:
+            prefix = PrefixProof(record, source, stamp, previous, bound=self.offset)
+            compacted = Compactions(history.conversation, history.count, None, self.offset, self.digest.hexdigest(),
+                                    digest(''.join(history.frontier).encode()), history.turn, history.complete,
+                                    history.last_call, history.origin, prefix, state)
+        return _Reading(stamp, self.digest.hexdigest(), self.first, self.session, state,
+                        tuple(self.reader.turns), tuple(self.inputs),
+                        tuple(self.rates), compacted)
+
+
+@dataclass(frozen=True)
+class _Reading:
+    stamp: tuple
+    digest: str
+    first: datetime | None
+    session: str
+    state: State
+    turns: tuple
+    inputs: tuple
+    rates: tuple
+    compactions: object
+
+
+@dataclass(frozen=True)
+class _Checkpoint:
+    binding: tuple
+    stamp: tuple
+    projection: _Projection | None
+    reading: _Reading | None
+    certified_at: int | None
+    watch: object = None
+    reason: str | None = None
+
+    def current(self, started, checked, scans):
+        if self.certified_at is not None and self.certified_at <= started <= checked:
+            return True
+        return self.watch is not None and scans is not None and scans.unchanged(self.watch)
+
+
+_checkpoints = OrderedDict()
+_cache_lock = threading.Lock()
+_scan_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _reader_identity():
+    # Code in a running copy is fixed. Another interpreter or reader starts cold.
+    stamp = reader_stamp.files_stamp(reader_stamp.MODULES['codex'])
+    if stamp is None:
+        raise RecordError('Codex reader identity unavailable')
+    return tuple(stamp[0]), stamp[1]
+
+
+def _binding(record, source):
+    """A lifecycle or reader change starts a new walk even when the file did not move."""
+    marks = []
+    root = seat_files.seat_root(record)
+    if root:
+        trusted = trusted_files.of_seat_folder(root[0])
+        for name in (trusted_files.LAUNCH, trusted_files.LAUNCHES, trusted_files.RECORD, trusted_files.READERS):
+            try:
+                marks.append(json_record._stamp((trusted / name).lstat()))
+            except FileNotFoundError:
+                marks.append(None)
+    return record, source, _Reader, _reader_identity(), tuple(marks)
+
+
+def _blocks(fd, start, end, stop):
+    while start < end:
+        if stop is not None and stop.is_set():
+            raise RecordError("Codex record scan stopped")
+        block = os.pread(fd, min(record_file.MiB, end - start), start)
+        if not block:
+            raise _Invalid('Codex record ended during its reading')
+        start += len(block)
+        yield block
+
+
+def _extend(fd, end, projection, stop):
+    raw = bytearray()
+    for block in _blocks(fd, projection.offset, end, stop):
+        start = 0
+        while start < len(block):
+            newline = block.find(b'\n', start)
+            until = len(block) if newline < 0 else newline
+            if len(raw) + until - start > ROW_BYTES:
+                raise _Invalid(f'Codex row {projection.lines + 1} exceeds {ROW_BYTES} bytes')
+            raw.extend(block[start:until])
+            if newline < 0:
+                break
+            projection.feed(raw)
+            projection.digest.update(raw)
+            projection.digest.update(b'\n')
+            projection.offset += len(raw) + 1
+            raw.clear()
+            start = newline + 1
+
+
+def _scan(record, source, fd, stamp, binding, old, stop):
+    previous = None
+    projection = None
+    if (old and old.projection and old.binding == binding and old.stamp[:2] == stamp[:2]
+            and old.stamp[2] <= stamp[2]):
+        prefix = old.projection
+        check = hashlib.sha256()
+        for block in _blocks(fd, 0, prefix.offset, stop):
+            check.update(block)
+        if check.digest() == prefix.digest.digest():
+            previous = prefix.offset, check.hexdigest()
+            projection = prefix
+    if projection is None:
+        projection = _Projection(record)
+    _extend(fd, stamp[2], projection, stop)
+    reading = None
+    if projection.offset == stamp[2] and projection.session:
+        reading = projection.result(record, source, stamp, previous)
+    projection.measure(reading)
+    return projection, reading
+
+
+def _verify(record, source, fd, stamp, binding):
+    named, info = record_file.open_record(source)
+    try:
+        if (json_record._stamp(info) != stamp or resolve(record) != source
+                or _binding(record, source) != binding
+                or json_record._stamp(record_file.restat(fd)) != stamp):
+            raise RecordError('Codex record or launch changed during its reading')
+    finally:
+        os.close(named)
+
+
+def _save(record, entry):
+    with _cache_lock:
+        _checkpoints[record] = entry
+        while (len(_checkpoints) > CACHE_RECORDS
+               or sum(e.projection.charge for e in _checkpoints.values() if e.projection) > CACHE_BYTES):
+            _checkpoints.popitem(last=False)
+
+
+def _large(source):
+    info = record_file._named_stat(source)
+    return info is not None and info.st_size > record_file.LINES_BOUND
+
+
+def _stream(record, *, worker=None):
+    record = Path(record)
+    source = resolve(record)
+    if not _large(source):
+        return None
+    scans = getattr(_service, 'scans', None)
+    with _scan_lock if scans is None else nullcontext():
+        started = time_ns()
+        fd, info = record_file.open_record(source)
+        try:
+            stamp = json_record._stamp(info)
+            binding = _binding(record, source)
+            checked = time_ns()
+            with _cache_lock:
+                old = _checkpoints.get(record)
+                if old:
+                    _checkpoints.move_to_end(record)
+            if (old and old.binding == binding and old.stamp == stamp
+                    and old.current(started, checked, scans)):
+                _verify(record, source, fd, stamp, binding)
+                entry = old
+            else:
+                if scans is not None:
+                    scans.request(record, stamp, binding)
+                # Only this scanner advances the interpreter. Existing readers own immutable results.
+                with _cache_lock:
+                    _checkpoints.pop(record, None)
+                young = max(stamp[-2:]) + json_record._TIMESTAMP_TICK_NS >= started
+                watch = worker.observe(fd) if young and worker else None
+                reason = None
+                try:
+                    projection, reading = _scan(record, source, fd, stamp, binding, old,
+                                                worker.stop if worker else None)
+                except _Invalid as error:
+                    projection = reading = None
+                    reason = str(error)
+                try:
+                    _verify(record, source, fd, stamp, binding)
+                except RecordError:
+                    if projection and os.fstat(fd).st_size > stamp[2]:
+                        # Growth mid-scan. Preserve work only as a candidate for full prefix
+                        # hashing next time. It cannot supply even a negative observation.
+                        _save(record, _Checkpoint(binding, stamp, projection, None, None))
+                    raise
+                if worker and worker.stop.is_set():
+                    raise RecordError('Codex record scan stopped')
+                if watch is not None and not worker.unchanged(watch):
+                    raise RecordError('Codex record changed during its reading')
+                certified = started if not young and started <= checked <= time_ns() else None
+                entry = _Checkpoint(binding, stamp, projection, reading, certified, watch, reason)
+                _save(record, entry)
+            if entry.reason:
+                raise _Invalid(entry.reason)
+            if entry.reading is None:
+                raise RecordError('Codex record incomplete at its final row or missing its header')
+            return entry.reading
+        finally:
+            os.close(fd)
+
+
+_service = threading.local()
+
+
+class _Scans:
+    """One service worker. A busy record gets at most one place behind the other records."""
+    def __init__(self, defer):
+        self.defer = defer
+        self.queue = OrderedDict()
+        self.watches = OrderedDict()
+        self.condition = threading.Condition()
+        self.stop = threading.Event()
+        self.worker = None
+        self.active = None
+
+    def observe(self, fd):
+        """Bridge a recent observation to the service without trusting a young timestamp.
+        Any event, including overflow or lost watch, invalidates it. Without inotify a
+        later scan must certify the file outside the timestamp tick.
+        """
+        try:
+            libc = ctypes.CDLL(None)
+            add = libc.inotify_add_watch
+            events = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if events < 0:
+                return None
+        except (OSError, AttributeError):
+            return None
+        # Modify, attributes, self-delete and self-move on the actual open file.
+        if add(events, os.fsencode(f'/proc/self/fd/{fd}'), 0xc06) < 0:
+            os.close(events)
+            return None
+        key = object()
+        with self.condition:
+            self.watches[key] = events
+            if len(self.watches) > CACHE_RECORDS:
+                os.close(self.watches.popitem(last=False)[1])
+        return key
+
+    def unchanged(self, key):
+        with self.condition:
+            if key not in self.watches:
+                return False
+            try:
+                os.read(self.watches[key], 4096)
+            except BlockingIOError:
+                return True
+            except OSError:
+                pass
+            os.close(self.watches.pop(key))
+            return False
+
+    def request(self, record, stamp, binding):
+        key = record, stamp, binding
+        self.defer()
+        with self.condition:
+            if self.active != key and len(self.queue) < CACHE_RECORDS:
+                self.queue[record] = key
+                if self.worker is None:
+                    worker = threading.Thread(target=self.run, name='record-scan', daemon=True)
+                    try:
+                        worker.start()
+                    except RuntimeError:
+                        self.queue.pop(record, None)
+                        raise RecordError('Codex record scanner unavailable') from None
+                    self.worker = worker
+                self.condition.notify()
+        raise RecordError('Codex record verification pending')
+
+    def run(self):
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda: self.queue or self.stop.is_set())
+                if self.stop.is_set():
+                    return
+                record, self.active = self.queue.popitem(last=False)
+            try:
+                _stream(record, worker=self)
+            except OSError:
+                pass  # a changed file must be checked anew on the next pass
+            except Exception:
+                # An unexpected decoder failure must neither grant evidence nor kill
+                # the only worker. No exception detail can carry native record text.
+                import logging
+                logging.getLogger(__name__).error('Codex record scan failed, reading unknown')
+            finally:
+                with self.condition:
+                    self.active = None
+                    self.condition.notify_all()
+
+    def close(self):
+        self.stop.set()
+        with self.condition:
+            self.queue.clear()
+            self.condition.notify_all()
+        if self.worker is not None:
+            self.worker.join()
+        for fd in self.watches.values():
+            os.close(fd)
+        self.watches.clear()
+
+
+@contextmanager
+def background_scans(defer):
+    """Service reads can use only an already verified current generation."""
+    scans = _Scans(defer)
+    _service.scans = scans
+    try:
+        yield scans
+    finally:
+        del _service.scans
+        scans.close()
+
 
 state = _Reader.read_state
 turns = _Reader.read_turns
@@ -1132,6 +1622,38 @@ class CodexHarness(Harness):
     first_timestamp = staticmethod(first_timestamp)
     session_id = staticmethod(session_id)
     reader = staticmethod(read)
+
+    @classmethod
+    def read(cls, record):
+        # A presentation's ordinary file fingerprint excludes launch and reader changes.
+        if _large(resolve(Path(record))):
+            return cls.reader(record)
+        return super().read(record)
+
+    @staticmethod
+    def stream_alarm(name, record):
+        """Metadata only, including when the watch must not read this conversation."""
+        started = time_ns()
+        source = resolve(record)
+        info = record_file._named_stat(source)
+        if info is None or info.st_size <= record_file.LINES_BOUND:
+            return None
+        stamp = json_record._stamp(info)
+        binding = _binding(record, source)
+        detail = 'stream verification pending'
+        with _cache_lock:
+            entry = _checkpoints.get(record)
+        if entry and entry.binding == binding and entry.stamp == stamp:
+            if entry.current(started, time_ns(), getattr(_service, 'scans', None)):
+                detail = entry.reason or ('streamed' if entry.reading else 'incomplete final row or missing header')
+            elif entry.reason:
+                detail = f'last scan: {entry.reason}'
+            elif entry.reading:
+                return f'{name}: record {info.st_size / record_file.MiB:.1f} MiB, last scan streamed. Start it fresh at a natural break.'
+        size = info.st_size / record_file.MiB
+        if detail == 'streamed':
+            return f'{name}: record {size:.1f} MiB, streamed. Start it fresh at a natural break.'
+        return f'{name}: record {size:.1f} MiB, reading unknown ({detail})'
 
     def screen_at_width(self, text: str, width: int) -> Screen:
         """The ordinary reading, held where it read a composer frame whose rules are not the captured pane's width.

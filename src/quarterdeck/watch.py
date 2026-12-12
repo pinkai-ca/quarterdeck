@@ -1460,13 +1460,25 @@ def _record_bounds(ship, seats):
     from . import human_wake
     from .harness import record_file
 
+    ordinary, lines = [], []
+    for seat in seats:
+        alarm = getattr(getattr(seat, 'harness', None), 'stream_alarm', None)
+        if alarm:
+            try:
+                path = human_wake.owned_record(seat) if seat.session.human else seat.lookup_record()
+                if path and (line := alarm(seat.name, path)):
+                    lines.append(line)
+                    continue
+            except (AttributeError, KeyError, OSError, ValueError):
+                pass  # fall back to the ordinary metadata warning
+        ordinary.append(seat)
     try:
         if (book := ledger.Ledger.reading(ship.runtime / 'ledger.sqlite')) is not None:
             with book:
-                return record_file.alarms(seats, owned=human_wake.owned_record, observation=book.projection_usage)
+                return lines + record_file.alarms(ordinary, owned=human_wake.owned_record, observation=book.projection_usage)
     except (OSError, sqlite3.Error):
         pass  # estimate with the dense shape when no scalar observation can be read
-    return record_file.alarms(seats, owned=human_wake.owned_record)
+    return lines + record_file.alarms(ordinary, owned=human_wake.owned_record)
 
 
 def _pane_exits(reading: Collection, panes: dict[str, Pane | None]) -> dict[str, tuple[datetime | None, int | None]]:

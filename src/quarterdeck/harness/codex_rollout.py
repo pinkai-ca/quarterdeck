@@ -135,9 +135,18 @@ def history(target, *, prefix=None):
     descriptor, opened = record_file.open_record(target.record)
     with os.fdopen(descriptor, 'rb') as stream:
         size = opened.st_size if prefix is None else prefix[0]
-        if not 0 < size <= min(opened.st_size, record_file.LINES_BOUND):
+        if not 0 < size <= opened.st_size:
             raise ValueError('the Codex rollout span is unproved')
-        first = stream.readline(min(size, resume_target.FIRST_ROW_BYTES))
+        first_limit = resume_target.FIRST_ROW_BYTES
+        if opened.st_size > record_file.LINES_BOUND:
+            from . import codex, json_record
+            large = codex._stream(target.record)
+            if large is None or large.session != target.id or large.stamp != json_record._stamp(opened):
+                raise ValueError('the streamed Codex rollout does not name the owned session')
+            if size == opened.st_size:
+                return dict(digest=large.digest, span=[size], file=[opened.st_dev, opened.st_ino])
+            first_limit = codex.ROW_BYTES + 1
+        first = stream.readline(min(size, first_limit))
         meta = json.loads(first)
         if (not first.endswith(b'\n') or not isinstance(meta, dict) or meta.get('type') != 'session_meta'
                 or not isinstance(meta.get('payload'), dict) or meta['payload'].get('id') != target.id):
@@ -151,12 +160,10 @@ def history(target, *, prefix=None):
             digest.update(chunk)
             remaining -= len(chunk)
             last = chunk[-1:]
-        after = os.fstat(stream.fileno())
-        named = target.record.lstat()
-        if (last != b'\n' or not os.path.samestat(opened, named)
-                or (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)
-                != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-            raise ValueError('the Codex rollout changed or has a partial final row')
+        with record_file.Opened(target.record, 0) as named:
+            from .json_record import _stamp
+            if last != b'\n' or not _stamp(opened) == _stamp(named.stat) == _stamp(os.fstat(stream.fileno())):
+                raise ValueError('the Codex rollout changed or has a partial final row')
     return dict(digest=digest.hexdigest(), span=[size], file=[opened.st_dev, opened.st_ino])
 
 
@@ -172,7 +179,7 @@ def _file_history(value):
     return (set(value) == {'digest', 'span', 'file'}
             and release_qualification.SHA256.fullmatch(value['digest']) is not None
             and len(value['span']) == 1 and type(value['span'][0]) is int
-            and 0 < value['span'][0] <= record_file.LINES_BOUND
+            and 0 < value['span'][0] <= (1 << 63) - 1
             and len(value['file']) == 2 and all(type(part) is int and part > 0 for part in value['file']))
 
 

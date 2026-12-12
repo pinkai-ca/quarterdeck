@@ -78,7 +78,9 @@ def read(sources: list[tuple[Path | None, datetime]], now: datetime) -> Usage:
         if path is None:
             return unknown('joined usage record unavailable', now)
         try:
-            record = entries(path)
+            from .codex import _stream
+            large = _stream(path)
+            record = large.rates if large else entries(path)
         except OSError:
             return unknown('joined usage record unreadable', now)
         for entry in record:

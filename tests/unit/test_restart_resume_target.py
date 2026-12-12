@@ -211,9 +211,15 @@ def test_oversized_owned_record_supplies_resume_to_the_native_launch(running, mo
     owned = seat.record()
     expected = seat.harness.session_id(owned)
     assert owned == active.path and expected
-    cross_read_bound(owned, program, monkeypatch)
-    with pytest.raises(record_file.PastBound):
-        seat.harness.session_id(owned)
+    if program == 'codex':
+        monkeypatch.setattr(record_file, 'LINES_BOUND', owned.stat().st_size)
+        with owned.open('ab') as stream:
+            stream.write(b'\n')  # cross with a complete line
+        assert seat.harness.session_id(owned) == expected
+    else:
+        cross_read_bound(owned, program, monkeypatch)
+        with pytest.raises(record_file.PastBound):
+            seat.harness.session_id(owned)
 
     # The normal launch must carry its proved ID. A second identity read after retirement would fail.
     identify = resume_target.identify
@@ -231,8 +237,11 @@ def test_oversized_owned_record_supplies_resume_to_the_native_launch(running, mo
     arg = 'resume' if program == 'codex' else '--resume'
     assert r.launches[-1][r.launches[-1].index(arg) + 1] == expected
     assert seat.launched().resume == expected and seat.record() == owned
-    with pytest.raises(record_file.PastBound):
-        seat.harness.state(owned)
+    if program == 'codex':
+        assert seat.harness.state(owned).turn_open is False
+    else:
+        with pytest.raises(record_file.PastBound):
+            seat.harness.state(owned)
 
 
 def test_same_program_service_relaunch_and_selection_carry_the_same_owned_session(running):
