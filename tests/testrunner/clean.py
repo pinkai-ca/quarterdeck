@@ -320,8 +320,13 @@ def retire_within(root: Root, run: str, *, releasing=False) -> int:
         try:
             if line := reconcile(root, guard, release=True):
                 print(line)
-        except (Refused, OSError) as error:
+        except ReservationLive:
+            pass  # a live run: retirement's own check refuses it in its own words
+        except ReservationHeld as error:
             raise Refused(f'run {run}: reservation held ({error})') from None
+        except OSError as error:
+            raise Refused(f'run {run}: reservation held ({error})') from None
+        # A refusal of the paths themselves keeps its own words, as retirement refused them before.
         return _retire_within(root, run, releasing=releasing)
     finally:
         guard.release()
@@ -468,6 +473,16 @@ def require_gone(state: dict, where: Path) -> None:
         raise Refused(f'{where}: recorded group still has live processes; held, never signalled')
 
 
+class ReservationHeld(Refused):
+    """A memory reservation that cannot be released yet, for a reason about the reservation itself (its owner, its
+    ending or its scratch). Its run's other handling goes on as it always did; a refusal of the paths themselves (a
+    link, a file of another owner) stays the plain refusal it was, with its own words."""
+
+
+class ReservationLive(ReservationHeld):
+    """The run's own lock is held: the run is live, which its ordinary handling already reports."""
+
+
 def reservation_ending(root, guard, data, states):
     """Positive evidence of an ended controller. A live controller or step vetoes even a result."""
     from .run import EXIT
@@ -485,23 +500,23 @@ def reservation_ending(root, guard, data, states):
         finally:
             os.close(retired)
     if any(item is not None and item.get('run') != run for item in [result, receipt, *states]):
-        raise Refused('run identity differs')
+        raise ReservationHeld('run identity differs')
     boot = data.get('boot')
     if not isinstance(boot, str) or not boot or any(s.get('boot', boot) != boot for s in states):
-        raise Refused('boot identity missing or inconsistent')
+        raise ReservationHeld('boot identity missing or inconsistent')
     current = procs.boot_id()
     if not current:
-        raise Refused('cannot read boot identity')
+        raise ReservationHeld('cannot read boot identity')
     saved = result.get('working_storage') if result else None
     if saved is not None and any(saved.get(k) != v for k, v in data.items() if k != 'format'):
-        raise Refused('first result names different storage')
+        raise ReservationHeld('first result names different storage')
     if boot != current:
         if not any(s.get('boot') == boot for s in states) and not (saved and saved.get('boot') == boot):
-            raise Refused('uncorroborated boot identity')
+            raise ReservationHeld('uncorroborated boot identity')
         return 'previous boot'
     legacy = not any(key in data for key in ('pid', 'pid_start', 'pidns'))
     if not legacy and (not data.get('pidns') or data['pidns'] != layout._pid_namespace()):
-        raise Refused('cannot verify PID namespace')
+        raise ReservationHeld('cannot verify PID namespace')
     reason = None
     owner = None
     for source in ([data] if not legacy else []) + states:
@@ -509,9 +524,9 @@ def reservation_ending(root, guard, data, states):
             continue
         pid, start = source.get('pid'), source.get('pid_start')
         if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start.isdecimal():
-            raise Refused('runner PID or start tick unproved')
+            raise ReservationHeld('runner PID or start tick unproved')
         if owner and owner != (pid, start):
-            raise Refused('recorded runner identities disagree')
+            raise ReservationHeld('recorded runner identities disagree')
         if not owner:
             owner = pid, start
             actual = layout._process_lifetime(pid)
@@ -520,19 +535,19 @@ def reservation_ending(root, guard, data, states):
             elif actual[1] != int(start):
                 reason = f'PID {pid} reused'
             else:
-                raise Refused(f'runner {pid} still live')
+                raise ReservationHeld(f'runner {pid} still live')
     for state in states:
         for group, _ in state.get('groups', []):
             if type(group) is not int or group <= 0:
-                raise Refused('unverified step group')
+                raise ReservationHeld('unverified step group')
             if procs.group_members(group) or procs.session_groups(group):
-                raise Refused(f'live step in group or session {group}')
+                raise ReservationHeld(f'live step in group or session {group}')
     if receipt and receipt.get('cleanup', {}).get('outcome') == 'complete':
         return 'retirement complete'
     if result and result.get('outcome', {}).get('status') in EXIT:
         return 'run finished'
     if legacy:
-        raise Refused('legacy reservation without an ending or verified PID namespace')
+        raise ReservationHeld('legacy reservation without an ending or verified PID namespace')
     return reason
 
 
@@ -544,7 +559,7 @@ def reconcile(root, guard, *, release):
         return None
     bound = data.get('bound_bytes', storage.BOUND)
     if type(bound) is not int or bound <= 0:
-        raise Refused('invalid reservation bound')
+        raise ReservationHeld('invalid reservation bound')
     with ExitStack() as stack:
         state = read_json(guard.fd, 'ownership.json', root.path / RESULTS / run / 'ownership.json')
         states = [] if state is None else [state]
@@ -556,20 +571,20 @@ def reconcile(root, guard, *, release):
             stack.callback(os.close, fd)
             lock = try_lock(fd)
             if lock is None:
-                raise Refused('run lock is held')
+                raise ReservationLive('run lock is held')
             if lock != -1:
                 stack.callback(os.close, lock)
             local = read_json(fd, 'state.json', storage.path(root, run) / 'state.json')
             if local is not None and local != state:
                 states.append(local)
             if any(s.get('scratch') != identity(os.fstat(fd)) for s in states):
-                raise Refused('scratch identity changed')
+                raise ReservationHeld('scratch identity changed')
             if lock == -1 and states:
-                raise Refused('recorded scratch lacks its run lock')
+                raise ReservationHeld('recorded scratch lacks its run lock')
         try:
             reason = reservation_ending(root, guard, data, states)
         except (ValueError, IndexError, TypeError, AttributeError) as error:
-            raise Refused(f'unverifiable owner or ending ({error})') from None
+            raise ReservationHeld(f'unverifiable owner or ending ({error})') from None
         if release:
             storage.end_reservation(root, guard, data, reason)
         return f'run {run}: reservation {"released" if release else "releasable"} ({reason})'
@@ -621,8 +636,15 @@ def recover(root: Root, change: str | None) -> list[str]:
                     try:
                         if line := reconcile(root, guard, release=True):
                             lines.append(line)
-                    except (Refused, OSError) as error:
+                    except ReservationLive as error:
+                        # Its promise stays charged; the run itself goes on to its ordinary handling, which reports
+                        # it live in its own words and touches nothing.
                         lines.append(f'runs/{name}: left alone (reservation held: {error})')
+                    except (ReservationHeld, OSError) as error:
+                        lines.append(f'runs/{name}: left alone (reservation held: {error})')
+                        continue
+                    except Refused as error:
+                        lines.append(f'runs/{name}: left alone ({error})')  # the paths themselves, as before
                         continue
                 try:
                     run_name(name)
