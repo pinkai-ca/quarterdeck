@@ -339,6 +339,54 @@ model = "synthetic"
     svc.ledger.close()
 
 
+@pytest.mark.parametrize('human_delivery', [False], indirect=True)
+def test_walk_rechecks_deliveries_served_at_its_own_checkpoint(human_delivery, monkeypatch):
+    """The original candidate pass reaches the same reader again after the nested door has closed."""
+    w = human_delivery
+    svc = w.svc
+    first = svc.seat('worker')
+    svc.resolved_seats = lambda: [first, w.seat]
+    svc._accounting_tick = svc.delivery_ready = True
+    svc.next_mail_check = 1
+    monkeypatch.setattr(service, 'time', SimpleNamespace(monotonic=lambda: 1))
+    events, passes = [], []
+    select = svc.attempts.undelivered
+    enter = w.terminal.keys
+
+    def selected(store, seat, *, results):
+        pending = select(store, seat, results=results)
+        passes.append(post.delivery_attempt_pass(svc.runtime))
+        events.append((seat, [m.id for m in pending], [results.get(m.id) for m in messages]))
+        return pending
+
+    def accept(identifier, key):
+        enter(identifier, key)
+        w.record.end('Done.')
+        events.append('accepted')
+
+    monkeypatch.setattr(svc.attempts, 'undelivered', selected)
+    monkeypatch.setattr(w.terminal, 'keys', accept)
+    monkeypatch.setattr(svc, 'loop_stamp', events.append)
+    with post.service_pass(filed=(svc.runtime, svc.filed_recipients)):
+        messages = [svc.store.new('order', 'operator', w.seat.name, body) for body in ('first', 'second')]
+        svc.deliveries()
+
+    assert events == [(first.name, [], [None, None]), 'drain',
+                      (w.seat.name, [m.id for m in messages], [None, None]), 'accepted', 'accepted',
+                      'deliveries', (w.seat.name, [], ['delivered', 'delivered'])]
+    assert passes[0] is passes[1] is passes[2] and passes[0] is not None
+    assert not svc.filed_recipients
+    expected = [post.typed([message]) for message in messages]
+    assert w.terminal.typed == w.terminal.entered == expected
+    rows = [json.loads(line) for line in w.record.path.read_text().splitlines()]
+    accepted = [row['message']['content'][0]['text'] for row in rows
+                if row.get('message', {}).get('role') == 'user']
+    assert accepted == ['Earlier synthetic work', *expected]
+    journal = post.Attempts(svc.runtime)
+    for message in messages:
+        assert [attempt.result for attempt in journal.for_message(message.id)] == ['delivered']
+
+
 def test_stable_pass_shares_one_inventory_across_crew_wake_and_alarm(human_delivery, monkeypatch):
     w = human_delivery
     crew = w.svc.seat('worker')
