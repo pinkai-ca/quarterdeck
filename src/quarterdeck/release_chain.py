@@ -62,15 +62,26 @@ TEARDOWN = ('processes', 'listeners', 'folders', 'sockets')
 MAX_CASES = 64  # with names of at most 64 characters, the largest record fits RECORD_BYTES with room to report
 REASON_CHARS = 512
 FINISH_SECONDS = 2.0  # how long an owner tries to apply its own outcome before leaving it to the next entry
+# An ordinary route's evidence, kept only once verified: each phase's proof in at most PROOF_BYTES canonical bytes.
+# Two full proofs beside the largest eligible rehearsal still fit RECORD_BYTES with room to report.
+PROOF_BYTES = 12 * 1024
+POOL = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}')  # a pool name, in qualification.LABEL's form
+TARGET = re.compile(r'[A-Za-z0-9._+-]{1,64}')
+SEGMENT = re.compile(r'[A-Za-z0-9._+-]+')
+PATH_CHARS = 256
+ENTRIES = ('daily', 'manual')
+RESULTS = ('passed', 'incomplete', 'uncertain')  # a verifier's word for one phase's proof
+JSON_DEPTH = 32
 
 # Minutes from the look. The hour is the target; two hours bound every test.
-DEADLINES = {'verified': 10, 'rehearsed': 30, 'counted': 50, 'published': 60, 'outer': 120}
+DEADLINES = {'verified': 10, 'rehearsed': 30, 'counted': 50, 'checked': 58, 'published': 60, 'outer': 120}
 
 FOUND, REHEARSING, REHEARSED, COUNTING = 'found', 'rehearsing', 'rehearsed', 'counting'
+QUALIFIED, CHECKING = 'qualified', 'checking'  # an ordinary route only: its counted proof passed; its ordinary check
 COUNTED, EVIDENCE_ONLY, HELD = 'counted', 'evidence-only', 'held'
-RUNNING = (REHEARSING, COUNTING)
+RUNNING = (REHEARSING, COUNTING, CHECKING)
 TERMINAL = (COUNTED, EVIDENCE_ONLY, HELD)
-STAGES = (FOUND, REHEARSING, REHEARSED, COUNTING, *TERMINAL)
+STAGES = (FOUND, REHEARSING, REHEARSED, COUNTING, QUALIFIED, CHECKING, *TERMINAL)
 REPORT_STATES = ('dispatching', 'failed', 'delivered')
 
 _ACTIVE: set[str] = set()  # the owner tokens of stages and reports this process is running now
@@ -92,7 +103,8 @@ class Oversized(ValueError):
 @dataclass(frozen=True)
 class Route:
     """One program's fixed path: the exact case list its rehearsal runs, the cases whose failure holds the spend,
-    its contract, and whether its counted step can admit at all (an evidence-only route never does)."""
+    its contract, whether its counted step can admit at all (an evidence-only route never does), and whether an
+    ordinary check, under a claim of its own, must pass after the counted test before the candidate is counted."""
 
     program: str
     name: str
@@ -100,6 +112,7 @@ class Route:
     required: frozenset[str]
     contract: str
     counted: bool
+    ordinary: bool = False
 
     def __post_init__(self):
         if (not NAME.fullmatch(str(self.program)) or not NAME.fullmatch(str(self.name)) or not self.cases
@@ -107,7 +120,8 @@ class Route:
                 or len(set(self.cases)) != len(self.cases)
                 or not all(NAME.fullmatch(str(case)) for case in self.cases)
                 or not set(self.required) <= set(self.cases) or not isinstance(self.contract, str)
-                or not VERSION.fullmatch(self.contract) or type(self.counted) is not bool):
+                or not VERSION.fullmatch(self.contract) or type(self.counted) is not bool
+                or type(self.ordinary) is not bool or self.ordinary and not self.counted):
             raise Refused('invalid release route')
         object.__setattr__(self, 'required', frozenset(self.required))
 
@@ -120,6 +134,27 @@ class Artifact:
     def __post_init__(self):
         if not VERSION.fullmatch(str(self.version)) or not DIGEST.fullmatch(str(self.digest)):
             raise Refused('invalid release artifact')
+
+
+def _relative_path(value) -> bool:
+    if not isinstance(value, str) or not 0 < len(value) <= PATH_CHARS or value.startswith('/'):
+        return False
+    return all(SEGMENT.fullmatch(part) and part not in ('.', '..') for part in value.split('/'))
+
+
+@dataclass(frozen=True)
+class Staged:
+    """The verified staged identity an ordinary route binds beside the candidate: its target, its relative entry
+    path and its signed release identity."""
+
+    target: str
+    path: str
+    release_identity: str
+
+    def __post_init__(self):
+        if (not isinstance(self.target, str) or not TARGET.fullmatch(self.target) or not _relative_path(self.path)
+                or not isinstance(self.release_identity, str) or not DIGEST.fullmatch(self.release_identity)):
+            raise Refused('invalid staged identity')
 
 
 @dataclass(frozen=True)
@@ -160,17 +195,29 @@ class Record:
     outcome: str | None = None
     hold: dict | None = None
     report: dict | None = None
+    counted_result: dict | None = None  # an ordinary route only, and written only there
+    ordinary_result: dict | None = None
 
     def deadline(self, name: str) -> datetime:
         return datetime.fromisoformat(self.look_at) + timedelta(minutes=DEADLINES[name])
 
 
-def identity_of(route: Route, *, candidate: Artifact, baseline: Artifact, code: dict) -> dict:
-    """Everything a result stands for: never only the digest."""
-    return dict(route=route.name, counted=route.counted, cases=list(route.cases), required=sorted(route.required),
-                contract=route.contract, candidate=dict(version=candidate.version, digest=candidate.digest),
-                baseline=dict(version=baseline.version, digest=baseline.digest),
-                code=dict(commit=code['commit'], tree=code['tree']))
+def identity_of(route: Route, *, candidate: Artifact, baseline: Artifact, code: dict, pool: str | None = None,
+                staged: Staged | None = None) -> dict:
+    """Everything a result stands for: never only the digest. An ordinary route binds its pool and the staged
+    identity too, with the candidate as one object."""
+    identity = dict(route=route.name, counted=route.counted, cases=list(route.cases), required=sorted(route.required),
+                    contract=route.contract, candidate=dict(version=candidate.version, digest=candidate.digest),
+                    baseline=dict(version=baseline.version, digest=baseline.digest),
+                    code=dict(commit=code['commit'], tree=code['tree']))
+    if route.ordinary:
+        identity['candidate'].update(target=staged.target, path=staged.path, release_identity=staged.release_identity)
+        identity.update(ordinary=True, pool=pool)
+    return identity
+
+
+def _ordinary(identity) -> bool:
+    return isinstance(identity, dict) and identity.get('ordinary') is True
 
 
 def _valid_code(code) -> bool:
@@ -178,16 +225,31 @@ def _valid_code(code) -> bool:
             and all(isinstance(value, str) and OBJECT.fullmatch(value) for value in code.values()))
 
 
+IDENTITY_KEYS = {'route', 'counted', 'cases', 'required', 'contract', 'candidate', 'baseline', 'code'}
+
+
 def _valid_identity(value, program_digest: str) -> bool:
     try:
-        return (set(value) == {'route', 'counted', 'cases', 'required', 'contract', 'candidate', 'baseline', 'code'}
+        ordinary = 'ordinary' in value
+        artifact = {'version', 'digest'}
+        staged = {'target', 'path', 'release_identity'}
+        candidate = value['candidate']
+        return (set(value) == (IDENTITY_KEYS | {'ordinary', 'pool'} if ordinary else IDENTITY_KEYS)
                 and NAME.fullmatch(value['route']) and type(value['counted']) is bool
                 and isinstance(value['cases'], list) and value['cases'] and all(NAME.fullmatch(c) for c in value['cases'])
                 and isinstance(value['required'], list) and set(value['required']) <= set(value['cases'])
                 and VERSION.fullmatch(value['contract']) and _valid_code(value['code'])
-                and all(set(value[side]) == {'version', 'digest'} and VERSION.fullmatch(value[side]['version'])
-                        and DIGEST.fullmatch(value[side]['digest']) for side in ('candidate', 'baseline'))
-                and value['candidate']['digest'] == program_digest) is True
+                and set(value['baseline']) == artifact
+                and set(candidate) == (artifact | staged if ordinary else artifact)
+                and all(isinstance(value[side][key], str) for side in ('candidate', 'baseline') for key in value[side])
+                and all(VERSION.fullmatch(value[side]['version']) and DIGEST.fullmatch(value[side]['digest'])
+                        for side in ('candidate', 'baseline'))
+                and value['candidate']['digest'] == program_digest
+                and (not ordinary or bool(value['ordinary'] is True and value['counted'] is True
+                                          and isinstance(value['pool'], str) and POOL.fullmatch(value['pool'])
+                                          and TARGET.fullmatch(candidate['target'])
+                                          and _relative_path(candidate['path'])
+                                          and DIGEST.fullmatch(candidate['release_identity'])))) is True
     except (TypeError, KeyError, AttributeError):
         return False
 
@@ -289,7 +351,7 @@ EVIDENCE_KEYS = {'cases', 'case_list', 'teardown', 'fence_unchanged', 'delivered
                  'code', 'contract'}
 # The counted step's outcome as the journal keeps it: a fixed word, never a callback's text.
 OUTCOMES = ('passed', 'evidence-only', 'held', 'busy', 'deferred', 'unresolved', 'error', 'unknown')
-SETTLED = (REHEARSED, COUNTING, COUNTED, EVIDENCE_ONLY)  # stages that stand on an eligible rehearsal
+SETTLED = (REHEARSED, COUNTING, QUALIFIED, CHECKING, COUNTED, EVIDENCE_ONLY)  # stages on an eligible rehearsal
 
 
 def _aware(value) -> bool:
@@ -301,7 +363,95 @@ def _aware(value) -> bool:
 
 def _route_of(program: str, identity: dict) -> Route:
     return Route(program, identity['route'], tuple(identity['cases']), frozenset(identity['required']),
-                 identity['contract'], identity['counted'])
+                 identity['contract'], identity['counted'], _ordinary(identity))
+
+
+# ---- an ordinary route's proofs -----------------------------------------------------------------------------------
+
+def _exact_json(value, depth: int = 0) -> bool:
+    """Plain JSON by exact type, all the way down: dicts with string keys, lists, strings, integers that are not
+    booleans, booleans and None. No float, tuple or other type, so nothing two readings could equate differently."""
+    if depth > JSON_DEPTH:
+        return False
+    kind = type(value)
+    if kind in (str, int, bool) or value is None:
+        return True
+    if kind is list:
+        return all(_exact_json(item, depth + 1) for item in value)
+    if kind is dict:
+        return all(type(key) is str and _exact_json(item, depth + 1) for key, item in value.items())
+    return False
+
+
+def canonical(value) -> bytes:
+    """The one byte form every digest and comparison uses: sorted keys, compact, ASCII, no newline."""
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('ascii')
+
+
+def _snapshot(value):
+    """An independent copy, rebuilt from its canonical bytes, of a value already proved exact JSON."""
+    return json.loads(canonical(value))
+
+
+def _same(left, right) -> bool:
+    try:
+        return _exact_json(left) and _exact_json(right) and canonical(left) == canonical(right)
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def claim_of(record: Record, phase: str) -> dict:
+    """The claim one phase was made under, projected from the record alone: its own token, the look's day, and
+    the identity's pool, contract, code and candidate with its staged identity. Baseline, entry, time and program
+    stay in the chain."""
+    identity = record.identity
+    candidate = identity['candidate']
+    return dict(phase=phase, token=record.spend[phase]['claim'], started_at=record.spend[phase]['at'],
+                day=_look_day(record), pool=identity['pool'], contract=identity['contract'],
+                commit=identity['code']['commit'], tree=identity['code']['tree'],
+                candidate={key: candidate[key] for key in ('version', 'digest', 'target', 'path', 'release_identity')})
+
+
+def counted_of(record: Record) -> dict:
+    """The retained counted pass as the ordinary phase receives it: its three result fields, never its proof."""
+    kept = record.counted_result
+    return dict(outcome=kept['outcome'], claim=_snapshot(kept['claim']), sha256=kept['sha256'])
+
+
+def _valid_result(kept, record: Record, phase: str) -> bool:
+    """A kept result in its exact form: a pass with the claim the record itself projects and a verified proof
+    whose canonical bytes have that digest, or a hold's word alone."""
+    if not isinstance(kept, dict) or not _exact_json(kept):
+        return False
+    if set(kept) == {'outcome'}:
+        return kept['outcome'] in RESULTS[1:]
+    if set(kept) != {'outcome', 'claim', 'sha256', 'proof'} or kept['outcome'] != 'passed':
+        return False
+    if not isinstance(kept['sha256'], str) or not DIGEST.fullmatch(kept['sha256']) or type(kept['proof']) is not dict:
+        return False
+    raw = canonical(kept['proof'])
+    return (len(raw) <= PROOF_BYTES and hashlib.sha256(raw).hexdigest() == kept['sha256']
+            and _same(kept['claim'], claim_of(record, phase)))
+
+
+def _passed(kept) -> bool:
+    return isinstance(kept, dict) and kept.get('outcome') == 'passed'
+
+
+def _valid_results(record: Record) -> bool:
+    counted, ordinary = record.counted_result, record.ordinary_result
+    if not _ordinary(record.identity):
+        return counted is None and ordinary is None
+    if counted is not None and ('counted' not in record.spend or not _valid_result(counted, record, 'counted')):
+        return False
+    if ordinary is not None and ('ordinary' not in record.spend or not _passed(counted)
+                                 or not _valid_result(ordinary, record, 'ordinary')):
+        return False
+    if record.stage in (QUALIFIED, CHECKING) and not (_passed(counted) and ordinary is None):
+        return False
+    if record.stage == COUNTED and not (_passed(counted) and _passed(ordinary)):
+        return False
+    return record.stage != EVIDENCE_ONLY  # an ordinary route admits through both proofs or not at all
 
 
 def _valid_evidence(kept, identity) -> bool:
@@ -359,20 +509,46 @@ def _valid_owner(owner) -> bool:
             and isinstance(owner['start'], str) and isinstance(owner['token'], str) and bool(TOKEN.fullmatch(owner['token'])))
 
 
+def _moment(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def _valid_claim_spend(spend: dict, record: Record) -> bool:
+    """One phase's claim on an ordinary route: when, the look's day, which entry, and the claim's own token."""
+    return (isinstance(spend, dict) and set(spend) == {'at', 'day', 'entry', 'claim'} and _aware(spend['at'])
+            and spend['day'] == _look_day(record) and spend['entry'] in ENTRIES
+            and isinstance(spend['claim'], str) and bool(TOKEN.fullmatch(spend['claim'])))
+
+
 def _valid_spend(record: Record) -> bool:
     spend = record.spend
-    if not isinstance(spend, dict) or not set(spend) <= {'rehearsal', 'counted'}:
+    ordinary = _ordinary(record.identity)
+    if not isinstance(spend, dict) or not set(spend) <= ({'rehearsal', 'counted', 'ordinary'} if ordinary
+                                                         else {'rehearsal', 'counted'}):
         return False
     if 'rehearsal' in spend and not (isinstance(spend['rehearsal'], dict) and set(spend['rehearsal']) == {'at'}
                                      and _aware(spend['rehearsal']['at'])):
         return False
-    if 'counted' in spend and not (isinstance(spend['counted'], dict) and set(spend['counted']) == {'at', 'day'}
-                                   and _aware(spend['counted']['at']) and spend['counted']['day'] == _look_day(record)
-                                   and 'rehearsal' in spend):
+    if 'counted' in spend and 'rehearsal' not in spend:
+        return False
+    if ordinary:
+        if 'counted' in spend and not _valid_claim_spend(spend['counted'], record):
+            return False
+        if 'ordinary' in spend and ('counted' not in spend or not _valid_claim_spend(spend['ordinary'], record)
+                                    or spend['ordinary']['claim'] == spend['counted']['claim']
+                                    or _moment(spend['ordinary']['at']) < _moment(spend['counted']['at'])):
+            return False  # each claim its own, and the ordinary phase never starts before the counted one
+    elif 'counted' in spend and not (isinstance(spend['counted'], dict) and set(spend['counted']) == {'at', 'day'}
+                                     and _aware(spend['counted']['at'])
+                                     and spend['counted']['day'] == _look_day(record)):
         return False
     needs = {FOUND: (), REHEARSING: ('rehearsal',), REHEARSED: ('rehearsal',), COUNTING: ('rehearsal', 'counted'),
-             COUNTED: ('rehearsal', 'counted'), EVIDENCE_ONLY: ('rehearsal', 'counted'), HELD: ()}[record.stage]
-    exact = record.stage in (FOUND, REHEARSING, REHEARSED)
+             QUALIFIED: ('rehearsal', 'counted'), CHECKING: ('rehearsal', 'counted', 'ordinary'),
+             COUNTED: ('rehearsal', 'counted', 'ordinary') if ordinary else ('rehearsal', 'counted'),
+             EVIDENCE_ONLY: ('rehearsal', 'counted'), HELD: ()}[record.stage]
+    exact = record.stage in (FOUND, REHEARSING, REHEARSED, QUALIFIED)
+    if record.stage in (QUALIFIED, CHECKING) and not ordinary:
+        return False
     return all(name in spend for name in needs) and (not exact or set(spend) == set(needs))
 
 
@@ -414,6 +590,8 @@ def _validate(raw, program: str, digest: str) -> Record:
               and (record.stage != COUNTED or record.outcome == 'passed' and record.identity['counted'] is True)
               and (record.stage != EVIDENCE_ONLY or record.outcome == 'evidence-only'
                    or record.outcome == 'passed' and record.identity['counted'] is False)
+              and (not _ordinary(record.identity) or record.outcome is None or record.stage == COUNTED)
+              and _valid_results(record)
               and ((record.stage == HELD) == (record.hold is not None))
               and (record.hold is None or isinstance(record.hold, dict) and set(record.hold) == {'stage', 'reason'}
                    and record.hold['stage'] in STAGES and isinstance(record.hold['reason'], str)
@@ -434,8 +612,15 @@ def _read(place: Path, program: str, digest: str) -> Record | None:
     return _validate(raw, program, digest)
 
 
+def _fields(record: Record) -> dict:
+    """The record as written: an ordinary route's two results only where they stand, so a route without ordinary
+    work writes exactly the fields it always has."""
+    return {key: value for key, value in record.__dict__.items()
+            if key not in ('counted_result', 'ordinary_result') or value is not None}
+
+
 def _write(place: Path, record: Record) -> None:
-    _durable(place, f'{record.digest}.json', dict(record.__dict__))
+    _durable(place, f'{record.digest}.json', _fields(record))
 
 
 def read(runtime: Path, program: str, digest: str) -> Record | None:
@@ -591,14 +776,42 @@ class Step:
     record: Record | None = None
 
 
+@dataclass(frozen=True)
+class Proved:
+    """An ordinary route's four callables. Each takes and returns plain JSON values only, and the chain imports
+    nothing of the program's:
+
+    ``count(claim)`` runs the one counted test under its claim and returns its proof.
+    ``check(claim, counted)`` runs the one ordinary check under its own claim, given the retained counted pass
+    (outcome, claim and sha256), and returns its proof.
+    ``verify_counted(claim, proof)`` and ``verify_ordinary(claim, proof, counted)`` are pure, and return a result:
+    {outcome: passed | incomplete | uncertain, claim, sha256}, the claim and the proof's canonical digest on a pass,
+    both None otherwise.
+    """
+
+    count: object
+    check: object
+    verify_counted: object
+    verify_ordinary: object
+
+    def __post_init__(self):
+        if not all(callable(value) for value in (self.count, self.check, self.verify_counted, self.verify_ordinary)):
+            raise Refused('an ordinary route needs its four callables')
+
+
 def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artifact, code: dict, look: Look,
-            rehearse, qualify, report, now=None, owner: Owner | None = None, starts=process_start) -> Step:
+            rehearse, report, qualify=None, proved: Proved | None = None, pool: str | None = None,
+            staged: Staged | None = None, entry: str = 'daily', now=None, owner: Owner | None = None,
+            starts=process_start) -> Step:
     """Take the candidate one step along its chain, at most one spend per call.
 
-    ``rehearse(candidate, baseline)`` returns the rehearsal's report (a dict, see ``normalized``). ``qualify(candidate,
-    day)`` runs the one counted attempt and returns its outcome: 'passed', 'evidence-only' or anything else, a hold.
-    ``report(record, key)`` delivers a hold to its readers, idempotently by KEY, and returns True once delivered.
-    All three are called without the lock. ``now`` is a callable returning an aware time.
+    ``rehearse(candidate, baseline)`` returns the rehearsal's report (a dict, see ``normalized``). On a route without
+    ordinary work, ``qualify(candidate, day)`` runs the one counted attempt and returns its outcome: 'passed',
+    'evidence-only' or anything else, a hold. An ordinary route takes ``proved``, its pool and its staged identity
+    instead: its counted test and its ordinary check each run under a claim of their own, and each proof is kept only
+    once its verifier passed it. ``report(record, key)`` delivers a hold to its readers, idempotently by KEY, and
+    returns True once delivered. Every callable is called without the lock. ``entry`` records which entry claimed a
+    phase ('daily' or 'manual'): both go through this one path. ``now`` is a callable returning an aware time.
     """
     if not isinstance(route, Route) or not isinstance(look, Look):
         raise Refused('invalid release route or look')
@@ -606,9 +819,18 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
         raise Refused('a candidate must be a different artifact from its baseline')
     if not _valid_code(code):
         raise Refused('code is named by its commit and tree')
+    if entry not in ENTRIES:
+        raise Refused('an entry is daily or manual')
+    if route.ordinary:
+        if (qualify is not None or not isinstance(proved, Proved) or not isinstance(staged, Staged)
+                or not isinstance(pool, str) or not POOL.fullmatch(pool)):
+            raise Refused('an ordinary route takes its proved callables, its pool and its staged identity')
+    elif not callable(qualify) or proved is not None or pool is not None or staged is not None:
+        raise Refused('a route without ordinary work takes its counted test alone')
     now = now or (lambda: datetime.now(UTC))
     me = owner or current_owner()
-    identity = identity_of(route, candidate=candidate, baseline=baseline, code=code)
+    identity = identity_of(route, candidate=candidate, baseline=baseline, code=code, pool=pool, staged=staged)
+    reverified = _reverify(runtime, route, candidate, identity, proved) if route.ordinary else None
 
     with _locked(runtime, route.program) as place:
         if place is None:
@@ -621,18 +843,45 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
             record = Record(route.program, candidate.version, candidate.digest, look.at.astimezone(UTC).isoformat())
             _write(place, record)
         try:
-            step = _claim(place, record, route, identity, now(), me, starts)
+            step = _claim(place, record, route, identity, now(), me, starts, entry, reverified)
         except Unreadable:
             return Step('unreadable')  # a recorded outcome that is no legal transition: nothing written over it
     if step.action == REHEARSING:
         step = _run(runtime, route.program, step.record, REHEARSING,
                     lambda: _rehearsal_outcome(route, identity, rehearse, candidate, baseline))
+    elif step.action == COUNTING and route.ordinary:
+        claim = claim_of(step.record, 'counted')
+        step = _run(runtime, route.program, step.record, COUNTING,
+                    lambda: _proof_outcome('counted', claim, None, proved.count, proved.verify_counted))
     elif step.action == COUNTING:
         step = _run(runtime, route.program, step.record, COUNTING,
                     lambda: _counted_outcome(route, step.record, qualify))
+    elif step.action == CHECKING:
+        claim, counted = claim_of(step.record, 'ordinary'), counted_of(step.record)
+        step = _run(runtime, route.program, step.record, CHECKING,
+                    lambda: _proof_outcome('ordinary', claim, counted, proved.check, proved.verify_ordinary))
     if step.record is not None and step.record.stage == HELD:
         return _report(runtime, route.program, step.record, report, me, starts) or step
     return step
+
+
+def _reverify(runtime, route, candidate, identity, proved) -> tuple[bytes, bool] | None:
+    """Outside the lock: a qualified record's kept counted proof given to its verifier again, from snapshots the
+    verifier cannot change. The record's canonical bytes come back with the verdict, so the claim under the lock is
+    made only on the very record that was verified. None when there is nothing to reverify."""
+    try:
+        record = read(runtime, route.program, candidate.digest)
+    except (Unreadable, OSError, Refused):
+        return None
+    if record is None or record.stage != QUALIFIED or not _same(record.identity, identity):
+        return None
+    seen = canonical(_fields(record))
+    kept = record.counted_result
+    try:
+        said = proved.verify_counted(_snapshot(kept['claim']), _snapshot(kept['proof']))
+    except Exception:
+        return seen, False
+    return seen, _same(said, counted_of(record))
 
 
 def held_reason(reasons) -> str:
@@ -654,32 +903,34 @@ def _hold(place: Path, record: Record, stage: str, reason: str) -> Record:
     return record
 
 
-def _claim(place, record, route, identity, at, me, starts) -> Step:
+def _claim(place, record, route, identity, at, me, starts, entry='daily', reverified=None) -> Step:
     """Under the lock: apply a recorded outcome, settle a stage left by its owner, answer a terminal record only for
     its exact identity, then claim the next stage, writing it durably before any spend."""
     if record.stage in RUNNING:
         if _reconcile(place, record):
-            return _claim(place, record, route, identity, at, me, starts)
+            return _claim(place, record, route, identity, at, me, starts, entry)
         state = _owner_state(record.owner, me, starts)
         if state == 'alive':
             return Step('busy', record)
         # An owner records its outcome before it lets its token go: one seen ended may have recorded it just now.
         if _reconcile(place, record):
-            return _claim(place, record, route, identity, at, me, starts)
+            return _claim(place, record, route, identity, at, me, starts, entry)
         why = {'gone': 'its owner ended without recording an outcome'}.get(state, 'its owner cannot be read')
         return Step(HELD, _hold(place, record, record.stage, f'interrupted while {record.stage} ({why}); held for review'))
     if record.stage == HELD:
         return Step(HELD, record)
     if record.stage in (COUNTED, EVIDENCE_ONLY):
         # A terminal result answers only its own identity; any other gets no answer, and the result stays as it is.
-        return Step(record.stage if record.identity == identity else 'mismatch', record)
+        return Step(record.stage if _same(record.identity, identity) else 'mismatch', record)
     if record.version != identity['candidate']['version']:
         return Step(HELD, _hold(place, record, record.stage, 'the same digest names another version; held for review'))
-    if record.stage == REHEARSED and record.identity != identity:
-        return Step(HELD, _hold(place, record, REHEARSED, 'the route, baseline, code or contract changed since the '
-                                                          'rehearsal; held for review'))
+    if record.stage in (REHEARSED, QUALIFIED) and not _same(record.identity, identity):
+        return Step(HELD, _hold(place, record, record.stage, 'the route, baseline, code, contract, pool or staged '
+                                                             'identity changed since the rehearsal; held for review'))
     if at > record.deadline('outer'):
         return Step(HELD, _hold(place, record, record.stage, 'two hours from the look have passed; held for review'))
+    if record.stage == QUALIFIED:
+        return _claim_ordinary(place, record, at, me, entry, reverified)
     if record.stage == FOUND:
         if 'rehearsal' in record.spend:
             return Step(HELD, _hold(place, record, FOUND, 'its one rehearsal was already spent'))
@@ -693,7 +944,28 @@ def _claim(place, record, route, identity, at, me, starts) -> Step:
         return Step(HELD, _hold(place, record, REHEARSED, 'its one counted attempt was already spent'))
     record.stage, record.owner = COUNTING, _owned(me)
     record.spend['counted'] = dict(at=at.astimezone(UTC).isoformat(), day=_look_day(record))
+    if route.ordinary:
+        record.spend['counted'].update(entry=entry, claim=record.owner['token'])
     return _claimed(place, record, COUNTING)
+
+
+def _claim_ordinary(place, record, at, me, entry, reverified) -> Step:
+    """Under the lock, from a qualified record: the ordinary check's own claim, never inferred from the counted one.
+    It is made only on the very record whose counted proof was verified again outside the lock; a record that has
+    changed since is left exactly as it is, and the next entry verifies it anew."""
+    if reverified is None or reverified[0] != canonical(_fields(record)):
+        return Step(QUALIFIED, record)
+    if not reverified[1]:
+        return Step(HELD, _hold(place, record, QUALIFIED, 'its counted proof no longer verifies; held for review'))
+    if 'ordinary' in record.spend:
+        return Step(HELD, _hold(place, record, QUALIFIED, 'its one ordinary check was already spent'))
+    if at < _moment(record.spend['counted']['at']):
+        return Step(HELD, _hold(place, record, QUALIFIED, 'the clock went back before its counted claim; '
+                                                          'held for review'))
+    record.stage, record.owner = CHECKING, _owned(me)
+    record.spend['ordinary'] = dict(at=at.astimezone(UTC).isoformat(), day=_look_day(record), entry=entry,
+                                    claim=record.owner['token'])
+    return _claimed(place, record, CHECKING)
 
 
 def _claimed(place, record, stage) -> Step:
@@ -715,6 +987,9 @@ def _completion_name(record: Record, stage: str, token: str) -> str:
 
 LEGAL = {REHEARSING: (REHEARSED, HELD), COUNTING: (COUNTED, EVIDENCE_ONLY, HELD)}
 COMPLETION_KEYS = {REHEARSING: {'stage', 'rehearsal', 'hold'}, COUNTING: {'stage', 'outcome', 'hold'}}
+# An ordinary route's two proved phases: each completes with its kept result, never a callback's word.
+PROVED_LEGAL = {COUNTING: (QUALIFIED, HELD), CHECKING: (COUNTED, HELD)}
+PROVED_FIELD = {COUNTING: 'counted_result', CHECKING: 'ordinary_result'}
 
 
 def _reconcile(place: Path, record: Record) -> bool:
@@ -727,11 +1002,14 @@ def _reconcile(place: Path, record: Record) -> bool:
         outcome = _read_json(place / name)
     except FileNotFoundError:
         return False
-    if (not isinstance(outcome, dict) or not set(outcome) <= COMPLETION_KEYS[stage]
-            or outcome.get('stage') not in LEGAL[stage]
+    proved = _ordinary(record.identity) and stage in PROVED_LEGAL
+    if (not isinstance(outcome, dict)
+            or not (set(outcome) == {'stage', 'result'} | ({'hold'} if outcome.get('stage') == HELD else set())
+                    if proved else set(outcome) <= COMPLETION_KEYS.get(stage, set()))
+            or outcome.get('stage') not in (PROVED_LEGAL if proved else LEGAL).get(stage, ())
             or ('hold' in outcome) != (outcome['stage'] == HELD)
             or stage == REHEARSING and outcome['stage'] == REHEARSED and 'rehearsal' not in outcome
-            or stage == COUNTING and 'outcome' not in outcome):
+            or stage == COUNTING and not proved and 'outcome' not in outcome):
         raise Unreadable('a recorded outcome is not a legal transition')
     moved = Record(**{**record.__dict__, 'owner': None, 'stage': outcome['stage'],
                       'spend': dict(record.spend)})
@@ -739,6 +1017,10 @@ def _reconcile(place: Path, record: Record) -> bool:
         moved.rehearsal = outcome['rehearsal']
     if 'outcome' in outcome:
         moved.outcome = outcome['outcome']
+    if proved:
+        setattr(moved, PROVED_FIELD[stage], outcome['result'])
+        if outcome['stage'] == COUNTED:
+            moved.outcome = 'passed'
     if outcome['stage'] == HELD:
         hold = outcome['hold']
         if not isinstance(hold, dict) or set(hold) != {'stage', 'reason'} or hold['stage'] not in (stage, REHEARSED):
@@ -752,6 +1034,8 @@ def _reconcile(place: Path, record: Record) -> bool:
         # Bounded routes keep every outcome inside the cap; should one still not fit, the stage is never stranded:
         # it holds, small, without the evidence that did not fit.
         record.rehearsal = None
+        record.counted_result = record.ordinary_result = None
+        record.outcome = None if _ordinary(record.identity) else record.outcome
         _hold(place, record, stage, 'its recorded outcome could not be kept; held for review')
     return True
 
@@ -786,6 +1070,49 @@ def _counted_outcome(route, record, qualify) -> dict:
     return dict(stage=HELD, outcome=outcome, hold=dict(stage=COUNTING, reason=f'counted attempt: {outcome}'))
 
 
+def _proof_outcome(phase, claim, counted, produce, verify) -> dict:
+    """One proved phase, outside the lock: its callable gives a proof, its verifier judges it, and the completion
+    keeps the proof only when the verifier passed exactly this claim and this proof's canonical digest. The
+    callable and the verifier each get snapshots of their own, so neither can change what the chain checks. A
+    proof that is absent, not exact JSON or too large, and anything a verifier says other than a clean pass, keeps
+    its word alone: no payload of a failure is kept."""
+    stage = COUNTING if phase == 'counted' else CHECKING
+    passed_stage = QUALIFIED if phase == 'counted' else COUNTED
+
+    def held(word, why):
+        return dict(stage=HELD, result=dict(outcome=word),
+                    hold=dict(stage=stage, reason=f'{phase} proof {why}; held for review'))
+
+    try:
+        proof = produce(_snapshot(claim)) if counted is None else produce(_snapshot(claim), _snapshot(counted))
+    except Exception:
+        return held('incomplete', 'incomplete: its run did not finish')
+    try:
+        if type(proof) is not dict or not _exact_json(proof):
+            return held('uncertain', 'uncertain: it is not plain JSON')
+        raw = canonical(proof)
+    except (TypeError, ValueError, RecursionError):
+        return held('uncertain', 'uncertain: it is not plain JSON')
+    if len(raw) > PROOF_BYTES:
+        return held('uncertain', f'uncertain: it is larger than {PROOF_BYTES} bytes')
+    kept, digest = json.loads(raw), hashlib.sha256(raw).hexdigest()
+    try:
+        args = (_snapshot(claim), json.loads(raw)) + (() if counted is None else (_snapshot(counted),))
+        said = verify(*args)
+    except Exception:
+        return held('uncertain', 'uncertain: its verifier did not answer')
+    if (type(said) is not dict or not _exact_json(said) or set(said) != {'outcome', 'claim', 'sha256'}
+            or said['outcome'] not in RESULTS):
+        return held('uncertain', 'uncertain: its verifier gave no result')
+    if said['outcome'] != 'passed':
+        if said['claim'] is not None or said['sha256'] is not None:
+            return held('uncertain', 'uncertain: its verifier gave no result')
+        return held(said['outcome'], said['outcome'])
+    if not _same(said['claim'], claim) or said['sha256'] != digest:
+        return held('uncertain', 'uncertain: its verifier passed another claim or proof')
+    return dict(stage=passed_stage, result=dict(outcome='passed', claim=_snapshot(claim), sha256=digest, proof=kept))
+
+
 def _run(runtime, program, record, stage, work) -> Step:
     """Run a claimed stage outside the lock, record its outcome in its own completion file, then apply it if the
     lock comes within FINISH_SECONDS. Whatever fails, the token is released, so the next entry settles the stage."""
@@ -798,7 +1125,13 @@ def _run(runtime, program, record, stage, work) -> Step:
             _durable(place, name, outcome, exclusive=True)
         except Oversized:
             small = dict(stage=HELD, hold=dict(stage=stage, reason='its outcome was too large to keep'))
-            _durable(place, name, small if stage == REHEARSING else dict(small, outcome='unknown'), exclusive=True)
+            if stage == REHEARSING:
+                pass
+            elif 'result' in outcome:
+                small['result'] = dict(outcome='uncertain')
+            else:
+                small['outcome'] = 'unknown'
+            _durable(place, name, small, exclusive=True)
     except OSError:
         _release(token)
         return Step('pending', record)  # nothing recorded: the next entry finds the token ended and holds
@@ -924,7 +1257,8 @@ def status(runtime: Path, program: str, *, now=None) -> list[str]:
             if record.stage == HELD:
                 lines.append(f'{program} {record.version} held at {record.hold["stage"]} ({record.hold["reason"]})')
                 continue
-            target = {FOUND: 'rehearsed', REHEARSING: 'rehearsed', REHEARSED: 'counted', COUNTING: 'counted'}.get(record.stage)
+            target = {FOUND: 'rehearsed', REHEARSING: 'rehearsed', REHEARSED: 'counted', COUNTING: 'counted',
+                      QUALIFIED: 'checked', CHECKING: 'checked'}.get(record.stage)
             if target is not None and at > record.deadline(target):
                 late = 'stalled' if at > record.deadline('outer') else 'late'
                 lines.append(f'{program} {record.version} {late} at {record.stage} (look {record.look_at})')

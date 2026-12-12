@@ -660,6 +660,45 @@ target, late or stalled, and an unreadable journal as unreadable. The chain take
 its rehearsal, counted test and report as arguments: it has no schedule, wiring
 or publication of its own.
 
+A route may also declare ordinary work (`Route(..., ordinary=True)`, counted
+routes only). Its candidate is then counted only when its counted test and an
+ordinary check both pass, each under a claim of its own:
+`counting -> qualified -> checking -> counted`. Its identity adds the pool and the
+staged identity, which are the target, a relative entry path of at most 256
+characters and the signed release identity, to the candidate. They are bound at
+the rehearsal's claim like everything else. Each phase's spend records when it
+was claimed, the look's day, the entry (daily or manual) and the claim's own
+token.
+
+The program's four callables (`Proved`) take and return plain JSON alone, and
+the chain imports nothing of the program's. Each callable gets snapshots of its
+own. The claim it receives is projected from the record (`claim_of`): phase,
+token, `started_at`, day, pool, contract, commit, tree and candidate. Baseline,
+entry and program stay in the chain. The ordinary check receives the counted
+pass's three result fields, never its proof.
+
+The chain takes a verifier's answer only as {outcome, claim, sha256}. A pass
+counts only when the claim is exactly the one sent and the digest is the
+chain's own SHA-256 of the proof's canonical bytes: sorted keys, compact, ASCII.
+The proof must first be exact JSON, all the way down: no float, no non-string
+key, and booleans kept apart from integers. It must also fit `PROOF_BYTES`
+(12 KiB). Only a verified pass keeps its proof. Anything else keeps its word
+alone (incomplete or uncertain) and holds.
+
+Every read checks each kept result against the record's own projection of its
+claim, and the proof against its digest. It also checks that the two tokens
+differ and that the ordinary claim never starts before the counted one.
+
+Before the ordinary claim, the kept counted proof is verified again outside the
+lock. The claim is then made under the lock only on the very record that was
+verified. A changed record is left as it is, and a proof that no longer
+verifies holds. A route without ordinary work writes exactly the fields it
+always did.
+
+The largest ordinary record measured 45,056 bytes: 64 cases, a 128-character
+pool, a 256-character path and both proofs at the full 12 KiB. Held with the
+longest reason and a report intent, it is 45,772 bytes of the 64 KiB cap.
+
 ### Verification of Codex release evidence
 
 `codex_admission` has no live caller. Its inputs are observations for the
