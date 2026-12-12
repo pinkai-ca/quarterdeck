@@ -100,6 +100,13 @@ def test_repeated_provider_refusals_each_log(tmp_path, monkeypatch):
 
 
 def test_a_restart_within_the_interval_does_not_read_and_past_it_does(tmp_path, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    monkeypatch.setattr(quota, "datetime", Clock)
+    monkeypatch.setattr(quota, "time", SimpleNamespace(monotonic=lambda: 5000.0))
     pool = subscription(tmp_path)
     endpoint = Endpoint(monkeypatch)
     seat = SimpleNamespace(harness=ClaudeHarness(), pool=pool)
@@ -111,12 +118,12 @@ def test_a_restart_within_the_interval_does_not_read_and_past_it_does(tmp_path, 
     svc = service_with(tmp_path, pool)  # a restart: the in-memory pacing is gone
     quota.refresh(svc, seat, True, launched)
     assert endpoint.calls == 1, "the stored attempt time paces the first read after a restart"
-    svc.ledger.quota.usage_read(pool.name, datetime.now(timezone.utc) - timedelta(seconds=299), None)
+    svc.ledger.quota.usage_read(pool.name, NOW - timedelta(seconds=299), None)
     svc.ledger.close()
     svc = service_with(tmp_path, pool)
     quota.refresh(svc, seat, True, launched)
     assert endpoint.calls == 1
-    svc.ledger.quota.usage_read(pool.name, datetime.now(timezone.utc) - timedelta(seconds=301), None)
+    svc.ledger.quota.usage_read(pool.name, NOW - timedelta(seconds=301), None)
     svc.ledger.close()
     svc = service_with(tmp_path, pool)
     quota.refresh(svc, seat, True, launched)

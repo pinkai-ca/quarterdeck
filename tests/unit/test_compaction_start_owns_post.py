@@ -224,8 +224,14 @@ def test_a_drop_and_a_direct_write_at_each_step_reach_the_successor_once_in_orde
     assert not any(attempt.message in {*drops, *written} for attempt in w.svc.attempts.all()), 'nor typed anywhere'
     assert len(written) == len(STEPS) and [w.svc.store.get(i).body for i in written] == [
         f'Synthetic direct write at the {step}' for step in STEPS]
-    w.svc.file_drops()
-    w.svc.file_drops()  # a second filing saves nothing again
+    w.svc.drop_filer = post.FilingSlice(operations=1)
+    for _ in range(2):  # a second complete scan saves nothing again
+        for _ in range(1000):
+            w.svc.file_drops()
+            if w.svc.drop_filer.steps is None:
+                break
+        else:
+            pytest.fail('filing scan did not finish')
     compaction.tick(w.seat)  # adopts the successor
     assert compaction.load(w.svc.runtime, w.seat.name)['transition'] is None
     unread = [m.id for m in w.svc.attempts.undelivered(w.svc.store, w.seat.name) if m.sender in ('operator', 'issuer')]

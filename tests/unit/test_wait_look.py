@@ -11,7 +11,9 @@ import json
 import os
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,7 +32,29 @@ def short_tick(monkeypatch):
     monkeypatch.setattr(post, "POST_TIMESTAMP_TICK_NS", TICK)
 
 
-def test_a_settled_look_reads_the_attempts_once_while_nothing_changes(tmp_path: Path, short_tick):
+@pytest.fixture
+def watch_clock(monkeypatch):
+    """Advance rescan and wait deadlines together. Keep filesystem stamps on their own clock."""
+    start = datetime.now()
+    elapsed = 0.0
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = start + timedelta(seconds=elapsed)
+            return value if tz is None else value.astimezone(tz)
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    clock = SimpleNamespace(time=time.time, time_ns=time.time_ns, monotonic=lambda: elapsed, sleep=advance)
+    monkeypatch.setattr(post, "datetime", Clock)
+    monkeypatch.setattr(post, "time", clock)
+    return clock
+
+
+def test_a_settled_look_reads_the_attempts_once_while_nothing_changes(tmp_path: Path, short_tick, watch_clock):
     store, attempts = Store(tmp_path), post.Attempts(tmp_path)
     question = store.new("question", "operator", "desk", "Which branch?")
     attempts.open(question, "desk", None, None, None)
@@ -60,17 +84,19 @@ def test_a_new_attempt_and_a_rewritten_one_are_both_seen(tmp_path: Path, short_t
     assert look.latest() == {one.id: "watch", two.id: None} and look.full_reads == 3
 
 
-def test_a_recent_change_is_never_trusted(tmp_path: Path):
+def test_a_recent_change_is_never_trusted(tmp_path: Path, watch_clock):
     # The real two-second tick: a folder changed within it is read in full on every look.
     store, attempts = Store(tmp_path), post.Attempts(tmp_path)
     attempts.open(store.new("question", "operator", "desk", "one"), "desk", None, None, None)
+    changed = attempts.dir.stat().st_ctime_ns
+    watch_clock.time_ns = lambda: changed + post.POST_TIMESTAMP_TICK_NS - 1
     look = post.AttemptsLook(attempts)
     for _ in range(3):
         look.latest()
     assert look.full_reads == 3
 
 
-def test_a_retirement_batch_is_seen(tmp_path: Path, short_tick):
+def test_a_retirement_batch_is_seen(tmp_path: Path, short_tick, watch_clock):
     store, attempts = Store(tmp_path), post.Attempts(tmp_path)
     attempts.open(store.new("question", "operator", "desk", "one"), "desk", None, None, None)
     index = tmp_path / "post" / "retired" / "index"
@@ -86,7 +112,7 @@ def test_a_retirement_batch_is_seen(tmp_path: Path, short_tick):
     assert look.full_reads == 2, "a new batch in the retired index moves its folder's times"
 
 
-def test_an_edit_in_place_is_seen_by_the_full_read_within_the_rescan_period(tmp_path: Path, short_tick):
+def test_an_edit_in_place_is_seen_by_the_full_read_within_the_rescan_period(tmp_path: Path, short_tick, watch_clock):
     store, attempts = Store(tmp_path), post.Attempts(tmp_path)
     question = store.new("question", "operator", "desk", "one")
     opened = attempts.open(question, "desk", None, None, None)
@@ -99,12 +125,14 @@ def test_an_edit_in_place_is_seen_by_the_full_read_within_the_rescan_period(tmp_
     with open(opened.path, "r+") as handle:  # no framework writer does this; the full read still sees it
         handle.write(json.dumps(data, indent=2) + "\n")
     assert os.stat(attempts.dir).st_mtime_ns == folder_times, "an edit in place leaves the folder's times"
+    watch_clock.sleep(0.299)
     assert look.latest() == {question.id: None}, "inside the rescan period the settled reading stands"
-    time.sleep(0.35)
+    watch_clock.sleep(0.002)
     assert look.latest() == {question.id: "blind"} and look.full_reads == 2
 
 
-def test_the_waiting_watch_reads_the_attempts_once_and_delivers_an_arrival_once(tmp_path: Path, short_tick, monkeypatch):
+def test_the_waiting_watch_reads_the_attempts_once_and_delivers_an_arrival_once(
+        tmp_path: Path, short_tick, monkeypatch, watch_clock):
     store, attempts = Store(tmp_path), post.Attempts(tmp_path)
     old = store.new("question", "operator", "desk", "already printed")
     attempts.close(attempts.open(old, "desk", None, None, None), "watch", "printed by qd inbox --wait")
@@ -113,21 +141,36 @@ def test_the_waiting_watch_reads_the_attempts_once_and_delivers_an_arrival_once(
     original = post.Attempts._all_current
 
     def counted(self, **kwargs):
-        reads.append(time.monotonic())
+        reads.append(watch_clock.monotonic())
         return original(self, **kwargs)
 
     monkeypatch.setattr(post.Attempts, "_all_current", counted)
     assert post.wait_batch(tmp_path, "desk", interval=0.02, stop_after=0.6) is None
-    assert len(reads) <= 2, f"an idle wait of about 30 checks read the attempts in full {len(reads)} times"
+    assert watch_clock.monotonic() >= 0.6
+    assert 1 <= len(reads) <= 2, f"an idle wait of about 30 checks read the attempts in full {len(reads)} times"
 
     reads.clear()
     found = {}
+    idle, published = threading.Event(), threading.Event()
+    advance = watch_clock.sleep
+
+    def after_empty_check(interval):
+        idle.set()
+        assert published.wait(60)
+        advance(interval)
+
+    watch_clock.sleep = after_empty_check
     waiting = threading.Thread(target=lambda: found.setdefault(
         "batch", post.wait_batch(tmp_path, "desk", interval=0.02, stop_after=5)))
     waiting.start()
-    time.sleep(0.4)
-    arrival = Store(tmp_path).new("question", "operator", "desk", "new")
-    waiting.join(10)
+    try:
+        assert idle.wait(60)
+        arrival = Store(tmp_path).new("question", "operator", "desk", "new")
+    finally:
+        published.set()
+        waiting.join(60)
+        watch_clock.sleep = advance
+    assert not waiting.is_alive()
     messages, opened = found["batch"]
     assert [m.id for m in messages] == [arrival.id], "the arrival alone, and the printed message never again"
     assert [(a.message, a.result) for a in opened] == [(arrival.id, None)]
@@ -136,7 +179,7 @@ def test_the_waiting_watch_reads_the_attempts_once_and_delivers_an_arrival_once(
 
 
 def test_a_waiting_watch_lists_imports_and_forwarded_once_a_check_never_once_a_message(tmp_path: Path, short_tick,
-                                                                                         monkeypatch):
+                                                                                       monkeypatch, watch_clock):
     # Every message ever addressed to the seat is judged on each check; none of them is walked to its absent
     # imports or forwarded file. Those folders are listed once in the check's reading pass instead.
     store, attempts = Store(tmp_path), post.Attempts(tmp_path)

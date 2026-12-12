@@ -8,6 +8,8 @@ it. A synthetic drydock copy, its worker-1 jailed; no program runs.
 from __future__ import annotations
 
 from pathlib import Path
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,6 +59,9 @@ def test_a_report_filed_in_a_pass_is_in_the_jailed_seats_view_before_the_passs_n
     post_view.refresh(svc.runtime, "worker-1")  # the view as it stood when the order was typed
     report = posted(svc, "worker-1", order)
     assert in_drop(svc, "worker-1", report) and not in_view(svc, "worker-1", report)
+    # Keep the operation budget and the real pass order. A slow filesystem must
+    # not decide whether this small scan can finish before the views duty.
+    monkeypatch.setattr(post, "time", SimpleNamespace(monotonic=lambda: 0.0, time=time.time, time_ns=time.time_ns))
     seen = []
     # Before every duty of the pass up to the deliveries, record where the report is: in the drop, in the view, or in
     # neither. The pass drains the drops before its first duty and after each, through the same filing step.
@@ -107,8 +112,12 @@ def test_a_held_drop_refreshes_no_view_and_a_failing_view_never_stops_the_filing
     junk.write_text("{")
     refreshed = []
     monkeypatch.setattr(post_view, "refresh", lambda runtime, seat, snapshot=None: refreshed.append(seat))
-    for _ in range(5):  # slices enough to reach the held file
+    for _ in range(50):
         svc.file_drops()
+        if svc.drop_filer.steps is None:
+            break
+    else:
+        pytest.fail("filing never finished its scan of the held drop")
     assert junk.is_file() and refreshed == [], "a held file stays in the drop: nothing left it"
     junk.unlink()
 

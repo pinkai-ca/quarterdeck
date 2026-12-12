@@ -68,7 +68,8 @@ def test_invalid_or_unowned_snapshot_requires_the_ordinary_independent_reader(li
     elif change=='source':monkeypatch.setattr(presentation,'framework_stamp',lambda:['different code'])
     elif change=='heartbeat':beat_everywhere(ship.runtime,'malformed')
     elif change=='busy':
-        stamp=(datetime.now(timezone.utc)-timedelta(seconds=20)).isoformat()
+        observed = datetime.now(timezone.utc)
+        stamp=(observed-timedelta(seconds=20)).isoformat()
         beat_everywhere(ship.runtime,f'{os.getpid()} {stamp}\n')
     elif change=='death':lock.close()
     elif change=='handoff':
@@ -93,7 +94,7 @@ def test_invalid_or_unowned_snapshot_requires_the_ordinary_independent_reader(li
     assert presentation.cached_line(ship.folder) is None
     if change=='death':assert watch.facts(ship,SimpleNamespace()).line().startswith('SERVICE DOWN')  # law: nothing-waits-silently
     if change=='heartbeat':assert 'heartbeat unknown' in watch.service_state(ship.runtime)
-    if change=='busy':assert watch.service_state(ship.runtime).startswith('busy 20')
+    if change=='busy':assert watch.service_state(ship.runtime, now=observed) == 'busy 20s'
 
 
 def test_bare_installed_file_without_record_keeps_checkout_snapshot(live):

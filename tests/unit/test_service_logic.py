@@ -9,25 +9,29 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from quarterdeck import delivery_record, post
+from quarterdeck.harness import synthetic_record
 from quarterdeck.harness.synthetic_record import ClaudeShape
 from quarterdeck.harness.fake import FakeHarness
 from quarterdeck.post import Message, Store
 from quarterdeck.service import Service
 
 
-def test_receipt_matches_the_message_id_and_distinguishes_queue_acceptance(tmp_path: Path) -> None:
+def test_receipt_matches_the_message_id_and_distinguishes_queue_acceptance(tmp_path: Path, monkeypatch) -> None:
     store = Store(tmp_path)
     earlier = store.new("order", "desk", "maker", "done")
+    at = earlier.at.astimezone(timezone.utc)
+    monkeypatch.setattr(synthetic_record, "now", lambda: at)
     record = ClaudeShape(tmp_path / "home", Path("/work"), "s1", "fake-1")
     record.begin(post.typed([earlier]), "fake-1", "low")
     record.end("ok")
-    since = datetime.now(timezone.utc) - timedelta(seconds=1)
+    since = at - timedelta(seconds=1)
     later = store.new("order", "desk", "maker", "done")  # the same body, another id
     assert delivery_record.receipt(FakeHarness(), record.path, earlier, since) == "delivered"
     assert delivery_record.receipt(FakeHarness(), record.path, later, since) is None  # law: one-door
     # an input older than the attempt proves nothing about it
-    assert delivery_record.receipt(FakeHarness(), record.path, earlier, datetime.now(timezone.utc) + timedelta(seconds=5)) is None
+    assert delivery_record.receipt(FakeHarness(), record.path, earlier, at + timedelta(seconds=5)) is None
     # queued, not yet an input: still taken
+    at = later.at.astimezone(timezone.utc)
     record.begin("something else", "fake-1", "low")
     record.queued(post.typed([later]))
     assert delivery_record.receipt(FakeHarness(), record.path, later, since) == "queued"
