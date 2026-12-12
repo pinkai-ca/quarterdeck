@@ -200,7 +200,9 @@ def test_an_oversized_access_token_is_not_decoded(tmp_path):
 
 
 @pytest.mark.parametrize('mode', [0o770, 0o755 | 0o002, 0o720], ids=['group writable', 'others writable', 'group w'])
-def test_a_folder_others_can_write_is_unreadable(tmp_path, mode):
+def test_a_folder_others_can_write_is_unreadable(tmp_path, monkeypatch, mode):
+    from quarterdeck.harness import private_group
+    monkeypatch.setattr(private_group, 'is_private', lambda gid, uid=None: False)  # a shared group
     folder = tmp_path / 'home'
     folder.mkdir()
     path = auth(folder, data=good())
@@ -296,3 +298,160 @@ def test_a_folder_whose_metadata_cannot_be_read_is_unreadable_and_leaks_nothing(
         codex_sign_in.reading(path, NOW)
     assert MARKER not in str(raised.value) and raised.value.__cause__ is None
     assert len(os.listdir('/proc/self/fd')) == before, 'the folder is closed on this path too'
+
+
+
+# -- group write only for this user's private primary group; no access ACL -----------------------------------------
+
+def accounts(*entries):
+    return [SimpleNamespace(pw_name=name, pw_uid=uid, pw_gid=gid) for name, uid, gid in entries]
+
+
+@pytest.fixture
+def lookups(monkeypatch):
+    """The system's account lookups, as the test sets them: this user alone in their own primary group."""
+    from quarterdeck.harness import private_group
+    me, gid = os.getuid(), os.getgid()
+    state = SimpleNamespace(accounts=accounts(('generated-user', me, gid), ('root', 0, 0)), members=[],
+                            fail=None)
+
+    def getpwall():
+        if state.fail == 'accounts':
+            raise OSError('generated lookup failure')
+        return state.accounts
+
+    def getgrgid(number):
+        if state.fail == 'group':
+            raise KeyError(number)
+        return SimpleNamespace(gr_gid=number, gr_mem=list(state.members))
+    monkeypatch.setattr(private_group.pwd, 'getpwall', getpwall)
+    monkeypatch.setattr(private_group.grp, 'getgrgid', getgrgid)
+    monkeypatch.setattr(private_group, 'local_only', lambda: state.fail != 'sources')
+    return state
+
+
+def group_writable(tmp_path, mode=0o770):
+    folder = tmp_path / 'home'
+    folder.mkdir()
+    path = auth(folder, data=good())
+    folder.chmod(mode)
+    return folder, path
+
+
+def test_a_private_primary_group_may_write_the_folder(tmp_path, lookups):
+    folder, path = group_writable(tmp_path)
+    try:
+        assert word(path) == 'valid'
+    finally:
+        folder.chmod(0o700)
+
+
+@pytest.mark.parametrize('case', ['a member listed', 'this user listed', 'another account shares it',
+                                  'not the primary group', 'two accounts with this id', 'accounts lookup fails',
+                                  'group lookup fails', 'a source beyond the local ones'])
+def test_a_group_that_is_not_proved_private_is_unreadable(tmp_path, lookups, case):
+    me, gid = os.getuid(), os.getgid()
+    if case == 'a member listed':
+        lookups.members = ['someone-else']
+    elif case == 'this user listed':
+        lookups.members = ['generated-user']  # the member list must be empty
+    elif case == 'another account shares it':
+        lookups.accounts = accounts(('generated-user', me, gid), ('generated-other', me + 1, gid))
+    elif case == 'not the primary group':
+        lookups.accounts = accounts(('generated-user', me, gid + 1))
+    elif case == 'two accounts with this id':
+        lookups.accounts = accounts(('generated-user', me, gid), ('generated-alias', me, gid))
+    elif case == 'accounts lookup fails':
+        lookups.fail = 'accounts'
+    elif case == 'group lookup fails':
+        lookups.fail = 'group'
+    else:
+        lookups.fail = 'sources'
+    folder, path = group_writable(tmp_path)
+    try:
+        assert word(path) == 'unreadable'
+    finally:
+        folder.chmod(0o700)
+
+
+def test_others_write_is_unreadable_even_for_a_private_group(tmp_path, lookups):
+    folder, path = group_writable(tmp_path, 0o772)
+    try:
+        assert word(path) == 'unreadable'
+    finally:
+        folder.chmod(0o700)
+
+
+@pytest.mark.parametrize(('answer', 'expected'), [
+    ('present', 'unreadable'), ('no attribute', 'valid'), ('not supported', 'unreadable'),
+    ('denied', 'unreadable'), ('malformed', 'unreadable')],
+    ids=['an access ACL', 'no ACL', 'ACLs not supported', 'ACL read denied', 'an unexpected answer'])
+def test_an_access_acl_or_doubt_about_one_is_unreadable(tmp_path, monkeypatch, answer, expected):
+    import errno
+
+    def listxattr(fd):
+        assert isinstance(fd, int), 'read through the folder\'s own descriptor'
+        if answer == 'present':
+            return ['user.generated', 'system.posix_acl_access']
+        if answer == 'no attribute':
+            return ['user.generated']
+        if answer == 'malformed':
+            raise ValueError('generated')
+        raise OSError({'not supported': errno.ENOTSUP, 'denied': errno.EACCES}[answer], 'generated')
+    monkeypatch.setattr(codex_sign_in.os, 'listxattr', listxattr)
+    assert word(auth(tmp_path, data=good())) == expected
+
+
+def test_a_private_group_reading_still_only_informs_recovery(recovering, lookups, monkeypatch):
+    auth_failure, seat_on, holder, path = recovering
+    folder = path.parent / 'home'
+    folder.mkdir()
+    import time
+    data = good()
+    data['tokens']['access_token'] = jwt(exp=int(time.time()) + 3600)
+    holder['path'] = auth(folder, data=data)
+    folder.chmod(0o770)
+    try:
+        observation = auth_failure.pool_observation(seat_on(POOL))
+        assert observation[0] == 'reported valid' and observation[0] not in auth_failure.USABLE
+    finally:
+        folder.chmod(0o700)
+
+
+
+@pytest.mark.parametrize(('config', 'socket', 'expected'), [
+    ('passwd: files systemd\ngroup: files systemd\n', False, True),
+    ('passwd: files\ngroup: files [SUCCESS=merge] systemd\n', False, True),
+    ('passwd: files systemd sss\ngroup: files systemd sss\n', False, True),
+    ('passwd: files systemd sss\ngroup: files systemd sss\n', True, False),
+    ('passwd: files ldap\ngroup: files\n', False, False),
+    ('passwd: compat\ngroup: compat\n', False, False),
+    ('passwd: files\n', False, False),
+    ('passwd: files\npasswd: ldap\ngroup: files\n', False, False),
+    ('passwd:\ngroup: files\n', False, False),
+], ids=['files and systemd', 'an action spec', 'sss without its socket', 'sss with its socket', 'ldap', 'compat',
+        'no group line', 'named twice', 'no source'])
+def test_the_lookups_count_only_where_every_source_is_local(tmp_path, monkeypatch, config, socket, expected):
+    from quarterdeck.harness import private_group
+    conf = tmp_path / 'nsswitch.conf'
+    conf.write_text('# generated\n' + config)
+    conf.chmod(0o644)
+    sss = tmp_path / 'nss'
+    if socket:
+        sss.write_text('')
+    monkeypatch.setattr(private_group, 'NSSWITCH', str(conf))
+    monkeypatch.setattr(private_group, 'SSS_SOCKET', str(sss))
+    monkeypatch.setattr(private_group, 'SYSTEM_UID', os.getuid())  # the generated file is this user's
+    assert private_group.local_only() is expected
+
+
+def test_a_name_service_configuration_that_is_not_root_s_or_is_writable_is_no_proof(tmp_path, monkeypatch):
+    from quarterdeck.harness import private_group
+    conf = tmp_path / 'nsswitch.conf'
+    conf.write_text('passwd: files\ngroup: files\n')
+    conf.chmod(0o644)
+    monkeypatch.setattr(private_group, 'NSSWITCH', str(conf))
+    assert private_group.local_only() is False, 'not root\'s'
+    monkeypatch.setattr(private_group, 'SYSTEM_UID', os.getuid())
+    conf.chmod(0o666)
+    assert private_group.local_only() is False, 'writable by others'

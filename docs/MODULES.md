@@ -297,6 +297,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `claude_extra_usage.py` | timestamped refusal metadata, status and doctor wording, and durable private Desk notices |
 | `claude_sign_in.py` | Claude access and renewal evidence for login alerts, usage preflight and resting subscription identity |
 | `codex_sign_in.py` | the Codex pool's sign-in, read narrowly from its own auth file (no link, this user's, mode 0600, bounded; only the access token's end decoded, in memory) into the shared sign-in evidence and words |
+| `private_group.py` | whether a group is this user's own private primary group, proved through the system's own lookups while the name service answers from local sources alone |
 | `sign_in_readers.py` | which adapters read their pool's sign-in through a protected reading of their own file, and that reading |
 | `claude_screen_forms.py` | Claude Code's measured startup and transcript stops and empty retry hint for the door and launch check |
 | `claude_statusline.py` | Claude Code's default footer, run as a standalone standard-library script |

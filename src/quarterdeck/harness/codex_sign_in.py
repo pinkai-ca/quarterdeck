@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import stat
 
+from . import private_group
 from .claude_sign_in import SignIn, Unreadable
 
 MAX_BYTES = 64 * 1024
@@ -35,6 +36,16 @@ SUBSCRIPTION = (None, 'chatgpt')  # auth_mode: absent with tokens, or the ChatGP
 OTHER_ACCESS = ('OPENAI_API_KEY', 'agent_identity', 'personal_access_token', 'bedrock_api_key', 'bedrock_access_keys')
 MARGIN = 10 * 60  # seconds before its end at which an access token is taken as ended: renewable, never valid
 # (wider than the program's own five-minute refresh window, so 'valid' never names a token about to be renewed)
+
+
+def _no_access_acl(fd: int) -> bool:
+    """The folder carries no access ACL: with one, its group bits are only a mask, and a named user could write
+    through them. Proved by the folder's own attribute list, read through its descriptor; a list that cannot be read
+    is not proof."""
+    try:
+        return 'system.posix_acl_access' not in os.listxattr(fd)
+    except Exception:
+        return False
 
 
 def _snapshot(source: Path) -> bytes:
@@ -52,8 +63,14 @@ def _snapshot(source: Path) -> bytes:
             info = os.fstat(folder)
         except Exception:
             raise Unreadable('the auth file\'s folder could not be read') from None
-        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        if info.st_uid != os.getuid() or info.st_mode & 0o002:
             raise Unreadable('the auth file\'s folder is not this user\'s alone')
+        if info.st_mode & 0o020 and not private_group.is_private(info.st_gid):
+            # Group write only for this user's own private primary group (harness.private_group); anything less,
+            # or a lookup that fails, is not proof.
+            raise Unreadable('the auth file\'s folder is not this user\'s alone')
+        if not _no_access_acl(folder):
+            raise Unreadable('the auth file\'s folder carries an access list, or its list cannot be read')
         try:
             fd = os.open(source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=folder)
         except FileNotFoundError:
