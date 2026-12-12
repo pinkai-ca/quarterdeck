@@ -48,7 +48,10 @@ def _snapshot(source: Path) -> bytes:
     except Exception:
         raise Unreadable('the auth file\'s folder could not be opened') from None
     try:
-        info = os.fstat(folder)
+        try:
+            info = os.fstat(folder)
+        except Exception:
+            raise Unreadable('the auth file\'s folder could not be read') from None
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise Unreadable('the auth file\'s folder is not this user\'s alone')
         try:

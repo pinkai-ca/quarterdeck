@@ -276,3 +276,23 @@ def test_login_needed_is_unchanged_for_a_codex_pool(tmp_path, monkeypatch):
     ship = SimpleNamespace(pools={'generated': POOL})
     monkeypatch.setattr(credential, 'pool_file', lambda pool: path)
     assert credential.login_needed(ship, NOW) == [], 'the grant kind decides it, as before: never from this word'
+
+
+def test_a_folder_whose_metadata_cannot_be_read_is_unreadable_and_leaks_nothing(tmp_path, monkeypatch):
+    folder = tmp_path / 'home'
+    folder.mkdir(mode=0o700)
+    path = auth(folder, data=good())
+    real = os.fstat
+
+    def fstat(fd):
+        import stat as stat_module
+        if stat_module.S_ISDIR(real(fd).st_mode):
+            raise OSError(5, MARKER)  # the folder's own metadata fails; its message must reach nothing
+        return real(fd)
+    monkeypatch.setattr(codex_sign_in.os, 'fstat', fstat)
+    before = len(os.listdir('/proc/self/fd'))
+    assert word(path) == 'unreadable'
+    with pytest.raises(claude_sign_in.Unreadable) as raised:
+        codex_sign_in.reading(path, NOW)
+    assert MARKER not in str(raised.value) and raised.value.__cause__ is None
+    assert len(os.listdir('/proc/self/fd')) == before, 'the folder is closed on this path too'
