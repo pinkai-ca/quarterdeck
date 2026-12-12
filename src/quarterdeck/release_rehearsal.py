@@ -59,6 +59,11 @@ class Refused(ShipError):
     """The rehearsal cannot establish what it needs, and nothing of it starts or continues."""
 
 
+class ServerUnproved(Refused):
+    """A private server whose identity cannot be recorded (no process, or one whose start cannot be read), or a recorded
+    socket that now answers as another process: nothing goes on, and the run holds."""
+
+
 class HeldBeforeLaunch(Refused):
     """An adapter's start refused before anything was launched, for a reason that holds the whole run (its offline
     prerequisite is missing, or its program no longer verifies): the start is never counted as launched or read, and
@@ -319,14 +324,24 @@ class Servers:
         self.written: set[tuple] = set()
 
     def started(self, socket: str | None, pid: int | None) -> None:
-        if not socket or pid is None or (start := _start_time(pid)) is None:
-            return
-        if (str(socket), int(pid), start) in self.written:
+        """Record SOCKET's server, once and for good: a missing identity, or a recorded socket answering as another
+        process, raises ServerUnproved and is never written over."""
+        if not socket or type(pid) is not int or pid <= 0:
+            raise ServerUnproved('a private server has no process to record')
+        if (start := _start_time(pid)) is None:
+            raise ServerUnproved("a private server's process identity could not be read")
+        if (str(socket), pid, start) in self.written:
             return  # recorded already: an unchanged server is never written again
+        entries = _server_records(self.path)
+        for entry in entries:
+            if entry['socket'] == str(socket):
+                if (entry['pid'], entry['start']) != (pid, start):
+                    raise ServerUnproved('a recorded server socket now answers as another process')
+                self.written.add((str(socket), pid, start))
+                return
         self.folder.mkdir(mode=0o700, exist_ok=True)
         _private_directory(self.folder)
-        entries = [entry for entry in _server_records(self.path) if entry.get('socket') != socket]
-        entries.append(dict(socket=str(socket), pid=int(pid), start=start))
+        entries.append(dict(socket=str(socket), pid=pid, start=start))
         temporary = self.path.with_suffix('.new')
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'w') as stream:
@@ -334,7 +349,7 @@ class Servers:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, self.path)
-        self.written.add((str(socket), int(pid), start))
+        self.written.add((str(socket), pid, start))
 
 
 def _server_records(path: Path) -> list[dict]:
@@ -385,7 +400,10 @@ def close_servers(root: Path, path: Path, *, wait: float = 5.0) -> str | None:
     if _sockets_in(path) - set(recorded):
         return 'it holds a server socket the rehearsal never recorded'
     for socket, entry in recorded.items():
-        alive = _start_time(entry['pid']) == entry['start']  # the recorded process itself, by pid and start time
+        state = process_state(entry['pid'], entry['start'])  # the recorded process itself, by pid and start time
+        if state == 'unreadable':
+            return "a recorded server's process could not be read, so its end is not proved"
+        alive = state == 'alive'
         if not os.path.lexists(socket):
             if alive:
                 return 'a recorded server is still running though its socket is gone'
@@ -405,10 +423,10 @@ def close_servers(root: Path, path: Path, *, wait: float = 5.0) -> str | None:
         except (OSError, subprocess.TimeoutExpired):
             return 'its server would not end'
         deadline = time.monotonic() + wait
-        while _start_time(entry['pid']) == entry['start'] and time.monotonic() < deadline:
+        while process_state(entry['pid'], entry['start']) == 'alive' and time.monotonic() < deadline:
             time.sleep(0.1)
-        if _start_time(entry['pid']) == entry['start']:
-            return 'its server would not end'
+        if (ended := process_state(entry['pid'], entry['start'])) != 'gone':
+            return 'its server would not end' if ended == 'alive' else "its server's end could not be read"
     return None
 
 
@@ -439,6 +457,22 @@ def sweep(root: Path) -> list[dict]:
     with suppress(FileNotFoundError, OSError):
         (root / SERVERS).rmdir()  # only when empty: a kept disposable's record stays with it
     return found
+
+
+def process_state(pid: int, start: str) -> str:
+    """A recorded process, by pid and start time: 'alive', 'gone' (no such process, or its pid now names another),
+    or 'unreadable' (it may still run, and nothing proves it ended)."""
+    try:
+        text = Path(f'/proc/{pid}/stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return 'gone'
+    except OSError:
+        return 'unreadable'
+    try:
+        now = text.rsplit(')', 1)[1].split()[19]
+    except IndexError:
+        return 'unreadable'
+    return 'alive' if now == start else 'gone'
 
 
 def _start_time(pid: int) -> str | None:
@@ -634,7 +668,9 @@ def _run(origin, program, candidate, baseline, live, root, invoke, now, code, re
                 result.versions[side]['live'] = dict(held='the candidate\'s live part never started; nothing typed')
                 continue
             gate.bind(side, bundle)
-            result.versions[side]['live'] = _live(origin, rehearsal, bundle, root, result, invoke, gate)
+            result.versions[side]['live'] = live = _live(origin, rehearsal, bundle, root, result, invoke, gate)
+            if side == 'candidate' and (why := live_cleanup_unresolved(live)) is not None:
+                raise Refused(f"live turns hold: the candidate's live teardown is unresolved ({why}); no baseline")
     observed = {side: rehearsal.observations(version) for side, version in result.versions.items()}
     result.observations = compare(observed, (*rehearsal.OBSERVATIONS,
                                              *getattr(rehearsal, 'SETTING_OBSERVATIONS', ())))
@@ -650,6 +686,17 @@ def _run(origin, program, candidate, baseline, live, root, invoke, now, code, re
     for name, why in getattr(rehearsal, 'incomplete', lambda versions: {})(result.versions).items():
         if name in result.observations:  # read, but not on every sample or not from the bound program
             result.observations[name].update(label='unknown', incomplete=why)
+
+
+def live_cleanup_unresolved(live: dict) -> str | None:
+    """Why a live part's teardown is not proved, or None: its disposable gone, nothing of it left."""
+    if (live.get('teardown') or {}).get('retained'):
+        return 'its disposable was kept'
+    if live.get('server_unproved'):
+        return live['server_unproved']
+    if any((live.get('left') or {}).values()):
+        return 'something of it was left: ' + ', '.join(f'{key} {value}' for key, value in live['left'].items() if value)
+    return None
 
 
 def grids_incomplete(result: Result) -> str | None:
@@ -756,6 +803,8 @@ def _startup(rehearsal, bundle: Bundle, sample, root: Path, result: Result, sett
                                          **({'setting': setting} if setting is not None else {})))
     except HeldBeforeLaunch as error:
         reading.update(verdict='held', reason=str(error), launched=False)
+    except ServerUnproved as error:  # its server is not the one recorded, or could not be: the run holds
+        reading.update(verdict='not-reached', reason=str(error), server_unproved=str(error))
     except Refused as error:
         reading.update(verdict='not-reached', reason=str(error))
     except Exception as error:
@@ -785,6 +834,8 @@ def _startup(rehearsal, bundle: Bundle, sample, root: Path, result: Result, sett
 
 def cleanup_unresolved(reading: dict) -> str | None:
     """Why a start's cleanup is not proved, or None: its folder removed and nothing of it left."""
+    if reading.get('server_unproved'):
+        return reading['server_unproved']
     removed = reading.get('removed') or {}
     if removed.get('removed') is False:
         return removed.get('retained') or 'its folder was not removed'

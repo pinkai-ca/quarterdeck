@@ -528,3 +528,116 @@ def test_no_server_answering_proves_nothing_while_the_recorded_process_runs(reco
     process.kill()
     process.wait()
     assert rr.close_servers(root, place) is None
+
+
+# -- one immutable record per server, and a process that cannot be read is no proof of its end ---------------------
+
+def test_a_server_without_a_process_or_a_readable_start_is_never_recorded(tmp_path, monkeypatch):
+    root = rr.disposable_root(tmp_path / 'tmp')
+    place = plant(root, f'{rr.STARTUP_PREFIX}id-000000')
+    servers = rr.Servers(root, place)
+    for pid in (None, 0, -1, '123', True):
+        with pytest.raises(rr.ServerUnproved, match='no process to record'):
+            servers.started('/generated/socket', pid)
+    monkeypatch.setattr(rr, '_start_time', lambda pid: None)
+    with pytest.raises(rr.ServerUnproved, match='could not be read'):
+        servers.started('/generated/socket', os.getpid())
+    assert not (root / rr.SERVERS).exists(), 'nothing written'
+
+
+def test_a_recorded_socket_is_never_rebound_to_another_process(tmp_path):
+    root = rr.disposable_root(tmp_path / 'tmp')
+    place = plant(root, f'{rr.STARTUP_PREFIX}bound-000000')
+    rr.Servers(root, place).started('/generated/socket', os.getpid())
+    before = (root / rr.SERVERS / f'{place.name}.json').read_bytes()
+    other = subprocess.Popen(['sleep', '600'])
+    try:
+        with pytest.raises(rr.ServerUnproved, match='answers as another process'):
+            rr.Servers(root, place).started('/generated/socket', other.pid)  # a fresh record object: read from disk
+    finally:
+        other.kill()
+        other.wait()
+    assert (root / rr.SERVERS / f'{place.name}.json').read_bytes() == before, 'the first identity stands'
+    rr.Servers(root, place).started('/generated/socket', os.getpid())  # the same identity: accepted, not rewritten
+    assert (root / rr.SERVERS / f'{place.name}.json').read_bytes() == before
+
+
+def test_a_process_reads_alive_gone_or_unreadable(monkeypatch):
+    me = rr._start_time(os.getpid())
+    assert rr.process_state(os.getpid(), me) == 'alive'
+    assert rr.process_state(os.getpid(), str(int(me) + 1)) == 'gone', 'its pid now names another process'
+    finished = subprocess.Popen(['true'])
+    finished.wait()
+    assert rr.process_state(finished.pid, '1') == 'gone'
+    real = Path.read_text
+
+    def unreadable(self, *args, **kwargs):
+        if str(self).startswith('/proc/'):
+            raise PermissionError('generated')
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', unreadable)
+    assert rr.process_state(os.getpid(), me) == 'unreadable'
+
+
+def test_a_recorded_process_that_cannot_be_read_keeps_its_disposable(recorded_process, monkeypatch):
+    root, place, process = recorded_process
+    monkeypatch.setattr(rr, 'process_state', lambda pid, start: 'unreadable')
+    assert 'could not be read' in rr.close_servers(root, place)
+    [found] = rr.sweep(root)
+    assert found['removed'] is False and place.is_dir()
+
+
+@pytest.mark.parametrize('case', ['no server pid', 'no record'])
+def test_the_codex_start_holds_before_its_window_without_a_recorded_server(tmp_path, case):
+    from types import SimpleNamespace as NS
+    windows = []
+
+    class Fake:
+        socket = str(tmp_path / 'socket')
+        def new_session(self, *a, **k): pass
+        def new_window(self, *a, **k): windows.append(True)
+        def server_pid(self): return None if case == 'no server pid' else os.getpid()
+        def close(self): return True
+    (tmp_path / 'bundle' / 'bin').mkdir(parents=True)
+    (tmp_path / 'bundle' / 'bin' / 'codex').write_text('generated')
+    bundle = NS(pin=NS(path=tmp_path / 'bundle' / 'bin' / 'codex'), digest='d' * 64)
+    place = tmp_path / 'place'
+    place.mkdir()
+    with pytest.raises(rr.HeldBeforeLaunch):
+        cr.startup(bundle, cr.Sample(80, 40, 'fixed-80'), place, tracked={}, sockets=[],
+                   servers=None if case == 'no record' else NS(started=lambda socket, pid: None),
+                   tmux_factory=lambda *a, **k: Fake(), which=lambda name: '/usr/bin/bwrap', patience=1)
+    assert windows == [], 'the program never started'
+
+
+def test_a_server_that_changes_identity_during_a_start_holds_the_run(ship, tmp_path):
+    class Changing(StandIn):
+        def startup(self, bundle, sample, place, *, tracked, sockets, servers=None):
+            servers.started(str(place / 's'), os.getpid())
+            other = subprocess.Popen(['sleep', '60'])
+            try:
+                servers.started(str(place / 's'), other.pid)  # the same socket, now another process
+            finally:
+                other.kill()
+                other.wait()
+    result = run(ship, tmp_path, adapter=Changing(), live=True, invoke=stand_in_invoke())
+    assert 'answers as another process' in result.held and result.paid_turns == 0
+
+
+def test_the_live_callback_holds_on_a_server_it_cannot_record(live_stage):
+    events, copied, tmux, bundle, gate = live_stage
+    reading = {}
+    run_live = cr.exercise(None, bundle, reading, tracked={}, sockets=[], guard=lambda copied: None, gate=gate,
+                           servers=lambda copied: SimpleNamespace(started=lambda socket, pid: (_ for _ in ()).throw(
+                               rr.ServerUnproved('a private server has no process to record'))))
+    with pytest.raises(rr.ServerUnproved):
+        run_live(copied, tmux, 'qd', {'QD_TMUX_SOCKET': tmux.socket})
+    assert reading['held'] == reading['server_unproved'] == 'a private server has no process to record'
+    assert 'start' not in events and 'paste tool' not in events, 'nothing runs on it'
+
+
+def test_an_unresolved_candidate_teardown_stops_before_the_baseline(ship, tmp_path):
+    invoke = stand_in_invoke(retain=True)
+    result = run(ship, tmp_path, live=True, invoke=invoke)
+    assert "candidate's live teardown is unresolved" in result.held and len(invoke.calls) == 1
+    assert 'live' not in result.versions['baseline'], 'the baseline never started'

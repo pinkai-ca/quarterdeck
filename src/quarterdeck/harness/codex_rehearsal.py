@@ -232,11 +232,15 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
     reading = dict(verdict='not-reached', path_cells=len(shown_path(workspace)),
                    setting=setting.name if setting else 'default')
 
+    if servers is None:
+        raise rehearsal.HeldBeforeLaunch('a start must record its private server; none to record it in')
+
     def follow():
+        """What runs under the server, and the server's record: once, for good (Servers.started), so a server
+        that is not the recorded one holds the start."""
         if (server := tmux.server_pid()) is not None:
             tracked.update(rehearsal.descendants(server))
-            if servers is not None:
-                servers.started(tmux.socket, server)
+            servers.started(tmux.socket, server)
 
     def ran():
         return rehearsal_jail.ran_executables(tracked, bundle.pin.path, bundle.digest, own,
@@ -244,7 +248,13 @@ def startup(bundle, sample: Sample, place: Path, *, tracked: dict, sockets: list
 
     try:
         tmux.new_session('rehearsal', default_size=f'{sample.width}x{sample.height}')
-        follow()  # the server exists: recorded before anything runs on it
+        # The server exists: it is recorded before anything runs on it, or the start holds before its launch.
+        if tmux.server_pid() is None:
+            raise rehearsal.HeldBeforeLaunch("the private server's process could not be read; held before launch")
+        try:
+            follow()
+        except rehearsal.ServerUnproved as error:
+            raise rehearsal.HeldBeforeLaunch(str(error)) from None
         pane = tmux.new_window('rehearsal', 'codex', workspace, command, env={}, retain_clean_exit=True)
         follow()
         deadline, screen = clock() + patience, None
@@ -323,8 +333,13 @@ def exercise(origin, bundle, reading: dict, *, tracked: dict, sockets: list, gua
             reading['held'] = 'refused-real-ship'
             raise
         sockets.append(tmux.socket)
-        if servers is not None:
+        try:
+            if servers is None:
+                raise rehearsal.ServerUnproved('a live part must record its private server; none to record it in')
             servers(copied).started(tmux.socket, tmux.server_pid())
+        except rehearsal.Refused as error:  # nothing runs on a server that is not recorded
+            reading['held'] = reading['server_unproved'] = str(error)
+            raise
         reading['paid_turns'] = 0
         cases = reading.setdefault('cases', {})
         try:

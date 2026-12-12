@@ -296,7 +296,7 @@ def test_a_start_without_an_account_types_nothing(tmp_path, monkeypatch):
         def new_session(self, *a, **k): calls.append('session')
         def new_window(self, *a, **k): calls.append('window'); return pane
         def read_pane(self, *a, **k): return pane, frame
-        def server_pid(self): return None
+        def server_pid(self): return __import__("os").getpid()
         def close(self): return True
         def paste(self, *a, **k): calls.append('paste')
         def keys(self, *a, **k): calls.append('keys')
@@ -307,6 +307,7 @@ def test_a_start_without_an_account_types_nothing(tmp_path, monkeypatch):
     place = tmp_path / 'place'
     place.mkdir()
     reading = cr.startup(bundle, cr.Sample(80, 40, 'fixed-80'), place, tracked={}, sockets=[],
+                         servers=SimpleNamespace(started=lambda socket, pid: None),
                          tmux_factory=lambda *a, **k: Fake(), which=lambda name: '/usr/bin/bwrap', patience=1)
     assert reading['verdict'] == 'passed' and 'paste' not in calls and 'keys' not in calls
     assert cr.NO_ENDPOINT in (place / 'home' / 'config.toml').read_text() and not hasattr(cr, 'local_endpoint')

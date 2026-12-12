@@ -797,7 +797,11 @@ through its own socket, once it answers as the recorded process; any doubt keeps
 A start's folder and its record go only once its shutdown is proved: its own close answered yes, and every server
 it recorded has ended by its process, never by a missing socket or a server that will not answer alone. Otherwise
 both are kept whole, and the run holds at once: no further start and no live turn. Recording a server never stands
-in the way of closing it, and an unchanged server is recorded once.
+in the way of closing it, and a server is recorded once and for good. A start or live part with no server process
+to record, or whose process cannot be read, holds before anything runs on it, and a recorded socket that answers as
+another process holds the run; its record is never written over. A recorded process that cannot be read is no proof
+that it ended. After the candidate's live part its teardown is checked, and one that is not proved stops the run
+before the baseline.
 
 Only structure is kept: each screen's kind (framed or plain), box state and
 footer shape; each record line's kind, payload type, key names and, for the

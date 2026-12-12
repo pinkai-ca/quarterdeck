@@ -69,7 +69,7 @@ def start(origin, short, text, version='0.177.1'):
     tracked, sockets = {}, []
     try:
         reading = cr.startup(bundle, cr.Sample(80, 60, 'fixed-80'), place, tracked=tracked, sockets=sockets,
-                             patience=15)
+                             servers=rr.Servers(root, place), patience=15)
     finally:
         rr.remove_disposable(place)
     return reading, rr.left(tracked, [place], sockets), tracked
