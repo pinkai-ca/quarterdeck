@@ -54,8 +54,8 @@ def test_qd_set_switches_a_seats_program_as_one_edit(single, capsys, order):
     assert code == 0 and err == "", err
     seat = load(single).seat("worker")
     assert (seat.harness, seat.pools, seat.model) == ("claude", ("claude-primary",), "synthetic-claude-model")
-    assert "  harness written; qd fresh worker applies it" in out.splitlines()
-    assert "  pool written; qd fresh worker applies it with the harness" in out.splitlines()
+    assert "  harness written; worker is down: qd up worker --fresh applies it" in out.splitlines()
+    assert "  pool written; worker is down: qd up worker --fresh applies it with the harness" in out.splitlines()
 
 
 @pytest.mark.parametrize("changes", [("harness=claude",), ("pool=claude-primary",), ("harness=claude", "pool=codex")],

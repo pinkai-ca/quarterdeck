@@ -1320,8 +1320,10 @@ def adopt(ship: shipmod.Ship, seat: seatmod.Seat) -> list[str]:
 def pool_order_guidance(ship: shipmod.Ship, seat: seatmod.Seat, raw: str, *, switching: bool = False) -> str:
     """What a written pool order does to the running choice: a restart keeps a declared current pool until it is
     spent, and a launch of a down seat takes the pool Seat.launch_choice gives."""
-    if switching:
-        return f"  pool written; qd fresh {seat.name} applies it with the harness"  # fresh decides its own pool
+    if switching:  # a fresh start decides its own pool; a down seat's is its fresh up, which moves home and selection
+        if not seat.is_up:
+            return f"  pool written; {seat.name} is down: qd up {seat.name} --fresh applies it with the harness"
+        return f"  pool written; qd fresh {seat.name} applies it with the harness"
     value = parse_value(raw)
     pools = [value] if isinstance(value, str) else [str(name) for name in value]
     current = seat.pool.name if seat.is_up else None
@@ -1357,6 +1359,8 @@ def apply_control(ship: shipmod.Ship, seat: seatmod.Seat, key: str, value: str) 
     if key in {'role', 'session'}:
         return f'  {key} written; the service reads it on its next tick, and the next launch uses the new {key}'
     control = seat.harness.control(key)
+    if key == 'harness' and not seat.is_up:
+        return f"  {key} written; {seat.name} is down: qd up {seat.name} --fresh applies it"
     if key in RESTART_CONTROLS:
         return f"  {key} written; qd {RESTART_CONTROLS[key]} {seat.name} applies it"
     if key not in shipmod.SEAT_KEYS:

@@ -1522,7 +1522,8 @@ class Seat:
         resume = resume and self.resumable()
         if self.withdrawn_pool is not None and not (fresh_after_order or recorded):
             raise ShipError(self.pool_move_hold)
-        if (len(self.spec.pools) < 2 and self.withdrawn_pool is None) or self.is_up:
+        redeclared = self._redeclared_while_down()
+        if (len(self.spec.pools) < 2 and self.withdrawn_pool is None and not redeclared) or self.is_up:
             if not recorded and explicit is None:
                 reason = program_holds.policy(self).blocked(self.name, self.spec.harness)
                 if reason is not None and not self.is_up:
@@ -1559,7 +1560,7 @@ class Seat:
             raise ShipError(f'{self.name}: not launched on its key {target}: {waits}')  # read again at the last moment
         relaunch_intent.record_destination(self, resume, pool=target, harness=selected.harness, target=prepared,
                                            explicit=explicit is not None)
-        if target == current and pool is None and why == 'its saved choice':
+        if target == current and pool is None and why == 'its saved choice' and not redeclared:
             (self.trusted / EXPLICIT).unlink(missing_ok=True)
             return start(resume=resume, target=prepared)  # nothing chosen: the launch is as it always was
         observation = self._observe_selection(selected, self.ship.pool(target))
@@ -1579,6 +1580,24 @@ class Seat:
         moved = f"{self.name}: launched on {target} ({why})" + (
             f"; its saved choice was {saved}" if saved is not None and target != saved else "")
         return moved + '\n' + started
+
+    def _redeclared_while_down(self) -> bool:
+        """A down seat with one declared pool whose saved choice or retained launch names another pool or program:
+        its declaration changed while it was down. Its launch then moves as a chosen launch does (the new pool's
+        selection and home, the old launch retained), and a launch on the same program may still resume."""
+        if self.is_up or len(self.spec.pools) != 1:
+            return False  # a seat with several choices already takes the chosen path, and keeps its saved one
+        declared = self.spec.pools[0]
+        saved = self._saved_name()
+        try:
+            launched = self.launched()
+        except LaunchUnreadable:
+            return False  # the ordinary path reports it
+        if saved is not None and saved != declared:
+            return True
+        # The retained launch's program by its own record (record_owner), never by the declaration that replaced it.
+        return launched is not None and (launched.pool != declared
+                                         or record_owner.launch_reader(launched) != self.spec.harness)
 
     def _up_on_recorded_pool(self, pool: str, harness: str, *, resume: bool,
                              expected: resume_target.Target | None = None) -> str:
