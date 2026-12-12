@@ -1,7 +1,7 @@
 """A generated held qualification, one reviewed retry, and safe failure observations."""
 
 from contextlib import contextmanager, nullcontext
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 from types import SimpleNamespace
@@ -17,6 +17,7 @@ from .test_codex_release import (TARGET, TAG, TOMORROW, authorized, disposable, 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 REVIEW = 'reviewed-generated'
+RETRY_AT = datetime(2026, 12, 12, 12, tzinfo=UTC)
 
 
 def root(origin):
@@ -48,7 +49,7 @@ def first_attempt(origin, authorized, disposable, monkeypatch):
         prior.setattr(codex_cases, 'contract', lambda: old_contract)
         prior.setattr(codex_cases, 'driver', lambda *a: nullcontext((None, fail_at_launch)))
         failed = codex.qualify_authorized(origin.ship, TAG, authorized.digest, fetcher=authorized.publisher.fetcher,
-                                          clock=lambda: TOMORROW)
+                                          clock=lambda: RETRY_AT)
     assert failed['qualification'] == 'held' and failed['state'] == 'consumed'
     candidate = failed['candidate']
     prior_auth = root(origin) / codex.AUTHORIZATIONS / codex._authorization_name(TAG, TARGET)
@@ -73,7 +74,7 @@ def first_attempt(origin, authorized, disposable, monkeypatch):
 
 def retry(origin, authorized):
     return codex.qualify_reviewed_retry(origin.ship, TAG, authorized.digest, REVIEW,
-                                        clock=lambda: TOMORROW + timedelta(minutes=1))
+                                        clock=lambda: RETRY_AT + timedelta(minutes=1))
 
 
 def unchanged(first):
@@ -103,7 +104,7 @@ def test_reviewed_retry_runs_once_on_the_same_day_and_keeps_the_canonical_receip
     monkeypatch.setattr('quarterdeck.tended_access.caller', lambda: None)
     real_retry = codex.qualify_reviewed_retry
     monkeypatch.setattr(codex, 'qualify_reviewed_retry',
-                        lambda *args: real_retry(*args, clock=lambda: TOMORROW + timedelta(minutes=1)))
+                        lambda *args: real_retry(*args, clock=lambda: RETRY_AT + timedelta(minutes=1)))
     args = cli.build_parser().parse_args(['release-qualify-authorized', 'codex', TAG, authorized.digest,
                                          '--retry-proof', REVIEW])
     assert cli.cmd_release_qualify_authorized(args).startswith('qualification passed:')
@@ -111,7 +112,7 @@ def test_reviewed_retry_runs_once_on_the_same_day_and_keeps_the_canonical_receip
     assert len(disposable) == 2 and not authorized.publisher.seen
     readback = qualification.retained_receipt(origin.ship, first.release, 'codex-release')
     assert readback is not None and set(readback['cases']) == set(codex_cases.CASES)
-    assert json.loads(fixed_state(origin, first.release).read_bytes())['used_date'] == TOMORROW.date().isoformat()
+    assert json.loads(fixed_state(origin, first.release).read_bytes())['used_date'] == RETRY_AT.date().isoformat()
     unchanged(first)
     assert 'already spent' in cli.cmd_release_qualify_authorized(args) and args.exit_code == 2
     assert len(disposable) == 2

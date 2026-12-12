@@ -134,36 +134,48 @@ unspent. The daily claim, its state and its schedule are not touched. The
 qualification receipt is the same one, keyed by the artifact and the contract,
 and the declared pin stays in use.
 
-For the reviewed second attempt on this exact artifact, use
+For the next reviewed attempt on this exact artifact, use
 `qd release-qualify-authorized codex TAG ARCHIVE_SHA256 --retry-proof REVIEW`
 from an operator shell. It reads the staged, verified bundle saved by the
-first authorization. A reviewed attempt takes the same release lock and
-keeps the first authorization, first campaign and daily state as they were.
+first authorization. The reviewed window ends at 2026-12-12 15:00 UTC.
+The command checks it again immediately before spending the new authorization
+under the daily batch's release lock.
 
 Place the reviewed binding in `retry-reviews/REVIEW.json` under the ship's
 `runtime/program-releases/codex/`. The file must be an owned regular file
 with mode 0600 and its directory must have mode 0700. Give it these fields.
 
-- `format` is 1, `attempt` is 2, and `tag`, `target`, `archive_sha256` and
+- `format` is 1, `attempt` is the preceding spent ordinal plus one, and
+  `tag`, `target`, `archive_sha256` and
   `bundle_digest` identify the exact first authorization and bundle.
-- `prior_authorization_sha256` is the SHA-256 of the original bytes of
-  `authorized/<tag>-<target>.json`. Read back its spent state, held outcome
-  and exact candidate. `prior_contract` is the contract recorded by that
-  first campaign.
-- `prior_state_sha256` is the SHA-256 of the original bytes of that
-  campaign's `state.json`. Its directory name starts with
+- `prior_authorization_sha256` is the SHA-256 of the preceding spent
+  record's exact bytes. Attempt 1 is
+  `authorized/<tag>-<target>.json`, attempt 2 is
+  `authorized-retries/<tag>-<target>.json`, and attempt N from 3 onward is
+  `authorized-retries/<tag>-<target>-attempt-N.json`. Read back the spent
+  state, held outcome and exact candidate.
+- `prior_contract` is the preceding campaign's contract, and
+  `prior_state_sha256` is the SHA-256 of its exact state bytes. Its directory
+  name starts with
   `fixed-qualification-` followed by the SHA-256 of the UTF-8 string
-  `<bundle_digest>:<prior_contract>`. Read back one failure, a held
-  `launch` reservation, an empty case map, and completed teardown.
+  `<bundle_digest>:<prior_contract>`. Attempts 1 and 2 keep `state.json`
+  in their original directories. Later attempts use
+  `reviewed-attempt-N.json` in their own contract's directory. Read back a
+  held result and completed teardown. Attempt 1 also needs one failure,
+  the held `launch` reservation and an empty case map.
 - `contract` is the value of `harness.codex_cases.contract()` from the
-  installed framework that will run the retry. The current campaign must
-  be unused.
+  installed framework that will run the retry. From ordinal 3 onward the
+  new attempt has its own state even when the predecessor ran on the
+  same contract and UTC day.
 
-The retry rechecks these observations and records its spend in
-`authorized-retries/<tag>-<target>.json` before the new claim starts
-native work. A stop after the spend leaves that authorization spent.
-Read back the spend and the current contract's canonical fixed state to
-confirm the outcome. A contract change alone authorizes no retry.
+The retry rechecks the chain, the bundle and the window before it writes
+and synchronizes the next spend. A stop after the spend leaves that
+ordinal spent. A successor requires a proved held outcome and completed
+teardown. A complete pass ends the chain across contracts, even if the
+process stopped before recording that outcome in its authorization.
+Read back the spend and its fixed state to confirm the outcome. The
+ordinary receipt reader requires the exact artifact and current contract
+and accepts a complete passing state from its reviewed attempts.
 
 A staged Claude Code release can be qualified in a disposable ship through the
 [Claude Code case contract](harnesses.md#claude-code-release-qualification).

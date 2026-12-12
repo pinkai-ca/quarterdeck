@@ -356,7 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('program')
     p.add_argument('tag', help="the publisher's exact tag")
     p.add_argument('archive_sha256', help="the published archive's SHA-256")
-    p.add_argument('--retry-proof', metavar='REVIEW', help='use the separate reviewed second qualification of the exact retained artifact')
+    p.add_argument('--retry-proof', metavar='REVIEW', help='use the next reviewed qualification of the exact retained artifact')
     p = verb('release-unfreeze', cmd_release_review, 'release a frozen wave after operator review')
     p.set_defaults(review_verb='release-unfreeze')
     p.add_argument('program')

@@ -16,6 +16,8 @@ STARTUP_READ_BYTES = 4 * 1024 * 1024
 SAVED_EVIDENCE_BYTES = 256 * 1024
 LABEL = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}')
 SHA256 = re.compile(r'[a-f0-9]{64}')
+FIXED_PREFIX = 'fixed-qualification-'
+REVIEWED_STATE = re.compile(r'reviewed-attempt-([1-9][0-9]*)\.json')
 
 
 class Held(ShipError):
@@ -71,31 +73,45 @@ def _campaign(runtime, release, campaign, *, create=False, fixed=False):
                                  create=create) as parent:
             with discovery.directory(parent.path / release.program, 0o700,
                                      create=create) as program:
-                name = f'fixed-qualification-{campaign}' if fixed else f'qualification-{campaign}'
+                name = f'{FIXED_PREFIX if fixed else "qualification-"}{campaign}'
                 with discovery.directory(program.path / name, 0o700, create=create) as folder:
                     yield folder
 
 
-def _read(folder, release, cases, measurement_contract=None, *, optional=False, legacy=False, pool_route=None,
-          reviewed_sha256=None):
+def reviewed_state_name(ordinal):
+    return f'reviewed-attempt-{ordinal}.json'
+
+
+def _load_state(folder, name, reviewed_sha256=None):
     try:
-        fd = discovery.owned_file(folder.path / 'state.json', os.O_RDONLY)
+        fd = discovery.owned_file(folder.path / name, os.O_RDONLY)
     except FileNotFoundError:
-        if optional:
-            return None
-        return State(asdict(release), list(cases), measurement_contract=measurement_contract, pool_route=pool_route)
+        return None
     with os.fdopen(fd, 'rb') as stream:
         raw = stream.read(discovery.METADATA_BYTES + 1)
     if len(raw) > discovery.METADATA_BYTES:
         raise Held('qualification state oversized')
     if reviewed_sha256 is not None and hashlib.sha256(raw).hexdigest() != reviewed_sha256:
         raise Held('the fixed state differs from the reviewed bytes')
-    state = State(**json.loads(raw))
+    return State(**json.loads(raw))
+
+
+def _read(folder, release, cases, measurement_contract=None, *, optional=False, legacy=False, pool_route=None,
+          reviewed_sha256=None, name='state.json'):
+    state = _load_state(folder, name, reviewed_sha256)
+    if state is None:
+        if optional:
+            return None
+        return State(asdict(release), list(cases), measurement_contract=measurement_contract, pool_route=pool_route)
     if legacy:
         if state.measurement_contract != measurement_contract:
             return None
         if isinstance(state.release, dict) and state.release.get('bundle_digest') != release.bundle_digest:
             return None
+    return _checked_state(state, release, cases, measurement_contract, pool_route)
+
+
+def _checked_state(state, release, cases, measurement_contract, pool_route):
     if (state.release != asdict(release) or state.required != list(cases)
             or state.measurement_contract != measurement_contract or state.pool_route != pool_route
             or not isinstance(state.cases, dict) or not state.cases.keys() <= set(cases)
@@ -202,7 +218,7 @@ def qualify(origin, scratch, release, campaign, cases, measure, *, prepare=None,
 
 
 def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool=None, claimed_day=None,
-                  discovered=None, consume=None, initial_only=False):
+                  discovered=None, consume=None, initial_only=False, reviewed_attempt=None, publish=None):
     """Use only the registered adapter's fixed driver and case contract.
 
     A publisher batch that has already claimed its day passes that day (``claimed_day``) and the verified bundle
@@ -221,6 +237,9 @@ def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool
         raise Held('a one-use authorization is spent only inside a claimed batch')
     if initial_only and consume is None:
         raise Held('a reviewed initial claim needs a one-use authorization')
+    if reviewed_attempt is not None and (type(reviewed_attempt) is not int or reviewed_attempt < 3
+                                         or not initial_only or publish is None):
+        raise Held('a reviewed successor needs its own initial claim and publication')
     if discovered is not None:
         suite.require_discovered(origin, release, discovered)
     elif pool is None:
@@ -231,7 +250,8 @@ def qualify_fixed(origin, scratch, release, campaign, *, now=None, qd=None, pool
         raise ValueError('invalid release campaign')
     return _run(origin, scratch, release, campaign, suite.CASES, suite.driver,
                 measurement_contract=contract, now=now, qd=qd, pool=pool, claimed_day=claimed_day,
-                discovered=discovered, consume=consume, initial_only=initial_only)
+                discovered=discovered, consume=consume, initial_only=initial_only, reviewed_attempt=reviewed_attempt,
+                publish=publish)
 
 
 def _batch_claim(day, consume=None):
@@ -249,19 +269,23 @@ def _batch_claim(day, consume=None):
 
 
 def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contract=None, now=None, qd=None, pool=None,
-         claimed_day=None, discovered=None, consume=None, initial_only=False):
+         claimed_day=None, discovered=None, consume=None, initial_only=False, reviewed_attempt=None, publish=None):
     names = _cases(cases)
     now = (now or datetime.now(UTC)).astimezone(UTC)
     fixed = measurement_contract is not None
     route = route_scope(origin.pool(pool)) if pool is not None else None
     key = _fixed_key(release, route) if fixed else campaign
+    state_name = 'state.json' if reviewed_attempt is None else reviewed_state_name(reviewed_attempt)
+    diagnostic = ('first-failure.json' if reviewed_attempt is None
+                  else f'{state_name.removesuffix(".json")}-first-failure.json')
     with _campaign(origin.runtime, release, key, create=True, fixed=fixed) as folder:
         with discovery.poll_lock(folder.path / 'poll.lock') as owned:
             if not owned:
                 return 'busy'
-            state = _read(folder, release, names, measurement_contract, pool_route=route, optional=initial_only)
-            if initial_only and (state is not None or _legacy_state(origin.runtime, release, campaign, names,
-                                                                    measurement_contract) is not None):
+            state = _read(folder, release, names, measurement_contract, pool_route=route, optional=initial_only,
+                          name=state_name)
+            if initial_only and (state is not None or reviewed_attempt is None and
+                                 _legacy_state(origin.runtime, release, campaign, names, measurement_contract) is not None):
                 raise Held('the current fixed campaign already has a claim')
             if state is None:
                 state = State(asdict(release), list(names), measurement_contract=measurement_contract, pool_route=route)
@@ -273,7 +297,10 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
 
             def save(next_state):
                 nonlocal state
-                discovery.write_state(folder.path, next_state)
+                if reviewed_attempt is None:
+                    discovery.write_state(folder.path, next_state)
+                else:
+                    discovery.write_record(folder.path, state_name, asdict(next_state))
                 state = next_state
 
             if route is not None:
@@ -307,9 +334,9 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                             if state.reserved == name:
                                 reason = 'baseline record oversized' if isinstance(error, StartupOversized) else 'case outcome unknown'
                                 save(replace(state, result='held', reason=reason))
-                            if fixed and diagnostics and not os.path.lexists(folder.path / 'first-failure.json'):
+                            if fixed and diagnostics and not os.path.lexists(folder.path / diagnostic):
                                 try:
-                                    discovery.write_record(folder.path, 'first-failure.json', diagnostics[0](name, error))
+                                    discovery.write_record(folder.path, diagnostic, diagnostics[0](name, error))
                                 except (OSError, ValueError, TypeError):
                                     pass  # diagnostic storage cannot replace the case failure or change its hold
                             raise
@@ -333,12 +360,71 @@ def _run(origin, scratch, release, campaign, cases, driver, *, measurement_contr
                                         **({'pool_name': pool} if pool else {}),
                                         **({'discovered': True} if discovered is not None else {}))
             except (OSError, ShipError):
-                save(replace(state, result='held'))
+                outcome = replace(state, result='held')
+                if reviewed_attempt is not None:
+                    publish(folder, state_name, asdict(outcome))
+                else:
+                    save(outcome)
                 return 'held'
             passed = run.exit_code == 0 and run.retained is None and set(state.cases) == set(names)
-            save(replace(state, result='passed' if passed else 'held', teardown_pending=run.retained is not None,
-                         failures=0 if passed else state.failures))
+            outcome = replace(state, result='passed' if passed else 'held', teardown_pending=run.retained is not None,
+                              failures=0 if passed else state.failures)
+            if reviewed_attempt is not None:
+                publish(folder, state_name, asdict(outcome))
+                return outcome.result
+            save(outcome)
             return state.result
+
+
+def _passing(state, names):
+    if (state is None or state.result != 'passed' or state.reserved is not None or state.teardown_pending
+            or set(state.cases) != set(names)):
+        return None
+    for evidence in state.cases.values():
+        if (not isinstance(evidence, dict) or set(evidence) != {'sha256', 'bytes'}
+                or not isinstance(evidence['sha256'], str) or not SHA256.fullmatch(evidence['sha256'])
+                or type(evidence['bytes']) is not int or not 0 <= evidence['bytes'] <= SAVED_EVIDENCE_BYTES):
+            return None
+    return {'release': state.release, 'cases': state.cases}
+
+
+def _reviewed_states(folder):
+    return sorted(name for name in os.listdir(folder.path) if REVIEWED_STATE.fullmatch(name))
+
+
+def reviewed_history(runtime, release, campaign):
+    """Find spent campaign evidence and complete passes for this exact artifact across contracts."""
+    found = set()
+    passed = False
+    with (discovery.directory(runtime) as base,
+          discovery.directory(base.path / 'program-releases', 0o700) as parent,
+          discovery.directory(parent.path / release.program, 0o700) as program):
+        for directory in os.listdir(program.path):
+            key = directory.removeprefix(FIXED_PREFIX)
+            if directory == key or not LABEL.fullmatch(key):
+                continue
+            with discovery.directory(program.path / directory, 0o700) as folder:
+                for name in ['state.json', *_reviewed_states(folder)]:
+                    state = _load_state(folder, name)
+                    if (state is None or state.pool_route is not None
+                            or not isinstance(state.release, dict)
+                            or state.release.get('bundle_digest') != release.bundle_digest):
+                        continue
+                    historical = Release(**state.release)
+                    if historical != replace(release, contract=historical.contract):
+                        continue
+                    if key != _fixed_key(historical) and (name != 'state.json'
+                            or key not in (f'artifact-{historical.bundle_digest}', campaign)):
+                        continue
+                    names = _cases(state.required)
+                    _checked_state(state, historical, names, historical.contract, None)
+                    if match := REVIEWED_STATE.fullmatch(name):
+                        ordinal = int(match[1])
+                        if ordinal < 3 or ordinal in found:
+                            raise Held('the reviewed fixed history has a forked ordinal')
+                        found.add(ordinal)
+                    passed = passed or _passing(state, names) is not None
+    return found, passed
 
 
 def retained_receipt(ship, release, campaign, *, pool=None):
@@ -359,21 +445,20 @@ def retained_receipt(ship, release, campaign, *, pool=None):
         try:
             with _campaign(ship.runtime, release, _fixed_key(release, route), fixed=True) as folder:
                 state = _read(folder, release, names, contract, optional=True, pool_route=route)
+                if receipt := _passing(state, names):
+                    return receipt
+                if route is None:
+                    for name in _reviewed_states(folder):
+                        reviewed = _read(folder, release, names, contract, optional=True, name=name)
+                        if receipt := _passing(reviewed, names):
+                            return receipt
         except FileNotFoundError:
             state = None
         if state is None and pool is None:
             state = _legacy_state(ship.runtime, release, campaign, names, contract)
-        if (state is None or state.result != 'passed' or state.reserved is not None or state.teardown_pending
-                or set(state.cases) != set(names)):
-            return None
-        for evidence in state.cases.values():
-            if (not isinstance(evidence, dict) or set(evidence) != {'sha256', 'bytes'}
-                    or not isinstance(evidence['sha256'], str) or not SHA256.fullmatch(evidence['sha256'])
-                    or type(evidence['bytes']) is not int or not 0 <= evidence['bytes'] <= SAVED_EVIDENCE_BYTES):
-                return None
+        return _passing(state, names)
     except (OSError, ValueError, TypeError, KeyError, ShipError):
         return None
-    return {'release': state.release, 'cases': state.cases}
 
 
 def admitted(ship, release, campaign):
