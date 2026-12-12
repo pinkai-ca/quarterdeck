@@ -339,6 +339,13 @@ def _completed_extension(item):
                     and result['type'] == 'text_result' for result in item['results']))
 
 
+# The record versions whose completion forms were measured on the subscription: 0.172.0's AgentMessage carries a
+# content_token_count, as 0.177.1's does; 0.177.1's Reasoning carries its auto summary (one non-empty summary string per
+# completed reasoning, raw content empty). Measured structure-only on gpt-6.2-sol, 11 December 2026.
+COUNTED_VERSIONS = frozenset({'0.172.0', '0.177.1'})
+SUMMARY_VERSIONS = frozenset({'0.177.1'})
+
+
 def _completed_item(payload, version=None):
     """Measured native completion metadata; never a result for a response-item call.
 
@@ -347,7 +354,7 @@ def _completed_item(payload, version=None):
     """
     fields = {'type': str, 'thread_id': str, 'turn_id': str, 'item': dict,
               'started_at_ms': int, 'completed_at_ms': int}
-    counted = version == '0.172.0' and isinstance(payload, dict) and 'content_token_count' in payload
+    counted = version in COUNTED_VERSIONS and isinstance(payload, dict) and 'content_token_count' in payload
     if counted:
         fields['content_token_count'] = int
     if not _shape(payload, fields):
@@ -383,7 +390,11 @@ def _completed_item(payload, version=None):
         return all(_shape(block, fields) and block['type'] == ('text' if kind == 'UserMessage' else 'Text')
                    for block in item['content'])
     if kind == 'Reasoning':
-        return not item['raw_content'] and not item['summary_text']  # only this measured variant
+        if item['raw_content']:
+            return False  # raw reasoning text is no measured subscription form
+        summary = item['summary_text']
+        return not summary or (version in SUMMARY_VERSIONS
+                               and all(isinstance(part, str) and part for part in summary))
     if kind == 'CommandExecution':
         duration = item['duration']
         return (item['status'] in ('completed', 'failed') and bool(item['process_id'])

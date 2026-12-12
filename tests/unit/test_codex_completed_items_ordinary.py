@@ -195,3 +195,63 @@ def test_unterminated_completion_needs_physical_line_end(tmp_path, cached):
     with path.open('a') as stream:
         stream.write('\n')
     assert codex.state(path).pending_tools == ()
+
+
+# ---- 0.177.1 on the subscription: auto reasoning summaries and counted agent messages (measured structure only) ----
+
+
+def summarized(summary=('A generated summary line.',), raw=()):
+    return completed(dict(ITEMS[2], summary_text=list(summary), raw_content=list(raw)))
+
+
+def versioned(version, *middle):
+    rows = history(*middle)
+    rows[0]['payload']['cli_version'] = version
+    return rows
+
+
+def test_177_measured_completion_forms_are_metadata(tmp_path):
+    """The measured turn's completions: reasoning with one summary, counted commentary and final answer."""
+    rows = versioned('0.177.1', summarized(), counted_message(phase='commentary', count=7), completed(ITEMS[3]),
+                     summarized(('Another generated line.',)), counted_message(phase='final_answer', count=3))
+    state = codex.state(write(tmp_path, rows))
+    assert state.pending_tools == () and state.turn_open is False and idle.check(state) is None
+
+
+@pytest.mark.parametrize('version', [None, '0.166.0', '0.172.0', '0.177.0', '0.177.3'])
+def test_a_reasoning_summary_is_metadata_only_on_the_measured_version(tmp_path, version):
+    assert codex.state(write(tmp_path, versioned(version, summarized()))).pending_tools is None
+
+
+@pytest.mark.parametrize(('summary', 'raw'), [
+    (('',), ()),  # an empty summary string
+    (('line', ''), ()),
+    ((1,), ()),  # not a string
+    ((), ('raw reasoning text',)),  # raw reasoning, as a local model writes it
+    (('line',), ('raw reasoning text',)),
+], ids=['empty string', 'one empty of two', 'not a string', 'raw text', 'summary and raw text'])
+def test_unmeasured_reasoning_forms_stay_unknown(tmp_path, summary, raw):
+    assert codex.state(write(tmp_path, versioned('0.177.1', summarized(summary, raw)))).pending_tools is None
+
+
+def test_177_counted_messages_keep_every_172_bound(tmp_path):
+    missing_phase = counted_message()
+    del missing_phase['payload']['item']['phase']
+    for entry in (counted_message(phase='future'), counted_message(count=-1), counted_message(count=True),
+                  missing_phase):
+        assert codex.state(write(tmp_path, versioned('0.177.1', entry))).pending_tools is None
+
+
+def test_177_code_mode_exec_stays_opaque_beside_measured_completions(tmp_path):
+    """The measured turn ran its shell through the code-mode exec tool, with no structural link from its
+    CommandExecution completion to the call: the run is not proved ended, and the tools stay unknown."""
+    call = row('response_item', {'type': 'custom_tool_call', 'call_id': 'wrapper-example', 'status': 'completed',
+                                 'name': 'exec', 'input': 'void 0'})
+    output = row('response_item', {'type': 'custom_tool_call_output', 'call_id': 'wrapper-example',
+                                  'output': [{'type': 'text', 'text': 'generated'}, {'type': 'text', 'text': 'x'}]})
+    command = completed(dict(ITEMS[3], source='unified_exec_startup'))
+    rows = versioned('0.177.1', summarized(), counted_message(), call, command, output,
+                     counted_message(phase='final_answer'))
+    state = codex.state(write(tmp_path, rows))
+    assert state.pending_tools is None and idle.check(state).dimension == 'tools-unknown'
+
