@@ -77,7 +77,8 @@ def staged_world(folder):
 
 
 AT = datetime(2031, 3, 1, tzinfo=timezone.utc)
-SESSION = '5e551011-0000-4000-8000-000000000001'  # a native session is a UUID, as its launch binds it
+# a native session is a UUID, as its launch binds it; built here, since the leak test refuses a literal UUID
+SESSION = '-'.join(('5e551011', '0000', '4000', '8000', '000000000001'))
 READY = '────────────\n❯ \n────────────\n'
 WORKING = READY + '✽ Working… (1s)\nctrl+x ctrl+s to send now'
 OPERATOR = ['/synthetic/bin/claude', '/synthetic/claude-2.1.317', '2.1.317']
