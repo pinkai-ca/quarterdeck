@@ -17,6 +17,7 @@ import sys
 import threading
 from types import SimpleNamespace
 import time
+from datetime import timedelta
 from typing import Callable
 
 from ..ship import ProgramPinError, ShipError
@@ -689,9 +690,9 @@ def _saved_metadata(path):
 
 
 
-def saved_result(runtime: Path, digest: str) -> Result | None:
-    """Read a terminal result or report a claim left without one."""
-    folder = forms.location(runtime, digest)
+def saved_result(runtime: Path, digest: str, *, attempt: int = 1) -> Result | None:
+    """Read a terminal result or report a claim left without one: the first attempt's, or its reviewed retry's."""
+    folder = forms.location(runtime, digest, attempt)
     if not os.path.lexists(folder / 'started.json'):
         return None
     try:
@@ -707,7 +708,7 @@ def saved_result(runtime: Path, digest: str) -> Result | None:
                 or not isinstance(fields['details'], list) or not all(isinstance(item, str) for item in fields['details'])):
             raise ValueError('invalid outcome')
         if fields['state'] == EVIDENCE_ONLY:
-            if forms.read(runtime, digest, fields['admission']) is None:
+            if forms.read(runtime, digest, fields['admission'], attempt=attempt) is None:
                 raise ValueError('invalid evidence')
             return _evidence_result(fields['admission'])
         return Result(fields['state'], fields['stage'], tuple(fields['details']), fields['admission'])
@@ -718,7 +719,7 @@ def saved_result(runtime: Path, digest: str) -> Result | None:
             with os.fdopen(fd, 'rb') as stream:
                 raw = stream.read(forms.METADATA_LIMIT + 1)
             identity = hashlib.sha256(raw).hexdigest()
-            if len(raw) <= forms.METADATA_LIMIT and forms.read(runtime, digest, identity) is not None:
+            if len(raw) <= forms.METADATA_LIMIT and forms.read(runtime, digest, identity, attempt=attempt) is not None:
                 return _evidence_result(identity)
         except (OSError, releases.Held):
             pass
@@ -805,7 +806,7 @@ def _saved_message(folder, label, store, to, body):
     return Message.from_json(raw.decode('utf-8'))
 
 
-def report_hold(ship, digest, result):
+def report_hold(ship, digest, result, *, attempt=1):
     """Retain a post identity before publishing it, including across process death."""
     from .. import post
 
@@ -813,7 +814,7 @@ def report_hold(ship, digest, result):
     if result.stage not in allowed_stages:
         return
     config = ship.release_qualification
-    path = forms.location(ship.runtime, digest)
+    path = forms.location(ship.runtime, digest, attempt)
     with releases._directory(path, 0o700) as folder:
         if os.path.lexists(folder.path / 'holds-posted'):
             return
@@ -837,7 +838,8 @@ def report_hold(ship, digest, result):
                     if f'{name}: {hold} ({forms.BY_NAME[name].form})' in result.details:
                         details += f' {name}: {hold}.'
             for label, recipient in (('captain', config.captain), ('desk', config.desk)):
-                body = f'The staged release qualification stopped at {result.stage}.{details}'
+                which = 'reviewed retry of the staged release qualification' if attempt == 2 else 'staged release qualification'
+                body = f'The {which} stopped at {result.stage}.{details}'
                 message = _saved_message(folder, label, store, recipient, body)
                 if not post.post_dir.exists(store.dir / (message.id + '.json')):
                     store.write(message)
@@ -876,21 +878,215 @@ def run_pending(ship, *, clock=time.time):
     return result
 
 
-def _settle_interrupted(runtime, digest):
-    path = forms.location(runtime, digest)
-    lock = releases._owned_file(path.parent / 'attempt.lock', os.O_RDWR, 0o600)
+def _settle_interrupted(runtime, digest, *, attempt=1):
+    path = forms.location(runtime, digest, attempt)
+    lock = releases._owned_file(forms.location(runtime, digest).parent / 'attempt.lock', os.O_RDWR, 0o600)
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
-        result = saved_result(runtime, digest)
+        result = saved_result(runtime, digest, attempt=attempt)
         if result is None or result.state != 'claimed':
             return result
         with releases._directory(path, 0o700) as folder:
             return _terminal(folder, Result('held', 'evidence', ('qualification interrupted',)))
     finally:
         os.close(lock)
+
+
+# ---- the one reviewed retry ---------------------------------------------------------------------------------------
+#
+# A digest's first attempt is spent once (started.json) and the service never tries it again. One reviewed second
+# attempt may follow, by an operator's explicit command alone, on the captain's review message naming exactly what it
+# retries: the digest, the first attempt's started.json and result.json by their SHA-256, the mend's commit and the
+# contract. It retries only a first attempt that held at its zero-input baseline launch ('launch failed', no input
+# reserved). Its claim, scratch, evidence, result and holds are all its own, in the digest's retry-2 folder; the first
+# attempt's folder is never written. It is consumed under the same attempt lock, held to its terminal result, before
+# any launch, so neither an interruption nor an overlapping entry can give a third attempt.
+
+REVIEW_HOURS = 24  # a review older than this approves nothing
+RETRY_REVIEW = 'claude release retry approved: digest {digest} attempt 2 started {started} result {result} ' \
+               'mend {mend} contract {contract}'
+RETRY_SPENT = 'the reviewed retry was spent; another attempt needs a new review and a new mend'
+
+
+class RetryRefused(ValueError):
+    """The retry cannot be taken: nothing was claimed or launched. Its text names no path, key or native value."""
+
+
+def _attempt_files(folder):
+    """The first attempt's claim and result, by their bytes, and its reservation tickets, as the attempt left them."""
+    raws = {}
+    for name in ('started.json', 'result.json'):
+        fd = releases._owned_file(folder / name, releases.FILE_READ, 0o400)
+        with os.fdopen(fd, 'rb') as stream:
+            raw = stream.read(forms.METADATA_LIMIT + 1)
+        if len(raw) > forms.METADATA_LIMIT:
+            raise RetryRefused('the first attempt is larger than its bound')
+        raws[name] = raw
+    tickets = sorted(path.name for path in folder.iterdir() if len(path.name) == 7 and path.name.endswith('.json')
+                     and path.name[:2].isdigit())
+    return raws, tickets
+
+
+def _first_attempt(runtime, digest):
+    """The first attempt's two digests and its claim, only when it held at a zero-input baseline launch."""
+    folder = forms.location(runtime, digest)
+    try:
+        raws, tickets = _attempt_files(folder)
+        started, result = (json.loads(raws[name]) for name in ('started.json', 'result.json'))
+        ticket = _saved_metadata(folder / '00.json') if tickets == ['00.json'] else None
+    except (OSError, ValueError, TypeError, RecursionError, releases.Held):
+        raise RetryRefused('the first attempt cannot be read whole') from None
+    zero = dict(contract=forms.CONTRACT, stage=Step.BASELINE_START.value, baseline_inputs=0, candidate_inputs=0,
+                children=0)
+    if (started.get('contract') != forms.CONTRACT or result.get('contract') != forms.CONTRACT
+            or result.get('state') != 'held' or result.get('stage') != Step.BASELINE_START.value
+            or not isinstance(result.get('details'), list) or result['details'][:1] != [LAUNCH_FAILED]
+            or result.get('admission') is not None or ticket != zero):
+        raise RetryRefused('the first attempt is not a held zero-input baseline launch')
+    return dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
+                result=hashlib.sha256(raws['result.json']).hexdigest()), started
+
+
+def _reviewed(ship, review, digest, first, *, now, running, contains):
+    """The captain's review message, recent, naming this digest, these first-attempt files, the contract and a mend
+    the running code contains. Returns the mend's commit."""
+    from .. import post
+    import re
+
+    captains = {name for name, spec in ship.seats.items() if getattr(spec, 'role', None) == 'captain'}
+    try:
+        message = post.Store(ship.runtime).get(review)
+    except (ShipError, OSError, ValueError):
+        raise RetryRefused('the review message cannot be read') from None
+    if message.id != review or message.sender not in captains or message.kind not in ('answer', 'order', 'report'):
+        raise RetryRefused("the review is not the captain's own message")
+    at = message.at if message.at.tzinfo is not None else None
+    if at is None or not (now - timedelta(hours=REVIEW_HOURS) <= at <= now + timedelta(minutes=5)):
+        raise RetryRefused(f'the review is not from the last {REVIEW_HOURS} hours')
+    pattern = re.escape(RETRY_REVIEW.format(digest=digest, started=first['started'], result=first['result'],
+                                            mend='MEND', contract=forms.CONTRACT)).replace('MEND', '([0-9a-f]{40})')
+    found = [match[1] for line in message.body.splitlines() if (match := re.fullmatch(pattern, line.strip()))]
+    if len(found) != 1:
+        raise RetryRefused('the review does not approve exactly this retry of exactly this first attempt')
+    mend = found[0]
+    try:
+        commit = running()
+        inside = commit is not None and contains(mend, commit)
+    except Exception:
+        inside = False
+    if not inside:
+        raise RetryRefused('the running code does not contain the reviewed mend')
+    return mend, commit
+
+
+def _running_commit(ship):
+    from .. import install
+    fact = install.installed(ship.runtime)
+    return fact.get('commit') if fact else None
+
+
+def _contains(mend, commit):
+    import subprocess
+    from .. import install
+    try:
+        repo = install.source_repo()
+    except ShipError:
+        return False
+    done = subprocess.run(['git', '-C', str(repo), 'merge-base', '--is-ancestor', mend, commit],
+                          capture_output=True, timeout=30)
+    return done.returncode == 0
+
+
+def retry(ship, digest, review, *, transport=None, sweep=None, clock=time.time, now=None, running=None,
+          contains=None) -> Result:
+    """Take the one reviewed second attempt of DIGEST on the captain's REVIEW message. An explicit operator action:
+    the service never calls it. Raises RetryRefused before any claim; returns the attempt's result otherwise."""
+    from datetime import UTC, datetime
+
+    config = getattr(ship, 'release_qualification', None)
+    if config is None:
+        raise RetryRefused('release qualification is not declared')
+    if not forms.valid_digest(digest):
+        raise RetryRefused('invalid candidate digest')
+    now = now or datetime.now(UTC)
+    running = running or (lambda: _running_commit(ship))
+    contains = contains or _contains
+    sweep = sweep or (lambda: observe_sweep(config.sweep_timer, clock))
+    if transport is None:
+        from .claude_qualification_seat import open_collector
+        transport = lambda candidate, executable: open_collector(ship, candidate, executable, attempt=2)
+    retried = forms.location(ship.runtime, digest, 2)
+    if os.path.lexists(retried / 'started.json'):
+        saved = saved_result(ship.runtime, digest, attempt=2)
+        if saved is not None and saved.state == 'claimed':
+            saved = _settle_interrupted(ship.runtime, digest, attempt=2) or saved
+        if saved is not None and saved.state == 'held':
+            report_hold(ship, digest, saved, attempt=2)
+        raise RetryRefused(RETRY_SPENT)
+    first, claim = _first_attempt(ship.runtime, digest)
+    mend, commit = _reviewed(ship, review, digest, first, now=now, running=running, contains=contains)
+    try:
+        candidate = releases.staged_candidate(ship.runtime)
+        pin = ship.program_pins.get(forms.PROGRAM)
+        baseline = forms.Artifact(releases._active_version(pin), pin.sha256)
+    except (OSError, releases.Held, ValueError, AttributeError):
+        raise RetryRefused('the verified pending release or the baseline pin cannot be read') from None
+    if candidate is None or candidate.sha256 != digest or candidate.receipt() != claim.get('candidate'):
+        raise RetryRefused('the verified pending release is not the one the first attempt claimed')
+    if dict(version=baseline.version, sha256=baseline.sha256) != claim.get('baseline'):
+        raise RetryRefused('the baseline pin is not the one the first attempt ran')
+    try:
+        private_declaration(ship, candidate, retried / 'private')
+    except PrivateForm as refusal:
+        raise RetryRefused(str(refusal)) from None
+    try:
+        result = _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline,
+                               transport=transport, sweep=sweep, clock=clock)
+    except RetryRefused:
+        raise
+    except (OSError, releases.Held, ValueError, ProgramPinError):
+        if not os.path.lexists(retried / 'started.json'):
+            raise RetryRefused('verified artifact or qualification storage unavailable; nothing was claimed') from None
+        result = saved_result(ship.runtime, digest, attempt=2) or Result(
+            'held', 'storage', ('verified artifact or qualification storage unavailable',))
+    if result.state == 'held':
+        report_hold(ship, digest, result, attempt=2)
+    return result
+
+
+def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline, *, transport, sweep, clock):
+    with releases._directory(ship.runtime) as root, releases._state_folder(root) as source:
+        with releases._directory(source.path / 'qualifications', 0o700, create_in=source) as parent:
+            lock = releases._owned_file(parent.path / 'attempt.lock', os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return Result('deferred', 'preflight', ('qualification already running',))
+                # Held to the terminal result: everything below is decided again under the lock.
+                if _first_attempt(ship.runtime, digest)[0] != first:
+                    raise RetryRefused('the first attempt changed since its review')
+                with releases._directory(parent.path / digest, 0o700) as attempted, \
+                        releases._directory(attempted.path / forms.RETRY_FOLDER, 0o700, create_in=attempted) as folder:
+                    if os.path.lexists(folder.path / 'started.json'):
+                        raise RetryRefused(RETRY_SPENT)
+                    pin.verified()  # both artifacts are verified again before the claim
+                    with releases.verified_executable(ship.runtime, candidate) as executable:
+                        if reason := _blocked(sweep, clock):
+                            return Result('deferred', 'preflight', (reason,))
+                        entry = dict(_entry(ship, candidate, baseline), retry=dict(
+                            attempt=2, review=review, mend=mend, running=commit, first=first))
+                        _publish(folder, 'started.json', forms.canonical(entry))  # consumed, before any launch
+                        # The same private route, budget and witnesses as the service's own attempt.
+                        prior = getattr(getattr(ship, 'release_qualification', None), 'witnesses', None)
+                        result = _measure(ship.runtime, folder, candidate, baseline, prior=prior, transport=transport,
+                                          executable=executable, sweep=sweep, clock=clock)
+                        return _terminal(folder, result)
+            finally:
+                os.close(lock)
 
 
 class Schedule:

@@ -134,6 +134,25 @@ unspent. The daily claim, its state and its schedule are not touched. The
 qualification receipt is the same one, keyed by the artifact and the contract,
 and the declared pin stays in use.
 
+A Claude Code release check has one attempt per staged digest, and at most one
+reviewed retry. From an operator shell, `qd release-qualify-claude-retry DIGEST
+--review MESSAGE` takes it, and the service never does. MESSAGE is the
+captain's own message in the post store, from the last 24 hours. Its body has
+exactly one line of this form:
+
+    claude release retry approved: digest DIGEST attempt 2 started STARTED result RESULT mend COMMIT contract N
+
+Here STARTED and RESULT are the SHA-256 of the first attempt's `started.json` and
+`result.json`, COMMIT is the mend the running code must contain, and N is the
+current contract. Only a first attempt that held at its zero-input baseline
+launch (`launch failed`, nothing reserved) is retried, on the same pending
+release and baseline pin it claimed. Both are verified again before the claim.
+The retry's claim, scratch, evidence, result and holds are its own, in the
+digest's `retry-2/` folder. The first attempt's folder is never written. The
+claim is consumed under the attempt lock, held to its terminal result, before
+any launch. A cut or overlapping retry therefore never gives a third attempt:
+a cut one settles as `qualification interrupted`. Status names both attempts.
+
 For the next reviewed attempt on this exact artifact, use
 `qd release-qualify-authorized codex TAG ARCHIVE_SHA256 --retry-proof REVIEW`
 from an operator shell. It reads the staged, verified bundle saved by the

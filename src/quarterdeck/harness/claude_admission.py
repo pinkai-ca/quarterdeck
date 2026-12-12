@@ -201,22 +201,29 @@ def canonical(value) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('ascii')
 
 
-def location(runtime: Path, binary_digest: str) -> Path:
+RETRY_FOLDER = 'retry-2'  # the one reviewed second attempt of a digest: its own claim, evidence and result
+
+
+def location(runtime: Path, binary_digest: str, attempt: int = 1) -> Path:
+    """A digest's attempt folder: the first attempt's own, or its one reviewed retry's beneath it."""
     if not valid_digest(binary_digest):
         raise ValueError('invalid executable digest')
-    return runtime / 'program-releases' / PROGRAM / 'qualifications' / binary_digest
+    if attempt not in (1, 2):
+        raise ValueError('a digest has one attempt and at most one reviewed retry')
+    first = runtime / 'program-releases' / PROGRAM / 'qualifications' / binary_digest
+    return first if attempt == 1 else first / RETRY_FOLDER
 
 
-def read(runtime: Path, binary_digest: str, evidence_digest: str) -> Admission | None:
+def read(runtime: Path, binary_digest: str, evidence_digest: str, *, attempt: int = 1) -> Admission | None:
     """Take one bounded, canonical snapshot; the staged binary need not exist."""
-    if not valid_digest(evidence_digest) or not valid_digest(binary_digest):
+    if not valid_digest(evidence_digest) or not valid_digest(binary_digest) or attempt not in (1, 2):
         return None
     try:
         directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         with ExitStack() as opened:
             parent = os.open(runtime, directory)
             opened.callback(os.close, parent)
-            for name in location(runtime, binary_digest).relative_to(runtime).parts:
+            for name in location(runtime, binary_digest, attempt).relative_to(runtime).parts:
                 parent = os.open(name, directory, dir_fd=parent)
                 opened.callback(os.close, parent)
                 info = os.fstat(parent)

@@ -357,6 +357,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('tag', help="the publisher's exact tag")
     p.add_argument('archive_sha256', help="the published archive's SHA-256")
     p.add_argument('--retry-proof', metavar='REVIEW', help='use the next reviewed qualification of the exact retained artifact')
+    p = verb('release-qualify-claude-retry', cmd_release_qualify_claude_retry,
+             "take a Claude Code release check's one reviewed retry, on the captain's review message")
+    p.add_argument('digest', help="the staged executable's SHA-256, as its first attempt names it")
+    p.add_argument('--review', required=True, metavar='MESSAGE', help="the captain's review message id")
     p = verb('release-unfreeze', cmd_release_review, 'release a frozen wave after operator review')
     p.set_defaults(review_verb='release-unfreeze')
     p.add_argument('program')
@@ -834,6 +838,27 @@ def cmd_release_qualify_route(args: argparse.Namespace) -> str:
         raise ShipError('release route qualification is requested from an operator shell')
     ship = load_ship(args)
     return program_rollout.qualify_route(seat_of(ship, args.seat), args.pool, args.proof)
+
+
+def cmd_release_qualify_claude_retry(args: argparse.Namespace) -> str:
+    from . import tended_access
+    from .harness import claude_qualification as qualification
+
+    if tended_access.caller() is not None:
+        raise ShipError("a release check's reviewed retry is taken from an operator shell")
+    ship = load_ship(args)
+    try:
+        result = qualification.retry(ship, args.digest, args.review)
+    except qualification.RetryRefused as refusal:
+        args.exit_code = 2
+        return f'refused: {refusal}; nothing was claimed or launched'
+    if result.state in ('deferred',):
+        args.exit_code = 3
+        return f'not started: {result.details[0]}; the retry is not spent'
+    if result.state == 'held':
+        args.exit_code = 1
+        return f'the reviewed retry held at {result.stage} ({result.details[0]}); it is spent, and both attempts are kept'
+    return f'the reviewed retry ended {result.state}: {result.details[0]}; both attempts are kept'
 
 
 def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:

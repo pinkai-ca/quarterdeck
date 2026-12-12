@@ -762,14 +762,27 @@ def status(ship) -> tuple[list[str], list[str]]:
         except (KeyError, TypeError, ValueError):
             return [f'{SOURCE} release qualification held (candidate receipt is unreadable)'], []
         if candidate is not None and (result := saved_result(ship.runtime, candidate.sha256)) is not None:
-            if result.state == 'held':
-                from .claude_qualification import PRIVATE_RENEWAL_HELD
+            alarms, notices = [], []
+            retried = saved_result(ship.runtime, candidate.sha256, attempt=2)
+            if retried is not None and result.state == 'held':
+                # Its reviewed retry stands for it now: the first attempt is named, no longer alarmed.
+                notices.append(f'{SOURCE} release qualification first attempt held at {result.stage}; retried')
+                result = None
+            # Both attempts are named: the first as it ended, and its one reviewed retry, where there is one.
+            for attempt, name, found in ((1, 'release qualification', result),
+                                         (2, 'release qualification reviewed retry', retried)):
+                if found is None:
+                    continue
+                if found.state == 'held':
+                    from .claude_qualification import PRIVATE_RENEWAL_HELD
 
-                named = f' ({PRIVATE_RENEWAL_HELD})' if PRIVATE_RENEWAL_HELD in result.details else ''
-                return [f'{SOURCE} release qualification held at {result.stage}{named}'], []
-            if result.state == EVIDENCE_ONLY:
-                return [], [f'{SOURCE} release qualification {result.state}; {result.details[0]}']
-            return [], [f'{SOURCE} release qualification {result.state}']
+                    named = f' ({PRIVATE_RENEWAL_HELD})' if PRIVATE_RENEWAL_HELD in found.details else ''
+                    alarms.append(f'{SOURCE} {name} held at {found.stage}{named}')
+                elif found.state == EVIDENCE_ONLY:
+                    notices.append(f'{SOURCE} {name} {found.state}; {found.details[0]}')
+                else:
+                    notices.append(f'{SOURCE} {name} {found.state}')
+            return alarms, notices
     return [], []
 
 

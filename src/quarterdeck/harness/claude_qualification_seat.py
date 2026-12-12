@@ -212,8 +212,8 @@ def pool_sign_in(host) -> str:
 
 
 @contextmanager
-def open_collector(origin, candidate, executable):
-    parent = forms.location(origin.runtime, candidate.sha256)
+def open_collector(origin, candidate, executable, *, attempt=1):
+    parent = forms.location(origin.runtime, candidate.sha256, attempt)  # a retry's scratch stays in its own folder
     scratch = Path(tempfile.mkdtemp(prefix='witness-', dir=parent))
     with ExitStack() as cleanup, ExitStack() as finish:
         collector = None
