@@ -662,7 +662,7 @@ or publication of its own.
 
 ### Verification of Codex release evidence
 
-`codex_admission` has no caller. Its inputs are observations supplied by the
+`codex_admission` has no live caller. Its inputs are observations for the
 release chain. It cannot reserve a phase, start a check, write a journal, mark
 a program tested or select a pin. The chain remains responsible for the
 original discovery day, the complete rehearsal and one durable claim per
@@ -691,6 +691,31 @@ unless the result passed. Each proof has a 12 KiB limit on the same sorted,
 compact ASCII JSON bytes used for its SHA-256, excluding the journal wrapper.
 Pool names allow up to 128 characters and relative entry paths up to 256.
 The Codex verifier also checks the exact bundle path.
+
+### Collecting synthetic observations
+
+`codex_collection` is disabled. Its `collect_counted(claim, observations)`
+and `collect_ordinary(claim, observations, counted)` accept one ordered list
+of synthetic JSON observations. Each carries `step`, `phase`, `token` and
+`data` and fits in 12 KiB. The independent reservation must match the claim.
+A fresh counted run requires unused history and explicit consumption on the
+original look day before work. A cached campaign pass cannot replace either.
+The ordinary reservation must bind the separately reverified counted result.
+
+Both phases compare the clean code, copied pin, selected pool and actual
+launch while the seat exists. The counted measurements must match the unique
+terminal campaign and its readback. The ordinary check also observes the wake
+seat and captures the full outcome and unique new mark before the copy goes
+away. The mark may cross midnight without changing the look day. Both phases
+require clean seat exits, confirmed removal, a successful run return and
+the same verified origin receipt and code after cleanup.
+
+Only a JSON verifier pass returns its result plus `proof`. A truncated list
+returns only `outcome` set to `incomplete`. Conflicts, duplicates and unknown
+observations give `uncertain`. The collector has no callbacks or storage.
+The chain must establish history, reserve each invocation, reverify retained
+evidence and hold interrupted spends for review. Replaying an existing verified
+result needs no new collection.
 
 ### Selections and explicit defaults
 

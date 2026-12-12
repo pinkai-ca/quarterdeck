@@ -8,7 +8,7 @@ import warnings
 import pytest
 
 from quarterdeck import release_qualification as qualification
-from quarterdeck.harness import codex_admission as admission, codex_cases
+from quarterdeck.harness import codex_admission as admission, codex_cases, codex_collection as collection
 
 
 VERSION = '0.999.2'
@@ -430,3 +430,165 @@ def test_json_pool_and_path_boundaries(counted):
     for path in ('a/' + 'b'*255, '', '/bin/codex', 'a//b', 'a/./b', 'a/../b', 'a b'):
         with pytest.raises(ValueError):
             admission._from_json(admission.Staged, dict(staged, path=path))
+
+
+def observations(proof, passed):
+    """Separate JSON snapshots, including facts that do not survive teardown."""
+    run = proof.run
+    claim = wire(run.claim)
+    events = []
+
+    def observe(step, **data):
+        events.append(dict(step=step, phase=claim['phase'], token=claim['token'], data=data))
+
+    code = dict(commit=claim['commit'], tree=claim['tree'], contract=CONTRACT, clean=True)
+    origin = dict(**code, receipt_sha256='a' * 64, verified=True)
+    pin = dict(path=PATH, digest=DIGEST, version=VERSION)
+    launch = dict(**pin, entry=PATH, pool=POOL, provider_route=run.pool_route['route'])
+    qualifying = claim['phase'] == 'counted'
+    if qualifying:
+        observe('reserved', claim=claim, history='unused')
+    else:
+        observe('reserved', claim=claim, reverified=wire(passed))
+    observe('origin_before', staged=wire(run.before), **origin)
+    if qualifying:
+        observe('consumed', day=DAY, consumed=True)
+    observe('copy', **code, pin=pin, verified=True, pool_route=run.pool_route)
+    if not qualifying:
+        observe('check_start', minimal=False, mark_absent_before=True, previous_sequence=0,
+                started_at='2031-01-01T00:00:00.158+00:00')
+    observe('task_launch', **launch)
+    if qualifying:
+        observe('measured', cases=[[case, proof.state.cases[case]] for case in proof.state.required])
+    observe('task_exit', notice=False)
+    if not qualifying:
+        observe('wake_launch', **launch)
+        observe('wake_exit', notice=False)
+        observe('check_result', passed=True, notice=False, unique=True, history=proof.history,
+                tested_path=PATH, tested_digest=DIGEST, tested_version=VERSION, checked=proof.checked)
+    observe('teardown', removed=True)
+    observe('returned', exit_code=0, skipped=False, retained=False)
+    observe('origin_after', staged=wire(run.after), **origin)
+    if qualifying:
+        state = wire(proof.state)
+        observe('campaign', unique=True, state=state, admitted=proof.admitted,
+                readback_sha256=hashlib.sha256(encoded(state)).hexdigest())
+    return json.loads(encoded(events))
+
+
+@pytest.fixture(params=['counted', 'ordinary'])
+def trace(request, counted, ordinary, passed):
+    if request.param == 'counted':
+        def collect(events):
+            return collection.collect_counted(wire(counted.run.claim), events)
+        return collect, observations(counted, passed), counted
+
+    def collect(events):
+        return collection.collect_ordinary(wire(ordinary.run.claim), events, wire(passed))
+    return collect, observations(ordinary, passed), ordinary
+
+
+def sample(events, step):
+    return next(event['data'] for event in events if event['step'] == step)
+
+
+def test_collection_across_midnight_leaves_replay_to_the_chain(trace, passed):
+    collect, events, proof = trace
+    actual = collect(events)
+    claim = wire(proof.run.claim)
+    assert claim['day'] == DAY
+    assert actual == dict(outcome='passed', claim=claim, proof=wire(proof),
+                          sha256=hashlib.sha256(encoded(wire(proof))).hexdigest())
+    # A chain can reverify its retained bytes without rerunning the collection.
+    retained = actual.pop('proof')
+    if claim['phase'] == 'counted':
+        assert admission.verify_counted_json(claim, retained) == actual
+    else:
+        assert admission.verify_ordinary_json(claim, retained, wire(passed)) == actual
+    events.clear()
+    assert collect(events) == {'outcome': 'incomplete'}
+
+
+def test_collection_interruptions_gaps_duplicates_and_crossed_invocations(trace):
+    collect, events, proof = trace
+    for i, event in enumerate(events):
+        assert collect(events[:i]) == {'outcome': 'incomplete'}, event['step']
+        if i + 1 < len(events):
+            assert collect(events[:i] + events[i+1:]) == {'outcome': 'uncertain'}
+            assert collect(events[:i] + [events[i+1], event] + events[i+2:]) == {'outcome': 'uncertain'}
+        assert collect(events[:i] + [event] + events[i:]) == {'outcome': 'uncertain'}
+        for change in (dict(token='f'*32), dict(phase='ordinary' if event['phase'] == 'counted' else 'counted')):
+            assert collect(events[:i] + [dict(event, **change)] + events[i+1:]) == {'outcome': 'uncertain'}
+        for key in event['data']:
+            partial = event['data'].copy()
+            del partial[key]
+            assert collect(events[:i] + [dict(event, data=partial)] + events[i+1:]) == {'outcome': 'uncertain'}
+
+
+@pytest.mark.parametrize('step, change', [
+    ('origin_before', dict(verified=False)), ('origin_before', dict(contract='0'*64)),
+    ('origin_after', dict(receipt_sha256='b'*64)), ('origin_after', dict(clean=False)),
+    ('origin_after', dict(staged=dict(path=PATH))), ('origin_after', dict(tree='0'*40)),
+    ('copy', dict(verified=False)), ('copy', dict(commit='0'*40)), ('copy', dict(tree='0'*40)),
+    ('copy', dict(pool_route=dict(name='other'))), ('task_launch', dict(pool='other')),
+    ('task_launch', dict(provider_route=dict(provider='openai', address='other'))),
+    ('task_launch', dict(entry=PATH+'2')), ('task_launch', dict(digest='9'*64)),
+    ('task_launch', dict(version='0.999.1')), ('task_exit', dict(notice=True)),
+    ('teardown', dict(removed=1)), ('teardown', dict(removed=False)),
+    ('returned', dict(retained=True)), ('returned', dict(skipped=True)), ('returned', dict(exit_code=False)),
+    ('returned', dict(exit_code=1)), ('returned', dict(detail='private')), ('returned', dict(exit_code=0.0)),
+    ('origin_after', dict(receipt_sha256='x'*admission.PROOF_BYTES)),
+])
+def test_collection_requires_independent_identity_and_cleanup(trace, step, change):
+    collect, events, _ = trace
+    sample(events, step).update(change)
+    assert collect(events) == {'outcome': 'uncertain'}
+
+
+@pytest.mark.parametrize('step, change', [
+    ('reserved', dict(history=history)) for history in ('passed', 'prior-day', 'reviewed', 'legacy', 'ambiguous')
+] + [
+    ('consumed', dict(consumed=False)), ('consumed', dict(consumed=1)), ('consumed', dict(day='2031-01-01')),
+    ('campaign', dict(unique=False)), ('campaign', dict(readback_sha256='0'*64)),
+    ('campaign', dict(admitted={})), ('measured', dict(cases=[])),
+])
+def test_cached_or_ambiguous_counted_pass_cannot_supply_fresh_work(counted, passed, step, change):
+    events = observations(counted, passed)
+    sample(events, step).update(change)
+    assert collection.collect_counted(wire(passed.claim), events) == {'outcome': 'uncertain'}
+
+
+def test_measurements_must_be_fresh_ordered_and_match_the_terminal_state(counted, passed):
+    events = observations(counted, passed)
+    cases = sample(events, 'measured')['cases']
+    for changed in (cases[::-1], cases + cases[:1], cases[:-1], [cases[0]] + cases[:-1]):
+        sample(events, 'measured')['cases'] = changed
+        assert collection.collect_counted(wire(passed.claim), events) == {'outcome': 'uncertain'}
+
+
+@pytest.mark.parametrize('step, change', [
+    ('check_start', dict(minimal=True)), ('check_start', dict(previous_sequence=1)),
+    ('check_start', dict(mark_absent_before=False)), ('check_start', dict(started_at='2031-01-01T00:00:00')),
+    ('wake_launch', dict(pool='other')), ('wake_launch', dict(path=PATH+'2')), ('wake_exit', dict(notice=True)),
+    ('check_result', dict(unique=False)), ('check_result', dict(checked='2030-12-31T23:59:59+00:00')),
+    ('check_result', dict(passed=False)), ('check_result', dict(notice=True)),
+    ('check_result', dict(tested_digest='9'*64)), ('check_result', dict(checked='2031-01-01T00:01:16+00:00')),
+])
+def test_only_a_full_fresh_ordinary_check_before_teardown(ordinary, passed, step, change):
+    events = observations(ordinary, passed)
+    sample(events, step).update(change)
+    assert collection.collect_ordinary(wire(ordinary.run.claim), events, wire(passed)) == {'outcome': 'uncertain'}
+
+
+def test_separate_ordinary_reservation_must_bind_reverified_pass(ordinary, passed):
+    events = observations(ordinary, passed)
+    claim = wire(ordinary.run.claim)
+    prior = wire(passed)
+    wrong = dict(prior, sha256='f'*64)
+    assert collection.collect_ordinary(claim, events, wrong) == {'outcome': 'uncertain'}
+    sample(events, 'reserved')['reverified'] = wrong
+    assert collection.collect_ordinary(claim, events, prior) == {'outcome': 'uncertain'}
+    for changed in (dict(token=claim['token']), dict(day='2031-01-01'), dict(pool='other')):
+        other = dict(prior, claim=dict(prior['claim'], **changed))
+        sample(events, 'reserved')['reverified'] = other
+        assert collection.collect_ordinary(claim, events, other) == {'outcome': 'uncertain'}

@@ -306,6 +306,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `codex_signature.py` | the Codex release signature: the pinned verifier and trust root, the exact signing identity read from the bundle, and the held folder the verifier is given by its ordinary path |
 | `codex_cases.py` | the fixed Codex qualification cases on one bounded ordinary order, and the contract that binds them |
 | `codex_admission.py` | disabled verification of separately claimed Codex qualification and ordinary check evidence |
+| `codex_collection.py` | disabled collection of ordered synthetic observations for one fresh Codex check |
 | `codex_qualification_diagnostics.py` | bounded probe and screen observations from the first failing Codex qualification case |
 | `codex_rollout.py` | the manual Codex release pair, native move and return evidence, and owned rollout continuity |
 | `opencode_cases.py` | fixed ordinary OpenCode qualification cases and the input limits bound to their contract |
