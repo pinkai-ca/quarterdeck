@@ -682,6 +682,16 @@ A contradictory claim or a run whose exit or cleanup is uncertain returns
 `uncertain`. Neither result authorizes another attempt. Only a pass carries
 the claim and a digest of the supplied evidence for the chain to retain.
 
+The data-only entry points `verify_counted_json(claim, proof)` and
+`verify_ordinary_json(claim, proof, counted)` take plain JSON values.
+Each record must include every field, even those with defaults. The ordinary
+check takes the retained counted result with exactly `outcome`, `claim` and
+`sha256`. Both verifiers return these three fields. The last two are null
+unless the result passed. Each proof has a 12 KiB limit on the same sorted,
+compact ASCII JSON bytes used for its SHA-256, excluding the journal wrapper.
+Pool names allow up to 128 characters and relative entry paths up to 256.
+The Codex verifier also checks the exact bundle path.
+
 ### Selections and explicit defaults
 
 `harness/capabilities.py` owns pure effort/default metadata. Capabilities distinguish levels, none, unknown and synthetic unrestricted text; complete vocabulary and exact-version measurement are separate. Pi's complete vocabulary is off/minimal/low/medium/high/xhigh, measured on 0.74.2; OpenCode has no seat effort control. Other CLI vocabularies remain unmeasured until established. Catalog/model support cannot be inferred from a level.

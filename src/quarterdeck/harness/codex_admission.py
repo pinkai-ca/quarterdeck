@@ -5,19 +5,26 @@ supply independent observations from the disposable run and the origin. Never
 fill gaps in those observations from the expected claim.
 """
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 import hashlib
 import json
 import re
+from typing import get_args
 
 from .. import check_outcome, release_discovery, release_qualification as qualification
 from . import codex_cases, codex_release
 
 
+PROOF_BYTES = 12 * 1024
+
+
+def _canonical(data):
+    return json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('ascii')
+
+
 def _hash(data):
-    encoded = json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False)
-    return hashlib.sha256(encoded.encode()).hexdigest()
+    return hashlib.sha256(_canonical(data)).hexdigest()
 
 
 def _campaign(state, admitted, release, day):
@@ -204,3 +211,78 @@ def verify_ordinary(claim: Claim, proof: Ordinary, counted: Result) -> Result:
         return Result('passed', claim, _hash(asdict(proof)))
     except _INVALID:
         return UNCERTAIN
+
+
+# The generic chain exchanges JSON values only. Rebuild each observation on
+# its own, without borrowing a single field from the preceding claim or run.
+_RECORDS = (Staged, Claim, Cleanup, Run, Counted, Ordinary, Result, qualification.State)
+
+
+def _plain(value):
+    """Check the whole grammar before equality or encoding, including untyped mappings."""
+    if type(value) is dict:
+        return all(type(key) is str and _plain(item) for key, item in value.items())
+    if type(value) is list:
+        return all(_plain(item) for item in value)
+    return value is None or type(value) in (str, int, bool)
+
+
+def _rebuild(kind, value):
+    # The only unions in the records are T | None. Even a nullable field
+    # must be present, including every defaulted qualification.State field.
+    optional = get_args(kind)
+    if optional:
+        if value is None and type(None) in optional:
+            return None
+        kind, = (item for item in optional if item is not type(None))
+    if kind not in _RECORDS:
+        if type(value) is not kind:
+            raise ValueError('wrong field type')
+        return value
+    schema = fields(kind)
+    if type(value) is not dict or value.keys() != {field.name for field in schema}:
+        raise ValueError('wrong record fields')
+    record = kind(**{field.name: _rebuild(field.type, value[field.name]) for field in schema})
+    if kind is Claim and not qualification.LABEL.fullmatch(record.pool):
+        raise ValueError('invalid pool')
+    if kind in (Staged, Run, Ordinary):
+        path = record.tested_path if kind is Ordinary else record.path
+        if (not re.fullmatch(r'[A-Za-z0-9._+/-]{1,256}', path)
+                or any(part in ('', '.', '..') for part in path.split('/'))):
+            raise ValueError('invalid relative program path')
+    if kind is Result:
+        if record.outcome == 'passed':
+            if record.claim is None or not qualification.SHA256.fullmatch(record.sha256):
+                raise ValueError('missing pass identity')
+        elif record not in (INCOMPLETE, UNCERTAIN):
+            raise ValueError('invalid held result')
+    return record
+
+
+def _from_json(kind, data):
+    if kind not in _RECORDS or not _plain(data):
+        raise ValueError('invalid JSON evidence')
+    if kind in (Counted, Ordinary) and len(_canonical(data)) > PROOF_BYTES:
+        raise ValueError('oversized proof')
+    return _rebuild(kind, data)
+
+
+def verify_counted_json(claim, proof):
+    """Verify the counted observation supplied by the chain and return a plain result."""
+    try:
+        expected = _from_json(Claim, claim)
+        observed = None if proof is None else _from_json(Counted, proof)
+        return asdict(verify_counted(expected, observed))
+    except _INVALID:
+        return asdict(UNCERTAIN)
+
+
+def verify_ordinary_json(claim, proof, counted):
+    """The counted result is reconstructed independently, without its journal wrapper."""
+    try:
+        expected = _from_json(Claim, claim)
+        observed = None if proof is None else _from_json(Ordinary, proof)
+        earlier = _from_json(Result, counted)
+        return asdict(verify_ordinary(expected, observed, earlier))
+    except _INVALID:
+        return asdict(UNCERTAIN)

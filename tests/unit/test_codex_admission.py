@@ -264,3 +264,169 @@ def test_counted_evidence_fits_the_chain_and_hashes_the_same_bytes(counted, wide
     assert sizes['path'] <= 256 and sizes['total'] <= 8192, sizes
     if any('test_codex_admission.py' in str(arg) for arg in request.config.args):
         warnings.warn(f'Codex counted canonical bytes {sizes}')
+
+
+def wire(value):
+    return json.loads(json.dumps(asdict(value), sort_keys=True, allow_nan=False))
+
+
+def encoded(data):
+    return json.dumps(data, ensure_ascii=True, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii')
+
+
+def test_json_round_trip_and_reconstituted_counted_result(counted, ordinary, passed):
+    for item in (counted.run.before, counted.run.claim, counted.run, counted.run.cleanup,
+                 counted.state, counted, ordinary, passed, admission.UNCERTAIN, admission.INCOMPLETE):
+        assert admission._from_json(type(item), wire(item)) == item
+
+    counted_claim = wire(counted.run.claim)
+    first = wire(counted)
+    result = admission.verify_counted_json(counted_claim, first)
+    assert result == wire(passed) == dict(outcome='passed', claim=counted_claim,
+                                          sha256=hashlib.sha256(encoded(first)).hexdigest())
+    # The generic chain keeps the proof separately and reconstructs the
+    # counted claim from its own fields before invoking the ordinary verifier.
+    prior = json.loads(encoded(dict(outcome=result['outcome'], claim=wire(counted.run.claim),
+                                    sha256=result['sha256'])))
+    assert prior == result and prior['claim'] is not result['claim']
+    second = wire(ordinary)
+    claim = wire(ordinary.run.claim)
+    checked = admission.verify_ordinary_json(claim, second, prior)
+    assert checked == dict(outcome='passed', claim=claim, sha256=hashlib.sha256(encoded(second)).hexdigest())
+    assert admission._from_json(admission.Result, checked) == admission.verify_ordinary(
+        ordinary.run.claim, ordinary, passed)
+    assert (first, second, prior) == (wire(counted), wire(ordinary), wire(passed))
+
+
+def test_json_held_results_have_no_claim_or_digest(counted, ordinary, passed):
+    incomplete = dict(outcome='incomplete', claim=None, sha256=None)
+    uncertain = dict(outcome='uncertain', claim=None, sha256=None)
+    assert admission.verify_counted_json(wire(counted.run.claim), None) == incomplete
+    assert admission.verify_ordinary_json(wire(ordinary.run.claim), None, wire(passed)) == incomplete
+    assert admission.verify_ordinary_json(wire(ordinary.run.claim), wire(ordinary), incomplete) == incomplete
+    assert admission.verify_ordinary_json(wire(ordinary.run.claim), wire(ordinary), uncertain) == uncertain
+    assert admission.verify_counted_json(wire(ordinary.run.claim), wire(counted)) == uncertain
+    assert admission.verify_ordinary_json(wire(ordinary.run.claim), wire(ordinary), None) == uncertain
+
+
+def test_json_every_record_requires_all_and_only_its_fields(counted, ordinary, passed):
+    for record in (counted, ordinary, passed, admission.INCOMPLETE, counted.state,
+                   counted.run, counted.run.claim, counted.run.before, counted.run.cleanup):
+        data = wire(record)
+        for key in data:
+            partial = data.copy()
+            del partial[key]
+            with pytest.raises(ValueError):
+                admission._from_json(type(record), partial)
+        with pytest.raises(ValueError):
+            admission._from_json(type(record), dict(data, extra=None))
+    for field in wire(counted.state):
+        proof = wire(counted)
+        del proof['state'][field]
+        assert admission.verify_counted_json(wire(counted.run.claim), proof) == wire(admission.UNCERTAIN)
+
+
+@pytest.mark.parametrize(('path', 'bad'), [
+    ('run.cleanup.exit_code', False), ('run.cleanup.skipped', 0), ('run.cleanup.removed', 1),
+    ('run.pool_route.paid_by_key', 0), ('run.before.version', None), ('run.after.digest', 1),
+    ('run.claim.day', True), ('state.failures', False), ('state.teardown_pending', 0),
+    ('state.cases.turn.bytes', True), ('admitted.cases.turn.bytes', 16.0),
+    ('state.required', tuple(codex_cases.CASES)), ('state.required', [1]),
+    ('state.release', {1: 'codex'}), ('state.reason', float('nan')),
+    ('state.measurement_contract', float('inf')), ('state.reserved', b''),
+    ('admitted.release.version', None), ('run.pool_route.route.address', 0),
+    ('run.claim.candidate.path', '/bin/codex'), ('run.path', 'bin/../codex'),
+])
+def test_counted_json_rejects_wrong_nested_types(counted, path, bad):
+    proof = wire(counted)
+    *parents, key = path.split('.')
+    current = proof
+    for step in parents:
+        current = current[step]
+    current[key] = bad
+    assert admission.verify_counted_json(wire(counted.run.claim), proof) == wire(admission.UNCERTAIN)
+
+
+@pytest.mark.parametrize(('path', 'bad'), [
+    ('minimal', 0), ('previous_sequence', False), ('mark_absent_before', 1),
+    ('history.format', True), ('history.latest_attempt.sequence', 2.0),
+    ('history.definitive.sequence', True), ('run.cleanup.retained', 0),
+    ('run.pool_route.route', {'provider': 'openai', 'address': 'default', 'extra': None}),
+    ('counted_sha256', 'a'*64), ('tested_path', 'bin//codex'),
+])
+def test_ordinary_json_rejects_mismatches(ordinary, passed, path, bad):
+    proof = wire(ordinary)
+    *parents, key = path.split('.')
+    current = proof
+    for step in parents:
+        current = current[step]
+    current[key] = bad
+    result = admission.verify_ordinary_json(wire(ordinary.run.claim), proof, wire(passed))
+    assert result == wire(admission.UNCERTAIN)
+
+
+@pytest.mark.parametrize('change', [
+    dict(outcome='incomplete'), dict(outcome='held', claim=None, sha256=None),
+    dict(outcome='incomplete', claim=None), dict(outcome='incomplete', sha256=None),
+    dict(claim=None), dict(sha256=None), dict(proof={}), dict(sha256='0'*64),
+])
+def test_ordinary_json_requires_the_exact_result_shape(ordinary, passed, change):
+    earlier = dict(wire(passed), **change)
+    result = admission.verify_ordinary_json(wire(ordinary.run.claim), wire(ordinary), earlier)
+    assert result == wire(admission.UNCERTAIN)
+
+
+def test_json_rejects_non_json_before_canonicalization(counted, monkeypatch):
+    def unexpected(*args):
+        pytest.fail('encoded a value outside the JSON grammar')
+    monkeypatch.setattr(admission, '_canonical', unexpected)
+    for bad in (0.0, (1,), {1: 'value'}, object(), b'', float('nan')):
+        proof = wire(counted)
+        proof['state']['required'].append(bad)
+        assert admission.verify_counted_json(wire(counted.run.claim), proof) == wire(admission.UNCERTAIN)
+
+
+@pytest.mark.parametrize('kind', [admission.Counted, admission.Ordinary])
+def test_proof_cap_counts_exact_canonical_ascii_bytes(counted, ordinary, passed, kind, monkeypatch):
+    item = counted if kind is admission.Counted else ordinary
+    proof = wire(item)
+    # Count escaped characters as emitted. Use a synthetic observation for the
+    # transport boundary, independent of the stricter semantic checks.
+    field = proof['run']
+    field['version'] = 'é'
+    field['version'] += 'x' * (12288 - len(encoded(proof)))
+    assert len(encoded(proof)) == admission.PROOF_BYTES == 12288
+    assert asdict(admission._from_json(kind, proof)) == proof
+    field['version'] += 'x'
+    with pytest.raises(ValueError, match='oversized'):
+        admission._from_json(kind, proof)
+    def unexpected(*args):
+        pytest.fail('oversized proof reached the typed verifier')
+    monkeypatch.setattr(admission, 'verify_counted', unexpected)
+    monkeypatch.setattr(admission, 'verify_ordinary', unexpected)
+    if kind is admission.Counted:
+        result = admission.verify_counted_json(wire(item.run.claim), proof)
+    else:
+        result = admission.verify_ordinary_json(wire(item.run.claim), proof, wire(passed))
+    assert result == wire(admission.UNCERTAIN)
+
+
+def test_json_pool_and_path_boundaries(counted):
+    proof = wire(counted)
+    claim = proof['run']['claim']
+    route = proof['run']['pool_route']
+    claim['pool'] = route['name'] = 'P' * 128
+    assert admission.verify_counted_json(claim, proof)['outcome'] == 'passed'
+    claim['pool'] = route['name'] = 'P' * 129
+    assert admission.verify_counted_json(claim, proof) == wire(admission.UNCERTAIN)
+    staged = wire(counted.run.before)
+    staged['path'] = 'a/' + 'b'*254
+    assert admission._from_json(admission.Staged, staged).path == staged['path']
+    # A structurally admissible length must still match the exact staged bundle.
+    claim['pool'] = route['name'] = POOL
+    claim['candidate'] = proof['run']['before'] = proof['run']['after'] = staged
+    proof['run']['path'] = staged['path']
+    assert admission.verify_counted_json(claim, proof) == wire(admission.UNCERTAIN)
+    for path in ('a/' + 'b'*255, '', '/bin/codex', 'a//b', 'a/./b', 'a/../b', 'a b'):
+        with pytest.raises(ValueError):
+            admission._from_json(admission.Staged, dict(staged, path=path))
