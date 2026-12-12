@@ -31,6 +31,10 @@ class _Snapshot:
         return self.info
 
 
+class Unreadable(Exception):
+    """A sign-in file that fails its reader's checks: read as 'unreadable', its message fixed and of no file content."""
+
+
 @dataclass(frozen=True)
 class SignIn:
     access_expiry: float
@@ -43,6 +47,17 @@ class SignIn:
 
     def can_renew(self, now: datetime) -> bool:
         return self.refresh_usable and (self.grant_end is None or self.grant_end > now)
+
+
+def word(sign_in: SignIn | None, now: datetime) -> str:
+    """A pool's sign-in status from its evidence: valid, renewable, expired or unknown."""
+    if sign_in is None:
+        return 'unknown'
+    if sign_in.access_expired(now):
+        return 'renewable' if sign_in.can_renew(now) else 'expired'
+    if not sign_in.refresh_usable:
+        return 'unknown'
+    return 'valid' if sign_in.can_renew(now) else 'expired'
 
 
 def observe(adapter, source: Path) -> SignIn | None:

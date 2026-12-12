@@ -51,7 +51,7 @@ from types import SimpleNamespace
 from urllib.parse import quote
 
 from . import durable, harness as harnesses, pool_fence, seat_files, trusted_files
-from .harness import claude_sign_in
+from .harness import claude_sign_in, sign_in_readers
 from .harness.home import credential_aliases, credential_review_adapter
 from .seat import Seat
 from .ship import Pool, Ship, ShipError, valid_name
@@ -1413,18 +1413,29 @@ def renewal_status(pool: Pool, source: Path, now: datetime) -> str:
     return 'unknown'
 
 
+def sign_in_acts(pool: Pool) -> bool:
+    """Whether a pool's sign-in words may drive an automatic recovery: those of a protected reading inform and hold
+    only, and never start a sign-in, a refresh, a pool change, a seat move or a relaunch."""
+    try:
+        adapter = harnesses.native_for(pool.provider)
+    except Exception:
+        return True  # no adapter to read it: the words come from the ordinary route, as they always did
+    return sign_in_readers.reading_for(adapter) is None
+
+
 def sign_in_status(pool: Pool, source: Path, now: datetime) -> str:
     """Whether recorded failure recovery has access, can renew it, or needs better evidence."""
     adapter = harnesses.native_for(pool.provider)
+    if (reading := sign_in_readers.reading_for(adapter)) is not None:
+        # The adapter's own protected reading of its file: the same evidence and the same words as the metadata route.
+        try:
+            return claude_sign_in.word(reading(source, now), now)
+        except FileNotFoundError:
+            return 'no-credential'
+        except claude_sign_in.Unreadable:
+            return 'unreadable'
     if getattr(adapter, 'sign_in_metadata', None) is not None:
-        sign_in = claude_sign_in.observe(adapter, source)
-        if sign_in is None:
-            return 'unknown'
-        if sign_in.access_expired(now):
-            return 'renewable' if sign_in.can_renew(now) else 'expired'
-        if not sign_in.refresh_usable:
-            return 'unknown'
-        return 'valid' if sign_in.can_renew(now) else 'expired'
+        return claude_sign_in.word(claude_sign_in.observe(adapter, source), now)
 
     fresh = freshness(pool, source)
     if fresh is None or type(fresh[0]) not in (int, float) or not math.isfinite(fresh[0]):

@@ -31,6 +31,7 @@ RENEWABLE = 'pool access can renew on use'
 RENEWABLE_DELIVERY = RENEWABLE + '; its next message is delivered'
 RENEWABLE_WAKE = RENEWABLE + '; the waking line goes once'
 USABLE = ('valid', 'renewable')
+REPORTED = 'reported '  # a word that informs only (credential.sign_in_acts): never in USABLE, so nothing acts on it
 
 
 def failed_in_a_row(state) -> int:
@@ -115,10 +116,13 @@ def pool_observation(seat, now=None):
         def generation(info):
             return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
         stamp = generation(before)
-        if stamp != generation(after) or not stat.S_ISREG(after.st_mode) or status == 'unknown':
-            return 'unknown', None, False
+        if (stamp != generation(after) or not stat.S_ISREG(after.st_mode)
+                or status not in ('valid', 'renewable', 'expired')):
+            return 'unknown', None, False  # unreadable, no-credential or any other word: unknown, never valid
         if status == 'expired':
             return 'expired', stamp, False
+        if not credential.sign_in_acts(pool):
+            return REPORTED + status, None, False  # it informs and holds; no automatic recovery starts on it
         at = datetime.fromisoformat(launched.at)
         if at.tzinfo is None:
             return 'unknown', None, False
@@ -161,6 +165,8 @@ def detail(seat, failure=None):
     state, _, newer = observation
     pool_note = ('login needed; pool sign-in expired' if state == 'expired' else
                  'pool sign-in validity unknown; needs attention' if state == 'unknown' else
+                 f'pool sign-in reads {state.removeprefix(REPORTED)}, informing only; needs attention'
+                 if state.startswith(REPORTED) else
                  RENEWABLE if state == 'renewable' else 'pool sign-in valid')
     if seat.session.human:
         if state in USABLE and human_wakeable(seat, now, observation=observation):
