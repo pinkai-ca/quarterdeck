@@ -174,7 +174,10 @@ class Door:
         if read_launch is not None and (wait_reader := provider_wait_reader(self.harness.name)):
             if wait := wait_reader(text, pane, read_launch):
                 return wait
-        screen = self.harness.screen(text)
+        at_width = getattr(self.harness, 'screen_at_width', None)  # optional: a reader that needs the pane's width
+        width = getattr(pane, 'width', None)
+        screen = (at_width(text, width) if at_width is not None and type(width) is int and width > 0
+                  else self.harness.screen(text))
         forms = screen_forms(self.harness.name)
         if forms is not None and read_launch is not None:
             if question := forms.interruption(screen, pane, read_launch):

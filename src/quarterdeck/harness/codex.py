@@ -14,6 +14,7 @@ from .base import SetupMetadata
 from .capabilities import DefaultMetadata, EffortCapability, SuggestedValue
 
 import copy
+from dataclasses import dataclass
 import json
 import re
 import tomllib
@@ -673,6 +674,14 @@ BOX_START = re.compile(r"^› (.*)$")
 ULTRA_BOX_START = re.compile(r"^» (.*)$")
 PLACEHOLDER = "Ask Codex to do anything"
 STATUS_LINE = re.compile(r"^\s+(\S+) (low|medium|high|xhigh|max|ultra) · ")
+# 0.177.1 frames its composer between two full-width rules of ─ at column 0: one directly above the first `› ` row
+# and one directly above the status row (measured empty, credential-free, at 120 columns). Composer rows are indented,
+# so a rule typed into a draft never starts at column 0. 0.166.0 draws neither.
+COMPOSER_RULE = re.compile(r"^─+$")
+FRAME_UNMATCHED = "Codex composer frame not matched"
+# A model's display name, measured beside a matched 0.177.1 composer frame, read as the declared name it stands for:
+# that frame's status row shows GPT-6.2-Sol for gpt-6.2-sol. Unframed and unmatched screens keep the name they show.
+SCREEN_MODEL_NAMES = {"GPT-6.2-Sol": "gpt-6.2-sol"}
 WORKING = re.compile(r"• Working \([^)]*esc to interrupt")  # the elapsed time reads 10s, then 1m 05s
 # Complete logo captured on 0.166.0, not a Braille character class. Its position
 # varies with pane size; a ready composer may still have this logo above it.
@@ -695,6 +704,33 @@ STARTUP_LOGO = (
     '⠙⠛⠛⠛⠻⠛⢿⣿⣿⣿⣿⣷⣾⣿⣿⣿⡿⠏',
     '⠈⠙⠛⠿⠿⠿⠿⠛⠉',
 )
+
+
+@dataclass(frozen=True)
+class FramedScreen(Screen):
+    """A screen read through a matched 0.177.1 composer frame: its rules' width and the model name as shown."""
+
+    frame_width: int = 0
+    shown_model: str = ""
+
+
+def _framed_end(lines: list[str], start_at: int, status_at: int) -> tuple[int | None, bool]:
+    """Where the composer's rows end, and whether a lone column-0 rule makes the reading uncertain.
+
+    The frame is the same column-0 rule directly above the status row and directly above the box's first
+    row, both drawn at the pane's width. The capture joins soft wraps (-J), so no row's length witnesses that
+    width: the captured pane's own width does, and screen_at_width checks it. Then only the lower rule is
+    excluded, and every other row, rules in a draft included, stays content. Two rules that differ hold
+    (None). With no rule on either side the unframed 0.166.0 reading stands; with one rule alone it stands as
+    well, but uncertain (True): the caller holds it wherever it would read empty.
+    """
+    lower = status_at - 1
+    rule = lines[lower].rstrip(" ") if lower > start_at else ""
+    upper = lines[start_at - 1].rstrip(" ") if start_at > 0 else ""
+    found = [row for row in (upper, rule) if COMPOSER_RULE.match(row)]
+    if len(found) == 2:
+        return (lower, False) if upper == rule else (None, False)
+    return status_at, bool(found)
 
 
 def _starting(lines: list[str]) -> bool:
@@ -898,6 +934,18 @@ class CodexHarness(Harness):
     session_id = staticmethod(session_id)
     reader = staticmethod(read)
 
+    def screen_at_width(self, text: str, width: int) -> Screen:
+        """The ordinary reading, held where it read a composer frame whose rules are not the captured pane's width.
+
+        Only the door's admission reading has the pane's width; the capture joins soft wraps, so the frame's own
+        rows cannot witness it. A matched frame of any other width is an unknown layout, its model name as shown.
+        """
+        screen = self.screen(text)
+        if isinstance(screen, FramedScreen) and screen.frame_width != width:
+            return Screen(text, box=None, unknown=FRAME_UNMATCHED,
+                          shows={**screen.shows, "model": screen.shown_model})
+        return screen
+
     def screen(self, text: str) -> Screen:
         """The box is the last ``› `` block above the status line, blank lines inside it and all (``» `` at ultra)."""
         lines = text.rstrip("\n").split("\n")
@@ -909,16 +957,28 @@ class CodexHarness(Harness):
             status = STATUS_LINE.match(lines[status_at])
             shows = {"model": status.group(1), "effort": status.group(2)}
         box = None
+        frame = None  # (rule width, model name as shown) of a matched composer frame
         if status_at is not None:
             box_start = ULTRA_BOX_START if shows["effort"] == "ultra" else BOX_START
             start_at = next((i for i in range(status_at - 1, -1, -1) if box_start.match(lines[i])), None)
             if start_at is not None:
-                body = [box_start.match(lines[start_at]).group(1)] + [l[2:] if l.startswith("  ") else l for l in lines[start_at + 1:status_at]]
+                end_at, lone = _framed_end(lines, start_at, status_at)
+                if end_at is None:  # two rules that do not match: never read as a box
+                    return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows)
+                if end_at < status_at:  # the matched 0.177.1 frame alone names its model by the measured display name
+                    frame = (len(lines[end_at].rstrip(" ")), shows["model"])
+                    shows["model"] = SCREEN_MODEL_NAMES.get(shows["model"], shows["model"])
+                body = [box_start.match(lines[start_at]).group(1)] + [l[2:] if l.startswith("  ") else l for l in lines[start_at + 1:end_at]]
                 body = trimmed(body)
                 box = "" if len(body) == 1 and body[0].rstrip(" ") == PLACEHOLDER else "\n".join(body)
+                if lone and not box.strip():  # a lone rule beside what would read empty: a possible partial frame
+                    return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows)
         working = bool(WORKING.search(text))
-        return Screen(text, box=box, working=working, interruption=self.recognize(text) if box is None else None,
-                      shows=shows, echoes=self.echoes(lines) if working else ())
+        read = dict(box=box, working=working, interruption=self.recognize(text) if box is None else None,
+                    shows=shows, echoes=self.echoes(lines) if working else ())
+        if frame is not None:
+            return FramedScreen(text, **read, frame_width=frame[0], shown_model=frame[1])
+        return Screen(text, **read)
 
     background_rest_versions = frozenset({'0.166.0'})
     background_versions = background_rest_versions | {'0.172.0'}
