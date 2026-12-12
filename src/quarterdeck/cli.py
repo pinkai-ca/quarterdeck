@@ -852,7 +852,8 @@ def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:
         return f'refused: {refusal}'
     except source.Held as hold:
         args.exit_code = 2
-        return f'held: {hold.reason.value}; the authorization is not spent'
+        said = f' (the verifier said: {hold.detail})' if getattr(hold, 'detail', None) else ''
+        return f'held: {hold.reason.value}{said}; the authorization is not spent'
     except OSError:
         args.exit_code = 2
         return 'held: release storage was unavailable; read the authorization record before trying again'

@@ -482,9 +482,23 @@ decompressed, and both must pass (`codex_signature`):
    when the entry was logged. cosign runs offline, with a private home and the
    system path. Its zero exit is the only passing status.
 
+cosign is another process and inherits none of the release code's open
+descriptors, so it is never given a `/proc/self/fd` path. The staging folder
+is written through the descriptor held open and named to cosign by its
+ordinary path, `runtime/programs/.codex-stage/fetch`: the bundle, the archive,
+cosign's home and the three key files derived from the trust root. Just
+before each start that path must be the very folder held open (the same
+device and inode); otherwise the look holds as storage and cosign does not
+start.
+
 A failed signature holds the candidate and never falls back to a digest. A
-missing or changed verifier or trust root holds with its own reason. Changing
-the verifier, the trust root, the identity or an origin is a reviewed change.
+missing or changed verifier or trust root holds with its own reason. On a
+refusal the hold keeps the last 300 characters of cosign's error stream,
+printable ASCII on one line with the staging folder's name replaced. The
+daily state keeps them as `detail` until its next look, and the one-use
+command prints them on its held line; the status line shows only the reason.
+Changing the verifier, the trust root, the identity or an origin is a
+reviewed change.
 
 The archive unpacks into a new private directory: plain relative names only,
 no links or devices, no setuid, setgid or sticky bits, at most 4096 entries

@@ -17,6 +17,11 @@ transparency-log proof. Two checks run on the downloaded archive before anything
 Both must pass. A publisher digest never stands in for the signature, and a failed signature is never retried
 against a digest. No part of the bundle is run or passed to a shell; the verifier runs with a private home, the
 system path and no network option of its own.
+
+The verifier is another process and inherits none of our descriptors, so a /proc/self/fd path of ours names nothing
+of ours there. Its folder is written through the descriptor held open and named to the verifier by its ordinary
+path, proved to be that same folder immediately before each start. A refusal keeps a short, sanitized tail of what
+the verifier wrote to its error stream, for the hold's record.
 """
 
 from __future__ import annotations
@@ -42,6 +47,7 @@ VERIFIER_VERSION = 'v3.1.4'  # the cosign release OpenAI's release workflow sign
 BUNDLE_BYTES = 64 * 1024
 TRUST_ROOT_BYTES = 1024 ** 2
 VERIFY_SECONDS = 60
+DETAIL_CHARACTERS = 300  # the verifier's own words kept on a refusal: its error stream's tail, sanitized
 
 # Fulcio's certificate extensions (https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md)
 SUBJECT_ALTERNATIVE_NAME = '2.5.29.17'
@@ -57,7 +63,50 @@ COMPONENT = r'[A-Za-z0-9][A-Za-z0-9._+-]*'
 
 
 class Refused(Exception):
-    """The signature, its identity or the verifier could not be proved. Never a fall back to a digest."""
+    """The signature, its identity or the verifier could not be proved. Never a fall back to a digest.
+
+    ``detail`` is the verifier's own account when it ran and refused: bounded and sanitized, or None.
+    """
+
+    def __init__(self, message: str, detail: str | None = None):
+        super().__init__(message)
+        self.detail = detail
+
+
+class Unowned(Refused):
+    """The verifier's folder could not be named by an ordinary path that is the folder held open."""
+
+
+@dataclass(frozen=True)
+class Scratch:
+    """The verifier's private folder: held open by ``fd`` and named to the verifier by its ordinary ``path``."""
+
+    fd: int
+    path: Path
+
+    @property
+    def owned(self) -> Path:
+        """This process's own name for the held folder, for its own writes; never passed to another process."""
+        return Path('/proc/self/fd') / str(self.fd)
+
+    def named(self) -> Path:
+        """The ordinary path, proved now to be the very folder held open, or a refusal."""
+        try:  # absolute: the verifier resolves every name it is given from its own folder
+            same = self.path.is_absolute() and os.path.samestat(os.lstat(self.path), os.fstat(self.fd))
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise Unowned('the verifier folder is not the one held open')
+        return self.path
+
+
+def detail(raw, scratch: Path) -> str | None:
+    """The tail of what the verifier wrote, as printable ASCII on one line, with the scratch folder's name hidden."""
+    if not isinstance(raw, bytes) or not raw:
+        return None
+    text = raw[-16 * DETAIL_CHARACTERS:].decode('utf-8', 'replace').replace(str(scratch), '<scratch>')
+    text = ' '.join(''.join(c if c.isascii() and c.isprintable() else ' ' for c in text).split())
+    return text[-DETAIL_CHARACTERS:] or None
 
 
 def tag(version: str) -> str:
@@ -199,30 +248,40 @@ def trust_material(trust: bytes, signed: Signed) -> dict[str, str]:
         raise Refused(f'trust root refused: {error}') from None
 
 
-def verify(verifier: Verifier | None, scratch: Path, bundle: Path, archive: Path, version: str, signed: Signed, *,
+def verify(verifier: Verifier | None, scratch: Scratch, bundle: str, archive: str, version: str, signed: Signed, *,
            run=subprocess.run) -> None:
-    """Run the declared verifier on the downloaded archive. Its zero exit is the only passing status."""
+    """Run the declared verifier on the downloaded archive. Its zero exit is the only passing status.
+
+    ``bundle`` and ``archive`` are names in ``scratch``. Everything the verifier opens, those two, its home and the
+    three derived key files, it is given by the folder's ordinary path; nothing here is written by that path.
+    """
     if verifier is None:
         raise Refused('no release verifier is declared')
     _pinned(verifier.cosign, verifier.cosign_sha256, 0o500, None)
     trust = _pinned(verifier.trusted_root, verifier.trusted_root_sha256, 0o400, TRUST_ROOT_BYTES)
     if len(trust) > TRUST_ROOT_BYTES:
         raise Refused('trust root exceeds its bound')
-    home = scratch / 'verifier'
-    home.mkdir(mode=0o700)
+    (scratch.owned / 'verifier').mkdir(mode=0o700)
+    home = scratch.path / 'verifier'
     keys = {}
     for name, text in trust_material(trust, signed).items():  # derived from the bytes whose digest was checked
         keys[name] = home / f'{name}.pem'
-        with os.fdopen(os.open(keys[name], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400), 'w') as out:
+        written = scratch.owned / 'verifier' / f'{name}.pem'
+        with os.fdopen(os.open(written, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400), 'w') as out:
             out.write(text)
     environment = _environment(home, keys)
 
     def call(argv):
+        scratch.named()  # immediately before the start: the ordinary path is still the folder held open
         try:
             return run(argv, env=environment, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                       stderr=subprocess.DEVNULL, timeout=VERIFY_SECONDS, check=False)
-        except (OSError, subprocess.SubprocessError):
-            raise Refused('the release verifier could not run') from None
+                       stderr=subprocess.PIPE, timeout=VERIFY_SECONDS, check=False)
+        except subprocess.TimeoutExpired as error:
+            raise Refused('the release verifier could not run',
+                          detail(error.stderr, scratch.path) or f'no exit within {VERIFY_SECONDS} s') from None
+        except (OSError, subprocess.SubprocessError) as error:
+            raise Refused('the release verifier could not run',
+                          getattr(error, 'strerror', None) or type(error).__name__) from None
 
     reported = call([str(verifier.cosign), 'version', '--json'])
     try:
@@ -230,10 +289,11 @@ def verify(verifier: Verifier | None, scratch: Path, bundle: Path, archive: Path
     except (ValueError, AttributeError):
         found = None
     if found != VERIFIER_VERSION:
-        raise Refused('the release verifier is not the pinned version')
+        raise Refused('the release verifier is not the pinned version', detail(reported.stderr, scratch.path))
     _pinned(verifier.cosign, verifier.cosign_sha256, 0o500, None)  # the same executable verifies
-    if call(verifier_argv(verifier, bundle, archive, version)).returncode != 0:
-        raise Refused('the archive signature did not verify')
+    answer = call(verifier_argv(verifier, scratch.path / bundle, scratch.path / archive, version))
+    if answer.returncode != 0:
+        raise Refused('the archive signature did not verify', detail(answer.stderr, scratch.path))
 
 
 # ---- the bundle as data --------------------------------------------------------------------------------------

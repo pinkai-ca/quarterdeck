@@ -13,6 +13,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import subprocess
 import tarfile
 from types import SimpleNamespace
 
@@ -185,13 +186,28 @@ def test_duplicate_and_oversized_bundles_are_refused():
 # ---- the declared verifier ------------------------------------------------------------------------------------
 
 
-def stand_in_verifier(programs, log, *, status=0, version='v3.1.4'):
-    """A generated cosign: it records its arguments and environment and answers with the given status."""
+def stand_in_verifier(programs, log, *, status=0, version='v3.1.4', said=None):
+    """A generated cosign, run as a real child process: it records each start, its arguments, environment and folder,
+    opens every file it is given (the bundle, the archive and the three key files), as cosign does, and answers with
+    the given status. A file it cannot open refuses as cosign does; ``said`` is written to its error stream."""
     script = programs / 'cosign-v3.1.4'
+    for name in ('cosign-v3.1.4', 'sigstore-trusted-root.json'):
+        (programs / name).unlink(missing_ok=True)  # each stand-in replaces the last
+    if said is not None:
+        Path(f'{log}.said').write_bytes(said)
     script.write_text(f'''#!/bin/sh
+printf '%s\\n' "$1" >> {log}.starts
 if [ "$1" = version ]; then printf '{{"gitVersion":"{version}"}}\\n'; exit 0; fi
 printf '%s\\n' "$@" > {log}
 env > {log}.env
+pwd > {log}.cwd
+bundle=; previous=
+for argument in "$@"; do [ "$previous" = --bundle ] && bundle=$argument; previous=$argument; done
+for input in "$bundle" "$previous" "$SIGSTORE_ROOT_FILE" "$SIGSTORE_REKOR_PUBLIC_KEY" "$SIGSTORE_CT_LOG_PUBLIC_KEY_FILE"
+do
+  cat -- "$input" > /dev/null 2>&1 || {{ printf 'Error: open %s: cannot open\\n' "$input" >&2; exit 1; }}
+done
+{f'cat {log}.said >&2' if said is not None else ''}
 exit {status}
 ''')
     script.chmod(0o500)
@@ -236,13 +252,16 @@ def programs(tmp_path):
     return folder
 
 
-def verify(tmp_path, verifier):
+def verify(tmp_path, verifier, named=None, **options):
+    """Verify from a held scratch folder, as the release path does: written through its descriptor, named by path."""
     scratch = tmp_path / 'scratch'
     scratch.mkdir(mode=0o700)
-    (scratch / 'a.sigstore').write_bytes(b'{}')
-    (scratch / 'a.tar.zst').write_bytes(b'archive')
-    signed = signing.statement(encoded(bundle(ARCHIVE_SHA)), ARCHIVE_SHA, NEWER)
-    signing.verify(verifier, scratch, scratch / 'a.sigstore', scratch / 'a.tar.zst', NEWER, signed)
+    with release_discovery.directory(scratch, 0o700) as held:
+        (held.path / 'a.sigstore').write_bytes(b'{}')
+        (held.path / 'a.tar.zst').write_bytes(b'archive')
+        signed = signing.statement(encoded(bundle(ARCHIVE_SHA)), ARCHIVE_SHA, NEWER)
+        folder = signing.Scratch(held.fd, scratch if named is None else named(held))
+        signing.verify(verifier, folder, 'a.sigstore', 'a.tar.zst', NEWER, signed, **options)
     return scratch
 
 
@@ -317,6 +336,79 @@ def test_the_verifier_refuses_and_never_falls_back(tmp_path, programs, defect):
     with pytest.raises(signing.Refused):
         verify(tmp_path, verifier)
     assert defect == 'fails' or not log.exists()  # nothing verified on a verifier that is not the pinned one
+
+
+def test_the_verifier_opens_its_inputs_by_ordinary_paths_from_a_held_folder(tmp_path, programs):
+    """The regression: a /proc/self/fd path names the child's own descriptors, never the folder this process holds."""
+    log = tmp_path / 'verifier.log'
+    scratch = verify(tmp_path, stand_in_verifier(programs, log))  # the stand-in opened all five inputs
+    assert Path(f'{log}.starts').read_text().split() == ['version', 'verify-blob']
+    assert Path(f'{log}.cwd').read_text().strip() == str(scratch / 'verifier')
+    seen = log.read_text() + Path(f'{log}.env').read_text() + Path(f'{log}.cwd').read_text()
+    assert '/proc/' not in seen
+    with release_discovery.directory(scratch, 0o700) as held:
+        assert (held.path / 'a.tar.zst').read_bytes() == b'archive'  # this process can open its own name for it
+        child = subprocess.run(['cat', '--', str(held.path / 'a.tar.zst')], capture_output=True, check=False)
+        assert child.returncode != 0 and child.stdout == b''  # a child cannot
+
+
+@pytest.mark.parametrize('named', ['the held descriptor path', 'another folder', 'a missing folder', 'a link to it',
+                                   'a relative name'])
+def test_a_folder_that_is_not_the_one_held_open_holds_before_any_start(tmp_path, programs, named, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    log = tmp_path / 'verifier.log'
+    other = tmp_path / 'other'
+    other.mkdir(mode=0o700)
+    (tmp_path / 'link').symlink_to(tmp_path / 'scratch')
+    names = {'the held descriptor path': lambda held: held.path, 'another folder': lambda held: other,
+             'a missing folder': lambda held: tmp_path / 'gone', 'a link to it': lambda held: tmp_path / 'link',
+             'a relative name': lambda held: Path('scratch')}  # the very folder, from this process's directory
+    with pytest.raises(signing.Unowned):
+        verify(tmp_path, stand_in_verifier(programs, log), named=names[named])
+    assert not Path(f'{log}.starts').exists() and not log.exists()
+
+
+def test_a_folder_replaced_after_the_version_check_holds_before_verification(tmp_path, programs):
+    log = tmp_path / 'verifier.log'
+
+    def run(argv, **options):
+        answer = subprocess.run(argv, **options)
+        if argv[1] == 'version':
+            (tmp_path / 'scratch').rename(tmp_path / 'moved')
+            (tmp_path / 'scratch').mkdir(mode=0o700)
+        return answer
+
+    with pytest.raises(signing.Unowned):
+        verify(tmp_path, stand_in_verifier(programs, log), run=run)
+    assert Path(f'{log}.starts').read_text().split() == ['version'] and not log.exists()
+
+
+def test_a_refusal_keeps_a_short_sanitized_tail_of_the_verifier_s_own_words(tmp_path, programs):
+    scratch = tmp_path / 'scratch'
+    said = (b'x' * 5000 + f'\x1b[31m open {scratch}/verifier/rekor.pem: '.encode() + 'caf\u00e9\tbad\n'.encode()
+            + b'Error: none of the expected identities matched what was in the certificate\n')
+    with pytest.raises(signing.Refused, match='did not verify') as refused:
+        verify(tmp_path, stand_in_verifier(programs, tmp_path / 'verifier.log', status=1, said=said))
+    detail = refused.value.detail
+    assert 0 < len(detail) <= signing.DETAIL_CHARACTERS and detail.isascii() and detail.isprintable()
+    assert detail.endswith('open <scratch>/verifier/rekor.pem: caf bad Error: none of the expected identities '
+                           'matched what was in the certificate')
+    assert str(tmp_path) not in detail and '\x1b' not in detail and '\n' not in detail
+    assert signing.detail(b'', scratch) is None and signing.detail(None, scratch) is None
+
+
+def test_a_verifier_that_cannot_open_its_inputs_says_so_in_its_refusal(tmp_path, programs):
+    """What La'an's hold would have said: the refusal is the same, and now it carries the verifier's reason."""
+    log = tmp_path / 'verifier.log'
+    verifier = stand_in_verifier(programs, log)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir(mode=0o700)
+    with release_discovery.directory(scratch, 0o700) as held:
+        (held.path / 'verifier').mkdir(mode=0o700)
+        argv = signing.verifier_argv(verifier, held.path / 'a.sigstore', held.path / 'a.tar.zst', NEWER)
+        answer = subprocess.run(argv, cwd=scratch, stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    assert answer.returncode == 1
+    assert signing.detail(answer.stderr, scratch).startswith('Error: open /proc/self/fd/')
 
 
 @pytest.mark.parametrize('table', [
@@ -653,6 +745,62 @@ def test_a_clock_moved_before_the_window_starts_nothing(origin):
     codex.poll(origin.ship, clock=clock_at(TOMORROW, TOMORROW - timedelta(hours=1)), fetcher=publisher.fetcher,
                qualify=lambda *a: pytest.fail('qualified'))
     assert publisher.seen == [] and state(origin)['error'] == 'release attempt interrupted'
+
+
+def failing_verifier(origin, said):
+    """Replace the declared stand-in with one that refuses, saying ``said``, and declare its digest."""
+    failing = stand_in_verifier(origin.folder / 'runtime/programs', origin.log, status=1, said=said)
+    text = (origin.folder / 'ship.toml').read_text()
+    old = load(origin.folder).release_verifier.cosign_sha256
+    (origin.folder / 'ship.toml').write_text(text.replace(old, failing.cosign_sha256))
+    return old, failing
+
+
+def test_the_batch_gives_the_verifier_the_ordinary_paths_of_its_staging_folder(origin):
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+    _, calls = poll(origin, publisher, TOMORROW)
+    assert state(origin)['result'] == 'staged' and len(calls) == 1  # the stand-in opened all five inputs
+    fetch = origin.ship.runtime / 'programs' / codex.STAGE / 'fetch'
+    argv = origin.log.read_text().splitlines()
+    assert argv[argv.index('--bundle') + 1] == str(fetch / 'archive.sigstore') and argv[-1] == str(fetch / 'archive.tar.zst')
+    assert Path(f'{origin.log}.cwd').read_text().strip() == str(fetch / 'verifier')
+    assert '/proc/' not in origin.log.read_text() + Path(f'{origin.log}.env').read_text()
+
+
+def test_a_batch_refusal_keeps_the_verifier_s_tail_on_its_hold_until_the_next_look(origin):
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+    _, failing = failing_verifier(origin, b'Error: certificate identity mismatch\n' + b'\xff' * 4)
+    _, calls = poll(origin, publisher, TOMORROW)
+    saved = state(origin)
+    assert (saved['result'], saved['error'], saved['candidate'], calls) == (
+        'held', codex.Reason.SIGNATURE.value, None, [])
+    assert saved['detail'] == 'Error: certificate identity mismatch'
+    assert codex.status(load(origin.folder))[0] == ['codex release look held (archive signature did not verify)']
+    text = (origin.folder / 'ship.toml').read_text()
+    passing = stand_in_verifier(origin.folder / 'runtime/programs', origin.log)
+    (origin.folder / 'ship.toml').write_text(text.replace(failing.cosign_sha256, passing.cosign_sha256))
+    _, calls = poll(origin, publisher, TOMORROW + timedelta(days=1))
+    assert (state(origin)['result'], state(origin)['detail'], len(calls)) == ('staged', None, 1)
+
+
+def test_a_staging_folder_the_verifier_cannot_be_given_holds_as_storage(origin, monkeypatch):
+    publisher = Publisher()
+    poll(origin, publisher, TODAY)
+    monkeypatch.setattr(signing.Scratch, 'named', lambda self: (_ for _ in ()).throw(signing.Unowned('moved')))
+    _, calls = poll(origin, publisher, TOMORROW)
+    saved = state(origin)
+    assert (saved['result'], saved['error'], saved['detail'], calls) == ('held', codex.Reason.STORAGE.value, None, [])
+    assert not Path(f'{origin.log}.starts').exists()
+
+
+def test_a_saved_detail_must_be_short_printable_text(origin):
+    with pytest.raises(ValueError):
+        codex.State(result='held', detail='x' * (signing.DETAIL_CHARACTERS + 1))
+    with pytest.raises(ValueError):
+        codex.State(result='held', detail='line\nbreak')
+    assert codex.State(result='held', detail='Error: x').detail == 'Error: x'
 
 
 @pytest.mark.parametrize('defect,reason', [
@@ -1090,6 +1238,18 @@ def test_the_authorized_release_is_read_by_its_tag_and_spent_once_before_its_att
     assert (origin.folder / 'runtime/program-releases/codex/state.json').read_bytes() == authorized.daily
 
 
+def test_the_one_use_entry_reaches_the_same_verifier_and_a_refusal_leaves_it_unspent(origin, authorized):
+    failing_verifier(origin, b'Error: open archive: refused\n')
+    origin.ship = load(origin.folder)
+    with pytest.raises(codex.Held) as held:
+        use(origin, authorized, lambda *a: pytest.fail('nothing unverified is qualified'))
+    assert (held.value.reason, held.value.detail) == (codex.Reason.SIGNATURE, 'Error: open archive: refused')
+    fetch = origin.ship.runtime / 'programs' / codex.STAGE / 'fetch'
+    assert origin.log.read_text().splitlines()[-1] == str(fetch / 'archive.tar.zst')
+    assert record(origin) is None
+    assert (origin.folder / 'runtime/program-releases/codex/state.json').read_bytes() == authorized.daily
+
+
 def test_an_attempt_interrupted_after_it_starts_keeps_its_authorization_spent(origin, authorized):
     def interrupted(ship, row, pin, day, consume):
         consume()
@@ -1208,6 +1368,8 @@ def test_a_spent_claim_comes_before_the_qualification_claim_and_only_when_an_att
     ({'state': 'verified', 'outcome': 'deferred'}, 3, 'not spent'),
     (codex.Refused('this authorization was spent at x'), 2, 'refused: this authorization was spent'),
     (codex.Held(codex.Reason.SIGNATURE), 2, 'held: archive signature did not verify; the authorization is not spent'),
+    (codex.Held(codex.Reason.SIGNATURE, 'Error: no match'), 2,
+     'held: archive signature did not verify (the verifier said: Error: no match); the authorization is not spent'),
 ])
 def test_the_operator_command_names_what_happened(monkeypatch, outcome, code, words):
     from quarterdeck import cli

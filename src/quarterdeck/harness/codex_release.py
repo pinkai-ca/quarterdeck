@@ -72,8 +72,11 @@ class Reason(StrEnum):
 
 
 class Held(Exception):
-    def __init__(self, reason: Reason):
+    """A held attempt: its reason, and the verifier's own bounded, sanitized words when it ran and refused."""
+
+    def __init__(self, reason: Reason, detail: str | None = None):
         self.reason = reason
+        self.detail = detail
         super().__init__(reason.value)
 
 
@@ -451,6 +454,7 @@ class State:
     version: str | None = None
     candidate: dict | None = None
     qualification: str | None = None
+    detail: str | None = None  # a held look's verifier tail: bounded, sanitized, and kept only while it is held
 
     def __post_init__(self):
         if (type(self.failures) is not int or not 0 <= self.failures <= 6
@@ -460,8 +464,14 @@ class State:
                 or self.error not in (None, *Reason)
                 or self.version is not None and (not isinstance(self.version, str) or not VERSION.fullmatch(self.version))
                 or self.qualification not in (None, 'deferred', 'passed', 'held', 'busy', 'unresolved')
-                or self.candidate is not None and not isinstance(self.candidate, dict)):
+                or self.candidate is not None and not isinstance(self.candidate, dict)
+                or self.detail is not None and not _sanitized(self.detail)):
             raise ValueError('invalid release state')
+
+
+def _sanitized(text) -> bool:
+    return (isinstance(text, str) and 0 < len(text) <= signature.DETAIL_CHARACTERS
+            and all(c.isascii() and c.isprintable() for c in text))
 
 
 @contextmanager
@@ -489,6 +499,8 @@ def _read_state(folder: discovery.Directory) -> State:
 
 
 def _write(folder: discovery.Directory, state: State) -> None:
+    if state.result != 'held':
+        state = replace(state, detail=None)  # a verifier's words belong to the hold that kept them
     discovery.write_record(folder.path, 'state.json', asdict(state))
     _sync(folder.fd)
 
@@ -526,7 +538,8 @@ def staged(runtime: Path, row: dict | None) -> ProgramPin:
     return pin
 
 
-def _download(fetch: Fetch, scratch: Path, candidate: Candidate, verifier, run) -> tuple[Path, signature.Signed]:
+def _download(fetch: Fetch, folder: signature.Scratch, candidate: Candidate, verifier, run) -> tuple[Path, signature.Signed]:
+    scratch = folder.owned  # every write here goes through the folder held open
     bundle_path, archive_path = scratch / 'archive.sigstore', scratch / 'archive.tar.zst'
     with os.fdopen(os.open(bundle_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'w+b') as out:
         fetch.get(candidate.bundle_url, out, signature.BUNDLE_BYTES, expected=candidate.bundle_size)
@@ -543,10 +556,12 @@ def _download(fetch: Fetch, scratch: Path, candidate: Candidate, verifier, run) 
         os.fchmod(out.fileno(), 0o400)
     try:
         signed = signature.statement(bundle, candidate.archive_sha256, candidate.version)
-        signature.verify(verifier, scratch, bundle_path, archive_path, candidate.version, signed, run=run)
+        signature.verify(verifier, folder, bundle_path.name, archive_path.name, candidate.version, signed, run=run)
+    except signature.Unowned:
+        raise Held(Reason.STORAGE) from None
     except signature.Refused as refusal:
         reason = Reason.VERIFIER if 'verifier' in str(refusal) or 'trust root' in str(refusal) else Reason.SIGNATURE
-        raise Held(reason) from None
+        raise Held(reason, refusal.detail) from None
     return archive_path, signed
 
 
@@ -576,9 +591,14 @@ def _discover(ship, folder: discovery.Directory, programs: discovery.Directory, 
 
 
 def _install(ship, fetch, scratch, programs, candidate: Candidate, run) -> tuple[dict, ProgramPin, str]:
-    """Download, verify, unpack and publish one exact candidate; the one path for every entry that installs."""
-    archive, signed = _download(fetch, scratch.path, candidate, verifier_of(ship), run)
+    """Download, verify, unpack and publish one exact candidate; the one path for every entry that installs.
+
+    ``scratch`` is the staging folder's held ``fetch`` directory; the verifier, another process, is given its
+    ordinary path under runtime/programs, which it proves is that same folder before each start.
+    """
     real = ship.runtime / 'programs'
+    folder = signature.Scratch(scratch.fd, real / STAGE / 'fetch')
+    archive, signed = _download(fetch, folder, candidate, verifier_of(ship), run)
     prepared = real / STAGE / 'bundle'
     prepared.mkdir(mode=0o700)
     with open(archive, 'rb') as stream:
@@ -627,7 +647,7 @@ def _poll(ship, root, folder, clock, fetcher, run, qualify) -> datetime:
         # The batch that claimed this day stopped. Its day stays used: a restart never claims it twice.
         with suppress(FileNotFoundError), _directory(root.path / 'programs', 0o700) as programs:
             _clean_stage(programs)
-        state = replace(state, result='held', error=Reason.INTERRUPTED.value)
+        state = replace(state, result='held', error=Reason.INTERRUPTED.value, detail=None)
         _write(folder, state)
     now = clock()
     claimed = discovery.claim_day(state, now, lambda value: _write(folder, value))
@@ -640,9 +660,9 @@ def _poll(ship, root, folder, clock, fetcher, run, qualify) -> datetime:
                 raise Held(Reason.INTERRUPTED)
             found, pin = _discover(ship, folder, programs, claimed, fetcher=fetcher, run=run)
     except Held as error:
-        _write(folder, replace(claimed, result='held', error=error.reason.value))
+        _write(folder, replace(claimed, result='held', error=error.reason.value, detail=error.detail))
     except (OSError, ValueError, KeyError, TypeError, ProgramPinError):
-        _write(folder, replace(claimed, result='held', error=Reason.STORAGE.value))
+        _write(folder, replace(claimed, result='held', error=Reason.STORAGE.value, detail=None))
     else:
         found = replace(found, used_date=claimed.used_date, qualification=None)
         _write(folder, replace(found, result='attempting'))  # the qualification still belongs to this batch
