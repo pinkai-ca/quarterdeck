@@ -14,6 +14,8 @@ import pytest
 
 from quarterdeck import check, cli, paste_refusal, post, recovery
 from quarterdeck.door import Delivery, Door, Reading
+from quarterdeck.harness.base import Harness
+from quarterdeck.harness.capabilities import EffortCapability
 from quarterdeck.harness.codex import CodexHarness
 from quarterdeck.harness.muse import MuseHarness
 from quarterdeck.harness.muse_screen import read as muse_read
@@ -306,16 +308,48 @@ def test_cli_relaunch_acts_now_only_on_known_idle(monkeypatch, tmp_path, working
     assert called == (["restart"] if working is False else ["relaunch"])
 
 
+class Controlled(Harness):
+    """Synthetic in-session control on the real written-value, version, command and screen-decision defaults."""
+
+    name = "synthetic"
+    program = "synthetic"
+    home_variable = None
+    efforts = EffortCapability("unrestricted")
+
+    def controls(self):
+        return (Control("effort", None, "/synthetic {value}", "record"),)
+
+    def state(self, path):
+        return RECORDS["closed"]
+
+    def build_home(self, home, seat, pool, ship_home):
+        return None
+
+    def launch(self, seat, pool, home, brief, resume, first):
+        return None
+
+    def records(self, home):
+        return []
+
+    def first_timestamp(self, record):
+        return None
+
+    def session_id(self, record):
+        return None
+
+    def screen(self, text):
+        return None
+
+    def box(self, text):
+        return None
+
+
 def controlled(working):
     return SimpleNamespace(
         name="synthetic", is_up=True, is_working=lambda: working, launched=lambda: None,
         record=lambda: Path("synthetic-record"),
         spec=SimpleNamespace(pool_choices=()),
-        harness=SimpleNamespace(
-            name="synthetic",
-            control=lambda name: Control(name, None, "/synthetic {value}", "record"),
-            effort_capability=lambda version=None: SimpleNamespace(kind="unrestricted"),
-            state=lambda path: RECORDS["closed"]))
+        harness=Controlled())
 
 
 @pytest.mark.parametrize("working", [True, False, None])
