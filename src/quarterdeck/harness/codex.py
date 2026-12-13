@@ -1227,11 +1227,6 @@ STARTUP_LOGO = (
 )
 
 
-SERVICE_TIERS = ('fast', 'standard')  # the declared choices of the live tier: --speed=fast and --speed=standard
-CONTROL_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max', 'ultra')  # 0.177.1's catalog levels, as /model takes them
-MODEL_SLUG = re.compile(r'[a-z0-9][a-z0-9.-]{0,63}')
-
-
 @dataclass(frozen=True)
 class FramedScreen(Screen):
     """A screen read through a matched 0.177.1 composer frame: its rules' width and the model name as shown."""
@@ -1728,8 +1723,6 @@ class CodexHarness(Harness):
                 if end_at < status_at:  # the matched 0.177.1 frame alone names its model by the measured display name
                     frame = (len(lines[end_at].rstrip(" ")), shows["model"])
                     shows["model"] = SCREEN_MODEL_NAMES.get(shows["model"], shows["model"])
-                    # and its tier: the measured fast word, or none, which is the standard tier (measured live)
-                    shows["service_tier"] = "fast" if tiered else "standard"
                 body = [box_start.match(lines[start_at]).group(1)] + [l[2:] if l.startswith("  ") else l for l in lines[start_at + 1:end_at]]
                 body = trimmed(body)
                 box = "" if len(body) == 1 and body[0].rstrip(" ") == PLACEHOLDER else "\n".join(body)
@@ -1881,77 +1874,10 @@ class CodexHarness(Harness):
         return rule.keys(len(text.split('\n')))
 
     def controls(self) -> tuple[Control, ...]:
-        # 0.177.1's own inline form of /model (model_command.rs, measured live on 12 December): each part is checked
-        # against the model catalog before anything is applied, a bad one draws an error row and sends nothing, and
-        # the change is for the session only. Only that measured version is ever sent one (session_command).
         return (
-            Control("model", launch="-m <value>", session="/model {value}", confirmed_by="screen"),
-            Control("effort", launch="-c model_reasoning_effort=<value>", session="/model --reasoning={value}",
-                    confirmed_by="screen"),
-            Control("service_tier", launch="settings.service_tier", session="/model --speed={value}",
-                    confirmed_by="screen"),
+            Control("model", launch="-m <value>", session=None, confirmed_by="screen"),
+            Control("effort", launch="-c model_reasoning_effort=<value>", session=None, confirmed_by="screen"),
         )
-
-    live_control_versions = frozenset({'0.177.1'})
-    decisive_controls = True  # a control is typed only where the screen shows its current value whole
-
-    def session_command(self, control: Control, value: str, version: str | None) -> str | None:
-        """The measured in-session command for VALUE on VERSION, or None: no other version, and no value outside the
-        control's declared choices, is ever typed (the bare /fast toggle, and anything after it, never)."""
-        if version not in self.live_control_versions or control.session is None or self.control_value_error(
-                control, value) is not None:
-            return None
-        return control.command(value)
-
-    def written_value_error(self, control: Control, value: str) -> str | None:
-        """A model and the tier are checked before they are written; an effort keeps the launch's own validation
-        (0.166.0's vocabulary, none to persistent, and any other name as a custom effort), so CONTROL_EFFORTS bounds
-        only what a live command carries."""
-        if control.name in ('model', 'service_tier'):
-            return self.control_value_error(control, value)
-        return None
-
-    def control_value_error(self, control: Control, value: str) -> str | None:
-        """Why VALUE is not one of CONTROL's declared live choices on 0.177.1; None when it is. Checked before it is
-        ever interpolated into a command."""
-        if control.name == 'service_tier':
-            return None if value in SERVICE_TIERS else f"service_tier is one of {', '.join(SERVICE_TIERS)}"
-        if control.name == 'effort':
-            return None if value in CONTROL_EFFORTS else f"effort is one of {', '.join(CONTROL_EFFORTS)}"
-        if control.name == 'model':
-            return (None if MODEL_SLUG.fullmatch(value) and self.model_identity(value) is not None
-                    else 'a model is named by its catalog slug')
-        return 'no such control'
-
-    def declared_setting(self, key: str, value: str):
-        """The ship file's form of a program setting qd set writes: standard is the key's absence, which a fresh launch
-        was measured to start at the default tier; fast is written as fast."""
-        from ..ship import REMOVED, ShipError
-
-        if key != 'service_tier':
-            return None
-        if value not in SERVICE_TIERS:
-            raise ShipError(f"service_tier is one of {', '.join(SERVICE_TIERS)}")
-        return REMOVED if value == 'standard' else value
-
-    def confirms(self, control: Control, value: str, screen: Screen, state) -> bool | None:
-        """The status row of a matched 0.177.1 composer frame alone decides: its model, its effort and whether it
-        carries the fast tier. Anything else, an unframed, cut or stale screen included, is unknown (None)."""
-        if control.name not in ('model', 'effort', 'service_tier'):
-            return super().confirms(control, value, screen, state)
-        if not isinstance(screen, FramedScreen) or screen.unknown or screen.box is None:
-            return None
-        shown = screen.shows.get(control.name)
-        if shown is None:
-            return None
-        if control.name == 'model':
-            # One identity on both sides: case alone is folded, every other character counts (gpt-6.3-astra is never
-            # gpt-63-astra), and the row's display name was mapped only by the measured SCREEN_MODEL_NAMES.
-            shown_identity, wanted = self.model_identity(shown), self.model_identity(value)
-            if shown_identity is None or wanted is None:
-                return None
-            return shown_identity == wanted
-        return shown == value
 
     def interruptions(self) -> tuple[Interruption, ...]:
         return (

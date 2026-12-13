@@ -42,7 +42,7 @@ def test_the_measured_fast_mode_screens_read_as_the_framed_composer(width, statu
     read = NATIVE.screen_at_width(screen(width, status, above=above), width)
     assert isinstance(read, FramedScreen) and read.frame_width == width
     assert read.box == '' and read.working is working and not read.unknown and not read.starting
-    assert read.shows == {'model': 'gpt-6.3-astra', 'effort': 'max', 'service_tier': 'fast'}
+    assert read.shows == {'model': 'gpt-6.3-astra', 'effort': 'max'}
 
 
 @pytest.mark.parametrize(('width', 'status'), [(319, START), (319, REST), (80, WRAPPED)])
@@ -121,8 +121,7 @@ def test_the_titled_rows_read_as_the_framed_composer(status, above):
     read = NATIVE.screen_at_width(screen(319, (status,), above=above), 319)
     assert isinstance(read, FramedScreen) and read.frame_width == 319 and read.box == ''
     assert read.working is bool(above) and not read.unknown
-    tier = 'fast' if ' fast · ' in status else 'standard'  # the framed status row's tier, or none: standard
-    assert read.shows == {'model': 'gpt-6.3-astra', 'effort': 'max', 'service_tier': tier}
+    assert read.shows == {'model': 'gpt-6.3-astra', 'effort': 'max'}
     if not above:
         assert NATIVE.background(NATIVE.screen(screen(319, (status,))), '0.177.1') == ()
 

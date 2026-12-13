@@ -1,15 +1,11 @@
 """The Door: the one path anything is typed through (law: one-door).
 
-It clears what it knows how to clear. Where it can read the input box it types once into an empty box and checks the
-box as the program shows it, and it leaves alone a box holding text it did not type. Where it cannot read the screen
-it does not stop: it types the message once, unless the screen shows a sign of a harmful kind (unread_screen), which
-it holds. Either way it submits, and confirms by the record; a delivery made without reading the screen is noted on
-the seat's watch. For a setting the program can change while it runs, this same path may instead type the
-program's own measured command once into a seat no human owns, only when the seat is idle and its box reads empty.
-It records the act before it types, checks the box, and records the outcome once it has found the requested
-setting in the record or on the screen. If it cannot confirm the change, it holds and does not type again. Into a
-session the human owns it types only when a message waits there, no watch is armed and the box is empty.
-Only the service calls ``deliver``.
+It clears what it knows how to clear. Where it can read the input box it types once into an empty box and checks
+the box as the program shows it, and it leaves alone a box holding text it did not type. Where it cannot read the
+screen it does not stop: it types the message once, unless the screen shows a sign of a harmful kind (unread_screen),
+which it holds. Either way it submits, and confirms by the record; a delivery made without reading the screen is noted
+on the seat's watch. Into a session the human owns it types only when a message waits there, no watch is armed and the
+box is empty. Only the service calls ``deliver``.
 """
 
 from __future__ import annotations

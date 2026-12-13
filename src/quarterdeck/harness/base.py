@@ -618,33 +618,6 @@ class Harness(ABC):
     def control(self, name: str) -> Control | None:
         return next((c for c in self.controls() if c.name == name), None)
 
-    # A program whose controls are typed only where the screen shows the current value whole sets this True.
-    decisive_controls = False
-
-    def session_command(self, control: Control, value: str, version: str | None) -> str | None:
-        """The in-session command for VALUE on the running VERSION, or None where none may be typed."""
-        return control.command(value) if self.control_value_error(control, value) is None else None
-
-    def control_value_error(self, control: Control, value: str) -> str | None:
-        """Why VALUE is not one of CONTROL's declared live choices, the values its session command may carry; None
-        when it is, or when the adapter declares none."""
-        return None
-
-    def written_value_error(self, control: Control, value: str) -> str | None:
-        """Why VALUE may not be written for CONTROL at all, checked before the ship file is touched; None when it may.
-        A value the launch takes but no live command carries is written, for the next start."""
-        return None
-
-    def running_version(self, seat) -> str | None:
-        """The program version SEAT's own launch of this adapter recorded, or None where it is unknown."""
-        from .. import record_owner
-        launched = seat.launched()
-        return launched.version if launched and record_owner.launch_reader(launched) == self.name else None
-
-    def declared_setting(self, key: str, value: str):
-        """The ship file's form of a program setting qd set writes, or None to write the value as given."""
-        return None
-
     def model_identity(self, value: str | None, *, version: str | None = None) -> str | None:
         """Literal identifiers by default; only an adapter may declare proved display aliases."""
         if (not isinstance(value, str) or not value or len(value) > 200

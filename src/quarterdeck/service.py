@@ -2852,18 +2852,6 @@ class Service:
             return f"{name} written; qd restart {seat.name} applies it{unchecked}"
         if not seat.is_up:
             return f"{name} written; {seat.name} is down, so qd up {seat.name} applies it{unchecked}"
-        if (refused := seat.harness.written_value_error(control, value)) is not None:
-            return f"{name} held: {refused}; nothing typed"  # checked before it is ever interpolated
-        version = seat.harness.running_version(seat)
-        command = seat.harness.session_command(control, value, version)
-        # Deferred is written, never typed later by itself; where the adapter's screen decides, a resumed
-        # conversation keeps its own settings, so only a fresh start is promised. A value the launch takes but
-        # no live command carries, and any other or unknown version, is deferred before the seat is waited for.
-        later = ('a fresh start takes it from the ship file, and a resumed conversation may keep its own'
-                 if seat.harness.decisive_controls else 'it applies at the next start')
-        if command is None:
-            return (f"{name} written; {seat.harness.name} {version or '(version unknown)'} has no measured live form "
-                    f"of {name}={value}: {later}{unchecked}")
         if self is not None:
             # A different consumed control owns the seat until its record settles or its deadline
             # expires. It must not be interleaved with a second transport.
@@ -2892,35 +2880,14 @@ class Service:
                                       idle.tool_reason(state)))
             return None  # controls do not inherit the move's timed/queue predicate
         door = Door(seat)
-        # A model's control keeps its request-bound continuation, except where the adapter's screen decides alone.
-        if (name == 'model' and not seat.harness.decisive_controls) or bound_effort:
+        command = control.command(value)
+        if name == 'model' or bound_effort:
             if self is None:
                 return f'{name} held: durable request owner unavailable; command not typed'
             return self.begin_model_control(seat, control, value, door)
-        if seat.harness.decisive_controls:
-            # The current value is read whole first: shown already, nothing is typed; not readable, nothing is
-            # typed and it holds (a cut, unframed or stale status row reads as unknown).
-            try:
-                record = seat.record()
-                now_state = seat.harness.state(record) if record else None
-            except OSError:
-                now_state = None
-            current = seat.harness.confirms(control, value, door.screen(), now_state)
-            if current is True:
-                return f"{name} = {value} · already in effect in {seat.pane().id}; nothing typed{unchecked}"
-            if current is None:
-                return (f"{name} held: the screen does not show the current {name} whole; nothing typed: "
-                        f"{later}{unchecked}")
-            path, meta = getattr(self, 'request_path', None), getattr(self, 'request_metadata', None)
-            if path is None or meta is None:
-                return f'{name} held: durable request owner unavailable; command not typed'
-            # law: one-door: recorded before it is typed, once; this claimed request is never replayed
-            meta['control_typed'] = dict(name=name, value=value, command=command, at=post.now().isoformat())
-            from . import request_queue
-            request_queue.save_metadata(path, meta)
         delivery = door.deliver(command, confirm=False)
         if delivery.result != "typed":
-            return f"{name}: {delivery}; not typed again{unchecked}"
+            return f"{name}: {delivery}{unchecked}"
         time.sleep(0.5)
         door.clear_known()  # a program that asks "switch?" after the command is answered yes
         deadline = time.monotonic() + 3
@@ -2932,11 +2899,9 @@ class Service:
                 state = None
             confirmed = seat.harness.confirms(control, value, door.screen(), state)
             if confirmed:
-                return (f"{name} = {value} · applied by {command} in {seat.pane().id} · confirmed by "
-                        f"{control.confirmed_by} · the ship file keeps it for the next start{unchecked}")
+                return f"{name} = {value} · applied by {command} in {seat.pane().id} · confirmed by {control.confirmed_by}{unchecked}"
             time.sleep(0.2)
-        return (f"{name} = {value} · typed {command} once in {seat.pane().id} · not confirmed by the "
-                f"{control.confirmed_by}; held, and never typed again by itself{unchecked}")
+        return f"{name} = {value} · typed {command} in {seat.pane().id} · not confirmed by the {control.confirmed_by} yet{unchecked}"
 
     def begin_model_control(self, seat, control, value, door):
         """Reserve the sole transport of a request-bound control before using the door."""

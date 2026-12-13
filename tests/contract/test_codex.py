@@ -99,10 +99,7 @@ def test_the_model_picker_is_known_and_closed_with_escape():
     s = screen("model-picker")
     assert s.interruption is not None and s.interruption.name == "model picker" and s.interruption.key == "Escape"
     harness = CodexHarness()
-    # Only 0.177.1's measured inline form is typed; 0.166.0's picker is closed, never driven, so it takes the next start.
-    model = harness.control("model")
-    assert harness.session_command(model, "gpt-6.3-astra", "0.177.1") == "/model gpt-6.3-astra"
-    assert harness.session_command(model, "gpt-6.3-astra", "0.166.0") is None
+    assert harness.control("model").session is None, "model changes at launch: qd set says restart applies it"
 
 
 def test_a_paste_with_a_blank_line_shows_whole_in_the_box():

@@ -189,14 +189,7 @@ def test_a_person_shell_is_never_routed(fleet_pair, monkeypatch):
     ('spock', ('post', 'order', 'x', '--to', 'worker1'), 'may call only these on a tended ship'),
     ('spock', ('up',), 'may call only these on a tended ship'),
     ('desk', ('up',), 'may call only these on a tended ship'),
-    ('worker1', ('set', 'worker1', 'model=x'), 'a worker seat; qd set on a tended ship is for desk, systems'),
-    ('spock', ('set', 'worker1', 'pool=x'), 'sets only effort, model, service_tier'),
-    ('spock', ('set', 'worker1', 'model=x', 'harness=codex'), 'sets only effort, model, service_tier'),
-    ('spock', ('set', 'model=x'), 'names its seat'),
-    ('spock', ('set', 'worker1', '--adopt'), 'takes no an adoption'),
-    ('spock', ('set', 'worker1', 'model=x', '--declare'), 'takes no a declaration edit'),
-    ('spock', ('set', 'worker1', 'model=x', '--on-operator-word'), "--on-operator-word is the desk's alone"),
-    ('desk', ('set', 'worker1', 'model=x'), "only on the operator's own word"),
+    ('spock', ('set', 'worker1', 'model=x'), 'may call only these on a tended ship'),
     ('spock', ('status', '--public', '/policy.json'), 'takes no its public projection'),
     ('spock', ('watch', 'worker1', '--save-screen'), 'takes no a saved screen'),
     ('spock', ('ledger', '--recover'), 'takes no ledger recovery'),
@@ -331,18 +324,7 @@ def service_of(folder):
      'refused: worker1@tender is a worker seat; stop on a tended ship is for systems'),
     (dict(kind='relaunch', seat='worker1', resume=True), dict(caller='spock@other'), None),
     (dict(kind='control', seat='worker1', caller='spock@tender'), {},
-     "refused: a tended ship's actor sets only effort, model, service_tier"),
-    (dict(kind='control', seat='worker1', name='pool', value='x', caller='spock@tender'), {},
-     "refused: a tended ship's actor sets only effort, model, service_tier"),
-    (dict(kind='control', seat='worker1', name='model', value='x', caller='spock@tender'), {}, None),
-    (dict(kind='control', seat='desk', name='model', value='x', caller='spock@tender'), {},
-     "refused: desk sits in a human's session; spock@tender acts on no seat there"),
-    (dict(kind='control', seat='worker1', name='model', value='x', caller='desk@tender'), {},
-     "refused: desk@tender sets a tended ship's seat only on the operator's own word"),
-    (dict(kind='control', seat='worker1', name='model', value='x', caller='desk@tender', on_operator_word=True), {},
-     None),
-    (dict(kind='control', seat='worker1', name='model', value='x', caller='worker1@tender', on_operator_word=True),
-     {}, 'refused: worker1@tender is a worker seat; set on a tended ship is for desk, systems'),
+     "refused: a control request is not one a tended ship's actor files"),
     (dict(kind='stop', seat='worker1'), {}, None),
     (dict(kind='stop', seat='worker1', caller='spock'), {}, None),
 ])
@@ -483,9 +465,7 @@ def test_the_summary_says_exactly_which_verbs_each_role_calls():
     assert tended_access.summary() == [
         'reads (status, watch, ledger, controls, brief): captain, engineering, first-officer, operations, security, '
         'systems, worker',
-        'acts (restart, fresh, stop, submit, press, type, set-aside): systems, never on a seat in a human session',
-        'set (effort, model, service_tier of a named seat): systems, or the desk with --on-operator-word, never on a '
-        'seat in a human session']
+        'acts (restart, fresh, stop, submit, press, type, set-aside): systems, never on a seat in a human session']
 
 
 def test_a_jailed_seat_is_refused_by_name_before_anything_runs(fleet_pair, monkeypatch):
