@@ -15,8 +15,8 @@ FIRST_CHOICE = re.compile(r' *(?:[❯>] )? *1\. .+')
 
 def _measured_place(rows, at, indent, tail):
     """The countdown row at AT sits where 2.1.331 draws it: its whole warning on the row, or the warning's start there
-    and exactly its rest, at the same indent, on the next row; then one blank row, the question at the same indent and
-    the first choice. Returns whether that holds."""
+    and exactly its rest, at the same indent, on the next row; then one blank row, or the two that every captured
+    2.1.331 frame shows there, the question at the same indent and the first choice. Returns whether that holds."""
     if tail == AUTO_BLOCK_TAIL:
         after = at + 1
     elif tail and AUTO_BLOCK_TAIL.startswith(tail.rstrip()) and tail.rstrip() != AUTO_BLOCK_TAIL:
@@ -26,8 +26,12 @@ def _measured_place(rows, at, indent, tail):
         after = at + 2
     else:
         return False
-    return (after + 2 < len(rows) and rows[after] == '' and rows[after + 1] == indent + QUESTION
-            and FIRST_CHOICE.fullmatch(rows[after + 2]) is not None)
+    blanks = 0
+    while blanks < 2 and after + blanks < len(rows) and rows[after + blanks] == '':
+        blanks += 1
+    question = after + blanks
+    return (blanks > 0 and question + 1 < len(rows) and rows[question] == indent + QUESTION
+            and FIRST_CHOICE.fullmatch(rows[question + 1]) is not None)
 
 
 def countdown_tick(first: str, second: str) -> bool:
