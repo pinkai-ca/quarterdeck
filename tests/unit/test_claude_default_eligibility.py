@@ -300,7 +300,9 @@ def test_a_full_collection_and_a_post_refresh_name_the_same_release_limitations(
     ship.runtime.mkdir(parents=True, exist_ok=True)
     found = admission()
     binary, evidence = published(ship.runtime, found)
-    ship.program_pins[forms.PROGRAM] = SimpleNamespace(sha256=binary, admission_sha256=evidence)
+    # A path keeps the release-waiting reader on its ordinary held outcome. The namespace is not a program pin.
+    ship.program_pins[forms.PROGRAM] = SimpleNamespace(
+        sha256=binary, admission_sha256=evidence, path=Path('unpinned'))
     launch = _launch(CANDIDATE, binary)
     launch.pool = 'fake'
     real_launched = Seat.launched
@@ -318,6 +320,8 @@ def test_a_full_collection_and_a_post_refresh_name_the_same_release_limitations(
         return real(runtime, binary_digest, evidence_digest)
 
     monkeypatch.setattr(Seat, 'launched', launched)
+    # No live pane: the seat stays unread, and the collection never asks a missing tmux for one.
+    monkeypatch.setattr(Seat, 'pane', lambda self: None)
     monkeypatch.setattr(forms, 'resolve', once)
     monkeypatch.setattr(program_rollout, 'status', lambda *args, **kwargs: [])
     store = post.Store(ship.runtime)
