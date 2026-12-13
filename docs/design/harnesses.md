@@ -414,6 +414,27 @@ failed launch or an unfamiliar question stops the attempt and closes the
 disposable seat. A terminal hold files one report for each declared
 recipient through the ordinary post.
 
+Before removing the private seat, the collector samples its native records
+once, including on a hold after restart. The attempt’s `result.json` keeps
+only counts under `usage`, separately for root and child. `turns` counts
+distinct model responses by message or request ID. `answered_prompts` counts
+prompts with at least one linked response, so several tool steps can answer
+one prompt. Each reserved payload can match once. Extra prompts and their
+linked responses count as unreserved. Missing parent chains and unproved
+child links stay separate. A match cannot identify who typed the prompt.
+The eight contract slots include one watch callback. Native task notices
+count separately as `notice_rows` even on a candidate without a version
+binding. A notice alone cannot prove that slot. The callback’s model
+responses count toward usage and remain unlinked to typed prompts.
+
+Repeated content blocks contribute each token counter once. An unavailable
+or conflicting counter leaves that response out of its sum. The corresponding
+`unavailable_` count says how many readings the sum lacks. `spend_unmeasured`
+is 1 for missing or incomplete readings, including an unreadable record or
+an unanswered prompt. Counts describe the bounded sample at cleanup. They
+cannot prove a provider charge or exclude a later write. Older results
+lack this field. Review always hashes the original attempt bytes.
+
 Contract revision 4 excludes, by name, the four forms no step of an attempt
 can produce, each with the visible hold the ship shows instead where the
 form appears unmeasured:

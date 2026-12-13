@@ -1830,7 +1830,12 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
         assert not shape_path.exists()
         assert reports == []
         evidence = (world.folder / 'admission.json').read_bytes()
+        # Synthetic replies without native message or request identities cannot prove spend.
+        assert first_result.usage['spend_unmeasured'] == 1
+        assert first_result.usage['root']['records'] == 1
+        assert first_result.usage['root']['unidentified_rows'] > 0
         assert json.loads((world.folder / 'result.json').read_bytes()) == {
+            'usage': first_result.usage,
             'contract': forms.CONTRACT, 'state': EVIDENCE_STATE, 'stage': 'complete', 'details': [EVIDENCE_DETAIL],
             'admission': sha256(evidence).hexdigest(),
         }

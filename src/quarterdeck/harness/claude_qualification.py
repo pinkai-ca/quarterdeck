@@ -23,6 +23,7 @@ from typing import Callable
 from ..ship import ProgramPinError, ShipError
 from . import claude_admission as forms
 from . import claude_release as releases
+from . import claude_qualification_usage as meter
 from .claude_admission import Step
 
 SWEEP_LEAD = 300
@@ -127,6 +128,7 @@ class Result:
     stage: str
     details: tuple[str, ...] = ()
     admission: str | None = None
+    usage: dict | None = field(default=None, compare=False, repr=False)
 
 
 def _evidence_result(identity: str) -> Result:
@@ -369,6 +371,7 @@ class Attempt:
         self.holds = {}
         self.hold_branches = {}
         self.baseline_launch = self.candidate_launch = None
+        self.private = None
         self.spent = ZERO
 
     @contextmanager
@@ -557,7 +560,10 @@ class Attempt:
 def _terminal(folder, result):
     if result.state == EVIDENCE_ONLY:
         (folder.path / RECORD_SHAPES).unlink(missing_ok=True)
+    if result.usage is None:
+        result = replace(result, usage=meter.unmeasured())
     _publish(folder, 'result.json', forms.canonical({
+        'usage': result.usage,
         'contract': forms.CONTRACT,
         'state': result.state, 'stage': result.stage, 'details': result.details, 'admission': result.admission,
     }))
@@ -567,6 +573,20 @@ def _terminal(folder, result):
 def _measure(runtime, folder, candidate, baseline, *, prior, transport, executable, sweep, clock):
     artifact = forms.Artifact(candidate.version, candidate.sha256)
     state = Attempt(folder, artifact, baseline, sweep, clock)
+    result = _collect(state, runtime, candidate, baseline, prior, transport, executable)
+    # The close step or the context's unwind has now sampled the disposable seat.
+    try:
+        usage = state.private.usage
+        if meter.valid(usage):
+            return replace(result, usage=usage)
+    except Exception:
+        pass  # an absent or failed meter cannot change the qualification outcome
+    return replace(result, usage=meter.unmeasured())
+
+
+def _collect(state, runtime, candidate, baseline, prior, transport, executable):
+    artifact = state.candidate
+    sweep, clock = state.sweep, state.clock
     stage = 'prior evidence'
     try:
         state.prior(runtime, prior or {})
@@ -576,6 +596,7 @@ def _measure(runtime, folder, candidate, baseline, *, prior, transport, executab
             return Result('held', 'preflight', (reason,))
         stage = 'private preparation'
         with transport(candidate, executable) as private:
+            state.private = private
             for step in Step:
                 stage = step.value
                 # Prior same-digest evidence can settle a paid stage.
@@ -612,7 +633,7 @@ def _measure(runtime, folder, candidate, baseline, *, prior, transport, executab
         return Result('held', 'evidence', missing)
     admission = forms.Admission(artifact, baseline, candidate.manifest_sha256,
                                 tuple(state.observed[case.name] for case in forms.CASES))
-    _publish(folder, 'admission.json', admission.encoded())
+    _publish(state.folder, 'admission.json', admission.encoded())
     return _evidence_result(admission.identity)
 
 
@@ -882,15 +903,16 @@ def saved_result(runtime: Path, digest: str, *, attempt: int = 1) -> Result | No
         return Result('held', 'storage', ('qualification claim unreadable',))
     try:
         fields = _saved_metadata(folder / 'result.json')
-        if (fields.get('contract') != forms.CONTRACT or fields['state'] not in ('held', EVIDENCE_ONLY)
+        if (not _result_keys(fields) or fields.get('contract') != forms.CONTRACT
+                or fields['state'] not in ('held', EVIDENCE_ONLY)
                 or not isinstance(fields['stage'], str)
                 or not isinstance(fields['details'], list) or not all(isinstance(item, str) for item in fields['details'])):
             raise ValueError('invalid outcome')
         if fields['state'] == EVIDENCE_ONLY:
             if forms.read(runtime, digest, fields['admission'], attempt=attempt) is None:
                 raise ValueError('invalid evidence')
-            return _evidence_result(fields['admission'])
-        return Result(fields['state'], fields['stage'], tuple(fields['details']), fields['admission'])
+            return replace(_evidence_result(fields['admission']), usage=fields.get('usage'))
+        return Result(fields['state'], fields['stage'], tuple(fields['details']), fields['admission'], fields.get('usage'))
     except FileNotFoundError:
         # A stop after evidence publication can leave the status result absent.
         try:
@@ -1141,6 +1163,9 @@ def _attempt_files(folder):
         if len(raw) > forms.METADATA_LIMIT:
             raise RetryRefused('the first attempt is larger than its bound')
         raws[name] = raw
+    result = json.loads(raws['result.json'], object_pairs_hook=releases._unique)
+    if not _result_keys(result):
+        raise ValueError('invalid qualification result')
     tickets = sorted(path.name for path in folder.iterdir() if len(path.name) == 7 and path.name.endswith('.json')
                      and path.name[:2].isdigit())
     return raws, tickets
@@ -1187,6 +1212,11 @@ STARTED_KEYS = frozenset(('contract', 'candidate', 'baseline', 'ship'))
 RESULT_KEYS = frozenset(('contract', 'state', 'stage', 'details', 'admission'))
 
 
+def _result_keys(result):
+    return (isinstance(result, dict) and (result.keys() == RESULT_KEYS
+            or result.keys() == RESULT_KEYS | {'usage'} and meter.valid(result['usage'])))
+
+
 def _restart_attempt(runtime, digest):
     """The first attempt's two digests and its claim, only when it is exactly the one held same-version restart
     launch above. Every ticket and receipt is compared by its exact canonical bytes against the ones this code would
@@ -1197,7 +1227,7 @@ def _restart_attempt(runtime, digest):
         raws, tickets = _attempt_files(folder)
         started, result = (json.loads(raws[name]) for name in ('started.json', 'result.json'))
         exact = (isinstance(started, dict) and isinstance(result, dict)
-                 and started.keys() == STARTED_KEYS and result.keys() == RESULT_KEYS
+                 and started.keys() == STARTED_KEYS  # _attempt_files checked the exact result schema
                  and isinstance(started['candidate'], dict) and isinstance(started['baseline'], dict)
                  and forms.canonical([started['contract'], result['contract'], result['state'], result['stage'],
                                       result['admission']])

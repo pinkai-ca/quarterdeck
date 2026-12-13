@@ -22,6 +22,7 @@ from ..tmux import PrivateTmuxPathTooLong, Tmux, TmuxError
 from . import claude_admission as forms
 from . import claude_qualification_evidence as evidence
 from . import claude_qualification_shapes as shapes
+from . import claude_qualification_usage as meter
 from . import claude_release as releases
 from .base import program_version
 from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, PRIVATE_PATH_TOO_LONG,
@@ -268,6 +269,7 @@ def open_collector(origin, candidate, executable, *, attempt=1):
         baseline = forms.Artifact(releases._active_version(pin), pin.sha256)
         collector = Collector(host, finish.close, baseline, forms.Artifact(candidate.version, candidate.sha256),
                               operator_program, origin=origin)
+        finish.callback(collector.measure_usage)
         try:
             yield collector
         finally:
@@ -328,6 +330,8 @@ def _judged(collector, context, screen, frame, proved):
 class Collector:
     def __init__(self, host, close, baseline, candidate, operator=None, *, origin=None):
         self.host = host
+        self.usage = None
+        self.reservations = set()
         self.close = close
         self.baseline = baseline
         self.candidate = candidate
@@ -1297,7 +1301,15 @@ class Collector:
         if self.operator_after != self.operator_before:
             raise Stop('operator executable changed')
 
+    def measure_usage(self):
+        try:
+            self.usage = meter.measure(self.host.baseline.home, self.reservations)
+        except Exception:
+            self.usage = meter.unmeasured()
+
     def measure(self, ticket):
+        if ticket.step in qualification.COSTS:
+            self.reservations.add(ticket.step)
         action = {
             forms.Step.BASELINE_START: self.start,
             forms.Step.BASELINE_INPUT: self.baseline_input,
