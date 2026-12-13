@@ -28,8 +28,10 @@ def alarm(tmp_path, monkeypatch):
                            seats={name: SimpleNamespace(name=name, role=role)
                                   for name, role in [('worker', 'worker'), ('desk', 'desk'),
                                                      ('systems', 'systems')]})
+    trusted = tmp_path / 'trusted'
+    trusted.mkdir()
     seat = SimpleNamespace(name='worker', ship=ship, session=SimpleNamespace(human=False),
-                           spec=SimpleNamespace(harness='codex', pools=('pool',)),
+                           trusted=trusted, spec=SimpleNamespace(harness='codex', pools=('pool',)),
                            harness=SimpleNamespace(reads_queue_error=False), launched=lambda: None,
                            pane=lambda: None)
     state = SimpleNamespace(detached=[OLD], door=None, up={'systems'}, counter=0,

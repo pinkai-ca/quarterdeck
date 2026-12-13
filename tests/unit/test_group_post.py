@@ -347,7 +347,7 @@ def test_report_before_terminal_notice_supersedes_saved_member_failure(forum):
 
 
 @pytest.mark.parametrize('destination_used,expected', [(0.2, None), (1.0, 'held at limit with no eligible destination')])
-def test_wall_outcome_uses_existing_status_destination_eligibility(forum, destination_used, expected):
+def test_wall_outcome_uses_existing_status_destination_eligibility(forum, tmp_path, destination_used, expected):
     pools = {name: shipmod.Pool(name, 'openai') for name in ('first', 'second')}
     spec = shipmod.SeatSpec('reviewer-1', 'forum', 'reviewer', 'codex', ('first', 'second'))
     ship = replace(forum, pools=pools, seats={spec.name: spec})
@@ -358,7 +358,9 @@ def test_wall_outcome_uses_existing_status_destination_eligibility(forum, destin
         book.record_usage('first', Usage((Window('window', 1.0, reset),), now))
         book.record_usage('second', Usage((Window('window', destination_used, reset),), now))
     launched = SimpleNamespace(pane='%1', pid=100, at=now.isoformat())
-    seat = SimpleNamespace(name=spec.name, ship=ship, spec=spec, pool=pools['first'],
+    trusted = tmp_path / 'trusted'
+    trusted.mkdir()
+    seat = SimpleNamespace(name=spec.name, ship=ship, spec=spec, pool=pools['first'], trusted=trusted,
                            harness=get_harness('codex'), is_up=True,
                            launched=lambda: launched, pane=lambda: SimpleNamespace(dead=False),
                            _lifecycle=lambda **kwargs: nullcontext())

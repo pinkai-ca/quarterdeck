@@ -164,6 +164,9 @@ def test_opening_another_turn_does_not_clear_attempt_but_completed_success_does(
 @pytest.mark.parametrize('human', [True, False])
 def test_status_line_names_authentication_with_no_open_order(tmp_path, monkeypatch, human):
     _, _, seat, state, _ = environment(tmp_path, monkeypatch, human=human)
+    if not human:  # Only crew seats read remembered sign-outs. A trusted folder also enables human wake.
+        seat.trusted = tmp_path / 'trusted'
+        seat.trusted.mkdir()
     seat.harness.reads_queue_error = False
     monkeypatch.setattr(watch, 'Door', lambda s: SimpleNamespace(human_obstruction=lambda: (watch.Reading(False, AUTHENTICATION, 'needs a human'), AUTHENTICATION)))
     ship = seat.ship
