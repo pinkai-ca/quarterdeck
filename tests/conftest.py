@@ -117,6 +117,8 @@ def pytest_configure(config):
     os.environ.pop('TMUX', None)
     os.environ.pop('TMUX_PANE', None)
     config._qd_synthetic_memory_checks = set()
+    config.addinivalue_line('markers', 'real_disks: this test reads disks through the real watch.disks, under its own '
+                                       'synthetic statvfs or alert threshold (fixed_disk_readings stands aside)')
     if os.environ.get('TESTRUNS_RUN'):
         return
     folder = plain_temp(controller=not hasattr(config, 'workerinput'))
@@ -660,6 +662,64 @@ def program_at_rest(monkeypatch):
 
     monkeypatch.setattr(end_proof, 'read', read)
     return readings
+
+
+@pytest.fixture(autouse=True)
+def fixed_disk_readings(request, monkeypatch):
+    """Every test reads a fixed disk reading: a fresh empty list, so no filesystem is nearly full. This machine's own
+    disk never reaches a test's status line, whatever its room. A test of the disk reading itself is marked
+    ``real_disks`` and reads through the real ``watch.disks``, under its own synthetic statvfs or threshold. A test
+    that patches ``watch.disks`` with its own alert does so after this fixture, so its alert stands."""
+    if request.node.get_closest_marker('real_disks') is not None:
+        return
+    from quarterdeck import watch
+
+    monkeypatch.setattr(watch, 'disks', lambda paths: [])
+
+
+# The ship's own qd, run with the fixed disk reading: the service a test starts with ``qd up`` is a process of its own,
+# which no monkeypatch reaches. It runs the real console entry, unchanged, and the status collector the service execs
+# (status_worker.COMMAND) under the same reading, as tests/integration/test_status_service_reading_ordinary.py does.
+SERVICE_COLLECTOR = '''import os, sys
+from unittest.mock import patch
+from quarterdeck import status_worker, watch
+with patch.object(watch, 'disks', lambda paths: []), os.fdopen(int(sys.argv[1]), 'r+b') as channel:
+    status_worker._worker(channel, int(sys.argv[2]))
+'''
+SERVICE_QD = '''#!{python} -I
+"""The ship's own qd under the tests' fixed disk reading (tests/conftest.py, service_disk_room)."""
+import sys
+from unittest.mock import patch
+
+from quarterdeck import console_main, status_worker, watch
+
+COLLECTOR = (sys.executable, '-I', '-c', {collector!r})
+with patch.object(watch, 'disks', lambda paths: []), patch.object(status_worker, 'COMMAND', COLLECTOR):
+    sys.exit(console_main())
+'''
+
+
+@pytest.fixture
+def service_disk_room(tmp_path, monkeypatch):
+    """Opt in where a test starts a ship's real service (qd up) and its reading must not carry this machine's disk:
+    the service, and the status collector it execs, read the same fixed empty disk reading as the test. Only the qd
+    the service is started with changes, to one that runs the real console entry under that reading; the seats' qd,
+    the service's startup and its publications are the ship's own."""
+    from quarterdeck import service, servicectl
+
+    folder = tmp_path / 'service-disk-room'
+    folder.mkdir()
+    wrapper = folder / 'qd'
+    wrapper.write_text(SERVICE_QD.format(python=sys.executable, collector=SERVICE_COLLECTOR))
+    wrapper.chmod(0o700)
+    original = servicectl.start
+
+    def start(ship, qd=None, **options):
+        return original(ship, wrapper if qd is None else qd, **options)
+
+    monkeypatch.setattr(servicectl, 'start', start)
+    monkeypatch.setattr(service, 'start', start)
+    return wrapper
 
 
 @pytest.fixture

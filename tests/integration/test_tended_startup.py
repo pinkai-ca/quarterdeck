@@ -133,6 +133,7 @@ def began(file):
         return None
 
 
+@pytest.mark.usefixtures('service_disk_room')  # both ships' real services read the tests' fixed disk
 def test_two_disposable_ships_route_and_render_systems_alarms(drydock, tmp_path, tmux, monkeypatch, capsys):
     project = tmp_path / 'alarm-proof'
     project.mkdir(mode=0o700)

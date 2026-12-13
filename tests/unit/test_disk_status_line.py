@@ -9,6 +9,8 @@ import pytest
 from quarterdeck import watch
 from .test_cross_program_failover import running  # noqa: F401
 
+pytestmark = pytest.mark.real_disks  # the status line reads the real watch.disks over a synthetic statvfs
+
 
 TOTAL = 1000
 

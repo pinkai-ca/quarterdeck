@@ -90,6 +90,7 @@ def test_the_status_line_says_everything_that_waits():  # law: nothing-waits-sil
                            " · qd status")
 
 
+@pytest.mark.real_disks
 def test_disks_names_only_the_nearly_full_filesystems(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(watch, "DISK_WARN", 2.0)
     assert watch.disks([tmp_path, Path("/")]) == []
@@ -98,6 +99,7 @@ def test_disks_names_only_the_nearly_full_filesystems(tmp_path: Path, monkeypatc
     assert len(found) == 1 and found[0][1] >= 0, "one filesystem is named once"
 
 
+@pytest.mark.real_disks
 def test_a_failed_disk_reading_is_skipped_and_a_reserve_uses_writable_room(tmp_path: Path, monkeypatch):
     from types import SimpleNamespace
 
@@ -116,6 +118,7 @@ def test_a_failed_disk_reading_is_skipped_and_a_reserve_uses_writable_room(tmp_p
     assert watch.disks([missing]) == []
 
 
+@pytest.mark.real_disks
 def test_usable_room_under_the_threshold_is_not_a_disk_failure(tmp_path: Path, monkeypatch):
     from types import SimpleNamespace
 
@@ -126,6 +129,7 @@ def test_usable_room_under_the_threshold_is_not_a_disk_failure(tmp_path: Path, m
     assert watch.disks([tmp_path]) == []
 
 
+@pytest.mark.real_disks
 def test_a_fraction_just_under_the_threshold_ceils_to_90_and_does_not_warn(tmp_path: Path, monkeypatch):
     from types import SimpleNamespace
 
@@ -139,6 +143,7 @@ def test_a_fraction_just_under_the_threshold_ceils_to_90_and_does_not_warn(tmp_p
     assert watch.disks([tmp_path]) == [('synthetic-root', 90, 101)]
 
 
+@pytest.mark.real_disks
 def test_the_doctor_names_writable_free_space_when_usable_room_is_nearly_full(drydock, monkeypatch):
     from types import SimpleNamespace
 
