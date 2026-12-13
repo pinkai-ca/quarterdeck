@@ -287,6 +287,7 @@ def test_a_client_keeps_a_printed_answer_while_the_service_still_needs_it(client
 def test_release_cli_reports_a_restart_settlement_as_uncertain(tmp_path, monkeypatch, command):
     monkeypatch.setattr(cli, 'load_ship', lambda args: SimpleNamespace(runtime=tmp_path, seat=lambda name: None))
     monkeypatch.setattr(tended_access, 'caller', lambda: None)
+    monkeypatch.setattr('quarterdeck.post_sender.seat_session', lambda ship, **_: None)
     monkeypatch.setattr(cli.service, 'request', lambda *a, **kw: request_queue.RESTART_SETTLEMENT)
     args = SimpleNamespace(seat='synthetic', side='stable', proof='synthetic', canary=False, after=None,
                            review_verb='release-unfreeze', program='synthetic', reason='synthetic')

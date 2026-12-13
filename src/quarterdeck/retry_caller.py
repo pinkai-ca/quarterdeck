@@ -13,6 +13,10 @@ Each act is appended to ``runtime/program-releases/<program>/retry-callers.jsonl
 how that caller was read, the digest, the attempt and the review; then once more with its outcome. Nothing is taken
 when that line cannot be written. The record is its own file, beside the attempts and never inside one: no attempt's
 claim, result, admission or ticket changes.
+
+The commands taken from an operator shell alone (a release move or catch-up, a route qualification, an authorized
+qualification and a wave's review) guard through ``operator_only``, the same reading as ``admit``'s operator branch:
+no QD_SEAT, no tended ship's actor and no seat's session is the operator; anything else is a seat, refused.
 """
 
 from __future__ import annotations
@@ -61,6 +65,16 @@ def admit(ship) -> Caller:
                else f'this ship declares more than one {ROLE} seat ({", ".join(officers)})')
         raise ShipError(f"{REFUSED}; {why}")
     return Caller(seat, 'QD_SEAT and its session' if claimed else 'its session, with QD_SEAT unset')
+
+
+def operator_only(ship, refused: str) -> None:
+    """ShipError(``refused``) unless this process is an operator shell, read as ``admit`` reads one: QD_SEAT or a
+    tended ship's admitted actor is a seat, and so is a process in a seat's session with QD_SEAT unset."""
+    from . import post_sender, tended_access
+    if tended_access.caller() is not None:
+        raise ShipError(refused)
+    if (session := post_sender.seat_session(ship)) is not None:
+        raise ShipError(f"{refused}; this process runs in seat {session.seat}'s session")
 
 
 def record(ship, program: str, entry: dict, *, journal: str = JOURNAL) -> None:

@@ -835,11 +835,10 @@ def cmd_restart(args: argparse.Namespace) -> str:
 
 
 def cmd_release_move(args: argparse.Namespace) -> str:
-    from . import request_queue, tended_access
+    from . import request_queue, retry_caller
 
     ship = load_ship(args)
-    if tended_access.caller() is not None:
-        raise ShipError('release moves are requested from an operator shell')
+    retry_caller.operator_only(ship, 'release moves are requested from an operator shell')
     ship.seat(args.seat)
     verb = 'release-catch-up' if getattr(args, 'catch_up', False) else 'release-move'
     result = service.request(ship.runtime, verb, seat=args.seat, side=args.side, proof=args.proof,
@@ -852,11 +851,10 @@ def cmd_release_move(args: argparse.Namespace) -> str:
 
 
 def cmd_release_qualify_route(args: argparse.Namespace) -> str:
-    from . import program_rollout, tended_access
+    from . import program_rollout, retry_caller
 
-    if tended_access.caller() is not None:
-        raise ShipError('release route qualification is requested from an operator shell')
     ship = load_ship(args)
+    retry_caller.operator_only(ship, 'release route qualification is requested from an operator shell')
     return program_rollout.qualify_route(seat_of(ship, args.seat), args.pool, args.proof)
 
 
@@ -960,15 +958,14 @@ def cmd_release_revert_publication(args: argparse.Namespace) -> str:
 
 
 def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:
-    from . import tended_access
+    from . import retry_caller
     from .harness import release_sources
 
-    if tended_access.caller() is not None:
-        raise ShipError('an authorized release is qualified from an operator shell')
+    ship = load_ship(args)
+    retry_caller.operator_only(ship, 'an authorized release is qualified from an operator shell')
     source = release_sources.authorized(args.program)
     if source is None:
         raise ShipError(f'no reviewed one-use release authorization exists for {args.program}')
-    ship = load_ship(args)
     try:
         if (review := getattr(args, 'retry_proof', None)) is not None:
             result = source.qualify_reviewed_retry(ship, args.tag, args.archive_sha256, review)
@@ -997,11 +994,10 @@ def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:
 
 
 def cmd_release_review(args: argparse.Namespace) -> str:
-    from . import request_queue, tended_access
+    from . import request_queue, retry_caller
 
     ship = load_ship(args)
-    if tended_access.caller() is not None:
-        raise ShipError('release waves are reviewed from an operator shell')
+    retry_caller.operator_only(ship, 'release waves are reviewed from an operator shell')
     if args.review_verb == 'release-settle':
         ship.seat(args.seat)
         subject = dict(seat=args.seat, move=args.move, side=args.side, fresh=args.fresh)

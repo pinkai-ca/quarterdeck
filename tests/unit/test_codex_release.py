@@ -1550,6 +1550,7 @@ def test_the_operator_command_names_what_happened(monkeypatch, outcome, code, wo
 
     monkeypatch.setattr(cli, 'load_ship', lambda args: SimpleNamespace())
     monkeypatch.setattr('quarterdeck.tended_access.caller', lambda: None)
+    monkeypatch.setattr('quarterdeck.post_sender.seat_session', lambda ship, **_: None)
     monkeypatch.setattr(codex, 'qualify_authorized', qualify)
     args = SimpleNamespace(program='codex', tag=TAG, archive_sha256='a' * 64)
     assert words in cli.cmd_release_qualify_authorized(args) and getattr(args, 'exit_code', 0) == code
