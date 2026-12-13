@@ -8,6 +8,11 @@ from .base import when
 
 ROW_LIMIT = 24
 ARRAY_LIMIT = 3
+# Every row's structure (structure()), bounded: at most this many rows and this many bytes of its JSON, the first rows
+# kept; what is left out is counted and flagged, never silently dropped.
+STRUCTURE_ROWS = 4096
+STRUCTURE_BYTES = 512 * 1024
+STRUCTURE_ITEMS = 8  # content items of one row
 
 # Only fixed fields in known containers are named. A dynamic map (tool input,
 # history paths, or an unrecognized object) is opaque, even when a key happens
@@ -67,6 +72,177 @@ IDENTITIES = frozenset("""
 """.split())
 TYPES = {type(None): 'null', bool: 'boolean', int: 'integer', float: 'number',
          str: 'string', dict: 'object', list: 'array'}
+
+
+# The fixed vocabulary a row's structure may name: a tool's argument keys and its result's keys, as the tools this
+# qualification uses write them. Any other key is counted by its value's type, never named.
+ARGUMENT_KEYS = frozenset('command description run_in_background timeout prompt subagent_type model task_id'.split())
+RESULT_KEYS = frozenset("""
+    agentId agentType isAsync outputFile status description prompt resolvedModel canContinueAgent canReadOutputFile
+    content totalDurationMs totalTokens totalToolUseCount usage toolStats toolsUsed stdout stderr interrupted isImage
+    backgroundTaskId returnCodeInterpretation noOutputExpected task_id message
+""".split())
+# The tool inventory a tools-used row lists, by the program's own tool names (measured on 2.1.331 crew records, 13 Dec
+# 2026); any other entry (an MCP tool among them) is counted, never named.
+TOOL_NAMES = frozenset('''
+    Agent Bash CronCreate CronDelete CronList Edit Glob Grep Monitor NotebookEdit Read ReadMcpResourceTool
+    ScheduleWakeup SendFeedback SendMessage Skill Task TaskStop TodoWrite ToolSearch WebFetch WebSearch Write
+'''.split())
+INVENTORY_SLOTS = 64  # a tools-used list's entries kept in their own order; the rest counted
+ROW_KEYS = FIELDS[()] | {'tools', 'noHistoryBackfill'}
+# The attachment kinds a row's structure names: the shapes' own, and the queued input's.
+ATTACHMENT_KINDS = ENUMS[(('attachment',), 'type')] | {'queued_command'}
+
+
+def _counted(data, known):
+    """The known keys present, each with its value's type, and every other key counted by its value's type: never its
+    name."""
+    keys, other = {}, {}
+    for key, value in data.items():
+        kind = TYPES.get(type(value), 'other')
+        if key in known:
+            keys[key] = kind
+        else:
+            other[kind] = other.get(kind, 0) + 1
+    return dict(sorted(keys.items())), dict(sorted(other.items()))
+
+
+def _enum(value, container, field):
+    if value is None:
+        return None
+    return value if isinstance(value, str) and value in ENUMS.get((container, field), ()) else '<other>'
+
+
+def _arguments(arguments):
+    """A tool call's argument keys from the fixed vocabulary, each by its value's type alone: never a value, a flag
+    included (run_in_background reads 'boolean' or 'string', and so tells the two forms apart)."""
+    types, other = _counted(arguments, ARGUMENT_KEYS)
+    return {'keys': types, 'other_keys': other}
+
+
+def _tool(name):
+    """A tool by the program's own name, or <other>: never another name."""
+    return name if isinstance(name, str) and name in TOOL_NAMES else '<other>'
+
+
+def _inventory(tools):
+    """A tools-used row's list in its own order, duplicates kept (the order of first use is measured from it): each
+    entry by the program's own tool name or <other>, in at most INVENTORY_SLOTS slots, with the total and how many
+    were left out."""
+    if not isinstance(tools, list):
+        return {'type': TYPES.get(type(tools), 'other')}
+    kept = [_tool(tool) for tool in tools[:INVENTORY_SLOTS]]
+    return {'tools': kept, 'total': len(tools), 'omitted': len(tools) - len(kept)}
+
+
+def _item(item):
+    if not isinstance(item, dict):
+        return {'type': TYPES.get(type(item), 'other')}
+    entry = {'type': _enum(item.get('type'), ('message', 'content'), 'type')}
+    if 'name' in item:
+        entry['name'] = None if item['name'] is None else _tool(item['name'])  # the inventory's own vocabulary
+    if isinstance(item.get('input'), dict):
+        entry['arguments'] = _arguments(item['input'])
+    if 'is_error' in item:
+        entry['is_error'] = TYPES.get(type(item['is_error']), 'other')  # its type, never the flag itself
+    return entry
+
+
+def _row_structure(row, index, parents, zero):
+    entry = {'row': index + 1, 'type': _enum(row.get('type'), (), 'type'),
+             'subtype': _enum(row.get('subtype'), (), 'subtype'), 'operation': _enum(row.get('operation'), (), 'operation')}
+    entry['keys'], entry['other_keys'] = _counted(row, ROW_KEYS)
+    if 'tools' in row:
+        entry['inventory'] = _inventory(row['tools'])
+    parent = row.get('parentUuid')
+    entry['parent'] = (None if parent is None else parents.get(parent, 'unmatched') if isinstance(parent, str)
+                       else 'not a string')
+    entry['offset_ms'] = _offset(row.get('timestamp'), zero)
+    message = row.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    if isinstance(content, list):
+        entry['items'] = [_item(item) for item in content[:STRUCTURE_ITEMS]]
+        if len(content) > STRUCTURE_ITEMS:
+            entry['omitted_items'] = len(content) - STRUCTURE_ITEMS
+    mirror = row.get('toolUseResult')
+    if isinstance(mirror, dict):
+        keys, other = _counted(mirror, RESULT_KEYS)
+        entry['result'] = {'keys': keys, 'other_keys': other}  # its keys and their types: never its payload
+    elif mirror is not None:
+        entry['result'] = {'type': TYPES.get(type(mirror), 'other')}
+    attachment = row.get('attachment')
+    if isinstance(attachment, dict):
+        kind = attachment.get('type')
+        entry['attachment'] = (None if kind is None else kind if isinstance(kind, str) and kind in ATTACHMENT_KINDS
+                               else '<other>')
+    return entry
+
+
+def _offset(stamp, zero):
+    """Milliseconds from the baseline input, or a fixed word: None without a time or a baseline, 'unreadable' for a
+    time that cannot be read, 'incompatible' for one that cannot be compared with the baseline (naive against aware)."""
+    if stamp is None or zero is None:
+        return None
+    try:
+        moment = when(stamp)
+    except (TypeError, ValueError, OverflowError):
+        moment = None
+    if moment is None:
+        return 'unreadable'
+    try:
+        return round((moment - zero).total_seconds() * 1000)
+    except (TypeError, OverflowError):
+        return 'incompatible'
+
+
+def structure(lines, zero):
+    """Every row's structure, by index: its type and subtype from the fixed words, its known keys with every other
+    key counted by type, its parent as a row index (never an id; 'ambiguous' where the id is on more than one row),
+    its time as an offset from the baseline input, each content item's type, tool name, argument keys and their value
+    types, and its result's keys and their types. No text,
+    id or value is kept, flags included, save the fixed words of a row's kind, subtype, queue operation and attachment
+    kind, and a tools-used row's inventory by the program's own tool names. Bounded by STRUCTURE_ROWS and STRUCTURE_BYTES, its first and last rows kept, with the rows between
+    counted and their range named."""
+    parents, rows = {}, []
+    for index, line in enumerate(lines):
+        row = _decode(line)
+        if row is not None and isinstance(row.get('uuid'), str):
+            # A uuid on more than one row names no one parent: its children read 'ambiguous', never the first.
+            parents[row['uuid']] = 'ambiguous' if row['uuid'] in parents else index + 1
+    def entry(index):
+        row = _decode(lines[index])
+        return {'row': index + 1, 'type': 'unavailable'} if row is None else _row_structure(row, index, parents, zero)
+
+    # The head and the tail, each within half of both bounds, so that a record's end (its last turn, its remote stop
+    # and its tool inventory) is kept however long it is; the rows between are counted and their range named.
+    head, tail, size = [], [], 2
+    rows_left, half = min(len(lines), STRUCTURE_ROWS), STRUCTURE_BYTES // 2
+    for index in range(len(lines)):
+        if len(head) >= (rows_left + 1) // 2:
+            break
+        item = entry(index)
+        cost = len(json.dumps(item)) + 2
+        if size + cost > half:
+            break
+        head.append(item)
+        size += cost
+    for index in range(len(lines) - 1, len(head) - 1, -1):
+        if len(head) + len(tail) >= rows_left:
+            break
+        item = entry(index)
+        cost = len(json.dumps(item)) + 2
+        if size + cost > STRUCTURE_BYTES:
+            break
+        tail.append(item)
+        size += cost
+    tail.reverse()
+    kept = len(head) + len(tail)
+    omitted = len(lines) - kept
+    gap = ({'from_row': len(head) + 1, 'to_row': len(lines) - len(tail)} if omitted else None)
+    return {'row_count': len(lines), 'kept_rows': kept, 'omitted_rows': omitted, 'omitted_range': gap,
+            'bound': ('rows' if omitted and len(lines) > STRUCTURE_ROWS and kept == STRUCTURE_ROWS
+                      else 'bytes' if omitted else None),
+            'limits': {'rows': STRUCTURE_ROWS, 'bytes': STRUCTURE_BYTES}, 'rows': [*head, *tail]}
 
 
 def _value(value, container, field, aliases):
@@ -186,6 +362,7 @@ def _view(snapshot, lines, *, aliases, zero, prefix=None, base_lines=(), saved=F
         result['byte_count'] = len(snapshot[3])
     else:
         result['comparison'] = comparison
+        result['structure'] = structure(lines, zero)
     return result
 
 
@@ -236,7 +413,7 @@ def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False,
     resumed = _view(resume, resume_lines, **common) if resume_checked else {'status': 'not compared'}
     final = {'status': 'same as resume'} if cleanup is not None and cleanup == resume else _view(
         cleanup, cleanup_lines, **common)
-    return {'format': 4, 'baseline_input_attempt': attempt if attempt is not None else input_attempt(),
+    return {'format': 5, 'baseline_input_attempt': attempt if attempt is not None else input_attempt(),
             'baseline_input_time': 'observed' if zero else 'unavailable',
             'baseline_turn_proved': turn, 'baseline_ready_proved': ready,
             'saved_prefix': saved, 'resume_comparison': resumed, 'before_cleanup': final,
