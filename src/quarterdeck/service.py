@@ -20,6 +20,7 @@ import sys
 import time
 import traceback
 import threading
+from collections import OrderedDict
 from copy import deepcopy
 from contextlib import ExitStack, contextmanager
 from typing import Iterator
@@ -311,6 +312,7 @@ class Service:
                 or getattr(getattr(self, 'status_reader', None), 'job', None) is not None
                 or getattr(self, 'filed_recipients', None)
                 or getattr(self, 'quick_request_scan', None) is not None
+                or getattr(self, 'quick_deferred_acts', None)
                 or getattr(self, 'stale_claims_pending', False)
                 or getattr(getattr(self, 'drop_filer', None), 'steps', None) is not None
                 or driver is not None and (driver.active is not False or driver.events or driver.retry_seats)):
@@ -694,24 +696,35 @@ class Service:
         step. It waits for that step while an earlier request for its seat waits.
         A seat's own relaunch request runs here too (request_queue.quick), by every
         check of the full step, and likewise waits while an earlier one waits. So
-        do interactive acts. Take at most one per slice. During its observation
-        waits, act_checkpoint gives other seats and due status a turn.
+        do interactive acts. Take at most one per slice, then keep scanning
+        for other quick work. During an act's observation waits, act_checkpoint
+        gives other seats and due status a turn.
         """
         from . import request_queue
         if self.quick_request_scan is None:
             self.quick_request_scan = request_queue.arrival_paths(self.runtime, kinds=request_queue.QUICK_SCAN)
+        # Keep skipped paths in arrival order even across scans. They are only
+        # hints: the full step or a cancellation may have settled one meanwhile.
+        deferred = self.__dict__.setdefault('quick_deferred_acts', OrderedDict())
         self.quick_act_started = False
         deadline = time.monotonic() + QUICK_REQUEST_SECONDS
         try:
             for _ in range(QUICK_REQUEST_OPERATIONS):
-                path = self.quick_request_retry
-                self.quick_request_retry = None
-                if path is None:
-                    path = next(self.quick_request_scan)
-                if path is not None and not self._requests((path,), kinds=request_queue.QUICK_SCAN):
-                    self.quick_request_retry = path
-                    break  # a busy owner cannot let a later arrival overtake this one
-                if self.quick_act_started or time.monotonic() >= deadline:
+                if deferred and not self.quick_act_started:
+                    # Even a busy retry from later in the scan follows these acts.
+                    path = next(iter(deferred))
+                    if not self._requests((path,), kinds=request_queue.QUICK_SCAN):
+                        break
+                    del deferred[path]
+                else:
+                    path = self.quick_request_retry
+                    if path is None:
+                        path = next(self.quick_request_scan)
+                    if path is not None and not self._requests((path,), kinds=request_queue.QUICK_SCAN):
+                        self.quick_request_retry = path
+                        break  # a busy owner cannot let a later arrival overtake this one
+                    self.quick_request_retry = None
+                if time.monotonic() >= deadline:
                     break
         except StopIteration:
             self.quick_request_scan = None
@@ -2163,7 +2176,12 @@ class Service:
                         remaining = handoff_refresh.remaining(meta.get('created_at'))
                         if remaining is not None and remaining > 0:
                             service_wait.defer(self, at=time.monotonic() + remaining)
-                    if (kinds is not None and data.get('kind') in ('refresh', 'relaunch', 'press', 'type')
+                    if kinds is not None and data['kind'] in request_queue.INTERACTIVE and self.quick_act_started:
+                        self.quick_deferred_acts[path] = data['seat']
+                        continue  # recheck authority and same-seat order next slice, before claiming
+                    if (kinds is not None
+                            and (data['kind'] in ('refresh', 'relaunch', 'press', 'type')
+                                 or data['kind'] == 'submit' and data.get('seat') in self.quick_deferred_acts.values())
                             and (ahead := request_queue.earlier_waiting(self.runtime, path, data))):
                         # This pause saw it and left it. A refresh is refused when next reached (handoff_refresh.act),
                         # never applied later. Other requests wait their turn.

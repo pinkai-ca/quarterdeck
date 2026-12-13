@@ -105,6 +105,81 @@ def test_desk_press_and_systems_type_get_separate_turns(owner):
     assert not second.exists()
 
 
+def test_one_act_leaves_the_rest_of_the_slice_for_ordered_quick_work(owner):
+    first = enqueue(owner, 'press', 'desk')
+    second = enqueue(owner, 'type')
+    same = enqueue(owner, 'submit')
+    submit = request_queue.enqueue(owner.runtime, 'submit', dict(seat='other'), name='z-submit')
+    resend = request_queue.enqueue(owner.runtime, 'resend', dict(message='example'), name='m-resend')
+    refresh = request_queue.enqueue(owner.runtime, 'refresh', dict(seat='other'), name='a-refresh')
+    for order, path in enumerate((first, second, same, submit, resend, refresh), 1):
+        os.utime(path, (order, order))
+    calls = []
+    owner.answer = lambda data: calls.append(owner.request_path) or 'ok'
+    owner.drain_requests()
+    assert calls == [first, submit, resend, refresh]
+    assert second.exists() and not request_queue.claimed(second) and same.exists()
+    owner.drain_requests()
+    assert calls == [first, submit, resend, refresh, second, same]
+
+
+@pytest.mark.parametrize('limit', ['operations', 'time', 'busy'])
+def test_skipped_acts_precede_the_unfinished_scan_and_share_its_budget(owner, monkeypatch, limit):
+    first = enqueue(owner)
+    second = enqueue(owner, 'type')
+    third = enqueue(owner)
+    resend = request_queue.enqueue(owner.runtime, 'resend', dict(message='example'))
+    later = request_queue.enqueue(owner.runtime, 'submit', dict(seat='other'))
+    for order, path in enumerate((first, second, third, resend, later), 1):
+        os.utime(path, (order, order))
+    # Resume at the sorted paths. A new scan would spend the next slice inspecting files.
+    scan = owner.quick_request_scan = iter((first, second, third, resend, later))
+    calls = []
+
+    def answer(data):
+        calls.append(owner.request_path)
+        if limit == 'time' and owner.request_path == resend:
+            owner.clock.sleep(service.QUICK_REQUEST_SECONDS)
+        return 'ok'
+
+    owner.answer = answer
+    if limit == 'operations':
+        monkeypatch.setattr(service, 'QUICK_REQUEST_OPERATIONS', 4)
+    if limit == 'busy':
+        dispatch = owner._requests
+
+        def busy(paths, **kwargs):
+            return paths != (later,) and dispatch(paths, **kwargs)
+
+        monkeypatch.setattr(owner, '_requests', busy)
+    owner.drain_requests()
+    assert calls == [first, resend] and owner.quick_request_scan is scan
+    if limit == 'busy':
+        assert owner.quick_request_retry == later
+        monkeypatch.setattr(owner, '_requests', dispatch)
+    monkeypatch.setattr(service, 'QUICK_REQUEST_OPERATIONS', 1)
+    owner.drain_requests()
+    assert calls == [first, resend, second] and later.exists()
+    monkeypatch.setattr(service, 'QUICK_REQUEST_OPERATIONS', 2)
+    owner.drain_requests()
+    assert calls == [first, resend, second, third, later]
+
+
+def test_skipped_act_rechecks_earlier_work_before_claiming(owner):
+    first = enqueue(owner)
+    stop = enqueue(owner, 'stop')
+    second = enqueue(owner, 'type')
+    for order, path in enumerate((first, stop, second), 1):
+        os.utime(path, (order, order))
+    calls = []
+    owner.answer = lambda data: calls.append(data['kind']) or 'ok'
+    owner.drain_requests()
+    owner.drain_requests()
+    assert calls == ['press'] and second.exists() and not request_queue.claimed(second)
+    owner.requests()
+    assert calls == ['press', 'stop', 'type']
+
+
 def test_during_press_status_precedes_slow_delivery_and_only_other_seat_runs(owner):
     path = enqueue(owner, choice='Skip')
     owner.filed_recipients['target'] = None
