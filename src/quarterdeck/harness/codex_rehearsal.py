@@ -830,3 +830,80 @@ def alarm_signed_out(ship, reading: str) -> None:
         store.new('order', post.SHIP, name,
                   f'The Codex pool reads {reading} after a release rehearsal. Nothing signed in again; '
                   'it needs a human sign-in.', subject='Codex pool signed out after a release rehearsal')
+
+
+# -- the daily entry's readers (release_daily_rehearsal; disabled: nothing calls them yet) -----------------------------
+
+ROUTE_NAME = 'ordinary'  # the one chain route Codex's counted test and ordinary check continue on
+
+
+def chain_route():
+    """Codex's real ordinary chain route: its fixed cases, every one required, under their contract, counted and
+    ordinary. The daily rehearsal claims on it, so the counted entry continues the same record and identity."""
+    from .. import release_chain as chain
+    from . import codex_cases
+    return chain.Route(PROGRAM, ROUTE_NAME, codex_cases.CASES, frozenset(codex_cases.CASES), codex_cases.contract(),
+                       True, ordinary=True)
+
+
+def case_contract() -> str:
+    from . import codex_cases
+    return codex_cases.contract()
+
+
+VERIFIED = ('staged', 'duplicate', 'unchanged')  # the batch's results that verified its candidate this day
+
+
+@dataclass(frozen=True)
+class Daily:
+    """What the day's verified look left, read only: its candidate and staged identity, the declared baseline and the
+    look's own clock, as the caller gave it."""
+    candidate: object
+    baseline: object
+    staged: object
+    look: object
+
+
+@dataclass(frozen=True)
+class Waiting:
+    """No daily rehearsal can start from the batch's state, and why, in a fixed word: 'attempting' while the batch
+    still works on its day, and nothing is read or started."""
+    reason: str
+
+
+def daily_inputs(ship, look) -> Daily | Waiting:
+    """The candidate this day's look verified, verified whole again, beside the declared pin, at LOOK: the caller's
+    own aware time of that verified look. A retained row from an earlier day, a held, deferred, at-active or
+    publisher-rollback state, a row of another version, or a look that is absent or not of the verified day, is no
+    daily input: nothing is guessed, and the window is never taken for the look."""
+    from .. import release_chain as chain, release_discovery as discovery
+    from .codex_release import Held, _directory, _read_state, _state_folder, staged
+    try:
+        with _directory(ship.runtime) as root, _state_folder(root) as folder:
+            state = _read_state(folder)
+    except FileNotFoundError:
+        return Waiting('no-look')
+    except Held:
+        return Waiting('unreadable')
+    if state.result == 'attempting':
+        return Waiting('attempting')
+    row, day = state.candidate, discovery.used_day(state.used_date)
+    if (state.result not in VERIFIED or state.error is not None or day is None or not isinstance(row, dict)
+            or state.version is None or row.get('version') != state.version):
+        return Waiting('not-verified')
+    if not isinstance(look, datetime) or look.tzinfo is None:
+        return Waiting('no-look-time')
+    if look.astimezone(UTC).date() != day or look < discovery.window(day):
+        return Waiting('look-not-of-day')
+    pin = getattr(ship, 'program_pins', {}).get(PROGRAM)
+    found = RELEASE_DIRECTORY.fullmatch(pin.bundle.name) if pin is not None and pin.bundle is not None else None
+    if found is None:
+        return Waiting('no-baseline')
+    try:
+        staged(ship.runtime, row)  # the bundle it names, verified whole now
+        return Daily(candidate=chain.Artifact(row['version'], row['bundle_digest']),
+                     baseline=chain.Artifact(found[1], pin.sha256),
+                     staged=chain.Staged(row['target'], row['path'], row['release_identity']),
+                     look=chain.Look(look))
+    except (Held, chain.Refused, KeyError):
+        return Waiting('not-staged')

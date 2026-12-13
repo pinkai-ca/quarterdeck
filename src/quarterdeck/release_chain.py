@@ -84,6 +84,8 @@ RUNNING = (REHEARSING, COUNTING, CHECKING)
 TERMINAL = (COUNTED, EVIDENCE_ONLY, HELD)
 STAGES = (FOUND, REHEARSING, REHEARSED, COUNTING, QUALIFIED, CHECKING, *TERMINAL)
 REPORT_STATES = ('dispatching', 'failed', 'delivered')
+CEILINGS = (None, REHEARSED)  # an entry that may go no further than the rehearsal (ceiling=REHEARSED)
+REHEARSAL_HOLDS = (FOUND, REHEARSING, REHEARSED)  # the stages a hold of the rehearsal names
 
 _ACTIVE: set[str] = set()  # the owner tokens of stages and reports this process is running now
 _ACTIVE_LOCK = threading.Lock()
@@ -99,6 +101,15 @@ class Unreadable(ValueError):
 
 class FolderChanged(PermissionError):
     """The program's folder is no longer the one its claim was made in, or is not private: nothing is written."""
+
+
+class Declined(Exception):
+    """Raised by a rehearse callable that declines to run at all, with one fixed line: the rehearsal holds with that
+    line, not as one that did not finish. Its claim stays spent."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = str(reason)[:REASON_CHARS]
 
 
 class Oversized(ValueError):
@@ -900,7 +911,7 @@ class Proved:
 def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artifact, code: dict, look: Look,
             rehearse, report, qualify=None, proved: Proved | None = None, pool: str | None = None,
             staged: Staged | None = None, entry: str = 'daily', now=None, owner: Owner | None = None,
-            starts=process_start) -> Step:
+            starts=process_start, ceiling: str | None = None) -> Step:
     """Take the candidate one step along its chain, at most one spend per call.
 
     ``rehearse(candidate, baseline)`` returns the rehearsal's report (a dict, see ``normalized``). On a route without
@@ -910,6 +921,12 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
     once its verifier passed it. ``report(record, key)`` delivers a hold to its readers, idempotently by KEY, and
     returns True once delivered. Every callable is called without the lock. ``entry`` records which entry claimed a
     phase ('daily' or 'manual'): both go through this one path. ``now`` is a callable returning an aware time.
+
+    ``ceiling=REHEARSED`` takes the candidate no further than its rehearsal: it claims, runs, settles or reports only
+    the rehearsal, under the lock in both reconciliation paths, and needs neither ``qualify`` nor ``proved`` (an
+    ordinary route still binds its pool and staged identity, which are identity). A rehearsed record and every later
+    stage, a hold of counted or ordinary work included, are returned exactly as they are: no verifier, claim, hold or
+    report. A hold of the rehearsal is still reported, so its delivery recovers on any entry.
     """
     if not isinstance(route, Route) or not isinstance(look, Look):
         raise Refused('invalid release route or look')
@@ -919,16 +936,20 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
         raise Refused('code is named by its commit and tree')
     if entry not in ENTRIES:
         raise Refused('an entry is daily or manual')
+    if ceiling not in CEILINGS:
+        raise Refused('the only ceiling is the rehearsal')
+    capped = ceiling == REHEARSED
     if route.ordinary:
-        if (qualify is not None or not isinstance(proved, Proved) or not isinstance(staged, Staged)
-                or not isinstance(pool, str) or not POOL.fullmatch(pool)):
+        if (qualify is not None or not (isinstance(proved, Proved) or capped and proved is None)
+                or not isinstance(staged, Staged) or not isinstance(pool, str) or not POOL.fullmatch(pool)):
             raise Refused('an ordinary route takes its proved callables, its pool and its staged identity')
-    elif not callable(qualify) or proved is not None or pool is not None or staged is not None:
+    elif (not (callable(qualify) or capped and qualify is None) or proved is not None or pool is not None
+          or staged is not None):
         raise Refused('a route without ordinary work takes its counted test alone')
     now = now or (lambda: datetime.now(UTC))
     me = owner or current_owner()
     identity = identity_of(route, candidate=candidate, baseline=baseline, code=code, pool=pool, staged=staged)
-    reverified = _reverify(runtime, route, candidate, identity, proved) if route.ordinary else None
+    reverified = _reverify(runtime, route, candidate, identity, proved) if route.ordinary and not capped else None
 
     with _locked(runtime, route.program) as place:
         if place is None:
@@ -948,12 +969,14 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
             _write(place, record)
         try:
             seen = place.identity
-            step = _claim(place, record, route, identity, now(), me, starts, entry, reverified)
+            step = _claim(place, record, route, identity, now(), me, starts, entry, reverified, ceiling)
         except Unreadable:
             return Step('unreadable')  # a recorded outcome that is no legal transition: nothing written over it
     if step.action == REHEARSING:
         step = _run(runtime, route.program, step.record, REHEARSING,
                     lambda: _rehearsal_outcome(route, identity, rehearse, candidate, baseline), seen)
+    elif capped:
+        pass  # under the ceiling a later stage is only returned: its work is never run from here
     elif step.action == COUNTING and route.ordinary:
         claim = claim_of(step.record, 'counted')
         step = _run(runtime, route.program, step.record, COUNTING,
@@ -965,7 +988,8 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
         claim, counted = claim_of(step.record, 'ordinary'), counted_of(step.record)
         step = _run(runtime, route.program, step.record, CHECKING,
                     lambda: _proof_outcome('ordinary', claim, counted, proved.check, proved.verify_ordinary), seen)
-    if step.record is not None and step.record.stage == HELD:
+    if step.record is not None and step.record.stage == HELD and (
+            not capped or (step.record.hold or {}).get('stage') in REHEARSAL_HOLDS):
         return _report(runtime, route.program, step.record, report, me, starts) or step
     return step
 
@@ -1036,18 +1060,22 @@ def _hold(place: Path, record: Record, stage: str, reason: str) -> Record:
     return record
 
 
-def _claim(place, record, route, identity, at, me, starts, entry='daily', reverified=None) -> Step:
+def _claim(place, record, route, identity, at, me, starts, entry='daily', reverified=None, ceiling=None) -> Step:
     """Under the lock: apply a recorded outcome, settle a stage left by its owner, answer a terminal record only for
-    its exact identity, then claim the next stage, writing it durably before any spend."""
+    its exact identity, then claim the next stage, writing it durably before any spend. Under the rehearsal ceiling
+    only the rehearsal is settled or claimed: a rehearsed record and every later stage are returned untouched."""
+    if ceiling == REHEARSED and (record.stage not in (FOUND, REHEARSING, HELD)
+                                 or record.stage == HELD and (record.hold or {}).get('stage') not in REHEARSAL_HOLDS):
+        return Step(record.stage, record)  # rehearsed, or counted or ordinary work: not this entry's to touch
     if record.stage in RUNNING:
         if _reconcile(place, record):
-            return _claim(place, record, route, identity, at, me, starts, entry)
+            return _claim(place, record, route, identity, at, me, starts, entry, ceiling=ceiling)
         state = _owner_state(record.owner, me, starts)
         if state == 'alive':
             return Step('busy', record)
         # An owner records its outcome before it lets its token go: one seen ended may have recorded it just now.
         if _reconcile(place, record):
-            return _claim(place, record, route, identity, at, me, starts, entry)
+            return _claim(place, record, route, identity, at, me, starts, entry, ceiling=ceiling)
         why = {'gone': 'its owner ended without recording an outcome'}.get(state, 'its owner cannot be read')
         return Step(HELD, _hold(place, record, record.stage, f'interrupted while {record.stage} ({why}); held for review'))
     if record.stage == HELD:
@@ -1184,6 +1212,8 @@ def _reconcile(place: Path, record: Record) -> bool:
 def _rehearsal_outcome(route, identity, rehearse, candidate, baseline) -> dict:
     try:
         raw = rehearse(candidate, baseline)
+    except Declined as declined:
+        return dict(stage=HELD, hold=dict(stage=REHEARSING, reason=declined.reason))
     except Exception as error:
         return dict(stage=HELD, hold=dict(stage=REHEARSING, reason='the rehearsal did not finish; held for review'))
     try:
