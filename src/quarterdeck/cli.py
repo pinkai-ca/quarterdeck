@@ -860,13 +860,27 @@ def cmd_release_qualify_route(args: argparse.Namespace) -> str:
 
 
 def cmd_release_qualify_retry(args: argparse.Namespace) -> str:
-    from . import tended_access
+    from . import retry_caller
 
     qualification = args.retry_source()
-    if tended_access.caller() is not None:
-        raise ShipError("a release check's reviewed retry is taken from an operator shell")
     ship = load_ship(args)
+    caller = retry_caller.admit(ship)  # an operator shell, or the first officer in that seat; never another seat
     attempt = getattr(args, 'attempt', 2)
+    program = qualification.forms.PROGRAM
+    asked = dict(act='asked', caller=caller.seat or 'operator', how=caller.how, digest=args.digest,
+                 attempt=attempt, review=args.review, pid=os.getpid())
+    retry_caller.record(ship, program, asked)  # before the act: nothing is taken unrecorded
+    try:
+        said = _release_qualify_retry(args, ship, qualification, attempt)
+    except BaseException as error:
+        retry_caller.record(ship, program, {**asked, 'act': 'outcome', 'raised': error.__class__.__name__})
+        raise
+    retry_caller.record(ship, program, {**asked, 'act': 'outcome', 'exit': getattr(args, 'exit_code', 0),
+                                        'outcome': said[:retry_caller.OUTCOME_CHARS]})
+    return said
+
+
+def _release_qualify_retry(args, ship, qualification, attempt) -> str:
     name, short, kept = (('reviewed retry', 'retry', 'both attempts are kept') if attempt == 2 else
                          ('reviewed third attempt', 'third attempt', 'every earlier attempt is kept'))
     try:
