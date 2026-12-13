@@ -72,6 +72,71 @@ def fleet_cli(two, tmux, monkeypatch, capsys):
         assert peer.close(), peer.held
 
 
+def shape(message):
+    """A message's structure for a failure's words: its kind, sender and addressee, never its body."""
+    return (message.kind, message.sender, message.to)
+
+
+def sent_pair(store, sender, wanted, *, seconds=30):
+    """The test's own messages, from one reading of the store once each is there: exactly one of each (kind,
+    addressee) in ``wanted`` from ``sender``. The ship's service may lawfully file its own reports in the same store,
+    so the store is never taken as the test's alone. A second message of the same kind and addressee from the sender
+    is a finding, never waited past; a wait that ends names every message seen, by structure only."""
+    seen = []
+
+    def found():
+        messages = store.all()
+        seen[:] = [shape(m) for m in messages]
+        ours = {key: [m for m in messages if m.sender == sender and (m.kind, m.to) == key] for key in wanted}
+        doubled = {key: [shape(m) for m in mine] for key, mine in ours.items() if len(mine) > 1}
+        assert not doubled, f'more than one message of a kind and addressee from {sender}: {doubled}'
+        return tuple(ours[key][0] for key in wanted) if all(ours.values()) else None
+
+    try:
+        return wait_for(found, seconds=seconds)  # the running service files each drop on its tick
+    except AssertionError as error:
+        if 'condition not met in time' not in str(error):
+            raise
+        raise AssertionError(f'{sender} did not file {wanted} once each; the store held {seen}') from error
+
+
+def stand_in(*rows):
+    """A store whose readings are given: each row a reading, each message (kind, sender, to)."""
+    from types import SimpleNamespace
+    readings = [[SimpleNamespace(kind=k, sender=s, to=t) for k, s, t in row] for row in rows]
+    return SimpleNamespace(all=lambda: readings.pop(0) if len(readings) > 1 else readings[0])
+
+
+PAIR = (('question', 'desk@beta'), ('order', 'captain@beta'))
+
+
+def test_the_test_takes_its_own_two_messages_whatever_else_the_service_files():
+    """Service mail before, between and after the test's own, even of the same kind or to the same addressee, never
+    takes the place of either: both come from the one reading the wait succeeded on."""
+    report, alarm = ('report', 'ship', 'desk'), ('report', 'ship', 'captain')
+    store = stand_in([report],
+                     [report, ('question', 'worker-1', 'desk@beta'), ('question', 'ship', 'desk@beta')],
+                     [alarm, report, ('question', 'worker-1', 'desk@beta'), ('order', 'captain', 'captain@beta'),
+                      ('order', 'worker-1', 'captain@beta'), ('order', 'worker-1', 'desk@beta')])
+    question, order = sent_pair(store, 'worker-1', PAIR, seconds=5)
+    assert shape(question) == ('question', 'worker-1', 'desk@beta')
+    assert shape(order) == ('order', 'worker-1', 'captain@beta')
+
+
+def test_a_second_message_of_the_same_kind_and_addressee_is_a_finding_never_waited_past():
+    store = stand_in([('question', 'worker-1', 'desk@beta'), ('question', 'worker-1', 'desk@beta'),
+                      ('order', 'worker-1', 'captain@beta')])
+    with pytest.raises(AssertionError, match='more than one message of a kind and addressee from worker-1'):
+        sent_pair(store, 'worker-1', PAIR, seconds=5)
+
+
+def test_a_wait_that_ends_names_the_store_by_structure_alone():
+    store = stand_in([('report', 'ship', 'desk'), ('question', 'worker-1', 'desk@beta')])
+    with pytest.raises(AssertionError) as raised:
+        sent_pair(store, 'worker-1', PAIR, seconds=0.2)
+    assert "the store held [('report', 'ship', 'desk'), ('question', 'worker-1', 'desk@beta')]" in str(raised.value)
+
+
 def inputs(seat):
     record = seat.record()
     return [entry.text.strip() for entry in seat.harness.inputs(record)] if record else []
@@ -90,8 +155,7 @@ def test_an_imported_message_reaches_the_persons_desk_only_by_watch_or_the_wakin
     qd(left, 'post', 'question', '--from', 'worker-1', '--to', 'desk@beta', 'Synthetic question for the desk.')
     qd(left, 'post', 'order', '--from', 'worker-1', '--to', 'captain@beta', 'Synthetic order for the captain.')
     source, destination = post.Store(left.runtime), post.Store(right.runtime)
-    wait_for(lambda: len(source.all()) == 2, seconds=30)  # the running service files each drop on its tick
-    question, order = sorted(source.all(), key=lambda m: m.kind == 'order')
+    question, order = sent_pair(source, 'worker-1', (('question', 'desk@beta'), ('order', 'captain@beta')))
     wait_for(lambda: all((destination.dir / f'{m.id}.json').exists() for m in (question, order)), seconds=30)
 
     # The crew seat: the door types it once and confirms it by the record.
