@@ -949,7 +949,8 @@ def disks(paths: list[Path]) -> list[tuple[str, int, int]]:
     Each row is the mount, the percent of usable room and the bytes a user can write.
     Usable room is what df uses: used / (used + available), with available from statvfs
     ``f_bavail``. Used over the whole device counts blocks reserved for root as room.
-    ``DISK_WARN`` keeps its meaning against the usable figure. A reading that fails is skipped.
+    The percent is the integer ceiling of that ratio when room is positive, and 0 when it is not.
+    ``DISK_WARN`` compares the unrounded ratio. A reading that fails is skipped.
     """
     seen, found = set(), []
     for path in paths:
@@ -961,9 +962,10 @@ def disks(paths: list[Path]) -> list[tuple[str, int, int]]:
         available = info.f_bavail * info.f_frsize
         room = used + available
         ratio = used / room if room else 0
+        percent = (used * 100 + room - 1) // room if room > 0 else 0
         mount = _mount(path)
         if mount not in seen and ratio >= DISK_WARN:
-            found.append((mount, int(ratio * 100), available))
+            found.append((mount, percent, available))
         seen.add(mount)
     return found
 

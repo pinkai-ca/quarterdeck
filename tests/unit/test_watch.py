@@ -105,13 +105,14 @@ def test_a_failed_disk_reading_is_skipped_and_a_reserve_uses_writable_room(tmp_p
         if path.name == 'missing':
             raise OSError('synthetic statvfs failure')
         # 100 blocks, 9 free to root, 4 free to a user. Used over the whole device is 91%.
-        # Used over writable room is 95%, and the user can write 16384 bytes, not the 36864 root can see.
+        # Used over writable room is 91/95, and df's integer ceiling shows 96%.
+        # The user can write 16384 bytes, not the 36864 root can see.
         return SimpleNamespace(f_blocks=100, f_bfree=9, f_bavail=4, f_frsize=4096)
 
     monkeypatch.setattr(watch.os, 'statvfs', reading)
     monkeypatch.setattr(watch, '_mount', lambda path: 'synthetic-root')
     missing = tmp_path / 'missing'
-    assert watch.disks([missing, tmp_path, tmp_path]) == [('synthetic-root', 95, 16384)]
+    assert watch.disks([missing, tmp_path, tmp_path]) == [('synthetic-root', 96, 16384)]
     assert watch.disks([missing]) == []
 
 
@@ -123,6 +124,19 @@ def test_usable_room_under_the_threshold_is_not_a_disk_failure(tmp_path: Path, m
         f_blocks=100, f_bfree=20, f_bavail=10, f_frsize=4096))
     monkeypatch.setattr(watch, '_mount', lambda path: 'synthetic-root')
     assert watch.disks([tmp_path]) == []
+
+
+def test_a_fraction_just_under_the_threshold_ceils_to_90_and_does_not_warn(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    # 899 used and 101 writable. The unrounded ratio is 0.899, so this stays under the warning.
+    # The integer ceiling of that ratio is 90, which is the percent df shows.
+    monkeypatch.setattr(watch.os, 'statvfs', lambda path: SimpleNamespace(
+        f_blocks=1000, f_bfree=101, f_bavail=101, f_frsize=1))
+    monkeypatch.setattr(watch, '_mount', lambda path: 'synthetic-root')
+    assert watch.disks([tmp_path]) == []
+    monkeypatch.setattr(watch, 'DISK_WARN', 899 / 1000)
+    assert watch.disks([tmp_path]) == [('synthetic-root', 90, 101)]
 
 
 def test_the_doctor_names_writable_free_space_when_usable_room_is_nearly_full(drydock, monkeypatch):
