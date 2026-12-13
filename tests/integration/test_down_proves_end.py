@@ -80,6 +80,8 @@ def lingering(drydock: Path, tmux, monkeypatch, tmp_path):
             seat.up(resume=False)
         original = seat.launched()
         assert seatmod.process_alive(original.pid, original.start)
+        # The process can be alive before it installs the hangup handler.
+        wait_for(lambda: seat.harness.synthetic_ready(seat.home))
         return original
 
     monkeypatch.setattr(seat, "_open_window", open_gated)

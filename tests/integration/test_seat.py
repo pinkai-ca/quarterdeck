@@ -219,6 +219,8 @@ def test_seat_pane_retention_on_clean_exit(ship: shipmod.Ship, tmux: Tmux, up, t
     launched = worker.launched()
     assert tmux.run("show-option", "-wv", "-t", launched.pane, "remain-on-exit").strip() == retention
 
+    # In raw mode the program reads C-c itself and exits cleanly.
+    wait_for(lambda: worker.harness.synthetic_ready(worker.home))
     tmux.keys(launched.pane, "C-c")  # the fake harness exits with status 0
     if temporary:
         wait_for(lambda: tmux.pane(launched.pane) is None)
