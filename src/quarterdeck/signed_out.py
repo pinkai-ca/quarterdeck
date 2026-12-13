@@ -41,6 +41,7 @@ FILE = 'signed-out.json'
 NO_DESTINATION = 'no other subscription it names is open'
 SINGLE = 'it names no other subscription'
 EVERY = 'every other subscription it names is signed out'
+UNKEPT = 'its sign-out could not be kept, so it moves nowhere'
 LOGIN = 'login'  # the door's reading of every adapter's measured sign-in screen
 
 
@@ -129,29 +130,44 @@ def identity(pool):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+class Unreadable(ValueError):
+    """The memory is there but cannot be read: never overwritten, and the seat moves nowhere for a sign-out."""
+
+
 def _load(seat) -> dict:
+    """The remembered subscriptions; none where the file is absent. Unreadable where it is there but cannot be read
+    whole, so that nothing forgotten by a damaged file is ever chosen again by a move that trusted it."""
     try:
-        data = json.loads(memory_path(seat).read_text())
-        pools = data['pools']
-        if data.get('version') != 1 or not isinstance(pools, dict):
-            return {}
-        return {name: entry for name, entry in pools.items()
-                if isinstance(name, str) and isinstance(entry, dict) and isinstance(entry.get('launch'), str)
-                and isinstance(entry.get('observed'), str) and isinstance(entry.get('cause'), str)}
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        text = memory_path(seat).read_text()
+    except FileNotFoundError:
         return {}
+    except OSError as error:
+        raise Unreadable(f'its memory of signed-out subscriptions cannot be read ({type(error).__name__})') from error
+    try:
+        data = json.loads(text)
+        pools = data['pools']
+        if (data.get('version') != 1 or not isinstance(pools, dict)
+                or not all(isinstance(name, str) and isinstance(entry, dict)
+                           and all(isinstance(entry.get(key), str) for key in ('launch', 'observed', 'cause'))
+                           for name, entry in pools.items())):
+            raise ValueError('malformed')
+        return pools
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise Unreadable('its memory of signed-out subscriptions cannot be read') from error
 
 
-def _save(seat, pools: dict) -> None:
+def _save(seat, pools: dict) -> bool:
+    """Whether the memory now holds ``pools``. A failure is reported to the caller, never assumed away."""
     target = memory_path(seat)
     try:
         if not pools:
             target.unlink(missing_ok=True)
-            return
+            return True
         target.parent.mkdir(parents=True, exist_ok=True)
         durable.replace_file(target, json.dumps(dict(version=1, pools=pools), sort_keys=True) + '\n')
+        return True
     except OSError:
-        pass  # the next observation writes it again; the status line still names the human
+        return False
 
 
 def _pool(seat, name):
@@ -174,13 +190,30 @@ def remember(seat, launched, why: str) -> None:
     name = getattr(launched, 'pool', None)
     if not isinstance(name, str) or name != getattr(seat.pool, 'name', None):
         return
-    pools = _load(seat)
+    try:
+        pools = _load(seat)
+    except Unreadable:
+        return  # never overwritten: kept() then holds the seat where it is
     entry = pools.get(name)
     if entry is not None and entry['launch'] == launched.at:
         return  # observed on this launch already, standing or proved signed in since
     pools[name] = dict(identity=identity(seat.pool), launch=launched.at,
                        observed=datetime.now().astimezone().isoformat(), cause=why)
     _save(seat, pools)
+
+
+def kept(seat) -> str | None:
+    """None where the memory holds this launch's sign-out, so a move off it can never be undone by the next pass;
+    otherwise why not, and the signed-out move holds the seat where it is (an unwritten or unreadable memory would
+    let two signed-out subscriptions trade the seat on every pass)."""
+    launched = seat.launched()
+    try:
+        entry = _load(seat).get(getattr(launched, 'pool', None))
+    except Unreadable as error:
+        return str(error)
+    if launched is None or entry is None or entry['launch'] != launched.at:
+        return UNKEPT
+    return None
 
 
 def _succeeded_since(seat, launched, observed: str) -> bool:
@@ -200,7 +233,10 @@ def _succeeded_since(seat, launched, observed: str) -> bool:
 
 def settle(seat) -> None:
     """Forget each remembered subscription proved signed in again, and each the seat no longer names."""
-    pools = _load(seat)
+    try:
+        pools = _load(seat)
+    except Unreadable:
+        return  # left as it is for a person to look at; the signed-out move holds meanwhile
     if not pools:
         return
     launched = seat.launched()
@@ -230,7 +266,10 @@ def remembered(seat) -> tuple[str, ...]:
     in its declared order. A seat in a session a human owns remembers none."""
     if getattr(getattr(seat, 'session', None), 'human', False):
         return ()
-    pools = _load(seat)
+    try:
+        pools = _load(seat)
+    except Unreadable:
+        return ()  # the signed-out move holds on it (kept); the status line names it
     if not pools:
         return ()
     return tuple(name for name in seat.spec.pools
@@ -274,6 +313,14 @@ def line(seat) -> str | None:
         names = remembered(seat)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         names = ()
+    unreadable = None
+    if not getattr(getattr(seat, 'session', None), 'human', False):
+        try:
+            _load(seat)
+        except Unreadable as error:
+            unreadable = str(error)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
     try:
         data = move_hold._fresh(seat, path(seat))
         if data['source'] != seat.pool.name or not isinstance(data['cause'], str) or not isinstance(data['detail'], str):
@@ -288,6 +335,8 @@ def line(seat) -> str | None:
         if data['detail'].startswith(EVERY):  # naming each one says it, within the line's width
             return f"{seat.name}: signed out ({data['cause']}); needs the human to sign in to {named}"
         return f"{seat.name}: signed out ({data['cause']}); {data['detail']}; needs the human to sign in to {named}"
+    if unreadable:
+        return f"{seat.name}: {unreadable}; needs the human"
     if names:
         # A subscription passed over until he signs in is named, wherever the seat works (law: nothing-waits-silently).
         return f"{seat.name}: {', '.join(names)} signed out, passed over; needs the human to sign in"

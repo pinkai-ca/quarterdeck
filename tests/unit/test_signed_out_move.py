@@ -6,6 +6,7 @@ room, so nothing but the sign-out moves it. Nobody signs in and no program is re
 """
 
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -273,3 +274,40 @@ def test_an_unreadable_credential_file_judges_no_sign_in(tmp_path, monkeypatch):
     assert signed_out.identity(SimpleNamespace(name='x')) is signed_out.UNKNOWN
     seat = SimpleNamespace(ship=SimpleNamespace(pools={'x': SimpleNamespace(name='x')}))
     assert not signed_out._changed(seat, 'x', dict(identity=[1, 2, 3, 4, 5])), "unknown is never a change"
+
+
+def test_a_sign_out_whose_memory_cannot_be_written_holds_the_seat_where_it_is(running, credentials, monkeypatch):
+    r = running
+    two_subscriptions(r, monkeypatch)
+    usage(r.svc, 'first', 0.0)
+    signed_out_by(monkeypatch, 'login')
+
+    from quarterdeck import trusted_files
+    original, failing = signed_out.durable.replace_file, {'on': True}
+
+    def refused(target, *a, **k):
+        if failing['on'] and Path(target).name == trusted_files.SIGNED_OUT_POOLS:
+            raise OSError('synthetic: the memory cannot be written')
+        return original(target, *a, **k)
+    monkeypatch.setattr(signed_out.durable, 'replace_file', refused)
+    passes(r)
+    assert r.seat.pool.name == 'first' and not r.launches, "a move the next pass could undo is never made"
+    assert f'worker: signed out ({SCREEN}); {signed_out.UNKEPT}; needs the human to sign in' in holds(r)
+    failing['on'] = False
+    passes(r, 1)
+    assert r.seat.pool.name == 'second' and len(r.launches) == 1, "kept at last, it moves once"
+
+
+def test_an_unreadable_memory_is_never_overwritten_and_holds_the_seat(running, credentials, monkeypatch):
+    r = running
+    two_subscriptions(r, monkeypatch)
+    usage(r.svc, 'first', 0.0)
+    signed_out_by(monkeypatch, 'login')
+    damaged = signed_out.memory_path(r.seat)
+    damaged.write_text('{"version": 1, "pools": {"second": "damaged"}}\n')
+    passes(r)
+    assert r.seat.pool.name == 'first' and not r.launches
+    assert damaged.read_text() == '{"version": 1, "pools": {"second": "damaged"}}\n', "left for a person to see"
+    shown = holds(r)
+    assert 'its memory of signed-out subscriptions cannot be read' in shown, shown
+    assert signed_out.remembered(r.seat) == ()

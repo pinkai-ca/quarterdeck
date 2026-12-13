@@ -3876,6 +3876,10 @@ class Service:
         cannot move, its hold is named for the status line; nothing signs in and nothing is typed."""
         from .harness import resume_target
 
+        if unkept := signed_out.kept(seat):  # no move that the next pass could undo
+            signed_out.publish(seat, signed, unkept)
+            Service._clear_relaunch_retry(self, seat, 'pool move')
+            return
         unproved = None
         if hold := self._wall_idle_hold(seat):
             if self._record_identity_hold(hold.reason):
