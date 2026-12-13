@@ -87,6 +87,8 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `claude_admission.py` | the Claude Code case and result contracts, per-attempt admission reads and lookup of a unique complete admission by both pin digests |
 | `claude_eligibility.py` | the central all-gates check over an admission, and the binding that lets a reading of launches proved by their journal read the admitted release as the measured forms, gate by gate |
 | `claude_default_eligibility.py` | the decision that a complete Claude admission is eligible to become the default, from admitted_gates; reactive compaction blocks while unbound, usage refusal does not, and status names each nonblocking hold as a release limitation of the launch that proved the one complete admission |
+| `claude_publication.py` | the one-use default publication, declaration commit and readback, rollback, status and desk notification |
+| `claude_publication_evidence.py` | the immutable qualification chain, eligibility and executable checks for default publication |
 | `claude_qualification.py` | once-per-digest qualification, sweep and input reservations, temporary seat preparation and visible case outcomes |
 | `claude_qualification_evidence.py` | the bounded screen and record observations checked against the qualification contract |
 | `claude_qualification_hook.py` | the disposable probe’s fixed tools and one child reservation |

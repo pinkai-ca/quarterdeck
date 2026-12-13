@@ -267,8 +267,20 @@ receipt binds the contract revision, artifact digest and version, case,
 form and private evidence digest. Changing the declaration cannot grant a
 second real attempt for a claimed artifact.
 
-Claude qualification publishes an evidence-only result. Pin changes and seat
-moves require separate authorization.
+Claude qualification publishes evidence. The separate publication step
+checks eligibility and the staged bytes, then places a verified copy at
+`runtime/programs/claude-VERSION`. A nested path would select a bundle
+digest. An existing file must already match. A tended ship, a separate
+Claude candidate declaration or an uncommitted declaration holds the edit.
+
+Publication commits only `ship.toml`, setting `path`, `sha256` and
+`admission_sha256` together. It reloads the file, checks the executable,
+admission and effective pin on each Claude route, and tells the desk.
+Each seat takes the change at its next rotation, fresh start or relaunch.
+Rollback takes the full publication commit, reverts the isolated edit
+while it is still current, reloads and verifies the previous declaration
+and tells the desk. A failed step holds visibly. Neither operation moves
+a running seat.
 
 Staging and eligibility leave active selection to the ship declaration. A tended ship adopts its tender's tested pin at
 `qd sync --tended` (`tended_pins`): only a pin with the tender's own full check mark for its exact SHA-256, with a

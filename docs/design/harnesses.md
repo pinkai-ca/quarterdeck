@@ -538,6 +538,37 @@ the review chain separately. Reading a record does not replay the review
 or rehash prior attempts to validate these links. A result can include
 measured usage or use the earlier format without it.
 
+The Claude publication core takes either a reviewed second or third
+attempt or a completed daily first attempt. The daily caller and its
+schedule are separate. Publication never launches a check. While holding
+the discovery and attempt locks, it compares the saved result, admission,
+declared witness list and receipts, ship, baseline and publisher receipt.
+It checks each earlier held attempt and hashes the actual claim and result
+files. Both allowed first holds (baseline start and same-version restart)
+can lead to a second attempt. Only the baseline start can lead through a
+held second attempt to a third. The reviewed entry must independently
+verify the original approval and invocation interval under these locks
+and return the same claim and result hashes. A daily result must match
+a passed counted chain for the candidate and baseline.
+
+The default eligibility policy evaluates the unique complete admission.
+Only an affirmative decision permits publication. A missing policy or
+review verifier holds. A later worker trial must supply any supplemental
+proof through validated policy support. Publication changes no observation
+or gate and retires no trial. The trial owner can check `published_for`
+against the two digests and the original review after confirmed publication.
+
+Publication saves a claim in
+`runtime/program-releases/claude/publication/<sha256>/` only after verification.
+The claim binds both digests, the attempt, any review, the two file hashes,
+the parent commit and the intended declaration bytes by hash. Until then
+a hold leaves the result available. A repeat after the claim cannot apply
+the edit again, even after rollback. If interrupted before recording a
+verified commit, the same request restores only its own exact edit and
+checks the previous pin. Unrelated changes hold for review. After verified
+completion a repeat can finish a pending desk report using its saved
+message identity. The last publication status appears alongside discovery.
+
 The Door and pending input reader take one verified snapshot and apply
 the wrapped-paste projection to an exact typed carrier bound to the active
 launch and its joined record.

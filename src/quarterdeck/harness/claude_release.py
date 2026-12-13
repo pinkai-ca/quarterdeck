@@ -714,6 +714,18 @@ def _poll(root: Directory, folder: Directory, pin, clock) -> datetime:
 
 
 def status(ship) -> tuple[list[str], list[str]]:
+    """Keep publication holds visible even when the next discovery has replaced its pending receipt."""
+    alarms, notices = _discovery_status(ship)
+    if getattr(ship, 'release_qualification', None) and not getattr(ship, 'tended_by', None):
+        from . import claude_publication
+
+        outcome = claude_publication.status(ship)
+        if outcome is not None:
+            (alarms if outcome.state == 'held' else notices).append(outcome.message)
+    return alarms, notices
+
+
+def _discovery_status(ship):
     """Return discovery holds and informational notices from one read of the last observation."""
     if SOURCE not in getattr(ship, 'release_sources', ()) and not getattr(ship, 'release_qualification', None):
         return [], []
@@ -786,7 +798,9 @@ def status(ship) -> tuple[list[str], list[str]]:
                     named = f' ({PRIVATE_RENEWAL_HELD})' if PRIVATE_RENEWAL_HELD in found.details else ''
                     alarms.append(f'{SOURCE} {name} held at {found.stage}{named}')
                 elif found.state == EVIDENCE_ONLY:
-                    notices.append(f'{SOURCE} {name} {found.state}; {found.details[0]}')
+                    pin = ship.program_pins.get(SOURCE)
+                    if not (pin and pin.sha256 == candidate.sha256 and pin.admission_sha256 == found.admission):
+                        notices.append(f'{SOURCE} {name} {found.state}; {found.details[0]}')
                 else:
                     notices.append(f'{SOURCE} {name} {found.state}')
             return alarms, notices
