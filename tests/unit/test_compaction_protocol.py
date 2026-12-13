@@ -55,7 +55,8 @@ def world(tmp_path, monkeypatch, request):
         calls.append('down')
         return 'synthetic down'
     def up(resume=True, *, observation=None, target=None):
-        first, messages = seat.first_message()
+        # A resume's carriage is a resume's: the joined conversation's own identity, as the real launch passes it.
+        first, messages = seat.first_message(resume_id=source[0].conversation if resume else None)
         carried.append(messages)
         calls.append('resume' if resume else 'fresh')
         if not resume:
@@ -82,6 +83,43 @@ def threshold(w):
 
 def handoff(w, request):
     return w.svc.store.new('order', w.seat.name, w.seat.name, 'Synthetic durable handoff', re=request.id)
+
+
+def proved_handoff(w, request, monkeypatch, body='Synthetic durable handoff'):
+    """The handoff as qd post files it from the seat's own open turn: prepared, proved at drop time, then filed, so the
+    delivery hold records its publication. The pane-ancestry proof is stood in for, as tests/unit/test_delivery_hold.py
+    does: the test process descends from no pane."""
+    from quarterdeck import delivery_hold, request_queue
+    monkeypatch.setattr(delivery_hold, '_seat', lambda ship, name: w.seat)
+    monkeypatch.setattr(delivery_hold, '_seat_at', lambda runtime, name: w.seat)
+    monkeypatch.setattr(request_queue, 'own_proof', lambda seat_name, origin: dict(
+        pane=origin['pid'], pane_start=origin['start'], filer=4242, filer_start='9'))
+    message = w.svc.store.prepare('order', w.seat.name, w.seat.name, body, re=request.id)
+    assert delivery_hold.prove(w.svc.ship, message) is not None, 'the seat posts from its own open turn'
+    w.svc.store.write(message)
+    assert delivery_hold.load(w.svc.runtime, w.seat.name)['handoff'] == message.id
+    return message
+
+
+def cleared(w, request, hand):
+    """The seat's own clearance report on the request, as its body asks, proved at drop time (proved_handoff's stand-ins
+    stay in place): the explicit fresh start of a proved handoff counts it."""
+    from quarterdeck import delivery_hold
+    message = w.svc.store.prepare('report', w.seat.name, post.SHIP, f'Handoff: {hand.id}\nProtected work: none open',
+                                  re=request.id)
+    assert delivery_hold.prove(w.svc.ship, message) is not None
+    w.svc.store.write(message)
+    return message
+
+
+def explicit_proved(w, monkeypatch):
+    """The request's own explicit path: the handoff posted from inside the seat's own open turn and proved at drop
+    time, the reservation left in place, and in the same turn the seat's clearance report; no automatic readiness."""
+    request = threshold(w)
+    w.source[0].call()
+    hand = proved_handoff(w, request, monkeypatch)
+    cleared(w, request, hand)
+    return request, hand
 
 
 def ready(w):
@@ -540,9 +578,14 @@ def test_compaction_after_order_excludes_protocol_closures_only(world, monkeypat
     if trigger == 'threshold':
         opaque_call(w.source[0])
         opaque_result(w.source[0])
-    w.svc.store.new('report', w.seat.name, post.SHIP, 'Synthetic request status report', re=request.id)
     if trigger == 'handoff':
-        hand = handoff(w, request)
+        # The protocol's own closure: the seat's proved handoff from its open turn, then its proved clearance report.
+        w.source[0].call()
+        hand = proved_handoff(w, request, monkeypatch)
+        cleared(w, request, hand)
+    else:
+        w.svc.store.new('report', w.seat.name, post.SHIP, 'Synthetic request status report', re=request.id)
+    if trigger == 'handoff':
         w.source[0].finish()
         w.seat.fresh()  # explicit successor; the generation advances before its handoff report
         for row in w.source[0].rows:
@@ -668,9 +711,22 @@ def test_disabling_an_armed_revision_releases_without_closing(world, value):
     assert w.calls == []
 
 
-def test_proved_explicit_fresh_adopts_successor_without_a_second_launch(world):
+def test_readiness_alone_never_proves_the_publication_an_explicit_fresh_carries(world):
     w = world
-    _, hand, _ = ready(w)
+    request = threshold(w)
+    w.source[0].call()  # the reply posted after its request, as ever
+    hand = handoff(w, request)  # reserved and then attested, but never proved at drop time: no delivery hold records it
+    compaction.arm(w.seat, **compaction.prepare_ready(w.seat, request.id, hand.id))
+    w.source[0].result()
+    w.source[0].finish()
+    with pytest.raises(ShipError, match=f'its reply {hand.short} .* is not proved by its publication'):
+        w.seat.fresh()
+    assert w.svc.store.is_open(hand) and 'fresh' not in w.calls
+
+
+def test_proved_explicit_fresh_adopts_successor_without_a_second_launch(world, monkeypatch):
+    w = world
+    _, hand = explicit_proved(w, monkeypatch)
     w.source[0].result()
     w.source[0].finish()
     w.seat.fresh()
@@ -738,7 +794,10 @@ def test_managed_opaque_shapes_attest_then_hold_at_the_gate_with_explicit_fallba
         native.finish()
         native.begin()
     request = threshold(w)
-    hand = handoff(w, request)
+    if where == 'older':
+        native.finish()  # the opaque work stays in the older turn; the handoff is posted in a turn after the request
+    native.begin()  # the seat posts its handoff from its own open turn, after its request
+    hand = proved_handoff(w, request, monkeypatch)
     if where == 'older':
         assert 'ready for manual fresh' not in compaction.status(w.seat), 'the protocol reads no tool state of its own'
         assert not any(message.kind == 'report' for message in w.svc.store.all())

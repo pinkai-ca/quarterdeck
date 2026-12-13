@@ -2274,12 +2274,23 @@ class Seat:
                 return self._in_hand(store, messages, refused)
             rows = post_threads.index_rows(store, selection.roots, (*pending_messages, *unconfirmed), refused, sent,
                                            seat=self.name)
-        handoff = None
+        handoff = reply = None
         if not resume_id:
             # Open roots are ordered by timestamp and id. Refused bodies stay out of the opening.
             bound = getattr(self, 'bound_handoff', None)
-            handoff = self._newest_self_order(selection.roots, refused,
-                                             prefer_marked=bound is None and not self._staged_handoff)
+            excluded = refused
+            if bound is None and not self._staged_handoff:
+                # A start with no handoff of its own carries the ending conversation's proved reply to its
+                # compaction request, marked or not, or none; never an older order in its place, nor another
+                # generation's compaction reply as the ordinary choice (compaction.current_reply).
+                from . import compaction
+                reply = compaction.current_reply(self, store, selection.roots, refused)
+                excluded = set(refused) | reply.excluded
+            if reply is not None and reply.required:
+                handoff = reply.handoff
+            else:
+                handoff = self._newest_self_order(selection.roots, excluded,
+                                                 prefer_marked=bound is None and not self._staged_handoff)
             if bound not in (None, handoff and handoff.id):
                 raise ShipError(f'{self.name}: its bound handoff {bound} is not open to carry; not started')
         carried = list({message.id: message for message in (*selection.roots, *pending_messages)
@@ -2287,6 +2298,8 @@ class Seat:
         header = post.briefed_header(self.name, self.spec.role, list(selection.roots))
         if staged := getattr(self, 'staged_notices', ()):  # a refresh's notices for the seat it starts (handoff_refresh)
             header = '\n'.join([header, *(f'qd > {line}' for line in staged)])
+        if handoff is None and reply is not None and reply.note:
+            header = f'{header}\nqd > no handoff carried: {reply.note}'
         from .post_notices import summary
         return carriagemod.Carriage(post.typed([handoff], whole=True) if handoff else None, carried, header, rows,
                                    summary(settled))

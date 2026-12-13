@@ -724,6 +724,179 @@ def carried_handoff(seat, data):
     return None
 
 
+REPLY_HELD = '{name}: {why}; not started. A resumed start carries no handoff and is not held by this'
+
+
+def _ending_launch(seat):
+    """The identity (pane, pid, at, start) of the launch now ending: the launch on file, or once a down has retired
+    it, the identity its start's own attempt marked retired before the record went. Never a time alone: None when
+    neither proves it whole."""
+    from . import start_attempt
+    try:
+        if (launched := seat.launched()) is not None:
+            return dict(pane=launched.pane, pid=launched.pid, at=launched.at, start=launched.start)
+        attempt = start_attempt.latest(seat.trusted)
+        retired = attempt.retired() if attempt is not None else None
+    except (OSError, ValueError, ShipError, start_attempt.Damaged):
+        return None
+    identity = retired.get('identity') if isinstance(retired, dict) else None
+    if not isinstance(identity, list) or len(identity) != len(start_attempt.IDENTITY):
+        return None
+    named = dict(zip(start_attempt.IDENTITY, identity))
+    if any(named[key] in (None, '') for key in start_attempt.IDENTITY):
+        return None
+    return {key: named[key] for key in ('pane', 'pid', 'at', 'start')}
+
+
+def _compaction_requests(store, name, data):
+    """Every compaction threshold request this seat was asked: the journal's own, and the ship's by its exact body, of
+    this form or the legacy one."""
+    asked = set(data['protocol_requests']) if data else set()
+    asked |= {m.id for m in store.all() if (m.kind, m.sender, m.to) == ('order', post.SHIP, name)
+              and m.body in (THRESHOLD_BODY, LEGACY_THRESHOLD_BODY)}
+    return asked
+
+
+class ReplyChoice:
+    """A start's choice of the seat's compaction reply: ``required`` when the ending conversation's request decides
+    it (``handoff``, or None with ``note`` saying why none is typed); otherwise the ordinary choice stands, never
+    taking an order in ``excluded`` (a reply to a compaction request, which only its own conversation's start carries)."""
+
+    def __init__(self, *, required=False, handoff=None, note=None, excluded=frozenset()):
+        self.required, self.handoff, self.note, self.excluded = required, handoff, note, frozenset(excluded)
+
+
+LAUNCH_KEYS = ('pane', 'pid', 'at')
+
+
+def current_reply(seat, store, roots, refused):
+    """What a fresh start with no handoff bound to it carries of the seat's replies to its compaction requests.
+
+    The launch now ending is proved by identity (_ending_launch). The journal's request decides the start when it is
+    the ship's own threshold request to this seat, as stored, and the journal's counted launch is, whole, that launch:
+    the start then carries the seat's newest reply to it, marked or not, posted after the request, which was asked in
+    that launch, and only as the delivery hold's own publication proves it: that request, that launch, that handoff by
+    digest, its supersession and its state, the posting turn's own recorded start, on this boot. Evidence that names a
+    current reply which cannot be so proved holds the start before launch, with words that say why: a reservation
+    naming an absent reply, a reservation and a publication that disagree, a delivery hold of the launch now ending
+    that the journal does not bear out (missing, unreadable, without its request, of another request or an
+    incomplete counted launch), a reply that is closed or not carried. No reply and no such evidence types no
+    handoff, and a refused reply is not typed; a note says so. No other order stands in. A reply to a compaction
+    request is never the ordinary choice; where the journal cannot be read or the launch now ending cannot be
+    identified, an open one holds the start, since whether it is current is unknown. With no request and no such
+    evidence the ordinary choice stands."""
+    from datetime import datetime
+    from . import delivery_hold
+    runtime, name = seat.ship.runtime, seat.name
+
+    def held(why):
+        return ShipError(REPLY_HELD.format(name=name, why=why))
+
+    try:
+        data, unknown = load(runtime, name), None
+    except ShipError:
+        data, unknown = None, 'its compaction journal cannot be read'
+    asked = _compaction_requests(store, name, data)
+    replies = [m for m in store.all() if m.kind == 'order' and m.sender == name and m.to == name and m.re in asked]
+    excluded = {m.id for m in replies}
+    try:
+        hold = delivery_hold.load(runtime, name)
+    except ShipError:
+        hold = 'unreadable'
+    if unknown is None and hold is None and not (data and data.get('request')):
+        return ReplyChoice(excluded=excluded)  # no request and no hold: the ordinary choice, without compaction replies
+    ending = _ending_launch(seat)
+    launch = {key: ending[key] for key in LAUNCH_KEYS} if ending else None
+    if unknown is None and ending is None:
+        unknown = 'the launch now ending cannot be identified'
+    ours = (isinstance(hold, dict) and hold['owner'] == 'compaction' and launch is not None and hold['launch'] == launch)
+    if unknown is not None:
+        if ours:  # the hold of the launch now ending names its reply, whether or not that reply is still open
+            raise held(f'{unknown}, and its delivery hold of the launch now ending names '
+                       f'{post.short_of(hold.get("publication", hold)["handoff"])}, which cannot be proved current')
+        if open_replies := [m for m in roots if m.id in excluded]:
+            raise held(f'{unknown}, so whether its compaction reply {open_replies[-1].short} is current is unknown')
+        return ReplyChoice(excluded=excluded)
+    named = hold.get('publication', hold)['handoff'] if ours else None
+    counted = (data or {}).get('source_launch')
+    whole = isinstance(counted, dict) and all(counted.get(key) not in (None, '') for key in LAUNCH_KEYS)
+    requested = data is not None and bool(data.get('request')) and not data.get('disabled')
+    request = _request(name, data) if requested else None
+    if requested and request is not None:
+        try:
+            stored = store.get(request.id)
+        except (ShipError, OSError, ValueError):
+            stored = None
+        if stored != request:
+            request = None
+    current = request is not None and whole and {key: counted[key] for key in LAUNCH_KEYS} == launch
+    if not current:
+        if ours:
+            why = ('its compaction journal is missing' if data is None
+                   else 'its compaction journal names no request' if not requested
+                   else "its journal's request is not the ship's own stored threshold request" if request is None
+                   else "its journal's counted launch is not whole" if not whole
+                   else "its journal counts another launch")
+            raise held(f'its delivery hold of the launch now ending names {post.short_of(named)} '
+                       f'for compaction request {post.short_of(hold["request"])}, but {why}')
+        if requested and (request is None or not whole):
+            if open_replies := [m for m in roots if m.id in excluded]:
+                raise held(f'its compaction request cannot be proved for the launch now ending, so whether its '
+                           f'compaction reply {open_replies[-1].short} is current is unknown')
+        return ReplyChoice(excluded=excluded)  # no request of the conversation now ending
+    if hold == 'unreadable':
+        raise held(f'its delivery hold cannot be read, so the reply its compaction request {request.short} '
+                   'requires cannot be proved')
+    if ours and hold['request'] != request.id:
+        raise held(f'its delivery hold of the launch now ending names compaction request '
+                   f'{post.short_of(hold["request"])}, not {request.short}')
+    if not ours:
+        hold, named = None, None  # another launch's: it proves nothing here
+    elif hold['state'] in ('taken', 'failed') or hold.get('started') and hold['state'] == 'cancelled':
+        raise held(f'the reply its compaction request {request.short} requires is in a start not yet settled')
+    elif hold['state'] == 'done':
+        raise held(f'the reply its compaction request {request.short} requires has already been used')
+    if not datetime.fromisoformat(launch['at']) <= request.at:
+        raise held(f'its compaction request {request.short} was not asked in the launch now ending')
+    expected = [ref for ref in (data.get('reserved'), named) if ref]
+    answering = sorted((m for m in replies if m.re == request.id), key=lambda m: (m.at, m.id))
+    present = {m.id for m in answering}
+    for ref in expected:  # never another reply in its place, an older one of the same request included
+        if ref not in present:
+            raise held(f'its reserved reply {post.short_of(ref)} to its compaction request {request.short} is absent')
+    if len(set(expected)) > 1:
+        raise held(f'its reservation names {post.short_of(expected[0])} but its publication names '
+                   f'{post.short_of(expected[1])} for its compaction request {request.short}')
+    if not answering:
+        return ReplyChoice(required=True, excluded=excluded,
+                           note=f'no reply to its compaction request {request.short} to carry')
+    reply = answering[-1]
+    about = f'its reply {reply.short} to its compaction request {request.short}'
+    if reply.id in refused:
+        return ReplyChoice(required=True, excluded=excluded, note=f'{about} was refused by its provider')
+    if not request.at < reply.at:
+        raise held(f'{about} is not posted after its request')
+    # The explicit start's own checks (handoff_refresh): its publication, superseded or not, in that launch, by
+    # digest, posted in that program's own recorded turn, on this boot, and published after its post. A posting turn
+    # that names no start proves no launch: it is never filled in from the launch it is checked against.
+    evidence = delivery_hold.publication(hold, reply.id) if hold is not None else None
+    posting = evidence.get('turn') if evidence is not None else None
+    if (evidence is None or (evidence['owner'], evidence['request'], evidence['launch'], evidence['digest'])
+            != ('compaction', request.id, launch, delivery_hold.digest(reply))
+            or not isinstance(posting, dict) or not isinstance(posting.get('start'), str)
+            or posting['start'] != ending['start']
+            or datetime.fromisoformat(evidence['at']) < reply.at):
+        raise held(f'{about} is not proved by its publication in the launch now ending')
+    if not hold['boot'] or hold['boot'] != (delivery_hold.boot() or ''):
+        raise held(f'{about} was published on another boot, so its posting launch is not proved')
+    if not store.is_open(reply):
+        raise held(f'{about} is closed')
+    carried = next((m for m in roots if m.id == reply.id), None)
+    if carried is None:
+        raise held(f'{about} is not among the open messages this start carries')
+    return ReplyChoice(required=True, handoff=carried, excluded=excluded)
+
+
 REFRESH_PENDING = 'a refresh of it is pending or unsettled; automatic fresh held'
 REFRESH_UNREADABLE = 'a refresh record cannot be read; automatic fresh held'
 LIFECYCLE_UNCERTAIN = 'explicit lifecycle request pending or uncertain; automatic fresh held'
