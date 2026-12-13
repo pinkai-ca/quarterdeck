@@ -323,16 +323,17 @@ record remain outside the saved byte range.
 
 Before retiring the disposable seat, the collector saves `record-shapes.json`
 in the attempt's runtime directory. A held attempt retains the file. A complete
-qualification removes it. Format 3 records whether the baseline stopped before
-paste, before Enter, in submit transport, at a post-Enter poll or timeout, or on
-a guard. It marks an accepted baseline turn separately. A returned key-send
-command establishes transport success. Turn acceptance comes from the record.
-The submit boundary is a millisecond offset from launch. The poll trace keeps
-the first fifteen observations and the latest, with times relative to the
-start of the post-Enter window. Each poll distinguishes a present file, an
-absent file, an unreadable inventory and a home the poll has yet to observe.
-The full poll count and whether a file was ever seen are retained. Format 2
-remains earlier evidence without these fields.
+qualification removes it. The collector writes format 5. Retained files may use
+earlier formats. Format 3 introduced a record of whether the baseline stopped
+before paste, before Enter, in submit transport, at a post-Enter poll or
+timeout, or on a guard. It marks an accepted baseline turn separately. A
+returned key-send command establishes transport success. Turn acceptance comes
+from the record. The submit boundary is a millisecond offset from launch. The
+poll trace keeps the first fifteen observations and the latest, with times
+relative to the start of the post-Enter window. Each poll distinguishes a
+present file, an absent file, an unreadable inventory and a home the poll has
+yet to observe. The full poll count and whether a file was ever seen are
+retained. Format 2 remains earlier evidence without these fields.
 
 Format 4 adds why each case failed. Every case whose capture was attempted
 and did not match keeps its first failing check by a fixed name (such as
@@ -373,6 +374,10 @@ what their last poll read: its three watch counts, or `record unavailable`
 or `record unreadable` where the record could not be read, never the zeros
 the driver paces on then. These waits only pace the stage; no case is proved
 by one. The stage's waits, their bounds and what each decides are unchanged.
+
+Format 5 adds a bounded summary of row structure where available and counts
+omitted rows. It records the qualification hook’s decisions and distinguishes a
+child check that found no files from one that never ran.
 
 Each format distinguishes an accepted prefix from an unconfirmed baseline
 reading. They show available readings in file order from the saved prefix,
