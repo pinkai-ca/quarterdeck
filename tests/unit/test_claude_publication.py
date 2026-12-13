@@ -1,14 +1,19 @@
-"""Synthetic qualification and Git ship. Only the separate policy and reviewed command checks are stand-ins."""
+"""Synthetic qualification and Git ship with the actual decision, admission lookup and counted journal.
+
+Only the separate reviewed command and the future daily callback and verifier are simulated.
+"""
 
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from quarterdeck import harness, post, release_chain, release_discovery, ship as ships
 from quarterdeck.harness import claude_admission as forms, claude_publication as publication
+from quarterdeck.harness import claude_default_eligibility as policy
 from quarterdeck.harness import claude_qualification as qualification, claude_release as releases
 from tests.integration.test_claude_qualification_retry_installed import declare
 from tests.unit import test_release_chain as daily
@@ -25,11 +30,12 @@ class Refused(Exception):
     pass
 
 
-def prepare(tmp_path, monkeypatch, attempt=2, *, restart=False):
+def prepare(tmp_path, monkeypatch, attempt=2, *, restart=False, first_wave=False, entry=None):
     world = staged_world(tmp_path / 'origin')
     conf = tmp_path / 'conf'
     conf.mkdir(mode=0o700)
-    receipts = witnesses(world, forms.BY_NAME.keys() - DIRECT)
+    names = forms.BY_NAME.keys() - DIRECT
+    receipts = witnesses(world, names - forms.EXCLUSIONS.keys() if first_wave else names)
     origin = world.origin = declare(world, conf, receipts)
     ships._git(origin.folder, 'init', '-q')
     ships._git(origin.folder, 'config', 'user.name', 'Builder')
@@ -39,7 +45,10 @@ def prepare(tmp_path, monkeypatch, attempt=2, *, restart=False):
     world.parent = publication._head(origin)
     world.digest = world.candidate.sha256
     world.review = None
-    if attempt == 1:
+    if entry is not None:
+        assert attempt == 1
+        result = counted_result(world, entry, receipts)
+    elif attempt == 1:
         result = run(world, prior=receipts)
     else:
         first = run(world, RestartFails(world) if restart else FailingStart(world), prior=receipts)
@@ -60,13 +69,8 @@ def prepare(tmp_path, monkeypatch, attempt=2, *, restart=False):
     world.target = forms.location(origin.runtime, world.digest, attempt)
     world.source = origin.runtime / 'program-releases' / 'claude'
     world.record = world.source / 'publication' / world.digest
-    world.eligible = True
     world.old_posts = {msg.id for msg in post.Store(origin.runtime).for_seat("desk")}
     world.checked = []
-
-    def decide(admission):
-        world.decided = admission
-        return SimpleNamespace(eligible=world.eligible)
 
     def verify_locked(ship, digest, admission_digest, *, attempt, review):
         with release_discovery.poll_lock(world.source / 'poll.lock') as discovery, \
@@ -76,7 +80,6 @@ def prepare(tmp_path, monkeypatch, attempt=2, *, restart=False):
 
     world.verifier = SimpleNamespace(verify_locked=verify_locked, Refused=Refused)
     monkeypatch.setattr(harness, 'claude_reviewed_publication', world.verifier, raising=False)
-    monkeypatch.setattr(harness, 'claude_default_eligibility', SimpleNamespace(decide=decide), raising=False)
     return world
 
 
@@ -97,7 +100,7 @@ def test_reviewed_publication_and_revert(tmp_path, monkeypatch, attempt):
     outcome = publish(world)
     assert outcome.state == 'published', outcome
     assert world.checked == [(origin.folder, world.digest, world.identity, attempt, world.review, False, False)]
-    assert world.decided == forms.resolve(origin.runtime, world.digest, world.identity)
+    assert policy.decide(forms.resolve(origin.runtime, world.digest, world.identity)).eligible
     assert publication._isolated(origin, world.parent, outcome.commit)
     loaded = ships.load(origin.folder)
     pin = loaded.program_pins['claude']
@@ -126,14 +129,31 @@ def held(world, outcome):
     assert publication._head(world.origin) == world.parent
 
 
+@pytest.mark.parametrize('attempt', [1, 2, 3])
+def test_first_wave_alone_never_consumes_the_result(tmp_path, monkeypatch, attempt):
+    world = prepare(tmp_path, monkeypatch, attempt, first_wave=True)
+    args = world.origin, world.digest, world.identity
+    decision = policy.decide(forms.resolve(world.origin.runtime, world.digest, world.identity))
+    assert decision.first_wave and not decision.eligible and decision.blocking == ('reactive-compact',)
+    files = [world.target / name for name in ('started.json', 'result.json', 'admission.json')]
+    before = [path.read_bytes() for path in files]
+    outcome = publication.publish_daily(*args) if attempt == 1 else publish(world)
+    held(world, outcome)
+    assert outcome.state == 'held' and 'default eligibility is pending' in outcome.message
+    assert not world.checked and world.origin.file.read_bytes() == world.before
+    assert [path.read_bytes() for path in files] == before
+
+
 def test_pending_then_eligible(tmp_path, monkeypatch):
     world = prepare(tmp_path, monkeypatch)
-    world.eligible = False
+    witness = next((world.source / 'witnesses').glob('*.json'))
+    missing = witness.with_suffix('.missing')
+    witness.rename(missing)
     outcome = publish(world)
     held(world, outcome)
     assert outcome.state == 'held' and not world.checked
     assert publish(world) == outcome and messages(world) == [outcome.message]
-    world.eligible = True
+    missing.rename(witness)
     success = publish(world)
     assert success.state == 'published'
     alarms, notices = releases.status(ships.load(world.origin.folder))
@@ -221,24 +241,158 @@ def test_review_verifier_failure(tmp_path, monkeypatch, problem):
     assert outcome.state == ('refused' if problem == 'refused' else 'held')
 
 
-def test_daily_needs_a_completed_counted_result(tmp_path, monkeypatch):
-    world = prepare(tmp_path, monkeypatch, 1)
+def receipt_bytes(world, record, identity):
+    hashes = [sha256((world.folder / name).read_bytes()).hexdigest() for name in ('started.json', 'result.json')]
+    return forms.canonical(dict(ship=world.origin.name, program=record.program, look=record.look_at,
+                                counted=record.spend['counted'], chain=record.identity, attempt=1,
+                                digest=world.digest, admission=identity, hashes=hashes))
+
+
+def counted_result(world, entry, receipts):
+    """Only the test callback supplies a passed outcome, after its own new first attempt."""
     ship = world.origin
-    args = ship, world.digest, world.identity
-    held(world, publication.publish_daily(*args))
     route = replace(daily.ROUTE, program='claude')
     candidate = release_chain.Artifact(world.candidate.version, world.digest)
     baseline = release_chain.Artifact(releases._active_version(world.pin), world.pin.sha256)
     calls = daily.Calls(rehearsal=daily.evidence(candidate=dict(asdict(candidate), verified=True),
                                                 baseline=dict(asdict(baseline), verified=True)))
-    for _ in range(2):
-        daily.step(ship.runtime, calls, route=route, candidate=candidate, baseline=baseline)
-    assert release_chain.read(ship.runtime, 'claude', world.digest).stage == release_chain.COUNTED
+    results = []
+
+    def qualify(bound, day):
+        record = release_chain.read(ship.runtime, 'claude', world.digest)
+        spend = record.spend['counted']
+        assert bound == candidate and record.stage == release_chain.COUNTING
+        assert (spend['entry'], spend['day'], spend['claim']) == (entry, day, record.owner['token'])
+        assert not (world.folder / 'started.json').exists()
+        result = run(world, prior=receipts)
+        results.append(result)
+        assert result.state == forms.EVIDENCE_ONLY
+        admission = forms.resolve(ship.runtime, world.digest, result.admission)
+        assert policy.decide(admission).eligible
+        world.receipt = world.folder / 'daily-receipt.json'
+        if entry == 'daily':
+            with world.receipt.open('xb') as stream:
+                stream.write(receipt_bytes(world, record, result.admission))
+        return 'passed'
+
+    calls.qualify = qualify
+    for expected in (release_chain.REHEARSED, release_chain.COUNTED):
+        step = daily.step(ship.runtime, calls, route=route, candidate=candidate, baseline=baseline, entry=entry)
+        assert step.action == expected
+    assert len(results) == 1
+    return results[0]
+
+
+def test_daily_requires_a_counted_result(tmp_path, monkeypatch):
+    world = prepare(tmp_path, monkeypatch, 1)
+    held(world, publication.publish_daily(world.origin, world.digest, world.identity))
+
+
+def daily_verifier(world, monkeypatch):
+    """Test double for the receipt verifier alone. Read the real journal, including the generated token."""
+    record = release_chain.read(world.origin.runtime, 'claude', world.digest)
+    calls = []
+
+    def verify_locked(ship, digest, admission_digest, *, claim):
+        with release_discovery.poll_lock(world.source / 'poll.lock') as discovery, \
+                release_discovery.poll_lock(world.source / 'qualifications' / 'attempt.lock') as qualification_lock:
+            calls.append((ship.folder, digest, admission_digest, claim, discovery, qualification_lock))
+        current = release_chain.read(ship.runtime, 'claude', digest)
+        raw = world.receipt.read_bytes()
+        if current.spend['counted']['claim'] != claim or raw != receipt_bytes(world, current, admission_digest):
+            raise ValueError('receipt mismatch')
+        return tuple(json.loads(raw)['hashes'])
+
+    verifier = SimpleNamespace(verify_locked=verify_locked)
+    monkeypatch.setattr(harness, 'claude_daily_publication', verifier, raising=False)
+    return record, verifier, calls
+
+
+def test_new_first_attempt_with_exact_daily_receipt_can_retire_only_its_trial(tmp_path, monkeypatch):
+    world = prepare(tmp_path, monkeypatch, 1, entry='daily')
+    args = world.origin, world.digest, world.identity
+    record, _, calls = daily_verifier(world, monkeypatch)
     result = publication.publish_daily(*args)
     assert result.state == 'published', result
     assert not world.checked
-    assert not publication.published_for(ship, world.digest, world.identity, None)
+    token = record.spend['counted']['claim']
+    assert calls == [(world.origin.folder, world.digest, world.identity, token, False, False)]
+    assert json.loads((world.record / 'claim.json').read_bytes())['daily_claim'] == token
+    assert publication.published_for(*args, None)
+    assert not publication.published_for(*args, 'different')
     assert publication.publish_daily(*args).state == 'refused'
+    assert publication.revert(world.origin, result.commit).state == 'reverted'
+    assert not publication.published_for(*args, None)
+
+
+@pytest.mark.parametrize('problem', ['legacy', 'manual', 'missing entry', 'missing claim', 'bad claim',
+                                     'no verifier', 'no receipt', 'wrong receipt', 'other claim', 'other result',
+                                     'changed token'])
+def test_short_or_wrong_daily_evidence_does_not_consume(tmp_path, monkeypatch, problem):
+    world = prepare(tmp_path, monkeypatch, 1, entry='manual' if problem == 'manual' else 'daily')
+    record, verifier, calls = daily_verifier(world, monkeypatch)
+    counted = record.spend['counted']
+    journal = release_chain.folder(world.origin.runtime, 'claude') / f'{world.digest}.json'
+
+    def change_journal():
+        data = json.loads(journal.read_bytes())
+        data['spend']['counted'] = counted
+        journal.write_bytes(release_chain.canonical(data))
+
+    if problem == 'legacy':
+        del counted['claim'], counted['entry']
+        change_journal()
+    elif problem == 'manual':
+        assert counted['entry'] == 'manual'
+    elif problem == 'missing entry':
+        del counted['entry']
+        change_journal()
+    elif problem == 'missing claim':
+        del counted['claim']
+        change_journal()
+    elif problem == 'bad claim':
+        counted['claim'] = 'bad'
+        change_journal()
+    elif problem == 'no verifier':
+        monkeypatch.delattr(harness, 'claude_daily_publication')
+        monkeypatch.setitem(sys.modules, 'quarterdeck.harness.claude_daily_publication', None)
+    elif problem == 'no receipt':
+        world.receipt.unlink()
+    elif problem == 'wrong receipt':
+        receipt = json.loads(world.receipt.read_bytes())
+        receipt['admission'] = 'e' * 64
+        world.receipt.write_bytes(forms.canonical(receipt))
+    else:
+        real = verifier.verify_locked
+
+        def verify(*args, **kwargs):
+            started, result = real(*args, **kwargs)
+            if problem == 'changed token':
+                counted['claim'] = 'c' * 32
+                change_journal()
+            if problem == 'other claim':
+                started = 'e' * 64
+            if problem == 'other result':
+                result = 'f' * 64
+            return started, result
+
+        verifier.verify_locked = verify
+    outcome = publication.publish_daily(world.origin, world.digest, world.identity)
+    held(world, outcome)
+    assert outcome.state == 'held'
+    assert len(calls) == int(problem in ('no receipt', 'wrong receipt', 'changed token', 'other claim', 'other result'))
+
+
+def test_a_missing_review_cannot_turn_a_reviewed_claim_into_daily_retirement(tmp_path, monkeypatch):
+    world = prepare(tmp_path, monkeypatch)
+    assert publish(world).state == 'published'
+    args = world.origin, world.digest, world.identity
+    assert not publication.published_for(*args, None)
+    path = world.record / 'claim.json'
+    claim = json.loads(path.read_bytes())
+    claim['request']['review'] = None
+    rewrite(path, forms.canonical(claim))
+    assert not publication.published_for(*args, None)
 
 
 class Interrupted(BaseException):

@@ -32,14 +32,29 @@ class Request:
     review: str | None
 
 
-def _daily(ship, candidate, baseline):
+def _daily(ship, request, candidate, baseline, hashes):
     """The later daily driver calls only after the program's counted chain has settled."""
     kept = release_chain.read(ship.runtime, forms.PROGRAM, candidate.sha256)
     require(kept is not None and kept.stage == release_chain.COUNTED and kept.outcome == 'passed'
-            and kept.identity['candidate']['digest'] == candidate.sha256 and kept.version == candidate.version
-            and kept.identity['baseline'] == dict(version=baseline.version, digest=baseline.sha256)
-            and kept.spend['counted'].get('entry', 'daily') == 'daily',
+            and kept.digest == candidate.sha256 and kept.version == candidate.version
+            and not release_chain._ordinary(kept.identity)
+            and kept.identity['candidate'] == dict(version=candidate.version, digest=candidate.sha256)
+            and kept.identity['baseline'] == dict(version=baseline.version, digest=baseline.sha256),
             'the daily counted result is missing or differs')
+    spend = kept.spend['counted']
+    require(release_chain._valid_claim_spend(spend, kept) and spend['entry'] == 'daily',
+            'the counted attempt has no proved daily origin')
+    token = spend['claim']
+    try:
+        # Daily wiring alone can prove the callback actually claimed a new first attempt.
+        from . import claude_daily_publication
+        verified = claude_daily_publication.verify_locked(ship, request.digest, request.admission_digest, claim=token)
+    except Exception as error:
+        raise Hold('the daily qualification receipt could not be verified') from error
+    require(verified == hashes, 'the daily claim or result file hashes differ')
+    require(release_chain.read(ship.runtime, forms.PROGRAM, candidate.sha256) == kept,
+            'the counted claim changed during publication')
+    return token
 
 
 def _claims(ship, request, candidate, baseline):
@@ -90,7 +105,7 @@ def _reviewed(ship, request):
 
 
 def verify(ship, request, candidate, pin):
-    """Return the two hashes actually verified. Neither entry accepts an eligibility decision from its caller."""
+    """Return the two verified hashes and any daily claim token. Both entries decide eligibility here."""
     previous = ship.program_pins[forms.PROGRAM]
     baseline = forms.Artifact(releases._active_version(previous), previous.sha256)
     require(releases._version_parts(candidate.version) > releases._version_parts(baseline.version),
@@ -119,8 +134,7 @@ def verify(ship, request, candidate, pin):
                     'a declared witness is missing or differs')
     hashes = _claims(ship, request, candidate, baseline)
     require(_eligible(admission), 'default eligibility is pending')
-    if request.attempt == 1:
-        _daily(ship, candidate, baseline)
+    daily_claim = _daily(ship, request, candidate, baseline, hashes) if request.attempt == 1 else None
     _stage(ship, candidate, pin)
     if request.attempt != 1:
         try:
@@ -135,7 +149,7 @@ def verify(ship, request, candidate, pin):
             'the qualification changed before publication')
     with releases.verified_executable(ship.runtime, candidate):
         pin.verified()
-    return hashes
+    return (*hashes, daily_claim)
 
 
 def pin_for(ship, candidate, identity):

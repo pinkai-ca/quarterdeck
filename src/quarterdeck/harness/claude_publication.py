@@ -186,11 +186,13 @@ def _prepare(ship, request):
     text, before, _, _ = ships._edited(current, edits)
     require(before.encode() == original and ships._from_text(text, current.folder).program_pins[PROGRAM] == pin,
             'the pin cannot be edited without another declaration change')
-    started, result = evidence.verify(current, request, candidate, pin)
+    started, result, daily_claim = evidence.verify(current, request, candidate, pin)
     require(current.file.read_bytes() == original and _head(current) == parent and _clean(current)
             and releases.staged_candidate(current.runtime) == candidate, 'the release or declaration changed')
     claim = dict(request=asdict(request), parent=parent, after=sha256(text.encode()).hexdigest(),
                  started=started, result=result)
+    if daily_claim is not None:
+        claim['daily_claim'] = daily_claim
     return current, pin, edits, claim
 
 
@@ -317,7 +319,7 @@ def revert(ship, commit):
 
 def published_for(ship, digest, admission_digest, review):
     """Trial retirement seam. Only the trial owner may retire its matching selection after this readback."""
-    if not valid_digest(digest) or not valid_digest(admission_digest) or not review:
+    if not valid_digest(digest) or not valid_digest(admission_digest):
         return False
     try:
         with releases._directory(ship.runtime) as root, releases._state_folder(root) as source, \
@@ -329,6 +331,14 @@ def published_for(ship, digest, admission_digest, review):
                 return False
             request = claim['request']
             if (request['digest'], request['admission_digest'], request['review']) != (digest, admission_digest, review):
+                return False
+            attempt = request['attempt']
+            if type(attempt) is not int:
+                return False
+            if attempt == 1:
+                if review is not None or not release_chain.TOKEN.fullmatch(claim.get('daily_claim', '')):
+                    return False
+            elif (attempt not in (2, 3) or not isinstance(review, str) or not review or 'daily_claim' in claim):
                 return False
             current = ships.load(ship.folder)
             return (admission_keys.reference(current) == (digest, admission_digest)

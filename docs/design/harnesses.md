@@ -548,8 +548,21 @@ files. Both allowed first holds (baseline start and same-version restart)
 can lead to a second attempt. Only the baseline start can lead through a
 held second attempt to a third. The reviewed entry must independently
 verify the original approval and invocation interval under these locks
-and return the same claim and result hashes. A daily result must match
-a passed counted chain for the candidate and baseline.
+and return the same claim and result hashes.
+
+Daily publication requires a passed counted chain for the same candidate
+and baseline with an explicit daily entry and a claim token. The later
+daily service must provide
+`claude_daily_publication.verify_locked(ship, digest, admission_digest, *, claim)`.
+It must read a durable receipt produced only when the counted callback
+claimed a new first attempt itself. The receipt must bind the ship, the
+program, the chain's claim token, daily entry, time and look day, the
+exact chain identity (including route, contract, code, candidate and
+baseline), attempt number 1, both pin digests and SHA-256 of the actual
+`started.json` and `result.json` bytes. The verifier must compare these
+fields to the settled chain and qualification and return the two file
+hashes in that order. Missing wiring, a manual or unknown origin, or a
+receipt for an earlier attempt holds before publication claims the result.
 
 The default eligibility policy evaluates the unique complete admission.
 Only an affirmative decision permits publication. A missing policy or
@@ -557,6 +570,8 @@ review verifier holds. A later worker trial must supply any supplemental
 proof through validated policy support. Publication changes no observation
 or gate and retires no trial. The trial owner can check `published_for`
 against the two digests and the original review after confirmed publication.
+Only a first attempt carrying the verified counted token matches a
+`None` review. A retry always needs its own original review.
 
 Publication saves a claim in
 `runtime/program-releases/claude/publication/<sha256>/` only after verification.
