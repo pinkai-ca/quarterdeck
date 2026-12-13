@@ -14,7 +14,6 @@ import hashlib
 import json
 import sqlite3
 import time
-from uuid import uuid4
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -42,10 +41,8 @@ UNREAD_NOTE = "unread-delivery.json"
 HEAD = "qd > "  # every message the service types begins with it: the standing-orders head and the message's own
 # The reading of a crew seat's screen whose box the door cannot read: it types into it all the same (law: one-door).
 # A box it can read keeps every rule it has: empty, and its activity known.
-REFUSABLE = "screen not read: a list of choices, refused with its safe no"
 UNREAD_REASONS = ("box not found on the screen",)
 SETTLE_SECONDS = 0.1
-ESCAPE_MARGIN = 0.3  # beyond tmux's escape-time, for a program's own escape timeout, before anything more is sent
 ANSWER_SECONDS = 5.0
 TRANSCRIPT_LINES = 2000  # scrollback read for an echo: a long message's echo climbs above the screen
 UNCAPTURED = object()
@@ -144,8 +141,6 @@ class Delivery:
 
 class Door:
     unread = False  # a delivery's own state, set at its start; the default holds for a door built without one
-    refused = False  # this delivery refused a list of choices: never twice, never typed unread after
-    refusal_failed: str | None = None
 
     def __init__(self, seat: Seat):
         self.seat = seat
@@ -161,9 +156,7 @@ class Door:
         self.captured_text: str | None = None
         self.capture_failed = False
         self._box_wait_timed_out = False
-        self.unread = False
-        self.refused = False  # this delivery has refused a list of choices: never twice, never typed unread after
-        self.refusal_failed = None  # this delivery was admitted on a screen the door cannot read (law: one-door)
+        self.unread = False  # this delivery was admitted on a screen the door cannot read (law: one-door)
         self.human_wake = False
         self.opening_owner = None
         self.observation_seconds: float | None = None
@@ -442,19 +435,17 @@ class Door:
         stay as they are. A person's own session is never admitted. A few kinds where typing could do real harm hold
         by plain signs (unread_screen); so does a program that refuses input while it works."""
         crew = getattr(getattr(self.seat, "session", None), "human", None) is False  # unknown: a person's, never admitted
-        if (base.open or not crew or self.human_wake or self.refused or screen is None
+        if (base.open or not crew or self.human_wake or screen is None
                 or isinstance(screen, ProviderWaitScreen) or screen.interruption is not None or screen.box is not None
                 or not (base.reason in UNREAD_REASONS or base.reason.startswith("unknown dialog: "))):
             return None
         pane = self.captured_pane
-        if pane is None or getattr(pane, "dead", None) is not False or getattr(pane, "in_mode", None) is not False:
-            return None  # in copy mode the capture is tmux's view, and a key goes to tmux, not the program
+        if pane is None or getattr(pane, "dead", None) is not False:
+            return None
         if self.pane_diagnostic(screen)[0] == "input box needs a taller pane" or self.pane_obstruction():
             return None  # a box the program measurably does not draw in this pane: known, and still held
         from . import unread_screen
         if kind := unread_screen.harm(self.harness.name, screen.text):
-            if kind == unread_screen.KINDS["choices"] and self.refusable(screen) is not None:
-                return Reading(False, REFUSABLE, "dismissable")
             return Reading(False, f"screen not read, and it may be {kind}; nothing typed", "needs a human",
                            named_hold=True)
         if screen.working is not False and not self.harness.queues_while_working(self.seat.spec):
@@ -833,8 +824,6 @@ class Door:
         self.submit_frame = None
         self.paste_started = False
         self.unread = False
-        self.refused = False
-        self.refusal_failed = None
         self.since = datetime.now(timezone.utc)
         from .turn_failure import obstruction
         if reason := self.turn_hold():
@@ -849,14 +838,7 @@ class Door:
             if reason := eligible(self.seat, proof=proof):
                 return Delivery('withheld', reason)
         screen = self.screen()
-        reading = self.initial_obstruction(screen)
-        if not self.human_wake and reading is not None and reading.reason == REFUSABLE and reading.clears == "dismissable":
-            # Only where the ordinary reading itself reached the refusal, past every hold before it (law: one-door).
-            screen = self.refuse_choices(screen)
-            if self.refusal_failed:
-                return Delivery("withheld", f"refused a list of choices; {self.refusal_failed}; nothing typed")
-            reading = self.initial_obstruction(screen)
-        if reading:
+        if reading := self.initial_obstruction(screen):
             return Delivery('withheld', str(reading))
         payload_hook = self.adapter_hook('input_obstruction')
         if payload_hook is not None and (reason := payload_hook(text, screen)):
@@ -1325,86 +1307,6 @@ class Door:
             return False, "launch changed before interrupt; no key sent"
         self.tmux.keys(pane.id, *key.split())  # a program that wants the key twice names the sequence
         return True, f"{self.seat.name} interrupted with {key} in {pane.id}"
-
-    def refusable(self, screen: Screen | None) -> str | None:
-        """The safe 'no' that would refuse this frame's list of choices (refuse_choices), or None where none may."""
-        from . import unread_screen
-        crew = getattr(getattr(self.seat, "session", None), "human", None) is False
-        if (not unread_screen.REFUSE_CHOICE_LISTS or not crew or self.human_wake or self.refused or screen is None
-                or screen.box is not None or screen.interruption is not None or screen.starting
-                or screen.working is True or isinstance(screen, ProviderWaitScreen)
-                or unread_screen.harm(self.harness.name, screen.text) != unread_screen.KINDS["choices"]):
-            return None
-        key, pane, launched = unread_screen.refusal_key(self.harness.name, screen.text), self.captured_pane, self.seat.launched()
-        if (key is None or pane is None or getattr(pane, "dead", None) is not False
-                or getattr(pane, "in_mode", None) is not False or launched is None):
-            return None
-        if not self.turn_closed():
-            # The same key would interrupt a running turn. A frame with no box never reads idle by itself (types.Screen),
-            # so its activity is the record's, read first: no turn open, and no working sign on the screen.
-            return None
-        return key
-
-    def turn_closed(self) -> bool:
-        """The seat's record shows no turn open; unreadable or open is not closed."""
-        try:
-            record = self.seat.record()
-            state = self.harness.state(record) if record is not None else None
-        except (OSError, ValueError):
-            state = None
-        return state is not None and state.turn_open is False
-
-    def refuse_choices(self, screen: Screen | None) -> Screen | None:
-        """A crew seat's unread screen that shows only a list of choices, and no sign of harm, is refused with the
-        program's own safe 'no' (capabilities.safe_no), once, recorded in the seat's acts before it is pressed and
-        shown on its watch; then the screen is read again and delivery goes on as usual (law: one-door). Never on a
-        known screen, a person's session or a starting frame, never while the record shows a turn open, and never
-        where the program has no safe key: the screen is returned as it was, and holds."""
-        from . import acts
-        key = self.refusable(screen)
-        if key is None:
-            return screen
-        self.refused = True  # never twice in one delivery
-        pane, launched = self.captured_pane, self.seat.launched()
-        act = dict(act=uuid4().hex[:12], verb="refuse-choices", at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                   caller="door", seat=self.seat.name, key=key, launch=dict(pane=launched.pane, pid=launched.pid,
-                                                                            at=launched.at), outcome="pressing")
-        if self.proof is not None and not self.proof.same_launch(self.seat):
-            self.refusal_failed = "the launch changed before the refusal"
-            return screen
-        try:
-            acts.write(self.seat, act)
-        except Exception:
-            self.refusal_failed = "the refusal could not be recorded"
-            return screen  # not recorded, so not pressed
-        if not self.turn_closed():  # read last, as near the key as it can be
-            with suppress(Exception):
-                acts.write(self.seat, dict(act=act["act"], verb=act["verb"], at=act["at"], outcome="not pressed"))
-            self.refusal_failed = "a turn opened before the refusal"
-            return screen
-        self.tmux.keys(pane.id, key)
-        with suppress(Exception):
-            acts.write(self.seat, dict(act=act["act"], verb=act["verb"], at=act["at"], outcome="pressed"))
-        # Past tmux's escape-time and the program's own escape timeout, so the next character is never read with it.
-        time.sleep(self.escape_wait())
-        again = self.screen()
-        current = self.captured_pane
-        if (current is None or (current.id, current.pid) != (pane.id, pane.pid)
-                or self.seat.launched() != launched):
-            self.refusal_failed = "the pane or its program changed after the refusal"
-        elif again is None or again.box != "" or (again.text == screen.text):
-            self.refusal_failed = "the screen is still not read after the refusal"
-        return again
-
-    def escape_wait(self) -> float:
-        """Seconds to wait after an Escape: tmux's own escape-time on the seat's server, and a fixed margin for the
-        program's escape timeout."""
-        try:
-            value = self.tmux.run("show-options", "-gv", "escape-time").strip()
-            milliseconds = int(value) if value.isdigit() else 500
-        except Exception:
-            milliseconds = 500
-        return min(milliseconds, 5000) / 1000 + ESCAPE_MARGIN
 
     def note_unread(self, proof) -> None:
         """A delivery made without reading the screen is noted on the seat's watch (law: one-door): its message, when,
