@@ -52,8 +52,7 @@ PUBLICATION_PROGRAMS = ('claude',)  # the programs whose reviewed results are pu
 
 
 def register_reviewed_publication(verb, publish, revert):
-    """Bind the program's reviewed publication and its revert to the common publication core; the commands
-    themselves (cli) know no program."""
+    """Register reviewed publication, its revert and the worker trial that can supply publication evidence."""
     def source():
         from . import claude_publication
         return claude_publication
@@ -69,6 +68,27 @@ def register_reviewed_publication(verb, publish, revert):
              "take back one reviewed Claude Code publication by its exact commit")
     p.add_argument('commit', help='the publication commit, all 40 hexadecimal characters')
     p.set_defaults(publication_source=source, publication_program=PUBLICATION_PROGRAMS[0])
+    register_compaction_trial(verb)
+
+
+def cmd_compaction_trial(args) -> list[str]:
+    """Select or return one worker for its next launch."""
+    from ..cli import load_ship
+    from .claude_worker_compaction_trial import declare_seat, return_trial
+
+    ship = load_ship(args)
+    if args.action == 'seat':
+        return declare_seat(ship, args.name)
+    return return_trial(ship)
+
+
+def register_compaction_trial(verb):
+    p = verb('claude-compaction-trial', cmd_compaction_trial,
+             "name one worker's trial of the staged Claude artifact, or return that seat to the declared pin")
+    actions = p.add_subparsers(dest='action', required=True)
+    naming = actions.add_parser('seat')
+    naming.add_argument('name', help='the one declared worker')
+    actions.add_parser('return')
 
 
 def rehearsal(program):

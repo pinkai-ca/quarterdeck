@@ -47,7 +47,7 @@ def prepare(tmp_path, monkeypatch, attempt=2, *, restart=False, first_wave=False
     world.review = None
     if entry is not None:
         assert attempt == 1
-        result = counted_result(world, entry, receipts)
+        result = counted_result(world, entry, receipts, first_wave=first_wave)
     elif attempt == 1:
         result = run(world, prior=receipts)
     else:
@@ -334,7 +334,7 @@ def receipt_bytes(world, record, identity):
                                 digest=world.digest, admission=identity, hashes=hashes))
 
 
-def counted_result(world, entry, receipts):
+def counted_result(world, entry, receipts, *, first_wave=False):
     """Only the test callback supplies a passed outcome, after its own new first attempt."""
     ship = world.origin
     route = replace(daily.ROUTE, program='claude')
@@ -354,7 +354,8 @@ def counted_result(world, entry, receipts):
         results.append(result)
         assert result.state == forms.EVIDENCE_ONLY
         admission = forms.resolve(ship.runtime, world.digest, result.admission)
-        assert policy.decide(admission).eligible
+        decision = policy.decide(admission)
+        assert decision.first_wave is first_wave and decision.eligible is (not first_wave)
         world.receipt = world.folder / 'daily-receipt.json'
         if entry == 'daily':
             with world.receipt.open('xb') as stream:

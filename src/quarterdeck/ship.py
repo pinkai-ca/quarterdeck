@@ -58,6 +58,7 @@ class ProgramPin:
     sha256: str
     bundle: Path | None = None
     admission_sha256: str | None = None
+    trial: object | None = None  # captured with the effective pin, never inferred from a later selection
 
     @property
     def program_path(self) -> str:
@@ -380,6 +381,7 @@ class Ship:
     tended_by: str | None = None  # [ship], a canonical address in this project
     public_title_withheld_terms: tuple[str, ...] = ()
     program_candidates: dict[str, ProgramPin] = field(default_factory=dict)
+    compaction_trial: object | None = None
     release_qualification: object | None = None  # [release_qualification], opt-in disposable witness
     release_verifier: object | None = None  # [release_verifier], the pinned signature verifier and trust root
     local_engines: tuple[LocalEngine, ...] = ()  # [local_engines], opt-in; absent means the watch stays idle
@@ -673,6 +675,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         raise ShipError("ship.post_index must be true or false")
     pins, candidates = _programs(data.get('programs', {}), folder)
     from .harness.claude_qualification import declaration as qualification_declaration
+    from .harness.claude_worker_compaction_trial import declaration as trial_declaration
     from .harness.codex_signature import declaration as verifier_declaration
     return Ship(
         folder=folder,
@@ -697,6 +700,7 @@ def _from_table(data: dict, folder: Path, *, resolve_paths: bool = True) -> Ship
         program_pins=pins,
         program_candidates=candidates,
         release_sources=_release_sources(head.get("release_sources", [])),
+        compaction_trial=trial_declaration(data),
         release_qualification=qualification_declaration(data.get("release_qualification"), seats),
         release_verifier=verifier_declaration(data.get("release_verifier"), folder),
         local_engines=_local_engines(data.get("local_engines")),

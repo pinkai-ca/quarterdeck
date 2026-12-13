@@ -173,6 +173,7 @@ def worker():
 
     while (job := receive(sys.stdin.buffer)) is not None:
         book = None
+        token = admission_keys.proof_cache.set({})
         try:
             if job.get('reset'):
                 if job.get('scope') is None:
@@ -201,6 +202,7 @@ def worker():
                         service.account_errors.pop(Path(record), None)
                         attribution_errors.pop(record, None)
             selected, sources, live = [], {}, {}
+            trial_ship = admission_keys.job_ship(job)
             for item in job['seats']:
                 current = Path(item['record']) if item['record'] else None
                 pane = SimpleNamespace(**item['pane']) if item['pane'] else None
@@ -208,13 +210,13 @@ def worker():
                 # A record reads under the admitted release its journal proves (admission_keys), as in the
                 # service: the same pin reference, launch and journal, saved for this job.
                 bound = admission_keys.saved_binder(Path(job['runtime']), job.get('admission'), Path(item['trusted']),
-                                                    launch, current)
+                                                    launch, current, ship=trial_ship)
                 live[Path(item['trusted'])] = launch, current
 
                 def adapter(name, bound=bound):
                     return admission_keys.reading_adapter(name, get(name), bound)
                 seat = SimpleNamespace(name=item['name'], home=Path(item['home']), trusted=Path(item['trusted']),
-                                       harness=adapter(item['harness']),
+                                       harness=adapter(item['harness']), trial_ship=trial_ship,
                                        spec=SimpleNamespace(role=item.get('role')),
                                        session=SimpleNamespace(human=item['human'], name=item.get('session')),
                                        pane=lambda pane=pane: pane,
@@ -272,7 +274,7 @@ def worker():
                                                   reader_keys=admission_keys.attributions(admission)
                                                   if job['epoch'] is not None else None,
                                                   release=admission_keys.attribution_release(
-                                                      service.runtime, job.get('admission'), live))
+                                                      service.runtime, job.get('admission'), live, ship=trial_ship))
                 context(None, [])
                 if job.get('scope') is None:
                     staged.finish_catchup(job['epoch'])
@@ -287,6 +289,7 @@ def worker():
             send(('error', accounting_health.cause(error)))
             service.read_marks, service.account_errors, service.meters = {}, {}, {}
         finally:
+            admission_keys.proof_cache.reset(token)
             if book is not None:
                 book.close()
 
@@ -435,6 +438,7 @@ class Driver:
         names = sorted(self.gate.partitions.seats) if self.gate.partitions is not None else []
         self.scopes = None
         self.outgoing.extend(frame(dict(runtime=str(service.runtime), epoch=service.accounting_epoch,
+                                        trial=admission_keys.trial_job(getattr(service, 'ship', None)),
                                         admission=admission_keys.reference(getattr(service, 'ship', None)),
                                         seats=self.seats, reset=self.reset_child, names=names,
                                         scope=sorted(self.scope) if self.scope is not None else None)))

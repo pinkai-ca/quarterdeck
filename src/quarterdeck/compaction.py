@@ -391,6 +391,9 @@ def current(seat):
             raise ShipError('current owned record identity not proved')
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise ShipError('current launch/record identity unreadable') from error
+    from .harness.claude_trial_proof import visible_hold
+    if visible_hold(seat, launched):
+        raise ShipError('compaction count unknown: reactive-compact held')
     reading = seat.harness.compactions(joined.record)
     if reading.reason or reading.count is None or reading.state is None:
         raise ShipError(reading.reason or 'compaction count unknown')
@@ -1221,6 +1224,11 @@ def status(seat, *, alerts_only=False, summary=False):
     """Read the journal for detailed watch, summary status or actionable status-line entries."""
     threshold = seat.spec.fresh_after_compactions
     try:
+        from .harness import admission_keys
+        if admission_keys.trial_context(seat.ship):
+            from .harness.claude_trial_proof import visible_hold
+            if visible_hold(seat, seat.launched()):
+                return 'compaction count unknown: reactive-compact held'
         data = load(seat.ship.runtime, seat.name)
     except ShipError as error:
         return str(error)

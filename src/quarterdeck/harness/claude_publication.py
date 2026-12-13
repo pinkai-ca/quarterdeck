@@ -47,14 +47,18 @@ def _prior(ship, commit):
     return raw, ships._from_text(raw.decode(), ship.folder)
 
 
-def _readback(ship, expected):
+def _readback(ship, expected, *, allow_trial=True):
     current = ships.load(ship.folder)
     require(current.program_pins.get(PROGRAM) == expected and _clean(current),
             'the committed declaration did not reload')
     expected.verified()
     for name, spec in current.seats.items():
         if spec.harness == PROGRAM or any(spec.for_pool(pool).harness == PROGRAM for pool in spec.pools):
-            require(program_rollout.selected_pin(current, PROGRAM, name) == expected,
+            from .claude_worker_compaction_trial import pin_for_seat
+            trial_pin = pin_for_seat(current, PROGRAM, name) if allow_trial else None
+            if trial_pin is not None:
+                trial_pin.verified()
+            require(program_rollout.selected_pin(current, PROGRAM, name) == (trial_pin or expected),
                     'an effective launch pin differs from the declaration')
     if expected.admission_sha256 is not None:
         require(admission_keys.snapshot(current) == (expected.sha256, expected.admission_sha256),
@@ -191,11 +195,13 @@ def _prepare(ship, request):
     text, before, _, _ = ships._edited(current, edits)
     require(before.encode() == original and ships._from_text(text, current.folder).program_pins[PROGRAM] == pin,
             'the pin cannot be edited without another declaration change')
-    started, result, daily_claim = evidence.verify(current, request, candidate, pin)
+    started, result, daily_claim, proof = evidence.verify(current, request, candidate, pin)
     require(current.file.read_bytes() == original and _head(current) == parent and _clean(current)
             and releases.staged_candidate(current.runtime) == candidate, 'the release or declaration changed')
     claim = dict(request=asdict(request), parent=parent, after=sha256(text.encode()).hexdigest(),
                  started=started, result=result)
+    if proof is not None:
+        claim['compaction'] = proof
     if daily_claim is not None:
         claim['daily_claim'] = daily_claim
     return current, pin, edits, claim
@@ -217,6 +223,9 @@ def _apply(ship, folder, request):
             raise evidence.Refused('this executable was claimed with different evidence')
         completed = _saved(folder, 'published.json')
         if completed is not None:
+            if 'compaction' in claim or 'claim_sha256' in completed:
+                require(completed.pop('claim_sha256', None) == sha256(canonical(claim)).hexdigest(),
+                        'the compaction claim changed before notification')
             require(_head(ship) == completed['commit'] and _isolated(ship, claim['parent'], completed['commit'])
                     and sha256(ship.file.read_bytes()).hexdigest() == claim['after'], 'the publication changed')
             _readback(ship, ships.load(ship.folder).program_pins[PROGRAM])
@@ -224,6 +233,10 @@ def _apply(ship, folder, request):
         _interrupted(ship, folder, claim)
 
     current, pin, edits, claim = _prepare(ship, request)
+    if 'compaction' in claim:
+        from . import claude_trial_proof
+        require(claude_trial_proof.supplemental(current, request) == claim['compaction'],
+                'the measured compaction changed before publication')
     _save(folder, 'claim.json', claim)
     try:
         ships.set_values(current, edits)
@@ -231,10 +244,13 @@ def _apply(ship, folder, request):
         require(_isolated(current, claim['parent'], commit)
                 and sha256(current.file.read_bytes()).hexdigest() == claim['after'],
                 'the declaration commit is not the single requested change')
-        _readback(current, pin)
+        _readback(current, pin, allow_trial=False)
         version = releases._active_version(pin)
         outcome = Outcome('published', f'Claude {version} is the default for the next natural launch.', commit)
-        _save(folder, 'published.json', asdict(outcome))
+        completed = asdict(outcome)
+        if 'compaction' in claim:
+            completed['claim_sha256'] = sha256(canonical(claim)).hexdigest()
+        _save(folder, 'published.json', completed)
         return outcome
     except Exception as error:
         if _saved(folder, 'published.json') is not None:

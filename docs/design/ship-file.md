@@ -273,6 +273,26 @@ checks eligibility and the staged bytes, then places a verified copy at
 digest. An existing file must already match. A tended ship, a separate
 Claude candidate declaration or an uncommitted declaration holds the edit.
 
+When automatic compaction is the only remaining block, run
+`qd claude-compaction-trial seat NAME` to select one Claude crew worker.
+The command verifies and stages the flat pin and commits the worker name,
+executable and admission digests, attempt and a fresh generation in
+`[claude_worker_compaction_trial]`. Only that worker takes the candidate
+on its next launch. Selection expires when the default changes. A later
+staged release needs its own selection.
+
+The compaction count stays unknown until a measured automatic boundary
+appears in that launch's own record after any resume prefix. Status lists
+the remaining limitations. Publication checks the proof again under its
+locks and keeps the measured range in the claim. The original admission
+stays unchanged. A later launch must independently prove the published
+executable and its own record before the reader can use the extra gate.
+
+Use `qd claude-compaction-trial return` to restore the default for the
+worker's next launch. After publication the worker already uses the new
+default, so the command verifies that choice and leaves the publication
+commit available for rollback.
+
 Publication commits only `ship.toml`, setting `path`, `sha256` and
 `admission_sha256` together. It reloads the file, checks the executable,
 admission and effective pin on each Claude route, and tells the desk.

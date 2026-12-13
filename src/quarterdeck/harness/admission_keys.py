@@ -1,5 +1,7 @@
 """One immutable admission identity for the reader and attribution keys of a pass."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
@@ -57,15 +59,17 @@ def _record_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def launch_evidence(ship, program, argv, target):
+def launch_evidence(ship, program, argv, target, pin=None):
     """Capture what the seat actually launches and the old record before that process starts."""
     from ..ship import ProgramPinError
     from .record_file import read_bytes
 
-    selected = reference(ship)
-    if program != forms.PROGRAM or selected is None or forms.resolve(ship.runtime, *selected) is None:
+    if program != forms.PROGRAM:
         return None
-    pin = ship.program_pins[forms.PROGRAM]
+    if getattr(pin, 'trial', None) is None:
+        pin = getattr(ship, 'program_pins', {}).get(forms.PROGRAM)
+    if not getattr(pin, 'admission_sha256', None) or forms.resolve(ship.runtime, pin.sha256, pin.admission_sha256) is None:
+        return None
     try:
         if not argv or str(pin.verified()) != argv[0]:
             return None
@@ -163,7 +167,13 @@ def receipt_reader(seat, reader, record, *, same_launch=True):
     from ..ship import ShipError
 
     ship = getattr(seat, 'ship', None)
-    if getattr(reader, 'name', None) != forms.PROGRAM or (selected := reference(ship)) is None:
+    if getattr(reader, 'name', None) != forms.PROGRAM:
+        return reader
+    selected = reference(ship)
+    trial = getattr(ship, 'compaction_trial', None)
+    if trial and seat.name == trial.seat and (bound := bind(seat, record)).sha256 == trial.sha256:
+        selected = trial.pair
+    if selected is None:
         return reader
     rows, stamp = frozenset(), None
     try:
@@ -196,8 +206,17 @@ def unbound():
 
 
 def bind(seat, record):
-    from .claude_eligibility import bind as binding
-    return binding(seat, record)
+    from ..ship import ShipError
+    from . import claude_eligibility as eligibility
+
+    ship = getattr(seat, 'ship', None)
+    if not trial_context(ship):
+        return eligibility.bind(seat, record)
+    try:
+        live, target = seat.launched(), seat.lookup_record()
+    except (OSError, ValueError, AttributeError, ShipError):
+        return eligibility.UNBOUND
+    return saved_binder(ship.runtime, reference(ship), seat.trusted, live, target, ship=ship)(record)
 
 
 def reading_adapter(name, adapter, binder):
@@ -207,16 +226,103 @@ def reading_adapter(name, adapter, binder):
     return adapter.with_reading_binding(binder)
 
 
-def saved_binder(runtime, reference, trusted, live=None, target=None):
-    from .claude_eligibility import binder
-    return binder(runtime, reference, trusted, live, target)
+proof_cache = ContextVar('publication proof for this reading', default=None)
 
 
-def attribution_release(runtime, reference, live):
-    from .claude_eligibility import Attribution
-    return Attribution(runtime, reference, live) if reference else None
+@contextmanager
+def proof_pass():
+    if proof_cache.get() is not None:
+        yield
+        return
+    token = proof_cache.set({})
+    try:
+        yield
+    finally:
+        proof_cache.reset(token)
+
+
+def trial_context(ship):
+    """Only a selected trial or a publication claim can supplement an admission."""
+    if getattr(ship, 'compaction_trial', None):
+        return True
+    pair = reference(ship)
+    if not pair or not getattr(ship, 'runtime', None):
+        return False
+    from .claude_qualification import _saved_metadata
+    from .claude_release import Held
+    path = Path(ship.runtime) / 'program-releases' / forms.PROGRAM / 'publication' / pair[0] / 'claim.json'
+    try:
+        return 'compaction' in _saved_metadata(path)
+    except (Held, OSError, ValueError, TypeError, RecursionError):
+        return False
+
+
+def trial_job(ship):
+    if trial_context(ship):
+        from dataclasses import asdict
+        trial = getattr(ship, 'compaction_trial', None)
+        return asdict(trial) if trial else {}
+
+
+def job_ship(job):
+    """Do not substitute a later selection for the one on the saved accounting job."""
+    if job.get('trial') is not None:
+        from .. import ship as ships
+        current = ships.load(Path(job['runtime']).parent)
+        expected = job.get('admission')
+        if trial_job(current) == job['trial'] and reference(current) == (tuple(expected) if expected else None):
+            return current
+
+
+def saved_binder(runtime, reference, trusted, live=None, target=None, *, ship=None):
+    from .claude_eligibility import UNBOUND, binder
+    base = binder(runtime, reference, trusted, live, target)
+    if ship is None:
+        return base
+    from .claude_trial_proof import adjust
+
+    def bound(record):
+        return adjust(ship, trusted, record, live, target, base(record) if base else UNBOUND)
+
+    return bound
+
+
+def accounting_keys(seat, owned, keys, stamp):
+    """The trial and published proof can change without changing this record or the stable pin."""
+    key = keys.get(owned.name)
+    mark = record_mark(stamp, keys)
+    ship = getattr(seat, 'ship', None) or getattr(seat, 'trial_ship', None)
+    if (key is not None and owned.name == forms.PROGRAM and trial_context(ship) and hasattr(owned.reader, 'binding')
+            and (bound := owned.reader.binding(owned.path)).key):
+        return [key, bound.key], (*mark, bound.key)
+    return key, mark
+
+
+def attribution_release(runtime, reference, live, *, ship=None):
+    from .claude_eligibility import Attribution, UNBOUND
+    if ship is None:
+        return Attribution(runtime, reference, live) if reference else None
+
+    class TrialAttribution(Attribution):
+        def binding(self, reader, record, folders):
+            if reader != forms.PROGRAM or len(folders) != 1:
+                return UNBOUND
+            folder = Path(next(iter(folders)))
+            launch, target = self.live.get(folder, (None, None))
+            return saved_binder(runtime, reference, folder, launch, target, ship=ship)(record)
+
+    return TrialAttribution(runtime, reference, live)
 
 
 def service_attribution_release(ship, seats):
-    from .claude_eligibility import attribution_for
-    return attribution_for(ship, seats)
+    from .claude_eligibility import attribution_for, _UNREAD_LAUNCH
+    if not trial_context(ship):
+        return attribution_for(ship, seats)
+    from ..ship import ShipError
+    live = {}
+    for seat in seats:
+        try:
+            live[Path(seat.trusted)] = seat.launched(), seat.lookup_record()
+        except (OSError, ValueError, AttributeError, ShipError):
+            live[Path(seat.trusted)] = _UNREAD_LAUNCH, None
+    return attribution_release(ship.runtime, reference(ship), live, ship=ship)

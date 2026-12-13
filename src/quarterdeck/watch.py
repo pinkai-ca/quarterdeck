@@ -22,7 +22,7 @@ from . import delivery_hold, handoff_refresh, keyfile, trusted_files
 from . import post_retirement, accounting_health, acts, check_outcome, credential, idle, ledger, move_hold, server_recovery, pending as pending_delivery, post, post_dir, program_use, providers, quota, record_owner, recovery, request_queue, servicectl as service
 from .door import PROVIDER_WAIT_ALARM, Door, Reading
 from .harness.capabilities import provider_wait_reader, selection_label
-from .harness import operational_models, reading_scope, scratch as scratchmod
+from .harness import admission_keys, operational_models, reading_scope, scratch as scratchmod
 from .harness.base import record_fingerprint
 from . import pool_plan, resting_failover
 from .provenance import owning_launch_evidence
@@ -357,7 +357,6 @@ def unaccounted_records(book, seat):
     passing one, one whose reader has no key, or one whose accounting certificate does not match. None when that
     cannot be told (no accounting at all, or evidence that would not read): the caller then reads every record.
     A zero is measured too, but only matching successful certificates prove it."""
-    from .harness import admission_keys
     try:
         if not book.db.execute('SELECT 1 FROM record_accounting LIMIT 1').fetchone():
             return None
@@ -378,7 +377,7 @@ def unaccounted_records(book, seat):
                 missing.append(item)
                 continue
             stamp = ledger.record_stamp(item)
-            key = reader_keys.get(item.name)
+            key, _ = admission_keys.accounting_keys(seat, item, reader_keys, stamp)
             if key is None:
                 missing.append(item)
                 continue
@@ -451,6 +450,7 @@ def service_state(runtime: Path, *, now=None) -> str:
 
 @post.reading_pass()
 @reading_scope.reading_pass()
+@admission_keys.proof_pass()
 @record_owner.reader_pass()
 @resting_failover.reading_pass()
 def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dict:
@@ -1182,6 +1182,7 @@ def _post_listing(ship, store):
 
 @post.reading_pass()
 @reading_scope.reading_pass()
+@admission_keys.proof_pass()
 def facts(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[tuple[str, str]] | None = None,
           *, store=None, attempts=None, request_rows: list[dict] | None = None, check_reading=None,
           post_held=None, keep: list | None = None, alerts_only=False) -> Facts:
@@ -1293,10 +1294,13 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
             # and not a person needed. A version match alone names nothing. One collection reads the admission once.
             from .harness.claude_default_eligibility import decision_for_launch, named_holds
             decision = decision_for_launch(getattr(seat, 'ship', None), ctx.get('launched'),
-                                           resolved=admission_resolved)
+                                           resolved=admission_resolved, seat_name=name)
             if decision is not None:
                 for hold in named_holds(decision):
                     ops.append(('release_limitations', f'{name}: {hold}', 'append'))
+            from .harness.claude_trial_proof import visible_hold
+            if line := visible_hold(seat, ctx.get('launched'), decision):
+                ops.append(('release_limitations', f'{name}: {line}', 'append'))
         elif step == 'auth':
             from .auth_failure import status as authentication_status, waiting as authentication_waiting
             from .turn_failure import error_hold
@@ -1559,6 +1563,7 @@ def _pane_exits(reading: Collection, panes: dict[str, Pane | None]) -> dict[str,
 
 @post.reading_pass()
 @reading_scope.reading_pass()
+@admission_keys.proof_pass()
 def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[tuple[str, str]] | None = None,
             *, store=None, attempts=None, request_rows: list[dict] | None = None, check_reading=None,
             post_held=None, alerts_only=False) -> tuple[Facts, Collection]:
@@ -1667,6 +1672,7 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
 
 @post.reading_pass()
 @reading_scope.reading_pass()
+@admission_keys.proof_pass()
 def refresh_post(reading: Collection, *, store=None, attempts=None, door_seats=frozenset()) -> Facts | None:
     """The facts after post traffic alone: the post steps and fields read again, the rest as last collected.
 

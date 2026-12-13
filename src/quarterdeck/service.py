@@ -525,6 +525,7 @@ class Service:
         self.timings().cache_reading(records, held)
 
     @resting_failover.reading_pass()
+    @admission_keys.proof_pass()
     def _tick_steps(self):
         # Operational duties keep their order and never wait behind the slice. Every stretch of the loop is stamped
         # under its own name: the drain and the status work between duties too, so neither reads as the duty before.
@@ -3540,6 +3541,7 @@ class Service:
             except ledger.UsageCommitRolledBack:
                 pass  # the ledger reported the rollback to this pass
 
+    @admission_keys.proof_pass()
     def account_records(self, *, source_records=None, source_screens=None, source_walls=None,
                         replay=True, process_table=None, source_reader_keys=None, program_reader=None):
         """Prepare and commit the pass; callers handle only its accounting outcome."""
@@ -3554,7 +3556,7 @@ class Service:
         spans = {}  # record -> (raw size, limit, resource, unit): read stopped at a bound
         projections = {}  # scalar budget evidence from guarded native streams
         meters = deepcopy(self.meters)
-        checkpoints = {}
+        checkpoints, record_marks = {}, {}
         admission = admission_keys.snapshot(getattr(self, 'ship', None)) if replay or source_reader_keys is None else None
         reader_keys = admission_keys.readers(admission) if source_reader_keys is None else source_reader_keys
         for seat in self.resolved_seats():
@@ -3606,7 +3608,8 @@ class Service:
                     stamp = ledger.record_stamp(owned)
                     # The launches joined to this record. A down seat or a newer launch of another record does not move it.
                     launch = self.ledger.provenance.owning_launch(prepared[0], record)
-                    mark = admission_keys.record_mark(stamp, reader_keys)
+                    framework, mark = admission_keys.accounting_keys(seat, owned, reader_keys, stamp)
+                    record_marks[record] = mark
                     evidence = (mark, owned.reason, record_fingerprint(record_owner.registry(seat.trusted)), launch)
                     # New launch/price evidence for this record must be reconciled even if its bytes stand still.
                     # A mark made inside a time-bound unknown is read again once that unknown has passed: once, since
@@ -3616,7 +3619,7 @@ class Service:
                             continue
                         holds.pop(record)
                     checkpoint = self.ledger.accounting_evidence(
-                        seat.name, stamp, owned.reason, launch, reader_keys.get(owned.name))
+                        seat.name, stamp, owned.reason, launch, framework)
                     if checkpoint is not None and self.ledger.accounted(record, checkpoint):
                         marks[record] = mark
                         continue
@@ -3714,7 +3717,7 @@ class Service:
                     if complete:
                         book.clear_unread_span(record, commit=False)
                     if not span_remains or record in held:
-                        marks[record] = admission_keys.record_mark(stamp, reader_keys)
+                        marks[record] = record_marks[record]
                     else:
                         marks.pop(record, None)
                     if record in held:

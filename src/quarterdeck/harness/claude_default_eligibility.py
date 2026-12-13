@@ -82,7 +82,7 @@ def named_holds(decision: Decision) -> tuple[str, ...]:
                  if gate.state != BOUND and gate.name not in blocked and gate.hold)
 
 
-def decision_for_launch(ship, launched, resolved=None) -> Decision | None:
+def decision_for_launch(ship, launched, resolved=None, *, seat_name=None) -> Decision | None:
     """The decision for the admission this launch proved, or none.
 
     One lookup of the pin's reference, the same call ``bind_record`` makes. That lookup is
@@ -94,6 +94,11 @@ def decision_for_launch(ship, launched, resolved=None) -> Decision | None:
     """
     try:
         reference = admission_keys.reference(ship) if ship is not None else None
+        trial = getattr(ship, 'compaction_trial', None)
+        if trial and seat_name == trial.seat and launched is not None:
+            evidence = eligibility.journal_evidence(launched)
+            if evidence and evidence['sha256'] == trial.sha256:
+                reference = trial.pair
         if reference is None or launched is None:
             return None
         evidence = eligibility.journal_evidence(launched)

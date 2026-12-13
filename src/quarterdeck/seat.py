@@ -1988,7 +1988,8 @@ class Seat:
             scratch.prepare(self.name)
             scratch_retention.prepared(self, scratch)
         from .harness import admission_keys
-        program_evidence = admission_keys.launch_evidence(self.ship, self.harness.name, argv, target)
+        program_evidence = admission_keys.launch_evidence(
+            self.ship, self.harness.name, argv, target, pin)
         at = datetime.now(timezone.utc).isoformat()  # before the program can write a record (law: one-record)
         route = provenance.provider_route(pool)
         # One certain start (start_attempt, start_gate): the window runs only the gate, which waits; the launch record
@@ -2004,7 +2005,7 @@ class Seat:
                 self._launch_executable = None
             attempt.mark_opened(pane.id, pane.pid, process_start(pane.pid))
             launched = self._gated_launch(pane, at, pool, resume_id, argv, version, prior, launch, route,
-                                          records_prefix, carried, program_evidence=program_evidence)
+                                          records_prefix, carried, program_evidence=program_evidence, pin=pin)
             pool_plan.stage(self, launched, prior_plan, next_plan)
             self._go(attempt, pane, launched)
         except BaseException:
@@ -2490,7 +2491,7 @@ class Seat:
                 pass  # a pane that is not that gate's any more is left as it is
 
     def _gated_launch(self, pane, at, pool, resume_id, argv, version, prior, launch, route, records_prefix,
-                      carried, *, program_evidence=None) -> Launched:
+                      carried, *, program_evidence=None, pin=None) -> Launched:
         """The launch record of the gate's pane, written whole before its decision."""
         from . import program_rollout, relaunch_intent
         selected = relaunch_intent.explicit_pool(self, pool.name) if pool.paid_by_key else None
@@ -2509,6 +2510,9 @@ class Seat:
                 launched.write(self.trusted / trusted_files.LAUNCH)
         else:
             launched.write(self.trusted / trusted_files.LAUNCH)
+        if getattr(pin, 'trial', None) is not None:
+            from .harness.claude_trial_proof import note_launch
+            note_launch(self, launched, pin)
         return launched
 
     def _go(self, attempt, pane, launched: Launched) -> None:

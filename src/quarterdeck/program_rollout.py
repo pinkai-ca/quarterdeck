@@ -192,6 +192,10 @@ def selected_pin(ship, program, seat, *, fresh_route=None):
     active = _DESTINATION.get()
     if active is not None and active[:3] == (ship.folder, program, seat):
         return _declared(ship, program, active[3])
+    if getattr(ship, 'compaction_trial', None) is not None:
+        from .harness.claude_worker_compaction_trial import pin_for_seat
+        if (trial_pin := pin_for_seat(ship, program, seat)) is not None:
+            return trial_pin
     if program not in _programs(ship, (program,)):
         return ship.program_pins.get(program)
     state = _state(ship, program)

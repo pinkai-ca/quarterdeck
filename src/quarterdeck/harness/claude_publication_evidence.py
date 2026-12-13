@@ -89,10 +89,16 @@ def _claims(ship, request, candidate, baseline):
             return tuple(sha256(forms.canonical(item)).hexdigest() for item in (claim, result))
 
 
-def _eligible(admission):
-    # This is the only policy seam. Any future supplemental proof must first be verified by the policy owner.
-    from . import claude_default_eligibility
-    return claude_default_eligibility.decide(admission).eligible is True
+def _eligible(ship, request, admission):
+    """Return any proof the claim must preserve, without consuming the attempt."""
+    from . import claude_default_eligibility, claude_trial_proof
+
+    decision = claude_default_eligibility.decide(admission)
+    if decision.eligible is True:
+        return None
+    proof = claude_trial_proof.supplemental(ship, request) if decision.first_wave else None
+    require(proof is not None, 'default eligibility is pending')
+    return proof
 
 
 def _reviewed(ship, request):
@@ -105,7 +111,7 @@ def _reviewed(ship, request):
 
 
 def verify(ship, request, candidate, pin):
-    """Return the two verified hashes and any daily claim token. Both entries decide eligibility here."""
+    """Return the two verified hashes and any daily token and trial proof. Both entries decide eligibility here."""
     previous = ship.program_pins[forms.PROGRAM]
     baseline = forms.Artifact(releases._active_version(previous), previous.sha256)
     require(releases._version_parts(candidate.version) > releases._version_parts(baseline.version),
@@ -133,7 +139,7 @@ def verify(ship, request, candidate, pin):
             require(qualification.read_witness(ship.runtime, case, artifact, trusted) == item,
                     'a declared witness is missing or differs')
     hashes = _claims(ship, request, candidate, baseline)
-    require(_eligible(admission), 'default eligibility is pending')
+    proof = _eligible(ship, request, admission)
     daily_claim = _daily(ship, request, candidate, baseline, hashes) if request.attempt == 1 else None
     _stage(ship, candidate, pin)
     if request.attempt != 1:
@@ -149,7 +155,7 @@ def verify(ship, request, candidate, pin):
             'the qualification changed before publication')
     with releases.verified_executable(ship.runtime, candidate):
         pin.verified()
-    return (*hashes, daily_claim)
+    return (*hashes, daily_claim, proof)
 
 
 def pin_for(ship, candidate, identity):
