@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import acts, alarms, headlines, post, service, ship as shipmod, stalled_turn, watch
+from quarterdeck import acts, alarms, headlines, post, service, ship as shipmod, stalled_turn, watch, unread_screen
 from quarterdeck.door import Door
 from quarterdeck.seat import Launched, Seat
 from quarterdeck.tmux import Pane
@@ -99,7 +99,10 @@ def test_menu_near_forms_keep_the_ordinary_unknown_reading(observed, change):
     screen = Door(w.seat).screen()
     assert screen.working is None and screen.box is None and screen.interruption is None
     reading, alarm = Door(w.seat).human_obstruction()
-    assert not reading.open and alarm == reading.reason == 'box not found on the screen'
+    # Not the measured menu, so not a provider wait: a list of choices with no box that the door may not refuse here
+    # (no turn proved closed), held for Systems and never typed into (law: one-door); the alarm says so. Its words are
+    # the replacement design's fixed hold.
+    assert not reading.open and alarm == reading.reason == unread_screen.held('choices')
 
 
 @pytest.mark.parametrize('changes', [

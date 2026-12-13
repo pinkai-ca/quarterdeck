@@ -1634,6 +1634,19 @@ class Service:
             alarms.notify(self, seat.name, seat.session.human, key, f'{seat.name}: {PROVIDER_WAIT_ALARM}',
                           channel='provider-wait', ship=seat.ship, delay=STALL_SECONDS)
 
+    def screen_acted(self, seat, act) -> None:
+        """A systems seat's act on a crew seat's screen (acts) has ended pressed or typed: that seat's held delivery is
+        tried again at once, through the ordinary door, which reads the screen again (law: one-door). A screen that
+        still shows a sign holds again, and its unchanged alarm is not raised twice. Any other outcome, or a seat
+        this ship does not name, changes nothing: the held delivery's own retry decides."""
+        name = getattr(seat, 'name', seat)
+        if (not isinstance(act, dict) or act.get('outcome') not in ('pressed', 'typed') or not isinstance(name, str)
+                or name not in self.ship.seats or name in getattr(self.ship, 'forward', {})):
+            return
+        queue = self.__dict__.setdefault('filed_recipients', {})
+        queue.pop(name, None)
+        queue[name] = None  # the event queue the service drains next, before any tick (drain_deliveries)
+
     def alarm_recipients(self, seat: Seat, reason: str) -> list[str]:
         """Immediate recipients for a door or detached delivery alarm."""
         from . import alarms, unconfirmed_alert

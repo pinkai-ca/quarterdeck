@@ -1,14 +1,24 @@
 """The Door: the one path anything is typed through (law: one-door).
 
-It clears what it knows how to clear, refuses what it does not, types once into an empty
-box, checks the box as the program shows it, submits, and confirms by the record. For a
-setting the program can change while it runs, this same path may instead type the program's
-own measured command once into a seat no human owns, only when the seat is idle and its box
-reads empty. It records the act before it types, checks the box, and records the outcome
-once it has found the requested setting in the record or on the screen. If it cannot confirm
-the change, it holds and does not type again. Into a session the human owns it types only
-when a message waits there, no watch is armed and the box is empty. Only the service calls
-``deliver``.
+Everything typed into a seat goes through one path, in one process. It clears what it knows how to clear. Where it
+can read the input box, it types once into an empty box (the message, with at most the one head the service adds at
+delivery to tell the seat a change to its standing orders) and checks the box as the program shows it. It leaves
+alone a box holding text it did not type. Where it cannot read the screen, it does not stop: it types the message
+once, unless the screen shows a sign of a kind the ship names, which it does not type into: it holds that one
+delivery and wakes a systems seat at once. Where an unread screen shows a list of choices and no input box, it first
+refuses the choice with the program's own measured safe 'no', which grants and trusts nothing, and then delivers as
+usual. Either way it submits, and confirms by the record. A delivery made without reading the screen is noted on the
+seat's watch. For a setting the program can change while it runs, this same path may instead type the program's own
+measured command once into a seat no human owns, only when the seat is idle and its box reads empty. It records the
+act before it types, checks the box, and records the outcome once it has found the requested setting in the record
+or on the screen. If it cannot confirm the change, it holds and does not type again. Where it cannot confirm, it
+looks once more, record first: text still in the box it submits; a message the record shows it counts as delivered;
+and a message that neither shows it types once more into an idle seat. What it still cannot settle it holds, and
+never types again by itself. Any other choice on a screen it does not know is pressed through qd only by a systems
+seat, through this same path, in a seat no human owns, recorded before it is pressed; it never chooses what spends
+money, adds paid credit, moves a seat onto a key paid by use, shares the human's data or types a password. Into a
+session the human owns, it types only when a message waits there, no watch is armed and the box is empty. Only the
+service calls ``deliver``.
 """
 
 from __future__ import annotations
@@ -17,15 +27,17 @@ import hashlib
 import json
 import sqlite3
 import time
+from uuid import uuid4
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
+from . import durable, ledger as ledgermod, pending, input_receipt, quota, pane_obstruction, trusted_files
 from .harness.base import Harness, Screen, record_fingerprint
 from .harness.capabilities import (ProviderWaitScreen, complete_box_wrap_rule, complete_box_wrap_slack,
-                                   held_box_wrap_rule, persistent_screen_queue, provider_wait_reader, screen_forms)
+                                   held_box_wrap_rule, known_holds, persistent_screen_queue, provider_wait_reader,
+                                   screen_forms)
 from .harness.types import _cells, held_box_matches
 from .quota import reset_text, stamp
 from .seat import Seat
@@ -37,7 +49,17 @@ BOX_SECONDS = 2.0  # the short checks' bound; a paste's box wait past it is logg
 # The safety stop on a paste's box: the door waits for the box to show the message, its event, and stops here only
 # for a box that never does; below the service loop's 30 s busy line (one seat's wait holds the loop).
 PASTE_SHOWN_SECONDS = 20.0
+UNREAD = "screen not read; typed and confirmed by the record"  # law: one-door
+# In the seat's trusted folder: the latest delivery typed without reading the screen, shown by qd watch. Named here,
+# not in trusted_files, which every record reader's stamp hashes.
+UNREAD_NOTE = "unread-delivery.json"
+HEAD = "qd > "  # every message the service types begins with it: the standing-orders head and the message's own
+# The reading of a crew seat's screen whose box the door cannot read: it types into it all the same (law: one-door).
+# A box it can read keeps every rule it has: empty, and its activity known.
+REFUSABLE = "screen not read: a list of choices, refused with its safe no"
+UNREAD_REASONS = ("box not found on the screen",)
 SETTLE_SECONDS = 0.1
+ESCAPE_MARGIN = 0.3  # beyond tmux's escape-time, for a program's own escape timeout, before anything more is sent
 ANSWER_SECONDS = 5.0
 TRANSCRIPT_LINES = 2000  # scrollback read for an echo: a long message's echo climbs above the screen
 UNCAPTURED = object()
@@ -104,10 +126,12 @@ class Reading:
     display_reason: str = ""  # presentation only; admission and repeated-frame confirmation keep reason
     named_hold: bool = False  # retain the reason in the ship status line
     provider_wait: tuple[str, int, str, str] | None = None
+    unread: bool = False  # open on a crew seat's screen the door cannot read: typed, then confirmed by the record
 
     def __str__(self) -> str:
         if self.open:
-            text = "activity unknown" if self.working is None else ("open, queues" if self.working else "open")
+            text = (UNREAD if self.unread else "activity unknown" if self.working is None
+                    else ("open, queues" if self.working else "open"))
         elif self.waiting or self.reason == PROVIDER_WAIT or self.reason.startswith('held: '):
             text = self.reason
         else:
@@ -133,6 +157,10 @@ class Delivery:
 
 
 class Door:
+    unread = False  # a delivery's own state, set at its start; the default holds for a door built without one
+    refused = False  # this delivery refused a list of choices: never twice, never typed unread after
+    refusal_failed: str | None = None
+
     def __init__(self, seat: Seat):
         self.seat = seat
         self.harness = seat.harness
@@ -149,7 +177,11 @@ class Door:
         self.captured_pane = None
         self._comparison_pane = None
         self.captured_text: str | None = None
+        self.capture_failed = False
         self._box_wait_timed_out = False
+        self.unread = False
+        self.refused = False  # this delivery has refused a list of choices: never twice, never typed unread after
+        self.refusal_failed = None  # this delivery was admitted on a screen the door cannot read (law: one-door)
         self.human_wake = False
         self.opening_owner = None
         self.observation_seconds: float | None = None
@@ -158,6 +190,7 @@ class Door:
     def screen(self) -> Screen | None:
         self.captured_pane = None
         self.captured_text = None
+        self.capture_failed = False  # the pane is there but its frame could not be read: not an absent program
         try:
             if hasattr(self.seat, 'read_pane'):
                 found = self.seat.read_pane()
@@ -175,6 +208,7 @@ class Door:
             return screen
         except (OSError, TmuxError):
             self.captured_pane = None
+            self.capture_failed = True
             return None
 
     def read_frame(self, pane, text: str) -> Screen:
@@ -403,7 +437,10 @@ class Door:
     def _reading(self, screen: Screen | None) -> Reading:
         """Read this captured frame, including absence, without taking another capture."""
         wait = screen.launch_key if isinstance(screen, ProviderWaitScreen) else None
-        reading = replace(self._base_reading(screen), diagnostic=self.pane_obstruction() or "", provider_wait=wait)
+        base = self._base_reading(screen)
+        if (admitted := self.unread_admission(screen, base)) is not None:
+            return admitted
+        reading = replace(base, diagnostic=self.pane_obstruction() or "", provider_wait=wait)
         display, reason = self.pane_diagnostic(screen)
         if display or reason:
             diagnostic = '; '.join(item for item in (reading.diagnostic, reason) if item)
@@ -413,6 +450,43 @@ class Door:
                 display = 'input box needs a taller pane'
             reading = replace(reading, diagnostic=diagnostic, display_reason=display)
         return reading
+
+    def unread_admission(self, screen: Screen | None, base: Reading) -> Reading | None:
+        """A crew seat's screen the door cannot read does not stop it: it is typed into and confirmed by the record
+        (law: one-door). Only where the reading failed for want of a reading: a box not found, or an unknown dialog that
+        no known question names, on a captured frame of a live pane, past the program's start-up bound. A box it can
+        read keeps its rules: it must be empty, and its activity known.
+        Every known startup and question screen keeps its own reading first: the base reading's known questions and
+        their measured answers, a frame inside the start-up bound, and a screen its program's reader names as one it
+        holds on purpose (capabilities.known_holds). A failed capture, an absent program and every hold that is not
+        about reading the screen stay as they are. A person's own session is never admitted.
+        A screen showing a sign of a kind the ship names (unread_screen) is not typed into: that one delivery is held
+        and the door's alarm wakes a systems seat at once; a list of choices with no box is first refused with the
+        program's measured safe 'no' where one is measured, and otherwise held the same way. So is a program that
+        refuses input while it works, as before."""
+        crew = getattr(getattr(self.seat, "session", None), "human", None) is False  # unknown: a person's, never admitted
+        if (base.open or not crew or self.human_wake or self.refused or screen is None
+                or isinstance(screen, ProviderWaitScreen) or screen.interruption is not None or screen.box is not None
+                or not (base.reason in UNREAD_REASONS or base.reason.startswith("unknown dialog: "))):
+            return None
+        if screen.unknown is not None and screen.unknown in known_holds(self.harness.name):
+            return None  # a screen its program's reader knows and holds on purpose keeps that reading
+        if not self.past_start_bound():
+            return None  # inside the start-up bound, or unproved, a frame keeps its startup reading: those come first
+        pane = self.captured_pane
+        if pane is None or getattr(pane, "dead", None) is not False or getattr(pane, "in_mode", None) is not False:
+            return None  # in copy mode the capture is tmux's view, and a key goes to tmux, not the program
+        if self.pane_diagnostic(screen)[0] == "input box needs a taller pane" or self.pane_obstruction():
+            return None  # a box the program measurably does not draw in this pane: known, and still held
+        from . import unread_screen
+        if kind := unread_screen.sign(self.harness.name, screen.text):
+            if kind == "choices" and self.refusable(screen) is not None:
+                return Reading(False, REFUSABLE, "dismissable")
+            # Held for a systems seat, which the door's alarm wakes at once (Service.needs_human); nothing typed.
+            return Reading(False, unread_screen.held(kind), "needs a human", named_hold=True)
+        if screen.working is not False and not self.harness.queues_while_working(self.seat.spec):
+            return Reading(False, "screen not read, and the program takes no input while it works", "needs a human")
+        return Reading(True, UNREAD, working=screen.working, unread=True)
 
     def pane_diagnostic(self, screen: Screen | None) -> tuple[str, str]:
         """Measured empty-box geometry for this captured pane and its own launch, never admission."""
@@ -454,6 +528,8 @@ class Door:
         if hold := pending.held(self.seat, screen, self.proof, wall):
             return Reading(False, hold[0], hold[1], waiting=hold[2])
         if screen is None:
+            if self.capture_failed:
+                return Reading(False, "screen could not be captured", "needs a human")  # never typed into blind
             return Reading(False, "no program in the pane", "qd up")
         if wall:
             return Reading(False, wall, "quota reset or another pool")
@@ -484,6 +560,17 @@ class Door:
         if not self.harness.startup_ready(getattr(self.seat, 'home', None)):
             return Reading(False, "starting, waiting for the program's startup choice", "time")
         return Reading(True, working=screen.working)
+
+    def past_start_bound(self) -> bool:
+        """The launch is proved past its start-up bound; a launch that cannot be read is not."""
+        try:
+            launched = self.seat.launched()
+            at = datetime.fromisoformat(launched.at) if launched is not None else None
+        except (AttributeError, TypeError, ValueError, OSError):
+            return False
+        if at is None or at.tzinfo is None:
+            return False
+        return (datetime.now(timezone.utc) - at).total_seconds() >= self.harness.start_seconds
 
     def starting_up(self) -> bool:
         """Within the launch's start-up bound: a boxless frame then is the program drawing, not a fault."""
@@ -583,7 +670,8 @@ class Door:
             return Reading(False, reason, clears)
         if (screen is None or (screen.working is None and screen.interruption is None) or screen.unknown is not None
                 or (screen.box is None and screen.interruption is None)):
-            return self._reading(screen)
+            reading = self._reading(screen)
+            return None if reading.open else reading  # an unread crew screen is admitted (law: one-door)
         return None
 
     def answered_and_cleared(self, question: str) -> bool:
@@ -783,6 +871,9 @@ class Door:
         self.after_paste = None
         self.submit_frame = None
         self.paste_started = False
+        self.unread = False
+        self.refused = False
+        self.refusal_failed = None
         self.since = datetime.now(timezone.utc)
         from .turn_failure import obstruction
         if reason := self.turn_hold():
@@ -797,7 +888,14 @@ class Door:
             if reason := eligible(self.seat, proof=proof):
                 return Delivery('withheld', reason)
         screen = self.screen()
-        if reading := self.initial_obstruction(screen):
+        reading = self.initial_obstruction(screen)
+        if not self.human_wake and reading is not None and reading.reason == REFUSABLE and reading.clears == "dismissable":
+            # Only where the ordinary reading itself reached the refusal, past every hold before it (law: one-door).
+            screen = self.refuse_choices(screen)
+            if self.refusal_failed:
+                return Delivery("withheld", f"refused a list of choices; {self.refusal_failed}; nothing typed")
+            reading = self.initial_obstruction(screen)
+        if reading:
             return Delivery('withheld', str(reading))
         payload_hook = self.adapter_hook('input_obstruction')
         if payload_hook is not None and (reason := payload_hook(text, screen)):
@@ -849,6 +947,11 @@ class Door:
                 return Delivery("withheld", str(current))
             if proof and not proof.same_launch(self.seat):
                 return Delivery("blind", "launch changed at the final paste check; no keys sent")
+            self.unread = current.unread  # the last reading before the paste decides (law: one-door)
+            if self.unread and not text.startswith(HEAD):
+                # Typed into a screen it cannot read, a message's first characters may act as keys or commands ('/',
+                # '!'); every message the service types begins with its head, and nothing else goes to such a screen.
+                return Delivery("withheld", "screen not read, and the text does not begin with its head; nothing typed")
         if reason := self.adapter_obstruction(screen):
             return Delivery("withheld", reason)
         if payload_hook is not None and (reason := payload_hook(text, screen)):
@@ -876,7 +979,22 @@ class Door:
                 pass
         activity_unknown = shown is None or shown.working is None
         self._comparison_pane = None
-        if activity_unknown or not self.matches(box, shown):  # law: one-door
+        # An unread admission whose box still cannot be read is submitted once and confirmed by the record. A frame
+        # that cannot be captured, or a box that can be read and does not show the message, is held as before.
+        still_unread = (self.unread and shown is not None and shown.box is None and shown.interruption is None
+                        and not self.adapter_obstruction(shown))
+        if still_unread:
+            # Look again before the Enter: a paste can itself open a picker or a question. A sign of harm now, in the
+            # frame without the message's own rows, or a frame that cannot be captured, is never submitted.
+            from . import unread_screen
+            again = self.screen()
+            kind = (unread_screen.harm(self.harness.name, unread_screen.without(again.text, text))
+                    if again is not None else "a frame that could not be captured")
+            if kind is not None:
+                return Delivery("blind", unread_screen.HELD_AFTER_PASTE.format(kind=kind))
+            if proof:
+                proof.save(unread=True)
+        if not still_unread and (activity_unknown or not self.matches(box, shown)):  # law: one-door
             current = self.captured_pane
             diagnostic = self.short_pane_reason(text, current)
             if (diagnostic and proof and current and current.id == pane.id and current.pid == pane.pid
@@ -943,6 +1061,8 @@ class Door:
             return Delivery("blind", f"{reason}; draft not submitted or cleared; needs a human")
         if proof:
             proof.save(phase="submitted")
+        if self.unread:
+            self.note_unread(proof)
         if proof and shutdown.requested():
             return Delivery("pending", "submitted once before service stop; record confirmation remains pending")
         if speed == "now" and shown.working is True and self.harness.keys.send_now:
@@ -1144,6 +1264,10 @@ class Door:
             if screen is not None and self.matches(box, screen):
                 outcome = "shown"
                 break
+            if (self.unread and screen is not None and screen.box is None and screen.interruption is None
+                    and _clock() - began >= BOX_SECONDS):
+                outcome = "not read"  # an unread screen shows no box to wait for (law: one-door)
+                break
             drawn = screen.box if not exact and screen is not None and cannot_become(box, screen.box) else None
             if drawn is not None and drawn == foreign:
                 outcome = "cannot become the message"
@@ -1176,7 +1300,8 @@ class Door:
         self.submit_frame = current
         if reason := self.adapter_obstruction(current):
             return reason
-        if current is None or current.working is None:
+        unread = self.unread and current is not None and current.box is None and current.interruption is None
+        if current is None or (current.working is None and not unread):
             return "current activity unknown before submit; no key sent"
         if current.working is True and not self.harness.queues_while_working(self.seat.spec):
             return "working, program does not queue; no submit key sent"
@@ -1240,6 +1365,97 @@ class Door:
             return False, "launch changed before interrupt; no key sent"
         self.tmux.keys(pane.id, *key.split())  # a program that wants the key twice names the sequence
         return True, f"{self.seat.name} interrupted with {key} in {pane.id}"
+
+    def refusable(self, screen: Screen | None) -> str | None:
+        """The safe 'no' that would refuse this frame's list of choices (refuse_choices), or None where none may."""
+        from . import unread_screen
+        crew = getattr(getattr(self.seat, "session", None), "human", None) is False
+        if (not unread_screen.REFUSE_CHOICE_LISTS or not crew or self.human_wake or self.refused or screen is None
+                or screen.box is not None or screen.interruption is not None or screen.starting
+                or screen.working is True or isinstance(screen, ProviderWaitScreen)
+                or unread_screen.harm(self.harness.name, screen.text) != unread_screen.KINDS["choices"]):
+            return None
+        key, pane, launched = unread_screen.refusal_key(self.harness.name, screen.text), self.captured_pane, self.seat.launched()
+        if (key is None or pane is None or getattr(pane, "dead", None) is not False
+                or getattr(pane, "in_mode", None) is not False or launched is None):
+            return None
+        if not self.turn_closed():
+            # The same key would interrupt a running turn. A frame with no box never reads idle by itself (types.Screen),
+            # so its activity is the record's, read first: no turn open, and no working sign on the screen.
+            return None
+        return key
+
+    def turn_closed(self) -> bool:
+        """The seat's record shows no turn open; unreadable or open is not closed."""
+        try:
+            record = self.seat.record()
+            state = self.harness.state(record) if record is not None else None
+        except (OSError, ValueError):
+            state = None
+        return state is not None and state.turn_open is False
+
+    def refuse_choices(self, screen: Screen | None) -> Screen | None:
+        """A crew seat's unread screen that shows only a list of choices, and no sign of harm, is refused with the
+        program's own safe 'no' (capabilities.safe_no), once, recorded in the seat's acts before it is pressed and
+        shown on its watch; then the screen is read again and delivery goes on as usual (law: one-door). Never on a
+        known screen, a person's session or a starting frame, never while the record shows a turn open, and never
+        where the program has no safe key: the screen is returned as it was, and holds."""
+        from . import acts
+        key = self.refusable(screen)
+        if key is None:
+            return screen
+        self.refused = True  # never twice in one delivery
+        pane, launched = self.captured_pane, self.seat.launched()
+        act = dict(act=uuid4().hex[:12], verb="refuse-choices", at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                   caller="door", seat=self.seat.name, key=key, launch=dict(pane=launched.pane, pid=launched.pid,
+                                                                            at=launched.at), outcome="pressing")
+        if self.proof is not None and not self.proof.same_launch(self.seat):
+            self.refusal_failed = "the launch changed before the refusal"
+            return screen
+        try:
+            acts.write(self.seat, act)
+        except Exception:
+            self.refusal_failed = "the refusal could not be recorded"
+            return screen  # not recorded, so not pressed
+        if not self.turn_closed():  # read last, as near the key as it can be
+            with suppress(Exception):
+                acts.write(self.seat, dict(act=act["act"], verb=act["verb"], at=act["at"], outcome="not pressed"))
+            self.refusal_failed = "a turn opened before the refusal"
+            return screen
+        self.tmux.keys(pane.id, key)
+        with suppress(Exception):
+            acts.write(self.seat, dict(act=act["act"], verb=act["verb"], at=act["at"], outcome="pressed"))
+        # Past tmux's escape-time and the program's own escape timeout, so the next character is never read with it.
+        time.sleep(self.escape_wait())
+        again = self.screen()
+        current = self.captured_pane
+        if (current is None or (current.id, current.pid) != (pane.id, pane.pid)
+                or self.seat.launched() != launched):
+            self.refusal_failed = "the pane or its program changed after the refusal"
+        elif again is None or again.box != "" or (again.text == screen.text):
+            self.refusal_failed = "the screen is still not read after the refusal"
+        return again
+
+    def escape_wait(self) -> float:
+        """Seconds to wait after an Escape: tmux's own escape-time on the seat's server, and a fixed margin for the
+        program's escape timeout."""
+        try:
+            value = self.tmux.run("show-options", "-gv", "escape-time").strip()
+            milliseconds = int(value) if value.isdigit() else 500
+        except Exception:
+            milliseconds = 500
+        return min(milliseconds, 5000) / 1000 + ESCAPE_MARGIN
+
+    def note_unread(self, proof) -> None:
+        """A delivery made without reading the screen is noted on the seat's watch (law: one-door): its message, when,
+        and the launch it was typed into. A note that cannot be written never undoes the delivery."""
+        launched = self.seat.launched()
+        data = getattr(proof, 'data', None)
+        note = dict(at=datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                    message=data.get('message') if isinstance(data, dict) else None,
+                    launch=getattr(launched, 'at', None))
+        with suppress(OSError, ValueError, TypeError, AttributeError):
+            durable.replace_file(self.seat.trusted / UNREAD_NOTE, json.dumps(note, sort_keys=True))
 
     def confirm(self, text: str, seconds: float = CONFIRM_SECONDS) -> Delivery:
         """Only a fresh exact input in the owned record confirms acceptance."""

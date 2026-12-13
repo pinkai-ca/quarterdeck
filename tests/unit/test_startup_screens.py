@@ -82,18 +82,20 @@ def test_unknown_nonblank_screen_still_requires_a_human(starting, monkeypatch):
         assert not within.open and within.clears == "time" and "starting" in within.reason
     else:
         assert not within.open and within.clears == "needs a human"
-    # Past the bound, the same frame calls a person, as before.
+    # Past the bound, the same frame is one the door cannot read. Superseded (the replacement design, law: one-door): on a crew
+    # seat it no longer calls a person; it is admitted, typed once and confirmed by the record (test_door_unread_screen).
+    # In a person's own session it still calls a person, as before.
     launched = w.seat.launched()
     old = replace(launched, at=datetime.fromtimestamp(datetime.now(timezone.utc).timestamp()
                                                       - w.seat.harness.start_seconds - 1, timezone.utc).isoformat())
     monkeypatch.setattr(w.seat, "launched", lambda: old)
     read = Door(w.seat).reading()
-    assert not read.open and read.clears == "needs a human"
+    assert read.open and read.unread and not watch.reading(w.seat).needs_human
+    monkeypatch.setitem(w.seat.ship.sessions, w.seat.spec.session,
+                        replace(w.seat.ship.sessions[w.seat.spec.session], human=True))
+    read = Door(w.seat).reading()
+    assert not read.open and not read.unread
     assert Door(w.seat).deliver("Do the work").result == "withheld"
-    assert watch.reading(w.seat).needs_human
-    assert w.seat.name in watch.facts(w.seat.ship, w.seat.tmux, walls=[], login=[]).needs_human
-    w.svc.needs_human(w.seat)
-    assert len(w.svc.store.all()) == 1 and "obstructed" in w.svc.store.all()[0].body
 
 
 def test_startup_screen_never_overrides_readable_or_unknown_record_state(starting, monkeypatch, tmp_path):

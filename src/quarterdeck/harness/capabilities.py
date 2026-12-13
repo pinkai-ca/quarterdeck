@@ -100,6 +100,103 @@ def screen_forms(harness: str):
     return None
 
 
+def harm_signs(harness: str | None) -> tuple[tuple[str, str], ...]:
+    """A program's own signs of a screen the door holds even unread (unread_screen): (kind, pattern) pairs, each
+    from the program's own text, beside the signs shared by every program."""
+    if harness == "claude":
+        # Claude Code 2.1.331 (binary text): the rewind picker, whose Enter restores code or conversation, and the
+        # usage menus whose choices can spend or change the plan.
+        # Its consumer-terms dialog asks to use the account holder's chats for training: held, wherever it stands.
+        return (("data", r"Updates to Consumer Terms and Policies"),
+                ("data", r"\btrain and improve\b"),
+                ("data", r"\bHelp improve our AI models\b"),
+                ("undo", r"Restore the (?:code and/or )?conversation to the point before"),
+                ("undo", r"\bRestore (?:code and conversation|conversation|code)\b"),
+                ("undo", r"\bSummarize from here\b"),
+                ("plan", r"\bStop and wait for limit to reset\b"),
+                ("plan", r"\bUpgrade to Max\b"))
+    if harness == "codex":
+        # Codex 0.177.1 (tui source, footer.rs and app_backtrack.rs): the backtrack, whose Enter edits the thread
+        # from an earlier message.
+        return (("undo", r"\besc (?:again|esc) to edit previous message\b"),)
+    return ()
+
+
+def safe_no(harness: str | None) -> str | None:
+    """The one key that refuses an unknown list of choices on this program: it approves nothing, ends nothing and
+    throws nothing away, from that version's own source or measurement. None: the program keeps the hold. It is
+    pressed only where the screen reads not working and the record shows no turn open, since on both programs
+    named here the same key stops a running turn."""
+    # Codex 0.177.1 and 0.166.0 (tui/src/bottom_pane): with a view open, Escape goes to its on_ctrl_c, which cancels a
+    # list with no selection (list_selection_view.rs) and an approval with Cancel or Deny (approval_overlay.rs); the turn
+    # is interrupted only when no modal or popup is active (mod.rs).
+    # Claude Code 2.1.331 (its default key map): Select binds escape to select:cancel and Confirmation escape to
+    # confirm:no, never the accept or yes that Enter gives. Its folder-trust dialog is known, never refused.
+    return "Escape" if harness in ("codex", "claude") else None
+
+
+def safe_no_hint(harness: str | None) -> str | None:
+    """Where a program's safe 'no' holds only on a dialog that promises it: the hint, normalised, that its frame must
+    show on the bottom rows (unread_screen.refusal_key). None: no hint is asked."""
+    # Claude Code 2.1.331: not every dialog is shown to bind Escape to cancel; the one that says so does.
+    return r"\besc to (?:cancel|close)\b" if harness == "claude" else None
+
+
+def known_holds(harness: str | None) -> frozenset[str]:
+    """The names a program's reader gives a screen it knows and holds on purpose (Screen.unknown): the door keeps
+    their reading, and never types into them as a screen it cannot read (door.unread_admission). Each is a composer the
+    reader has found and whose state, its draft, its hint or its idleness, it holds until measured."""
+    if harness == "grok":
+        from . import grok_screen as g
+        return frozenset((g.FRESH, g.UNKNOWN_HINT, g.SIZED_WORKING, g.SCROLLED,
+                          "Grok composer boundary incomplete", "unmeasured Grok composer width",
+                          "Grok composer row incomplete or overlaid", "Grok composer row width is unmeasured",
+                          "unmeasured folded Grok API-key draft", "unmeasured Grok composer text styling",
+                          "unmeasured Grok API-key composer", "unmeasured Grok composer hint under the training question"))
+    if harness == "opencode":
+        return frozenset(("the compact layout: widen the pane",))  # its box is drawn only in a wider pane
+    if harness == "muse":
+        # Muse is used for checks alone, with contributor mode off: every screen its reader names is held as read.
+        return frozenset(("unmeasured Muse contributor disclosure", "Muse composer is not uniquely bound to its rule",
+                          "Muse 1.4.20 composer width not measured", "unmeasured Muse composer boundaries",
+                          "unmeasured Muse continuation row", "Muse composer prefix has an unmeasured background",
+                          "Muse composer has an unmeasured background", "unmeasured Muse footer",
+                          "unmeasured Muse composer text or contextual tip", "Muse turn transition still in progress",
+                          "unmeasured Muse header", "unmeasured Muse terminal style or control"))
+    return frozenset()
+
+
+def harm_rows(harness: str | None) -> int:
+    """How many bottom rows the shared signs of harm read (unread_screen): at least twelve; a program whose tallest
+    measured dialog is taller raises it. A program's own phrases (harm_signs) read the whole capture."""
+    return 12
+
+
+def own_rows(harness: str | None, lines: list[str]) -> set[int]:
+    """The rows a program draws as its own status and footer fields, which carry free text (a thread's title) and are
+    never read for a sign of harm."""
+    if harness != "codex":
+        return set()
+    import re
+    found = set()
+    status = re.compile(r"^  \S+ (?:low|medium|high|xhigh|max|ultra|default)\b[^·]{0,24} · ")
+    footers = ("  ← for agents · ? for shortcuts", "  ? for shortcuts")
+    for index, line in enumerate(lines):
+        if status.match(line):
+            found.add(index)
+            # The status line's own wrap, at most two more rows (0.177.1's footer cap), counted only where the footer
+            # closes the block: a row under the status that the footer does not follow is read like any other.
+            for rows in (1, 2):
+                after = index + rows + 1
+                if (after < len(lines) and lines[after].rstrip() in footers
+                        and all(lines[index + n].startswith("  ") for n in range(1, rows + 1))):
+                    found.update(range(index + 1, after))
+                    break
+        if line.rstrip() in footers:
+            found.add(index)
+    return found
+
+
 def follow_minimum_size(harness: str | None) -> tuple[int, int] | None:
     """Optional minimum native pane dimensions for follow's temporary resize."""
     if harness == "claude":
