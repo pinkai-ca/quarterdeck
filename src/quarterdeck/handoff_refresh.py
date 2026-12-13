@@ -501,22 +501,42 @@ def explicit_handoff(seat, store=None, *, expected=None, own=None):
     """Select from the live requests, then require this exact handoff's durable posting proof."""
     candidate, why = _explicit_handoff(seat, store, expected=expected, own=own)
     if candidate is None and expected is None and getattr(getattr(seat, 'spec', None), 'fresh_after_compactions', None):
-        require_unarmed(seat)  # the caller must not fall through to ordinary fresh
+        ordinary_fresh_notice(seat)  # refuse before choosing ordinary recovery; check again under admission
     return candidate, why
 
 
-def require_unarmed(seat):
-    """An ordinary fresh cannot disarm a pending automatic start in place of proving its handoff."""
+def ordinary_fresh_notice(seat) -> str | None:
+    """Hold a claim or an armed reply. Otherwise explain what ordinary recovery leaves behind."""
     from . import compaction, end_proof
-    data = compaction.load(seat.ship.runtime, seat.name)
+    try:
+        data = compaction.load(seat.ship.runtime, seat.name)
+    except ShipError:
+        # Carriage would refuse an open compaction reply or the ending launch's own hold. Find it while
+        # the old program is still running, with a new view of the post even inside a service reading.
+        with post.suspend_reading(), post.reading_pass():
+            store = post.Store(seat.ship.runtime)
+            try:
+                compaction.unreadable_journal_reply(seat, store, store.open_for(seat.name))
+            except ShipError as error:
+                raise end_proof.Held(f'{error}. Nothing was ended.') from None
+        return f'{seat.name}: its compaction journal cannot be read. Automatic fresh stays held.'
     if data is None:
-        return
+        return None
     if data['transition'] is not None:
         raise end_proof.Held('a compaction fresh start of it is claimed or unresolved')
-    if data['ready'] is not None or data['attestation'] is not None:
-        reply = post.short_of(data['reserved']) if '-' in (data['reserved'] or '') else 'unknown'
-        raise end_proof.Held(f'{seat.name}: its reply {reply} to its compaction request is not proved by its publication '
-                             'for this fresh start; nothing was ended')
+    if data['ready'] is None and data['attestation'] is None:
+        return None
+    request = compaction._request(seat.name, data)
+    if request is None:
+        return f'{seat.name}: no current compaction request could be identified. Readiness cleared.'
+    # Reservation precedes publication. Check the posts themselves, including a reply the reservation missed.
+    with post.suspend_reading():
+        replies = post.Store(seat.ship.runtime).replies(request)
+    for reply in reversed(replies):
+        if (reply.kind, reply.sender, reply.to) == ('order', seat.name, seat.name):
+            raise end_proof.Held(f'{seat.name}: its reply {reply.short} to its compaction request {request.short} '
+                                 'is not proved by its publication for this fresh start; nothing was ended')
+    return f'{seat.name}: no reply posted to its compaction request {request.short}. Readiness cleared.'
 
 
 def _explicit_handoff(seat, store, *, expected, own):

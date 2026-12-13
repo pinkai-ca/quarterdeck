@@ -2737,7 +2737,7 @@ class Seat:
             if proving.get('handoff') is None:
                 if proving['verb'] == 'fresh':
                     from . import handoff_refresh
-                    handoff_refresh.require_unarmed(self)
+                    proving['compaction_note'] = handoff_refresh.ordinary_fresh_notice(self)
                 proving['blind'] = end_proof.require(self, proving['verb']).blind
             else:
                 self._require_counted_handoff(proving)
@@ -3041,7 +3041,7 @@ class Seat:
             return proof
         from . import end_proof
         added = end_proof.note(self, verb, proving.get('blind'), proving.get('handoff'))
-        return proof + ("\n" + added if added else "")
+        return '\n'.join(line for line in (proof, added, proving.get('compaction_note')) if line)
 
     @resting_failover.reading_pass()
     def fresh(self, *, explicit: bool = False, recheck=None, counted=None, counted_record=None, counted_act=None) -> str:

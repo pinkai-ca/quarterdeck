@@ -897,6 +897,19 @@ def current_reply(seat, store, roots, refused):
     request is never the ordinary choice; where the journal cannot be read or the launch now ending cannot be
     identified, an open one holds the start, since whether it is current is unknown. With no request and no such
     evidence the ordinary choice stands."""
+    try:
+        data = load(seat.ship.runtime, seat.name)
+    except ShipError:
+        return unreadable_journal_reply(seat, store, roots)
+    return _choose_reply(seat, store, roots, refused, data, None)
+
+
+def unreadable_journal_reply(seat, store, roots):
+    """Apply the same unknown-journal hold before retirement and at carriage, even for a refused reply."""
+    return _choose_reply(seat, store, roots, (), None, 'its compaction journal cannot be read')
+
+
+def _choose_reply(seat, store, roots, refused, data, unknown):
     from datetime import datetime
     from . import delivery_hold
     runtime, name = seat.ship.runtime, seat.name
@@ -904,10 +917,6 @@ def current_reply(seat, store, roots, refused):
     def held(why):
         return ShipError(REPLY_HELD.format(name=name, why=why))
 
-    try:
-        data, unknown = load(runtime, name), None
-    except ShipError:
-        data, unknown = None, 'its compaction journal cannot be read'
     asked = _compaction_requests(store, name, data)
     replies = [m for m in store.all() if m.kind == 'order' and m.sender == name and m.to == name and m.re in asked]
     excluded = {m.id for m in replies}
