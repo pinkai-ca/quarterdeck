@@ -116,6 +116,7 @@ def release(data, reason):
         data['used'].append(data['reserved'])
     data.update(reserved=None, handoff_digest=None, ready=None, attestation=None, reason=reason)
     data.pop('witness', None)
+    data.pop('manual_revision', None)  # the notification itself can outlive the arm
 
 
 def disarm(seat, reason='ordinary lifecycle action; prepare a current handoff', *, adopt_successor=False):
@@ -662,9 +663,10 @@ def arm(seat, revision, report, binding):
             save(runtime, seat.name, data)
             raise ShipError('readiness cannot arm with queue/composer/recovery uncertainty')
         intent.pop('refused', None)
-        if data.get('ready') != bound:
+        if data.get('ready') != bound or data.get('manual_revision') != revision:
             # A standing alert survives handoff publication. Only this turn's gate can offer the new arm.
             data.pop('manual', None)
+            data.pop('manual_revision', None)
         data['ready'] = bound
         data['reason'] = 'manual-only readiness' if seat.session.human else 'ready; waiting for exact turn completion'
         save(runtime, seat.name, data)
@@ -763,11 +765,14 @@ def obstruction(seat, data, record, reading):
     if hold is not None:
         if hold.dimension == 'tools-unknown':
             data['manual'] = f'{GATE_UNKNOWN} ({hold.reason}); choose an idle break'
+            data['manual_revision'] = (data.get('attestation') or {}).get('revision')
             return data['manual']
         if hold.dimension == 'tools-pending':
             data['manual'] = None
+            data.pop('manual_revision', None)
         return f'{hold.reason}; automatic fresh held'
     data['manual'] = None
+    data.pop('manual_revision', None)
     data['witness'] = witness
     screen = Door(seat).screen()
     if (screen is None or screen.working is not False or screen.unknown or screen.interruption or screen.starting
@@ -790,6 +795,7 @@ def manual_ready(seat, data, store, selected, screen):
     if (seat.session.human or not seat.spec.up or screen.unknown or data.get('reading_unknown')
             or data['transition'] is not None
             or not ready or not intent or intent.get('refused') or not intent['revision'] or intent['binding'] != ready
+            or data.get('manual_revision') != intent['revision']
             or not isinstance(data.get('manual'), str) or not data['manual'].startswith(GATE_UNKNOWN)
             or not handoff_refresh.threshold_reserves(seat, order, handoff, data)):
         return False

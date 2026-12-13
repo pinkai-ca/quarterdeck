@@ -87,7 +87,7 @@ def test_manual_start_consumes_the_same_reservation_once(manual, monkeypatch, ro
     assert went_ahead(r.hand) in proof
     data = compaction.load(runtime, 'worker')
     assert data['ready'] is data['reserved'] is data['attestation'] is data['transition'] is None
-    assert data['used'] == [r.hand.id] and not data.get('manual')
+    assert data['used'] == [r.hand.id] and not data.get('manual') and not data.get('manual_revision')
     assert delivery_hold.load(runtime, 'worker')['state'] == 'done'
     [use] = handoff_refresh.records(runtime)
     assert (use['phase'], use['order'], use['handoff']) == ('done', r.hand.re, r.hand.id)
@@ -115,7 +115,8 @@ def test_takeover_needs_the_callers_authority(manual, monkeypatch, route, caller
 
 
 @pytest.mark.parametrize('case', ['claimed', 'unproved', 'missing turn', 'clearance', 'active', 'idle',
-                                  'stale binding', 'unarmed', 'unfinished', 'error'])
+                                  'stale binding', 'unarmed', 'unfinished', 'error', 'different revision',
+                                  'label only'])
 def test_manual_label_alone_never_starts_or_cancels(manual, case):
     r = manual
     runtime = r.ship.runtime
@@ -135,6 +136,10 @@ def test_manual_label_alone_never_starts_or_cancels(manual, case):
             binding['turn'] = 'earlier'
     elif case == 'unarmed':
         data['ready'] = None
+    elif case == 'different revision':
+        data['attestation']['revision'] = 'new'
+    elif case == 'label only':
+        del data['manual_revision']
     elif case == 'unfinished':
         data['intents'].append(data['attestation']['report'])
     else:
@@ -144,6 +149,11 @@ def test_manual_label_alone_never_starts_or_cancels(manual, case):
     with pytest.raises(end_proof.Held):
         direct_fresh(r)()
     assert saved_fresh_files(r) == before and not r.live['killed'] and not r.launches
+    if case == 'label only':
+        # A journal from before revision tracking needs only the next ordinary gate observation.
+        compaction.tick(r.seat)
+        assert went_ahead(r.hand) in direct_fresh(r)()
+        assert len(r.launches) == 1
 
 
 @pytest.mark.parametrize('change', ['claim', 'revision', 'active'])
