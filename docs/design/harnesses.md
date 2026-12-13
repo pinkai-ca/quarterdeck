@@ -1128,8 +1128,48 @@ with that prerequisite named. The report names a Claude Code version by its
 executable's SHA-256 and, where a receipt holds one, the signed release
 manifest's. Its `ran` line says the bound program only where every launched
 start was read to be it; otherwise it says how many were.
-The live part is not built: a live request holds before its one attempt is
-spent.
+The registered adapter still refuses live requests before consuming the attempt.
+
+#### Dormant Claude launch rehearsal
+
+`harness/claude_bounded_rehearsal.enter` is an internal entry with no schedule,
+command or registered caller. A future dispatcher must supply a verified
+candidate, the durable original look, the engineering seat and the discovery
+batch state. A carried receipt or a file timestamp cannot establish that look.
+The caller must run on the installed copy's main thread with an available
+deadline timer. The loaded instance, package proof, commit and that commit's
+tree must agree. A single dispatcher and the original look record remain
+prerequisites for activation.
+
+The `claude-daily` route binds `claude-ready-v1-q4` with two required cases,
+`fresh-pin` and `idle-composer`. It stops at `REHEARSED`. No reservation,
+observation or verdict here counts toward the separate qualification.
+Both versions must pass the full default offline grid at the narrowest and
+widest available widths and 80 columns, deduplicated, at most six starts.
+Other settings remain unknown. The candidate goes first in a fresh leased
+copy. Only a complete candidate with clean teardown permits the baseline
+in another copy. The same declared subscription must be available before
+launch, at each use and afterwards. The origin keeps its declaration.
+The disposable baseline retains its file or bundle form. The candidate is
+copied from the verified stream to a flat pin and verified again after reload.
+The copies omit inherited admission digests. A competing candidate holds.
+
+Each side gets one local 120 by 50 worker, no resume, remote control,
+opening, inbox work or typed input. Its server, process start, pane, launch
+arguments, version and verified executable must match. The captured composer
+must be empty and idle with the door open and no queue or question.
+A native root or child transcript, even partial, holds for review.
+An absent record leaves provider spend unmeasured. The input limit is zero.
+
+Work ends within ten minutes of the claim or thirty minutes of the original
+look, whichever comes first. The last minute is reserved for teardown and
+reporting. Readiness has at most sixty seconds per side. An overrun holds.
+The adapter checks the full case maps on both versions, the origin, the
+release pair and the absence of leftovers before saving. Engineering and
+the captain receive the report through saved intents. Settlement rechecks
+the exact stored result and report. On interruption the owned sweep retires
+only proved scratch and retains uncertainty. Recovery can finish a saved
+delivery or reconcile an exact completion. It never starts another program.
 
 ### Selections and explicit defaults
 

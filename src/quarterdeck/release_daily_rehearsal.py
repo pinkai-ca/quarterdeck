@@ -19,6 +19,7 @@ can be eligible; anything unread stays unread.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import fcntl
 import hashlib
 import json
@@ -261,12 +262,13 @@ def attempted(runtime: Path, program: str, digest: str) -> bool:
 def enter(runtime: Path, route: chain.Route, *, candidate: chain.Artifact, baseline: chain.Artifact, code: dict,
           look: chain.Look, run, contract, recipients, attempting: bool, pool: str | None = None,
           staged: chain.Staged | None = None, now=None, owner=None, starts=chain.process_start,
-          store=None) -> chain.Step:
+          store=None, settlement=None) -> chain.Step:
     """One daily entry for one candidate, no further than its rehearsal.
 
     ``run(candidate, baseline)`` runs the program's live rehearsal once, with no delivery of its own, and returns its
     own Result, whose saved files are then checked against it; ``contract()`` names the fixed case contract the rehearsal is judged under.
-    ``attempting``: the program's batch is still qualifying this day, and the entry starts nothing."""
+    ``attempting``: the program's batch is still qualifying this day, and the entry starts nothing.
+    An optional settlement context bounds delivery and rechecks a completed run before the chain accepts it."""
     pairs = recipients_of(recipients)
     if attempting:
         return chain.Step('deferred')
@@ -281,8 +283,11 @@ def enter(runtime: Path, route: chain.Route, *, candidate: chain.Artifact, basel
         saved = saved_run(result, program)
         delivered = None
         if saved is not None:
-            delivered = deliver(runtime, program, cand.digest, REPORT,
-                                report_body(program, cand, base, result.run, saved[1]), pairs, store=store)
+            with settlement(result) if settlement else nullcontext():
+                delivered = deliver(runtime, program, cand.digest, REPORT,
+                                    report_body(program, cand, base, result.run, saved[1]), pairs, store=store)
+                if settlement and delivered and saved_run(result, program) != saved:
+                    raise chain.Declined('the saved rehearsal changed during report delivery')
         return translate(route, saved[0] if saved else None, delivered, candidate=cand, baseline=base,
                          contract=before if before == after else None)
 

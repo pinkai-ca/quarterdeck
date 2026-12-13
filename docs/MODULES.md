@@ -323,7 +323,9 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `codex_admission.py` | disabled verification of separately claimed Codex qualification and ordinary check evidence |
 | `codex_collection.py` | disabled collection of ordered synthetic observations for one fresh Codex check |
 | `codex_proved.py` | disabled adapter connecting synthetic Codex observations and JSON verifiers to the release chain's counted and ordinary checks |
-| `claude_rehearsal.py` | the Claude Code adapter of the uncounted release rehearsal, offline only: the executable bound from the declared pin or the release look's whole receipt, the signed-out first screen under bwrap with a cleared environment and minimal binds, and its observations; the live part is not built and a live request holds before any spend |
+| `claude_rehearsal.py` | the registered offline Claude rehearsal adapter, verified release bindings, geometry, signed-out first screens and refusal of live requests |
+| `claude_bounded_rehearsal.py` | the dormant Claude rehearsal contract, claim and time limits, two-sided verdict, recovery and report delivery |
+| `claude_rehearsal_launch.py` | one fresh local launch inside a leased copy, verified private pin, empty composer, open door and bounded check for unexpected records |
 | `codex_rehearsal.py` | the Codex adapter of the uncounted release rehearsal: the fleet's geometry, the account-free start under the offline frame, the fixed tool turn (whose probe starts the seat once and passes the live gate before its paste) and one plain turn, every fixed case on its own, the record and screen read into structure, and the observations, unknown where their evidence is not whole on both versions |
 | `rehearsal_jail.py` | the offline frame every rehearsal adapter's account-free start runs in (bwrap: no network, its own process and session, read-only system and program, only its own place writable; a missing bwrap holds, never a fallback), and what such a start ran, by path, device and inode |
 | `codex_qualification_diagnostics.py` | bounded probe and screen observations from the first failing Codex qualification case |

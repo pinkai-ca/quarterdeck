@@ -21,7 +21,7 @@ and a difference fails the run. The report is written on every path, and posted 
 
 from __future__ import annotations
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 import fcntl
@@ -592,6 +592,7 @@ class Result:
     evidence: str | None = None
     delivered: bool | None = None  # the report reached its recipients: True, False, or None where none was named
     bound: str | None = None  # OVERSIZED where the whole result did not fit its evidence bound: a held record instead
+    input_limit: int | None = None  # an adapter may forbid even the first paid input
 
 
 def compare(observed: dict, names) -> dict:
@@ -612,7 +613,7 @@ def rehearse(origin, program: str, candidate: str, baseline: str, *, live: bool 
     retried by itself. Returns the result; the report is written and delivered on every path."""
     rehearsal = rehearsal or adapter(program)
     run = datetime.now(UTC).strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(2)
-    result = Result(run, program, live)
+    result = Result(run, program, live, input_limit=getattr(rehearsal, 'INPUT_LIMIT', None))
     evidence = Evidence(origin.runtime, program, run)
     result.evidence = str(evidence.folder)
     before = fence(origin)
@@ -622,8 +623,10 @@ def rehearse(origin, program: str, candidate: str, baseline: str, *, live: bool 
         with owned_root(root):  # refused: nothing of the root is swept, removed or read further
             try:
                 result.swept = sweep(root)
-                _run(origin, program, candidate, baseline, live, root, invoke, now, code, rehearsal, result,
-                     evidence, gates)
+                work = getattr(rehearsal, 'work', None)
+                with work(result) if work else nullcontext():
+                    _run(origin, program, candidate, baseline, live, root, invoke, now, code, rehearsal, result,
+                         evidence, gates)
             finally:  # still under the lock: the root is swept only by its owner
                 try:
                     result.cleanup['after'] = sweep(root)
@@ -646,6 +649,15 @@ def rehearse(origin, program: str, candidate: str, baseline: str, *, live: bool 
             result.pool['after'] = _pool_reading(origin, rehearsal)
             if result.pool['after'] not in ('valid', 'renewable'):
                 rehearsal.alarm_signed_out(origin, result.pool['after'])
+        # A stricter adapter may require both full verdicts, including the last side's completed teardown.
+        validate = getattr(rehearsal, 'validate', None)
+        if validate and result.held is None:
+            try:
+                validate(result)
+            except Refused as error:
+                result.held = str(error)
+            except Exception:
+                result.held = 'the final rehearsal evidence could not be verified'
         _report(evidence, result, deliver)
     return result
 
@@ -766,6 +778,8 @@ class LiveGate:
         self.admitted = True
 
     def take(self, kind: str) -> None:
+        if self.result.input_limit == 0:
+            raise Refused('this rehearsal permits no inputs')
         if kind not in TURN_KINDS:
             raise Refused(f'no paid turn of kind {kind!r}')
         if not (self.claimed and getattr(self, 'admitted', False)):
@@ -992,7 +1006,10 @@ def report_text(result: Result) -> str:
                         f" (not reached: {observation['prerequisite']})" if observation.get('prerequisite')
                         and observation['label'] == 'unknown' else
                         f" ({observation['prerequisite']})" if observation.get('prerequisite') else ''))
-    lines.append(f'Paid turns: {result.paid_turns} of at most {PAID_TURNS} (each reserved before its input; a failed one counts)')
+    if result.input_limit == 0:
+        lines.append(f'Input limit 0. Reserved turns {result.paid_turns}. Provider spend unmeasured.')
+    else:
+        lines.append(f'Paid turns: {result.paid_turns} of at most {PAID_TURNS} (each reserved before its input; a failed one counts)')
     left_total = result.cleanup.get('left') or {}
     lines.append('Left after cleanup: ' + (', '.join(f'{key} {value}' for key, value in left_total.items())
                                            if left_total else 'not kept'))
