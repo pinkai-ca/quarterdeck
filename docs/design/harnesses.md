@@ -755,6 +755,15 @@ target, late or stalled, and an unreadable journal as unreadable. The chain take
 its rehearsal, counted test and report as arguments: it has no schedule, wiring
 or publication of its own.
 
+On a route without an ordinary check, the caller must name `entry`
+(`daily` or `manual`) to claim the counted attempt. Under the journal lock,
+`spend.counted` records that entry and the owner's claim token alongside
+the time and look day before the counted callback runs. A caller that
+reconciles or repeats the attempt leaves its origin intact. Older records
+with only time and day remain readable with unknown origin. A daily
+publication also needs proof binding this claim to its exact result.
+The outcome word alone cannot establish that link.
+
 A route may also declare ordinary work (`Route(..., ordinary=True)`, counted
 routes only). Its candidate is then counted only when its counted test and an
 ordinary check both pass, each under a claim of its own:

@@ -64,10 +64,10 @@ class Calls:
 
 
 def step(runtime, calls, *, route=ROUTE, at=LOOK.at, look=LOOK, owner=ME, starts=None, baseline=BASELINE, code=CODE,
-         candidate=CANDIDATE):
+         candidate=CANDIDATE, entry='daily'):
     return chain.advance(runtime, route, candidate=candidate, baseline=baseline, code=code, look=look,
                          rehearse=calls.rehearse, qualify=calls.qualify, report=calls.report,
-                         now=lambda: at, owner=owner, starts=starts or alive(owner))
+                         entry=entry, now=lambda: at, owner=owner, starts=starts or alive(owner))
 
 
 def saved(runtime):
@@ -681,6 +681,7 @@ def test_an_outcome_recorded_as_its_owner_ends_is_applied_not_held(tmp_path):
     later = Calls()
     result = step(tmp_path, later, starts=starts)
     assert result.action == chain.COUNTED and result.record.outcome == 'passed'
+    assert result.record.spend == spend  # reconciling the old claim cannot assign it the later caller
     assert later.qualified == [] and later.reports == []
 
 
@@ -802,3 +803,130 @@ def test_an_outcome_that_fits_alone_but_not_merged_holds_small_and_reports(tmp_p
     monkeypatch.setattr(chain, '_durable', real)
     step(tmp_path, calls)
     assert len(calls.rehearsed) == 1 and calls.qualified == [] and len(calls.reports) == 1
+
+
+# A counted claim on a route without an ordinary phase belongs to the entry that actually claimed it.
+
+@pytest.mark.parametrize('first, later', [('manual', 'daily'), ('daily', 'manual')])
+@pytest.mark.parametrize('result, stage', [('passed', chain.COUNTED), ('evidence-only', chain.EVIDENCE_ONLY),
+                                           ('failed', chain.HELD)])
+def test_counted_origin_is_visible_before_the_callback_and_survives_reconciliation(
+        tmp_path, locked, monkeypatch, first, later, result, stage):
+    calls = Calls(outcome=result)
+    assert step(tmp_path, calls, entry=later).action == chain.REHEARSED
+    inside = []
+    real = calls.qualify
+
+    def count(candidate, day):
+        running = chain.read(tmp_path, 'codex', A)
+        inside.append((running, step(tmp_path, Calls(), entry=later).action))
+        locked.take()
+        return real(candidate, day)
+
+    monkeypatch.setattr(chain, 'FINISH_SECONDS', 0.05)
+    calls.qualify = count
+    assert step(tmp_path, calls, entry=first).action == 'pending'
+    locked.release()
+    [(running, overlap)] = inside
+    assert running.stage == chain.COUNTING and overlap == 'busy'
+    spent = dict(at=LOOK.at.isoformat(), day='2030-01-01', entry=first, claim=running.owner['token'])
+    assert running.spend['counted'] == saved(tmp_path)['spend']['counted'] == spent
+    assert calls.qualified == [(CANDIDATE, '2030-01-01')]
+    again = Calls()
+    for entry in (later, first, later):
+        settled = step(tmp_path, again, entry=entry).record
+        assert settled.stage == stage and settled.spend['counted'] == spent
+        assert chain.read(tmp_path, 'codex', A).spend['counted'] == spent
+    assert not again.rehearsed and not again.qualified
+
+
+@pytest.mark.parametrize('first, later', [('manual', 'daily'), ('daily', 'manual')])
+def test_counted_interruption_preserves_the_claimants_entry(tmp_path, monkeypatch, first, later):
+    calls = Calls()
+    step(tmp_path, calls, entry=later)
+    real = chain._durable
+
+    def interrupt(place, name, value, **options):
+        if name.endswith('.done.json'):
+            raise OSError('interrupted')
+        real(place, name, value, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(chain, '_durable', interrupt)
+        assert step(tmp_path, calls, entry=first).action == 'pending'
+    running = saved(tmp_path)
+    spent = running['spend']['counted']
+    assert spent['entry'] == first and spent['claim'] == running['owner']['token']
+    held = step(tmp_path, calls, entry=later).record
+    assert held.stage == chain.HELD and held.spend['counted'] == spent
+    assert len(calls.qualified) == 1
+
+
+def test_legacy_counted_origin_is_unknown_even_after_a_daily_call(tmp_path):
+    raw = _counted(tmp_path)
+    legacy = dict(at=LOOK.at.isoformat(), day='2030-01-01')
+    rewrite(tmp_path, spend=dict(raw['spend'], counted=legacy))
+    calls = Calls()
+    for entry in ('daily', 'manual'):
+        assert step(tmp_path, calls, entry=entry).record.spend['counted'] == legacy
+        assert chain.read(tmp_path, 'codex', A).spend['counted'] == legacy
+    assert not calls.qualified
+
+
+@pytest.mark.parametrize('change', [
+    lambda item: item.pop('entry'), lambda item: item.pop('claim'), lambda item: item.update(entry=None),
+    lambda item: item.update(entry='nightly'), lambda item: item.update(claim='bad'),
+    lambda item: item.update(extra=True),
+])
+def test_incomplete_or_malformed_counted_origin_is_unreadable(tmp_path, change):
+    raw = _counted(tmp_path)
+    change(raw['spend']['counted'])
+    rewrite(tmp_path, spend=raw['spend'])
+    calls = Calls()
+    assert step(tmp_path, calls).action == 'unreadable'
+    assert saved(tmp_path) == raw and not calls.qualified
+
+
+def test_a_running_counted_origin_must_name_its_own_token(tmp_path):
+    step(tmp_path, Calls())
+    spend = dict(saved(tmp_path)['spend'], counted=dict(at=LOOK.at.isoformat(), day='2030-01-01',
+                                                       entry='daily', claim='1' * 32))
+    rewrite(tmp_path, stage=chain.COUNTING, owner=dict(pid=7, start='gone', token='2' * 32), spend=spend)
+    assert step(tmp_path, Calls(), entry='manual').action == 'unreadable'
+
+
+def test_an_omitted_entry_cannot_claim_a_daily_count(tmp_path):
+    calls = Calls()
+    assert step(tmp_path, calls).action == chain.REHEARSED
+    with pytest.raises(chain.Refused, match='explicit'):
+        chain.advance(tmp_path, ROUTE, candidate=CANDIDATE, baseline=BASELINE, code=CODE, look=LOOK,
+                      rehearse=calls.rehearse, qualify=calls.qualify, report=calls.report,
+                      now=lambda: LOOK.at, owner=ME, starts=alive(ME))
+    assert not calls.qualified and 'counted' not in saved(tmp_path)['spend']
+    assert step(tmp_path, calls, entry='manual').record.spend['counted']['entry'] == 'manual'
+
+
+def test_rehearsal_ceiling_and_terminal_reads_leave_the_original_counted_claim_alone(tmp_path):
+    calls = Calls()
+    step(tmp_path, calls)
+    observed = []
+
+    def capped():
+        return chain.advance(tmp_path, ROUTE, candidate=CANDIDATE, baseline=BASELINE, code=CODE, look=LOOK,
+                             rehearse=calls.rehearse, report=calls.report, ceiling=chain.REHEARSED,
+                             now=lambda: LOOK.at, owner=ME, starts=alive(ME), entry='daily')
+
+    def qualify(candidate, day):
+        observed.append(capped().record)
+        return 'passed'
+
+    calls.qualify = qualify
+    result = step(tmp_path, calls, entry='manual')
+    assert result.action == chain.COUNTED and observed[0].stage == chain.COUNTING
+    assert result.record.spend['counted']['entry'] == 'manual'
+    assert observed[0].spend == result.record.spend == capped().record.spend
+    again = chain.advance(tmp_path, ROUTE, candidate=CANDIDATE, baseline=BASELINE, code=CODE, look=LOOK,
+                          rehearse=calls.rehearse, qualify=qualify, report=calls.report, now=lambda: LOOK.at,
+                          owner=ME, starts=alive(ME))
+    assert again.action == chain.COUNTED and again.record.spend == result.record.spend
+    assert len(observed) == 1

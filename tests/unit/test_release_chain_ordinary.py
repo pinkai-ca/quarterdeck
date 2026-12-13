@@ -349,14 +349,18 @@ def test_a_counted_record_answers_only_its_own_identity(tmp_path):
 
 # ---- the journal's own form ---------------------------------------------------------------------------------------
 
-def test_a_route_without_ordinary_work_writes_exactly_its_old_fields(tmp_path):
+def test_a_route_without_ordinary_work_keeps_its_fields_and_names_the_counted_claim(tmp_path):
     from .test_release_chain import step as old_step
     old_step(tmp_path, Calls())
     old_step(tmp_path, Calls(), at=LOOK.at + timedelta(minutes=20))
     raw = saved(tmp_path)
     assert set(raw) == {'program', 'version', 'digest', 'look_at', 'stage', 'owner', 'identity', 'rehearsal', 'spend',
                         'outcome', 'hold', 'report'}
-    assert set(raw['spend']['counted']) == {'at', 'day'} and 'ordinary' not in raw['identity']
+    assert 'ordinary' not in raw['identity'] and set(raw['spend']) == {'rehearsal', 'counted'}
+    counted = raw['spend']['counted']
+    assert set(counted) == {'at', 'day', 'entry', 'claim'}
+    assert counted['at'] == (LOOK.at + timedelta(minutes=20)).isoformat() and counted['day'] == '2030-01-01'
+    assert counted['entry'] == 'daily' and chain.TOKEN.fullmatch(counted['claim'])
 
 
 @pytest.mark.parametrize('tamper', [

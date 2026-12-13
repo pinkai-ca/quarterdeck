@@ -70,6 +70,7 @@ TARGET = re.compile(r'[A-Za-z0-9._+-]{1,64}')
 SEGMENT = re.compile(r'[A-Za-z0-9._+-]+')
 PATH_CHARS = 256
 ENTRIES = ('daily', 'manual')
+_ENTRY_UNSET = object()  # only the existing ordinary route has a daily default
 RESULTS = ('passed', 'incomplete', 'uncertain')  # a verifier's word for one phase's proof
 JSON_DEPTH = 32
 ANSWER_BYTES = 4096  # a verifier's answer: its word, the claim it passed and a digest
@@ -616,8 +617,7 @@ def _canonical_utc(value) -> bool:
 
 
 def _valid_claim_spend(spend: dict, record: Record) -> bool:
-    """One phase's claim on an ordinary route: when (canonical UTC), the look's day, which entry, and the claim's
-    own token."""
+    """A phase's own claim time, look day, entry and token."""
     return (isinstance(spend, dict) and set(spend) == {'at', 'day', 'entry', 'claim'} and _canonical_utc(spend['at'])
             and spend['day'] == _look_day(record) and spend['entry'] in ENTRIES
             and isinstance(spend['claim'], str) and bool(TOKEN.fullmatch(spend['claim'])))
@@ -647,10 +647,16 @@ def _valid_spend(record: Record) -> bool:
                                     or spend['ordinary']['claim'] == spend['counted']['claim']
                                     or _moment(spend['ordinary']['at']) < _moment(spend['counted']['at'])):
             return False  # each claim its own, and the ordinary phase never starts before the counted one
-    elif 'counted' in spend and not (isinstance(spend['counted'], dict) and set(spend['counted']) == {'at', 'day'}
-                                     and _aware(spend['counted']['at'])
-                                     and spend['counted']['day'] == _look_day(record)):
-        return False
+    elif 'counted' in spend:
+        counted = spend['counted']
+        if isinstance(counted, dict) and set(counted) == {'at', 'day'}:
+            # Earlier claims of either entry had just these fields. Their origin stays unknown even on recovery.
+            if not _aware(counted['at']) or counted['day'] != _look_day(record):
+                return False
+        elif not _valid_claim_spend(counted, record):
+            return False
+        elif record.stage == COUNTING and record.owner['token'] != counted['claim']:
+            return False
     needs = {FOUND: (), REHEARSING: ('rehearsal',), REHEARSED: ('rehearsal',), COUNTING: ('rehearsal', 'counted'),
              QUALIFIED: ('rehearsal', 'counted'), CHECKING: ('rehearsal', 'counted', 'ordinary'),
              COUNTED: ('rehearsal', 'counted', 'ordinary') if ordinary else ('rehearsal', 'counted'),
@@ -910,7 +916,7 @@ class Proved:
 
 def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artifact, code: dict, look: Look,
             rehearse, report, qualify=None, proved: Proved | None = None, pool: str | None = None,
-            staged: Staged | None = None, entry: str = 'daily', now=None, owner: Owner | None = None,
+            staged: Staged | None = None, entry=_ENTRY_UNSET, now=None, owner: Owner | None = None,
             starts=process_start, ceiling: str | None = None) -> Step:
     """Take the candidate one step along its chain, at most one spend per call.
 
@@ -920,7 +926,8 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
     instead: its counted test and its ordinary check each run under a claim of their own, and each proof is kept only
     once its verifier passed it. ``report(record, key)`` delivers a hold to its readers, idempotently by KEY, and
     returns True once delivered. Every callable is called without the lock. ``entry`` records which entry claimed a
-    phase ('daily' or 'manual'): both go through this one path. ``now`` is a callable returning an aware time.
+    phase ('daily' or 'manual'). A new counted claim without ordinary work needs an explicit entry. A later
+    caller cannot change that choice by finishing the claim. ``now`` returns an aware time.
 
     ``ceiling=REHEARSED`` takes the candidate no further than its rehearsal: it claims, runs, settles or reports only
     the rehearsal, under the lock in both reconciliation paths, and needs neither ``qualify`` nor ``proved`` (an
@@ -934,7 +941,9 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
         raise Refused('a candidate must be a different artifact from its baseline')
     if not _valid_code(code):
         raise Refused('code is named by its commit and tree')
-    if entry not in ENTRIES:
+    if entry is _ENTRY_UNSET:
+        entry = 'daily' if route.ordinary else None
+    elif entry not in ENTRIES:
         raise Refused('an entry is daily or manual')
     if ceiling not in CEILINGS:
         raise Refused('the only ceiling is the rehearsal')
@@ -1060,7 +1069,7 @@ def _hold(place: Path, record: Record, stage: str, reason: str) -> Record:
     return record
 
 
-def _claim(place, record, route, identity, at, me, starts, entry='daily', reverified=None, ceiling=None) -> Step:
+def _claim(place, record, route, identity, at, me, starts, entry, reverified=None, ceiling=None) -> Step:
     """Under the lock: apply a recorded outcome, settle a stage left by its owner, answer a terminal record only for
     its exact identity, then claim the next stage, writing it durably before any spend. Under the rehearsal ceiling
     only the rehearsal is settled or claimed: a rehearsed record and every later stage are returned untouched."""
@@ -1104,10 +1113,11 @@ def _claim(place, record, route, identity, at, me, starts, entry='daily', reveri
     if 'counted' in record.spend or _completed(place, record.digest, COUNTING):
         # A record restored to before its counted claim never spends it again: its completion is on disk.
         return Step(HELD, _hold(place, record, REHEARSED, 'its one counted attempt was already spent'))
+    if entry is None:
+        raise Refused('a new counted claim needs an explicit daily or manual entry')
     record.stage, record.owner = COUNTING, _owned(me)
-    record.spend['counted'] = dict(at=at.astimezone(UTC).isoformat(), day=_look_day(record))
-    if route.ordinary:
-        record.spend['counted'].update(entry=entry, claim=record.owner['token'])
+    record.spend['counted'] = dict(at=at.astimezone(UTC).isoformat(), day=_look_day(record), entry=entry,
+                                   claim=record.owner['token'])
     return _claimed(place, record, COUNTING)
 
 
