@@ -480,12 +480,28 @@ class Collector:
             self.baseline_record = snapshot
         return snapshot, data
 
+    def tool_decisions(self):
+        """The hook's decision file in the private workspace, read before cleanup: its bytes, None when there is none,
+        or 'unreadable'. shapes screens every line again; nothing of it is trusted here."""
+        from .claude_qualification_hook import DECISIONS
+        try:
+            raw, _ = read_bytes(self.seat.ship.workspace / DECISIONS, shapes.DECISION_BYTES)
+        except FileNotFoundError:
+            return None
+        except (OSError, PastBound):
+            return 'unreadable'
+        return raw
+
     def diagnostics(self):
         try:
             found = self.record()
         except Exception:
             found = None  # An optional last read cannot discard the already collected attempt facts.
-        return shapes.diagnostics(
+        try:
+            decisions = self.tool_decisions()
+        except Exception:
+            decisions = 'unreadable'
+        return shapes.diagnostics(decisions=decisions,
             prefix=self.prefix, baseline=self.baseline_record, baseline_launch=self.baseline_launch,
             turn=self.baseline_turn, ready=self.baseline_ready, resume=self.resume_record,
             resume_checked=self.resume_checked, cleanup=found[0] if found else None, attempt=self.baseline_attempt,

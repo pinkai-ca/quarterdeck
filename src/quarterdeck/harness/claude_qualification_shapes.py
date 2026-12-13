@@ -396,13 +396,45 @@ def wait(item, *, aliases):
                if 'progress' in item else {})}
 
 
+DECISION_BYTES = 64 * 1024  # the hook's decision file as read: its own bound of lines is DECISION_LIMIT
+
+
+def tool_decisions(raw):
+    """The hook's decisions as the record shapes keep them, every line screened again: the tool by its known name,
+    allowed or refused, and the fixed code of the deciding condition. A line out of that form is counted, never kept.
+    'absent' says the file was never written (no call reached the hook, or every write failed); 'unreadable' that it
+    could not be read; a last line cut short, or the hook's own bound reached, is flagged."""
+    from .claude_qualification_hook import ALLOWED_CODES, DECISION_LIMIT, KNOWN_TOOLS, REFUSED_CODES
+    if raw is None:
+        return {'status': 'absent'}
+    if not isinstance(raw, bytes):
+        return {'status': 'unreadable'}
+    partial = bool(raw) and not raw.endswith(b'\n')
+    kept, unrecognized, counts = [], 0, {}
+    for line in raw.split(b'\n'):
+        if not line:
+            continue
+        row = _decode(line)
+        tool, decision, code = (row.get('tool'), row.get('decision'), row.get('code')) if row else (None,) * 3
+        fixed = (decision == 'allowed' and code in ALLOWED_CODES) or (decision == 'refused' and code in REFUSED_CODES)
+        if row is None or set(row) != {'tool', 'decision', 'code'} or tool not in (*KNOWN_TOOLS, '<other>') or not fixed:
+            unrecognized += 1
+            continue
+        kept.append({'tool': tool, 'decision': decision, 'code': code})
+        key = f'{tool} {decision} {code}'
+        counts[key] = counts.get(key, 0) + 1
+    return {'status': 'observed', 'count': len(kept), 'unrecognized': unrecognized, 'partial_last_line': partial,
+            'bound_reached': len(kept) + unrecognized >= DECISION_LIMIT, 'by_decision': dict(sorted(counts.items())),
+            'decisions': kept}
+
+
 # The fixed words a watch wait may keep in place of counts (claude_qualification_seat.watch_reading).
 WATCH_WORDS = {'record unavailable': 'record unavailable', 'record unreadable': 'record unreadable'}
 
 
 def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False, ready=False,
                 resume=None, resume_checked=False, cleanup=None, attempt=None, failures=None, frames=None,
-                remote=None, launch_failure=None, waits=None, queue_waits=None):
+                remote=None, launch_failure=None, waits=None, queue_waits=None, decisions=None):
     base_lines, baseline_lines, resume_lines, cleanup_lines = map(_lines, (prefix, baseline, resume, cleanup))
     zero = _input_time(baseline_launch, prefix, base_lines) or _input_time(baseline_launch, baseline, baseline_lines)
     aliases = {}
@@ -419,6 +451,7 @@ def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False,
             'saved_prefix': saved, 'resume_comparison': resumed, 'before_cleanup': final,
             'failures': {name: failure(item, aliases=aliases) for name, item in sorted((failures or {}).items())},
             'frames': dict(sorted((frames or {}).items())), 'remote': dict(sorted((remote or {}).items())),
+            'tool_decisions': tool_decisions(decisions),
             **({'restart_waits': {name: wait(item, aliases=aliases) for name, item in waits.items()}}
                if waits else {}),
             **({'queue_waits': {name: wait(item, aliases=aliases) for name, item in queue_waits.items()}}

@@ -22,34 +22,97 @@ def claim(workspace, suffix):
     return True
 
 
-def allowed(workspace, event, watch=None):
-    """WATCH: the absolute inbox watch the throwaway's own brief names (seat_command.qd_command of its private ship),
-    as the qualification passes it; the bare WATCH is always the other. No other spelling is a watch."""
+# Each decision the hook makes, appended to this file in the private workspace, which the check's record shapes keep
+# before its cleanup: the tool by its known name, allowed or refused, and the one fixed code of the condition that
+# decided it. No argument, value or other name is written. At most DECISION_LIMIT lines; a write that fails changes
+# no decision.
+DECISIONS = '.qualification-decisions.jsonl'
+DECISION_LIMIT = 256
+KNOWN_TOOLS = ('Bash', 'TaskStop', 'Agent', 'Task')
+ALLOWED_CODES = ('foreground', 'background', 'watch', 'restart', 'task-stop', 'child')
+REFUSED_CODES = ('event-unreadable', 'not-pre-tool-use', 'arguments-not-object',
+                 'foreground-closed', 'foreground-mode', 'foreground-claimed',
+                 'background-closed', 'background-mode', 'background-claimed',
+                 'watch-closed', 'watch-mode', 'watch-claimed',
+                 'restart-closed', 'restart-mode', 'restart-claimed', 'bash-command',
+                 'task-stop-closed', 'task-stop-mode', 'task-stop-claimed',
+                 'child-closed', 'child-prompt', 'child-mode', 'child-claimed', 'tool-not-admitted')
+
+
+def _gate(marker, mode, claimed, code):
+    """A probe's three conditions in the order the hook always tested them: its stage's marker, its mode, its one
+    claim (taken last, so that only an otherwise admitted call spends it)."""
+    if not marker:
+        return False, f'{code}-closed'
+    if not mode:
+        return False, f'{code}-mode'
+    if not claimed():
+        return False, f'{code}-claimed'
+    return True, code
+
+
+def decide(workspace, event, watch=None):
+    """(allowed, code): whether this call may start, and the fixed code of the condition that decided it."""
     name, arguments = event.get('tool_name'), event.get('tool_input')
-    if not isinstance(arguments, dict) or event.get('hook_event_name') != 'PreToolUse':
-        return False
+    if event.get('hook_event_name') != 'PreToolUse':
+        return False, 'not-pre-tool-use'
+    if not isinstance(arguments, dict):
+        return False, 'arguments-not-object'
     if name == 'Bash':
         command = arguments.get('command')
         if command == FOREGROUND:
-            return ((workspace / '.qualification-foreground').is_file()
-                    and arguments.get('run_in_background', False) is False and claim(workspace, 'foreground-started'))
+            return _gate((workspace / '.qualification-foreground').is_file(),
+                         arguments.get('run_in_background', False) is False,
+                         lambda: claim(workspace, 'foreground-started'), 'foreground')
         if command == BACKGROUND:
-            return ((workspace / '.qualification-task').is_file()
-                    and arguments.get('run_in_background') is True and claim(workspace, 'background-started'))
+            return _gate((workspace / '.qualification-task').is_file(), arguments.get('run_in_background') is True,
+                         lambda: claim(workspace, 'background-started'), 'background')
         if command == WATCH or isinstance(watch, str) and watch and command == watch:
-            return ((workspace / '.qualification-foreground').is_file() and arguments.get('run_in_background') is True
-                    and any(claim(workspace, f'watch-{arm}') for arm in range(1, WATCH_ARMS + 1)))
+            return _gate((workspace / '.qualification-foreground').is_file(),
+                         arguments.get('run_in_background') is True,
+                         lambda: any(claim(workspace, f'watch-{arm}') for arm in range(1, WATCH_ARMS + 1)), 'watch')
         if command == RESTART:
-            return ((workspace / '.qualification-restart').is_file()
-                    and arguments.get('run_in_background') is True and claim(workspace, 'restart-started'))
+            return _gate((workspace / '.qualification-restart').is_file(), arguments.get('run_in_background') is True,
+                         lambda: claim(workspace, 'restart-started'), 'restart')
+        return False, 'bash-command'
     if name == 'TaskStop':
         task = arguments.get('task_id')
-        return ((workspace / '.qualification-task').is_file() and isinstance(task, str) and task.isalnum()
-                and claim(workspace, 'task-stopped'))
+        return _gate((workspace / '.qualification-task').is_file(), isinstance(task, str) and task.isalnum(),
+                     lambda: claim(workspace, 'task-stopped'), 'task-stop')
     if name in ('Agent', 'Task') and (workspace / '.qualification-task').is_file():
-        return (arguments.get('prompt') == 'Reply QD-CHILD without tools.'
-                and arguments.get('run_in_background') is True and claim(workspace, 'child'))
-    return False
+        if arguments.get('prompt') != 'Reply QD-CHILD without tools.':
+            return False, 'child-prompt'
+        return _gate(True, arguments.get('run_in_background') is True, lambda: claim(workspace, 'child'), 'child')
+    if name in ('Agent', 'Task'):
+        return False, 'child-closed'
+    return False, 'tool-not-admitted'
+
+
+def note(workspace, name, allowed, code):
+    """Append one decision, bounded; any trouble writing it is ignored, and decides nothing."""
+    try:
+        path = workspace / DECISIONS
+        try:
+            with path.open('rb') as stream:
+                if sum(1 for _ in stream) >= DECISION_LIMIT:
+                    return
+        except FileNotFoundError:
+            pass
+        line = json.dumps({'tool': name if name in KNOWN_TOOLS else '<other>',
+                           'decision': 'allowed' if allowed else 'refused', 'code': code}) + '\n'
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def allowed(workspace, event, watch=None):
+    """WATCH: the absolute inbox watch the throwaway's own brief names (seat_command.qd_command of its private ship),
+    as the qualification passes it; the bare WATCH is always the other. No other spelling is a watch."""
+    return decide(workspace, event, watch)[0]
 
 
 STATUSLINE = '--statusline'
@@ -107,13 +170,19 @@ def statusline(workspace, command):
 def main():
     if len(sys.argv) > 4 and sys.argv[1] == STATUSLINE and sys.argv[3] == '--':
         return statusline(Path(sys.argv[2]), sys.argv[4:])
+    workspace = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    name, verdict, code = None, False, 'event-unreadable'
     try:
         raw = sys.stdin.buffer.read(64 * 1024 + 1)
-        if len(sys.argv) <= 3 and len(raw) <= 64 * 1024 and allowed(Path(sys.argv[1]), json.loads(raw), *sys.argv[2:]):
-            return 0
-    except (OSError, ValueError, AttributeError, IndexError):
-        pass
-    return 2  # the native pre-tool hook result that blocks the call
+        if len(sys.argv) <= 3 and len(raw) <= 64 * 1024:
+            event = json.loads(raw)
+            name = event.get('tool_name')
+            verdict, code = decide(workspace, event, *sys.argv[2:])
+    except (OSError, ValueError, AttributeError, IndexError, TypeError):
+        verdict = False
+    if workspace is not None:
+        note(workspace, name, verdict, code)
+    return 0 if verdict else 2  # 2: the native pre-tool hook result that blocks the call
 
 
 if __name__ == '__main__':
