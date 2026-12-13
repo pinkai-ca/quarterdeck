@@ -91,6 +91,12 @@ def test_a_fresh_baseline_start_passes_with_its_conversation_bound_and_its_recor
         assert saved.argv[1] == '--session-id' and saved.argv[0] == str(seat.ship.program_pins['claude'].path)
         collector.started(seat, collector.baseline, resumed=False)  # refused 'launch failed' before the mend
         assert collector.bound_session == saved.argv[2]
+        # One rendering of the brief's own watch, bound at setup: the hook's argument and the launch's field.
+        import shlex
+        from quarterdeck.seat_command import qd_command
+        command = shlex.split(seat.spec.settings['hooks']['PreToolUse'][0]['hooks'][0]['command'])
+        assert command[-1] == collector.launch['watch'] == qd_command(seat.ship.folder, 'inbox', '--wait')
+        assert seat.ship.folder != ship.folder  # the private ship's own, not the origin's
         record = joined(seat).record
         assert record is not None
         snapshot = collector_module.joined_record(seat, record)

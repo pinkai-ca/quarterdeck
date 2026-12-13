@@ -45,7 +45,7 @@ def stand_in(tmp_path, *, argv=None, resume=None, version='2.1.331', harness='cl
     seat = SimpleNamespace(
         name='release-check-x', spec=spec, pool=None, home=tmp_path / 'home', folder=tmp_path / 'seat',
         trusted=trusted, ship=SimpleNamespace(program_pins={forms.PROGRAM: SimpleNamespace(sha256=PIN_DIGEST, path=pin)},
-                                              runtime=tmp_path / 'runtime'),
+                                              runtime=tmp_path / 'runtime', folder=tmp_path),
         harness=SimpleNamespace(name='claude', launch=launch), adapter_spec=lambda: spec,
         launched=lambda: saved if launched else None, planned_launch=(resume, opening))
     return seat, session
@@ -70,6 +70,7 @@ def test_a_fresh_start_passes_with_exactly_its_own_conversation_argument(tmp_pat
     seat, session = stand_in(tmp_path)
     collector.started(seat, collector.baseline, resumed=False)
     assert collector.bound_session == str(session)
+    assert collector.launch['watch'] == f'{tmp_path}/runtime/bin/qd inbox --wait'  # its brief's own, from setup
 
 
 def test_a_resume_keeps_the_adapters_exact_arguments(tmp_path, collector):

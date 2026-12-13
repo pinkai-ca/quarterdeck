@@ -22,7 +22,9 @@ def claim(workspace, suffix):
     return True
 
 
-def allowed(workspace, event):
+def allowed(workspace, event, watch=None):
+    """WATCH: the absolute inbox watch the throwaway's own brief names (seat_command.qd_command of its private ship),
+    as the qualification passes it; the bare WATCH is always the other. No other spelling is a watch."""
     name, arguments = event.get('tool_name'), event.get('tool_input')
     if not isinstance(arguments, dict) or event.get('hook_event_name') != 'PreToolUse':
         return False
@@ -34,7 +36,7 @@ def allowed(workspace, event):
         if command == BACKGROUND:
             return ((workspace / '.qualification-task').is_file()
                     and arguments.get('run_in_background') is True and claim(workspace, 'background-started'))
-        if command == WATCH:
+        if command == WATCH or isinstance(watch, str) and watch and command == watch:
             return ((workspace / '.qualification-foreground').is_file() and arguments.get('run_in_background') is True
                     and any(claim(workspace, f'watch-{arm}') for arm in range(1, WATCH_ARMS + 1)))
         if command == RESTART:
@@ -107,7 +109,7 @@ def main():
         return statusline(Path(sys.argv[2]), sys.argv[4:])
     try:
         raw = sys.stdin.buffer.read(64 * 1024 + 1)
-        if len(raw) <= 64 * 1024 and allowed(Path(sys.argv[1]), json.loads(raw)):
+        if len(sys.argv) <= 3 and len(raw) <= 64 * 1024 and allowed(Path(sys.argv[1]), json.loads(raw), *sys.argv[2:]):
             return 0
     except (OSError, ValueError, AttributeError, IndexError):
         pass

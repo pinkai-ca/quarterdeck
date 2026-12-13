@@ -4,6 +4,7 @@ import hashlib
 import json
 from datetime import timedelta
 import re
+import shlex
 from types import SimpleNamespace
 
 from . import claude_admission as forms
@@ -44,6 +45,10 @@ ACTION = {
     forms.Step.CANDIDATE_RESTART: RESTART_INPUT,
 }
 LAUNCH_FIELDS = {'pane', 'pid', 'start', 'at', 'version', 'sha256', 'remote', 'resume'}
+# A launch since 13 Dec 2026 also names the absolute inbox watch its own brief gives (seat_command.qd_command of the
+# private ship), set once from the qualification's setup and never read from a row or a cwd. An earlier launch,
+# without it, admits the bare watch alone.
+WATCH_FIELD = 'watch'
 FRAME_FIELDS = {'pane', 'pid', 'width', 'height', 'text'}
 GEOMETRY = (120, 50)
 WRAPPED_CASES = {'wrapped-paste', 'root-turn', 'bash-timed'}
@@ -113,8 +118,27 @@ def decode_record(raw):
     return rows
 
 
+def brief_watch(value) -> bool:
+    """The shape of a brief's absolute watch: '<absolute folder>/runtime/bin/qd inbox --wait', as qd_command renders
+    it. The value itself comes from the qualification's setup; this only refuses what that rendering never makes."""
+    try:
+        words = shlex.split(value) if isinstance(value, str) else None
+    except ValueError:
+        return False
+    return (words is not None and len(words) == 3 and words[1:] == ['inbox', '--wait']
+            and words[0].startswith('/') and words[0].endswith('/runtime/bin/qd') and '/../' not in words[0] + '/'
+            and '/./' not in words[0] + '/' and '//' not in words[0] and shlex.join(words) == value)
+
+
+def watch_commands(launch) -> frozenset:
+    """The inbox watches this launch may run: the bare one, and its own brief's absolute one where it names it."""
+    named = launch.get(WATCH_FIELD) if isinstance(launch, dict) else None
+    return frozenset({WATCH, named}) if brief_watch(named) else frozenset({WATCH})
+
+
 def _launch(launch, artifact):
-    return (launch.keys() == LAUNCH_FIELDS
+    return ((launch.keys() == LAUNCH_FIELDS
+             or launch.keys() == LAUNCH_FIELDS | {WATCH_FIELD} and brief_watch(launch[WATCH_FIELD]))
             and (launch['version'], launch['sha256']) == (artifact.version, artifact.sha256)
             and re.fullmatch(r'%[0-9]+', launch['pane']) is not None and type(launch['pid']) is int and launch['pid'] > 0
             and re.fullmatch(r'[0-9]+', launch['start']) is not None
@@ -302,7 +326,7 @@ def _absorbed_floor(record, index, root_index, root, launch, session):
         return None
     typed = text == QUEUE  # the queue stage's own input, absorbed: no watch is part of it
     if not typed and not any(acked < enqueues[0] and _completion_text(task, call, output, description) == text
-                             for _, acked, task, call, output, description in _watch_starts(record, launch, session)):
+                             for _, acked, task, call, output, description, _ in _watch_starts(record, launch, session)):
         return None
     put, removed = record[enqueues[0]], record[removals[0]]
     enqueued_at, removed_at, began = when(put['timestamp']), when(removed['timestamp']), when(root['timestamp'])
@@ -848,14 +872,17 @@ WATCH_COMMAND = WATCH  # the bare watch the reader recognizes on any ship (ship_
 
 def _watch_starts(rows, launch, session, j=PLAIN):
     """Each acknowledged root inbox watch of this launch, in file order: (call row index, result row index, task,
-    call id, output), read by the reader's own acknowledgement form."""
+    call id, output, description, command), read by the reader's own acknowledgement form. COMMAND is the watch
+    command the call ran: the bare one or the launch's own brief's (watch_commands), exactly."""
+    commands = watch_commands(launch)
     found = []
     for index, row in enumerate(rows):
         if row.get('type') != 'assistant' or not _fresh(row, launch, session):
             continue
         for block in blocks(row, 'tool_use'):
             arguments = block.get('input', {})
-            if (block.get('name') != 'Bash' or arguments.get('command') != WATCH_COMMAND
+            command = arguments.get('command')
+            if (block.get('name') != 'Bash' or command not in commands
                     or arguments.get('run_in_background') is not True):
                 continue
             call = block.get('id')
@@ -865,11 +892,11 @@ def _watch_starts(rows, launch, session, j=PLAIN):
                 if not answers or not isinstance(result.get('toolUseResult'), dict):
                     continue
                 task = result['toolUseResult'].get('backgroundTaskId')
-                ack = (bash_acknowledgement(result, answers[0], task, call, row.get('uuid'), WATCH_COMMAND,
+                ack = (bash_acknowledgement(result, answers[0], task, call, row.get('uuid'), command,
                                             arguments.get('description'))
                        if native_task_id(task) else None)
                 if ack is not None:
-                    found.append((index, later, task, call, ack.output, arguments.get('description')))
+                    found.append((index, later, task, call, ack.output, arguments.get('description'), command))
                     j.saw((row, result))
                 break
     return found
@@ -898,7 +925,7 @@ def _busy_watch(rows, data, launch, j=PLAIN):
     starts = [item for item in _watch_starts(rows[:end], launch, session, j) if item[0] < end]
     if not j.need('armed watch', bool(starts)):
         return False
-    for _, acked, task, call, output, description in starts:
+    for _, acked, task, call, output, description, _ in starts:
         text = _completion_text(task, call, output, description)
         enqueue = next((n for n in range(acked, end) if rows[n].get('type') == 'queue-operation'
                         and rows[n].get('operation') == 'enqueue' and rows[n].keys() == QUEUE_KEYS | {'content'}
@@ -923,13 +950,13 @@ def _busy_watch(rows, data, launch, j=PLAIN):
     return j.need('watch completion enqueue', False)
 
 
-def _restored_watch(row, task, call, output, description):
+def _restored_watch(row, task, call, output, description, command):
     """The measured restoration of a running watch after a manual compaction (test_claude_own_watch.compact)."""
     value = row.get('attachment')
     return (row.get('type') == 'attachment' and isinstance(value, dict)
             and value == dict(type='task_status', taskId=task, taskType='local_bash', description=description,
                               status='running', deltaSummary=None, outputFilePath=output,
-                              shell=dict(kind='bash', command=WATCH_COMMAND, toolUseId=call)))
+                              shell=dict(kind='bash', command=command, toolUseId=call)))  # the start's own
 
 
 def _own_watch(rows, data, launch, j=PLAIN):
@@ -937,7 +964,7 @@ def _own_watch(rows, data, launch, j=PLAIN):
     re-arms the watch and closes timed; then the manual compaction restores the running re-armed watch."""
     session = data['session']
     starts = _watch_starts(rows, launch, session, j)
-    for _, acked, task, call, output, description in starts:
+    for _, acked, task, call, output, description, _ in starts:
         text = _completion_text(task, call, output, description)
         enqueue = next((n for n in range(acked + 1, len(rows)) if rows[n].get('type') == 'queue-operation'
                         and rows[n].get('operation') == 'enqueue' and rows[n].keys() == QUEUE_KEYS | {'content'}
@@ -962,12 +989,12 @@ def _own_watch(rows, data, launch, j=PLAIN):
         rearmed = [item for item in starts if carrier < item[0] < end]
         if not j.need('callback re-arm', bool(rearmed)):
             return False
-        _, _, task2, call2, output2, description2 = rearmed[0]
+        _, _, task2, call2, output2, description2, command2 = rearmed[0]
         boundary = next((n for n in range(end + 1, len(rows)) if rows[n].get('subtype') == 'compact_boundary'
                          and _fresh(rows[n], launch, session)
                          and (rows[n].get('compactMetadata') or {}).get('trigger') == 'manual'), None)
         restored = boundary is not None and any(
-            _restored_watch(row, task2, call2, output2, description2) for row in rows[boundary + 1:])
+            _restored_watch(row, task2, call2, output2, description2, command2) for row in rows[boundary + 1:])
         if boundary is not None:
             j.saw((rows[boundary],))
         return j.need('compact restoration', restored)

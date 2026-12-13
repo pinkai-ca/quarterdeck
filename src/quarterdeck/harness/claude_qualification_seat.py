@@ -17,6 +17,7 @@ import time
 from ..door import Door
 from ..jail_environment import service_environment
 from ..seat import process_alive
+from ..seat_command import qd_command
 from ..ship import ShipError
 from ..tmux import PrivateTmuxPathTooLong, Tmux, TmuxError
 from . import claude_admission as forms
@@ -457,7 +458,9 @@ class Collector:
         self.saved = saved
         self.require_launch()
         self.launch = dict(pane=saved.pane, pid=saved.pid, start=saved.start, at=saved.at, version=saved.version,
-                           sha256=artifact.sha256, remote=seat.spec.display, resume=saved.resume)
+                           sha256=artifact.sha256, remote=seat.spec.display, resume=saved.resume,
+                           # its brief's own absolute watch, by the renderer the brief and the hook use alike
+                           watch=qd_command(seat.ship.folder, 'inbox', '--wait'))
 
     def record(self):
         if self.launch is None:

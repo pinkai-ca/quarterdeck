@@ -20,6 +20,7 @@ import time
 from datetime import timedelta
 from typing import Callable
 
+from ..seat_command import qd_command
 from ..ship import ProgramPinError, ShipError
 from . import claude_admission as forms
 from . import claude_release as releases
@@ -786,7 +787,9 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
     hook = Path(__file__).with_name('claude_qualification_hook.py')
     from .claude_qualification_hook import STATUSLINE
     settings = {'hooks': {'PreToolUse': [{'hooks': [{'type': 'command', 'timeout': 5,
-                  'command': shlex.join([sys.executable, '-I', str(hook), str(workspace)])}]}]},
+                  # the brief's own absolute watch, rendered as standing.py renders the brief (seat_command)
+                  'command': shlex.join([sys.executable, '-I', str(hook), str(workspace),
+                                         qd_command(copied.folder, 'inbox', '--wait')])}]}]},
                 # This throwaway's settings alone: its footer runs the ordinary renderer through the wrapper, which
                 # keeps the callback's fields for the status-line case and changes nothing it draws.
                 'statusLine': {'type': 'command', 'refreshInterval': 30, 'command': shlex.join(
