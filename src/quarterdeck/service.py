@@ -1581,8 +1581,10 @@ class Service:
         reason, renewing = release_hold or turn_failure.error_hold(seat), False
         provider_wait = None
         signed = None
+        door = reading = None
         if reason is None:
-            reading, reason = Door(seat).human_obstruction()
+            door = Door(seat)
+            reading, reason = door.human_obstruction()
             provider_wait = getattr(reading, 'provider_wait', None)
             from .auth_failure import status as authentication_status, waiting as authentication_waiting
             authentication = authentication_status(seat)
@@ -1607,9 +1609,13 @@ class Service:
             if wake is not None:
                 service_wait.defer(self)
             reason = reason or (wake if human_wake.action_required(seat, wake) else None)
-        if reason != self.told.get(seat.name):
+        before = self.told.get(seat.name)
+        if reason != before:
             self.told[seat.name] = reason
         door_reason = reason if reason and not reason.startswith(unconfirmed_alert.PREFIX) else None
+        if door is not None:  # the frame the door read, where it raised this alarm: evidence only, never a decision
+            from . import box_text_frames
+            box_text_frames.keep(self, seat, door, reading, door_reason, before)
         body = f'{seat.name} obstructed, {door_reason}' if door_reason else None
         if seat.session.human and release_hold is None:
             from . import stalled_turn

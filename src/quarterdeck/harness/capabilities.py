@@ -39,6 +39,12 @@ def with_program_pin(adapter, pin):
     return adapter.with_program_pin(pin)
 
 
+def keeps_box_text_frames(harness: str | None) -> bool:
+    """Whether a crew seat's door alarm keeps the frame behind its 'text in the box' reading (box_text_frames): Codex's,
+    whose reading has cleared for a moment just after a fresh start before anyone could read the screen."""
+    return harness == "codex"
+
+
 def persistent_screen_queue(harness: str):
     """Optional control-side policy for a queue evidenced by the native screen."""
     if harness == "grok":
