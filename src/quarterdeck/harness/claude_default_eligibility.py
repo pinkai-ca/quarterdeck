@@ -82,12 +82,15 @@ def named_holds(decision: Decision) -> tuple[str, ...]:
                  if gate.state != BOUND and gate.name not in blocked and gate.hold)
 
 
-def decision_for_launch(ship, launched) -> Decision | None:
+def decision_for_launch(ship, launched, resolved=None) -> Decision | None:
     """The decision for the admission this launch proved, or none.
 
     One lookup of the pin's reference, the same call ``bind_record`` makes. That lookup is
     ``claude_admission.resolve``: the one complete attempt, not a second walk. The launch's evidence must name
     that admission's executable and its version. A matching version with another digest is not this admission.
+
+    ``resolved`` remembers that one lookup for the rest of a single collection. The admission does not change
+    during the collection, so a later seat does not read it again. A later collection passes a new map, or none.
     """
     try:
         reference = admission_keys.reference(ship) if ship is not None else None
@@ -96,7 +99,7 @@ def decision_for_launch(ship, launched) -> Decision | None:
         evidence = eligibility.journal_evidence(launched)
         if evidence is None:
             return None
-        admission = forms.resolve(Path(ship.runtime), *reference)
+        admission = _resolved_admission(ship, reference, resolved)
         if admission is None:
             return None
         candidate = admission.candidate
@@ -105,6 +108,19 @@ def decision_for_launch(ship, launched) -> Decision | None:
         return decide(admission)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def _resolved_admission(ship, reference, resolved):
+    if resolved is None:
+        return forms.resolve(Path(ship.runtime), *reference)
+    key = (str(Path(ship.runtime)), reference)
+    if key not in resolved:
+        try:
+            resolved[key] = forms.resolve(Path(ship.runtime), *reference)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            resolved[key] = None
+            raise
+    return resolved[key]
 
 
 def _admitted(name: str, admitted: frozenset) -> Gate:

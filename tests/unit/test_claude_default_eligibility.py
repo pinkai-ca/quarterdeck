@@ -181,12 +181,21 @@ def _seat(name, ship, launch):
     return SimpleNamespace(name=name, ship=ship, launched=lambda: launch, session=SimpleNamespace(human=False))
 
 
-def _admission_lines(seat):
+def _admission_lines(seat, resolved=None):
     context = {}
     watch._run_step('launch', seat, context, None, None, None)
-    step = watch._run_step('admission', seat, context, None, None, None)
-    assert not any(target == 'needs_human' for target, _value, _how in step.ops)
-    return [value for target, value, how in step.ops if target == 'seat_holds' and how == 'append']
+    step = watch._run_step('admission', seat, context, None, None, None, admission_resolved=resolved)
+    assert not any(target in ('needs_human', 'seat_holds') for target, _value, _how in step.ops)
+    return [value for target, value, how in step.ops if target == 'release_limitations' and how == 'append']
+
+
+def _limitation_lines(*names):
+    holds = policy.named_holds(policy.decide(admission()))
+    return [f'{name}: {hold}' for name in names for hold in holds]
+
+
+def _facts_for(*names, **fields):
+    return watch.Facts('ok', 0, 0, 0, release_limitations=_limitation_lines(*names), **fields)
 
 
 def test_status_names_every_nonblocking_hold_for_the_launch_admission(tmp_path, monkeypatch):
@@ -205,16 +214,129 @@ def test_status_names_every_nonblocking_hold_for_the_launch_admission(tmp_path, 
     lines = []
     for name in ('worker', 'worker-2'):
         lines.extend(_admission_lines(_seat(name, ship, launch)))
+    # Separate readings do not share a map, so each one reads the admission.
     assert reads == [(binary, ship.program_pins[forms.PROGRAM].admission_sha256)] * 2
     expected = [f'{name}: {hold}' for name in ('worker', 'worker-2') for hold in policy.named_holds(policy.decide(found))]
     assert lines == expected
     assert [line.split(': ', 2)[1] for line in lines if line.startswith('worker:')] == list(NONBLOCKING)
     assert all('reactive-compact' not in line and policy.ACCOUNTING_HOLD not in line for line in lines)
-    facts = watch.Facts('ok', 0, None, 0, seat_holds=lines)
+    reads.clear()
+    shared = {}
+    shared_lines = []
+    for name in ('worker', 'worker-2'):
+        shared_lines.extend(_admission_lines(_seat(name, ship, launch), resolved=shared))
+    assert shared_lines == expected
+    assert reads == [(binary, ship.program_pins[forms.PROGRAM].admission_sha256)]
+
+
+def test_one_seat_shows_its_gates_as_one_release_limitation():
+    facts = _facts_for('worker')
+    line = facts.line()
+    assert 'worker release limitation: remote-wake, model, effort, terminal-overload, usage-refusal' in line
+    assert 'seat held' not in line and 'seats held' not in line and 'needs a human' not in line
+    assert 'no driver can produce' not in line
     detailed = headlines.details(facts)
-    for line in lines:
-        assert line in detailed
-    assert 'seats held' in facts.line() or 'seat held' in facts.line()
+    for item in _limitation_lines('worker'):
+        assert item in detailed
+    assert 'no driver can produce' in ' '.join(detailed)
+    group = _limitation_group(facts)
+    assert (group.summary, group.count) == ('1 release limitation', 1)
+
+
+def test_two_seats_count_as_two_release_limitations(monkeypatch):
+    facts = _facts_for('worker', 'worker-2')
+    line = facts.line()
+    assert '2 release limitations' in line
+    assert '10 ' not in line and 'seat held' not in line and 'seats held' not in line
+    assert 'needs a human' not in line
+    detailed = headlines.details(facts)
+    for item in _limitation_lines('worker', 'worker-2'):
+        assert item in detailed
+    assert _limitation_group(facts).count == 2
+    monkeypatch.setattr(headlines, 'WIDTH', 240)
+    wide = facts.line()
+    assert 'worker release limitation: remote-wake, model, effort, terminal-overload, usage-refusal' in wide
+    assert 'worker-2 release limitation: remote-wake, model, effort, terminal-overload, usage-refusal' in wide
+    assert 'no driver can produce' not in wide
+
+
+def test_release_limitations_stay_apart_from_a_real_hold_and_an_unknown_refusal():
+    refusal = 'worker: api error form unmeasured'
+    real = 'helper: held for this seat alone: OSError: x'
+    facts = _facts_for('worker', 'worker-2', needs_human=['worker'], seat_holds=[refusal, real])
+    line = facts.line()
+    assert refusal in line and real in line
+    assert '2 release limitations' in line
+    assert 'seats held' not in line and '5 seat' not in line and '10 seat' not in line
+    assert 'worker-2 needs a human' not in line and 'worker-2' not in ' '.join(facts.seat_holds)
+    human = next(item for item in headlines.details(facts) if item.startswith('worker:'))
+    assert human == refusal
+    assert 'no driver can produce' not in human
+    for item in _limitation_lines('worker', 'worker-2'):
+        assert item in headlines.details(facts)
+
+
+def test_a_narrow_line_counts_the_seat_and_keeps_the_gates_when_they_fit(monkeypatch):
+    facts = _facts_for('worker')
+    assert 'remote-wake, model, effort, terminal-overload, usage-refusal' in facts.line()
+    monkeypatch.setattr(headlines, 'WIDTH', 70)
+    assert facts.line() == 'service ok · 1 release limitation · 0 waiting · qd status'
+
+
+def test_no_admission_and_an_ordinary_hold_are_unchanged():
+    quiet = watch.Facts('ok', 0, 0, 0)
+    assert quiet.line() == 'service ok · 0 waiting · qd status'
+    assert 'release limitation' not in quiet.line()
+    ordinary = watch.Facts('ok', 0, 0, 0, seat_holds=['worker: held for this seat alone: OSError: x'])
+    assert ordinary.line() == ('service ok · worker: held for this seat alone: OSError: x · 0 waiting · qd status')
+    assert 'release limitation' not in ordinary.line()
+
+
+def test_a_full_collection_and_a_post_refresh_name_the_same_release_limitations(drydock, monkeypatch):
+    from quarterdeck import program_rollout
+    from quarterdeck.ship import load
+
+    ship = load(drydock)
+    found = admission()
+    binary, evidence = published(ship.runtime, found)
+    ship.program_pins[forms.PROGRAM] = SimpleNamespace(sha256=binary, admission_sha256=evidence)
+    launch = _launch(CANDIDATE, binary)
+    launch.pool = 'fake'
+    real_launched = Seat.launched
+
+    def launched(self):
+        if self.name in {'worker-1', 'captain'}:
+            return launch
+        return real_launched(self)
+
+    reads = []
+    real = forms.resolve
+
+    def once(runtime, binary_digest, evidence_digest):
+        reads.append((binary_digest, evidence_digest))
+        return real(runtime, binary_digest, evidence_digest)
+
+    monkeypatch.setattr(Seat, 'launched', launched)
+    monkeypatch.setattr(forms, 'resolve', once)
+    monkeypatch.setattr(program_rollout, 'status', lambda *args, **kwargs: [])
+    store = post.Store(ship.runtime)
+    facts, kept = watch.collect(ship, None, store=store, login=[], walls=[])
+    assert reads == [(binary, evidence)]
+    refreshed = watch.refresh_post(kept, store=store)
+    assert reads == [(binary, evidence)]
+    again = watch.facts(ship, None, store=store, login=[], walls=[])
+    assert reads == [(binary, evidence), (binary, evidence)]
+    assert facts.release_limitations
+    assert {line.split(': ', 2)[0] for line in facts.release_limitations} == {'worker-1', 'captain'}
+    assert facts.release_limitations == refreshed.release_limitations == again.release_limitations
+    assert facts.line() == refreshed.line() == again.line()
+    assert refreshed == again
+
+
+def _limitation_group(facts):
+    found = [group for group in headlines.sections(facts).lower if 'release limitation' in group.summary]
+    assert len(found) == 1
+    return found[0]
 
 
 def test_a_version_match_alone_names_nothing(tmp_path):

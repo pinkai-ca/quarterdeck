@@ -803,6 +803,7 @@ class Facts:
     release_waits: list[str] = field(default_factory=list)
     tended_relations: list[str] = field(default_factory=list)  # a ship naming this tender, unproved (tended_access)
     pane_exits: dict[str, tuple[datetime | None, int | None]] = field(default_factory=dict)
+    release_limitations: list[str] = field(default_factory=list)  # one launch's nonblocking gates, not seats held
 
     def line(self) -> str:  # law: nothing-waits-silently
         from .headlines import status_line
@@ -1208,7 +1209,7 @@ _CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('laun
                ('door', DOOR), ('detached', POST))
 _SEAT_LISTS = ('waiting', 'needs_human', 'unarmed', 'stalled_turns', 'pending', 'routes', 'unknown', 'queue_unknown',
                'queue_diagnostics', 'compactions', 'turn_errors', 'output_limits', 'sign_in_failures', 'ending',
-               'pane_obstructions', 'seat_holds', 'delivery_holds')
+               'pane_obstructions', 'seat_holds', 'delivery_holds', 'release_limitations')
 
 
 @dataclass
@@ -1252,7 +1253,7 @@ def _provider_wait_alert(seat, reading, ops):
         ops.append(('seat_holds', f'{seat.name}: {PROVIDER_WAIT_ALARM}', 'append'))
 
 
-def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
+def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_resolved=None) -> _Step:
     ops, name = [], seat.name
     try:
         if step == 'pending':
@@ -1288,12 +1289,14 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
             elif refused_pool := launch_pool_refusal(seat, launched):
                 ops.append(('seat_holds', refused_pool, 'append'))  # law: nothing-waits-silently
         elif step == 'admission':
-            # Nonblocking holds of the admission this launch proved. A version match alone names nothing.
+            # Nonblocking gates of the admission this launch proved. They are release limitations, not seats held
+            # and not a person needed. A version match alone names nothing. One collection reads the admission once.
             from .harness.claude_default_eligibility import decision_for_launch, named_holds
-            decision = decision_for_launch(getattr(seat, 'ship', None), ctx.get('launched'))
+            decision = decision_for_launch(getattr(seat, 'ship', None), ctx.get('launched'),
+                                           resolved=admission_resolved)
             if decision is not None:
                 for hold in named_holds(decision):
-                    ops.append(('seat_holds', f'{name}: {hold}', 'append'))  # law: nothing-waits-silently
+                    ops.append(('release_limitations', f'{name}: {hold}', 'append'))
         elif step == 'auth':
             from .auth_failure import status as authentication_status, waiting as authentication_waiting
             from .turn_failure import error_hold
@@ -1572,10 +1575,13 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
     held, limit_unknown, move_reasons = limit_state(ship, selected, panes=panes)
     reading = Collection(ship, tmux, selected, readable, {}, {}, prefix=dict(pending=list(limit_unknown),
                       seat_holds=service_holds(ship.runtime)), suffix={}, slow={}, request_rows=request_rows)
+    # The admission file is immutable for this collection. The map dies with it: a later pass reads again.
+    admission_resolved = {}
     for seat in selected:
         ctx, ran = {}, []
         for step, _ in _steps_of(seat):
-            ran.append(result := _run_step(step, seat, ctx, store, attempts, latest))
+            ran.append(result := _run_step(step, seat, ctx, store, attempts, latest,
+                                           admission_resolved=admission_resolved))
             if result.stop:
                 break
         reading.steps[seat.name], reading.contexts[seat.name] = ran, ctx

@@ -145,6 +145,28 @@ def _seat_holds(items, *, detailed):
     return (group._replace(fallback=compact), _named(other, 'seats held', singular='seat held'))
 
 
+def _release_limitations(items, *, detailed):
+    """Count affected seats. One seat's gates are one release limitation, never one held seat each."""
+    by_seat, order = {}, []
+    for item in items:
+        seat, separator, rest = item.partition(': ')
+        gate, gate_separator, reason = rest.partition(': ')
+        if not separator or not gate_separator or not seat or not gate:
+            continue
+        if seat not in by_seat:
+            order.append(seat)
+            by_seat[seat] = []
+        by_seat[seat].append((gate, reason))
+    count = len(order)
+    summary = '1 release limitation' if count == 1 else f'{count} release limitations'
+    if detailed:
+        details = tuple(f'{seat}: {gate}: {reason}' for seat in order for gate, reason in by_seat[seat])
+        return Group(details, summary, count)
+    names = tuple(f'{seat} release limitation: {", ".join(gate for gate, _reason in by_seat[seat])}'
+                  for seat in order)
+    return Group(names, summary, count)
+
+
 def sections(facts, *, detailed=False) -> Headline:
     """Presentation only. Categories keep their full items and a shorter count."""
     past, near = [], []
@@ -228,6 +250,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.routes, 'on fallback'),
         _named(facts.screening, 'screenings', singular='screening'),
         _named(facts.brief_git, 'brief git alerts', singular='brief git alert'),
+        _release_limitations(facts.release_limitations, detailed=detailed),
         _named(facts.jail_sweeps, 'sandbox sweeps', singular='sandbox sweep'),
         _named(facts.check_failed, 'failed checks', singular='failed check'),
         _named(facts.check_unknown, 'checks unknown', singular='check unknown'),
