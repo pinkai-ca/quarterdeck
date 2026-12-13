@@ -1200,12 +1200,12 @@ def facts(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[tu
 # and the door step of a seat whose own pending or drop folder changed, over the slow steps kept from the last full
 # collection, then replays every seat's appends in step order: the facts are those a full collection would give.
 POST, SLOW, DOOR = 'post', 'slow', 'door'
-_HUMAN_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('auth', SLOW),
-                ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('human-held', SLOW),
-                ('human-wake', SLOW), ('stalled', POST), ('unarmed', POST))
-_CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('auth', SLOW),
-               ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('queue', SLOW), ('door', DOOR),
-               ('detached', POST))
+_HUMAN_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW),
+                ('admission', SLOW), ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW),
+                ('human-held', SLOW), ('human-wake', SLOW), ('stalled', POST), ('unarmed', POST))
+_CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('admission', SLOW),
+               ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('queue', SLOW),
+               ('door', DOOR), ('detached', POST))
 _SEAT_LISTS = ('waiting', 'needs_human', 'unarmed', 'stalled_turns', 'pending', 'routes', 'unknown', 'queue_unknown',
                'queue_diagnostics', 'compactions', 'turn_errors', 'output_limits', 'sign_in_failures', 'ending',
                'pane_obstructions', 'seat_holds', 'delivery_holds')
@@ -1287,6 +1287,13 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
                 ops.append(('seat_holds', hold, 'append'))  # law: nothing-waits-silently
             elif refused_pool := launch_pool_refusal(seat, launched):
                 ops.append(('seat_holds', refused_pool, 'append'))  # law: nothing-waits-silently
+        elif step == 'admission':
+            # Nonblocking holds of the admission this launch proved. A version match alone names nothing.
+            from .harness.claude_default_eligibility import decision_for_launch, named_holds
+            decision = decision_for_launch(getattr(seat, 'ship', None), ctx.get('launched'))
+            if decision is not None:
+                for hold in named_holds(decision):
+                    ops.append(('seat_holds', f'{name}: {hold}', 'append'))  # law: nothing-waits-silently
         elif step == 'auth':
             from .auth_failure import status as authentication_status, waiting as authentication_waiting
             from .turn_failure import error_hold
