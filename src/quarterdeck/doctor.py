@@ -24,6 +24,7 @@ from pathlib import Path
 from . import copy_state, credential, endpoint, fleet, harness as harnesses, install, post, providers, sandbox, servicectl, shutdown, watch
 from . import key_proof, keyfile
 from .drill import Check, wait_for
+from .headlines import disk_line
 from .harness import claude_sign_in
 from .harness.base import _version_in_runtime, program_version, program_where
 from .harness.capabilities import validate_selection
@@ -92,12 +93,25 @@ def checks(ship: Ship) -> list[Check]:
             found.append(records)
     low = watch.disks([ship.runtime, ship.workspace, Path(tempfile.gettempdir())])
     found.append(Check("disk", not low, "room on every filesystem the ship writes to" if not low
-                       else "nearly full: " + ", ".join(f"{mount} {pct}%" for mount, pct in low)))
+                       else "nearly full: " + ", ".join(disk_line(row) for row in low)))
     return found
 
 
+def _fully_counted(book, record) -> bool:
+    """True when the book can see both span tables and this record is in neither."""
+    try:
+        return not book.has_unread_span(Path(record))
+    except sqlite3.Error:
+        return False  # a span table the book cannot read: the ledger cannot tell
+
+
 def native_record_check(runtime: Path) -> Check | None:
-    """Count distinct ledger-known sources. Older books can lack the newer accounting tables."""
+    """Count distinct ledger-known sources. Older books can lack the newer accounting tables.
+
+    A gone source with no unread span left has been fully counted. It is reported apart and
+    does not fail the check. A gone source that still has an unread span stays a failure, and
+    so does one whose span the book cannot tell.
+    """
     from .harness.record_presence import source_present
     from .ledger import Ledger
 
@@ -115,16 +129,25 @@ def native_record_check(runtime: Path) -> Check | None:
             inventory = ("turns", "records", "record_launches", "record_accounting", "unread_spans",
                          "unread_projection_spans", "record_projection_usage")
             query = " UNION ".join(f"SELECT record FROM {table}" for table in inventory if table in tables)
-            missing = unreadable = 0
+            span_known = {'unread_spans', 'unread_projection_spans'} <= tables
+            missing = unreadable = pruned = 0
             for (record,) in book.db.execute(query):
                 present = source_present(record)
-                missing += present is False
-                unreadable += present is None
+                if present is None:
+                    unreadable += 1
+                elif present is False:
+                    if span_known and _fully_counted(book, record):
+                        pruned += 1
+                    else:
+                        missing += 1
     except FileNotFoundError:
         return None  # a ship with no ledger yet has no native records to check
     except (OSError, sqlite3.Error):
         return Check(name, False, "ledger record inventory unreadable")
-    return Check(name, not (missing or unreadable), f"{missing} missing \u00b7 {unreadable} unreadable")
+    detail = f"{missing} missing \u00b7 {unreadable} unreadable"
+    if pruned:
+        detail += f" \u00b7 {pruned} pruned after counting"
+    return Check(name, not (missing or unreadable), detail)
 
 
 def _subscription_identity(pool: Pool):

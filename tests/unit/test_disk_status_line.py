@@ -22,16 +22,21 @@ def test_a_synthetic_full_disk_reading_shows_on_the_status_line(running, monkeyp
 
     def synthetic_reading(path):
         asked.append(Path(path))
-        return SimpleNamespace(total=TOTAL, used=TOTAL * percent // 100, free=TOTAL - TOTAL * percent // 100)
+        free = TOTAL - TOTAL * percent // 100  # no reserve: writable free is the whole remainder
+        return SimpleNamespace(f_blocks=TOTAL, f_bfree=free, f_bavail=free, f_frsize=1)
 
-    monkeypatch.setattr(watch.shutil, 'disk_usage', synthetic_reading)
+    monkeypatch.setattr(watch.os, 'statvfs', synthetic_reading)
     facts = watch.facts(ship, running.seat.tmux)
     paths = [ship.runtime, ship.workspace, Path(tempfile.gettempdir())]
     assert asked == paths, 'the warning reads what the ship writes to: its runtime, its workspace and the temporary folder'
     mounts = list(dict.fromkeys(watch._mount(path) for path in paths))
-    assert facts.disks == ([(mount, percent) for mount in mounts] if warned else [])
+    free = TOTAL - TOTAL * percent // 100
+    assert facts.disks == ([(mount, percent, free) for mount in mounts] if warned else [])
     line = facts.line()
     if warned:
-        assert any(f'disk: {mount} {percent}%' in line for mount in mounts) or f'{len(mounts)} disk alerts' in line
+        detailed = any(f'disk: {mount} {percent}%' in line for mount in mounts)
+        assert detailed or f'{len(mounts)} disk alerts' in line
+        if detailed:
+            assert f'{free} bytes free to write' in line
     else:
         assert 'disk' not in line

@@ -98,6 +98,49 @@ def test_disks_names_only_the_nearly_full_filesystems(tmp_path: Path, monkeypatc
     assert len(found) == 1 and found[0][1] >= 0, "one filesystem is named once"
 
 
+def test_a_failed_disk_reading_is_skipped_and_a_reserve_uses_writable_room(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    def reading(path):
+        if path.name == 'missing':
+            raise OSError('synthetic statvfs failure')
+        # 100 blocks, 9 free to root, 4 free to a user. Used over the whole device is 91%.
+        # Used over writable room is 95%, and the user can write 16384 bytes, not the 36864 root can see.
+        return SimpleNamespace(f_blocks=100, f_bfree=9, f_bavail=4, f_frsize=4096)
+
+    monkeypatch.setattr(watch.os, 'statvfs', reading)
+    monkeypatch.setattr(watch, '_mount', lambda path: 'synthetic-root')
+    missing = tmp_path / 'missing'
+    assert watch.disks([missing, tmp_path, tmp_path]) == [('synthetic-root', 95, 16384)]
+    assert watch.disks([missing]) == []
+
+
+def test_usable_room_under_the_threshold_is_not_a_disk_failure(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    # Nonzero reserve, and used / (used + writable) stays under 90%: 80 / 90.
+    monkeypatch.setattr(watch.os, 'statvfs', lambda path: SimpleNamespace(
+        f_blocks=100, f_bfree=20, f_bavail=10, f_frsize=4096))
+    monkeypatch.setattr(watch, '_mount', lambda path: 'synthetic-root')
+    assert watch.disks([tmp_path]) == []
+
+
+def test_the_doctor_names_writable_free_space_when_usable_room_is_nearly_full(drydock, monkeypatch):
+    from types import SimpleNamespace
+
+    from quarterdeck import doctor
+    from quarterdeck.ship import load
+
+    # 110 blocks, 20 free to root, 10 free to a user: reserve 10. Used over the whole device is
+    # 81%, under the warning. Used over the room a user can write is 90%, and 40960 bytes are writable.
+    monkeypatch.setattr(watch.os, 'statvfs', lambda path: SimpleNamespace(
+        f_blocks=110, f_bfree=20, f_bavail=10, f_frsize=4096))
+    monkeypatch.setattr(watch, '_mount', lambda path: 'synthetic-root')
+    assert watch.disks([drydock]) == [('synthetic-root', 90, 40960)]
+    check = next(item for item in doctor.checks(load(drydock)) if item.name == 'disk')
+    assert not check.passed and check.detail == 'nearly full: synthetic-root 90%, 40960 bytes free to write'
+
+
 def test_ages_read_as_a_person_says_them():
     now = datetime.now(timezone.utc)
     assert watch._ago(now - timedelta(seconds=42), now) == "42s"

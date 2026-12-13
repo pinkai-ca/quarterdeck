@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 import tempfile
 from contextlib import contextmanager
@@ -729,7 +728,7 @@ class Facts:
     stalled_turns: list[str] = field(default_factory=list)  # a person's seat: open turn, no new step, watch off
     watch_absorptions: list[str] = field(default_factory=list)
     walls: list[str] = field(default_factory=list)
-    disks: list[tuple[str, int]] = field(default_factory=list)
+    disks: list[tuple[str, int] | tuple[str, int, int]] = field(default_factory=list)
     login: list[tuple[str, str]] = field(default_factory=list)
     queued: int = 0
     oldest_queued: int = 0
@@ -944,18 +943,27 @@ def ledger_walls(ship: Ship) -> list[str]:
             return [SCHEMA_BEHIND]
 
 
-def disks(paths: list[Path]) -> list[tuple[str, int]]:
-    """Filesystems the ship writes to that are nearly full, by mount and percent used."""
+def disks(paths: list[Path]) -> list[tuple[str, int, int]]:
+    """Filesystems the ship writes to that are nearly full.
+
+    Each row is the mount, the percent of usable room and the bytes a user can write.
+    Usable room is what df uses: used / (used + available), with available from statvfs
+    ``f_bavail``. Used over the whole device counts blocks reserved for root as room.
+    ``DISK_WARN`` keeps its meaning against the usable figure. A reading that fails is skipped.
+    """
     seen, found = set(), []
     for path in paths:
         try:
-            usage = shutil.disk_usage(path)
+            info = os.statvfs(path)
         except OSError:
             continue
-        used = usage.used / usage.total if usage.total else 0
+        used = (info.f_blocks - info.f_bfree) * info.f_frsize
+        available = info.f_bavail * info.f_frsize
+        room = used + available
+        ratio = used / room if room else 0
         mount = _mount(path)
-        if mount not in seen and used >= DISK_WARN:
-            found.append((mount, int(used * 100)))
+        if mount not in seen and ratio >= DISK_WARN:
+            found.append((mount, int(ratio * 100), available))
         seen.add(mount)
     return found
 

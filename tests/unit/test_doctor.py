@@ -49,6 +49,7 @@ def test_doctor_counts_only_distinct_absent_native_record_sources(drydock, capsy
             [(str(path), index, 'private-seat', 'sample', '') for index, path in enumerate(
                 (existing, missing, missing, retired, unreadable))])
         book.mark_record(missing, 'private-seat', 'sample', 'synthetic old reading')
+        book.mark_unread_span(missing, 'private-seat', 'sample', 10, 8, '2026-11-09T00:00:00+00:00')
 
     stat = Path.stat
 
@@ -69,14 +70,69 @@ def test_doctor_distinguishes_an_unreadable_ledger_from_missing_records(tmp_path
     assert not result.passed and result.detail == 'ledger record inventory unreadable'
 
 
-def test_doctor_counts_a_missing_record_known_only_from_launches(tmp_path):
+def test_a_missing_record_known_only_from_launches_is_pruned_when_fully_counted(tmp_path):
     source = tmp_path / 'absent.jsonl'
     at = datetime(2026, 12, 11, tzinfo=timezone.utc)
     with Ledger(tmp_path / 'ledger.sqlite') as book:
         assert book.provenance.remember(source, 'private-seat', 'sample', at)
         assert book.provenance.remember(source, 'private-seat', 'sample', at + timedelta(hours=1))
     result = doctor.native_record_check(tmp_path)
+    assert result.passed and result.detail == '0 missing · 0 unreadable · 1 pruned after counting'
+
+
+def test_a_gone_record_with_no_unread_span_is_pruned_after_counting(tmp_path):
+    source = tmp_path / 'absent.jsonl'
+    with Ledger(tmp_path / 'ledger.sqlite') as book:
+        book.mark_unread_span(source, 'private-seat', 'sample', 10, 8, '2026-11-09T00:00:00+00:00')
+        book.clear_unread_span(source)
+        book.db.execute(
+            "INSERT INTO turns (record, turn, seat, pool, order_id) VALUES (?, 1, 'private-seat', 'sample', '')",
+            (str(source),))
+        book.db.commit()
+    result = doctor.native_record_check(tmp_path)
+    assert result.passed and result.detail == '0 missing · 0 unreadable · 1 pruned after counting'
+
+
+def test_a_gone_record_with_an_unread_span_stays_missing(tmp_path):
+    source = tmp_path / 'absent.jsonl'
+    with Ledger(tmp_path / 'ledger.sqlite') as book:
+        book.mark_unread_span(source, 'private-seat', 'sample', 10, 8, '2026-11-09T00:00:00+00:00')
+    result = doctor.native_record_check(tmp_path)
     assert not result.passed and result.detail == '1 missing · 0 unreadable'
+
+
+def test_a_gone_record_with_a_projection_span_stays_missing(tmp_path):
+    source = tmp_path / 'absent.jsonl'
+    with Ledger(tmp_path / 'ledger.sqlite') as book:
+        book.mark_unread_span(source, 'private-seat', 'sample', 10, 8, '2026-11-09T00:00:00+00:00',
+                              resource='physical lines', unit='lines')
+    result = doctor.native_record_check(tmp_path)
+    assert not result.passed and result.detail == '1 missing · 0 unreadable'
+
+
+@pytest.mark.parametrize('dropped', ['unread_spans', 'unread_projection_spans'])
+def test_a_gone_record_stays_missing_when_the_ledger_cannot_tell_its_span(tmp_path, dropped):
+    source = tmp_path / 'absent.jsonl'
+    with Ledger(tmp_path / 'ledger.sqlite') as book:
+        book.db.execute(
+            "INSERT INTO turns (record, turn, seat, pool, order_id) VALUES (?, 1, 'private-seat', 'sample', '')",
+            (str(source),))
+        book.db.execute(f'DROP TABLE {dropped}')
+        book.db.commit()
+    result = doctor.native_record_check(tmp_path)
+    assert not result.passed and result.detail == '1 missing · 0 unreadable'
+
+
+def test_pruned_records_are_reported_apart_from_records_still_unread(tmp_path):
+    pruned, unread = tmp_path / 'pruned.jsonl', tmp_path / 'unread.jsonl'
+    with Ledger(tmp_path / 'ledger.sqlite') as book:
+        book.db.executemany(
+            "INSERT INTO turns (record, turn, seat, pool, order_id) VALUES (?, 1, 'private-seat', 'sample', '')",
+            [(str(pruned),), (str(unread),)])
+        book.mark_unread_span(unread, 'private-seat', 'sample', 10, 8, '2026-11-09T00:00:00+00:00')
+        book.db.commit()
+    result = doctor.native_record_check(tmp_path)
+    assert not result.passed and result.detail == '1 missing · 0 unreadable · 1 pruned after counting'
 
 
 def test_doctor_reads_a_ledger_without_launch_or_accounting_tables(tmp_path):

@@ -31,6 +31,14 @@ def _plain(text):
     return ' '.join(text.split())
 
 
+def disk_line(row) -> str:
+    """Mount, percent of usable room, and the bytes a user can write when that figure is known."""
+    text = f'{row[0]} {row[1]}%'
+    if len(row) > 2:
+        text += f', {row[2]} bytes free to write'
+    return text
+
+
 def _named(items, label, format_item=str, *, singular=None):
     items = tuple(_plain(format_item(item)) for item in items)
     if len(items) == 1 and singular:
@@ -163,7 +171,7 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.sign_in_failures, 'sign-in failures', singular='sign-in failure'),
         _named(facts.usage_errors, 'usage evidence needs human'),
         _named(facts.login, 'login needed', lambda row: f'{row[0]} login needed by {row[1]}'),
-        _named(facts.disks, 'disk alerts', lambda row: f'disk: {row[0]} {row[1]}%', singular='disk alert'),
+        _named(facts.disks, 'disk alerts', lambda row: f'disk: {disk_line(row)}', singular='disk alert'),
         _named(getattr(facts, 'local_engines', ()), 'local engines', singular='local engine'),
         _named(facts.held, 'held at limit', lambda name: f'{name} held at limit', singular='limit hold'),
         _named(getattr(facts, 'program_hold_alerts', ()), 'unreadable program holds', singular='unreadable program hold'),
