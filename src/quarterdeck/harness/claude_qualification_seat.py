@@ -39,6 +39,14 @@ TAKE_SECONDS = 25
 # The restart stage's checkpoint wait, after its close: shorter than the others, so that the probe's job (RESTART, 90 s)
 # still runs at the stop however long the acknowledgement and close waits took (25 + 25 + 15 s).
 RESTART_CHECKPOINT_SECONDS = 15
+# The queue stage's waits, in order. Each starts unreached; a wait the stage reaches is proved, expired or stopped.
+QUEUE_WAITS = ('working tool', 'first enqueue', 'working queue', 'root turn', 'busy watch', 're-arm', 'callback')
+UNREACHED = dict(outcome='unreached', polls=0, elapsed_ms=0, read=(), rows={})
+WATCH_COUNTS = ('starts', 'enqueues', 'closes')  # evidence.watch_progress's counts, by name
+# A watch reading that is not counts: no joined record to read, or one that would not decode. The driver still
+# paces on (0, 0, 0); the trace keeps the word, never those zeros.
+WATCH_UNAVAILABLE = 'record unavailable'
+WATCH_UNREADABLE = 'record unreadable'
 # A record read covers startup and a first turn, measured at 0.2 to 0.9 MB on 2.1.331 and 2.1.333. It is bounded on
 # its own: saved evidence keeps its case's capture_bound, and a read past this bound is its own hold, never
 # 'unreadable'.
@@ -340,6 +348,8 @@ class Collector:
         self.launch_failure = None  # the fixed cause of a failed start, and the pool's sign-in read after it
         self.bound_session = None  # a new conversation's session, as its launch named it: its record must be it
         self.waits = {}  # the restart stage's waits by name: outcome, polls, time and the rows read (shapes.wait)
+        self.queue_waits = {}  # the queue stage's waits by name, the same way, with the watch counts last read
+        self.last_progress = None  # the last watch counts a wait read (watch_progress)
         self.input_outcome = None  # the current input's own reading (submitted_now), once its transport began
 
     def wait(self, ticket, observe, *, deadline=None):
@@ -464,7 +474,7 @@ class Collector:
             turn=self.baseline_turn, ready=self.baseline_ready, resume=self.resume_record,
             resume_checked=self.resume_checked, cleanup=found[0] if found else None, attempt=self.baseline_attempt,
             failures=self.failures, frames=self.frames, remote=self.remote, launch_failure=self.launch_failure,
-            waits=getattr(self, 'waits', None))
+            waits=getattr(self, 'waits', None), queue_waits=getattr(self, 'queue_waits', None))
 
     def capture(self, name, fields):
         case = forms.BY_NAME[name]
@@ -1077,33 +1087,39 @@ class Collector:
         return None
 
     def queue_input(self, ticket):
-        if self.wait(ticket, self.working_tool) is None:
+        """The queue stage. Each of its waits is kept by name in self.queue_waits (shapes 'queue_waits'): proved,
+        expired, stopped (a raise inside it), or unreached (the stage ended before it, or its condition was not met).
+        The waits, their predicates, bounds and order, and what each one decides, are the stage's own."""
+        self.queue_waits = {name: dict(UNREACHED) for name in QUEUE_WAITS}
+        kept = self.queue_waits
+        if self.stage_wait(ticket, 'working tool', self.working_tool, kept=kept) is None:
             raise Stop('working tool unconfirmed')
         # While the foreground Bash holds the turn, the first ship message completes the armed watch. Its enqueue
         # comes before the queue input, since a watch completion is absorbed only with the queue empty.
         self.ship_message('first')
-        self.wait(ticket, lambda: self.watch_progress()[1] >= 1)
+        self.stage_wait(ticket, 'first enqueue', lambda: self.watch_progress()[1] >= 1, kept=kept)
         try:
             self.press_input(ticket)
-            if joined := self.wait(ticket, lambda: self.queue_frame()):
+            if joined := self.stage_wait(ticket, 'working queue', lambda: self.queue_frame(), kept=kept):
                 yield joined
         finally:
             # Local release only. The foreground tool has its own bounded timeout.
             (self.seat.ship.workspace / '.qualification-release').touch(exist_ok=False)
-        if proof := self.wait(ticket, lambda: self.record_capture('root-turn')):
+        if proof := self.stage_wait(ticket, 'root turn', lambda: self.record_capture('root-turn'), kept=kept):
             yield proof
         if proof := self.record_capture('queue-settlement'):
             yield proof
         if self.composer_frames.keys() == evidence.COMPOSER_FRAMES:
             if proof := self.capture('composer', {'launch': self.launch, 'frames': dict(self.composer_frames)}):
                 yield proof
-        if proof := self.wait(ticket, lambda: self.record_capture('busy-watch')):
+        if proof := self.stage_wait(ticket, 'busy watch', lambda: self.record_capture('busy-watch'), kept=kept):
             yield proof
         # The watch re-arms on its own instruction; the second message wakes its one callback turn, which re-arms
         # it again (own-watch, proved once the manual compaction restores it).
-        if self.wait(ticket, lambda: self.watch_progress()[0] >= 2):
+        if self.stage_wait(ticket, 're-arm', lambda: self.watch_progress()[0] >= 2, kept=kept):
             self.ship_message('second')
-            self.wait(ticket, lambda: self.watch_progress()[0] >= 3 and self.watch_progress()[2] >= 1)
+            self.stage_wait(ticket, 'callback',
+                            lambda: self.watch_progress()[0] >= 3 and self.watch_progress()[2] >= 1, kept=kept)
 
     def queue_frame(self):
         if found := self.inspect():
@@ -1161,13 +1177,22 @@ class Collector:
                                                subject='Qualification watch probe')
 
     def watch_progress(self):
+        """The driver's pacing counts, (0, 0, 0) when the record cannot be read, exactly as before. The reading
+        itself is kept for the wait that made it (stage_wait): the counts of a successful read, or the fixed word of
+        an unavailable one, never the fallback zeros."""
+        self.last_progress = None
+        self.last_progress = reading = self.watch_reading()
+        return reading if isinstance(reading, tuple) else (0, 0, 0)
+
+    def watch_reading(self):
+        """The watch counts of the current record read, or 'record unavailable' or 'record unreadable'."""
         found = self.record()
         if found is None:
-            return 0, 0, 0
+            return WATCH_UNAVAILABLE
         try:
-            return evidence.watch_progress(found[1]['record'], self.launch, found[1]['session'])
+            return tuple(evidence.watch_progress(found[1]['record'], self.launch, found[1]['session']))
         except (ValueError, RecursionError):
-            return 0, 0, 0
+            return WATCH_UNREADABLE
 
     def restart(self, ticket):
         """A background Bash acknowledged at its start, its turn closed while it runs, then the candidate stopped and
@@ -1205,15 +1230,18 @@ class Collector:
         if proof := self.wait(ticket, lambda: self.record_capture('bash-restart', before=before)):
             yield proof
 
-    def stage_wait(self, ticket, name, observe, *, deadline=None):
-        """One named wait of the restart stage, as wait() runs it, kept with its outcome, its polls, its time and the
-        record rows its last reading looked at: which wait expired, never a shared reason."""
+    def stage_wait(self, ticket, name, observe, *, deadline=None, kept=None):
+        """One named wait of a stage, as wait() runs it, kept with its outcome, its polls, its time, the record rows
+        its last reading looked at and the watch counts it last read: which wait expired, never a shared reason. KEPT
+        is the stage's own record of its waits: the restart stage's (self.waits) unless another is given."""
         polls, began, result, outcome = 0, time.monotonic(), None, 'stopped'  # a raise inside the wait: 'stopped'
         self.restart_read = ((), None)
+        self.last_progress = None
 
         def counted():
             nonlocal polls
             polls += 1
+            self.last_progress = None  # each poll keeps only its own reading
             return observe()
 
         try:
@@ -1221,8 +1249,13 @@ class Collector:
             outcome = 'proved' if result else 'expired'
         finally:
             read, rows = self.restart_read
-            self.waits[name] = dict(outcome=outcome, polls=polls, elapsed_ms=round((time.monotonic() - began) * 1000),
-                                    read=tuple(read), rows={index: rows[index] for index in read} if rows else {})
+            item = dict(outcome=outcome, polls=polls, elapsed_ms=round((time.monotonic() - began) * 1000),
+                        read=tuple(read), rows={index: rows[index] for index in read} if rows else {})
+            if isinstance(self.last_progress, tuple):
+                item['progress'] = dict(zip(WATCH_COUNTS, self.last_progress))
+            elif self.last_progress in (WATCH_UNAVAILABLE, WATCH_UNREADABLE):
+                item['progress'] = self.last_progress
+            (self.waits if kept is None else kept)[name] = item
         return result
 
     def restart_reached(self, step):

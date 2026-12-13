@@ -354,7 +354,14 @@ checkpoint wait follows and stops nothing: bash-restart judges the cost
 checkpoint between the close and the kill as its own check, so its absence
 holds that case alone. Format 4 keeps each of these waits under
 `restart_waits`: its outcome, its polls and time, and the 1-based rows its
-last reading looked at, with their shapes.
+last reading looked at, with their shapes. The queue stage keeps its own
+waits the same way under `queue_waits`: the working tool, the first enqueue,
+the working queue, the root turn, busy watch, the re-arm and the callback.
+Each is proved, expired, stopped or unreached. The watch waits also keep
+what their last poll read: its three watch counts, or `record unavailable`
+or `record unreadable` where the record could not be read, never the zeros
+the driver paces on then. These waits only pace the stage; no case is proved
+by one. The stage's waits, their bounds and what each decides are unchanged.
 
 Each format distinguishes an accepted prefix from an unconfirmed baseline
 reading. They show available readings in file order from the saved prefix,
