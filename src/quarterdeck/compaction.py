@@ -586,13 +586,39 @@ ARM_UNCERTAINTIES = ('task notification queue unresolved', 'input queued', 'reco
                      'screen interrupted', 'program starting')
 
 
-def arm_uncertainty(state, recovery_held, screen):
+def _counted_turn(seat, data, record, reading):
+    """Under post admission, only the crew reply the carriage proves, still reserved in this attested turn."""
+    from . import delivery_hold, handoff_refresh
+
+    if seat.session.human or not data.get('reserved') or not reading.turn or not reading.state.last_input_at:
+        return False
+    runtime = seat.ship.runtime
+    try:
+        store = post.Store(runtime)
+        chosen = seat._carry_selection(store, post.Attempts(runtime))
+        roots = chosen.selection.roots
+        reply = current_reply(seat, store, roots, chosen.refused).handoff
+        if (reply is None or reply != seat._newest_self_order(roots, chosen.refused)
+                or not handoff_refresh.threshold_reserves(seat, store.get(reply.re), reply, data)):
+            return False
+        evidence = delivery_hold.publication(delivery_hold.load(runtime, seat.name), reply.id)
+        info = record.stat()
+        latest = reading.state.last_input_at
+        turn = dict(record=str(record), file=[info.st_dev, info.st_ino], conversation=reading.conversation,
+                    turn=reading.turn, input_at=latest.isoformat(), start=seat.launched().start)
+        return evidence is not None and latest <= reply.at and evidence.get('turn') == turn
+    except (ShipError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def arm_uncertainty(state, recovery_held, screen, *, ignore_waiting=False):
     """The first reason readiness cannot arm, in fixed words (ARM_UNCERTAINTIES), or None."""
-    if state.queue_error:
+    if not ignore_waiting and state.queue_error:
         return ARM_UNCERTAINTIES[0]
     for reason, found in zip(ARM_UNCERTAINTIES[1:], (
-            lambda: state.queued, lambda: recovery_held, lambda: screen is None, lambda: screen.working is None,
-            lambda: screen.box != '', lambda: screen.queued, lambda: screen.unknown, lambda: screen.interruption,
+            lambda: not ignore_waiting and state.queued, lambda: recovery_held, lambda: screen is None,
+            lambda: screen.working is None, lambda: not ignore_waiting and screen.box != '',
+            lambda: not ignore_waiting and screen.queued, lambda: screen.unknown, lambda: screen.interruption,
             lambda: screen.starting)):
         if found():
             return reason
@@ -620,7 +646,10 @@ def arm(seat, revision, report, binding):
         from .door import Door
         state, screen = reading.state, Door(seat).screen()
         # The tool state is not asked here: the gate reads it once, after the turn has ended.
-        if (uncertain := arm_uncertainty(state, recovery.held(seat), screen)) is not None:
+        waiting = state.queue_error or state.queued or screen is not None and (screen.box != '' or screen.queued)
+        ignore = bool(waiting) and _counted_turn(seat, data, record, reading)
+        uncertain = arm_uncertainty(state, recovery.held(seat), screen, ignore_waiting=ignore)
+        if uncertain is not None:
             # Kept against this exact attestation, which stays unarmed, in place of the provisional reason.
             intent['refused'] = data['reason'] = f'readiness refused: {uncertain}'
             save(runtime, seat.name, data)
@@ -674,7 +703,14 @@ def obstruction(seat, data, record, reading):
                and state.last_input_at is not None and turn.started <= state.last_input_at <= turn.ended
                for turn in state.completed_turns[-1:]):
         return 'exact timed completion not proved'
-    if state.queue_error or state.queued:
+    # Reuse this one decision only within the admitted gate. An ordinary empty reading needs no extra inventory.
+    from functools import cache
+
+    @cache
+    def counted():
+        return _counted_turn(seat, data, record, reading)
+
+    if (state.queue_error or state.queued) and not counted():
         return 'queue unknown or queued; automatic fresh held'
     if recovery.held(seat) or pending.active(seat):
         return 'recovery or delivery uncertainty; automatic fresh held'
@@ -694,7 +730,16 @@ def obstruction(seat, data, record, reading):
     # The tool state, once, from the one proof relaunch, failover and select use: the record first, the screen
     # second where the record cannot say. Never from this protocol's own reading.
     proved = idle.reading(seat)
-    hold = proved.hold
+    hold, witness = proved.hold, proved.witness
+    if hold is not None and hold.dimension in ('queue-pending', 'queue-unknown', 'queue-unrecorded') and counted():
+        # A queue can mask a second hold. Recheck the same execution state without that one dimension.
+        hold = idle.check(proved.state, ignore_waiting=True)
+        if hold is not None and hold.dimension == 'tools-unknown':
+            from dataclasses import replace
+            rest = replace(proved.state, queued=(), queue_error=None)
+            _, hold, _ = idle.second(seat, rest, hold)
+            if hold is None:
+                witness = idle.RECORD_AND_SCREEN
     if hold is not None:
         if hold.dimension == 'tools-unknown':
             data['manual'] = f'{GATE_UNKNOWN} ({hold.reason}); choose an idle break'
@@ -703,10 +748,10 @@ def obstruction(seat, data, record, reading):
             data['manual'] = None
         return f'{hold.reason}; automatic fresh held'
     data['manual'] = None
-    data['witness'] = proved.witness
+    data['witness'] = witness
     screen = Door(seat).screen()
-    if (screen is None or screen.box != '' or screen.working is not False or screen.queued
-            or screen.unknown or screen.interruption or screen.starting):
+    if (screen is None or screen.working is not False or screen.unknown or screen.interruption or screen.starting
+            or (screen.box != '' or screen.queued) and not counted()):
         return 'composer/queue not proved empty and idle'
     return None
 
