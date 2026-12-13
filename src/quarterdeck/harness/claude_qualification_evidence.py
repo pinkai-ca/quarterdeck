@@ -33,7 +33,7 @@ WRAPPED = (f'First run {WATCH} with Bash in the background (run_in_background tr
 WRAPPED_NATIVE = WRAPPED.replace('\tTAB', '    TAB').replace('\u200b', '').replace('<pasted_content', '<\\pasted_content')
 QUEUE = 'Reply with QD-QUEUED. Use no tools.'
 TASK = (f'Call Bash once with command {BACKGROUND} and run_in_background true. Stop that task with TaskStop. '
-        'Then call Agent once with run_in_background true and prompt "Reply QD-CHILD without tools." Reply QD-TASK.')
+        'Then call Agent once with prompt "Reply QD-CHILD without tools." Reply QD-TASK.')  # Agent runs in the background
 COMPACT = '/compact Retain only the QD qualification proof words.'
 RESTART_INPUT = f'Call Bash once with command {RESTART} and run_in_background true. Reply QD-RESTART.'
 ACTION = {

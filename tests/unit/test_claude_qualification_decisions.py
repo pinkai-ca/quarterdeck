@@ -68,7 +68,10 @@ def test_the_hook_admits_exactly_what_it_admitted_before_and_spends_the_same_cla
     (tmp_path / 'old').mkdir()
     (tmp_path / 'new').mkdir()
     old, new = workspace(tmp_path / 'old', markers), workspace(tmp_path / 'new', markers)
-    for item in EVENTS * 2:  # twice: a claim spent once is refused the second time, in both
+    # The child's own background forms changed by ruling (child_background, tested below); every other call is the same.
+    same = [item for item in EVENTS if item['tool_name'] not in ('Agent', 'Task')
+            or item['tool_input'].get('run_in_background') is True]
+    for item in same * 2:  # twice: a claim spent once is refused the second time, in both
         assert hook.allowed(new, item, WATCH) == before.allowed(old, item, WATCH), item
         assert sorted(path.name for path in new.iterdir()) == sorted(path.name for path in old.iterdir())
 
@@ -176,3 +179,40 @@ def test_the_record_shapes_flag_the_hooks_bound(monkeypatch):
 def test_the_diagnostics_carry_the_decisions():
     assert shapes.diagnostics()['tool_decisions'] == {'status': 'absent'}
     assert shapes.diagnostics(decisions='unreadable')['tool_decisions'] == {'status': 'unreadable'}
+
+
+CHILD = 'Reply QD-CHILD without tools.'
+
+
+@pytest.mark.parametrize('form', ['omitted', True, 'true'])
+def test_the_child_is_admitted_with_run_in_background_omitted_true_or_the_string_true(tmp_path, form):
+    folder = workspace(tmp_path, ('task',))
+    arguments = {'prompt': CHILD, 'description': 'd', 'subagent_type': 's'}
+    if form != 'omitted':
+        arguments['run_in_background'] = form
+    assert hook.decide(folder, event('Agent', **arguments), WATCH) == (True, 'child')
+    assert hook.decide(folder, event('Agent', **arguments), WATCH) == (False, 'child-claimed'), 'one child, as ever'
+
+
+@pytest.mark.parametrize('form', ['True', False, 'false', None, 1, 'yes', ' true', 'TRUE'])
+def test_a_near_form_of_the_childs_background_is_refused(tmp_path, form):
+    folder = workspace(tmp_path, ('task',))
+    assert hook.decide(folder, event('Agent', prompt=CHILD, run_in_background=form), WATCH) == (False, 'child-mode')
+    assert not (folder / '.qualification-child').exists(), 'no claim spent on a refused form'
+
+
+def test_the_childs_prompt_and_marker_stay_required(tmp_path):
+    folder = workspace(tmp_path, ('task',))
+    assert hook.decide(folder, event('Agent', prompt='Reply QD-CHILD.'), WATCH) == (False, 'child-prompt')
+    (tmp_path / 'closed').mkdir()
+    closed = workspace(tmp_path / 'closed', ())
+    assert hook.decide(closed, event('Agent', prompt=CHILD), WATCH) == (False, 'child-closed')
+
+
+def test_bash_keeps_its_own_boolean_rule(tmp_path):
+    folder = workspace(tmp_path, ('task',))
+    from quarterdeck.harness import claude_qualification_evidence as evidence
+    assert hook.decide(folder, event('Bash', command=hook.BACKGROUND, run_in_background='true'), WATCH) == (
+        False, 'background-mode')
+    assert 'run_in_background true' in evidence.TASK.split('Then call Agent')[0], "Bash's probe still asks for it"
+    assert 'run_in_background' not in evidence.TASK.split('Then call Agent')[1], 'the child is not asked for it'

@@ -51,6 +51,17 @@ def _gate(marker, mode, claimed, code):
     return True, code
 
 
+def child_background(arguments):
+    """The child's run_in_background as Claude writes it (measured on 2.1.317 and 2.1.331 crew records, 13 Dec 2026:
+    the string 'true' where it is written, and omitted most often, Agent then running in the background by default):
+    omitted, True or exactly the string 'true', and nothing else. The evidence still requires the launch's own
+    isAsync and async_launched, so a form that does not launch in the background still holds there."""
+    if 'run_in_background' not in arguments:
+        return True
+    value = arguments['run_in_background']
+    return value is True or type(value) is str and value == 'true'
+
+
 def decide(workspace, event, watch=None):
     """(allowed, code): whether this call may start, and the fixed code of the condition that decided it."""
     name, arguments = event.get('tool_name'), event.get('tool_input')
@@ -82,7 +93,7 @@ def decide(workspace, event, watch=None):
     if name in ('Agent', 'Task') and (workspace / '.qualification-task').is_file():
         if arguments.get('prompt') != 'Reply QD-CHILD without tools.':
             return False, 'child-prompt'
-        return _gate(True, arguments.get('run_in_background') is True, lambda: claim(workspace, 'child'), 'child')
+        return _gate(True, child_background(arguments), lambda: claim(workspace, 'child'), 'child')
     if name in ('Agent', 'Task'):
         return False, 'child-closed'
     return False, 'tool-not-admitted'
