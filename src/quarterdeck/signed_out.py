@@ -18,15 +18,29 @@ never onto a key paid by use while a subscription is not proved spent, and never
 Where none is eligible, or the seat names no other, the hold is written here, fresh for a few seconds and refreshed on
 every pass while it stands, and the status line names it (law: nothing-waits-silently). Nothing signs in, nothing is
 typed, and no seat is moved back by this module: the move back to an earlier subscription is the failover's own.
+
+The seat remembers each subscription it was observed signed out on (``trusted_files.SIGNED_OUT_POOLS``), across
+passes, moves and restarts of the service, so that two signed-out subscriptions are never moved between on every
+pass. Each is bound to the identity of that pool's credential file, read by ``stat`` alone (device, inode, size and
+times): nothing of the file's content is read, copied or kept. A remembered subscription is never an automatic
+destination of the seat (quota.candidate_pools, and the move back from a key). It is forgotten only once that pool
+is proved signed in again: its credential file changed, or a turn the adapter proves successful ended on a launch on
+it after the sign-out was observed. Starting a launch there proves nothing. Where every other subscription the seat
+names is remembered, the seat moves nowhere and the status line names each of them as needing the human's sign-in.
+A seat in a session a human owns is never observed, so it remembers nothing.
 """
 
 from __future__ import annotations
 
-from . import move_hold
+from datetime import datetime
+import json
+
+from . import durable, move_hold, trusted_files
 
 FILE = 'signed-out.json'
 NO_DESTINATION = 'no other subscription it names is open'
 SINGLE = 'it names no other subscription'
+EVERY = 'every other subscription it names is signed out'
 LOGIN = 'login'  # the door's reading of every adapter's measured sign-in screen
 
 
@@ -65,6 +79,7 @@ def observe(service, seat, why: str | None) -> None:
     launched = seat.launched() if why else None
     if why and launched is not None and eligible(seat):
         seen[seat.name] = (launched.pane, launched.pid, launched.at, why)
+        remember(seat, launched, why)
     else:
         seen.pop(seat.name, None)
 
@@ -80,6 +95,155 @@ def observed(service, seat) -> str | None:
 
 def path(seat):
     return seat.trusted / FILE
+
+
+# The memory of the subscriptions a seat was observed signed out on.
+
+UNKNOWN = None  # a credential file that could not be read: no change is judged on it
+
+
+def memory_path(seat):
+    return seat.trusted / trusted_files.SIGNED_OUT_POOLS
+
+
+def _credential_file(pool):
+    from . import credential
+    return credential.pool_file(pool)
+
+
+def identity(pool):
+    """The pool's credential file's identity, by stat alone: 'none' for a pool that shares no file, 'missing' for one
+    that is not there, UNKNOWN for one that cannot be read. Its content is never opened."""
+    try:
+        source = _credential_file(pool) if pool is not None else None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return UNKNOWN
+    if source is None:
+        return 'none'
+    try:
+        info = source.stat()
+    except FileNotFoundError:
+        return 'missing'
+    except OSError:
+        return UNKNOWN
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _load(seat) -> dict:
+    try:
+        data = json.loads(memory_path(seat).read_text())
+        pools = data['pools']
+        if data.get('version') != 1 or not isinstance(pools, dict):
+            return {}
+        return {name: entry for name, entry in pools.items()
+                if isinstance(name, str) and isinstance(entry, dict) and isinstance(entry.get('launch'), str)
+                and isinstance(entry.get('observed'), str) and isinstance(entry.get('cause'), str)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
+def _save(seat, pools: dict) -> None:
+    target = memory_path(seat)
+    try:
+        if not pools:
+            target.unlink(missing_ok=True)
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        durable.replace_file(target, json.dumps(dict(version=1, pools=pools), sort_keys=True) + '\n')
+    except OSError:
+        pass  # the next observation writes it again; the status line still names the human
+
+
+def _pool(seat, name):
+    try:
+        return seat.ship.pools[name]
+    except (KeyError, AttributeError, TypeError):
+        return None
+
+
+def _changed(seat, name, entry) -> bool:
+    """Whether the pool's credential file is no longer the one the sign-out was observed on."""
+    now = identity(_pool(seat, name))
+    return now is not UNKNOWN and entry.get('identity') is not UNKNOWN and now != entry.get('identity')
+
+
+def remember(seat, launched, why: str) -> None:
+    """Keep the subscription this launch was observed signed out on, bound to its credential file's identity. A
+    launch whose subscription was proved signed in again since (its file changed) is not remembered a second time:
+    its own sign-in screen may stand until it is relaunched."""
+    name = getattr(launched, 'pool', None)
+    if not isinstance(name, str) or name != getattr(seat.pool, 'name', None):
+        return
+    pools = _load(seat)
+    entry = pools.get(name)
+    if entry is not None and entry['launch'] == launched.at:
+        return  # observed on this launch already, standing or proved signed in since
+    pools[name] = dict(identity=identity(seat.pool), launch=launched.at,
+                       observed=datetime.now().astimezone().isoformat(), cause=why)
+    _save(seat, pools)
+
+
+def _succeeded_since(seat, launched, observed: str) -> bool:
+    """A turn the adapter proves successful, ended on this launch after the sign-out was observed: launching alone
+    proves nothing."""
+    try:
+        since = max(datetime.fromisoformat(observed), datetime.fromisoformat(launched.at))
+        if since.tzinfo is None:
+            return False
+        record = seat.record()
+        state = seat.harness.state(record) if record is not None else None
+    except Exception:
+        return False
+    return any(turn.successful is True and turn.ended is not None and turn.ended > since
+               for turn in getattr(state, 'completed_turns', None) or ())
+
+
+def settle(seat) -> None:
+    """Forget each remembered subscription proved signed in again, and each the seat no longer names."""
+    pools = _load(seat)
+    if not pools:
+        return
+    launched = seat.launched()
+    current = getattr(launched, 'at', None)
+    kept = {}
+    for name, entry in pools.items():
+        if name not in seat.spec.pools:
+            continue
+        if entry.get('cleared'):
+            if entry['launch'] == current:
+                kept[name] = entry  # proved signed in on this very launch: never remembered again on it
+            continue
+        if _changed(seat, name, entry):
+            if entry['launch'] == current:
+                kept[name] = dict(entry, cleared='its credential file changed')
+            continue
+        if (launched is not None and launched.pool == name
+                and _succeeded_since(seat, launched, entry['observed'])):
+            continue
+        kept[name] = entry
+    if kept != pools:
+        _save(seat, kept)
+
+
+def remembered(seat) -> tuple[str, ...]:
+    """The subscriptions the seat names that it was observed signed out on and that are not proved signed in again,
+    in its declared order. A seat in a session a human owns remembers none."""
+    if getattr(getattr(seat, 'session', None), 'human', False):
+        return ()
+    pools = _load(seat)
+    if not pools:
+        return ()
+    return tuple(name for name in seat.spec.pools
+                 if (entry := pools.get(name)) is not None and not entry.get('cleared')
+                 and not _changed(seat, name, entry))
+
+
+def every_other_remembered(seat) -> bool:
+    """Whether every other subscription the seat names is remembered as signed out."""
+    from . import quota
+    others = [name for name in quota.subscriptions(seat) if name != seat.pool.name]
+    held = set(remembered(seat))
+    return bool(others) and all(name in held for name in others)
 
 
 def publish(seat, why: str, detail: str) -> None:
@@ -104,11 +268,27 @@ def clear(seat) -> None:
 
 
 def line(seat) -> str | None:
-    """The status line's words for a signed-out seat the service holds where it is, or None."""
+    """The status line's words for a signed-out seat the service holds where it is, naming every subscription it is
+    remembered signed out on; or, for a seat working elsewhere, the subscriptions it passes over; or None."""
+    try:
+        names = remembered(seat)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        names = ()
     try:
         data = move_hold._fresh(seat, path(seat))
         if data['source'] != seat.pool.name or not isinstance(data['cause'], str) or not isinstance(data['detail'], str):
-            return None
+            data = None
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return None
-    return f"{seat.name}: signed out ({data['cause']}); {data['detail']}; needs the human to sign in"
+        data = None
+    if data is not None:
+        others = tuple(name for name in names if name != seat.pool.name)
+        if not others:
+            return f"{seat.name}: signed out ({data['cause']}); {data['detail']}; needs the human to sign in"
+        named = ', '.join((seat.pool.name, *others))
+        if data['detail'].startswith(EVERY):  # naming each one says it, within the line's width
+            return f"{seat.name}: signed out ({data['cause']}); needs the human to sign in to {named}"
+        return f"{seat.name}: signed out ({data['cause']}); {data['detail']}; needs the human to sign in to {named}"
+    if names:
+        # A subscription passed over until he signs in is named, wherever the seat works (law: nothing-waits-silently).
+        return f"{seat.name}: {', '.join(names)} signed out, passed over; needs the human to sign in"
+    return None

@@ -36,6 +36,7 @@ ALARMS = ('human-alert.json', 'unconfirmed-delivery-alert.json', 'selection-aler
 RETIRING = 'retiring.json'
 REFUSED_RELAUNCH = 'relaunch-refused.json'  # a relaunch refused while the old program was ending, until up succeeds
 MOVE_HOLD = 'move-hold.json'
+SIGNED_OUT_POOLS = 'signed-out-pools.json'  # the subscriptions the seat was observed signed out on (signed_out)
 JAIL_HELD = 'jail-held.json'  # a seat's old sandbox that did not end at its stop: the seat is held until it has
 JAIL_STOPPING = 'jail-stopping.json'  # the seat's own stop is ending its sandbox now: the sweep leaves it to that stop
 JAIL_SWEPT = 'jail-swept.json'  # the stray sandboxes of this seat the sweep ended, within the last day

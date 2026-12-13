@@ -33,7 +33,8 @@ def _declared(seat, name: str):
 
 def candidate_pools(seat) -> tuple[str, ...]:
     """Later declared choices, then earlier choices, excluding the current pool and any whose key is missing or
-    refused: a launch there would be refused, so a seat with no other choice is held at its limit and the line says so.
+    refused: a launch there would be refused, so a seat with no other choice is held at its limit and the line says so;
+    and excluding every subscription the seat is remembered signed out on (signed_out), until it is signed in again.
 
     Every pool paid by a key comes after every other, each kind in that same order: a key is the seat's fallback
     only when every subscription it names is spent for it (``destination`` and ``key_wait`` decide that)."""
@@ -42,7 +43,10 @@ def candidate_pools(seat) -> tuple[str, ...]:
     if source not in pools:
         return ()  # automatic moves require a declared source in the ordering
     current = pools.index(source)
-    ordered = [name for name in pools[current + 1:] + pools[:current] if keyfile.usable(seat.ship.pool(name))]
+    from . import signed_out
+    passed = signed_out.remembered(seat)  # observed signed out and not proved signed in again: never a destination
+    ordered = [name for name in pools[current + 1:] + pools[:current]
+               if name not in passed and keyfile.usable(seat.ship.pool(name))]
     keys = [name for name in ordered if by_key(seat.ship.pool(name))]
     return tuple(name for name in ordered if name not in keys) + tuple(keys)
 

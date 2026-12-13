@@ -1296,7 +1296,7 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest) -> _Step:
                 ops.append(('sign_in_failures', f"{name}: {reason}", 'append'))  # law: nothing-waits-silently
                 if not authentication_waiting(reason):
                     ops.append(('needs_human', name, 'append'))
-            if held := signed_out.line(seat):  # signed out, and no other subscription it names takes it
+            if held := signed_out.line(seat):  # signed out and held, or a subscription it passes over signed out
                 ops.append(('needs_human', name, 'once'))
                 ops.append(('seat_holds', held, 'append'))  # law: nothing-waits-silently
             if getattr(seat.session, 'human', False) and (hold := error_hold(seat)):

@@ -3805,6 +3805,7 @@ class Service:
                     quota.observe_key_refusal(book, seat, commit=False)
             except (OSError, ValueError) as error:
                 self.log('failover', seat=seat.name, skipped=f'key refusal unread: {type(error).__name__}')
+        signed_out.settle(seat)  # forget each subscription proved signed in again since it was observed signed out
         signed = signed_out.observed(self, seat)
         if signed is None:
             signed_out.clear(seat)
@@ -3889,7 +3890,8 @@ class Service:
                 return
         target, why = quota.destination(self.ledger, seat, lambda name: self.known_open(seat, name))
         if target is None:
-            signed_out.publish(seat, signed, f'{signed_out.NO_DESTINATION}' + (f' ({why})' if why else ''))
+            detail = signed_out.EVERY if signed_out.every_other_remembered(seat) else signed_out.NO_DESTINATION
+            signed_out.publish(seat, signed, detail + (f' ({why})' if why else ''))
             Service._clear_relaunch_retry(self, seat, 'pool move')
             return
         if unproved is not None and not self.resumes_on(seat, target):
@@ -4088,8 +4090,9 @@ class Service:
             return None  # an explicit key choice remains in effect for the current launch
         earlier = seat.spec.pools[:seat.spec.pools.index(source)]
         program = program_holds.policy(seat)
+        passed = signed_out.remembered(seat)  # a subscription it was observed signed out on is never its way back
         return next((name for name in earlier if self.ship.pools[name].kind == 'subscription'
-                     and program.permits(seat, name)
+                     and name not in passed and program.permits(seat, name)
                      and (quota.cached_open(self.ship, self.ledger, name, seat) if cached
                           else self.known_open(seat, name))), None)
 

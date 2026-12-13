@@ -30,6 +30,13 @@ def line(r):
     return watch.facts(r.seat.ship, r.seat.tmux, walls=[], login=[]).line()
 
 
+def holds(r):
+    """The seat's holds whole, as qd status lists them; the line itself may shorten them to fit its width."""
+    facts = watch.facts(r.seat.ship, r.seat.tmux, walls=[], login=[])
+    assert 'worker' in facts.needs_human
+    return ' · '.join(facts.seat_holds)
+
+
 def test_the_signed_out_causes_are_read_from_the_alarm_reading_alone():
     assert signed_out.cause('login', None, False) == SCREEN
     assert signed_out.cause(None, f'{AUTHENTICATION}; relaunch did not cure it; needs attention', False).startswith(
@@ -118,6 +125,8 @@ def test_a_seat_in_a_human_session_is_never_moved_for_a_sign_out(running, monkey
     assert signed_out.observed(r.svc, r.seat) is None
     r.svc.failover()
     assert r.seat.pool.name == 'first' and not r.launches
+    assert signed_out.remembered(r.seat) == () and not signed_out.memory_path(r.seat).exists(), \
+        "a human's seat remembers nothing"
 
 
 def test_keys_and_endpoints_never_read_signed_out():
@@ -127,3 +136,140 @@ def test_keys_and_endpoints_never_read_signed_out():
     assert not signed_out.eligible(seat)
     seat.pool = SimpleNamespace(endpoint=None, paid_by_key=False)
     assert signed_out.eligible(seat)
+
+
+# The memory of the subscriptions a seat was observed signed out on: bound to each pool's credential file
+# by stat alone, never chosen again until that pool is proved signed in, and every one named on the status line.
+
+TOKEN = 'synthetic-credential-value-never-copied'
+
+
+@pytest.fixture
+def credentials(running, monkeypatch, tmp_path):
+    """A synthetic credential file for each pool, which the seat's memory binds to by its identity."""
+    folder = tmp_path / 'synthetic-credentials'
+    folder.mkdir()
+    for name in ('first', 'second', 'third'):
+        (folder / name).write_text(TOKEN)
+    monkeypatch.setattr(signed_out, '_credential_file', lambda pool: folder / pool.name)
+    return folder
+
+
+def sign_in(folder, name):
+    """A sign-in on the pool, as its program writes it: a new file put in the old one's place."""
+    fresh = folder / f'.{name}.new'
+    fresh.write_text(TOKEN + '-renewed')
+    fresh.replace(folder / name)
+
+
+def two_subscriptions(r, monkeypatch):
+    spec = r.seat.ship.seats['worker']
+    monkeypatch.setitem(r.seat.ship.seats, 'worker', replace(spec, pools=spec.pools[:2]))
+    r.seat.spec = r.seat.ship.seats['worker']
+
+
+def passes(r, count=3):
+    for _ in range(count):
+        r.svc.needs_human(r.seat)
+        r.svc.failover()
+
+
+def test_two_signed_out_subscriptions_move_once_and_then_hold_not_loop(running, credentials, monkeypatch):
+    r = running
+    two_subscriptions(r, monkeypatch)
+    usage(r.svc, 'first', 0.0)
+    signed_out_by(monkeypatch, 'login')
+    passes(r, 1)
+    assert r.seat.pool.name == 'second' and len(r.launches) == 1
+    assert signed_out.remembered(r.seat) == ('first',), "the subscription it left signed out is remembered"
+    passes(r)
+    assert r.seat.pool.name == 'second' and len(r.launches) == 1, "held, never moved back to a signed-out first"
+    assert signed_out.remembered(r.seat) == ('first', 'second')
+    shown = holds(r)
+    assert f'worker: signed out ({SCREEN}); needs the human to sign in to second, first' in shown, shown
+    r.svc.__dict__.pop('signed_out', None)  # the service's own reading goes; the memory is the seat's file
+    r.svc.failover()
+    assert len(r.launches) == 1
+    kept = signed_out.memory_path(r.seat).read_text()
+    assert TOKEN not in kept and str(credentials) not in kept, "only the file's identity is kept"
+
+
+def test_a_sign_in_on_one_clears_it_and_the_seat_moves_there_once(running, credentials, monkeypatch):
+    r = running
+    two_subscriptions(r, monkeypatch)
+    usage(r.svc, 'first', 0.0)
+    signed_out_by(monkeypatch, 'login')
+    passes(r)
+    assert r.seat.pool.name == 'second' and len(r.launches) == 1
+    sign_in(credentials, 'first')
+    assert signed_out.remembered(r.seat) == ('second',), "a changed credential file proves first signed in"
+    passes(r, 1)
+    assert r.seat.pool.name == 'first' and len(r.launches) == 2, "moved there once"
+    passes(r)
+    assert r.seat.pool.name == 'first' and len(r.launches) == 2, \
+        "its launch there proved nothing: seen signed out again, it is remembered again and held"
+    assert signed_out.remembered(r.seat) == ('first', 'second')
+    assert f'worker: signed out ({SCREEN}); needs the human to sign in to first, second' in holds(r)
+
+
+def test_a_successful_turn_on_a_remembered_subscription_clears_it(running, credentials, monkeypatch):
+    r = running
+    two_subscriptions(r, monkeypatch)
+    usage(r.svc, 'first', 0.0)
+    signed_out_by(monkeypatch, 'login')
+    passes(r)
+    assert signed_out.remembered(r.seat) == ('first', 'second')
+    signed_out_by(monkeypatch, None)
+    passes(r, 1)
+    assert signed_out.remembered(r.seat) == ('first', 'second'), "its screen alone proves nothing"
+    record = r.created[-1]
+    record.begin('synthetic input after the sign-in', r.seat.spec.model, 'none')
+    record.end('synthetic reply after the sign-in')
+    passes(r, 1)
+    assert signed_out.remembered(r.seat) == ('first',), "a successful turn on second, after the sign-out, clears it"
+    assert r.seat.pool.name == 'second' and len(r.launches) == 1
+    assert 'worker: first signed out, passed over; needs the human to sign in' in holds(r)
+
+
+def test_a_move_at_a_wall_never_takes_a_remembered_subscription(running, credentials, monkeypatch):
+    r = running
+    usage(r.svc, 'first', 0.0)
+    usage(r.svc, 'third', 1.0)
+    signed_out_by(monkeypatch, 'login')
+    passes(r, 1)
+    assert r.seat.pool.name == 'second' and signed_out.remembered(r.seat) == ('first',)
+    signed_out_by(monkeypatch, None)
+    usage(r.svc, 'second', 1.0)  # second at its wall; third spent; only the remembered first has room
+    passes(r)
+    assert r.seat.pool.name == 'second' and len(r.launches) == 1
+    assert 'worker: first signed out, passed over; needs the human to sign in' in holds(r)
+    sign_in(credentials, 'first')
+    passes(r, 1)
+    assert r.seat.pool.name == 'first' and len(r.launches) == 2, "signed in again, first takes it at the wall"
+
+
+def test_a_pool_the_seat_no_longer_names_is_forgotten(running, credentials, monkeypatch):
+    r = running
+    usage(r.svc, 'first', 0.0)
+    signed_out_by(monkeypatch, 'login')
+    passes(r, 1)
+    assert signed_out.remembered(r.seat) == ('first',)
+    spec = r.seat.ship.seats['worker']
+    monkeypatch.setitem(r.seat.ship.seats, 'worker', replace(spec, pools=spec.pools[1:]))
+    r.seat.spec = r.seat.ship.seats['worker']
+    signed_out.settle(r.seat)
+    assert signed_out.remembered(r.seat) == () and not signed_out.memory_path(r.seat).exists()
+
+
+def test_an_unreadable_credential_file_judges_no_sign_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(signed_out, '_credential_file', lambda pool: tmp_path / 'absent')
+    assert signed_out.identity(SimpleNamespace(name='x')) == 'missing'
+    monkeypatch.setattr(signed_out, '_credential_file', lambda pool: None)
+    assert signed_out.identity(SimpleNamespace(name='x')) == 'none'
+
+    def unreadable(pool):
+        raise OSError('synthetic')
+    monkeypatch.setattr(signed_out, '_credential_file', unreadable)
+    assert signed_out.identity(SimpleNamespace(name='x')) is signed_out.UNKNOWN
+    seat = SimpleNamespace(ship=SimpleNamespace(pools={'x': SimpleNamespace(name='x')}))
+    assert not signed_out._changed(seat, 'x', dict(identity=[1, 2, 3, 4, 5])), "unknown is never a change"
