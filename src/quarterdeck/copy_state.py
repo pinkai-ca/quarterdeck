@@ -21,6 +21,10 @@ DESK_REQUEST_SCOPE_ENV = 'QD_DESK_REQUEST_SCOPE'
 RECORD = 'installed.json'
 MARKER = '.quarterdeck-copy.json'
 FORMAT = 1
+# Older callers only recognize literal assignments in cli.py. Keep one source
+# for both generations and budget ten times the roughly 128 KiB CLI for growth.
+# Bound the whole parse: a second declaration can appear after the first.
+CLI_SOURCE_LIMIT = 1280 * 1024
 CHECKOUT_REFUSAL = ('this ship follows the checkout; it has no copy to sync; '
                     'remove code = "checkout" to give it one')
 CODE_FORMS = 'ship.code must be absent, or "checkout"'
@@ -197,15 +201,33 @@ def _cli_declares(qd: Path, name: str, value: str) -> bool:
         source = sources.pop()
         if not source.is_relative_to(root) or not source.is_file():
             return False
-        limit = 128 * 1024
         with source.open('rb') as stream:
-            text = stream.read(limit + 1)
-        if len(text) > limit:
+            text = stream.read(CLI_SOURCE_LIMIT + 1)
+        if len(text) > CLI_SOURCE_LIMIT:
             return False
-        markers = [node.value for node in ast.parse(text).body if isinstance(node, ast.Assign)
-                   and any(isinstance(target, ast.Name) and target.id == name
-                          for target in node.targets)]
-        return len(markers) == 1 and isinstance(markers[0], ast.Constant) and markers[0].value == value
+        tree = ast.parse(text)
+        markers = [node for node in tree.body if isinstance(node, ast.Assign)
+                   and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                   and node.targets[0].id == name]
+        if len(markers) != 1:
+            return False
+        marker = markers[0]
+        if not isinstance(marker.value, ast.Constant) or marker.value.value != value:
+            return False
+        # A second binding need not be another simple assignment. Refuse
+        # ambiguous names without trying to predict which binding would win.
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Name) and node.id == name and node is not marker.targets[0]
+                    and isinstance(node.ctx, (ast.Store, ast.Del))):
+                return False
+            if isinstance(node, ast.alias) and (node.asname or node.name.split('.')[0]) == name:
+                return False
+            if isinstance(node, ast.MatchMapping) and node.rest == name:
+                return False
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                                 ast.MatchAs, ast.MatchStar)) and node.name == name:
+                return False
+        return True
     except (OSError, ValueError, SyntaxError, RuntimeError):
         return False
 
