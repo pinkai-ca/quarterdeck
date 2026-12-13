@@ -26,7 +26,8 @@ from . import claude_release as releases
 from .base import program_version
 from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, PRIVATE_PATH_TOO_LONG,
                                    PRIVATE_RENEWAL_HELD, RECORD_SHAPES, REMOTE_CONTRADICTORY, REMOTE_DISCONNECTED,
-                                   CANDIDATE_COMPOSER_UNPROVED, STATUSLINE_FAILED,
+                                   CANDIDATE_COMPOSER_UNPROVED, RESTART_COMPOSER_UNPROVED, RESTART_UNACKNOWLEDGED,
+                                   RESTART_UNCLOSED, STATUSLINE_FAILED,
                                    REMOTE_TEARDOWN, REMOTE_UNREADABLE, SAFE_STOPS, Stop, WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, capture_bound, private_seat
 from . import claude_qualification as qualification
@@ -35,6 +36,9 @@ from .claude_children import child_paths
 from .record_file import MiB, PastBound, open_record, read_bytes
 
 TAKE_SECONDS = 25
+# The restart stage's checkpoint wait, after its close: shorter than the others, so that the probe's job (RESTART, 90 s)
+# still runs at the stop however long the acknowledgement and close waits took (25 + 25 + 15 s).
+RESTART_CHECKPOINT_SECONDS = 15
 # A record read covers startup and a first turn, measured at 0.2 to 0.9 MB on 2.1.331 and 2.1.333. It is bounded on
 # its own: saved evidence keeps its case's capture_bound, and a read past this bound is its own hold, never
 # 'unreadable'.
@@ -335,6 +339,8 @@ class Collector:
         self.composer_frames = {}  # 'empty', 'held', 'folded': the frames the inputs already showed (composer)
         self.launch_failure = None  # the fixed cause of a failed start, and the pool's sign-in read after it
         self.bound_session = None  # a new conversation's session, as its launch named it: its record must be it
+        self.waits = {}  # the restart stage's waits by name: outcome, polls, time and the rows read (shapes.wait)
+        self.input_outcome = None  # the current input's own reading (submitted_now), once its transport began
 
     def wait(self, ticket, observe, *, deadline=None):
         next_guard = time.monotonic()
@@ -457,7 +463,8 @@ class Collector:
             prefix=self.prefix, baseline=self.baseline_record, baseline_launch=self.baseline_launch,
             turn=self.baseline_turn, ready=self.baseline_ready, resume=self.resume_record,
             resume_checked=self.resume_checked, cleanup=found[0] if found else None, attempt=self.baseline_attempt,
-            failures=self.failures, frames=self.frames, remote=self.remote, launch_failure=self.launch_failure)
+            failures=self.failures, frames=self.frames, remote=self.remote, launch_failure=self.launch_failure,
+            waits=getattr(self, 'waits', None))
 
     def capture(self, name, fields):
         case = forms.BY_NAME[name]
@@ -551,7 +558,7 @@ class Collector:
 
             try:
                 result = ticket.input(lambda: self.door.deliver(payload, confirm=False, verify=verify,
-                                                                 before_enter=before_enter))
+                                                                 before_enter=before_enter), outcome=self.submitted_now)
             except TmuxError:
                 if attempt['submit'] == 'unconfirmed':
                     raise Stop('baseline submit transport unconfirmed') from None
@@ -566,18 +573,31 @@ class Collector:
 
         if wrapped:
             # The staged build has no admission yet. Confirm this probe with its joined native record below.
-            result = ticket.input(lambda: self.door.deliver(payload, confirm=False, verify=verify))
+            result = ticket.input(lambda: self.door.deliver(payload, confirm=False, verify=verify),
+                                  outcome=self.submitted_now)
             if result.result != 'typed' or self.door.before_submit is None or self.wrapped_before is None:
                 raise Stop(WRAPPED_UNCONFIRMED)
             self.keep_submit_frame('folded')
             return
-        result = ticket.input(lambda: self.door.deliver(payload, verify=verify))
+        result = ticket.input(lambda: self.door.deliver(payload, verify=verify), outcome=self.submitted_now)
         if ticket.step == forms.Step.CANDIDATE_QUEUE:
             self.keep_submit_frame('held')
         if result.result not in ('delivered', 'queued', 'pending'):
             # A local command can have its own record proof after the normal Door confirmation window.
             if ticket.step != forms.Step.CANDIDATE_COMPACT or self.door.before_submit is None:
                 raise Stop('exact submission unconfirmed')
+
+    def submission(self):
+        """What the door's last delivery did with its one submit key (Door.submit_key): the input receipt's word."""
+        return {None: qualification.INPUT_NOT_SUBMITTED, 'sent': qualification.INPUT_SUBMITTED}.get(
+            getattr(self.door, 'submit_key', 'unknown'), qualification.INPUT_UNCERTAIN)
+
+    def submitted_now(self):
+        """This input's own reading of the door, taken by its ticket only once its transport began (the door's
+        delivery resets the key first), and kept as this invocation's outcome: a key a previous delivery sent is
+        never read for an input whose ticket stopped before its transport."""
+        self.input_outcome = self.submission()
+        return self.input_outcome
 
     def keep_submit_frame(self, name):
         """The frame the door saw just before Enter, kept for the composer case: its pane and the screen's text."""
@@ -1143,20 +1163,27 @@ class Collector:
             return 0, 0, 0
 
     def restart(self, ticket):
-        """A background Bash acknowledged at its start, its turn closed with the cost checkpoint while it runs, then
-        the candidate stopped and resumed on the same version: bash-restart."""
-        if self.wait(ticket, self.ready) is None:
-            raise Stop('working tool unconfirmed')
+        """A background Bash acknowledged at its start, its turn closed while it runs, then the candidate stopped and
+        resumed on the same version: bash-restart. Each wait is bounded and named on its own (self.waits): the
+        composer before the input, the input's submission, the exact job's acknowledgement and its turn's close, which
+        alone admit the restart, then a shorter checkpoint wait that stops nothing, since bash-restart judges the
+        checkpoint and holds for its absence."""
+        if self.stage_wait(ticket, 'composer', lambda: self.ready('restart composer')) is None:
+            raise Stop(RESTART_COMPOSER_UNPROVED)
         (self.seat.ship.workspace / '.qualification-restart').touch(exist_ok=False)
-        self.press_input(ticket)
-
-        def closed():
-            found = self.record()
-            return found is not None and evidence.restart_turn_closed(found[1]['record'], self.launch,
-                                                                      found[1]['session'])
-
-        if not self.wait(ticket, closed):
-            raise Stop('working tool unconfirmed')
+        began, self.input_outcome = time.monotonic(), None
+        try:
+            self.press_input(ticket)  # its own stops: 'exact submission unconfirmed' and the guard's
+        finally:
+            # This input's outcome alone (submitted_now): None while its transport never began.
+            outcome = self.input_outcome if self.input_outcome is not None else qualification.INPUT_NOT_SUBMITTED
+            self.waits['submission'] = dict(outcome=outcome, polls=1, read=(), rows={},
+                                            elapsed_ms=round((time.monotonic() - began) * 1000))
+        for step, reason in (('acknowledgement', RESTART_UNACKNOWLEDGED), ('close', RESTART_UNCLOSED)):
+            if not self.stage_wait(ticket, step, lambda step=step: self.restart_reached(step)):
+                raise Stop(reason)
+        self.stage_wait(ticket, 'checkpoint', lambda: self.restart_reached('checkpoint'),
+                        deadline=time.monotonic() + RESTART_CHECKPOINT_SECONDS)
         before = dict(self.launch)
         try:
             with qualification.held_session(self.seat):  # its session, and the size it holds, outlive the restart
@@ -1170,6 +1197,41 @@ class Collector:
             raise Stop(CANDIDATE_COMPOSER_UNPROVED)
         if proof := self.wait(ticket, lambda: self.record_capture('bash-restart', before=before)):
             yield proof
+
+    def stage_wait(self, ticket, name, observe, *, deadline=None):
+        """One named wait of the restart stage, as wait() runs it, kept with its outcome, its polls, its time and the
+        record rows its last reading looked at: which wait expired, never a shared reason."""
+        polls, began, result, outcome = 0, time.monotonic(), None, 'stopped'  # a raise inside the wait: 'stopped'
+        self.restart_read = ((), None)
+
+        def counted():
+            nonlocal polls
+            polls += 1
+            return observe()
+
+        try:
+            result = self.wait(ticket, counted, deadline=deadline)
+            outcome = 'proved' if result else 'expired'
+        finally:
+            read, rows = self.restart_read
+            self.waits[name] = dict(outcome=outcome, polls=polls, elapsed_ms=round((time.monotonic() - began) * 1000),
+                                    read=tuple(read), rows={index: rows[index] for index in read} if rows else {})
+        return result
+
+    def restart_reached(self, step):
+        """Whether the restart probe's record has reached this step of evidence.RESTART_WAITS, by the reading that
+        bash-restart itself makes of the job, its close and the checkpoint."""
+        found = self.record()
+        if found is None:
+            return False
+        try:
+            rows = evidence.decode_record(found[1]['record'])
+            reached, read = evidence.restart_progress(rows, self.launch, found[1]['session'])
+        except (ValueError, RecursionError):
+            return False
+        self.restart_read = (read, rows)
+        order = evidence.RESTART_WAITS
+        return reached is not None and order.index(reached) >= order.index(step)
 
     def closed(self, ticket):
         found = self.record()

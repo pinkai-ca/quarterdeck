@@ -142,6 +142,10 @@ class Door:
         self.after_paste = None
         self.submit_frame = None
         self.paste_started = False
+        # The last delivery's submit key, a reading for its caller and never a decision here: None while no key was
+        # sent, 'sending' from just before the one key send until it returns (a raise leaves it so: the outcome is
+        # unknown), and 'sent' once it returned.
+        self.submit_key = None
         self.captured_pane = None
         self._comparison_pane = None
         self.captured_text: str | None = None
@@ -720,6 +724,7 @@ class Door:
     def deliver(self, text: str, speed: str | None = None, confirm: bool = True, proof=None, verify=None, *,
                 human_wake: bool = False, before_enter=None) -> Delivery:
         from . import post_view, pr_screen, shutdown
+        self.submit_key = None
         runtime = getattr(getattr(self.seat, 'ship', None), 'runtime', None)
         if runtime is not None:
             # Every path that types meets this: while a hand's screen hold stands, its conversation holds an outsider's
@@ -1186,10 +1191,12 @@ class Door:
         pane = self.tmux.pane(pane_id)
         if before_enter is not None and not before_enter(current, pane):
             return "bound input unconfirmed before submit; no key sent"
+        self.submit_key = 'sending'
         if pane and pane.in_mode:
             self.tmux.paste(pane_id, "\r", bracketed=False)
         else:
             self.tmux.keys(pane_id, self.harness.keys.submit)
+        self.submit_key = 'sent'
 
     def interrupt(self) -> str:
         return self._interrupt()[1]

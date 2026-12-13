@@ -387,8 +387,13 @@ def test_staged_digest_has_one_durable_attempt_and_one_baseline_four_candidate_o
     assert first.state == EVIDENCE_STATE
     assert (transport.opened, transport.closed) == (1, 1)
     assert transport.submissions == list(qualification.COSTS)
-    reserved = [json.loads(path.read_bytes()) for path in sorted(world.folder.glob('0*.json'))]
+    reserved = [json.loads(path.read_bytes()) for path in sorted(world.folder.glob('0?.json'))]
     assert [sum(item[field] for item in reserved) for field in ('baseline_inputs', 'candidate_inputs', 'children')] == [1, 5, 1]
+    # This stand-in transport says nothing of its submit key, so its six reservations prove no submission.
+    totals = qualification.spend(world.folder)
+    assert [totals[field]['reserved'] for field in qualification.SPENT_FIELDS] == [1, 5, 1]
+    assert [totals[field]['uncertain'] for field in qualification.SPENT_FIELDS] == [1, 5, 1]
+    assert sum(totals[field]['submitted'] for field in qualification.SPENT_FIELDS) == 0
     assert qualification.saved_result(world.origin.runtime, world.candidate.sha256) == first
     result_path = world.folder / 'result.json'
     result_path.unlink()
@@ -2388,9 +2393,53 @@ def test_bash_restart_reads_the_measured_background_stop_join():
     data = dict(launch=measured_launch(6.005, pid=102), session=own_watch.SESSION, record=jsonl(restart_record()),
                 before=measured_launch(-1))
     assert explained('bash-restart', data) == (True, None)
-    assert explained('bash-restart', dict(data, record=jsonl(restart_record(checkpoint=False))))[1] == 'kill notice'
+    assert explained('bash-restart', dict(data, record=jsonl(restart_record(checkpoint=False))))[1] == 'cost checkpoint'
     assert explained('bash-restart', dict(data, record=jsonl(restart_record(notice=False))))[1] == 'stop join notice'
     assert explained('bash-restart', dict(data, before=data['launch']))[1] == 'restarted launch'
+
+
+def test_bash_restart_names_each_of_its_steps_and_holds_on_a_missing_checkpoint():
+    """The job, its acknowledgement, its close, the kill and the checkpoint each fail by a name of their own; a missing
+    checkpoint holds this case alone (its own check), after the job and the close that admitted the restart."""
+    rows = restart_record()
+    first, call, ack, end = rows[:4]
+    data = dict(launch=measured_launch(6.005, pid=102), session=own_watch.SESSION, before=measured_launch(-1))
+
+    def reason(changed):
+        return explained('bash-restart', dict(data, record=jsonl(changed)))
+
+    assert reason(rows) == (True, None)
+    assert reason([row for row in rows if row is not call])[1] == 'restart bash call'
+    foreground = json.loads(json.dumps(call))
+    foreground['message']['content'][0]['input']['run_in_background'] = False
+    assert reason([foreground if row is call else row for row in rows])[1] == 'restart bash call'
+    assert reason([row for row in rows if row is not ack])[1] == 'background acknowledgement'
+    unowned = json.loads(json.dumps(ack))
+    unowned['toolUseResult']['backgroundTaskId'] = 'not a native task'
+    assert reason([unowned if row is ack else row for row in rows])[1] == 'background acknowledgement'
+    assert reason([row for row in rows if row is not end])[1] == 'turn close'
+    killed = next(n for n, row in enumerate(rows) if row.get('type') == 'queue-operation')
+    assert reason(rows[:killed])[1] == 'kill notice'
+    # A checkpoint written only after the kill, at the stop, is not the one this case reads.
+    cost = next(row for row in rows if row.get('type') == 'cost-state')
+    late = [row for row in rows if row is not cost]
+    late.insert(killed, cost)
+    assert reason(late)[1] == 'cost checkpoint'
+
+
+def test_the_restart_progress_reads_the_same_job_close_and_checkpoint_as_the_case():
+    rows = restart_record()
+    first, call, ack, end = rows[:4]
+    launch, session = measured_launch(-1), own_watch.SESSION
+    before = rows[:6]  # the turn, its job, its close, the last prompt and the 2.1.331 checkpoint, before any stop
+    assert native.restart_progress(before, launch, session) == ('checkpoint', (1, 2, 3, 5))
+    without = [row for row in before if row.get('type') != 'cost-state']
+    assert native.restart_progress(without, launch, session) == ('close', (1, 2, 3))
+    assert native.restart_progress(before[:3], launch, session) == ('acknowledgement', (1, 2))
+    assert native.restart_progress([first, call], launch, session) == (None, ())
+    assert native.restart_progress([first, ack, end], launch, session) == (None, ())
+    # Another launch's job is not this launch's: the reading is bound to the launch it is given.
+    assert native.restart_progress(before, measured_launch(6.005, pid=102), session)[0] is None
 
 
 def test_the_hook_admits_three_watch_arms_and_one_restart_probe(tmp_path):

@@ -842,21 +842,19 @@ def _own_watch(rows, data, launch, j=PLAIN):
 RESTART_COMMAND = RESTART  # the restart probe's background Bash (claude_qualification_hook)
 
 
-def _bash_restart(rows, data, launch, j=PLAIN):
-    """A Bash acknowledged in the background at its start, its turn closed with the cost checkpoint while it runs,
-    then the same-version stop join as the reader measures it (BashRelaunchQueue.advance_ordinary): the kill
-    enqueue, then kill-dequeue, tools-used, before-stop, stop-enqueue, stop-dequeue, textless-enqueue,
-    textless-dequeue, before-notice and the stopped notice, each in its own row, in that order."""
-    session, before = data['session'], data['before']
+def _restart_acknowledged(rows, launch, session, j=PLAIN):
+    """The restart probe's exact Bash job in this launch: its last background call with the probe's command, and the
+    tool result that acknowledges that call at its start with a native task id (bash_acknowledgement). (call index,
+    call row, call block, acknowledgement index, acknowledgement, task), or None at the first check that fails."""
     start = None
     for index, row in enumerate(rows):
-        for block in blocks(row, 'tool_use') if row.get('type') == 'assistant' and _fresh(row, before, session) else ():
+        for block in blocks(row, 'tool_use') if row.get('type') == 'assistant' and _fresh(row, launch, session) else ():
             arguments = block.get('input', {})
             if (block.get('name') == 'Bash' and arguments.get('command') == RESTART_COMMAND
                     and arguments.get('run_in_background') is True):
                 start = (index, row, block)
     if not j.need('restart bash call', start is not None):
-        return False
+        return None
     index, call_row, block = start
     j.saw((call_row,))
     ack = task = acked = None
@@ -871,20 +869,44 @@ def _bash_restart(rows, data, launch, j=PLAIN):
             acked = later
             break
     if not j.need('background acknowledgement', ack is not None):
-        return False
+        return None
     j.saw((rows[acked],))
-    end = next((n for n in range(acked + 1, len(rows)) if rows[n].get('subtype') == 'turn_duration'
-                and _fresh(rows[n], before, session)), None)
+    return index, call_row, block, acked, ack, task
+
+
+def _restart_close(rows, acked, launch, session):
+    """The first turn close of this launch after the acknowledgement, by its index, or None."""
+    return next((n for n in range(acked + 1, len(rows)) if rows[n].get('subtype') == 'turn_duration'
+                 and _fresh(rows[n], launch, session)), None)
+
+
+def _bash_restart(rows, data, launch, j=PLAIN):
+    """A Bash acknowledged in the background at its start, its turn closed with the cost checkpoint while it runs,
+    then the same-version stop join as the reader measures it (BashRelaunchQueue.advance_ordinary): the kill
+    enqueue, then kill-dequeue, tools-used, before-stop, stop-enqueue, stop-dequeue, textless-enqueue,
+    textless-dequeue, before-notice and the stopped notice, each in its own row, in that order. The checkpoint is
+    judged here, as its own check between the close and the kill: the seat restarts on the job and the close alone,
+    so a missing checkpoint holds this case and never the attempt."""
+    session, before = data['session'], data['before']
+    found = _restart_acknowledged(rows, before, session, j)
+    if found is None:
+        return False
+    index, call_row, block, acked, ack, task = found
+    end = _restart_close(rows, acked, before, session)
     if not j.need('turn close', end is not None):
         return False
     killed_text = shell_notice_text(SimpleNamespace(task=task, call=block.get('id')), 'killed', ack)
     kill = next((n for n in range(end + 1, len(rows)) if rows[n].get('type') == 'queue-operation'
                  and rows[n].get('operation') == 'enqueue' and rows[n].keys() == QUEUE_KEYS | {'content'}
                  and rows[n]['content'] == killed_text), None)
-    checkpoint = kill is not None and any(cost_checkpoint(row) for row in rows[end + 1:kill])
-    if not j.need('kill notice', kill is not None and checkpoint):
+    j.saw((rows[end],))
+    if not j.need('kill notice', kill is not None):
         return False
-    j.saw((rows[end], rows[kill]))
+    j.saw((rows[kill],))
+    checkpoints = [row for row in rows[end + 1:kill] if cost_checkpoint(row)]
+    j.saw(checkpoints)
+    if not j.need('cost checkpoint', bool(checkpoints)):
+        return False
     stopped_text = shell_notice_text(SimpleNamespace(task=task, call=block.get('id'),
                                                      watch=SimpleNamespace(output=ack.output,
                                                                            description=ack.description)), 'stopped')
@@ -941,16 +963,26 @@ def watch_progress(raw, launch, session):
     return len(starts), enqueues, closes
 
 
-def restart_turn_closed(raw, launch, session):
-    """The restart probe's turn closed, its cost checkpoint written after it, while its task still runs."""
-    rows = decode_record(raw)
-    calls = [n for n, row in enumerate(rows) if row.get('type') == 'assistant' and _fresh(row, launch, session)
-             and any(block.get('name') == 'Bash' and block.get('input', {}).get('command') == RESTART_COMMAND
-                     for block in blocks(row, 'tool_use'))]
-    if not calls:
-        return False
-    ends = [n for n in range(calls[-1], len(rows)) if rows[n].get('subtype') == 'turn_duration']
-    return bool(ends) and any(cost_checkpoint(row) for row in rows[ends[0] + 1:])
+# The restart stage's waits, in order: its composer, its input's submission, then the three it reads in the record.
+RESTART_WAITS = ('composer', 'submission', 'acknowledgement', 'close', 'checkpoint')
+
+
+def restart_progress(rows, launch, session):
+    """How far the restart probe has come in a decoded record read, the seat's own pacing and never evidence: (the
+    last of RESTART_WAITS' record steps it reached, or None, and the record rows that reading looked at, by index). The
+    steps are bash-restart's own: the exact acknowledged job, then its turn close in this launch, then a cost
+    checkpoint after that close."""
+    found = _restart_acknowledged(rows, launch, session)
+    if found is None:
+        return None, ()
+    index, _, _, acked, _, _ = found
+    end = _restart_close(rows, acked, launch, session)
+    if end is None:
+        return 'acknowledgement', (index, acked)
+    checkpoint = next((n for n in range(end + 1, len(rows)) if cost_checkpoint(rows[n])), None)
+    if checkpoint is None:
+        return 'close', (index, acked, end)
+    return 'checkpoint', (index, acked, end, checkpoint)
 
 
 def _matches(name, artifact, data, baseline, j=PLAIN):

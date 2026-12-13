@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 import fcntl
 import hashlib
@@ -49,6 +49,12 @@ MISSING_RUNTIME_SUPPORT = (
 )
 WRAPPED_UNCONFIRMED = 'wrapped-paste: exact submission unconfirmed'
 CANDIDATE_COMPOSER_UNPROVED = 'candidate composer unproved'  # no frame the evidence reads as ready, within the wait
+# The same-version restart stage's own waits, each its own word (its submission's is 'exact submission unconfirmed'):
+# no ready composer before its input, no acknowledgement of the probe's exact background job, no close of that turn.
+# Its checkpoint wait stops nothing: bash-restart judges the checkpoint itself.
+RESTART_COMPOSER_UNPROVED = 'restart composer unproved'
+RESTART_UNACKNOWLEDGED = 'restart job acknowledgement unconfirmed'
+RESTART_UNCLOSED = 'restart turn close unconfirmed'
 PRIVATE_PATH_TOO_LONG = 'private tmux path too long'
 PRIVATE_RENEWAL_HELD = 'private renewal held'
 RECORD_SHAPES = 'record-shapes.json'
@@ -69,7 +75,8 @@ SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'unreserved launch opening', 'exact submission unconfirmed', 'baseline submit transport unconfirmed',
               'working tool unconfirmed',
               'baseline record unavailable', 'baseline record ambiguous', 'baseline record changed',
-              'baseline composer unproved', CANDIDATE_COMPOSER_UNPROVED, 'qualification launch changed',
+              'baseline composer unproved', CANDIDATE_COMPOSER_UNPROVED, RESTART_COMPOSER_UNPROVED,
+              RESTART_UNACKNOWLEDGED, RESTART_UNCLOSED, 'qualification launch changed',
               'baseline prefix unavailable', 'baseline evidence unproved', 'resumed record unavailable',
               'resumed record identity changed', 'baseline prefix changed', 'private cleanup unconfirmed',
               'operator executable unavailable',
@@ -244,6 +251,65 @@ def reservation_bytes(step, cost, candidate, baseline):
     return forms.canonical(fields)
 
 
+# What one reserved input's transport did, kept beside its reservation ticket as NN.input.json: its submit key sent,
+# never sent, or begun with its outcome unknown. A reservation alone proves no submission.
+INPUT_SUBMITTED = 'submitted'
+INPUT_NOT_SUBMITTED = 'not submitted'
+INPUT_UNCERTAIN = 'uncertain'
+INPUT_STATES = (INPUT_SUBMITTED, INPUT_NOT_SUBMITTED, INPUT_UNCERTAIN)
+SPENT_FIELDS = ('baseline_inputs', 'candidate_inputs', 'children')
+
+
+def input_receipt_name(index):
+    return f'{index:02d}.input.json'
+
+
+def spend(folder: Path) -> dict:
+    """What an attempt reserved and what its transport really submitted, per counter, from its own files alone: every
+    reservation ticket, and each input's receipt. A reserved input whose receipt is absent, unreadable, of another
+    contract or not its own ticket's is uncertain, never submitted; a child counts with its stage's input."""
+    totals = {name: dict.fromkeys(('reserved', *INPUT_STATES), 0) for name in SPENT_FIELDS}
+    for path in sorted(folder.iterdir()):
+        name = path.name
+        if not (len(name) == 7 and name.endswith('.json') and name[:2].isdigit()):
+            continue
+        try:
+            ticket = _saved_metadata(path)
+            raw = forms.canonical(ticket)  # its exact bytes: the read refuses any that are not canonical
+            cost = tuple(ticket[field] for field in SPENT_FIELDS)
+            if not all(type(count) is int and count >= 0 for count in cost):
+                raise ValueError('invalid reservation')
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, releases.Held):
+            raise ValueError('reservation unreadable') from None
+        if not any(cost):
+            continue
+        state = INPUT_UNCERTAIN
+        try:
+            receipt = _saved_metadata(folder / input_receipt_name(int(name[:2])))
+            if (receipt.keys() == {'contract', 'stage', 'reservation', 'input'}
+                    and type(receipt['contract']) is int and receipt['contract'] == forms.CONTRACT
+                    and receipt['reservation'] == hashlib.sha256(raw).hexdigest()
+                    and receipt['stage'] == ticket['stage'] and receipt['input'] in INPUT_STATES):
+                state = receipt['input']
+        except (OSError, ValueError, TypeError, RecursionError, releases.Held):
+            pass
+        for field, count in zip(SPENT_FIELDS, cost, strict=True):
+            totals[field]['reserved'] += count
+            totals[field][state] += count
+    return totals
+
+
+def spend_sentence(totals) -> str:
+    """The attempt's inputs as the hold says them: reserved, then really submitted, never sent and unknown."""
+    inputs = {key: totals['baseline_inputs'][key] + totals['candidate_inputs'][key]
+              for key in ('reserved', *INPUT_STATES)}
+    children = totals['children']
+    return (f' Inputs reserved {inputs["reserved"]}: submitted {inputs[INPUT_SUBMITTED]}, '
+            f'not submitted {inputs[INPUT_NOT_SUBMITTED]}, uncertain {inputs[INPUT_UNCERTAIN]}.'
+            f' Children reserved {children["reserved"]}: with a submitted input {children[INPUT_SUBMITTED]},'
+            f' uncertain {children[INPUT_UNCERTAIN]}.')
+
+
 class Attempt:
     def __init__(self, folder, candidate, baseline, sweep, clock):
         self.folder = folder
@@ -269,19 +335,35 @@ class Attempt:
         self.spent = spent
         expired = False
         submitted = False
+        sent = None  # the input's own outcome: None until its transport began
 
-        def send_once(action):
-            nonlocal submitted
+        def send_once(action, outcome=None):
+            nonlocal submitted, sent
             if expired or submitted or sum(cost[:2]) != 1:
                 raise Stop('input or child budget exhausted')
             submitted = True
             self.guard()
-            return action()
+            sent = INPUT_UNCERTAIN
+            try:
+                return action()
+            finally:
+                try:
+                    read = outcome() if outcome is not None else None
+                except Exception:
+                    read = None
+                sent = read if read in INPUT_STATES else INPUT_UNCERTAIN
 
         try:
             yield Ticket(step, *cost, hashlib.sha256(raw).hexdigest(), self.clock, send_once, self.guard)
         finally:
             expired = True
+            if sum(cost[:2]) == 1:
+                # The reservation above charged the ceiling before any transport; this receipt says what the
+                # transport really did with it. One that is absent or unreadable reads as uncertain (spend()).
+                with suppress(OSError, releases.Held):
+                    _publish(self.folder, input_receipt_name(index), forms.canonical(dict(
+                        contract=forms.CONTRACT, stage=step, reservation=hashlib.sha256(raw).hexdigest(),
+                        input=sent if sent is not None else INPUT_NOT_SUBMITTED)))
 
     def guard(self):
         from .. import shutdown
@@ -866,6 +948,13 @@ def report_hold(ship, digest, result, *, attempt=1):
                 details += f' The launch check that failed was {cause}.'
             if names:
                 details += f' Evidence is still needed for {", ".join(names)}.'
+            try:
+                totals = spend(folder.path)
+            except ValueError:
+                details += ' Its reservations are unreadable, so what it spent is unknown.'
+            else:
+                if any(totals[field]['reserved'] for field in SPENT_FIELDS):
+                    details += spend_sentence(totals)
             for name in ('remote-resume', 'remote-cleanup'):
                 for hold in REMOTE_HOLDS:
                     if f'{name}: {hold} ({forms.BY_NAME[name].form})' in result.details:

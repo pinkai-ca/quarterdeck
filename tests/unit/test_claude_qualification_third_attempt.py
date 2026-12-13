@@ -62,7 +62,10 @@ def held(world):
     assert (result.state, result.stage, result.details[0]) == ('held', forms.Step.CANDIDATE_RESUME,
                                                                 qualification.CANDIDATE_COMPOSER_UNPROVED)
     second = world.folder / forms.RETRY_FOLDER
-    assert sorted(path.name for path in second.iterdir() if path.name[:2].isdigit()) == ['00.json', '01.json', '02.json']
+    names = sorted(path.name for path in second.iterdir() if path.name[:2].isdigit())
+    # Three reservation tickets, and the one reserved input's receipt beside its ticket (never read as a ticket).
+    assert [name for name in names if len(name) == 7] == ['00.json', '01.json', '02.json']
+    assert [name for name in names if len(name) != 7] == [qualification.input_receipt_name(1)]
     world.second = {path.name: path.read_bytes() for path in second.iterdir() if path.is_file()}
     return world
 

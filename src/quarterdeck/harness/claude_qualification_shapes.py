@@ -205,9 +205,19 @@ def failure(item, *, aliases):
                      for index, row in sorted(item['rows'].items())]}
 
 
+def wait(item, *, aliases):
+    """One named wait of the restart stage as the trace keeps it: its outcome (proved, expired or stopped, or the
+    submission's own word), its polls and time, and the 1-based rows its last reading looked at with the shapes of
+    those rows, never their values."""
+    return {'outcome': item['outcome'], 'polls': item['polls'], 'elapsed_ms': item['elapsed_ms'],
+            'read_rows': [index + 1 for index in item['read']],
+            'rows': [{'row': index + 1, 'shape': _object(row, (), aliases)}
+                     for index, row in sorted(item['rows'].items())]}
+
+
 def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False, ready=False,
                 resume=None, resume_checked=False, cleanup=None, attempt=None, failures=None, frames=None,
-                remote=None, launch_failure=None):
+                remote=None, launch_failure=None, waits=None):
     base_lines, baseline_lines, resume_lines, cleanup_lines = map(_lines, (prefix, baseline, resume, cleanup))
     zero = _input_time(baseline_launch, prefix, base_lines) or _input_time(baseline_launch, baseline, baseline_lines)
     aliases = {}
@@ -224,4 +234,6 @@ def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False,
             'saved_prefix': saved, 'resume_comparison': resumed, 'before_cleanup': final,
             'failures': {name: failure(item, aliases=aliases) for name, item in sorted((failures or {}).items())},
             'frames': dict(sorted((frames or {}).items())), 'remote': dict(sorted((remote or {}).items())),
+            **({'restart_waits': {name: wait(item, aliases=aliases) for name, item in waits.items()}}
+               if waits else {}),
             **({'launch_failure': dict(launch_failure)} if launch_failure is not None else {})}

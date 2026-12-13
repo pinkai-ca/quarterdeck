@@ -344,6 +344,17 @@ The type allowlist includes every row kind the Claude reader itself knows.
 The seat waits for the evidence's own readiness on a frame captured at each
 poll. A candidate that never shows one holds as `candidate composer
 unproved`.
+The same-version restart stage bounds and names each of its waits: a ready
+composer before its input (`restart composer unproved`), the input's
+submission (`exact submission unconfirmed`), the probe's exact background job
+acknowledged at its start (`restart job acknowledgement unconfirmed`), and
+that turn's close in the same launch (`restart turn close unconfirmed`). Only
+the acknowledged job and the closed turn admit the restart. A shorter
+checkpoint wait follows and stops nothing: bash-restart judges the cost
+checkpoint between the close and the kill as its own check, so its absence
+holds that case alone. Format 4 keeps each of these waits under
+`restart_waits`: its outcome, its polls and time, and the 1-based rows its
+last reading looked at, with their shapes.
 
 Each format distinguishes an accepted prefix from an unconfirmed baseline
 reading. They show available readings in file order from the saved prefix,
@@ -375,7 +386,14 @@ single child before starting it. It also admits the bare inbox watch at most
 three times (its arm and two re-arms) and the restart probe once. The paid
 ceiling is eight turns: the baseline input, five candidate inputs, the child
 and the watch's one callback. There are two candidate launches, the resume
-and the same-version restart. The screen step's local commands are unpaid. Missing cases hold at the exact observation. Sign-in,
+and the same-version restart. The screen step's local commands are unpaid.
+The ceiling is charged by the reservation, before any transport. Each
+reserved input also keeps a receipt beside its ticket, `NN.input.json`: the
+door's one submit key sent (`submitted`), never sent (`not submitted`), or
+begun with its outcome unknown (`uncertain`). A reservation without a
+readable receipt of its own reads as uncertain, never as submitted, and a
+held attempt's report says how many inputs it reserved and how many of them
+were submitted, not submitted or uncertain. Missing cases hold at the exact observation. Sign-in,
 failed launch or an unfamiliar question stops the attempt and closes the
 disposable seat. A terminal hold files one report for each declared
 recipient through the ordinary post.
