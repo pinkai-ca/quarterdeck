@@ -491,6 +491,12 @@ def _settled_queue(rows, data, launch, judge=PLAIN):
     return judge.need('joined removal and queued turn', False)
 
 
+# 2.1.331 dates a manual compaction's summary before its own boundary: 25 to 696 ms in 25 of the 29 manual
+# compactions measured on 13 Dec 2026 across this ship's and its tended ships' Claude seats (structure only). The
+# bound adds a stated margin of 304 ms. The 4 others led by 240 s or more, for a cause not measured: still refused.
+MANUAL_SUMMARY_LEAD = timedelta(seconds=1)
+
+
 def _compact(rows, data, launch, *, reactive, judge=PLAIN):
     previous = set()
     boundary = None
@@ -508,7 +514,9 @@ def _compact(rows, data, launch, *, reactive, judge=PLAIN):
                 and (not reactive or reactive_auto_boundary_shape(row, meta, qualification=True))):
             boundary = row
         if (boundary is not None and row.get('type') == 'user' and row.get('isCompactSummary') is True
-                and row.get('parentUuid') == boundary['uuid'] and when(row['timestamp']) >= when(boundary['timestamp'])
+                and row.get('parentUuid') == boundary['uuid']
+                and when(row['timestamp']) >= when(boundary['timestamp']) - (timedelta(0) if reactive
+                                                                             else MANUAL_SUMMARY_LEAD)
                 and bool(row.get('message', {}).get('content'))):
             return True
         if isinstance(row.get('uuid'), str):
