@@ -1715,6 +1715,19 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                       any(line.startswith(f'{name}: {reason}') for line in state.result.details)]
             assert remote == (['remote-resume'] if missing == 'remote-baseline-absent'
                               else ['remote-resume', 'remote-cleanup'])
+            # Each launch's evidence by its fixed class and branch word, the form as expected, never as observed.
+            words = {'remote-baseline-absent': '; baseline missing: disconnected; resume observed: connected',
+                     'remote-candidate-absent': '; baseline observed: connected; resume missing: disconnected',
+                     'remote-candidate-unreadable': ('; baseline observed: connected;'
+                                                     ' resume unreadable: native pointer unreadable'),
+                     'remote-candidate-contradictory': ('; baseline observed: connected;'
+                                                        ' resume contradictory: native pointer mismatched')}[missing]
+            line = next(line for line in state.result.details if line.startswith('remote-resume:'))
+            assert line == (f'remote-resume: {reason}{words} (expected: {forms.BY_NAME["remote-resume"].form})')
+            assert all(f'remote-resume: {reason}' in message.body and 'baseline ' in message.body
+                       for message in reports)
+            assert all(item.endswith(')') and ' (expected: ' in item for item in state.result.details
+                       if item.split(':')[0] in forms.BY_NAME)
             assert state.result.stage == 'evidence'
             assert not any(line.startswith('remote-wake:') for line in state.result.details)
         else:
@@ -1984,7 +1997,7 @@ def test_only_a_record_case_is_accepted_past_max_capture(name):
         raw = b'x' * size
         item = forms.Observation(name, artifact.version, artifact.sha256, forms.NATIVE, case.form,
                                  sha256(raw).hexdigest())
-        attempt = SimpleNamespace(observed={}, errors={}, holds={}, **ARTIFACTS)
+        attempt = SimpleNamespace(observed={}, errors={}, holds={}, hold_branches={}, **ARTIFACTS)
         qualification.Attempt.observe(attempt, qualification.Capture(item, raw), SimpleNamespace(step=case.step))
         assert attempt.errors == {name: 'native evidence differs from the contract' if reaches
                                   else 'evidence bytes do not match the reported digest'}
@@ -2286,7 +2299,7 @@ def test_a_failing_renderer_is_carried_through_and_kept_as_failed(tmp_path):
 
 
 def test_a_failed_renderer_holds_the_status_line_case_by_name_and_no_other(world):
-    attempt = SimpleNamespace(observed={}, errors={}, holds={}, **ARTIFACTS)
+    attempt = SimpleNamespace(observed={}, errors={}, holds={}, hold_branches={}, **ARTIFACTS)
     ticket = SimpleNamespace(step=forms.Step.CANDIDATE_SCREEN)
     qualification.Attempt.observe(attempt, qualification.CaseHold('status-line', qualification.STATUSLINE_FAILED),
                                   ticket)

@@ -63,6 +63,20 @@ REMOTE_UNREADABLE = 'remote control evidence unreadable'
 REMOTE_CONTRADICTORY = 'remote control evidence contradictory'
 REMOTE_TEARDOWN = 'remote control teardown unconfirmed'
 REMOTE_HOLDS = (REMOTE_DISCONNECTED, REMOTE_UNREADABLE, REMOTE_CONTRADICTORY, REMOTE_TEARDOWN)
+# What one launch's remote evidence showed, by the reader's fixed branch word: missing ('disconnected': no native
+# pointer and no bridge rows), observed ('connected'), observed but unproved ('no proved connection': a pointer
+# whose bridge no measured triple proves), contradictory ('prefix changed', 'native pointer mismatched', 'bridge rows
+# without native pointer') or unreadable ('record unreadable', 'native pointer unreadable').
+# Each branch's class, as a hold displays it: the reason a remote hold takes, and its precedence over the two
+# launches, are unchanged; this only says which kind of evidence each launch showed.
+REMOTE_BRANCH_CLASS = {
+    'connected': 'observed', 'disconnected': 'missing', 'no proved connection': 'unproved',
+    'prefix changed': 'contradictory', 'native pointer mismatched': 'contradictory',
+    'bridge rows without native pointer': 'contradictory',
+    'record unreadable': 'unreadable', 'native pointer unreadable': 'unreadable',
+}
+REMOTE_BRANCHES = tuple(REMOTE_BRANCH_CLASS)
+REMOTE_LAUNCHES = ('baseline', 'resume', 'cleanup')
 STATUSLINE_FAILED = 'status line renderer failed'  # the ordinary footer renderer failed under the throwaway's wrapper
 GUARD_STOPS = ('sweep state unavailable', 'old sweep is running', 'old sweep is due within five minutes',
                'service stopping')
@@ -132,6 +146,39 @@ class Capture:
 class CaseHold:
     name: str
     reason: str
+    branches: tuple = ()  # a remote hold's (launch, branch) words: what each launch's evidence showed
+
+
+def case_line(name, reason, branches=()):
+    """One case of a result as the hold prints it: its reason, each launch's remote branch word where a remote hold
+    has them, and the case's form as what was expected, never as if it had been observed."""
+    shown = ''.join(f'; {launch} {REMOTE_BRANCH_CLASS[branch]}: {branch}' for launch, branch in branches)
+    return f'{name}: {reason}{shown} (expected: {forms.BY_NAME[name].form})'
+
+
+def remote_hold_branches(line, name, hold):
+    """The branch words of this remote hold's line, or None when the line is not that hold. A line in the earlier
+    form, '<name>: <hold> (<form>)', has none; an unknown word makes the line not this hold."""
+    form = forms.BY_NAME[name].form
+    prefix = f'{name}: {hold}'
+    if line == f'{prefix} ({form})':
+        return ()
+    suffix = f' (expected: {form})'
+    if not (line.startswith(prefix) and line.endswith(suffix)):
+        return None
+    middle = line[len(prefix):len(line) - len(suffix)]
+    if not middle:
+        return ()
+    if not middle.startswith('; '):
+        return None
+    branches = []
+    for part in middle[2:].split('; '):
+        label, _, branch = part.partition(': ')
+        launch, _, kind = label.partition(' ')
+        if launch not in REMOTE_LAUNCHES or REMOTE_BRANCH_CLASS.get(branch) != kind:
+            return None
+        branches.append((launch, branch))
+    return tuple(branches)
 
 
 class Stop(Exception):
@@ -320,6 +367,7 @@ class Attempt:
         self.observed = {}
         self.errors = {}
         self.holds = {}
+        self.hold_branches = {}
         self.baseline_launch = self.candidate_launch = None
         self.spent = ZERO
 
@@ -381,10 +429,16 @@ class Attempt:
             case = forms.BY_NAME.get(capture.name)
             named = ((case.name in ('remote-resume', 'remote-cleanup') and capture.reason in REMOTE_HOLDS)
                      or (case.name == 'status-line' and capture.reason == STATUSLINE_FAILED)) if case else False
-            if (case is None or case.step != step or not named or case.name in self.observed
+            branches = capture.branches
+            fixed = (isinstance(branches, tuple) and (not branches or (case is not None and case.name in (
+                'remote-resume', 'remote-cleanup'))) and all(
+                isinstance(item, tuple) and len(item) == 2 and item[0] in REMOTE_LAUNCHES and item[1] in REMOTE_BRANCHES
+                for item in branches))
+            if (case is None or case.step != step or not named or not fixed or case.name in self.observed
                     or case.name in self.holds):
                 raise Stop('malformed observation')
             self.holds[case.name] = capture.reason
+            self.hold_branches[case.name] = branches
             return
         if not isinstance(capture, Capture):
             raise Stop('malformed observation')
@@ -478,16 +532,16 @@ class Attempt:
                 self.observed[name] = forms.excluded(name, self.candidate)
 
     def missing(self):
-        return tuple(f'{case.name}: {self.errors.get(case.name, self.holds.get(case.name, "missing observation"))} '
-                     f'({case.form})'
+        return tuple(case_line(case.name, self.errors[case.name]) if case.name in self.errors
+                     else case_line(case.name, self.holds[case.name], self.hold_branches.get(case.name, ()))
+                     if case.name in self.holds else case_line(case.name, 'missing observation')
                      for case in forms.CASES if case.name not in self.observed or case.name in self.errors)
 
     def remote_holds(self):
-        return tuple(f'{name}: {reason} ({forms.BY_NAME[name].form})' for name, reason in self.holds.items())
+        return tuple(case_line(name, reason, self.hold_branches.get(name, ())) for name, reason in self.holds.items())
 
     def rejects(self):
-        return tuple(f'{case.name}: {self.errors[case.name]} ({case.form})'
-                     for case in forms.CASES if case.name in self.errors)
+        return tuple(case_line(case.name, self.errors[case.name]) for case in forms.CASES if case.name in self.errors)
 
 
 def _terminal(folder, result):
@@ -957,8 +1011,12 @@ def report_hold(ship, digest, result, *, attempt=1):
                     details += spend_sentence(totals)
             for name in ('remote-resume', 'remote-cleanup'):
                 for hold in REMOTE_HOLDS:
-                    if f'{name}: {hold} ({forms.BY_NAME[name].form})' in result.details:
-                        details += f' {name}: {hold}.'
+                    found = [branches for line in result.details
+                             if (branches := remote_hold_branches(line, name, hold)) is not None]
+                    if found:
+                        shown = ''.join(f', {launch} {REMOTE_BRANCH_CLASS[branch]} ({branch})'
+                                        for launch, branch in found[0])
+                        details += f' {name}: {hold}{shown}.'
             for label, recipient in (('captain', config.captain), ('desk', config.desk)):
                 which = {2: 'reviewed retry of the staged release qualification',
                          3: 'reviewed third attempt of the staged release qualification'}.get(

@@ -375,6 +375,15 @@ Bash restart require separate observations where the scheduled probe does
 not capture them. Remote Control is requested for both launches. When a
 connection is absent, the affected remote cases hold as `remote control did
 not connect`. Unreadable or contradictory evidence has its own hold reason.
+A held result prints each case's form as what was expected, `(expected:
+...)`, never as if it had been observed. A remote hold also names what each
+launch's evidence showed, by the reader's fixed branch word and its class:
+missing (`disconnected`), observed (`connected`), unproved (`no proved
+connection`), contradictory (`prefix changed`, `native pointer mismatched`,
+`bridge rows without native pointer`) or unreadable. The hold's reason and
+its precedence over the two launches are unchanged. The hold report reads
+both this line and the earlier one, which ends in the form alone, and a
+notification already saved is posted as it was saved.
 Local observations and cleanup continue. Remote wake still requires its
 separate authority and witness. The probe does not provoke failures. A future locally
 validated emitter or fixture must have a case-specific validator before

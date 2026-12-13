@@ -905,12 +905,19 @@ class Collector:
             # Contradictory or unreadable evidence must survive an absent connection on the other launch.
             reasons = (old_reason, reason)
             yield CaseHold('remote-resume', next(item for item in (
-                REMOTE_CONTRADICTORY, REMOTE_UNREADABLE, REMOTE_DISCONNECTED) if item in reasons))
+                REMOTE_CONTRADICTORY, REMOTE_UNREADABLE, REMOTE_DISCONNECTED) if item in reasons),
+                self.remote_branches(('baseline', 'baseline'), ('resume', 'candidate resume')))
         elif proof := self.capture('remote-resume', resumed | {
                 'baseline_remote': {'launch': self.baseline_launch, 'remote': old_remote}}):
             yield proof
         else:
-            yield CaseHold('remote-resume', REMOTE_CONTRADICTORY)
+            yield CaseHold('remote-resume', REMOTE_CONTRADICTORY,
+                           self.remote_branches(('baseline', 'baseline'), ('resume', 'candidate resume')))
+
+    def remote_branches(self, *labels):
+        """Each named launch's remote branch word, as its last remote observation kept it (self.remote)."""
+        return tuple((launch, self.remote[label]['branch']) for launch, label in labels
+                     if label in self.remote and self.remote[label].get('branch') in qualification.REMOTE_BRANCHES)
 
     def remote_observation(self, found, *, stage=None):
         label = stage or ('baseline' if self.launch is None or self.launch['resume'] is None else 'candidate resume')
@@ -1239,7 +1246,7 @@ class Collector:
         self.close()
         launch = self.launch
         if remote is None:
-            yield CaseHold('remote-cleanup', reason)
+            yield CaseHold('remote-cleanup', reason, self.remote_branches(('cleanup', 'candidate cleanup')))
         elif process_alive(launch['pid'], launch['start']) or self.seat.home.exists():
             yield CaseHold('remote-cleanup', REMOTE_TEARDOWN)
         else:
@@ -1247,7 +1254,8 @@ class Collector:
                             sessionId=remote['sessionId'], bridgeSessionId=remote['bridgeSessionId'], event=event,
                             seat_retired=True, server_removed=True)
             proof = self.capture('remote-cleanup', found[1] | {'remote': remote, 'closed': teardown})
-            yield proof if proof is not None else CaseHold('remote-cleanup', REMOTE_CONTRADICTORY)
+            yield proof if proof is not None else CaseHold('remote-cleanup', REMOTE_CONTRADICTORY,
+                                                           self.remote_branches(('cleanup', 'candidate cleanup')))
         self.check_operator()
         yield self.capture('operator-program', {'operator': [self.operator_before, self.operator_after]})
 
