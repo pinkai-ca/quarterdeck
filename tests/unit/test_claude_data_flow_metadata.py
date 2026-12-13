@@ -104,7 +104,15 @@ def test_unmeasured_metadata_keeps_execution_and_compaction_unknown(tmp_path, ki
     assert state.turn_open is False and state.pending_tools is None
     assert [item.text for item in found] == ['Synthetic task']
     assert found.skipped == [dict(line=4, kind=kind, reason='unknown native data-flow metadata')]
-    assert claude.compactions(native.path).count is None
+    history = claude.compactions(native.path)
+    # An exact data-flow-records envelope is counted without its items. Any other envelope, and the other
+    # data-flow kinds, still refuse.
+    exact = (kind == 'data-flow-records' and set(fields) <= {'records', 'snapshot'}
+             and isinstance(fields.get('records'), list) and fields.get('snapshot', True) is True)
+    if exact:
+        assert history.reason is None and history.count == 0
+    else:
+        assert history.count is None
     with pytest.raises(ValueError, match='unknown native data-flow metadata'):
         claude.person_inputs(native.path, ())
 
@@ -477,9 +485,12 @@ def test_two_automatic_boundaries_across_measured_data_flow_updates(tmp_path, mo
 
     notes[1].update(damage)
     native.flush()
-    assert claude.compactions(native.path).count is None
+    # A different item list keeps the exact envelope, so the two boundaries still count. A foreign session or an
+    # extra key does not.
+    expected = 2 if 'records' in damage else None
+    assert claude.compactions(native.path).count == expected
     json_record._snapshots.clear()
-    assert claude.compactions(native.path).count is None
+    assert claude.compactions(native.path).count == expected
 
 
 @pytest.mark.parametrize('raw', ['{"type":"unmeasured-native-row"}\n', '{broken}\n', '[]\n', '{"type":'])
@@ -578,7 +589,8 @@ def test_331_remote_and_unmeasured_entries_stay_unknown(tmp_path, records, snaps
     found = claude.inputs(native.path)
     assert found.skipped == [dict(line=4, kind='data-flow-records', reason='unknown native data-flow metadata')]
     assert claude.state(native.path).pending_tools is None
-    assert claude.compactions(native.path).count is None
+    reading = claude.compactions(native.path)
+    assert reading.reason is None and reading.count == 0  # exact envelope: the count does not read the items
     with pytest.raises(ValueError, match='unknown native data-flow metadata'):
         claude.person_inputs(native.path, ())
 
@@ -595,7 +607,8 @@ def test_the_measured_mixed_remote_input_holds_quiet_time_under_its_own_name(tmp
     # The typed root keeps its own proved time; the unbound event is neither dated nor dismissed.
     assert [item.text for item in found] == ['Synthetic task']
     assert found.skipped == [dict(line=4, kind='data-flow-records', reason=claude.MIXED_REMOTE_INPUT)]
-    assert claude.compactions(native.path).count is None
+    reading = claude.compactions(native.path)
+    assert reading.reason is None and reading.count == 0  # the quiet hold is not a compaction
     with pytest.raises(ValueError, match='Remote Control input of unknown time'):
         claude.person_inputs(native.path, ())
     from datetime import datetime, timezone

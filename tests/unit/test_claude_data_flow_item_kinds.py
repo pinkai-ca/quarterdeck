@@ -225,6 +225,8 @@ def test_the_compaction_refusal_names_the_kinds_in_detail_and_status_says_the_ch
     records = [LISTED_RESPONSE, READ_EVENT, UNKNOWN_EVENT, REMOTE_INPUT, *ODD] if snapshot else [
         LISTED_RESPONSE, READ_EVENT, UNKNOWN_EVENT, *ODD]
     native = refused(tmp_path, records, snapshot=snapshot)
+    native.rows[-1]['v'] = 2  # an exact envelope is counted; a malformed v still refuses and names the items
+    native.flush()
     reason = claude.compactions(native.path).reason
     shape = 'snapshot' if snapshot else 'plain'
     remote = ', 1 Remote Control input' if snapshot else ''

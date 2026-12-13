@@ -101,7 +101,8 @@ def test_a_close_variant_stays_unknown(tmp_path, records):
     found = claude.inputs(native.path)
     assert found.skipped == [dict(line=4, kind='data-flow-records', reason='unknown native data-flow metadata')]
     assert claude.state(native.path).pending_tools is None
-    assert claude.compactions(native.path).count is None
+    reading = claude.compactions(native.path)
+    assert reading.reason is None and reading.count == 0  # exact envelope: the count does not read the items
     with pytest.raises(ValueError, match='unknown native data-flow metadata'):
         claude.person_inputs(native.path, ())
 
@@ -114,6 +115,7 @@ def test_a_close_variant_stays_unknown(tmp_path, records):
 ])
 def test_a_close_variant_in_a_snapshot_stays_unknown(tmp_path, records):
     native, _ = _record(tmp_path, [*records, RESPONSE], True)
-    assert claude.compactions(native.path).count is None
+    reading = claude.compactions(native.path)
+    assert reading.reason is None and reading.count == 0
     with pytest.raises(ValueError, match='unknown native data-flow metadata'):
         claude.person_inputs(native.path, ())

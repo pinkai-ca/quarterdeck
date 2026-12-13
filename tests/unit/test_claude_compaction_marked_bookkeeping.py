@@ -2,10 +2,10 @@
 
 On Claude Code 2.1.331 the program may add no_message: true to two of its measured bookkeeping items: a native Read
 event, alone in a plain data-flow row; and SendMessage's record of a write to a session, in a plain row of tool
-records and restated in each compaction snapshot (with or without a Remote Control input beside it). The compaction
-reader counts through exactly those two, in those rows, of the record's own session, under the measured version, as
-the quiet reader reads them. Any other value, field, tool, row, session or version still refuses the history, in
-fixed words. Real compactions are counted as before, and the receipt reader and the shared recognizers are unchanged.
+records and restated in each compaction snapshot (with or without a Remote Control input beside it). The count
+reads any exact data-flow-records envelope, so a near miss of those items still counts when the envelope is exact.
+A foreign session, an extra key, another v, or snapshot not true still refuses. The receipt reader and the shared
+recognizers are unchanged.
 Generated records only (tests/compaction_shapes.py); no row of a real seat is copied.
 """
 
@@ -19,7 +19,6 @@ from .test_claude_quiet_remote_input import SESSION, event, fresh_cache  # noqa:
 from .test_compactions_incremental import candidate_boundary
 
 VERSION = '2.1.331'
-DATA_FLOW = 'native compaction history refused at data-flow-records row: unknown native data-flow metadata'
 
 
 def records(items, **extra):
@@ -103,26 +102,41 @@ def test_the_same_record_without_marks_counts_the_same(tmp_path):
     assert (marked.count, marked.reason) == (unmarked.count, unmarked.reason) == (2, None)
 
 
+# Item shape is not a compaction check. These keep an exact envelope and the two boundaries still count.
+# A foreign session, an extra key, another v, or snapshot not true still refuses.
+COUNTED_NEAR_MISSES = {
+    'read-mark-false', 'read-mark-none', 'read-mark-text', 'send-mark-false', 'read-another-field',
+    'read-bad-event-id', 'read-another-tool', 'read-remote-input', 'read-remote-link', 'read-beside-a-response',
+    'read-beside-a-tool-record', 'read-twice', 'read-in-a-snapshot', 'send-read-action', 'send-artifact-kind',
+    'send-bad-id', 'send-another-tool', 'send-another-field', 'send-bad-call-id', 'send-beside-an-unmeasured-item',
+    'send-in-a-snapshot-beside-an-unmeasured-item',
+}
+
+
 @pytest.mark.parametrize('case', NEAR_MISSES)
 def test_every_near_miss_still_refuses_the_history(tmp_path, case):
     native = marked_record(tmp_path, later=[NEAR_MISSES[case]()])
     reading = reread(native)
-    assert reading.count is None and reading.reason.startswith(claude.HISTORY_REFUSED)
+    if case in COUNTED_NEAR_MISSES:
+        assert (reading.count, reading.reason) == (2, None)
+    else:
+        assert reading.count is None and reading.reason.startswith(claude.HISTORY_REFUSED)
 
 
 @pytest.mark.parametrize('version', ['2.1.330'])
-def test_another_version_reads_neither_marked_shape(tmp_path, version):
+def test_another_program_version_still_counts_an_exact_envelope(tmp_path, version):
+    """The envelope is not gated on the program version. A 2.1.330 automatic boundary still counts, as before."""
     reading = reread(marked_record(tmp_path, version=version))
-    assert reading.count is None and reading.reason.startswith(DATA_FLOW)
+    assert (reading.count, reading.reason) == (2, None)
 
 
-def test_a_record_named_for_another_session_reads_neither_marked_shape(tmp_path):
+def test_the_count_follows_the_session_in_the_rows_not_the_file_name(tmp_path):
     native = marked_record(tmp_path)
     renamed = native.path.with_name('synthetic-other-name.jsonl')
     native.path.rename(renamed)
     json_record._snapshots.clear()
     reading = claude.compactions(renamed)
-    assert reading.count is None and reading.reason.startswith(DATA_FLOW)
+    assert (reading.count, reading.reason) == (2, None)
 
 
 def test_the_receipt_reader_and_the_shared_recognizer_are_unchanged(tmp_path):

@@ -124,25 +124,19 @@ def suppressed(row):
 DATA_FLOW = 'native compaction history refused at data-flow-records row: unknown native data-flow metadata'
 
 
-def items(words):
-    """The refused data-flow row's shape and item kinds, in fixed words, as qd watch's detail says them."""
-    return f'{DATA_FLOW} ({words})'
 SUPPRESSION = 'native compaction history refused at history-suppression row: unknown history suppression'
 
 NEAR_MISSES = {
-    # A remote input beside response entries is the mixed form: still held, never read past.
+    # Item shape is not a compaction check. An exact envelope still counts its two boundaries.
+    # The quiet reader still holds a remote input beside a response under its own name.
     'remote input beside a response': (plain, lambda row: row['records'].append(
-        dict(response_id='msg_synthetic1', listed=True)),
-        items('plain row: 1 Remote Control input, 1 unmeasured item')),
-    'two remote inputs in a plain row': (plain, lambda row: row['records'].append(remote_input(3)),
-                                         items('plain row: 2 Remote Control input')),
-    'a remote input with an extra field': (plain, lambda row: row['records'][0].update(no_message=True),
-                                           items('plain row: 1 unmeasured item')),
+        dict(response_id='msg_synthetic1', listed=True)), None),
+    'two remote inputs in a plain row': (plain, lambda row: row['records'].append(remote_input(3)), None),
+    'a remote input with an extra field': (plain, lambda row: row['records'][0].update(no_message=True), None),
     'a remote input whose event id is not an event id': (plain, lambda row: row['records'][0].update(
-        event_id=SECRET), items('plain row: 1 unmeasured item')),
+        event_id=SECRET), None),
     'a plain row with an extra key': (plain, lambda row: row.update(extra=SECRET), DATA_FLOW),
-    'a snapshot with an unmeasured item': (snapshot, lambda row: row['records'].append(dict(tool_name=SECRET)), items(
-        'snapshot row: 1 Remote Control link, 1 Remote Control input, 2 tool reference, 1 unmeasured item')),
+    'a snapshot with an unmeasured item': (snapshot, lambda row: row['records'].append(dict(tool_name=SECRET)), None),
     'a snapshot not set true': (snapshot, lambda row: row.update(snapshot=1), DATA_FLOW),
     'another suppression cause': (suppressed, lambda row: row.update(cause=SECRET), SUPPRESSION),
     'an account beside a migration': (lambda row: suppressed(row) and row['cause'] == 'migration',
@@ -165,8 +159,9 @@ def test_near_misses_stay_refused_and_say_where_in_fixed_words(tmp_path, case):
     native = desk_shaped(tmp_path)
     change(native.rows[index(native, which)])
     reading = reread(native)
-    assert (reading.count, reading.reason) == (None, reason), case
-    assert SECRET not in reading.reason
+    expected = (2, None) if reason is None else (None, reason)
+    assert (reading.count, reading.reason) == expected, case
+    assert SECRET not in (reading.reason or '')
 
 
 @pytest.mark.parametrize('version', ['2.1.330', None])
@@ -263,7 +258,9 @@ def test_the_reason_reaches_status_and_the_detailed_watch(ship_view, monkeypatch
     ship, tmux, add = ship_view
     seat, native = add('worker')
     if kind == 'data-flow-records':
-        native.rows.append(records(native, [dict(tool_name=SECRET)]))
+        row = records(native, [dict(tool_name=SECRET)])
+        row['v'] = 2  # an exact envelope is counted; a malformed v still refuses and names the item
+        native.rows.append(row)
     elif kind == 'history-suppression':
         native.rows.append(suppression(native, SECRET))
     elif kind == 'unknown':

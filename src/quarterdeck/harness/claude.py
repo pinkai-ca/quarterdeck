@@ -994,6 +994,26 @@ def _data_flow_server(items) -> bool:
             and sum(map(_listed_response, items)) == 1)
 
 
+def _count_data_flow_envelope(row) -> bool:
+    """For the compaction count alone: a data-flow-records row taken by its envelope, never by its items.
+
+    The count reads past any such row whose kind and envelope are exact, so a new item form does not refuse the
+    history. Exact means integer v of 1, a nonempty session id, a list of records, and snapshot only when the key
+    is present and true. No other key. The session still has to match the conversation, in Interpret.take, as every
+    other metadata row does. The quiet reader and the receipt reader still require a measured item form
+    (data_flow_metadata); this helper is not theirs."""
+    if not isinstance(row, dict):
+        return False
+    keys = row.keys()
+    plain = keys == {'type', 'v', 'sessionId', 'records'}
+    snapshot = keys == {'type', 'v', 'sessionId', 'records', 'snapshot'} and row.get('snapshot') is True
+    session = row.get('sessionId')
+    return (row.get('type') == 'data-flow-records' and (plain or snapshot)
+            and type(row.get('v')) is int and row['v'] == 1
+            and isinstance(session, str) and bool(session)
+            and isinstance(row.get('records'), list))
+
+
 def compactions(record: Path, binding=UNBOUND):
     from .compactions import History, read
 
@@ -1032,7 +1052,11 @@ def compactions(record: Path, binding=UNBOUND):
         def take(self, row):
             kind = row.get('type')
             if kind in DATA_FLOW_ROWS:
-                if not (data_flow_metadata(row)
+                # An exact data-flow-records envelope is enough for the count. Its items are not read, so a new
+                # item form does not refuse the history. Every other data-flow kind, and a records row whose
+                # envelope is not exact, keeps the measured checks.
+                if not (_count_data_flow_envelope(row)
+                        or data_flow_metadata(row)
                         or self.binding.measured('remote-wake', self.version) == LINKED_VERSION
                         and (_compaction_remote_input(row)
                              or (marked := _marked_bookkeeping(row, Path(record).stem)) is not None
