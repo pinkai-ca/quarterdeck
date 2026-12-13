@@ -1990,10 +1990,20 @@ def cmd_post(args: argparse.Namespace) -> str:
                       f'{delivery_note(ship, root.to)}')
     if found := post.already_posted(store, message):
         return not_posted_again(found)
+    threshold_reply = False
     if message.sender == seat_here and message.re:
         from . import delivery_hold
-        delivery_hold.prove(ship, message)  # before the drop exists: bind a handoff or threshold clearance
+        target = delivery_hold.prove(ship, message)  # before the drop exists: bind a handoff or threshold clearance
+        threshold_reply = delivery_hold.compaction_reply(ship.runtime, message)
+        if threshold_reply:
+            proof = delivery_hold.posting_proof(target, message) if target else None
     post.write_drop(ship.runtime, message)  # law: can-post
+    if threshold_reply:
+        if not delivery_hold.confirmed(ship.runtime, message, proof):
+            return 'publication unconfirmed: post the handoff again or report'
+        return (f'Handoff {message.id} published. For an explicit fresh start, only if no protected work is open, '
+                f'post a report to ship on {message.re} in this same turn with exactly these two lines\n'
+                f'Handoff: {message.id}\nProtected work: none open')
     if message.kind == "ack":
         return posted(message, to, f"claims {post.short_of(message.re) if message.re else 'nothing'} for the ledger; an ack wakes nobody")
     if handoff:

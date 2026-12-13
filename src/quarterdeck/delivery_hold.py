@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
+from time import monotonic, sleep
 
 from . import durable
 from .ship import ShipError
@@ -196,13 +197,20 @@ def _consume(runtime, message) -> dict | None:
     post consumes its own sidecar, so none is left behind for a post that does not qualify."""
     target = proofs(runtime) / f'{message.id}.json'
     try:
+        return posting_proof(target, message)
+    finally:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def posting_proof(target, message):
+    """Read the exact sidecar. The poster keeps its own copy in memory before the service can consume it."""
+    try:
         data = json.loads(target.read_text())
     except (OSError, ValueError):
-        data = None
-    try:
-        target.unlink(missing_ok=True)
-    except OSError:
-        pass
+        return None
     keys = ('drop', 'digest', 'seat', 'request')
     if (not isinstance(data, dict) or data.get('version') != VERSION
             or any(not isinstance(data.get(key), str) for key in keys)
@@ -271,6 +279,59 @@ def _compaction_request(runtime, seat) -> str | None:
             else None
     except (ShipError, ValueError, TypeError, KeyError):
         return None
+
+
+def compaction_reply(runtime, message):
+    return (message.kind == 'order' and message.sender == message.to and message.re
+            and message.re == _compaction_request(runtime, message.to))
+
+
+PUBLICATION_SECONDS = 15
+
+
+def confirmed(runtime, message, proof):
+    """Wait outside admission. Only the service publishes. A prior reply is never evidence of this drop."""
+    from . import compaction, handoff_refresh, post, request_queue
+
+    if not proof or not proof['turn'].get('input_at') or not proof['turn'].get('start'):
+        return False
+    deadline = monotonic() + PUBLICATION_SECONDS
+    name = message.sender
+    try:
+        while (remaining := deadline - monotonic()) > 0:
+            held = load(runtime, name)
+            evidence = publication(held, message.id)
+            if evidence is not None:
+                break
+            sleep(min(0.1, remaining))
+        else:
+            return False
+
+        origin = {key: proof['launch'][key] for key in compaction.LAUNCH_KEYS}
+        if (not held['boot'] or held['boot'] != boot() or evidence['owner'] != 'compaction'
+                or evidence['request'] != message.re or evidence['launch'] != origin
+                or evidence['digest'] != proof['digest'] or evidence.get('turn') != proof['turn']
+                or _moment(evidence['at']) < message.at):
+            return False
+        # Rejoin once, after publication. Check both small journals again after that potentially slow read.
+        with post.reading_pass(fresh=True):
+            seat = proved(runtime, message, proof)
+            if seat is None:
+                return False
+            data = compaction.load(runtime, name)
+            request = compaction._request(name, data) if data else None
+            store = post.Store(runtime)
+            return (request is not None and request.id == message.re
+                    and _moment(origin['at']) <= request.at < message.at
+                    and data['source_launch'] == compaction.launch_key(seat)
+                    and post._same_stored(store, request, request.to_json()) == 'same'
+                    and post._same_stored(store, message, message.to_json()) == 'same'
+                    and request_queue.launch_binding(seat) == proof['launch']
+                    and load(runtime, name) == held
+                    and handoff_refresh.threshold_reserves(seat, request, message, compaction.load(runtime, name))
+                    and monotonic() < deadline)
+    except (ShipError, OSError, ValueError, TypeError, KeyError):
+        return False
 
 
 def arm(runtime, store, message, request, *, owner, operator, now, turn=None) -> dict | None:
