@@ -12,8 +12,8 @@ from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refu
                      reactive_auto_boundary_shape, terminal_api_error_shape, typed_paste_shape, unwrap,
                      usage_refusal_attachment_shape, usage_tokens)
 from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, WATCH
-from .claude_background import (LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS, WatchOrigin,
-                                absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
+from .claude_background import (ABSORBED_LEAD, LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS,
+                                WatchOrigin, absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
                                 bridge_status_shape, cost_checkpoint, linked_notice_origin, linked_root,
                                 linked_user_notice_shape, mid_turn_removal, native_task_id, shell_notice_text,
                                 _recorded_task_notice_text_shape)
@@ -255,10 +255,57 @@ def _fresh(row, launch, session):
             and row.get('isSidechain') is False)
 
 
-def _chain(rows, launch, session, text, *, wrapped=False, j=PLAIN):
+def _absorbed_floor(record, index, root_index, root, launch, session):
+    """The bound of record[index] when it is the reader's measured absorbed record of a watch completion in this turn
+    (claude_background.absorbed_record, dated at its enqueue or 1 ms before it): the enqueue's time less that lead.
+    INDEX and ROOT_INDEX are positions in the complete record, saved prefix included. It needs:
+    - a watch this launch armed, acknowledged before the enqueue (in the saved prefix or not), whose completion text
+      is the attachment's exact prompt;
+    - in the same session and between the turn's root and the attachment, exactly one enqueue of that text, at or
+      after the root's time, and exactly one absorbed_mid_turn removal of it after the enqueue, later in time, with
+      the attachment's own two ids;
+    - no other attachment in the whole record naming either id.
+    Else None."""
+    row = record[index]
+    value = row.get('attachment')
+    if row.get('type') != 'attachment' or not isinstance(value, dict) or row.get('sessionId') != session:
+        return None
+    text, command, delivery = value.get('prompt'), value.get('source_uuid'), value.get('delivery_id')
+    if not (isinstance(text, str) and text):
+        return None
+    between = range(root_index + 1, index)
+    enqueues = [n for n in between if record[n].get('type') == 'queue-operation'
+                and record[n].get('operation') == 'enqueue' and record[n].keys() == QUEUE_KEYS | {'content'}
+                and record[n]['content'] == text and record[n].get('sessionId') == session]
+    removals = [n for n in between if mid_turn_removal(record[n], text) and record[n].get('sessionId') == session]
+    if len(enqueues) != 1 or len(removals) != 1 or not enqueues[0] < removals[0]:
+        return None
+    if not any(acked < enqueues[0] and _completion_text(task, call, output, description) == text
+               for _, acked, task, call, output, description in _watch_starts(record, launch, session)):
+        return None
+    put, removed = record[enqueues[0]], record[removals[0]]
+    enqueued_at, removed_at, began = when(put['timestamp']), when(removed['timestamp']), when(root['timestamp'])
+    if (enqueued_at is None or removed_at is None or began is None or enqueued_at < began
+            or not removed_at > enqueued_at or removed['commandUuid'] != command or removed['deliveryId'] != delivery):
+        return None
+    named = [item for item in record if item.get('type') == 'attachment' and isinstance(item.get('attachment'), dict)
+             and (item['attachment'].get('source_uuid') == command or item['attachment'].get('delivery_id') == delivery)]
+    at = when(row.get('timestamp'))
+    if named != [row] or at is None or not absorbed_record(row, text, command, delivery, enqueued_at, at):
+        return None
+    return enqueued_at - ABSORBED_LEAD
+
+
+def _chain(rows, launch, session, text, *, wrapped=False, j=PLAIN, record=None, offset=0):
+    """The turn of the typed root TEXT in ROWS and its linked descendants, each no earlier than its bound. RECORD is
+    the complete record ROWS start at OFFSET in (ROWS itself by default): only the wrapped input's chain may take
+    the measured absorbed attachment by its enqueue time (_absorbed_floor), and only where its parent's time would
+    otherwise refuse it; the row after it then keeps both its parent's time and its own."""
+    record = rows if record is None else record
     root = None
     found = []
-    for row in rows:
+    floor = None  # set after an absorbed attachment: the bound of the next linked row
+    for index, row in enumerate(rows):
         if row.get('type') == 'user' or found and row.get('parentUuid') == found[-1]['uuid']:
             j.saw((row,))
         if not _fresh(row, launch, session):
@@ -269,12 +316,22 @@ def _chain(rows, launch, session, text, *, wrapped=False, j=PLAIN):
             if (typed == text and isinstance(row.get('uuid'), str) and row['uuid']
                     and row.get('message', {}).get('role') == 'user' and row.get('isMeta', False) is False
                     and (not wrapped or typed_paste_shape(row))):
-                root = row
+                root, root_index = row, index
                 found.append(root)
         elif root is not None and row.get('parentUuid') == found[-1]['uuid'] and isinstance(row.get('uuid'), str):
             if row['uuid'] in {entry['uuid'] for entry in found}:
                 return []
-            if when(row['timestamp']) < _earliest(row, found):  # the baseline turn's rule: one measured lead
+            bound, floor = (_earliest(row, found) if floor is None else floor), None
+            at = when(row['timestamp'])
+            if (at < bound and wrapped and len(found) > 1
+                    and (lead := _absorbed_floor(record, offset + index, offset + root_index, root, launch,
+                                                 session)) is not None and at >= lead):
+                # The measured absorbed attachment, dated at its own enqueue before its parent: the next linked row
+                # keeps both the parent's time and the attachment's.
+                floor = max(bound, at)
+                found.append(row)
+                continue
+            if at < bound:  # the baseline turn's rule: one measured lead
                 return []
             found.append(row)
     return found
@@ -300,7 +357,8 @@ def wrapped_chain(rows, data, launch, j=PLAIN):
             prompts.append(text)
     if not prompts or prompts[0] != WRAPPED_NATIVE or prompts.count(WRAPPED_NATIVE) != 1:
         return []
-    chain = _chain(tail, launch, session, WRAPPED_NATIVE, wrapped=True, j=j)
+    chain = _chain(tail, launch, session, WRAPPED_NATIVE, wrapped=True, j=j, record=rows,
+                   offset=prefix.count(b'\n'))
     if not chain or sum(row.get('uuid') == chain[0]['uuid'] for row in rows) != 1:
         return []
     return chain
