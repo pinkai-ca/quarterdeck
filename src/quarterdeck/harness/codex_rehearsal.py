@@ -44,7 +44,7 @@ NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{0,47}')  # a schema name: an event's ty
 STOP = {  # a screen that stops the run, by fixed label; nothing is typed into it
     'login': 'sign-in-screen', 'approval prompt': 'account-question', 'unknown': 'unfamiliar-screen',
     'timeout': 'no-composer-within-patience', 'exited': 'program-exited', 'limit': 'usage-limit',
-    'refusal': 'refusal',
+    'refusal': 'refusal', 'failed-turn': 'previous-turn-ended-in-failure',
 }
 # Each fixed case and what it reads beyond the seat: a case whose prerequisite is missing is not reached.
 NEEDS = {'launch': (), 'startup-record': (), 'screen': (), 'quiet': (), 'queued-input': ('state',),
@@ -423,7 +423,7 @@ def _exercise(copied, tmux, env, bundle, reading, cases, tracked, patience, gate
             reading['held'] = tool['stopped']
         plain = {}
         if gate.claimed and getattr(gate, 'admitted', False) and not tool.get('stopped'):
-            plain = plain_turn(seat, orders, reading, patience, gate)
+            plain = plain_turn(seat, orders, reading, patience, gate, after=tool.get('order'))
             if plain.get('stopped'):
                 reading['held'] = plain['stopped']
         reading['plain'] = {key: value for key, value in plain.items() if key != 'order'}
@@ -491,7 +491,25 @@ def _deliver(seat, orders, body: str, subject: str):
     return order, typed, delivery.result
 
 
-def plain_turn(seat, orders, reading, patience: float, gate) -> dict:
+def failure_kind(seat, order) -> str | None:
+    """The fixed class of the failure recorded by the one ended turn whose input is ORDER, matched by the receipt's own
+    rule (codex_cases._task_turns, as the cases match it): one of turn_failure.KINDS, or 'unknown' where the class is
+    none of them. None where no single turn matches, or the matched turn recorded no failure. Only the class is
+    returned: never a failure's message, its code or its inputs. A record that cannot be read raises."""
+    from .. import turn_failure
+    from . import codex_cases
+    record, launched = seat.record(), seat.launched()
+    if order is None or record is None or launched is None:
+        return None
+    _, turns = seat.harness.read(record)
+    matches = codex_cases._task_turns(seat.harness, record, turns or (), order, launched.when)
+    if len(matches) != 1 or matches[0].failure is None:
+        return None
+    kind = matches[0].failure.kind
+    return kind if kind in turn_failure.KINDS else 'unknown'
+
+
+def plain_turn(seat, orders, reading, patience: float, gate, after=None) -> dict:
     """The plain turn: one fixed order that asks for a one-word reply and no tool, once, after a composer at rest, on
     the seat the tool turn already started; its paid turn is taken from GATE first."""
     from ..check import ready_for_probe
@@ -500,7 +518,18 @@ def plain_turn(seat, orders, reading, patience: float, gate) -> dict:
     door = Door(seat)
     if not wait_for(lambda: ready_for_probe(seat, door), patience / 3):
         screen = door.screen()
-        return dict(stopped=stop_label(seat.harness, screen, screen.text if screen else '') or STOP['timeout'])
+        if (label := stop_label(seat.harness, screen, screen.text if screen else '')) is not None:
+            return dict(stopped=label)
+        # The door holds after a turn its record shows ended in failure, whatever the composer shows: named as that,
+        # with the ended task's fixed failure class, before any fallback to a missing composer. The wait, the hold and
+        # every limit are unchanged. A record that cannot be read proves nothing either way: no claim is made from it.
+        try:
+            kind = failure_kind(seat, after)
+        except (OSError, ValueError):
+            return dict(stopped=STOP['timeout'], failure_kind='not-read')
+        if kind is not None:  # the tool task's own turn ended in failure: only then is it named so
+            return dict(stopped=STOP['failed-turn'], failure_kind=kind)
+        return dict(stopped=STOP['timeout'])
     before = _turns(seat)
     try:
         gate.take('plain')

@@ -681,3 +681,100 @@ def test_a_server_identity_that_disappears_never_leaves_an_unrecorded_window(tmp
     else:
         assert 'recorded' not in events and pids == [None]
     assert events[-1] == 'close', 'and the start still closes'
+
+
+
+MARKER_TEXT = 'qd-generated-failure-text-6c1e'
+
+
+@pytest.fixture
+def task_turns(tmp_path, monkeypatch):
+    """A generated order whose full id differs from its typed short form, and ended turns in a stand-in record: the
+    task's own, one whose input only mentions a near id, and one that quotes the id in a body."""
+    from datetime import datetime, timezone
+    from quarterdeck import post
+    from quarterdeck.harness.codex import CodexHarness
+    from quarterdeck.harness.types import Tokens, Turn, TurnFailure
+    runtime = tmp_path / 'runtime'
+    store = post.Store(runtime)
+    order = store.new('order', 'ship', 'check-generated', 'Run the generated check and report.', subject='generated')
+    near = store.new('order', 'ship', 'check-generated', 'A generated order beside it.', subject='generated')
+    assert order.id != post.short_of(order.id) if hasattr(post, 'short_of') else True
+    typed = post.typed([order])
+    record = tmp_path / 'record.jsonl'
+    record.write_text('{"type": "session_meta", "payload": {"cli_version": "0.177.1"}}\n')
+    since = datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+    def turn(index, text, kind):
+        failure = None if kind is None else TurnFailure(message=MARKER_TEXT, at=since, kind=kind, code=MARKER_TEXT)
+        return Turn(index, since, since, text, '', None, Tokens(0, 0, 0, 0), failure=failure)
+    state = SimpleNamespace(turns=[], failure=None)
+    seat = SimpleNamespace(harness=CodexHarness(), record=lambda: record,
+                           launched=lambda: SimpleNamespace(when=since))
+    return SimpleNamespace(order=order, near=near, typed=typed, turn=turn, seat=seat, state=state,
+                           set=lambda turns: monkeypatch.setattr(seat.harness, 'read',
+                                                                 lambda path: (state, turns), raising=False))
+
+
+@pytest.mark.parametrize(('kind', 'expected'), [('provider error', 'provider error'), ('program error', 'program error'),
+                                                ('a class of its own', 'unknown'), (None, None)],
+                         ids=['a known class', 'another known class', 'an unrecognised class', 'no failure'])
+def test_the_class_is_the_matched_task_turn_s_own(task_turns, kind, expected):
+    t = task_turns
+    t.set([t.turn(0, post_typed(t.near), 'program error'), t.turn(1, t.typed.rstrip('\n'), kind)])
+    assert cr.failure_kind(t.seat, t.order) == expected
+
+
+def test_a_failure_on_a_turn_that_only_mentions_or_quotes_the_id_is_not_the_task_s(task_turns):
+    t = task_turns
+    quoting = f'A generated note that quotes {t.order.id} and its short form inside its own body.'
+    t.set([t.turn(0, post_typed(t.near), 'provider error'), t.turn(1, quoting, 'provider error')])
+    assert cr.failure_kind(t.seat, t.order) is None, 'no task turn matched: no class'
+
+
+def test_two_turns_matching_the_task_give_no_class(task_turns):
+    t = task_turns
+    t.set([t.turn(0, t.typed.rstrip('\n'), 'provider error'), t.turn(1, t.typed.rstrip('\n'), 'provider error')])
+    assert cr.failure_kind(t.seat, t.order) is None, 'only a single match counts'
+
+
+def post_typed(message):
+    from quarterdeck import post
+    return post.typed([message]).rstrip('\n')
+
+
+@pytest.mark.parametrize(('kind', 'raises', 'expected'), [
+    ('provider error', False, dict(stopped='previous-turn-ended-in-failure', failure_kind='provider error')),
+    (None, False, dict(stopped='no-composer-within-patience')),
+    (None, True, dict(stopped='no-composer-within-patience', failure_kind='not-read')),
+], ids=['the task turn failed', 'no failure of the task', 'a record that cannot be read'])
+def test_the_plain_turn_names_only_the_task_s_own_failure(monkeypatch, kind, raises, expected):
+    from quarterdeck import check
+    import quarterdeck.door as doormod
+    monkeypatch.setattr(check, 'ready_for_probe', lambda seat, door: False)
+    monkeypatch.setattr(doormod, 'Door', lambda seat: SimpleNamespace(screen=lambda: None))
+
+    def failure_kind(seat, order):
+        if raises:
+            raise OSError('generated')
+        return kind
+    monkeypatch.setattr(cr, 'failure_kind', failure_kind)
+    taken = []
+    gate = SimpleNamespace(take=lambda kind: taken.append(kind))
+    seat = SimpleNamespace(harness=SimpleNamespace(interruptions=lambda: ()))
+    outcome = cr.plain_turn(seat, [], {'paid_turns': 0}, 0.03, gate, after=SimpleNamespace(id='generated-order'))
+    assert outcome == expected and taken == [], 'no paid input either way'
+    assert MARKER_TEXT not in json.dumps(outcome)
+
+
+def test_the_failure_class_is_kept_in_the_live_reading_as_saved(live_stage, monkeypatch):
+    from quarterdeck import check
+    events, copied, tmux, bundle, gate = live_stage
+    monkeypatch.setattr(check, 'ready_for_probe', lambda seat, door: False)
+    monkeypatch.setattr(cr, 'failure_kind', lambda seat, order: 'provider error')
+    monkeypatch.setattr(cr, 'stop_label', lambda native, screen, text: None)  # no stopping screen on the stand-in
+    reading, cases = {'paid_turns': 0}, {}
+    cr._exercise(copied, tmux, {'QD_TMUX_SOCKET': tmux.socket}, bundle, reading, cases, {}, 1.0, gate)
+    assert reading['plain'] == dict(stopped='previous-turn-ended-in-failure', failure_kind='provider error')
+    assert reading['held'] == 'previous-turn-ended-in-failure' and 'paste plain' not in events
+    assert MARKER_TEXT not in json.dumps(reading, default=str)
