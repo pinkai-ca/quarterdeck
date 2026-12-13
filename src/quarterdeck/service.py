@@ -97,12 +97,6 @@ def settlement_of(stamp: tuple, reason: str | None) -> str:
 # first, with the desk's escalation owned by the durable alarm reading.
 PERSON_ONLY = (
     "login",
-    "paste/submit outcome uncertain",
-    "submit outcome uncertain",
-    "pending delivery",
-    "pending box changed",
-    "pending folded box",
-    "prior launch has an unconfirmed delivery",
     "human wake",
     "inbox watch",
 )
@@ -110,7 +104,7 @@ PERSON_ONLY = (
 
 def person_only(reason: str) -> bool:
     from .harness.types import AUTHENTICATION
-    return reason.startswith((*PERSON_ONLY, AUTHENTICATION))
+    return reason.startswith((*PERSON_ONLY, AUTHENTICATION)) or pending_delivery.uncertain_delivery(reason)
 BLIND_INTERVAL = 60.0  # how often the blind attempts are read against the records
 OWN_TURN_RULE = object()  # handoff_fresh does not decide: the asking turn's own rule does
 TELL_HELD_AFTER = 60.0  # seconds one tool-state hold of a waiting relaunch stands before its seat is told; when to tell, never proof

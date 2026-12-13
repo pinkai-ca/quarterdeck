@@ -136,6 +136,27 @@ def _legacy_message(seat: Seat, name: str) -> str | None:
     return None
 
 
+QUEUE_TURN_EXPIRED = "queued past the turn that was open at submission; not resent"
+UNCERTAIN_PREFIXES = (
+    "paste/submit outcome uncertain",
+    "submit outcome uncertain",
+    "pending delivery",
+    "pending box changed",
+    "pending folded box",
+    "prior launch has an unconfirmed delivery",
+    QUEUE_TURN_EXPIRED,
+)
+
+
+def uncertain_delivery(reason: str) -> bool:
+    """Recognize the journal's inspection reasons, including those supplied by queue policies."""
+    from .harness import NAMES
+    if reason.startswith(UNCERTAIN_PREFIXES):
+        return True
+    return any(reason.startswith((policy.QUEUE_LOST, policy.QUEUE_TURN_UNKNOWN))
+               for name in NAMES if (policy := persistent_screen_queue(name)) is not None)
+
+
 def inspection(seat: Seat, reason: str, attempts: Sequence[str] = (), *, message: str | None = None) -> str:
     """Journal identity first, then its named receipt; old generated basenames remain readable."""
     labels = []
@@ -313,7 +334,7 @@ class Proof:
                             hold = bound(record, since, now or post.now())
                     # Past 600 seconds only a proved open turn, or its own five-second grace, stays quiet.
                     if hold == "expired":
-                        return uncertain("queued past the turn that was open at submission; not resent")
+                        return uncertain(QUEUE_TURN_EXPIRED)
                     if hold in ("open", "grace"):
                         return ("queued on screen; waiting for record confirmation", "record confirmation", True)
                     age = ((now or post.now()) - datetime.fromisoformat(self.data["at"])).total_seconds()

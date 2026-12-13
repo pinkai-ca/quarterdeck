@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 
-from quarterdeck import alarms, pending, post, watch
+from quarterdeck import alarms, pending, post, service, watch
 from quarterdeck.door import Door
 from quarterdeck.harness import grok_record, grok_screen
 from quarterdeck.harness.grok import GrokHarness
@@ -458,6 +458,7 @@ def test_an_unproved_turn_uses_the_ordinary_inspection_and_is_not_retyped(setup,
     later = at + timedelta(seconds=601)
     unknown = proof.reading(seat, screen, now=later)
     assert unknown[1:] == ("needs a human", False) and "queued in Grok; turn state unknown" in unknown[0]
+    assert service.person_only(unknown[0])
     before = proof.path.read_bytes()
     monkeypatch.setattr(post, "now", lambda: later)
     svc.looks()
@@ -528,6 +529,7 @@ def test_a_flagged_row_uses_its_own_turn_end_and_a_later_turn_does_not_move_it(s
     assert proof.reading(seat, screen, now=grace)[2] is True
     expired = proof.reading(seat, screen, now=ended + timedelta(seconds=5))
     assert expired[1:] == ("needs a human", False) and "not resent" in expired[0]
+    assert service.person_only(expired[0])
     # The later completion is only one second behind this clock. It must not open a new five seconds.
     again = proof.reading(seat, screen, now=later_ended + timedelta(seconds=1))
     assert again[1:] == ("needs a human", False) and "not resent" in again[0]

@@ -150,7 +150,7 @@ def test_an_obstructed_systems_seat_is_never_its_own_recipient(alarms):
 
 
 def test_every_uncertain_delivery_alarm_is_person_only():
-    """The pending journal's needs-a-human reasons are the uncertain paste/submit outcomes, named once in service."""
+    """Check literal journal reasons as well as the queue reasons supplied by name."""
     tree = ast.parse(inspect.getsource(pending))
     reasons = []
     for function in ast.walk(tree):
@@ -161,8 +161,11 @@ def test_every_uncertain_delivery_alarm_is_person_only():
                     reasons += [arg.value for arg in call.args
                                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
     assert len(reasons) >= 8
+    policy = pending.persistent_screen_queue('grok')
+    reasons.extend((pending.QUEUE_TURN_EXPIRED, policy.QUEUE_TURN_UNKNOWN, policy.QUEUE_LOST))
     assert all(service.person_only(pending.inspection(SimpleNamespace(name='w'), r)) for r in reasons), reasons
     assert service.person_only('login')
-    for other in ('unknown dialog: Pick a model', 'box not found on the screen', 'text in the box',
+    for other in ('queued on screen; waiting for record confirmation', 'queued prompt starting; waiting for record confirmation',
+                  'unknown dialog: Pick a model', 'box not found on the screen', 'text in the box',
                   'permission prompt', 'a human owns this session; thinking exhausted'):
         assert not service.person_only(other)
