@@ -343,7 +343,7 @@ class LocalEngine:
 
 @dataclass(frozen=True)
 class LocalMedia:
-    """The reader path and each card uuid, both taken from the ship file alone."""
+    """The reader path and each card id, both taken from the ship file alone."""
 
     reader: str | None
     cards: tuple[tuple[str, str], ...]
@@ -381,7 +381,7 @@ class Ship:
     release_qualification: object | None = None  # [release_qualification], opt-in disposable witness
     release_verifier: object | None = None  # [release_verifier], the pinned signature verifier and trust root
     local_engines: tuple[LocalEngine, ...] = ()  # [local_engines], opt-in; absent means the watch stays idle
-    local_media: LocalMedia | None = None  # [local_media], the reader and card uuids; absent holds every restart
+    local_media: LocalMedia | None = None  # [local_media], the reader and card ids; absent holds every restart
 
     def artifact(self, program: str, digest: str) -> ProgramPin | None:
         for pin in (self.program_pins.get(program), self.program_candidates.get(program)):
@@ -727,7 +727,9 @@ def _tender_name(value: object, folder: Path) -> str | None:
 
 
 _CARD = re.compile(r'[A-Za-z0-9_-]{1,16}\Z')
-_CARD_UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
+# The reader is given this whole token, prefix included. A bare uuid is not a card id.
+_CARD_UUID = re.compile(
+    r'GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
 
 
 def _local_engine_origin(value, key: str) -> str:
@@ -790,7 +792,7 @@ def _local_media(table: object) -> LocalMedia | None:
         if not isinstance(name, str) or not _CARD.fullmatch(name):
             raise ShipError('local_media.cards names must be short card names')
         if not isinstance(uuid, str) or not _CARD_UUID.fullmatch(uuid):
-            raise ShipError(f'local_media.cards.{name} must be a lowercase uuid')
+            raise ShipError(f'local_media.cards.{name} must be a GPU- prefixed lowercase uuid')
         cards.append((name, uuid))
     if reader is None and not cards:
         return None

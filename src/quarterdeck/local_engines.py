@@ -8,7 +8,8 @@ not wait behind a read. The read is the unit's systemd identity, its /health and
 
 Prometheus writes integral totals as decimals and scientific values. A reading accepts a
 finite nonnegative integer in those forms, with no rounding, and sums each series by its
-own name. A missing or unreadable series is missing data.
+own name. Extra digits that are not an integer, and a wanted row with broken whitespace,
+are missing data. The watch holds: it does not restart, and it does not call that healthy.
 
 A stall is running work whose prompt-token total and generation-token total both stay put
 for STALL_S. That rule is conservative and is not validated on any engine the ship runs:
@@ -16,7 +17,7 @@ every saved reading records ``stall_rule`` as ``unvalidated``. Readings keep tho
 the unit's identity and the clocks. They do not keep a metrics body or any request.
 
 A gap, a changed process, or a counter that went backwards starts the stall clock over.
-The stall phrase stays through a gap and through a media hold until a healthy reading.
+The stall stays alarmed through a gap and through a media hold until a healthy reading.
 Queued work does not clear it, and a gap does not restart. Missing data and a long start
 are alarmed and never restarted. A unit that is inactive or failed, with both endpoints
 down for DOWN_S, is alarmed. An exit stays with systemd: this watch does not start a unit.
@@ -24,8 +25,11 @@ down for DOWN_S, is alarmed. An exit stays with systemd: this watch does not sta
 A confirmed stall may be restarted once. The attempt is forced to disk first. The ship-
 declared reader must then say ``free`` for that card, the service must still be up, the
 declaration must still name this unit, and the process must still be the one that stalled.
-Anything else holds. The attempt blocks another restart of that stall, including after a
-service restart, and a later stall waits out COOLDOWN_S from the attempt.
+Each of those gates reads the current ship, including the reader path and the whole card
+mapping. A replaced ship with a different reader or mapping, or a ship that cannot be
+read, refuses the attempt and the restart command. Anything else holds. A media hold is
+its own phrase until a later reading. The attempt blocks another restart of that stall,
+including after a service restart, and a later stall waits out COOLDOWN_S from the attempt.
 """
 
 from __future__ import annotations
@@ -74,7 +78,8 @@ _WANTED = {
     'vllm:prompt_tokens_total': 'prompt',
     'vllm:generation_tokens_total': 'generation',
 }
-_PHRASE = re.compile(r'[a-z][a-z0-9-]{0,31} (?:stalled|down|queued|unknown|long start)\Z')
+_PHRASE = re.compile(
+    r'[a-z][a-z0-9-]{0,31} (?:stalled|down|queued|unknown|long start|media hold)\Z')
 _INVOCATION = re.compile(r'[0-9a-f]{32}\Z')
 
 
@@ -278,17 +283,21 @@ def show_unit(unit: str) -> dict | None:
 
 
 def _integral(text: str) -> int | None:
-    """A finite nonnegative integer. Decimal and scientific text are exact: nothing is rounded."""
+    """A finite nonnegative integer. Decimal and scientific text are exact: nothing is rounded.
+
+    ``normalize`` rounds to the ambient precision, so a long fractional value can look integral.
+    The value must already equal its integral value before it becomes an int.
+    """
     try:
         number = Decimal(text)
     except InvalidOperation:
         return None
     if not number.is_finite() or number < 0 or number > _MAX:
         return None
-    exponent = number.normalize().as_tuple().exponent
-    if not isinstance(exponent, int) or exponent < 0:
+    integral = number.to_integral_value()
+    if number != integral:
         return None
-    return int(number)
+    return int(integral)
 
 
 def parse_metrics(body: bytes) -> dict | None:
@@ -298,12 +307,16 @@ def parse_metrics(body: bytes) -> dict | None:
     except UnicodeError:
         return None
     found = {name: [] for name in _WANTED.values()}
-    for line in text.splitlines():
+    for raw in text.splitlines():
+        if raw.startswith('#'):
+            continue
+        line = raw.strip(' \t')
         if not line or line.startswith('#'):
             continue
-        match = _SAMPLE.fullmatch(line)
+        match = _SAMPLE.fullmatch(raw)
         if match is None:
-            if line.split('{', 1)[0].split()[0] in _WANTED:
+            head = line.split('{', 1)[0].split()
+            if head and head[0] in _WANTED:
                 return None
             continue
         key = _WANTED.get(match.group('name'))
@@ -343,27 +356,74 @@ def fetch(url: str, timeout: float):
         connection.close()
 
 
-def read_media(ship, card: str, run) -> str:
+def _live(source):
+    """The ship a gate sees now. A callable is the live service ship; a failure is unreadable."""
+    try:
+        ship = source() if callable(source) else source
+    except Exception:
+        return None
+    return ship
+
+
+def _binding(ship, engine) -> tuple | None:
+    """The reader and the whole card mapping, while this engine is still declared."""
+    if ship is None or engine is None:
+        return None
+    try:
+        engines = tuple(getattr(ship, 'local_engines', ()) or ())
+        media = getattr(ship, 'local_media', None)
+        reader = getattr(media, 'reader', None)
+        cards = tuple(getattr(media, 'cards', ()) or ())
+        pairs = tuple((name, token) for name, token in cards)
+    except Exception:
+        return None
+    if engine not in engines or not isinstance(reader, str) or not reader:
+        return None
+    if any(not isinstance(name, str) or not isinstance(token, str) or not token for name, token in pairs):
+        return None
+    if engine.card not in dict(pairs):
+        return None
+    return (reader, pairs)
+
+
+def _card_view(ship, card: str) -> tuple | None:
+    """Reader, this card's id, and the whole mapping. The id is passed to the reader unchanged."""
+    if ship is None or not isinstance(card, str):
+        return None
+    try:
+        media = getattr(ship, 'local_media', None)
+        reader = getattr(media, 'reader', None)
+        cards = tuple(getattr(media, 'cards', ()) or ())
+        pairs = tuple((name, token) for name, token in cards)
+    except Exception:
+        return None
+    if not isinstance(reader, str) or not reader:
+        return None
+    token = dict(pairs).get(card)
+    if not isinstance(token, str) or not token:
+        return None
+    return (reader, token, pairs)
+
+
+def read_media(source, card: str, run) -> str:
     """One read of the ship-declared reader. ``free`` is the only word that permits a restart.
 
-    The command is ``/usr/bin/python3 -I <reader> --once --uuid <uuid>``. Stdout is one word:
-    ``free`` exits 0, ``playing`` exits 1, and ``unknown`` exits 2. Any other answer holds.
-    The reader is not run when the ship declares no path or no uuid for this card.
+    The command is ``/usr/bin/python3 -I <reader> --once --uuid <id>``. The id is the declared
+    card token, unchanged. Stdout is one word: ``free`` exits 0, ``playing`` exits 1, and
+    ``unknown`` exits 2. Any other answer holds. ``source`` may be the ship or a callable that
+    returns the ship now. A change of reader or mapping, before the command or after it, holds.
+    The reader is not run when the current ship declares no path or no id for this card.
     """
-    media = getattr(ship, 'local_media', None)
-    reader = getattr(media, 'reader', None)
-    cards = dict(getattr(media, 'cards', ()) or ())
-    uuid = cards.get(card)
-    if not reader or not uuid:
+    bound = _card_view(_live(source), card)
+    if bound is None or _card_view(_live(source), card) != bound:
         return 'unknown'
-    command = ['/usr/bin/python3', '-I', reader, '--once', '--uuid', uuid]
+    reader, token, _pairs = bound
+    command = ['/usr/bin/python3', '-I', reader, '--once', '--uuid', token]
     try:
         result = run(command, capture_output=True, timeout=MEDIA_TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError):
         return 'unknown'
-    later = getattr(ship, 'local_media', None)
-    later_cards = dict(getattr(later, 'cards', ()) or ())
-    if later is None or later.reader != reader or later_cards.get(card) != uuid:
+    if _card_view(_live(source), card) != bound:
         return 'unknown'
     stdout = getattr(result, 'stdout', b'')
     code = getattr(result, 'returncode', None)
@@ -618,7 +678,7 @@ def _check(engine, folder: Path, *, show, fetch, media, restart, now: int, permi
             state['media_holds'] += 1
             state['alarm'] = True
             _save(path, state)
-            return _phrase(engine.name, state, 'stall')
+            return f'{engine.name} media hold'
         if not permit(engine) or not _again(show, engine, shown):
             _hold(state, path)
             return _phrase(engine.name, state, 'stall')
@@ -645,7 +705,39 @@ def _when(now) -> int:
 
 
 def look(ship, *, show, fetch, media, restart, now, permit=None, log=None) -> list[str]:
-    """One check of each declared engine. Readers and the clock are arguments, so a test issues no probe."""
+    """One check of each declared engine. Readers and the clock are arguments, so a test issues no probe.
+
+    ``ship`` may be a callable. The pass opens on one reading of it. Each restart gate reads it
+    again and refuses when the reader or the card mapping is no longer that opening declaration.
+    """
+    source = ship
+    opened = _live(source)
+    if opened is None:
+        return []
+    decide = permit
+    if decide is None:
+        def decide(_engine):
+            return True
+    base = {}
+
+    def allows(engine) -> bool:
+        try:
+            accepted = bool(decide(engine))
+        except Exception:
+            return False
+        if not accepted:
+            return False
+        key = getattr(engine, 'name', None)
+        if key not in base:
+            base[key] = _binding(opened, engine)
+        try:
+            current = _binding(_live(source), engine)
+        except Exception:
+            return False
+        expected = base[key]
+        return expected is not None and current == expected
+
+    ship = opened
     engines = tuple(getattr(ship, 'local_engines', ()) or ())
     runtime = getattr(ship, 'runtime', None)
     if runtime is None:
@@ -660,9 +752,6 @@ def look(ship, *, show, fetch, media, restart, now, permit=None, log=None) -> li
                     log('error', step='local-engines', error='status')
                 return ['local engines unreadable']
         return []
-    if permit is None:
-        def permit(_engine):
-            return True
     try:
         folder = _folder(runtime)
     except OSError:
@@ -673,7 +762,7 @@ def look(ship, *, show, fetch, media, restart, now, permit=None, log=None) -> li
     for engine in engines:
         try:
             line = _check(engine, folder, show=show, fetch=fetch, media=media, restart=restart,
-                          now=_when(now), permit=permit)
+                          now=_when(now), permit=allows)
         except Exception:
             line = f'{engine.name} unknown'
             if log is not None:
@@ -709,17 +798,26 @@ class Watch:
     def _permit(self, engine) -> bool:
         if self.stopping.is_set():
             return False
-        current = tuple(getattr(self.service.ship, 'local_engines', ()) or ())
-        return engine in current
+        try:
+            ship = self.service.ship
+        except Exception:
+            return False
+        return _binding(ship, engine) is not None
 
     def run(self) -> None:
+        def current():
+            try:
+                return self.service.ship
+            except Exception:
+                return None
+
         def media(card):
-            return read_media(self.service.ship, card, subprocess.run)
+            return read_media(current, card, subprocess.run)
 
         while not self.stopping.is_set():
             started = self.clock()
             try:
-                look(self.service.ship, show=show_unit, fetch=fetch, media=media,
+                look(current, show=show_unit, fetch=fetch, media=media,
                      restart=restart_unit, now=time.time, permit=self._permit, log=self.service.log)
             except Exception as error:
                 self.service.log('error', step='local-engines', error=type(error).__name__)

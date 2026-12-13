@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+import uuid
 
 import pytest
 
@@ -15,9 +16,17 @@ INVOCATION = 'ab' * 16
 OTHER = 'cd' * 16
 SECRET = 'REQUEST-BODY-MUST-NOT-BE-KEPT'
 ORIGIN = 'http://127.0.0.1:8123'
-# Joined so the source holds no session-shaped id. The value is still one lowercase uuid.
-UUID = '-'.join(('11111111', '1111', '4111', '8111', '111111111111'))
 READER = '/opt/synthetic/media-reader.py'
+OTHER_READER = '/opt/synthetic/other-reader.py'
+
+
+def _gpu(number: int) -> str:
+    """A synthetic card id. Built at runtime so the source holds no session-shaped id."""
+    return 'GPU-' + str(uuid.UUID(int=number))
+
+
+CARD = _gpu(1)
+OTHER_CARD = _gpu(2)
 
 
 def metrics(running, waiting, prompt, generation, *, extra=b'', omit=()):
@@ -75,7 +84,7 @@ class World:
             runtime=runtime,
             local_engines=engines if engines is not None else (LocalEngine(
                 'model', 'model.service', ORIGIN, 'alpha', listen),),
-            local_media=None)
+            local_media=LocalMedia(READER, (('alpha', CARD), ('beta', OTHER_CARD))))
 
     def clock_now(self):
         if self.stamps is not None:
@@ -150,8 +159,14 @@ def test_parse_metrics_accepts_integral_forms_and_rejects_the_rest():
     assert local_engines.parse_metrics(sample('1.0'))['prompt'] == 1
     assert local_engines.parse_metrics(sample('0.0'))['prompt'] == 0
     assert local_engines.parse_metrics(sample('1.234567e+06'))['prompt'] == 1234567
-    for bad in ('1.5', '1.9', '1e+19', '-1', '+Inf', 'NaN', '1.0.0', '1.10'):
+    assert local_engines.parse_metrics(sample('1.5e+1'))['prompt'] == 15
+    assert local_engines.parse_metrics(sample('1.000'))['prompt'] == 1
+    longer = '1.' + ('0' * 30) + '1'
+    for bad in ('1.5', '1.9', '1e+19', '-1', '+Inf', 'NaN', '1.0.0', '1.10', longer, '1.0 e+0'):
         assert local_engines.parse_metrics(sample(bad)) is None
+    assert local_engines.parse_metrics(b'   \n' + sample('4'))['prompt'] == 4
+    indented = sample('4').replace(b'vllm:prompt_tokens_total', b' vllm:prompt_tokens_total', 1)
+    assert local_engines.parse_metrics(indented) is None
     assert local_engines.parse_metrics(metrics(1, 2, 3, 4, omit=('generation',))) is None
     assert local_engines.parse_metrics(b'# note\nvllm:prompt_tokens 9\n') is None
     assert local_engines.parse_metrics(sample(running='1.5')) is None
@@ -228,15 +243,18 @@ def test_playing_or_unknown_media_holds_without_consuming_the_attempt(tmp_path):
         world.prompt = 1
         world.generation = 1
         world.look()
-        assert world.advance(local_engines.STALL_S) == ['model stalled']
+        assert world.advance(local_engines.STALL_S) == ['model media hold']
+        assert local_engines.status(world.ship) == ['model media hold']
         assert world.restarts == []
         assert world.saved()['media_holds'] >= 1
         assert world.saved()['unresolved'] is False
         assert world.saved()['alarm'] is True
+        assert 'model media hold' in Facts('ok', 0, 0, 0, local_engines=['model media hold']).line()
 
 
 def test_an_undeclared_reader_holds_and_is_not_run(tmp_path):
     world = World(tmp_path)
+    world.ship.local_media = None
 
     def media(card):
         return local_engines.read_media(world.ship, card, lambda *_args, **_kwargs: (_ for _ in ()).throw(
@@ -259,9 +277,9 @@ def test_media_answers_and_a_changed_declaration(tmp_path):
         seen.append((command, kwargs['timeout']))
         return SimpleNamespace(stdout=b'free\n', returncode=0)
 
-    ship = SimpleNamespace(local_media=LocalMedia(READER, (('alpha', UUID),)))
+    ship = SimpleNamespace(local_media=LocalMedia(READER, (('alpha', CARD),)))
     assert local_engines.read_media(ship, 'alpha', run) == 'free'
-    assert seen == [(['/usr/bin/python3', '-I', READER, '--once', '--uuid', UUID], local_engines.MEDIA_TIMEOUT)]
+    assert seen == [(['/usr/bin/python3', '-I', READER, '--once', '--uuid', CARD], local_engines.MEDIA_TIMEOUT)]
     for stdout, code, word in (
             (b'playing\n', 1, 'playing'), (b'unknown\n', 2, 'unknown'),
             (b'free\n', 1, 'unknown'), (b'free \n', 0, 'unknown'), (b'free\n\n', 0, 'unknown'),
@@ -271,17 +289,17 @@ def test_media_answers_and_a_changed_declaration(tmp_path):
         assert local_engines.read_media(ship, 'alpha', once) == word
 
     def changed(command, **kwargs):
-        ship.local_media = LocalMedia('/opt/synthetic/other-reader.py', ship.local_media.cards)
+        ship.local_media = LocalMedia(OTHER_READER, ship.local_media.cards)
         return SimpleNamespace(stdout=b'free\n', returncode=0)
 
-    ship.local_media = LocalMedia(READER, (('alpha', UUID),))
+    ship.local_media = LocalMedia(READER, (('alpha', CARD),))
     assert local_engines.read_media(ship, 'alpha', changed) == 'unknown'
     assert local_engines.read_media(SimpleNamespace(local_media=None), 'alpha', run) == 'unknown'
 
     def timed_out(command, **kwargs):
         raise TimeoutError('reader')
 
-    ship.local_media = LocalMedia(READER, (('alpha', UUID),))
+    ship.local_media = LocalMedia(READER, (('alpha', CARD),))
     assert local_engines.read_media(ship, 'alpha', timed_out) == 'unknown'
 
 
@@ -378,7 +396,7 @@ def test_a_gap_keeps_a_visible_stall_and_does_not_restart(tmp_path):
     world.prompt = 4
     world.generation = 4
     world.look()
-    assert world.advance(local_engines.STALL_S) == ['model stalled']
+    assert world.advance(local_engines.STALL_S) == ['model media hold']
     assert world.restarts == []
     world.now += local_engines.GAP_S + 1
     assert world.look() == ['model stalled']
@@ -697,7 +715,7 @@ def test_a_ship_declares_local_engines_and_the_media_reader(tmp_path):
 reader = "{READER}"
 
 [local_media.cards]
-alpha = "{UUID}"
+alpha = "{CARD}"
 
 [local_engines.model]
 unit = "model.service"
@@ -706,7 +724,7 @@ card = "alpha"
 listen_seconds = 600
 """)
     assert ship.local_engines == (LocalEngine('model', 'model.service', ORIGIN, 'alpha', 600),)
-    assert ship.local_media == LocalMedia(READER, (('alpha', UUID),))
+    assert ship.local_media == LocalMedia(READER, (('alpha', CARD),))
     assert _declare(tmp_path, '[ship]\nname = "synthetic"\n').local_engines == ()
     assert _declare(tmp_path, '[ship]\nname = "synthetic"\n').local_media is None
 
@@ -732,3 +750,153 @@ def test_a_media_declaration_is_refused(tmp_path):
         _declare(tmp_path, '[local_media]\nreader = "media-reader.py"\n')
     with pytest.raises(ShipError, match='uuid'):
         _declare(tmp_path, f'[local_media]\nreader = "{READER}"\n\n[local_media.cards]\nalpha = "NOT-A-UUID"\n')
+    lettered = uuid.UUID(int=0xAB)
+    bare = str(lettered)
+    lowered = 'gpu-' + str(lettered)
+    upper = 'GPU-' + str(lettered).upper()
+    for token in (bare, lowered, upper):
+        with pytest.raises(ShipError, match='uuid'):
+            _declare(tmp_path, f'[local_media]\nreader = "{READER}"\n\n[local_media.cards]\nalpha = "{token}"\n')
+
+
+def test_read_media_rereads_the_current_ship_before_and_after_the_command():
+    engine = LocalEngine('model', 'model.service', ORIGIN, 'alpha', None)
+    good = SimpleNamespace(
+        local_engines=(engine,), local_media=LocalMedia(READER, (('alpha', CARD), ('beta', OTHER_CARD))))
+    other = SimpleNamespace(
+        local_engines=(engine,), local_media=LocalMedia(OTHER_READER, (('alpha', CARD), ('beta', OTHER_CARD))))
+    mapped = SimpleNamespace(
+        local_engines=(engine,), local_media=LocalMedia(READER, (('alpha', OTHER_CARD), ('beta', CARD))))
+    ran = []
+
+    def run(command, **_kwargs):
+        ran.append(tuple(command))
+        return SimpleNamespace(stdout=b'free\n', returncode=0)
+
+    def scripted(*ships):
+        plan = list(ships)
+
+        def source():
+            return plan.pop(0) if plan else ships[-1]
+        return source
+
+    command = ('/usr/bin/python3', '-I', READER, '--once', '--uuid', CARD)
+    assert local_engines.read_media(scripted(good, other), 'alpha', run) == 'unknown'
+    assert local_engines.read_media(scripted(good, mapped), 'alpha', run) == 'unknown'
+    assert ran == []
+    assert local_engines.read_media(scripted(good, good, other), 'alpha', run) == 'unknown'
+    assert local_engines.read_media(scripted(good, good, mapped), 'alpha', run) == 'unknown'
+    assert ran == [command, command]
+
+    def boom():
+        raise OSError('ship')
+
+    assert local_engines.read_media(boom, 'alpha', run) == 'unknown'
+    assert ran == [command, command]
+
+
+def test_a_new_ship_with_the_same_declaration_still_restarts(tmp_path):
+    world = World(tmp_path)
+    world.running = 1
+    world.prompt = 5
+    world.generation = 7
+    good = world.ship
+
+    def source():
+        return SimpleNamespace(
+            runtime=good.runtime,
+            local_engines=good.local_engines,
+            local_media=LocalMedia(READER, tuple(good.local_media.cards)),
+        )
+
+    world.ship = source
+    world.look()
+    assert world.advance(local_engines.STALL_S) == ['model stalled']
+    assert world.restarts == ['model.service']
+
+
+def test_each_declaration_gate_refuses_a_replaced_ship(tmp_path):
+    def confirm(root, change_at, reader, card):
+        world = World(root)
+        world.running = 1
+        world.prompt = 5
+        world.generation = 7
+        world.look()
+        world.advance(local_engines.STALL_S - 30)
+        good = world.ship
+        bad = SimpleNamespace(
+            runtime=good.runtime,
+            local_engines=good.local_engines,
+            local_media=LocalMedia(reader, (('alpha', card), ('beta', OTHER_CARD))),
+        )
+        calls = {'n': 0}
+
+        def source():
+            calls['n'] += 1
+            if change_at is not None and calls['n'] == change_at:
+                return bad
+            return good
+
+        world.ship = source
+        world.now += 30
+        world.look()
+        return calls['n'], list(world.restarts)
+
+    counted, restarted = confirm(tmp_path / 'same', None, READER, CARD)
+    assert restarted == ['model.service']
+    assert counted > 1
+    changes = ((OTHER_READER, CARD), (READER, OTHER_CARD))
+    for change_at in range(1, counted + 1):
+        for reader, card in changes:
+            _reads, restarts = confirm(tmp_path / f'{change_at}-{reader[-3:]}-{card[-4:]}', change_at, reader, card)
+            assert restarts == []
+
+
+def test_invalid_metrics_hold_and_do_not_clear_a_stall(tmp_path):
+    held = World(tmp_path / 'held', media='playing')
+    held.running = 1
+    held.prompt = 1
+    held.generation = 1
+    held.look()
+    assert held.advance(local_engines.STALL_S) == ['model media hold']
+    held.prompt = '1.' + ('0' * 30) + '1'
+    held.now += 30
+    assert held.look() == ['model stalled']
+    assert held.restarts == []
+    assert held.saved()['alarm'] is True
+    assert held.saved()['unresolved'] is False
+    fresh = World(tmp_path / 'fresh')
+    fresh.running = 1
+    fresh.prompt = '1.' + ('0' * 30) + '1'
+    fresh.generation = 1
+    assert fresh.look() == ['model unknown']
+    assert fresh.restarts == []
+
+
+def test_permit_requires_the_current_reader_and_mapping(tmp_path):
+    engine = LocalEngine('model', 'model.service', ORIGIN, 'alpha', None)
+    good = SimpleNamespace(
+        runtime=tmp_path, local_engines=(engine,), local_media=LocalMedia(READER, (('alpha', CARD),)))
+    service = SimpleNamespace(ship=good, log=lambda *_args, **_kwargs: None)
+    watch = local_engines.Watch(service, period=30)
+    assert watch._permit(engine) is True
+    service.ship = SimpleNamespace(runtime=tmp_path, local_engines=(engine,), local_media=None)
+    assert watch._permit(engine) is False
+    service.ship = SimpleNamespace(runtime=tmp_path, local_engines=(), local_media=good.local_media)
+    assert watch._permit(engine) is False
+    service.ship = SimpleNamespace(
+        runtime=tmp_path, local_engines=(engine,),
+        local_media=LocalMedia(READER, (('beta', OTHER_CARD),)))
+    assert watch._permit(engine) is False
+
+    class Broken:
+        @property
+        def ship(self):
+            raise OSError('ship')
+
+    watch.service = Broken()
+    assert watch._permit(engine) is False
+    service.ship = good
+    watch.service = service
+    watch.stopping.set()
+    assert watch._permit(engine) is False
