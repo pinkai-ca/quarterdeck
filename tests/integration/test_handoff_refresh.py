@@ -289,9 +289,10 @@ def test_the_cli_time_out_words_promise_nothing(ship, tmux, monkeypatch, capsys)
 @pytest.mark.parametrize('name', ['worker-1', 'desk'])
 def test_the_request_words_are_fixed_and_short(ship, tmux, capsys, name):
     assert cli.main(['refresh', name, '--request-text']) == 0
-    text = capsys.readouterr().out
-    assert text.startswith(f'subject: {handoff_refresh.SUBJECT}\n') and len(text.split()) <= 260 + 4
-    assert 'nothing private' in text
+    subject, body = capsys.readouterr().out.split('\n', 1)
+    assert subject == 'subject: Prepare your handoff for a fresh start'
+    assert len(body.split()) <= 260
+    assert 'nothing private' in body
 
 
 def journal(case, *stages, quarantined=()):

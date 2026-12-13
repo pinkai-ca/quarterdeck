@@ -171,11 +171,17 @@ def test_a_filed_act_says_its_handoff_is_posted_and_its_start_filed_then_under_w
 def test_a_stale_handoff_is_asked_again_only_after_a_new_twenty_quiet_minutes(world):
     step(world)
     first = requests(world)[-1]['id']
-    reply(world, 'Handoff: ord-synthetic-handoff')
+    handoff = world.store.new('order', NAME, NAME, 'synthetic handoff', re=first)
+    report = reply(world, f'Handoff: {handoff.id}')
     world.reading.uses = [dict(order=first, phase='refused', state='stale: a later turn')]
     world.reading.last = T0 - timedelta(minutes=30)  # his last input came before it went stale
     assert step(world, 1) is None and len(requests(world)) == 1, 'the quiet interval must begin after it went stale'
     assert step(world, 22) == ('publish', None) and len(requests(world)) == 2
+    second = world.store.get(requests(world)[-1]['id'])
+    assert second.id != first and world.store.is_open(second)
+    assert (second.subject, second.body) == (handoff_refresh.SUBJECT, handoff_refresh.request_text(True))
+    assert world.store.is_open(handoff)
+    assert [m for m in world.store.replies(world.store.get(first)) if m.kind == 'report'] == [report]
 
 
 def answered_act(world, minutes, answer):

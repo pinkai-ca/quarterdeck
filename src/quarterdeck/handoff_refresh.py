@@ -251,6 +251,8 @@ def request_text(person: bool) -> str:
                  f"no handoff: report on this order with --to ship in the one line '{NOT_READY}', and end your turn.")
     end = ('3. End your turn as always, with your inbox watch armed: it does not print this handoff. A later turn '
            'makes this handoff stale.' if person else '3. End your turn. A later turn makes this handoff stale.')
+    end += (' If that happens, leave the handoff open. Do not post another handoff or report on this request. '
+            'Wait for a new request, then close the old handoff as directed above.')
     return ('You are to be started fresh, on a new conversation, once you have answered this and every check has '
             'passed. Do the three steps below in this same turn, as its last work, and start nothing else. First close '
             'any older handoff of yours with a report to ship, never to yourself: a message to yourself starts a new '

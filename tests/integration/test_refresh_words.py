@@ -18,6 +18,9 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 GIVEN = 'reason given: two or more compactions'
 USED_UP = 'Earlier steps of this act may already have taken effect.'
 
+STALE_GUIDANCE = (
+    " If that happens, leave the handoff open. Do not post another handoff or report on this request. "
+    "Wait for a new request, then close the old handoff as directed above.")
 CREW_TEXT = (
     "You are to be started fresh, on a new conversation, once you have answered this and every check has passed. Do "
     "the three steps below in this same turn, as its last work, and start nothing else. First close any older handoff "
@@ -30,7 +33,7 @@ CREW_TEXT = (
     "Handoff: <the id of the order you just posted>\n"
     "Protected work: none open | finished\n"
     "Handed on: none (or one line 'Handed on: ORDER to SEAT' for each order another seat acknowledged)\n"
-    "3. End your turn. A later turn makes this handoff stale.")
+    "3. End your turn. A later turn makes this handoff stale." + STALE_GUIDANCE)
 PERSON_TEXT = (
     "You are to be started fresh, on a new conversation, once you have answered this and every check has passed. Do "
     "the three steps below in this same turn, as its last work, and start nothing else. First close any older handoff "
@@ -46,7 +49,7 @@ PERSON_TEXT = (
     "Change on one of the operator's accounts: none open | finished\n"
     "File handed to a door: none open | finished\n"
     "3. End your turn as always, with your inbox watch armed: it does not print this handoff. A later turn makes this "
-    "handoff stale.")
+    "handoff stale." + STALE_GUIDANCE)
 
 
 def desk_notices(case):
@@ -58,6 +61,22 @@ def test_the_request_text_is_exact_and_within_260_words(person):
     text = handoff_refresh.request_text(person)
     assert text == (PERSON_TEXT if person else CREW_TEXT)
     assert len(text.split()) <= 260
+
+
+@pytest.mark.parametrize('name, expected', [('worker-1', CREW_TEXT), ('desk', PERSON_TEXT)])
+def test_the_cli_prints_the_exact_request(ship, capsys, name, expected):
+    assert cli.main(['refresh', name, '--request-text']) == 0
+    assert capsys.readouterr().out == f'subject: Prepare your handoff for a fresh start\n{expected}\n'
+
+
+@pytest.mark.parametrize('name, expected', [('worker-1', CREW_TEXT), ('desk', PERSON_TEXT)])
+def test_a_request_already_posted_with_the_previous_words_still_counts(ship, tmux, monkeypatch, name, expected):
+    previous = expected.removesuffix(STALE_GUIDANCE)
+    with monkeypatch.context() as before:
+        before.setattr(handoff_refresh, 'request_text', lambda person: previous)
+        case = Case(ship, tmux, monkeypatch, name)
+    assert case.order.body == previous
+    assert case.act().splitlines()[0] == handoff_refresh.started_line(name, case.order.id)
 
 
 def test_the_request_text_is_refused_without_the_setting(ship, tmux, capsys):
