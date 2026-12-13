@@ -833,6 +833,43 @@ def _remote_input_enqueue(row, session: str) -> datetime | None:
     return None
 
 
+def _without_no_message(item):
+    """For the quiet time alone, on 2.1.331: one of the two measured bookkeeping items that the program also marks
+    no_message true (a native Read event, or SendMessage's record of a write to a session), without that mark.
+    Any other item, or that mark with another value, is returned as it is."""
+    if not isinstance(item, dict) or item.get('no_message') is not True:
+        return item
+    stripped = {key: value for key, value in item.items() if key != 'no_message'}
+    if _data_flow_event(stripped, ('Read',)):
+        return stripped
+    if (stripped.keys() == {'tool_name', 'tool_use_id', 'touched'} and stripped['tool_name'] == 'SendMessage'
+            and _data_flow_tool_record(stripped)):
+        return stripped
+    return item
+
+
+def _quiet_flagged_bookkeeping(row, session: str):
+    """For the quiet time alone: a data-flow-records row of the record's own session holding those marked items in
+    the rows they were measured in, read as the same row without the marks; None for any other row. A marked Read
+    event stands alone in a plain row; a marked SendMessage record stands in a plain row of tool records, or in a
+    compaction snapshot. The caller still requires the result to be measured bookkeeping, or a snapshot restating
+    only inputs already counted, so nothing else is admitted."""
+    items = row.get('records') if row.get('type') == 'data-flow-records' else None
+    if not isinstance(items, list) or row.get('sessionId') != session:
+        return None
+    stripped = [_without_no_message(item) for item in items]
+    marked = [new for new, old in zip(stripped, items) if new is not old]
+    if not marked:
+        return None
+    plain = 'snapshot' not in row
+    if any(item['tool_name'] == 'Read' for item in marked):
+        if not (plain and len(items) == 1):
+            return None
+    elif plain and not _data_flow_tool_records(stripped):
+        return None
+    return dict(row, records=stripped)
+
+
 def _remote_input_restated(row, session: str, counted: set[str]) -> bool:
     """A compaction snapshot in _compaction_remote_input's measured form whose every Remote Control input restates
     one the quiet reader has already counted at its time in the same session: no new input."""
@@ -1437,7 +1474,8 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
     a content key records activity at its own time, but cannot identify excluded text or a receipt.
     The person's input from Remote Control, in its measured 2.1.331 form, counts at the time of the queued
     row written right after it, or of the typed root the receipt reader joins it to; a compaction snapshot that
-    restates only inputs counted so, or a plain row repeating one, is no new input.
+    restates only inputs counted so, or a plain row repeating one, is no new input. A data-flow row whose only
+    unmeasured items are the two measured bookkeeping items marked no_message (_without_no_message) is bookkeeping.
     Any other form of such a row, or one whose queued row is not (yet) written right after it, leaves the time
     unknown, in the words it had before.
     """
@@ -1500,6 +1538,10 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
                         continue
                     if _remote_input_restated(row, session, counted):
                         continue
+                    flagged = _quiet_flagged_bookkeeping(row, session)
+                    if flagged is not None and (data_flow_metadata(flagged)
+                                                or _remote_input_restated(flagged, session, counted)):
+                        continue  # measured bookkeeping, marked no_message: no input
                 if mixed_remote_input(row):
                     raise ValueError(MIXED_REMOTE_INPUT)
                 raise UnknownDataFlow.of(row)
