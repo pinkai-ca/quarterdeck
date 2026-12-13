@@ -834,9 +834,9 @@ def _remote_input_enqueue(row, session: str) -> datetime | None:
 
 
 def _without_no_message(item):
-    """For the quiet time alone, on 2.1.331: one of the two measured bookkeeping items that the program also marks
-    no_message true (a native Read event, or SendMessage's record of a write to a session), without that mark.
-    Any other item, or that mark with another value, is returned as it is."""
+    """For the quiet time and the compaction count alone, on 2.1.331: one of the two measured bookkeeping items that
+    the program also marks no_message true (a native Read event, or SendMessage's record of a write to a session),
+    without that mark. Any other item, or that mark with another value, is returned as it is."""
     if not isinstance(item, dict) or item.get('no_message') is not True:
         return item
     stripped = {key: value for key, value in item.items() if key != 'no_message'}
@@ -848,12 +848,13 @@ def _without_no_message(item):
     return item
 
 
-def _quiet_flagged_bookkeeping(row, session: str):
-    """For the quiet time alone: a data-flow-records row of the record's own session holding those marked items in
-    the rows they were measured in, read as the same row without the marks; None for any other row. A marked Read
-    event stands alone in a plain row; a marked SendMessage record stands in a plain row of tool records, or in a
-    compaction snapshot. The caller still requires the result to be measured bookkeeping, or a snapshot restating
-    only inputs already counted, so nothing else is admitted."""
+def _marked_bookkeeping(row, session: str):
+    """For the quiet time and the compaction count alone: a data-flow-records row of the record's own session holding
+    those marked items in the rows they were measured in, read as the same row without the marks; None for any other
+    row. A marked Read event stands alone in a plain row; a marked SendMessage record stands in a plain row of tool
+    records, or in a compaction snapshot. The caller still requires the result to be measured bookkeeping, or a
+    snapshot restating only inputs already counted (the quiet time) or a measured Remote Control input row (the
+    count), so nothing else is admitted. The shared recognizers and the receipt reader never see the unmarked row."""
     items = row.get('records') if row.get('type') == 'data-flow-records' else None
     if not isinstance(items, list) or row.get('sessionId') != session:
         return None
@@ -1033,7 +1034,9 @@ def compactions(record: Path, binding=UNBOUND):
             if kind in DATA_FLOW_ROWS:
                 if not (data_flow_metadata(row)
                         or self.binding.measured('remote-wake', self.version) == LINKED_VERSION
-                        and _compaction_remote_input(row)):
+                        and (_compaction_remote_input(row)
+                             or (marked := _marked_bookkeeping(row, Path(record).stem)) is not None
+                             and (data_flow_metadata(marked) or _compaction_remote_input(marked)))):
                     raise ValueError('unknown native data-flow metadata')
                 session = row['sessionId']
                 if not isinstance(session, str) or not session:
@@ -1538,7 +1541,7 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
                         continue
                     if _remote_input_restated(row, session, counted):
                         continue
-                    flagged = _quiet_flagged_bookkeeping(row, session)
+                    flagged = _marked_bookkeeping(row, session)
                     if flagged is not None and (data_flow_metadata(flagged)
                                                 or _remote_input_restated(flagged, session, counted)):
                         continue  # measured bookkeeping, marked no_message: no input

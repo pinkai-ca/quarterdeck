@@ -4,8 +4,9 @@ On Claude Code 2.1.331 the program may add no_message: true to two of its measur
 event, alone in a plain data-flow row; and SendMessage's record of a write to a session, in a plain row of tool
 records and restated in each compaction snapshot. The quiet reader reads exactly those two, in those rows, of the
 record's own session, as the bookkeeping they are. Any other value, field, tool, row, session or version stays
-unknown in the words it had before, and real typing and Remote Control input still count. The shared recognizers,
-the receipt reader and the compaction reader are unchanged. Generated records only; no row of a real seat is copied.
+unknown in the words it had before, and real typing and Remote Control input still count. The shared recognizers
+and the receipt reader are unchanged (the compaction count reads the same two shapes:
+test_claude_compaction_marked_bookkeeping). Generated records only; no row of a real seat is copied.
 """
 
 import json
@@ -157,13 +158,6 @@ def test_the_shared_recognizer_and_the_receipt_reader_are_unchanged(tmp_path):
     skipped = {item['line'] for item in claude.inputs(native.path).skipped
                if item['reason'] == 'unknown native data-flow metadata'}
     assert lines <= skipped
-
-
-def test_the_compaction_reader_still_refuses_marked_bookkeeping(tmp_path):
-    native = with_typing(record(tmp_path), flow([marked_read()]))
-    json_record._snapshots.clear()
-    reading = claude.compactions(native.path)
-    assert reading.reason is not None and 'unknown native data-flow metadata' in reading.reason
 
 
 def test_read_through_appends_equals_a_whole_reading(tmp_path):
