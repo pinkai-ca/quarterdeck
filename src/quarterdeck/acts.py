@@ -568,10 +568,14 @@ def masked_box(text: str) -> str:
     is a word's start only before the fold is removed, and on the text as drawn, since a shape can need the boundary
     or the space that a fold is. A word after a key's last row may be masked with it."""
     from .pending import SECRET_SHAPES
-    dropped = {at for fold in FOLD.finditer(text) for at in range(*fold.span())}
+    folds = [fold.span() for fold in FOLD.finditer(text)]
+    dropped = {at for first, past in folds for at in range(first, past)}
     index = [at for at in range(len(text)) if at not in dropped]
     flat = "".join(text[at] for at in index)
-    starts = {0} | {sum(1 for at in index if at < fold.end()) for fold in FOLD.finditer(text)}
+    starts, taken = {0}, 0  # each row's start in the flat text: its fold's end less every fold up to it, in one pass
+    for first, past in folds:
+        taken += past - first
+        starts.add(past - taken)
     joined = [found.span() for found in SECRET_SHAPES.finditer(flat)]
     for start in starts:
         if found := SECRET_SHAPES.match(flat[start:]):

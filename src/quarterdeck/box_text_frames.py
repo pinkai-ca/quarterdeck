@@ -6,7 +6,8 @@ door's 'text in the box', the frame the door had already read for it is kept: ne
 person's session or a seat whose owner is unknown, and never under a reason that superseded the door's. Each seat's
 frames lie in its own ship's runtime (FOLDER/<seat>), which git never tracks, readable by its owner alone, bounded in size
 and number, the oldest removed first; an unchanged frame is not written again. Anything shaped like a credential is
-masked first, as in the door's paste_screen. Each frame is published whole (durable.replace_file); the folder, its
+masked first, by the one masking acts gives a box's text (acts.masked_box), so a key the program folded across rows is
+masked whole. Each frame is published whole (durable.replace_file); the folder, its
 owner's alone, keeps it private. Nothing of a frame goes to a log, an alert or a post. Keeping it decides nothing: a
 failure is noted in the service log by its kind alone, and the alarm stands as it was.
 """
@@ -41,8 +42,8 @@ def keep(service, seat, door, reading, reason: str | None, before: str | None) -
         text = getattr(door, 'captured_text', None)
         if getattr(reading, 'reason', None) != REASON or not isinstance(text, str):
             return None  # the frame is not the one that raised this reason
-        from .pending import SECRET_SHAPES  # masked as the door's paste_screen is: nothing shaped like a credential
-        return _write(seat.ship.runtime / FOLDER / seat.name, SECRET_SHAPES.sub('[masked]', text).encode('utf-8'))
+        from .acts import masked_box  # masked as a box's text is for an act, a key folded across rows included
+        return _write(seat.ship.runtime / FOLDER / seat.name, masked_box(text).encode('utf-8'))
     except Exception as error:  # noqa: BLE001 -- the alarm never depends on its evidence
         try:
             service.log('box-frame-not-kept', seat=seat.name, error=type(error).__name__)

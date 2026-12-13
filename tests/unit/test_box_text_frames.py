@@ -199,6 +199,26 @@ def test_anything_shaped_like_a_credential_is_masked_in_the_kept_frame(drafted):
     assert 'g' * 24 not in frame and '[masked]' in frame
 
 
+_KEY = 'sk-' + 'q7Zr' * 10  # generated: shaped like a key, and nobody's
+
+
+def test_a_key_the_program_folded_across_rows_is_masked_whole_in_the_kept_frame(drafted):
+    svc, seat, live = drafted
+    live['box'] = f'a generated note\n{_KEY[:20]}\n{_KEY[20:]}'
+    svc.needs_human(seat)
+    [frame] = kept(seat)
+    assert _KEY[:20] not in frame and _KEY[20:] not in frame and _KEY[-8:] not in frame
+    assert frame.startswith('› a generated note\n  [masked]'), 'the rows before the key are kept as they were'
+    assert frame.endswith(' · /work\n')
+
+
+def test_a_frame_with_no_key_is_kept_exactly_as_it_was_drawn(drafted):
+    svc, seat, live = drafted
+    live['box'] = '⣿⣷⡄ ⢸⣿\n⠙⠿⠋  the password\n    is short\n\na token of thanks   \nAKIA is a word here'
+    svc.needs_human(seat)
+    assert kept(seat) == [shown(live)]
+
+
 def test_a_short_write_still_publishes_the_whole_frame(drafted, monkeypatch):
     svc, seat, live = drafted
     original = os.write
