@@ -16,7 +16,7 @@ from quarterdeck.harness import claude_admission as forms, claude_publication as
 from quarterdeck.harness import claude_default_eligibility as policy
 from quarterdeck.harness import claude_qualification as qualification, claude_release as releases
 from tests.integration.test_claude_qualification_retry_installed import declare
-from tests.unit import test_release_chain as daily
+from tests.unit import test_claude_qualification as fixtures, test_release_chain as daily
 from tests.unit.test_claude_qualification import DIRECT, run, staged_world, witnesses
 from tests.unit.test_claude_qualification_restart_retry import RestartFails, SubmittingRetry
 from tests.unit.test_claude_qualification_retry import FailingStart, retry, review
@@ -142,6 +142,92 @@ def test_first_wave_alone_never_consumes_the_result(tmp_path, monkeypatch, attem
     assert outcome.state == 'held' and 'default eligibility is pending' in outcome.message
     assert not world.checked and world.origin.file.read_bytes() == world.before
     assert [path.read_bytes() for path in files] == before
+
+
+def test_identical_holds_notify_once_per_candidate(tmp_path, monkeypatch):
+    world = prepare(tmp_path, monkeypatch, 1, first_wave=True)
+    origin = world.origin
+    first = publication.publish_daily(origin, world.digest, world.identity)
+    assert first.state == 'held' and 'default eligibility is pending' in first.message
+    assert publication.publish_daily(origin, world.digest, world.identity) == first
+    held(world, first)
+
+    # Stage and qualify another release on the same ship, retaining the first evidence and desk store.
+    monkeypatch.setattr(fixtures, 'CANDIDATE_VERSION', '2.1.1000')
+    world.body += b' next'
+    digest = sha256(world.body).hexdigest()
+    candidate = replace(world.candidate, version=fixtures.CANDIDATE_VERSION, sha256=digest, size=len(world.body))
+    world.candidate = candidate
+    world.staged = origin.folder / candidate.path
+    world.staged.parent.mkdir(mode=0o700)
+    world.staged.write_bytes(world.body)
+    world.staged.chmod(0o500)
+    world.staged.parent.chmod(0o500)
+    with releases._directory(origin.runtime) as root, releases._state_folder(root) as source:
+        releases._write_state(source, releases.State(result='staged', version=candidate.version,
+                                                       pending=candidate.receipt()))
+    world.folder = forms.location(origin.runtime, digest)
+    receipts = witnesses(world, forms.BY_NAME.keys() - DIRECT - forms.EXCLUSIONS.keys())
+    world.origin = declare(world, tmp_path / 'conf', receipts)
+    ships.commit(origin.folder, ['ship.toml'], 'Next release witnesses')
+    parent = publication._head(origin)
+    second = run(world, prior=receipts)
+    assert second.state == forms.EVIDENCE_ONLY and second.admission != world.identity and digest != world.digest
+    for _ in range(2):
+        assert publication.publish_daily(world.origin, digest, second.admission) == first
+    for binary, identity in ((world.digest, world.identity), (digest, second.admission)):
+        assert forms.resolve(origin.runtime, binary, identity) is not None
+        assert not (world.record.parent / binary / 'claim.json').exists()
+        assert binary not in first.message and identity not in first.message
+    assert publication._head(origin) == parent
+    assert messages(world) == [first.message, first.message]
+
+
+def test_failed_reverts_notify_once_per_commit(tmp_path, monkeypatch):
+    world = prepare(tmp_path, monkeypatch)
+    origin = world.origin
+    origin.file.write_bytes(world.before + b'\n')
+    ships.commit(origin.folder, ['ship.toml'], 'Another declaration with the same pin')
+    other = publication._head(origin)
+    assert world.parent != other
+    first = publication.revert(origin, world.parent)
+    assert first.state == 'held' and 'no matching publication commit' in first.message
+    assert publication.revert(origin, world.parent) == first
+    assert messages(world) == [first.message]
+    for _ in range(2):
+        assert publication.revert(origin, other) == first
+    assert other not in first.message and world.parent not in first.message
+    assert publication._head(origin) == other
+    assert messages(world) == [first.message, first.message]
+
+
+def test_hold_notice_recovers_after_lost_acknowledgement(tmp_path, monkeypatch):
+    world = prepare(tmp_path, monkeypatch, first_wave=True)
+    write = post.Store.write
+
+    def lost(store, message):
+        write(store, message)
+        raise OSError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(post.Store, 'write', lost)
+        pending = publish(world)
+    assert pending.state == 'held' and publication.status(world.origin) == pending
+    assert pending.message.endswith(' Desk notice unconfirmed.')
+    notices = messages(world)
+    confirmed = publish(world)
+    assert pending.message == confirmed.message + ' Desk notice unconfirmed.'
+    assert messages(world) == notices
+    held(world, confirmed)
+
+
+def test_busy_publication_store_still_reports(tmp_path, monkeypatch):
+    world = prepare(tmp_path, monkeypatch)
+    with publication._locked(world.origin):
+        result = publish(world)
+    assert result.state == 'held' and 'busy or unavailable' in result.message
+    assert messages(world) == [result.message]
+    assert not (world.record / 'claim.json').exists()
 
 
 def test_pending_then_eligible(tmp_path, monkeypatch):

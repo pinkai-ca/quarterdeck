@@ -98,11 +98,16 @@ def _save(folder, name, value):
     qualification._publish(folder, name, canonical(value))
 
 
-def _announce(ship, folder, result):
+def _announce(ship, folder, result, scope=None):
     """Keep the exact post before sending. A retry after a lost acknowledgement uses its original identity."""
     recipient = ship.release_qualification.desk
     store = post.Store(ship.runtime)
-    label = 'publication-' + sha256((recipient + '\n' + result.message).encode()).hexdigest()
+    # Holds share a directory. Completed operations already have their own folder and saved notice key.
+    if scope is None:
+        key = (recipient + '\n' + result.message).encode()
+    else:
+        key = canonical([scope, recipient, result.message])
+    label = 'publication-' + sha256(key).hexdigest()
     message = qualification._saved_message(folder, label, store, recipient, result.message)
     require((message.sender, message.to, message.kind, message.body)
             == (post.SHIP, recipient, 'report', result.message), 'the desk notice differs')
@@ -115,13 +120,13 @@ def _status(source, outcome):
     release_chain._durable(source.path / 'publication', 'status.json', asdict(outcome))
 
 
-def _notify(ship, source, folder, outcome):
+def _notify(ship, source, folder, outcome, scope=None):
     action = 'rollback' if outcome.state == 'reverted' else 'publication'
     pending = Outcome('held', f'Claude default {action} held pending desk notification.', outcome.commit)
     if outcome.state != 'held':
         _status(source, pending)
     try:
-        _announce(ship, folder, outcome)
+        _announce(ship, folder, outcome, scope)
     except Exception:
         if outcome.state != 'held':
             return pending
@@ -262,6 +267,7 @@ def _run(ship, *, request=None, rollback=None):
     try:
         with _locked(ship) as (source, records):
             label = 'Claude default rollback' if rollback is not None else 'Claude default publication'
+            scope = rollback
             try:
                 if rollback is not None:
                     _, declared = _prior(ship, rollback)
@@ -270,6 +276,7 @@ def _run(ship, *, request=None, rollback=None):
                     digest = request.digest
                     if not valid_digest(digest) or not valid_digest(request.admission_digest):
                         raise evidence.Refused('both exact release digests are required')
+                    scope = (digest, request.admission_digest)
                 with _evidence_locks(source), releases._directory(records.path / digest, 0o700,
                                                                   create_in=records) as folder:
                     consumed = ('notified.json', 'aborted.json', 'reverting.json') if rollback is None else (
@@ -285,7 +292,7 @@ def _run(ship, *, request=None, rollback=None):
                     return reported
             except Exception as error:
                 why = str(error) if isinstance(error, Hold) else 'the release, evidence or declaration could not be verified'
-                outcome = _notify(ship, source, records, Outcome('held', f'{label} held because {why}.'))
+                outcome = _notify(ship, source, records, Outcome('held', f'{label} held because {why}.'), scope)
                 return Outcome('refused', outcome.message) if isinstance(error, evidence.Refused) else outcome
     except Exception:
         # There may be no usable publication folder in which to retain a notice or write status.
