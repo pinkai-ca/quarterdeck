@@ -432,6 +432,7 @@ def status_ship(tmp_path, monkeypatch):
     monkeypatch.setattr(servicectl, 'alive', lambda runtime: True)
     monkeypatch.setattr(servicectl, 'read_pass', lambda runtime, **kw: (os.getpid(), 0, 'rest'))
     monkeypatch.setattr(watch, 'accounting_reading', lambda runtime, state: None)
+    monkeypatch.setattr(watch, 'disks', lambda paths: [])
     monkeypatch.setattr(cli, 'load_ship', lambda args: ship)
     monkeypatch.setattr(cli.Tmux, 'for_ship', lambda ship: SimpleNamespace())
     monkeypatch.setattr(inotify_pressure, 'read_limit', lambda: None)
@@ -648,7 +649,7 @@ def test_limit_scalar_reads_one_bounded_value_without_following_links(tmp_path, 
 
 
 def test_status_applies_current_evidence_to_private_warm_and_cold_readings(tmp_path, monkeypatch):
-    ship = SimpleNamespace(runtime=tmp_path, folder=tmp_path, status_refresh=30, code='checkout', seats={})
+    ship = SimpleNamespace(runtime=tmp_path, folder=tmp_path, status_refresh=30, code='checkout', seats={}, pools={})
     reading = dict(service='ok', seats=[], open_orders=[], usage=[])
     issue = dict(scope='requests', cause=file_watch.reason('registration', errno.ENOSPC), sustained=True)
     diagnostics = Mock(return_value=[issue])
