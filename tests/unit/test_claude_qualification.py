@@ -778,7 +778,8 @@ def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(wo
         assert isinstance(adapter, ClaudeHarness) and set(origin.pools) == {'subscription'}
         return origin.pools['subscription'], None
 
-    private = SimpleNamespace(_private=True, _owned=object(), _closed=False)
+    private = SimpleNamespace(_private=True, _owned=object(), _closed=False,
+                              run=lambda *words: lifecycle.append(('tmux', *words)), panes=lambda session: [])
 
     @contextmanager
     def temporary(copied, tmux, spec, orders, purpose, *, check_inbox=False, check_watch=False):
@@ -795,7 +796,7 @@ def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(wo
             lifecycle.append(('up', resume))
 
         yield SimpleNamespace(ship=copied, tmux=tmux, spec=spec, name=spec.name, up=up, first_message=lambda: (None, []),
-                              record=lambda: tmp_path / 'joined.jsonl')
+                              record=lambda: tmp_path / 'joined.jsonl', session=SimpleNamespace(title=spec.session))
 
     def resumed(copied, spec, tmux):
         assert tmux is private
@@ -818,7 +819,10 @@ def test_disposable_host_uses_normal_pin_pool_and_seat_entries_without_launch(wo
             assert private_seat.baseline.name.startswith('release-check-') and pin.verified().read_bytes() == world.body
             assert private_seat.start().name == private_seat.resume().name
     assert len(selected) == 1
-    assert lifecycle == [('up', False), ('restart', private_seat.baseline.name, (forms.PROGRAM, world.candidate.sha256))]
+    # The session is held by its placeholder before the restart closes the seat's only window (retry 2 of 2.1.333).
+    held = ('tmux', 'new-window', '-d', '-t', f'={private_seat.baseline.spec.session}:', '-n', 'qd', 'cat')
+    assert lifecycle == [('up', False), held,
+                         ('restart', private_seat.baseline.name, (forms.PROGRAM, world.candidate.sha256))]
 
 
 
@@ -1089,11 +1093,18 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     private.close = close
 
     def geometry(*words):
-        assert words[:2] == ('set-option', '-t') and words[2].startswith('=qd-release-check-')
+        assert words[:2] in (('set-option', '-t'), ('new-window', '-d')), words
+        if words[0] == 'new-window':  # the session held across a restart (held_session), by its placeholder alone
+            assert words[2] == '-t' and words[3].startswith('=qd-release-check-') and words[3].endswith(':')
+            assert words[4:] == ('-n', qualification.PLACEHOLDER, 'cat')
+            state.held = getattr(state, 'held', 0) + 1
+            return ''
+        assert words[2].startswith('=qd-release-check-')
         assert words[2].endswith(':')
         assert words[3:] == ('default-size', '120x50')
 
     private.run = geometry
+    private.panes = lambda session: []
     def private_server(path, *, use_environment, environment):
         assert path == origin.runtime and not use_environment
         return private
@@ -1585,6 +1596,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     else:
         assert state.submits == (expected[:2] if wrapped_hold else expected), state.result
     assert state.resumed == (missing not in START_HOLDS and missing not in TURN_HOLDS)
+    # Each restart, the candidate's resume and the bash-restart step's, held the session first (retry 2 of 2.1.333).
+    assert getattr(state, 'held', 0) == int(state.resumed) + int(getattr(state, 'restarted', False))
     attempt = json.loads(state.shape_bytes)['baseline_input_attempt']
     if missing in START_HOLDS:
         assert attempt == record_shapes.input_attempt()

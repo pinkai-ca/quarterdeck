@@ -1159,7 +1159,8 @@ class Collector:
             raise Stop('working tool unconfirmed')
         before = dict(self.launch)
         try:
-            self.seat.restart(strict=(forms.PROGRAM, self.candidate.sha256))
+            with qualification.held_session(self.seat):  # its session, and the size it holds, outlive the restart
+                self.seat.restart(strict=(forms.PROGRAM, self.candidate.sha256))
         except (OSError, ValueError, TmuxError, Exception) as error:
             if isinstance(error, Stop):
                 raise

@@ -22,6 +22,7 @@ from quarterdeck import ship as shipmod
 from quarterdeck.harness import claude_admission as forms
 from quarterdeck.harness import claude_qualification as qualification
 from quarterdeck.harness import claude_qualification_seat as collector_module
+from quarterdeck.harness import claude_qualification_evidence as evidence
 from quarterdeck.harness import claude_release as release
 
 STAND_IN = '''#!/bin/sh
@@ -128,3 +129,38 @@ def test_an_unregistered_conversation_argument_fails_by_its_own_word(origin):
     kept = json.loads(shapes.read_bytes())['launch_failure']
     assert kept['cause'] == qualification.CAUSE_SCRATCH and kept['error_class'] is None
     assert kept['pool_sign_in'] in (*collector_module.SIGN_IN_WORDS, 'unreadable')
+
+
+
+def test_a_held_session_keeps_its_geometry_when_its_seat_window_closes_for_a_restart(origin):
+    """Retry 2 of 2.1.333: the resume closed the seat's only window, so tmux ended its session (and the private
+    server), and the candidate opened in a new session at tmux's own 80x24, where every frame was refused for its
+    size. Held as the resume holds it, the very session outlives the closed window and its next window opens at the
+    qualification geometry, with the placeholder gone. Real private tmux and the real temporary seat; the restart's
+    own down and up are its window's close and the next window's open, as the seat makes them."""
+    ship = origin()
+    candidate, body = candidate_of(ship)
+    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        seat = collector.host.start()
+        before = seat.pane()
+        assert (before.width, before.height) == evidence.GEOMETRY
+        sessions = seat.tmux.sessions()
+        with qualification.held_session(seat):
+            seat.tmux.kill_window(before.id, expected_pid=before.pid)  # the restart's down
+            assert seat.tmux.sessions() == sessions  # the very session, with its options, not a new one of that name
+            after = seat.tmux.new_window(seat.session.title, seat.spec.display, ship.workspace, ['sleep', '30'])
+        assert (after.width, after.height) == evidence.GEOMETRY
+        assert [pane.window for pane in seat.tmux.panes(seat.session.title)] == [seat.spec.display]
+
+
+def test_a_placeholder_is_closed_when_the_restart_fails_before_its_next_window(origin):
+    ship = origin()
+    candidate, body = candidate_of(ship)
+    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        seat = collector.host.start()
+        before = seat.pane()
+        with pytest.raises(RuntimeError, match='restart refused'):
+            with qualification.held_session(seat):
+                assert qualification.PLACEHOLDER in [pane.window for pane in seat.tmux.panes(seat.session.title)]
+                raise RuntimeError('restart refused')
+        assert [(pane.id, pane.window) for pane in seat.tmux.panes(seat.session.title)] == [(before.id, before.window)]

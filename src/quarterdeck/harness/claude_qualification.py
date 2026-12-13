@@ -635,6 +635,38 @@ def private_seat(origin, candidate, executable, *, tmux, folder: Path, geometry=
         yield PrivateSeat(seat, selected)
 
 
+# The placeholder window's name: the one a new session opens on, which a seat's window closes once it exists
+# (Tmux.new_window). Measured on retry 2 of 2.1.333: restarting the seat closed the session's only window, so tmux
+# ended the session and the server with it, and the candidate opened in a new session at tmux's own 80x24 instead of
+# the session's 120x50, where the evidence refuses every frame for its size.
+PLACEHOLDER = 'qd'
+
+
+@contextmanager
+def held_session(seat):
+    """Keep the seat's session, and the geometry it holds, across the seat's restart: a placeholder window opened in
+    it before the restart closes the seat's own window. The seat's next window closes it as it opens; whatever the
+    restart did, any placeholder still there is closed afterwards, by its exact window name and its own pane id
+    (never a name target, which tmux would also match as a prefix of the seat's own window)."""
+    title = seat.session.title
+
+    def release():
+        for pane in seat.tmux.panes(title):
+            if pane.window == PLACEHOLDER:
+                seat.tmux.run('kill-window', '-t', pane.id)
+
+    seat.tmux.run('new-window', '-d', '-t', f'={title}:', '-n', PLACEHOLDER, 'cat')
+    try:
+        yield
+    except BaseException:
+        try:
+            release()
+        except Exception:
+            pass  # the restart's own failure is the one reported; the session's teardown ends what is left
+        raise
+    release()
+
+
 @dataclass(frozen=True)
 class PrivateSeat:
     baseline: object
@@ -670,7 +702,8 @@ class PrivateSeat:
             target = resumed.harness.session_id(record) if record is not None else None
             if not target or resumed.first_message(resume_id=target)[0] is not None:
                 raise Stop('unreserved launch opening')
-            resumed.restart(strict=(forms.PROGRAM, self.candidate_pin.sha256))
+            with held_session(self.baseline):
+                resumed.restart(strict=(forms.PROGRAM, self.candidate_pin.sha256))
         except (OSError, ShipError, TmuxError) as error:
             raise LaunchFailed(CAUSE_RESTART, error) from None
         return resumed
