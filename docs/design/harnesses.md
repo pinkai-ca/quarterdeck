@@ -305,6 +305,17 @@ The private qualification seat uses the temporary check inbox and keeps its
 normal crew door. Its live check registration lets it run and re-arm
 `qd inbox --wait` inside the throwaway until the collector retires the seat.
 
+In the disposable check the wrapped turn can absorb a completed inbox
+watch and the literal queue input together. The notice and input enter the
+queue in that order, then their two distinct removals precede the foreground
+tool result. Its next two rows are the notice attached to that result and
+the human input attached to the notice. Each has its own prompt and both
+removal IDs. The notice can lead its enqueue by at most 1 ms and the input
+by at most 100 ms. Neither may follow its own enqueue in time. Both checks
+apply even without a lead. The following row must still respect the time
+of the tool result and both attachments. This qualification proof does
+not change the ordinary reader’s input-first companion form.
+
 Only an accepted turn supplies the prefix saved for resume. A missing
 resumed record, a changed path, device/inode or session, and a changed byte
 prefix have separate hold reasons. Complete rows appended to the same

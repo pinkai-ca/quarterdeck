@@ -17,7 +17,7 @@ from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, WATCH
 from .claude_background import (ABSORBED_LEAD, LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS,
                                 WatchOrigin, absorbed_input_attachment, absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
                                 bridge_status_shape, cost_checkpoint, linked_notice_origin, linked_root,
-                                linked_user_notice_shape, mid_turn_removal, native_task_id, shell_notice_text,
+                                linked_user_notice_shape, mid_turn_removal, native_task_id, root_tool_result, shell_notice_text,
                                 _recorded_task_notice_text_shape)
 from .claude_record import file_history_checkpoint
 from .claude_children import blocks
@@ -287,29 +287,9 @@ def _fresh(row, launch, session):
 TYPED_LEAD = timedelta(milliseconds=100)
 
 
-def _typed_absorbed(record, index, removal, launch, session, command, delivery, enqueued_at, at) -> bool:
-    """The queue input QUEUE absorbed into the running turn, as measured: absorbed_input_attachment's exact shape at
-    this launch's version, joined to its removal by both ids, parented to the tool result immediately before it,
-    which follows that removal, and dated at most TYPED_LEAD before its own enqueue and not after it."""
-    row, parent = record[index], record[index - 1] if index > 0 else None
-    binding = Binding(version=launch['version'], gates=frozenset({'watch'}))  # the 2.1.331 form, at this launch
-    return (absorbed_input_attachment(row, QUEUE, (command, delivery), session, binding)
-            and isinstance(parent, dict) and removal < index - 1 and row['parentUuid'] == parent.get('uuid')
-            and parent.get('type') == 'user' and parent.get('sessionId') == session and bool(blocks(parent, 'tool_result'))
-            and enqueued_at - TYPED_LEAD <= at <= enqueued_at)
-
-
-def _absorbed_floor(record, index, root_index, root, launch, session):
-    """The bound of record[index] when it is the reader's measured absorbed record of a watch completion in this turn
-    (claude_background.absorbed_record, dated at its enqueue or 1 ms before it): the enqueue's time less that lead.
-    INDEX and ROOT_INDEX are positions in the complete record, saved prefix included. It needs:
-    - a watch this launch armed, acknowledged before the enqueue (in the saved prefix or not), whose completion text
-      is the attachment's exact prompt;
-    - in the same session and between the turn's root and the attachment, exactly one enqueue of that text, at or
-      after the root's time, and exactly one absorbed_mid_turn removal of it after the enqueue, later in time, with
-      the attachment's own two ids;
-    - no other attachment in the whole record naming either id.
-    Else None."""
+def _absorption(record, index, root_index, launch, session):
+    """Unique enqueue, later removal and time floor for one exact attachment. Parentage is checked separately."""
+    root = record[root_index]
     row = record[index]
     value = row.get('attachment')
     if row.get('type') != 'attachment' or not isinstance(value, dict) or row.get('sessionId') != session:
@@ -324,7 +304,7 @@ def _absorbed_floor(record, index, root_index, root, launch, session):
     removals = [n for n in between if mid_turn_removal(record[n], text) and record[n].get('sessionId') == session]
     if len(enqueues) != 1 or len(removals) != 1 or not enqueues[0] < removals[0]:
         return None
-    typed = text == QUEUE  # the queue stage's own input, absorbed: no watch is part of it
+    typed = text == QUEUE
     if not typed and not any(acked < enqueues[0] and _completion_text(task, call, output, description) == text
                              for _, acked, task, call, output, description, _ in _watch_starts(record, launch, session)):
         return None
@@ -339,19 +319,108 @@ def _absorbed_floor(record, index, root_index, root, launch, session):
     if named != [row] or at is None:
         return None
     if typed:
-        if not _typed_absorbed(record, index, removals[0], launch, session, command, delivery, enqueued_at, at):
+        binding = Binding(version=launch['version'], gates=frozenset({'watch'}))
+        lead = TYPED_LEAD
+        if not (absorbed_input_attachment(row, QUEUE, (command, delivery), session, binding)
+                and enqueued_at - lead <= at <= enqueued_at):
             return None
-        return enqueued_at - TYPED_LEAD
-    if not absorbed_record(row, text, command, delivery, enqueued_at, at):
+    else:
+        lead = ABSORBED_LEAD
+        if not absorbed_record(row, text, command, delivery, enqueued_at, at):
+            return None
+    return enqueues[0], removals[0], enqueued_at - lead
+
+
+def _unique_result(record, start, ack):
+    result = root_tool_result(record[ack])
+    if result is None or not native_task_id(call := result.get('tool_use_id')):
+        return False
+    return ([i for i, row in enumerate(record) for tool in blocks(row, 'tool_use')
+             if tool.get('id') == call] == [start]
+            and [i for i, row in enumerate(record) for block in blocks(row, 'tool_result')
+                 if block.get('tool_use_id') == call] == [ack])
+
+
+def _paired_input(record, index, root_index, launch, session, chain, typed):
+    """Two enqueues, two removals, foreground result, watch notice, queue input, in that order.
+    Both attachments belong to this wrapped chain. Neither can lend the other its time allowance."""
+    if index - 6 <= root_index:
+        return False
+    result, notice, queued = record[index - 2:index + 1]
+    value = notice.get('attachment')
+    if (not isinstance(value, dict) or value.get('prompt') == QUEUE or not _fresh(notice, launch, session)
+            or queued.get('parentUuid') != notice.get('uuid') or notice.get('parentUuid') != result.get('uuid')
+            or not any(row is notice for row in chain) or not any(row is result for row in chain)):
+        return False
+    watch = _absorption(record, index - 1, root_index, launch, session)
+    if not watch or (watch[0], typed[0], watch[1], typed[1]) != tuple(range(index - 6, index - 2)):
+        return False
+    if (when(record[watch[0]]['timestamp']) > when(record[typed[0]]['timestamp'])
+            or when(record[watch[1]]['timestamp']) > when(record[typed[1]]['timestamp'])):
+        return False
+    # No repeated or crossed ids, even in another removal or attachment beyond the pair.
+    ids = {record[n][key] for n in (watch[1], typed[1]) for key in ('commandUuid', 'deliveryId')}
+    if len(ids) != 4:
+        return False
+    for n, row in enumerate(record):
+        if row.get('type') == 'queue-operation' and n not in (watch[1], typed[1]):
+            if row.get('commandUuid') in ids or row.get('deliveryId') in ids:
+                return False
+            if (n not in (watch[0], typed[0]) and row.get('sessionId') == session
+                    and row.get('content') in (value['prompt'], QUEUE)):
+                return False
+        if row.get('type') == 'attachment' and n not in (index - 1, index):
+            other = row.get('attachment')
+            if isinstance(other, dict) and (other.get('source_uuid') in ids or other.get('delivery_id') in ids
+                                            or other.get('prompt') in (value['prompt'], QUEUE)):
+                return False
+    for row in (result, notice, queued):
+        if not native_task_id(row.get('uuid')) or sum(item.get('uuid') == row['uuid'] for item in record) != 1:
+            return False
+    starts = [(call, ack) for call, ack, task, tool, output, description, _ in _watch_starts(record, launch, session)
+              if _completion_text(task, tool, output, description) == value['prompt']]
+    if len(starts) != 1:
+        return False
+    call, ack = starts[0]
+    if (not root_index < call < ack < watch[0] or not _fresh(record[ack], launch, session)
+            or when(record[ack]['timestamp']) > when(record[watch[0]]['timestamp'])
+            or not _unique_result(record, call, ack)
+            or not all(any(row is record[n] for row in chain) for n in (call, ack))):
+        return False
+    # A result-shaped user row alone cannot carry this pair. It must close the probe's own foreground call.
+    block = root_tool_result(result)
+    if block is None or not native_task_id(block.get('tool_use_id')):
+        return False
+    return any(end is result and result.get('parentUuid') == start.get('uuid')
+               and _unique_result(record, record.index(start), index - 2)
+               and when(start['timestamp']) < when(result['timestamp'])
+               and result.get('sourceToolAssistantUUID', start['uuid']) == start['uuid']
+               and tool['id'] == block['tool_use_id'] and tool.get('input', {}).get('command') == FOREGROUND
+               and tool['input'].get('run_in_background', False) is False
+               for start, tool, end in _tool_pairs(chain, 'Bash'))
+
+
+def _absorbed_floor(record, index, root_index, chain, launch, session):
+    joined = _absorption(record, index, root_index, launch, session)
+    if not joined:
         return None
-    return enqueued_at - ABSORBED_LEAD
+    row, parent = record[index], record[index - 1]
+    if row['attachment']['prompt'] == QUEUE:
+        if parent.get('type') == 'attachment':
+            if not _paired_input(record, index, root_index, launch, session, chain, joined):
+                return None
+        elif not (joined[1] < index - 1 and row['parentUuid'] == parent.get('uuid')
+                  and parent.get('type') == 'user' and parent.get('sessionId') == session
+                  and blocks(parent, 'tool_result')):
+            return None
+    return joined[2]
 
 
 def _chain(rows, launch, session, text, *, wrapped=False, j=PLAIN, record=None, offset=0):
     """The turn of the typed root TEXT in ROWS and its linked descendants, each no earlier than its bound. RECORD is
     the complete record ROWS start at OFFSET in (ROWS itself by default): only the wrapped input's chain may take
-    the measured absorbed attachment by its enqueue time (_absorbed_floor), and only where its parent's time would
-    otherwise refuse it; the row after it then keeps both its parent's time and its own."""
+    the measured absorbed attachment by its enqueue time (_absorbed_floor), even at ordinary times for the paired form.
+    The next row keeps the maximum of the preceding result and attachment times."""
     record = rows if record is None else record
     root = None
     found = []
@@ -359,6 +428,17 @@ def _chain(rows, launch, session, text, *, wrapped=False, j=PLAIN, record=None, 
     for index, row in enumerate(rows):
         if row.get('type') == 'user' or found and row.get('parentUuid') == found[-1]['uuid']:
             j.saw((row,))
+        paired = (wrapped and root is not None and row.get('type') == 'attachment'
+                  and isinstance(value := row.get('attachment'), dict)
+                  and (value.get('prompt') == QUEUE or value.get('humanTurn') is True)
+                  and (rows[index - 1].get('type') == 'attachment' or found[-1].get('type') == 'attachment'))
+        if (wrapped and found and row.get('type') == 'attachment'
+                and isinstance(detail := row.get('attachment'), dict) and detail.get('type') == 'queued_command'
+                and found[-1].get('attachment', {}).get('prompt') == QUEUE):
+            return []  # The typed attachment ends the pair. No reversed or extended sequence.
+        if paired and (found[-1] is not rows[index - 1] or row.get('parentUuid') != found[-1]['uuid']
+                       or not _fresh(row, launch, session) or not native_task_id(row.get('uuid'))):
+            return []
         if not _fresh(row, launch, session):
             continue
         if (typed := prompt_text(row)) is not None:
@@ -374,16 +454,14 @@ def _chain(rows, launch, session, text, *, wrapped=False, j=PLAIN, record=None, 
                 return []
             bound, floor = (_earliest(row, found) if floor is None else floor), None
             at = when(row['timestamp'])
-            if (at < bound and wrapped and len(found) > 1
-                    and (lead := _absorbed_floor(record, offset + index, offset + root_index, root, launch,
-                                                 session)) is not None and at >= lead):
-                # The measured absorbed attachment, dated at its own enqueue before its parent: the next linked row
-                # keeps both the parent's time and the attachment's.
+            if at < bound or paired:
+                if not wrapped or len(found) <= 1:
+                    return []
+                lead = _absorbed_floor(record, offset + index, offset + root_index, found, launch, session)
+                if lead is None or at < lead:
+                    return []
+                # Carry the original tool result's time across both backdated rows.
                 floor = max(bound, at)
-                found.append(row)
-                continue
-            if at < bound:  # the baseline turn's rule: one measured lead
-                return []
             found.append(row)
     return found
 
@@ -497,10 +575,9 @@ def _settled_queue(rows, data, launch, judge=PLAIN):
             joined = [n for n, item in enumerate(rows) if any(item is linked for linked in chain)
                       and item.get('type') == 'attachment' and isinstance(value := item.get('attachment'), dict)
                       and (value.get('source_uuid'), value.get('delivery_id')) == (row['commandUuid'], row['deliveryId'])]
-            # Settled only by the exact typed join, whatever the attachment's time against its parent: the chain
-            # itself takes a later-dated attachment without it (_chain applies _absorbed_floor only below its bound).
+            # Settlement always asks for the exact typed join, including when neither row needs a lead.
             exact = (len(joined) == 1 and rows[joined[0]]['attachment'].get('prompt') == QUEUE
-                     and _absorbed_floor(rows, joined[0], began, rows[began], launch, data['session']) is not None)
+                     and _absorbed_floor(rows, joined[0], began, chain, launch, data['session']) is not None)
             return (judge.need('absorbed into the running turn', exact) and _ended(chain, judge)
                     and judge.need('removal after enqueue', when(put['timestamp']) < when(row['timestamp'])))
         exact_remove = row.get('content') == QUEUE
