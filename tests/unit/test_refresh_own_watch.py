@@ -1080,8 +1080,39 @@ def notice_walk(fault=None):
     elif fault == 'end-first':
         context['parentUuid'], end['parentUuid'] = carrier['uuid'], context['uuid']
         rows[5:7] = [end]
+    elif fault == 'undated':
+        enqueue.pop('timestamp')
+    elif fault == 'enqueue-kind':
+        enqueue['type'] = 'attachment'
+    elif fault == 'enqueue-operation':
+        enqueue['operation'] = 'dequeue'
+    elif fault == 'dequeue-kind':
+        dequeue['type'] = 'attachment'
+    elif fault == 'dequeue-operation':
+        dequeue['operation'] = 'enqueue'
+    elif fault == 'carrier-message':
+        carrier['message'] = notice.text
+    elif fault == 'reply-error':
+        reply['error'] = 'synthetic_error'
+    elif fault == 'reply-api-error':
+        reply['isApiErrorMessage'] = True
+    elif fault == 'reply-stop':
+        reply['message'] = dict(reply['message'], stop_reason='max_tokens')
+    elif fault == 'end-duration-type':
+        end['durationMs'] = 1.5
+    elif fault == 'end-native-id':
+        end['uuid'] = 'synthetic end'
+    elif fault == 'context-after-reply':
+        late = dict(context, uuid='synthetic-late-context', parentUuid=reply['uuid'], timestamp=forms.stamp(14.2))
+        notice.chain |= {late['uuid']}
+        end['parentUuid'] = late['uuid']
+        rows.insert(6, late)
     opened, earlier = None, notice if fault == 'carrier-during-notice' else None
-    for number, row in enumerate(rows[1:4], start=1):
+    # The notice's own lines in the order they are read: (line number, row). A fault may repeat or reorder them.
+    lines = list(enumerate(rows[1:4], start=1))
+    lines = {'enqueue-repeat': [lines[0], *lines], 'dequeue-before-enqueue': [lines[1], lines[0], lines[2]],
+             'dequeue-skipped': [lines[0], lines[2]]}.get(fault, lines)
+    for number, row in lines:
         opened, why = claude._refresh_taken_notice(notice, number, row, forms.SESSION, report_at, parent, closed_at,
                                                    earlier)
         if why is not None:
@@ -1111,6 +1142,18 @@ def notice_walk(fault=None):
     ('second-reply', "a tool or unclassified reply in its own notice's turn"),
     ('end-duration', "unclassified row in its own notice's turn"),
     ('end-time', "unclassified row in its own notice's turn"), ('end-first', "unclassified row in its own notice's turn"),
+    ('undated', 'queue operation'),
+    ('enqueue-kind', 'queue operation'), ('enqueue-operation', 'queue operation'),
+    ('dequeue-kind', 'queue operation'), ('dequeue-operation', 'queue operation'),
+    ('carrier-message', 'non-tool-result user row'),
+    ('enqueue-repeat', 'queue operation'), ('dequeue-before-enqueue', 'queue operation'),
+    ('dequeue-skipped', 'queue operation'),
+    ('reply-error', "a tool or unclassified reply in its own notice's turn"),
+    ('reply-api-error', "a tool or unclassified reply in its own notice's turn"),
+    ('reply-stop', "a tool or unclassified reply in its own notice's turn"),
+    ('end-duration-type', "unclassified row in its own notice's turn"),
+    ('end-native-id', "unlinked row in its own notice's turn"),  # every row of the turn is read as native first
+    ('context-after-reply', "unclassified row in its own notice's turn"),
 ])
 def test_each_accepted_row_is_proved_that_notices_own(fault, reason):
     assert reason in notice_walk(fault)
