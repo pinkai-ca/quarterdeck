@@ -168,7 +168,6 @@ The modules that the framework table does not list, the module of each part amon
 | `control_confirmation.py` | a consumed control's continuation, kept by the request owner |
 | `copy_state.py` | which installed copy runs a ship, read-only, for the CLI and the status path |
 | `door.py` | the door: the one typing path, which clears, types, checks, submits and confirms at each speed; the wall the door reads |
-| `unread_screen.py` | the few screens the door holds even where it cannot read a crew seat's screen: plain signs, on the bottom rows, of a question about using the account holder's work, a sign-in, account, plan or payment prompt, or a screen that would undo, rewind, delete or restore work |
 | `drill.py` | the Drill: the all-hands exercise that proves the ship works |
 | `drill_settlement.py` | bounded local evidence captured when the generated drill cannot settle a delivery |
 | `durable.py` | a file replaced whole without forcing the write to storage; four fixed records keep a forced write: a delivery's first attempt, a refusal's quarantine, a compaction's transition and the journal generation floor; in a seat's folder, through `seat_files` |

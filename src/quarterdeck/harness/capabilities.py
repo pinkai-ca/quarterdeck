@@ -100,59 +100,6 @@ def screen_forms(harness: str):
     return None
 
 
-def harm_signs(harness: str | None) -> tuple[tuple[str, str], ...]:
-    """A program's own signs of a screen the door holds even unread (unread_screen): (kind, pattern) pairs, each
-    from the program's own text, beside the signs shared by every program."""
-    if harness == "claude":
-        # Claude Code 2.1.331 (binary text): the rewind picker, whose Enter restores code or conversation, and the
-        # usage menus whose choices can spend or change the plan.
-        # Its consumer-terms dialog asks to use the account holder's chats for training: held, wherever it stands.
-        return (("data", r"Updates to Consumer Terms and Policies"),
-                ("data", r"\btrain and improve\b"),
-                ("data", r"\bHelp improve our AI models\b"),
-                ("undo", r"Restore the (?:code and/or )?conversation to the point before"),
-                ("undo", r"\bRestore (?:code and conversation|conversation|code)\b"),
-                ("undo", r"\bSummarize from here\b"),
-                ("account", r"\bStop and wait for limit to reset\b"),
-                ("account", r"\bUpgrade to Max\b"))
-    if harness == "codex":
-        # Codex 0.177.1 (tui source, footer.rs and app_backtrack.rs): the backtrack, whose Enter edits the thread
-        # from an earlier message.
-        return (("undo", r"\besc (?:again|esc) to edit previous message\b"),)
-    return ()
-
-
-def harm_rows(harness: str | None) -> int:
-    """How many bottom rows the shared signs of harm read (unread_screen): at least twelve; a program whose tallest
-    measured dialog is taller raises it. A program's own phrases (harm_signs) read the whole capture."""
-    return 12
-
-
-def own_rows(harness: str | None, lines: list[str]) -> set[int]:
-    """The rows a program draws as its own status and footer fields, which carry free text (a thread's title) and are
-    never read for a sign of harm."""
-    if harness != "codex":
-        return set()
-    import re
-    found = set()
-    status = re.compile(r"^  \S+ (?:low|medium|high|xhigh|max|ultra|default)\b[^·]{0,24} · ")
-    footers = ("  ← for agents · ? for shortcuts", "  ? for shortcuts")
-    for index, line in enumerate(lines):
-        if status.match(line):
-            found.add(index)
-            # The status line's own wrap, at most two more rows (0.177.1's footer cap), counted only where the footer
-            # closes the block: a row under the status that the footer does not follow is read like any other.
-            for rows in (1, 2):
-                after = index + rows + 1
-                if (after < len(lines) and lines[after].rstrip() in footers
-                        and all(lines[index + n].startswith("  ") for n in range(1, rows + 1))):
-                    found.update(range(index + 1, after))
-                    break
-        if line.rstrip() in footers:
-            found.add(index)
-    return found
-
-
 def follow_minimum_size(harness: str | None) -> tuple[int, int] | None:
     """Optional minimum native pane dimensions for follow's temporary resize."""
     if harness == "claude":

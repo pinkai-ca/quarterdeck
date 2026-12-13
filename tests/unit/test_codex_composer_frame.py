@@ -188,22 +188,16 @@ def test_the_framed_empty_composer_opens_the_door_and_the_probe_s_wait(seat_on):
 
 
 @pytest.mark.parametrize(('frame', 'reason'), [
-    (framed('› Ask Codex to do anything', lower=None), None),
-    (framed('› Ask Codex to do anything', upper='─' * (WIDTH - 1)), None),
+    (framed('› Ask Codex to do anything', lower=None), f'unknown dialog: {codex.FRAME_UNMATCHED}'),
+    (framed('› Ask Codex to do anything', upper='─' * (WIDTH - 1)), f'unknown dialog: {codex.FRAME_UNMATCHED}'),
     (framed('› Ask Codex to do anything', upper=None), 'text in the box'),
     (framed('› synthetic draft'), 'text in the box'),
 ])
 def test_held_frames_keep_the_door_and_the_probe_s_wait_closed(seat_on, frame, reason):
-    """A frame the door cannot read is typed into on a crew seat (law: one-door), while the check's probe still
-    waits for a known composer; a box it can read with text in it holds as ever."""
     seat = seat_on(frame)
     door = Door(seat)
     reading = door.reading()
-    if reason is None:
-        assert reading.open and reading.unread and door._base_reading(door.screen()).reason == (
-            f'unknown dialog: {codex.FRAME_UNMATCHED}')
-    else:
-        assert not reading.open and reading.reason == reason
+    assert not reading.open and reading.reason == reason
     assert check.ready_for_probe(seat, door) is False
 
 
@@ -288,12 +282,10 @@ def test_the_door_opens_on_a_full_width_pair_beside_longer_joined_rows(seat_on):
 
 
 def test_the_door_holds_a_short_equal_pair_at_the_pane_s_larger_width(seat_on):
-    """The pair is no frame the door can read: a crew seat is typed into unread, and the probe still waits."""
     seat = seat_on(framed('› Ask Codex to do anything', upper='─' * 60, lower='─' * 60))
     door = Door(seat)
     reading = door.reading()
-    assert reading.open and reading.unread
-    assert door._base_reading(door.screen()).reason == f'unknown dialog: {codex.FRAME_UNMATCHED}'
+    assert not reading.open and reading.reason == f'unknown dialog: {codex.FRAME_UNMATCHED}'
     assert check.ready_for_probe(seat, door) is False
 
 

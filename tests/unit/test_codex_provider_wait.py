@@ -99,9 +99,7 @@ def test_menu_near_forms_keep_the_ordinary_unknown_reading(observed, change):
     screen = Door(w.seat).screen()
     assert screen.working is None and screen.box is None and screen.interruption is None
     reading, alarm = Door(w.seat).human_obstruction()
-    # Not the measured menu, so not a provider wait: a list of choices with no box, held, never typed into
-    # (law: one-door); it needs a human, and the alarm says so.
-    assert not reading.open and alarm == reading.reason == 'screen not read, and it may be a list of choices; nothing typed'
+    assert not reading.open and alarm == reading.reason == 'box not found on the screen'
 
 
 @pytest.mark.parametrize('changes', [
