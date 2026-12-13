@@ -12,7 +12,8 @@ from quarterdeck import check, cli, release_qualification as qualification
 from quarterdeck.harness import codex_cases, codex_release as codex
 from quarterdeck.harness.types import Screen
 from quarterdeck.ship import ShipError
-from .test_codex_release import (TARGET, TAG, TOMORROW, authorized, disposable, origin)  # noqa: F401 (fixtures)
+from .test_codex_release import (TARGET, TAG, TOMORROW, authorized, disposable, origin,  # noqa: F401 (fixtures)
+                                 stand_in_log_frame)
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')

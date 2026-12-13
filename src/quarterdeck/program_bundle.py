@@ -13,15 +13,17 @@ from .post_dir import _rename_noreplace
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+FOLDER_MODES = (0o500, 0o700)  # a bundle's own folders: read-only as published, or writable as staged; nothing else
 
 
 @contextmanager
-def _directory(path, parent=None, *, private=True):
+def _directory(path, parent=None, *, private=True, modes=(0o700,)):
     fd = os.open(path, DIRECTORY, dir_fd=parent)
     try:
         info = os.fstat(fd)
-        if info.st_uid != os.getuid() or private and stat.S_IMODE(info.st_mode) != 0o700:
-            raise ValueError('bundle directories must belong to this user and have mode 0700')
+        if info.st_uid != os.getuid() or private and stat.S_IMODE(info.st_mode) not in modes:
+            raise ValueError('bundle directories must belong to this user and have mode '
+                             + ' or '.join(f'{mode:04o}' for mode in modes))
         yield fd, info
     finally:
         os.close(fd)
@@ -53,7 +55,7 @@ def _walk(fd, relative, entry, digest, destination):
         before = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if stat.S_ISDIR(before.st_mode):
             digest.update(b'd\0' + os.fsencode(path) + b'\0')
-            with _directory(name, fd) as (child, opened):
+            with _directory(name, fd, modes=FOLDER_MODES) as (child, opened):
                 _unchanged(before, opened)
                 if target is not None:
                     target.mkdir(mode=0o700)
@@ -77,8 +79,8 @@ def bundle_digest(root: Path, entry: Path, *, destination: Path | None = None) -
     entry = Path(entry)
     digest = hashlib.sha256(b'quarterdeck-program-bundle-v1\0' + os.fsencode(entry) + b'\0')
     with _directory(root.parent.parent, private=False) as (runtime, _):
-        with _directory(root.parent.name, runtime) as (programs, parent):
-            with _directory(root.name, programs) as (fd, opened):
+        with _directory(root.parent.name, runtime) as (programs, parent):  # runtime/programs: exactly 0700
+            with _directory(root.name, programs, modes=FOLDER_MODES) as (fd, opened):
                 if not _walk(fd, Path(), entry, digest, destination):
                     raise ValueError('bundle entry point is missing')
                 _unchanged(opened, root.lstat())

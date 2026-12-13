@@ -307,8 +307,8 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `codex_editor.py` | Codex's measured curly quote wraps in the whole composer, for the door |
 | `codex_screen_forms.py` | Codex's measured provider-wait menu, bound to the launch and read by the door |
 | `codex_program.py` | Codex launch and version probes using the verified package bundle in `[programs.codex]` |
-| `codex_release.py` | the Codex package bundle's bootstrap, the daily batch that discovers, verifies, unpacks, publishes and qualifies a signed release, and the one-use reviewed authorization that does the same for one exact tag |
-| `codex_signature.py` | the Codex release signature: the pinned verifier and trust root, the exact signing identity read from the bundle, and the held folder the verifier is given by its ordinary path |
+| `codex_release.py` | the Codex package bundle's bootstrap, the daily batch that discovers, verifies, unpacks, publishes read-only and qualifies a signed release, the one-use reviewed authorization that does the same for one exact tag (none is left), and the one remover of a read-only release tree |
+| `codex_signature.py` | the Codex release signature: the pinned verifier and trust root, the exact signing identity read from the bundle, the held folder the verifier is given by its ordinary path, and the network-less bwrap frame it runs in |
 | `codex_cases.py` | the fixed Codex qualification cases on one bounded ordinary order, and the contract that binds them |
 | `codex_admission.py` | disabled verification of separately claimed Codex qualification and ordinary check evidence |
 | `codex_collection.py` | disabled collection of ordered synthetic observations for one fresh Codex check |

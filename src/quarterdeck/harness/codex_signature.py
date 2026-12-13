@@ -16,7 +16,11 @@ transparency-log proof. Two checks run on the downloaded archive before anything
 
 Both must pass. A publisher digest never stands in for the signature, and a failed signature is never retried
 against a digest. No part of the bundle is run or passed to a shell; the verifier runs with a private home, the
-system path and no network option of its own.
+system path and no network at all: under bwrap, with an environment of only its own variables, in network, process
+and IPC namespaces of its own, and nothing of the machine's files but the verifier itself and the held folder, read
+only, and its home there, writable. It so reaches no IP network, no abstract socket, no socket file of the machine
+(the session bus, a tmux server) and no other process. cosign is one static executable and needs nothing more;
+without bwrap the verifier does not run.
 
 The verifier is another process and inherits none of our descriptors, so a /proc/self/fd path of ours names nothing
 of ours there. Its folder is written through the descriptor held open and named to the verifier by its ordinary
@@ -35,6 +39,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 
@@ -48,6 +53,7 @@ BUNDLE_BYTES = 64 * 1024
 TRUST_ROOT_BYTES = 1024 ** 2
 VERIFY_SECONDS = 60
 DETAIL_CHARACTERS = 300  # the verifier's own words kept on a refusal: its error stream's tail, sanitized
+FRAME = 'bwrap'  # the network-less frame every start of the verifier runs in
 
 # Fulcio's certificate extensions (https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md)
 SUBJECT_ALTERNATIVE_NAME = '2.5.29.17'
@@ -107,6 +113,24 @@ def detail(raw, scratch: Path) -> str | None:
     text = raw[-16 * DETAIL_CHARACTERS:].decode('utf-8', 'replace').replace(str(scratch), '<scratch>')
     text = ' '.join(''.join(c if c.isascii() and c.isprintable() else ' ' for c in text).split())
     return text[-DETAIL_CHARACTERS:] or None
+
+
+def offline_frame(argv: list[str], home: Path, *, readable=(), environment=None, which=shutil.which) -> list[str]:
+    """ARGV under bwrap, reaching nothing beyond its inputs: ENVIRONMENT alone, its own network, process and IPC
+    namespaces, its own session, ended with its parent; of the machine's files only READABLE (the verifier and the
+    held folder), read-only, and HOME, writable, at their own paths, so every name it was given still holds. No
+    system folder is shown: cosign is one static executable. No bwrap: a refusal, never a start."""
+    bwrap = which(FRAME, path=os.defpath)
+    if bwrap is None:
+        raise Refused('the release verifier has no network-less frame', 'bwrap is not installed')
+    command = [bwrap, '--clearenv']
+    for name, value in (environment or {}).items():
+        command += ['--setenv', name, value]
+    command += ['--unshare-net', '--unshare-pid', '--unshare-ipc', '--die-with-parent', '--new-session',
+                '--proc', '/proc', '--dev', '/dev']
+    for path in readable:
+        command += ['--ro-bind', str(path), str(path)]
+    return command + ['--bind', str(home), str(home), '--chdir', str(home), '--', *argv]
 
 
 def tag(version: str) -> str:
@@ -249,7 +273,7 @@ def trust_material(trust: bytes, signed: Signed) -> dict[str, str]:
 
 
 def verify(verifier: Verifier | None, scratch: Scratch, bundle: str, archive: str, version: str, signed: Signed, *,
-           run=subprocess.run) -> None:
+           run=subprocess.run, frame=None) -> None:
     """Run the declared verifier on the downloaded archive. Its zero exit is the only passing status.
 
     ``bundle`` and ``archive`` are names in ``scratch``. Everything the verifier opens, those two, its home and the
@@ -272,16 +296,20 @@ def verify(verifier: Verifier | None, scratch: Scratch, bundle: str, archive: st
     environment = _environment(home, keys)
 
     def call(argv):
+        framed = (frame or offline_frame)(argv, home, readable=(verifier.cosign, scratch.path),
+                                          environment=environment)  # nothing beyond its inputs, or no start
         scratch.named()  # immediately before the start: the ordinary path is still the folder held open
         try:
-            return run(argv, env=environment, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            return run(framed, env=environment, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=VERIFY_SECONDS, check=False)
         except subprocess.TimeoutExpired as error:
             raise Refused('the release verifier could not run',
                           detail(error.stderr, scratch.path) or f'no exit within {VERIFY_SECONDS} s') from None
         except (OSError, subprocess.SubprocessError) as error:
+            said = getattr(error, 'strerror', None)  # the OS's words, in any locale: sanitized as the verifier's are
             raise Refused('the release verifier could not run',
-                          getattr(error, 'strerror', None) or type(error).__name__) from None
+                          (detail(said.encode('utf-8', 'replace'), scratch.path) if isinstance(said, str) else None)
+                          or type(error).__name__) from None
 
     reported = call([str(verifier.cosign), 'version', '--json'])
     try:

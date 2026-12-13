@@ -96,7 +96,15 @@ trusted_root_sha256 = "<SHA-256 of that Sigstore trusted_root.json>"
 
 Both files lie directly in `runtime/programs`: cosign as an owned executable in
 mode `0500`, the trust root as an owned file in mode `0400`. Without them the
-batch holds before any request. The batch records its day in `runtime/program-releases/codex/state.json` before any request. A
+batch holds before any request. Whoever provisions cosign verifies its own
+release first: sigstore/cosign signs it keyless as
+`keyless@projectsigstore.iam.gserviceaccount.com`, with issuer
+`https://accounts.google.com`. That is cosign's documented release identity,
+not a GitHub workflow identity, and a verification that requires a workflow
+identity fails. Refreshing the trust root, as when Sigstore rotates a key and
+the batch holds with `verifier`, is a reviewed change: the new root is fetched
+and verified by the ship's security seat as the first one was, and only then
+declared. The batch records its day in `runtime/program-releases/codex/state.json` before any request. A
 batch that stops holds with `release attempt interrupted`, and a restart does
 not claim that day again. The batch takes the release that GitHub lists as
 openai/codex's latest stable `rust-v<version>`. A release at or below the pin
@@ -104,7 +112,8 @@ is reported, never installed. The batch downloads the package archive
 `codex-package-<target>.tar.zst` and its `.sigstore` bundle, verifies both
 ([Codex release provenance](harnesses.md#codex-release-provenance)), and
 unpacks the archive into a new private tree. It publishes the tree once as
-`runtime/programs/codex-<version>-<target>-<digest>`. The saved `candidate`
+`runtime/programs/codex-<version>-<target>-<digest>`, with every folder
+read-only (`0500`), as the Claude bundles beside it are. The saved `candidate`
 keeps the archive's SHA-256, the signing identity and log entry, the verifier
 and trust root digests and the installed tree's bundle digest apart. On a later
 day, the same listed archive and bundle reuse the verified tree after a full
@@ -119,8 +128,9 @@ A passed receipt proves the exact candidate for an explicitly chosen throwaway
 launch. The declared pin stays in use until a reviewed declaration changes it.
 The operator entry uses a reviewed, one-use authorization. The code names each
 authorization by its exact official tag, target and published archive SHA-256;
-today there is one, `rust-v0.177.1` for `x86_64-unknown-linux-musl` with
-archive `1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587`.
+today there is none. The one for `rust-v0.177.1` on `x86_64-unknown-linux-musl`
+was spent on 12 December 2026, and its row was then removed, so a lost runtime
+record can never allow a second take; an empty list refuses every tag.
 From an operator shell, `qd release-qualify-authorized codex TAG ARCHIVE_SHA256`
 takes the same lock as the daily batch and reads that tag's release by name,
 never the latest listing. It downloads, verifies, unpacks and publishes through the same

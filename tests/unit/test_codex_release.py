@@ -245,6 +245,46 @@ def trust_root(**changes):
     return json.dumps(value).encode()
 
 
+OFFLINE_FRAME = signing.offline_frame  # the real frame, kept before the autouse fixture widens it for the stand-in
+
+
+def namespaces_allowed() -> bool:
+    """A network-less frame can be made here: not inside a jail whose profile denies a second bubblewrap."""
+    try:
+        return subprocess.run(['bwrap', '--ro-bind', '/', '/', '--unshare-net', 'true'], capture_output=True,
+                              timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+FRAMES = namespaces_allowed()
+
+
+def with_system(framed, *extra):
+    """The frame with the system folders a generated shell stand-in needs (the real cosign is static and needs none),
+    and any EXTRA arguments, before the program itself."""
+    system = ['--ro-bind', '/usr', '/usr']
+    for name in ('/bin', '/sbin', '/lib', '/lib64'):
+        if os.path.islink(name):
+            system += ['--symlink', os.readlink(name), name]
+        elif os.path.exists(name):
+            system += ['--ro-bind', name, name]
+    at = framed.index('--')
+    return framed[:at] + system + list(extra) + framed[at:]
+
+
+@pytest.fixture(autouse=True)
+def stand_in_log_frame(monkeypatch, tmp_path):
+    """The real network-less frame, with this test's own folder writable too, where the stand-in cosign keeps its
+    log; everything else of the frame is as it runs in the ship. Where no namespace can be made here, the stand-in
+    runs unframed, and the frame's own tests are skipped."""
+    def frame(argv, home, **options):
+        if not FRAMES:
+            return list(argv)
+        return with_system(OFFLINE_FRAME(argv, home, **options), '--bind', str(tmp_path), str(tmp_path))
+    monkeypatch.setattr(signing, 'offline_frame', frame)
+
+
 @pytest.fixture
 def programs(tmp_path):
     folder = tmp_path / 'runtime/programs'
@@ -374,7 +414,7 @@ def test_a_folder_replaced_after_the_version_check_holds_before_verification(tmp
 
     def run(argv, **options):
         answer = subprocess.run(argv, **options)
-        if argv[1] == 'version':
+        if 'version' in argv:  # the framed start of `cosign version`
             (tmp_path / 'scratch').rename(tmp_path / 'moved')
             (tmp_path / 'scratch').mkdir(mode=0o700)
         return answer
@@ -707,7 +747,8 @@ def test_first_day_defers_then_one_claimed_batch_verifies_stages_and_qualifies(o
     modes = {str(path.relative_to(pin.bundle)): oct(path.stat().st_mode & 0o777) for path in pin.bundle.rglob('*')}
     assert modes['bin/codex'] == modes['codex-path/rg'] == '0o500'
     assert modes['codex-package.json'] == modes['codex-resources/voice/NOTICE.md'] == '0o400'
-    assert modes['codex-resources'] == '0o700'
+    assert modes['codex-resources'] == modes['bin'] == '0o500', 'published read-only'
+    assert oct(pin.bundle.stat().st_mode & 0o777) == '0o500'
 
     publisher.seen.clear()
     assert poll(origin, publisher, TOMORROW + timedelta(hours=5)) == (TOMORROW + timedelta(days=1), [])
@@ -1519,6 +1560,5 @@ def test_the_operator_command_names_what_happened(monkeypatch, outcome, code, wo
         cli.cmd_release_qualify_authorized(args)
 
 
-def test_the_reviewed_authorization_is_exactly_the_witnessed_release():
-    assert codex.AUTHORIZED == (('rust-v0.177.1', 'x86_64-unknown-linux-musl',
-                                 '1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587'),)
+def test_the_spent_authorization_is_removed_and_none_is_left():
+    assert codex.AUTHORIZED == ()

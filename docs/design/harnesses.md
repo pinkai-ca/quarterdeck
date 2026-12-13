@@ -510,8 +510,16 @@ decompressed, and both must pass (`codex_signature`):
    Rekor's signed entry timestamp. The keys come only from the declared
    Sigstore trust root, whose SHA-256 is checked before it is read: the Fulcio
    chains, the Rekor key and the CT log key that this bundle names, each valid
-   when the entry was logged. cosign runs offline, with a private home and the
-   system path. Its zero exit is the only passing status.
+   when the entry was logged. cosign reaches nothing beyond its inputs: it
+   runs under bwrap with an environment of only its own variables, in network,
+   process and IPC namespaces of its own, and of the machine's files it is
+   shown only itself and the staging folder, read-only, and its private home
+   there, writable. No system folder is shown, since cosign is one static
+   executable; run so, it reached its own checks with nothing more. It so
+   reaches no IP network, no abstract socket, no socket file of the machine
+   (the session bus, a tmux server) and no other process. Without bwrap it
+   does not start, and the look holds. Its zero exit is the only passing
+   status.
 
 cosign is another process and inherits none of the release code's open
 descriptors, so it is never given a `/proc/self/fd` path. The staging folder
@@ -529,7 +537,18 @@ printable ASCII on one line with the staging folder's name replaced. The
 daily state keeps them as `detail` until its next look, and the one-use
 command prints them on its held line; the status line shows only the reason.
 Changing the verifier, the trust root, the identity or an origin is a
-reviewed change.
+reviewed change. cosign's own release is signed keyless as
+`keyless@projectsigstore.iam.gserviceaccount.com` with issuer
+`https://accounts.google.com`, not by a GitHub workflow identity; a new trust
+root is fetched and verified by the ship's security seat before it is declared.
+
+A published Codex release tree is read-only: every folder `0500`, its files
+`0500` or `0400`. The check before each launch takes a bundle folder of `0500`
+or `0700`, owned by this user, and refuses any other mode; `runtime/programs`
+itself stays exactly `0700`, and the bundle digest, the full-tree verification
+and the file rules are unchanged. Anything that removes or replaces a release
+tree makes each folder writable first, one at a time and never through a link,
+under the release lock (`codex_release.remove_tree`).
 
 Unpacking a verified Codex archive requires Python's `compression.zstd` module.
 If the module is unavailable, the release check reports `compression.zstd is

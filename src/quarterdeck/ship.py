@@ -81,8 +81,10 @@ class ProgramPin:
         directories = (programs,) if self.bundle is None else (programs, self.bundle)
         for path in directories:
             info = path.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                raise ProgramPinError(f'{self.name} pin directory is not an owned directory with mode 0700')
+            modes = (0o700,) if path == programs else (0o500, 0o700)  # a bundle may be published read-only
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) not in modes:
+                raise ProgramPinError(f'{self.name} pin directory is not an owned directory with mode '
+                                      + ' or '.join(f'{mode:04o}' for mode in modes))
         info = self.path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o500:
             raise ProgramPinError(f'{self.name} pin entry is not an owned executable with mode 0500')

@@ -13,7 +13,7 @@ from quarterdeck.harness import codex_cases, codex_release as codex
 from .test_codex_qualification_retry import (  # noqa: F401 (fixtures)
     RETRY_AT, REVIEW, authorized, digest, disposable, first_attempt, fixed_state, origin, root, unchanged, write_json,
 )
-from .test_codex_release import TAG
+from .test_codex_release import TAG, stand_in_log_frame  # noqa: F401 (the stand-in cosign's frame)
 
 
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')

@@ -344,6 +344,32 @@ def _directory(path: Path, mode: int | None = None, *, create: bool = False):
         raise Held(Reason.STORAGE) from None
 
 
+def remove_tree(parent: int, name: str) -> None:
+    """Remove one tree below the folder held open as PARENT, never following a link, each folder made writable first,
+    one at a time, before anything in it is removed: a published release tree is read-only (0500). Anything that
+    removes or replaces a release tree uses this, under the release lock. A folder not this user's holds as storage."""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if os.fstat(fd).st_uid != os.getuid():
+            raise Held(Reason.STORAGE)
+        os.fchmod(fd, 0o700)
+        for child in os.listdir(fd):
+            if stat.S_ISDIR(os.stat(child, dir_fd=fd, follow_symlinks=False).st_mode):
+                remove_tree(fd, child)
+            else:
+                os.unlink(child, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent)
+
+
+def _read_only(parent: int, name: str) -> None:
+    """Make every folder of a just-published tree read-only (0500), innermost first, never following a link."""
+    for _, _, _, fd in os.fwalk(name, dir_fd=parent, topdown=False, follow_symlinks=False):
+        os.fchmod(fd, 0o500)
+        _sync(fd)
+
+
 def _clean_stage(programs: discovery.Directory) -> None:
     """Remove this source's staging tree, made writable again first (a stop can leave read-only files)."""
     stage = programs.path / STAGE
@@ -352,11 +378,7 @@ def _clean_stage(programs: discovery.Directory) -> None:
     info = os.stat(STAGE, dir_fd=programs.fd, follow_symlinks=False)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise Held(Reason.STORAGE)
-    for root, folders, names in os.walk(stage):
-        os.chmod(root, 0o700)
-        for name in folders:
-            os.chmod(os.path.join(root, name), 0o700, follow_symlinks=False)
-    shutil.rmtree(stage)
+    remove_tree(programs.fd, STAGE)
 
 
 @contextmanager
@@ -383,6 +405,8 @@ def _publish(programs: discovery.Directory, real: Path, version: str, target: st
         post_dir._rename_noreplace(f'{STAGE}/bundle', name, programs.fd, programs.fd)
     except FileExistsError:
         pass  # an existing directory is used only after the complete verification below
+    else:
+        _read_only(programs.fd, name)  # published read-only, as the Claude bundles beside it are
     _sync(programs.fd)
     pin = ProgramPin(PROGRAM, real / name / ENTRY, digest, real / name)
     try:
@@ -682,9 +706,9 @@ def _poll(ship, root, folder, clock, fetcher, run, qualify) -> datetime:
 
 # Each row is one reviewed authorization: an exact official tag, target and published archive SHA-256. It is spent
 # once, durably, before its native attempt, and never again. The daily batch, its claim and its state are untouched.
-AUTHORIZED = (
-    ('rust-v0.177.1', 'x86_64-unknown-linux-musl', '1c578cd9b729667d2efea4078ac64786063ed921bb892d462adb8a99ab157587'),
-)
+# Each reviewed one-use authorization by exact tag, target and archive SHA-256. Empty: the one for rust-v0.177.1 was
+# spent on 12 December 2026 and its row removed, so a lost runtime record can never allow a second take.
+AUTHORIZED: tuple[tuple[str, str, str], ...] = ()
 AUTHORIZATIONS = 'authorized'
 REVIEWED_RETRY = ('rust-v0.177.1', 'x86_64-unknown-linux-musl')
 RETRY_CUTOFF = datetime(2026, 12, 12, 15, tzinfo=UTC)
