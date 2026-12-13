@@ -35,20 +35,27 @@ CLEARED = ('QD_SEAT', 'TMUX', 'TMUX_PANE', 'QD_TMUX_SOCKET', 'QD_DEFAULT_SHIP')
 READ_ROLES = frozenset({'captain', 'first-officer', 'engineering', 'worker', 'operations', 'systems', 'security'})
 ACT_ROLES = frozenset({'systems'})
 READS = ('status', 'watch', 'ledger', 'controls', 'brief')
-ACTS = ('restart', 'fresh', 'stop', 'submit', 'press', 'type', 'set-aside')
-VERBS = {**{verb: READ_ROLES for verb in READS}, **{verb: ACT_ROLES for verb in ACTS}}
+ACTS = ('restart', 'fresh', 'stop', 'submit', 'press', 'type', 'set-aside', 'set')
+# qd set on a tended ship is its live program settings alone (LIVE_SET_KEYS), never a general set: Systems by its role,
+# and the desk only on the operator's own word, which the act records (--on-operator-word).
+SET_ROLES = frozenset({'systems', 'desk'})
+LIVE_SET_KEYS = frozenset({'model', 'effort', 'service_tier'})
+VERBS = {**{verb: READ_ROLES for verb in READS}, **{verb: ACT_ROLES for verb in ACTS}, 'set': SET_ROLES}
 # The CLI function each verb runs: argparse keeps the function, not the word typed.
 RUNS = {'cmd_status': 'status', 'cmd_watch': 'watch', 'cmd_ledger': 'ledger', 'cmd_controls': 'controls',
         'cmd_brief': 'brief', 'cmd_restart': 'restart', 'cmd_fresh': 'fresh', 'cmd_stop': 'stop',
-        'cmd_submit': 'submit', 'cmd_press': 'press', 'cmd_type': 'type', 'cmd_set_aside': 'set-aside'}
+        'cmd_submit': 'submit', 'cmd_press': 'press', 'cmd_type': 'type', 'cmd_set_aside': 'set-aside',
+        'cmd_set': 'set'}
 # Forms of a permitted verb that write, publish or speak for the seat itself: never through the actor route.
 EXCLUDED = (('status', 'public_status', 'its public projection'), ('watch', 'save_screen', 'a saved screen'),
             ('ledger', 'recover', 'ledger recovery'), ('ledger', 'clear_recovery', 'ledger recovery'),
             ('controls', 'harness', 'a program without a ship'), ('restart', 'release', "a seat's own word"),
             ('fresh', 'release', "a seat's own word"), ('restart', 'cancel', 'request cancellation'),
-            ('fresh', 'cancel', 'request cancellation'))
+            ('fresh', 'cancel', 'request cancellation'), ('set', 'adopt', 'an adoption'),
+            ('set', 'declare', 'a declaration edit'))
 # What the service files for each act, by request kind.
-KINDS = {'stop': 'stop', 'submit': 'submit', 'press': 'press', 'type': 'type', 'set-aside': 'set-aside'}
+KINDS = {'stop': 'stop', 'submit': 'submit', 'press': 'press', 'type': 'type', 'set-aside': 'set-aside',
+         'control': 'set'}
 SYNC_ROUTE = ("the First Officer syncs a tended ship from a plain environment, with no QD_SEAT, QD_SHIP, TMUX, "
               "TMUX_PANE or QD_TMUX_SOCKET: qd --ship {folder} sync")
 RECEIPT = 'tended-read.json'  # a check seat's routed read, in its own check folder
@@ -58,8 +65,11 @@ _actor: str | None = None  # this process's qualified actor, taken out of the en
 
 def summary() -> list[str]:
     """The verbs each role may call on a tended ship, as qd prints them in a refusal."""
+    acts = [verb for verb in ACTS if verb != 'set']
     return [f"reads ({', '.join(READS)}): {', '.join(sorted(READ_ROLES))}",
-            f"acts ({', '.join(ACTS)}): {', '.join(sorted(ACT_ROLES))}, never on a seat in a human session"]
+            f"acts ({', '.join(acts)}): {', '.join(sorted(ACT_ROLES))}, never on a seat in a human session",
+            f"set ({', '.join(sorted(LIVE_SET_KEYS))} of a named seat): systems, or the desk with --on-operator-word, "
+            f"never on a seat in a human session"]
 
 
 def verb_of(args) -> str | None:
@@ -136,6 +146,25 @@ def _allowed(verb: str | None, role: str | None, args, *, seat: str, ship: str, 
     for name, flag, what in EXCLUDED:
         if name == verb and getattr(args, flag, None):
             raise ShipError(f"qd {verb} on a tended ship takes no {what}; run it from that ship itself")
+    if verb == 'set':
+        set_refusal(args, role, f'{seat}@{ship}')
+
+
+def set_refusal(args, role: str | None, actor: str) -> None:
+    """qd set on a tended ship: a named seat and its live program settings alone, and the desk only on the operator's
+    own word."""
+    changes = list(getattr(args, 'changes', None) or [])
+    seat = getattr(args, 'seat', None)
+    if not seat or '=' in seat:
+        raise ShipError(f"qd set on a tended ship names its seat, as in qd set <seat> model=<model>; nothing ran")
+    keys = {change.partition('=')[0].removeprefix('settings.') for change in changes}
+    if not changes or not all('=' in change for change in changes) or not keys <= LIVE_SET_KEYS:
+        raise ShipError(f"qd set on a tended ship sets only {', '.join(sorted(LIVE_SET_KEYS))}; nothing ran")
+    if role == 'desk' and not getattr(args, 'on_operator_word', False):
+        raise ShipError(f"{actor} sets a tended ship's seat only on the operator's own word: "
+                        f"qd set ... --on-operator-word; nothing ran")
+    if role != 'desk' and getattr(args, 'on_operator_word', False):
+        raise ShipError(f"--on-operator-word is the desk's alone; nothing ran")
 
 
 def protocols(runtime: Path) -> list[str] | None:
@@ -279,7 +308,7 @@ def admit(args, target: Path) -> None:
     _actor = named
 
 
-def authority(ship, caller: str | None, verb: str | None, seat=None) -> str | None:
+def authority(ship, caller: str | None, verb: str | None, seat=None, *, word: bool = False) -> str | None:
     """Why a qualified ``caller`` may not run ``verb`` (None: any act) on ``ship``'s ``seat``, proved from ``ship``'s
     side; None when it may. A caller that is not qualified is not this module's to judge."""
     if not qualified(caller):
@@ -302,6 +331,8 @@ def authority(ship, caller: str | None, verb: str | None, seat=None) -> str | No
     if role not in roles:
         return (f"refused: {caller} is {'no declared seat' if role is None else 'a ' + role + ' seat'}; "
                 f"{verb or 'an act'} on a tended ship is for " + (', '.join(sorted(roles)) or 'no seat'))
+    if verb == 'set' and role == 'desk' and word is not True:
+        return f"refused: {caller} sets a tended ship's seat only on the operator's own word"
     return None
 
 
@@ -317,7 +348,9 @@ def service_refusal(service, data: dict, meta: dict) -> str | None:
     if verb is None:
         return f"refused: a {kind} request is not one a tended ship's actor files"
     seat = service.seat(data['seat']) if isinstance(data.get('seat'), str) else None
-    return authority(service.ship, named, verb, seat)
+    if verb == 'set' and data.get('name') not in LIVE_SET_KEYS:
+        return f"refused: a tended ship's actor sets only {', '.join(sorted(LIVE_SET_KEYS))}"
+    return authority(service.ship, named, verb, seat, word=data.get('on_operator_word') is True)
 
 
 def logged(data, meta) -> dict:

@@ -4,7 +4,7 @@ A page of [the design](../DESIGN.md). The door is how a message is typed into a 
 
 ## The door
 
-Everything typed into a seat goes through one path. It clears what it knows how to clear, refuses what it does not, types once into an empty box, checks the box as the program shows it, submits, and confirms by the record. Where it cannot confirm, it looks once more, record first. What it still cannot settle it holds, and never types again by itself.
+Everything typed into a seat goes through one path. It clears what it knows how to clear, refuses what it does not, types once into an empty box, checks the box as the program shows it, submits, and confirms by the record. Where it cannot confirm, it looks once more, record first. What it still cannot settle it holds, and never types again by itself. For a setting the program can change while it runs, this same path may instead type the program's own measured command once into a seat no human owns, only when the seat is idle and its box reads empty. It records the act before it types, checks the box, and records the outcome once it has found the requested setting in the record or on the screen. If it cannot confirm the change, it holds and does not type again.
 
 A crew seat's door alarm goes to Systems first. The desk receives it immediately when no eligible Systems seat is available, or after the alarm has stood untaken for ten minutes. A door alarm from a person's seat reaches the desk immediately.
 
