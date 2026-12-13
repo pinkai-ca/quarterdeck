@@ -116,7 +116,6 @@ def release(data, reason):
         data['used'].append(data['reserved'])
     data.update(reserved=None, handoff_digest=None, ready=None, attestation=None, reason=reason)
     data.pop('witness', None)
-    data.pop('manual', None)
 
 
 def disarm(seat, reason='ordinary lifecycle action; prepare a current handoff', *, adopt_successor=False):
@@ -153,6 +152,7 @@ def disarm_locked(seat, reason, *, disabled=None, clear_transition=True, adopt_s
         data['error'] = 'immutable intent publication unresolved; automatic fresh held'
     release(data, reason)
     if not keep_manual:
+        data.pop('manual', None)
         data.pop('manual_attestation', None)
     if clear_transition:
         data['transition'] = None
@@ -662,6 +662,9 @@ def arm(seat, revision, report, binding):
             save(runtime, seat.name, data)
             raise ShipError('readiness cannot arm with queue/composer/recovery uncertainty')
         intent.pop('refused', None)
+        if data.get('ready') != bound:
+            # A standing alert survives handoff publication. Only this turn's gate can offer the new arm.
+            data.pop('manual', None)
         data['ready'] = bound
         data['reason'] = 'manual-only readiness' if seat.session.human else 'ready; waiting for exact turn completion'
         save(runtime, seat.name, data)

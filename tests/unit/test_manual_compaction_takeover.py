@@ -21,9 +21,14 @@ def manual(tmp_path, monkeypatch):
     for _ in range(2):
         r.source.entry('system', {}, subtype='compact_boundary', compactMetadata=dict(trigger='manual'))
     compaction.tick(r.seat)
-    request = compaction.decode(compaction.load(runtime, 'worker')['request'])
+    data = compaction.load(runtime, 'worker')
+    request = compaction.decode(data['request'])
+    data['manual'] = compaction.GATE_UNKNOWN + ' (tool state unknown); choose an idle break'
+    compaction.save(runtime, 'worker', data)
     hand = publish_reply(r, store, request, monkeypatch)
+    assert compaction.load(runtime, 'worker')['manual'] == data['manual']
     compaction.arm(r.seat, **compaction.prepare_ready(r.seat, request.id, hand.id))
+    assert not compaction.load(runtime, 'worker').get('manual')
     r.source.assistant([dict(type='text', text='done')], 'end_turn')
     r.source.entry('system', {}, subtype='turn_duration', durationMs=1)
     # The native turn and compactions are real generated rows. Only the tool reading is stood in for.
