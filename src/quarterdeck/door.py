@@ -162,6 +162,8 @@ class Delivery:
 
 
 class Door:
+    # Only an interactive type sets this on its own door. Ordinary deliveries never yield inside admission.
+    act_checkpoint = None
     unread = False  # a delivery's own state, set at its start; the default holds for a door built without one
     refused = False  # this delivery refused a list of choices: never twice, never typed unread after
     refusal_failed: str | None = None
@@ -1251,6 +1253,8 @@ class Door:
                     or _clock() >= deadline):
                 return screen
             _sleep(SETTLE_SECONDS)
+            if checkpoint := getattr(self, 'act_checkpoint', None):
+                checkpoint()
 
     def box_shows(self, box, seconds: float | None = None) -> Screen | None:
         """The screen once the box shows the paste as the program folds it, or the last screen seen.
@@ -1288,6 +1292,8 @@ class Door:
                 outcome = "safety stop"
                 break
             _sleep(SETTLE_SECONDS)
+            if checkpoint := getattr(self, 'act_checkpoint', None):
+                checkpoint()
         waited = _clock() - began
         if waited > BOX_SECONDS:
             self._log_box_wait(waited, outcome)
@@ -1561,6 +1567,8 @@ class Door:
             if time.monotonic() >= deadline:
                 return Delivery("pending" if self.proof else "blind", "submitted once; waiting for record confirmation")
             time.sleep(0.2)
+            if checkpoint := getattr(self, 'act_checkpoint', None):
+                checkpoint()
 
 
 def choice_cell(text: str, choice: str) -> tuple[int, int] | None:

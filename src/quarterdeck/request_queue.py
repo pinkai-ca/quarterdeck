@@ -4,7 +4,7 @@ Readers never acquire the writer lock or create files. Writers serialize claim,
 dispatch and settlement with cancellation and direct-request supersession.
 """
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import time
 
@@ -30,10 +31,29 @@ QUICK_KINDS = frozenset({'submit', 'resend', 'refresh'})
 # A seat's own relaunch request, filed with the proof enqueue records, is taken between duties too, so a message
 # that opens a turn just after the asking turn ends cannot supersede it: it is decided at that turn's proved end, by
 # every check of the full step (service.relaunch_request). Any other relaunch waits for the full step, as before.
-# The desk's press, filed by a declared desk seat that the press's own authority lets press that crew seat, is taken
-# between duties too, so that it reaches a permission prompt before the prompt's own countdown blocks it; every check of
-# the press is made at dispatch, as in the full step (service._desk_press). Any other press waits for the full step.
-QUICK_SCAN = QUICK_KINDS | {'relaunch', 'press'}
+# The service checks the caller and seat before taking an interactive act between duties.
+# Dispatch still makes the whole decision from current evidence, just as in the full step.
+INTERACTIVE = frozenset({'press', 'type'})
+QUICK_SCAN = QUICK_KINDS | {'relaunch'} | INTERACTIVE
+
+
+def request_name(kind, now):
+    if kind in INTERACTIVE:
+        return secrets.token_hex(16)  # even two completed acts by one process in the same second have distinct ids
+    return f'{now.strftime("%H%M%S")}-{kind}-{os.getpid()}'
+
+
+def act_timing(path, kind, phase, *, at=None):
+    """A common clock across client and service. Never copy arbitrary filenames, payloads or replies to the log."""
+    if kind not in INTERACTIVE:
+        return
+    from .servicectl import append_log
+    try:
+        identifier = hashlib.sha256(os.fsencode(path.name)).hexdigest()[:32]
+        append_log(path.parent.parent, 'request-timing', request=identifier, kind=kind, phase=phase,
+                   at=(at or datetime.now(timezone.utc)).isoformat(timespec='microseconds'))
+    except OSError:
+        pass  # a log failure cannot change the fate of a published request or its answer
 
 
 def quick(data, meta) -> bool:
@@ -596,8 +616,10 @@ def hold(path, data, dimension, reason):
 
 
 def answer(path, proof):
-    """The original complete answer file is the client's first completion signal."""
+    """Return the start of successful publication. The client can see the file before replace_file returns."""
+    at = datetime.now(timezone.utc)
     durable.replace_file(path.with_suffix('.done'), proof + '\n')
+    return at
 
 
 def retire(path, *, clear_claim=False):
@@ -622,8 +644,9 @@ def retire_answer(path) -> bool:
     return True
 
 
-def settle(path, proof, *, clear_claim=False):
-    answer(path, proof)
+def settle(path, proof, *, clear_claim=False, kind=None):
+    at = answer(path, proof)
+    act_timing(path, kind, 'answered', at=at)
     retire(path, clear_claim=clear_claim)
 
 
@@ -644,7 +667,7 @@ def terminal(path, data, proof, *, notice_state='retired', snapshot=None):
         # The payload/intent survives acknowledgment until the service finishes it.
         answer(path, proof)
     else:
-        settle(path, proof, clear_claim=True)
+        settle(path, proof, clear_claim=True, kind=data['kind'])
 
 
 def _retire(runtime, name, reason, identifier=None):
@@ -937,16 +960,18 @@ def enqueue(runtime, kind, data, *, name=None):
         if context.get('caller') is not None and context['caller'] == data.get('seat'):
             context['own'] = own_proof(data['seat'], context.get('origin'))
     born = post.now().isoformat()  # the asked time, stamped at enqueue
-    name = name or f'{datetime.now().strftime("%H%M%S")}-{kind}-{os.getpid()}'
+    name = name or request_name(kind, datetime.now())
     folder = runtime / 'requests'
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f'{name}.json'
     if context:
         save_metadata(path, dict(version=1, created_at=born, **context))
     payload = json.dumps(dict(kind=kind, **data)) + '\n'
-    if kind in SEAT_KINDS and isinstance(data.get('seat'), str):
-        with post.admission(runtime, data['seat']):
-            durable.replace_file(path, payload)
-    else:
+    admitted = kind in SEAT_KINDS and isinstance(data.get('seat'), str)
+    with post.admission(runtime, data['seat']) if admitted else nullcontext():
+        # Dispatch can begin at rename, even before admission is released. Sample on this side
+        # of the write, after the admission wait, and log only a successful publication.
+        at = datetime.now(timezone.utc)
         durable.replace_file(path, payload)
+    act_timing(path, kind, 'published', at=at)
     return path

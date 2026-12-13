@@ -105,7 +105,15 @@ def test_startup_settles_each_dispatch_kind_once_and_only_with_proof(tmp_path, k
         assert answer.read_text() == request_queue.RESTART_SETTLEMENT + '\n'
         after = answer.stat()
         assert (after.st_ino, after.st_mtime_ns) == (first.st_ino, first.st_mtime_ns)
-        [event] = [json.loads(line) for line in runner.log_path.read_text().splitlines()]
+        events = [json.loads(line) for line in runner.log_path.read_text().splitlines()]
+        if kind in ('press', 'type'):
+            published, answered, event = events  # startup answers without a second dispatch
+            assert published['event'] == answered['event'] == 'request-timing'
+            assert published['kind'] == answered['kind'] == kind
+            assert (published['phase'], answered['phase']) == ('published', 'answered')
+            assert published['request'] == answered['request'] != path.stem
+        else:
+            [event] = events
         assert event['event'] == 'request-settled' and event['kind'] == kind
         assert not event['prior_answer']
     else:

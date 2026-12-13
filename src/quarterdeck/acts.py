@@ -693,6 +693,18 @@ def label_key(text: str, choice: str) -> str | None:
     return next(g for g in before.groups() if g) if before else None
 
 
+def _checkpoint(service, seat):
+    """Other seats may progress between observations. Their failures cannot decide this act."""
+    checkpoint = getattr(service, "act_checkpoint", None)
+    if checkpoint is not None:
+        try:
+            checkpoint(seat)
+        except Exception as error:
+            from contextlib import suppress
+            with suppress(Exception):
+                service.log("error", step="act-checkpoint", error=type(error).__name__)
+
+
 def press(service, seat, choice: str, caller: str | None) -> str:
     """qd press: a named choice of the dialog on the screen, recorded before it is pressed."""
     from .door import ANSWER_SECONDS, PROVIDER_WAIT, SETTLE_SECONDS, Door, choice_cell
@@ -766,6 +778,7 @@ def press(service, seat, choice: str, caller: str | None) -> str:
     deadline = time.monotonic() + ANSWER_SECONDS
     while time.monotonic() < deadline and not gone:
         time.sleep(SETTLE_SECONDS)
+        _checkpoint(service, seat)
         _, after = _frame(door)
         gone = after is None or choice not in after.text
     outcome = "the choice is gone from the screen" if gone else "the choice still shows"
@@ -808,6 +821,7 @@ def type_line(service, seat, line: str, caller: str | None) -> str:
     except (OSError, seat_files.LinkRefused) as error:
         return f"refused: the act could not be recorded ({error}); nothing is typed"
     door.since = datetime.now(timezone.utc)
+    door.act_checkpoint = lambda: _checkpoint(service, seat)
     try:
         door.tmux.paste(pane.id, line)
         box = door.harness.box(line)

@@ -863,7 +863,7 @@ def request(runtime: Path, kind: str, **data) -> str:
     if not alive(runtime):
         raise ShipError("service down; qd up restarts it")
     from . import request_queue
-    name = base = f"{datetime.now().strftime('%H%M%S')}-{kind}-{os.getpid()}"
+    name = base = request_queue.request_name(kind, datetime.now())
     # An answer this process read is kept until printed: a later request in the same second never takes its name.
     while any(os.path.lexists(runtime / 'requests' / f'{name}{suffix}') for suffix in ('.json', '.done', '.claimed')):
         name = f'{base}-{int(name.rpartition("-")[2]) + 1 if name != base else 2}'
@@ -874,6 +874,7 @@ def request(runtime: Path, kind: str, **data) -> str:
     deadline = time.monotonic() + (ASKER_SECONDS if kind == 'refresh' else ANSWER_SECONDS)
     while time.monotonic() < deadline:
         if (proof := _answered(answer, path, name, final=False)) is not None:
+            request_queue.act_timing(path, kind, 'observed')
             return proof
         if kind == 'select':
             try:
@@ -896,7 +897,9 @@ def request(runtime: Path, kind: str, **data) -> str:
         time.sleep(0.1)
     late = stale(runtime)
     if (proof := _answered(answer, path, name, final=True)) is not None:
+        request_queue.act_timing(path, kind, 'observed')
         return proof
+    request_queue.act_timing(path, kind, 'timeout')
     row = hint = None
     if kind in request_queue.SEAT_KINDS:
         try:

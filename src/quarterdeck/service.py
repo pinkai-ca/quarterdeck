@@ -598,7 +598,7 @@ class Service:
                 getattr(self, name)()
         self.next_mail_check = time.monotonic() + MAIL_CHECK_SECONDS
 
-    def drain_deliveries(self):
+    def drain_deliveries(self, *, exclude=None):
         """Spend one turn on one newly filed address. Re-read its entire queue in normal delivery order.
 
         The regular walk still handles earlier waits, changed screens, unobserved writes and recovery. A
@@ -606,7 +606,9 @@ class Service:
         """
         if not self.delivery_ready or not getattr(self, 'filed_recipients', None):
             return
-        name = next(iter(self.filed_recipients))
+        name = next((name for name in self.filed_recipients if name != exclude), None)
+        if name is None:
+            return  # leave the active act's hint exactly where it was
         del self.filed_recipients[name]
         if name not in self.ship.seats or name in getattr(self.ship, 'forward', {}):
             return
@@ -618,8 +620,12 @@ class Service:
                 self._refresh_views([name])
             self.deliveries(only=seat)
         except SelectionError as error:
+            if exclude is not None:
+                self.filed_recipients[name] = None
             self.hold_selection(error)
         except Exception as error:
+            if exclude is not None:
+                self.filed_recipients[name] = None
             self.log('error', step='drain_deliveries', seat=name, error=repr(error))
 
     def mail_checkpoint(self, duty):
@@ -645,20 +651,38 @@ class Service:
         except Exception as error:
             self.log('error', step='file_drops', error=repr(error), trace=traceback.format_exc())
 
-    def _desk_press(self, data) -> bool:
-        """Whether the quick lane takes this press: the desk's own, filed by a declared desk seat that the press's own
-        authority (acts.authority, desk=True) lets press that crew seat. Its screen, its one-time answer, its settling
-        and its answer wait are decided at dispatch by acts.press, as in the full step; any other press waits for it."""
-        from . import acts
-        caller, name = data.get('caller'), data.get('seat')
-        if (data.get('kind') != 'press' or not isinstance(caller, str) or not isinstance(name, str)
-                or not acts.desk_caller(self.ship, caller)):
+    def act_checkpoint(self, seat):
+        """Only between observations of an act, after releasing request coordination.
+
+        Neither the act nor its observation holds post admission or a lifecycle lock.
+        Keep its durable claim and request context. Never run another request here.
+        Check status before opening another door, which may itself take time.
+        """
+        if getattr(self, '_accounting_tick', False) is not True:
+            return
+        with post.suspend_reading():
+            for name in ('drain_drops', 'status_due', 'drain_deliveries'):
+                try:
+                    if name == 'drain_deliveries':
+                        self.drain_deliveries(exclude=seat.name)
+                    else:
+                        getattr(self, name)()
+                except Exception as error:
+                    # No failure here, even writing the diagnostic, can interrupt confirmation.
+                    with contextlib.suppress(Exception):
+                        self.log('error', step='act-checkpoint', duty=name, error=type(error).__name__)
+
+    def _quick_act(self, data) -> bool:
+        """Use the act's own authority for scheduling. Dispatch will check it again on the current seat."""
+        from . import acts, request_queue
+        kind, caller, name = data.get('kind'), data.get('caller'), data.get('seat')
+        if kind not in request_queue.INTERACTIVE or not isinstance(caller, str) or not isinstance(name, str):
             return False
         try:
             seat = self.seat(name)
         except ShipError:
             return False  # the full step names it
-        return acts.authority(self.ship, caller, seat, desk=True) is None
+        return acts.authority(self.ship, caller, seat, desk=kind == 'press') is None
 
     def drain_requests(self) -> None:
         """Quick requests between duties, under the existing request owner.
@@ -670,12 +694,13 @@ class Service:
         step. It waits for that step while an earlier request for its seat waits.
         A seat's own relaunch request runs here too (request_queue.quick), by every
         check of the full step, and likewise waits while an earlier one waits. So
-        does the desk's press (_desk_press): its prompt's countdown can run out in
-        less than a pass, and the lane holds for its answer wait alone.
+        do interactive acts. Take at most one per slice. During its observation
+        waits, act_checkpoint gives other seats and due status a turn.
         """
         from . import request_queue
         if self.quick_request_scan is None:
             self.quick_request_scan = request_queue.arrival_paths(self.runtime, kinds=request_queue.QUICK_SCAN)
+        self.quick_act_started = False
         deadline = time.monotonic() + QUICK_REQUEST_SECONDS
         try:
             for _ in range(QUICK_REQUEST_OPERATIONS):
@@ -686,7 +711,7 @@ class Service:
                 if path is not None and not self._requests((path,), kinds=request_queue.QUICK_SCAN):
                     self.quick_request_retry = path
                     break  # a busy owner cannot let a later arrival overtake this one
-                if time.monotonic() >= deadline:
+                if self.quick_act_started or time.monotonic() >= deadline:
                     break
         except StopIteration:
             self.quick_request_scan = None
@@ -2039,7 +2064,7 @@ class Service:
         if answered:
             request_queue.retire(path, clear_claim=True)
         else:
-            request_queue.settle(path, meta['terminal'], clear_claim=True)
+            request_queue.settle(path, meta['terminal'], clear_claim=True, kind=data['kind'])
         if restarted or meta.get('settlement') == 'service-restarted':
             self.log_claim_settlement(path, data, meta, answered=answered)
 
@@ -2123,8 +2148,8 @@ class Service:
                             continue  # unreadable request evidence cannot end an existing claim
                         raise
                     if kinds is not None and (data['kind'] not in kinds
-                                              or not (request_queue.quick(data, meta) or self._desk_press(data))):
-                        continue  # between duties only a quick kind, a seat's own relaunch request or the desk's press
+                                              or not (request_queue.quick(data, meta) or self._quick_act(data))):
+                        continue  # other requests wait for the full step
                     if 'terminal' in meta:
                         if data.get('kind') not in request_queue.SEAT_KINDS and meta.get('settlement') != 'service-restarted':
                             raise request_queue.RequestHold('terminal', 'request retirement intent unknown; retained')
@@ -2138,11 +2163,10 @@ class Service:
                         remaining = handoff_refresh.remaining(meta.get('created_at'))
                         if remaining is not None and remaining > 0:
                             service_wait.defer(self, at=time.monotonic() + remaining)
-                    if (kinds is not None and data.get('kind') in ('refresh', 'relaunch', 'press')
+                    if (kinds is not None and data.get('kind') in ('refresh', 'relaunch', 'press', 'type')
                             and (ahead := request_queue.earlier_waiting(self.runtime, path, data))):
                         # This pause saw it and left it. A refresh is refused when next reached (handoff_refresh.act),
-                        # never applied later; an own relaunch or the desk's press waits for the full step, as before
-                        # this lane took it.
+                        # never applied later. Other requests wait their turn.
                         # The full step keeps this seat's requests in their arrival order.
                         if data['kind'] == 'refresh':
                             self.__dict__.setdefault('refresh_passed_over', {}).setdefault(path.name, ahead)
@@ -2160,6 +2184,10 @@ class Service:
                     if continuation is None and not request_queue.supersede(self.runtime, path, data):
                         continue
                     meta = request_queue.metadata(path)  # supersession may add retired identities
+                    interactive = data['kind'] in request_queue.INTERACTIVE
+                    first_dispatch = interactive and not meta.get('act_dispatched')
+                    if first_dispatch:
+                        meta['act_dispatched'] = True  # persist with the claim, including across held retries
                     if continuation is None and data.get("kind") != "rebrief":
                         request_queue.claim(path, raw, meta)  # before dispatch: preserve owner and immutable payload
                     # The durable claim excludes cancellation/supersession while dispatch runs.
@@ -2170,6 +2198,10 @@ class Service:
                         self.request_own = False  # set only by relaunch_request, from the recorded proof
                         self.request_metadata = meta
                         self.request_path = path
+                        if interactive and kinds is not None:
+                            self.quick_act_started = True
+                        if first_dispatch:
+                            request_queue.act_timing(path, data['kind'], 'dispatched')
                         answer = self.answer(data)
                     except request_queue.RequestHold:
                         raise
@@ -2203,9 +2235,13 @@ class Service:
                     if retired:
                         answer += f'; retired pending {data["kind"]} request(s): {", ".join(retired)}'
                     Service.complete_request_notice(self, path, data, meta, answer, dispatched=True)
-                    request_queue.answer(path, answer)
-                    from . import tended_access
-                    self.log("request", **data, **tended_access.logged(data, meta), answer=answer)
+                    published = request_queue.answer(path, answer)
+                    if interactive:
+                        self.pass_had_work = True
+                        request_queue.act_timing(path, data['kind'], 'answered', at=published)
+                    else:
+                        from . import tended_access
+                        self.log("request", **data, **tended_access.logged(data, meta), answer=answer)
                     request_queue.retire(path)
                     self.clear_request_claim(claim)
                 except request_queue.RequestHold as hold:
@@ -2277,14 +2313,20 @@ class Service:
         if not claim.exists():
             durable.replace_file(claim, path.read_text())  # malformed input also leaves the active queue on a terminal error
         from . import request_queue
+        kind = None
         try:
-            data, meta = request_queue.load(path), request_queue.metadata(path)
+            data = request_queue.load(path)
+            kind = data['kind']
+            meta = request_queue.metadata(path)
         except (OSError, ValueError, TypeError, ShipError):
             pass  # unreadable request evidence grants no notice settlement
         else:
             Service.complete_request_notice(self, path, data, meta, 'failed: ' + type(error).__name__)
         kept = path.parent / "failed" / path.name
-        self.log("error", step="requests", request=path.name, error=repr(error), trace=traceback.format_exc())
+        if kind in request_queue.INTERACTIVE:
+            self.log("error", step="requests", kind=kind, error=type(error).__name__)
+        else:
+            self.log("error", step="requests", request=path.name, error=repr(error), trace=traceback.format_exc())
         try:
             kept.parent.mkdir(exist_ok=True)
             if kept.exists():
@@ -2295,8 +2337,10 @@ class Service:
             self.log("error", step="requests", request=path.name, archive_unavailable=True,
                      error=repr(archive_error), trace=traceback.format_exc())
         try:
-            request_queue.answer(path, f"failed: {error!r}; the request is kept in "
-                                 f"requests/{kept.relative_to(path.parent)} and the service log has the trace")
+            trace = "" if kind in request_queue.INTERACTIVE else " and the service log has the trace"
+            proof = f"failed: {error!r}; the request is kept in requests/{kept.relative_to(path.parent)}{trace}"
+            published = request_queue.answer(path, proof)
+            request_queue.act_timing(path, kind, 'answered', at=published)
             if kept != claim:
                 self.clear_request_claim(claim)
                 request_queue.clear_metadata(path)
