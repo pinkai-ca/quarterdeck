@@ -25,7 +25,7 @@ from ..ship import ProgramPinError, ShipError
 from . import claude_admission as forms
 from . import claude_release as releases
 from . import claude_qualification_usage as meter
-from .claude_admission import Step
+from .claude_admission import EVIDENCE_ONLY, EVIDENCE_DETAILS, Step
 
 SWEEP_LEAD = 300
 COSTS = {
@@ -43,12 +43,6 @@ LIMITS = (1, 5, 1)
 PAID_TURNS = 8
 CANDIDATE_LAUNCHES = 2
 ABORTS = ('sign-in required', 'launch failed', 'unfamiliar account question')
-EVIDENCE_ONLY = 'qualified as evidence'
-MISSING_RUNTIME_SUPPORT = (
-    'remote-resume', 'remote-wake', 'bash-restart', 'busy-watch', 'own-watch', 'background-stop',
-    'child', 'model', 'effort', 'reactive-compact', 'terminal-overload', 'usage-refusal',
-    'accounting and attribution interpretation',
-)
 WRAPPED_UNCONFIRMED = 'wrapped-paste: exact submission unconfirmed'
 CANDIDATE_COMPOSER_UNPROVED = 'candidate composer unproved'  # no frame the evidence reads as ready, within the wait
 # The same-version restart stage's own waits, each its own word (its submission's is 'exact submission unconfirmed'):
@@ -134,8 +128,7 @@ class Result:
 
 
 def _evidence_result(identity: str) -> Result:
-    missing = ', '.join(MISSING_RUNTIME_SUPPORT)
-    return Result(EVIDENCE_ONLY, 'complete', (f'not eligible: runtime support missing for {missing}',), identity)
+    return Result(EVIDENCE_ONLY, 'complete', EVIDENCE_DETAILS, identity)
 
 
 @dataclass(frozen=True)

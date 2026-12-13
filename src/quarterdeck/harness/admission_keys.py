@@ -17,7 +17,7 @@ def reference(ship):
 def resolve(runtime, reference):
     if reference is None:
         return None
-    evidence = forms.read(runtime, *reference)
+    evidence = forms.resolve(runtime, *reference)
     return tuple(reference) if evidence is not None else ('unavailable admission', *reference)
 
 
@@ -63,7 +63,7 @@ def launch_evidence(ship, program, argv, target):
     from .record_file import read_bytes
 
     selected = reference(ship)
-    if program != forms.PROGRAM or selected is None:
+    if program != forms.PROGRAM or selected is None or forms.resolve(ship.runtime, *selected) is None:
         return None
     pin = ship.program_pins[forms.PROGRAM]
     try:
@@ -167,7 +167,7 @@ def receipt_reader(seat, reader, record, *, same_launch=True):
         return reader
     rows, stamp = frozenset(), None
     try:
-        admission = forms.read(ship.runtime, *selected)
+        admission = forms.resolve(ship.runtime, *selected)
         if (admission is not None and same_launch and (launch := seat.launched()) is not None
                 and seat.pane() is not None and seat.lookup_record() == record
                 and retained_launch(seat.trusted, record, launch)):

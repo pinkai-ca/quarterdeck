@@ -94,7 +94,8 @@ def test_one_reviewed_retry_runs_in_its_own_folder_and_reads_back_there(world):
     assert (transport.opened, transport.closed) == (1, 1)
     runtime, digest = world.origin.runtime, world.candidate.sha256
     assert qualification.saved_result(runtime, digest, attempt=2) == result
-    assert forms.read(runtime, digest, result.admission, attempt=2) is not None
+    admission = forms.read(runtime, digest, result.admission, attempt=2)
+    assert admission is not None and forms.resolve(runtime, digest, result.admission) == admission
     assert forms.read(runtime, digest, result.admission) is None  # the first attempt's folder holds no admission
     assert qualification.saved_result(runtime, digest).state == 'held'
     assert first_unchanged(world)

@@ -2,47 +2,12 @@
 import os
 import stat
 
-from .claude_admission import Step
+from .claude_admission import COUNTERS, FIELDS, LIMIT, Step, usage_incomplete, valid_usage as valid
 from .record_file import MiB, read_bytes
-
-COUNTERS = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
-FIELDS = ('records', 'unreadable_records', 'partial_records', 'prompts', 'unreserved_prompts', 'unlinked_prompts',
-          'answered_prompts', 'unreserved_answered_prompts', 'notice_rows',
-          'turns', 'unreserved_turns', 'unlinked_turns', 'duplicate_rows', 'conflicts', 'unidentified_rows',
-          'unproved_records', 'missing_records', *COUNTERS, *('unavailable_' + name for name in COUNTERS))
-LIMIT = 2**63 - 1
 
 
 def unmeasured():
     return dict(spend_unmeasured=1, root=dict.fromkeys(FIELDS, 0), child=dict.fromkeys(FIELDS, 0))
-
-
-def valid(value):
-    if (type(value) is not dict or value.keys() != {'spend_unmeasured', 'root', 'child'}
-            or type(value['spend_unmeasured']) is not int or value['spend_unmeasured'] not in (0, 1)):
-        return False
-    for counts in (value['root'], value['child']):
-        if (type(counts) is not dict or counts.keys() != set(FIELDS)
-                or any(type(n) is not int or not 0 <= n <= LIMIT for n in counts.values())
-                or counts['unreserved_prompts'] + counts['unlinked_prompts'] > counts['prompts']
-                or counts['answered_prompts'] > min(counts['prompts'], counts['turns'])
-                or counts['unreserved_answered_prompts'] > min(counts['answered_prompts'], counts['unreserved_prompts'])
-                or counts['turns'] and not counts['records']
-                or any(counts[key] > counts['records'] for key in ('partial_records', 'unreadable_records',
-                                                                   'unproved_records'))
-                or counts['unreserved_turns'] + counts['unlinked_turns'] > counts['turns']
-                or any(counts['unavailable_' + name] > counts['turns']
-                       or counts['unavailable_' + name] == counts['turns'] and counts[name] for name in COUNTERS)):
-            return False
-    return value['spend_unmeasured'] == _incomplete(value)
-
-
-def _incomplete(value):
-    gaps = ('unreadable_records', 'partial_records', 'unidentified_rows', 'conflicts', 'missing_records',
-            *('unavailable_' + name for name in COUNTERS))
-    return int(not value['root']['turns'] or any(
-        group['answered_prompts'] < group['prompts'] or any(group[key] for key in gaps)
-        for group in (value['root'], value['child'])))
 
 
 def _inventory(home):
@@ -246,5 +211,5 @@ def measure(home, reservations):
                 counts['unavailable_' + name] += 1
             else:
                 counts[name] += totals[name]
-    value['spend_unmeasured'] = _incomplete(value)
+    value['spend_unmeasured'] = usage_incomplete(value)
     return value

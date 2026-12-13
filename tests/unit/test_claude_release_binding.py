@@ -16,7 +16,7 @@ import pytest
 
 from quarterdeck import idle, provenance, trusted_files
 from quarterdeck.harness import claude, claude_admission as forms, claude_background
-from quarterdeck.harness import claude_eligibility as eligibility
+from quarterdeck.harness import claude_eligibility as eligibility, claude_release
 
 from tests.contract import test_claude_2331_background as background_fixture
 from tests.unit import test_claude_2333_measured_forms as measured
@@ -30,8 +30,8 @@ EXCLUDED = frozenset(forms.EXCLUSIONS)
 ORDINARY = frozenset(eligibility.GATES) - EXCLUDED - frozenset(eligibility.HELD_GATES)
 
 
-def admission(*, witnessed=()):
-    candidate = forms.Artifact(CANDIDATE, CANDIDATE_DIGEST)
+def admission(*, witnessed=(), digest=CANDIDATE_DIGEST):
+    candidate = forms.Artifact(CANDIDATE, digest)
     items = []
     for case in forms.CASES:
         artifact = BASELINE if case.step in forms.BASELINE_STEPS else candidate
@@ -111,17 +111,29 @@ def event(record, at, *, start=None, raw=b'', digest=CANDIDATE_DIGEST, version=C
             eligibility.JOURNAL_FIELD: dict(sha256=digest, version=version, prefix=prefix)}
 
 
-def published(runtime, found):
-    folder = forms.location(runtime, found.candidate.sha256)
+def published(runtime, found, attempt=1):
+    folder = forms.location(runtime, found.candidate.sha256, attempt)
     path = runtime
     for part in folder.relative_to(runtime).parts:
         path = path / part
-        path.mkdir(mode=0o700)
+        path.mkdir(mode=0o700, exist_ok=True)
         path.chmod(0o700)
-    raw = found.encoded()
-    (folder / 'admission.json').write_bytes(raw)
-    (folder / 'admission.json').chmod(0o400)
-    return found.candidate.sha256, hashlib.sha256(raw).hexdigest()
+    candidate = claude_release.Candidate(found.candidate.version, 'linux-x64', found.candidate.sha256, 1,
+                                         found.manifest_sha256)
+    claim = dict(contract=forms.CONTRACT, ship='origin', candidate=candidate.receipt(), baseline=vars(found.baseline))
+    if attempt > 1:
+        claim['retry'] = dict(attempt=attempt, review='ans-20300101-2200-lead-' + 'a' * 6,
+                              mend='1' * 40, running='2' * 40, first=dict(started='3' * 64, result='4' * 64))
+        if attempt == 3:
+            claim['retry']['second'] = dict(started='5' * 64, result='6' * 64)
+    result = dict(contract=forms.CONTRACT, state=forms.EVIDENCE_ONLY, stage='complete',
+                  details=forms.EVIDENCE_DETAILS, admission=found.identity)
+    for name, raw in [('started', forms.canonical(claim)), ('result', forms.canonical(result)),
+                      ('admission', found.encoded())]:
+        target = folder / (name + '.json')
+        target.write_bytes(raw)
+        target.chmod(0o400)
+    return found.candidate.sha256, found.identity
 
 
 @pytest.fixture

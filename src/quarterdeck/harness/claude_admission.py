@@ -217,33 +217,177 @@ def location(runtime: Path, binary_digest: str, attempt: int = 1) -> Path:
     return first if attempt == 1 else first / (RETRY_FOLDER if attempt == 2 else THIRD_FOLDER)
 
 
+# The result schema belongs to the admission contract. A record reader can check
+# the saved counts without importing the collector or reading a disposable home.
+EVIDENCE_ONLY = 'qualified as evidence'
+MISSING_RUNTIME_SUPPORT = (
+    'remote-resume', 'remote-wake', 'bash-restart', 'busy-watch', 'own-watch', 'background-stop',
+    'child', 'model', 'effort', 'reactive-compact', 'terminal-overload', 'usage-refusal',
+    'accounting and attribution interpretation',
+)
+EVIDENCE_DETAILS = ('not eligible: runtime support missing for ' + ', '.join(MISSING_RUNTIME_SUPPORT),)
+COUNTERS = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+FIELDS = ('records', 'unreadable_records', 'partial_records', 'prompts', 'unreserved_prompts', 'unlinked_prompts',
+          'answered_prompts', 'unreserved_answered_prompts', 'notice_rows',
+          'turns', 'unreserved_turns', 'unlinked_turns', 'duplicate_rows', 'conflicts', 'unidentified_rows',
+          'unproved_records', 'missing_records', *COUNTERS, *('unavailable_' + name for name in COUNTERS))
+LIMIT = 2**63 - 1
+
+
+def valid_usage(value):
+    if (type(value) is not dict or value.keys() != {'spend_unmeasured', 'root', 'child'}
+            or type(value['spend_unmeasured']) is not int or value['spend_unmeasured'] not in (0, 1)):
+        return False
+    for counts in (value['root'], value['child']):
+        if (type(counts) is not dict or counts.keys() != set(FIELDS)
+                or any(type(n) is not int or not 0 <= n <= LIMIT for n in counts.values())
+                or counts['unreserved_prompts'] + counts['unlinked_prompts'] > counts['prompts']
+                or counts['answered_prompts'] > min(counts['prompts'], counts['turns'])
+                or counts['unreserved_answered_prompts'] > min(counts['answered_prompts'], counts['unreserved_prompts'])
+                or counts['turns'] and not counts['records']
+                or any(counts[key] > counts['records'] for key in ('partial_records', 'unreadable_records',
+                                                                   'unproved_records'))
+                or counts['unreserved_turns'] + counts['unlinked_turns'] > counts['turns']
+                or any(counts['unavailable_' + name] > counts['turns']
+                       or counts['unavailable_' + name] == counts['turns'] and counts[name] for name in COUNTERS)):
+            return False
+    return value['spend_unmeasured'] == usage_incomplete(value)
+
+
+def usage_incomplete(value):
+    gaps = ('unreadable_records', 'partial_records', 'unidentified_rows', 'conflicts', 'missing_records',
+            *('unavailable_' + name for name in COUNTERS))
+    return int(not value['root']['turns'] or any(
+        group['answered_prompts'] < group['prompts'] or any(group[key] for key in gaps)
+        for group in (value['root'], value['child'])))
+
+
+def _folder(opened, runtime, binary_digest, attempt):
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(runtime, directory)
+    opened.callback(os.close, parent)
+    for name in location(runtime, binary_digest, attempt).relative_to(runtime).parts:
+        parent = os.open(name, directory, dir_fd=parent)
+        opened.callback(os.close, parent)
+        info = os.fstat(parent)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError('invalid qualification directory')
+    return parent
+
+
+def _metadata(parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, 'rb') as stream:
+        mode = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(mode.st_mode) or stat.S_IMODE(mode.st_mode) != 0o400
+                or mode.st_uid != os.getuid()):
+            raise ValueError('invalid qualification file')
+        raw = stream.read(METADATA_LIMIT + 1)
+    if len(raw) > METADATA_LIMIT:
+        raise ValueError('oversized qualification file')
+    return raw
+
+
+def _admission(parent, binary_digest, evidence_digest):
+    raw = _metadata(parent, 'admission.json')
+    if hashlib.sha256(raw).hexdigest() != evidence_digest:
+        return None
+    fields = json.loads(raw)
+    result = Admission(Artifact(**fields['candidate']), Artifact(**fields['baseline']),
+                       fields['manifest_sha256'], tuple(Observation(**item) for item in fields['observations']))
+    return result if result.candidate.sha256 == binary_digest and result.encoded() == raw else None
+
+
 def read(runtime: Path, binary_digest: str, evidence_digest: str, *, attempt: int = 1) -> Admission | None:
-    """Take one bounded, canonical snapshot; the staged binary need not exist."""
+    """Only this attempt's admission, including the interval before its terminal result is published."""
     if not valid_digest(evidence_digest) or not valid_digest(binary_digest) or attempt not in ATTEMPTS:
         return None
     try:
-        directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         with ExitStack() as opened:
-            parent = os.open(runtime, directory)
-            opened.callback(os.close, parent)
-            for name in location(runtime, binary_digest, attempt).relative_to(runtime).parts:
-                parent = os.open(name, directory, dir_fd=parent)
-                opened.callback(os.close, parent)
-                info = os.fstat(parent)
-                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                    return None
-            fd = os.open('admission.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            with os.fdopen(fd, 'rb') as stream:
-                mode = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(mode.st_mode) or stat.S_IMODE(mode.st_mode) != 0o400
-                        or mode.st_uid != os.getuid()):
-                    return None
-                raw = stream.read(METADATA_LIMIT + 1)
-        if len(raw) > METADATA_LIMIT or hashlib.sha256(raw).hexdigest() != evidence_digest:
-            return None
-        fields = json.loads(raw)
-        result = Admission(Artifact(**fields['candidate']), Artifact(**fields['baseline']),
-                           fields['manifest_sha256'], tuple(Observation(**item) for item in fields['observations']))
-        return result if result.candidate.sha256 == binary_digest and result.encoded() == raw else None
+            return _admission(_folder(opened, runtime, binary_digest, attempt), binary_digest, evidence_digest)
     except (OSError, TypeError, ValueError, KeyError, RecursionError):
         return None
+
+
+def _prior(link):
+    return (isinstance(link, dict) and link.keys() == {'started', 'result'}
+            and all(valid_digest(value) for value in link.values()))
+
+
+def _retry(retry, attempt):
+    """Check the recorded links. Publication separately verifies the review and the files they name."""
+    prior = ('first',) if attempt == 2 else ('first', 'second')
+    return (isinstance(retry, dict) and retry.keys() == {'attempt', 'review', 'mend', 'running', *prior}
+            and type(retry['attempt']) is int and retry['attempt'] == attempt
+            and re.fullmatch(r'(?:ans|ord|rep)-[0-9]{8}-[0-9]{4}-[A-Za-z0-9_.-]+-(?:[a-f0-9]{4}|[a-f0-9]{6})',
+                             retry['review'])
+            and all(re.fullmatch('[0-9a-f]{40}', retry[key]) for key in ('mend', 'running'))
+            and all(_prior(retry[key]) for key in prior))
+
+
+def _claim(raw, attempt, admission):
+    """Reconstruct the contract's staged receipt from the admission and the attempt's own platform and size."""
+    fields = json.loads(raw)
+    candidate = fields['candidate']
+    platform, size, ship = candidate['platform'], candidate['size'], fields['ship']
+    if (platform not in ('linux-x64', 'linux-arm64') or type(size) is not int or not 0 < size <= 1024 ** 3
+            or not isinstance(ship, str) or not ship.strip()):
+        return False
+    artifact = admission.candidate
+    # The provenance fields are those of contract 4, independent of the current publisher and staged files.
+    receipt = dict(version=artifact.version, sha256=artifact.sha256, manifest_sha256=admission.manifest_sha256,
+                   platform=platform, size=size,
+                   path=f'runtime/programs/claude-{artifact.version}-{platform}-{artifact.sha256}/claude',
+                   origin=f'https://downloads.claude.ai/claude-code-releases/{artifact.version}/{platform}/claude',
+                   signing_fingerprint='31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE')
+    expected = dict(contract=CONTRACT, ship=ship, candidate=receipt, baseline=asdict(admission.baseline))
+    if attempt != 1:
+        if not _retry(fields['retry'], attempt):
+            return False
+        expected['retry'] = fields['retry']
+    return raw == canonical(expected)
+
+
+def _complete(parent, binary_digest, attempt):
+    raw = _metadata(parent, 'result.json')
+    result = json.loads(raw)
+    identity = result['admission']
+    if not valid_digest(identity):
+        return None
+    expected = dict(contract=CONTRACT, state=EVIDENCE_ONLY, stage='complete', details=EVIDENCE_DETAILS,
+                    admission=identity)
+    if 'usage' in result:
+        if not valid_usage(result['usage']):
+            return None
+        expected['usage'] = result['usage']
+    if raw != canonical(expected):
+        return None
+    admission = _admission(parent, binary_digest, identity)
+    if admission is not None and _claim(_metadata(parent, 'started.json'), attempt, admission):
+        return identity, admission
+    return None
+
+
+def resolve(runtime: Path, binary_digest: str, evidence_digest: str) -> Admission | None:
+    """Resolve a pin only when this executable has exactly one complete attempt and its evidence matches.
+
+    Look for all successes, including ones with a different evidence digest.
+    Only saved_result can recover status from an admission alone.
+    """
+    if not valid_digest(binary_digest) or not valid_digest(evidence_digest):
+        return None
+    found = None
+    for attempt in ATTEMPTS:
+        try:
+            with ExitStack() as opened:
+                parent = _folder(opened, runtime, binary_digest, attempt)
+                complete = _complete(parent, binary_digest, attempt)
+        except (FileNotFoundError, TypeError, ValueError, KeyError, RecursionError):
+            continue
+        except OSError:
+            return None
+        if complete is not None:
+            if found is not None or complete[0] != evidence_digest:
+                return None
+            found = complete[1]
+    return found

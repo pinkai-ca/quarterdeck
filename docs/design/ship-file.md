@@ -275,9 +275,10 @@ Staging and eligibility leave active selection to the ship declaration. A tended
 carried record of that check beside it, the declaration written last. `tended_pins.admitted` is where admission and
 rollout read the evidence for a ship's active pin. The optional `admission_sha256` in
 `[programs.claude]` selects normalized evidence for that pin's executable
-SHA-256. An invalid or unavailable receipt supplies no forms and has its
-own cache identity. Evidence lives apart from staged executables. The pin
-declaration continues to accept a direct child of `runtime/programs`.
+SHA-256. The executable must have exactly one complete admission across
+its first attempt and two possible reviewed retries. Missing, invalid or
+ambiguous evidence supplies no forms and has its own cache identity.
+Evidence lives apart from staged executables. The pin declaration continues to accept a direct child of `runtime/programs`.
 Qualification uses only the temporary seat. The publisher job performs
 discovery only.
 

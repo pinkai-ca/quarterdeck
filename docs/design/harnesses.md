@@ -490,10 +490,23 @@ stops after publishing the evidence, status reconstructs the same result
 from the verified receipt. Pin changes and seat moves require separate
 authorization.
 
-The ordinary receipt and cache consumers read evidence only when the
-Claude pin explicitly names its digest. The Door and pending input reader
-then take one verified snapshot and apply the wrapped-paste projection to an
-exact typed carrier bound to the active launch and its joined record.
+Launch, record, cache and receipt readers use the executable and admission
+digests in the Claude pin. They check the first attempt and both reviewed
+retries. Exactly one attempt for that executable must have a canonical
+claim, complete result and matching admission together in its own folder.
+Two complete attempts are ambiguous even if their admission digests differ.
+A result reconstructed for status alone cannot qualify. Saved results
+and publication still read a specific attempt.
+
+The readers check the retry number, review and commit identifiers and the
+shape of the prior file digests in that claim. Publication must verify
+the review chain separately. Reading a record does not replay the review
+or rehash prior attempts to validate these links. A result can include
+measured usage or use the earlier format without it.
+
+The Door and pending input reader take one verified snapshot and apply
+the wrapped-paste projection to an exact typed carrier bound to the active
+launch and its joined record.
 A resume also needs the old byte prefix, saved before the launch, to
 prove the row is in the new suffix. The evidence, process and native row
 must agree on the executable and version. An unbound row uses literal

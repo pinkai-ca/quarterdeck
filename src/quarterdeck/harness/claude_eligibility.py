@@ -246,7 +246,7 @@ def bind_record(runtime, reference, trusted, record, live=None, target=None) -> 
     if reference is None or len(reference) != 2 or record is None or trusted is None:
         return UNBOUND
     try:
-        admission = forms.read(Path(runtime), *reference)
+        admission = forms.resolve(Path(runtime), *reference)
         gates = admitted_gates(admission)
         if not gates:
             return UNBOUND

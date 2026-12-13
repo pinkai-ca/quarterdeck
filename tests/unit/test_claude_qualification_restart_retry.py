@@ -113,6 +113,8 @@ def test_the_exact_restart_shape_is_retried_once_in_its_own_folder(world):
     assert (transport.opened, transport.closed) == (1, 1)
     runtime, digest = world.origin.runtime, world.candidate.sha256
     assert qualification.saved_result(runtime, digest, attempt=2) == result
+    admission = forms.read(runtime, digest, result.admission, attempt=2)
+    assert admission is not None and forms.resolve(runtime, digest, result.admission) == admission
     assert qualification.saved_result(runtime, digest).stage == Step.CANDIDATE_RESTART
     assert first_unchanged(world)
     claim = json.loads((world.folder / forms.RETRY_FOLDER / 'started.json').read_bytes())

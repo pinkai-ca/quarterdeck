@@ -108,7 +108,8 @@ def test_one_reviewed_third_attempt_runs_in_its_own_folder_and_keeps_both_earlie
     assert result.state == EVIDENCE_STATE and (transport.opened, transport.closed) == (1, 1)
     runtime, digest = world.origin.runtime, world.candidate.sha256
     assert qualification.saved_result(runtime, digest, attempt=3) == result
-    assert forms.read(runtime, digest, result.admission, attempt=3) is not None
+    admission = forms.read(runtime, digest, result.admission, attempt=3)
+    assert admission is not None and forms.resolve(runtime, digest, result.admission) == admission
     assert forms.read(runtime, digest, result.admission, attempt=2) is None
     assert qualification.saved_result(runtime, digest, attempt=2).state == 'held'
     assert first_unchanged(world) and second_unchanged(world)
