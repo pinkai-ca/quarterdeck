@@ -341,6 +341,7 @@ class Collector:
         self.candidate = candidate
         self.operator = operator
         self.seat = self.door = self.launch = self.saved = self.prefix = None
+        self.remote_prefix = self.remote_history = self.restart_binding = None
         self.baseline_seen = self.baseline_submission = self.baseline_read = None
         self.baseline_attempt = shapes.input_attempt()
         self.baseline_launch = self.baseline_record = self.resume_record = None
@@ -907,6 +908,7 @@ class Collector:
             raise Stop('baseline prefix changed')
         if before[0] != self.prefix and self.capture('baseline-turn', before[1] | {'submission': self.baseline_submission}) is None:
             raise Stop('baseline evidence unproved')
+        self.remote_prefix = before[0]
         old_remote, _, old_reason = self.remote_observation(before)
         self.started(self.host.resume(), self.candidate, resumed=True)
         # Readiness is the evidence's own, on a frame captured at each poll: a frame it would reject never ends the
@@ -949,10 +951,13 @@ class Collector:
             yield CaseHold('remote-resume', next(item for item in (
                 REMOTE_CONTRADICTORY, REMOTE_UNREADABLE, REMOTE_DISCONNECTED) if item in reasons),
                 self.remote_branches(('baseline', 'baseline'), ('resume', 'candidate resume')))
-        elif proof := self.capture('remote-resume', resumed | {
-                'baseline_remote': {'launch': self.baseline_launch, 'remote': old_remote}}):
-            yield proof
         else:
+            resumed.update(baseline_remote=dict(launch=self.baseline_launch, remote=old_remote),
+                           prefix=evidence.record_boundary(self.remote_prefix[3]))
+            if proof := self.capture('remote-resume', resumed):
+                self.remote_history = evidence.resume_history(resumed)
+                yield proof
+                return
             yield CaseHold('remote-resume', REMOTE_CONTRADICTORY,
                            self.remote_branches(('baseline', 'baseline'), ('resume', 'candidate resume')))
 
@@ -975,9 +980,10 @@ class Collector:
         snapshot, data = found
         start = 0
         if self.launch['resume'] is not None:
-            if not self.same_prefix(snapshot, self.prefix):
+            prefix = getattr(self, 'remote_prefix', None) or self.prefix
+            if not self.same_prefix(snapshot, prefix):
                 return None, None, REMOTE_CONTRADICTORY, 'prefix changed', positions
-            start = self.prefix[3].count(b'\n')
+            start = prefix[3].count(b'\n')
         path = self.seat.home / 'sessions' / f"{self.launch['pid']}.json"
         try:
             rows = evidence.decode_record(data['record'])
@@ -998,7 +1004,9 @@ class Collector:
             if fields is not None and fields['bridgeSessionId'] is not None:
                 positions = evidence.triple_positions(rows, data['session'], self.launch, fields['bridgeSessionId'],
                                                       start=start)
-                if event := evidence.bridge_connection(rows, data['session'], self.launch, fields):
+                event = (evidence.resumed_connection(rows, data['session'], self.launch, fields, start)
+                         if start else evidence.bridge_connection(rows, data['session'], self.launch, fields))
+                if event:
                     self.require_launch()
                     return fields, event, None, 'connected', positions
                 return None, None, REMOTE_CONTRADICTORY, 'no proved connection', positions
@@ -1299,6 +1307,11 @@ class Collector:
         self.stage_wait(ticket, 'checkpoint', lambda: self.restart_reached('checkpoint'),
                         deadline=time.monotonic() + RESTART_CHECKPOINT_SECONDS)
         before = dict(self.launch)
+        found = self.record()
+        if found is not None and self.remote_prefix and self.same_prefix(found[0], self.remote_prefix):
+            self.remote_prefix = found[0]
+        else:
+            self.remote_history = None
         try:
             # Its session, and the size it holds, outlive the restart; an opening planned after the preview stops it.
             with qualification.held_session(self.seat), qualification.no_opening(self.seat):
@@ -1308,6 +1321,10 @@ class Collector:
                 raise
             raise qualification.LaunchFailed(qualification.CAUSE_RESTART, error) from None
         self.started(self.seat, self.candidate, resumed=True)
+        # started has verified the saved launch, executable, pane and process. Keep that identity
+        # independently of whether the later stop sequence can prove bash-restart.
+        if self.remote_history is not None:
+            self.restart_binding = (before, dict(self.launch), evidence.record_boundary(self.remote_prefix[3]))
         if self.wait(ticket, lambda: self.ready('candidate ready')) is None:
             raise Stop(CANDIDATE_COMPOSER_UNPROVED)
         if proof := self.wait(ticket, lambda: self.record_capture('bash-restart', before=before)):
@@ -1363,13 +1380,16 @@ class Collector:
         launch = self.launch
         if remote is None:
             yield CaseHold('remote-cleanup', reason, self.remote_branches(('cleanup', 'candidate cleanup')))
+        elif self.restart_binding is None:
+            yield CaseHold('remote-cleanup', REMOTE_CONTRADICTORY)
         elif process_alive(launch['pid'], launch['start']) or self.seat.home.exists():
             yield CaseHold('remote-cleanup', REMOTE_TEARDOWN)
         else:
             teardown = dict(pane=launch['pane'], pid=launch['pid'], start=launch['start'],
                             sessionId=remote['sessionId'], bridgeSessionId=remote['bridgeSessionId'], event=event,
                             seat_retired=True, server_removed=True)
-            proof = self.capture('remote-cleanup', found[1] | {'remote': remote, 'closed': teardown})
+            proof = self.capture('remote-cleanup', found[1] | dict(
+                remote=remote, closed=teardown, history=self.remote_history, restart_prefix=self.restart_binding[2]))
             yield proof if proof is not None else CaseHold('remote-cleanup', REMOTE_CONTRADICTORY,
                                                            self.remote_branches(('cleanup', 'candidate cleanup')))
         self.check_operator()

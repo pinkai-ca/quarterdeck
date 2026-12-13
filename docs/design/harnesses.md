@@ -383,6 +383,18 @@ observed baseline input and equality numbers local to the file. Unrecognized
 keys are counted by type. Text, native identifiers, paths and raw captures
 stay in the disposable seat and are removed by ordinary cleanup.
 
+Remote Control starts with the original pointer, native status and link
+event. Each resume preserves the record identity and bytes through the
+pre-launch boundary. A fresh complete link still qualifies. A continuation
+without a link event needs one fresh status immediately after the current
+pointer. Its slug must match its earlier parent, its identity must be new,
+and its URL and the process registration must agree with that pointer.
+The pointer may include the measured true noHistoryBackfill flag with
+the native field widths. A new process may register a new bridge.
+Cleanup verifies both prefixes, the accepted resume observation, the
+restart stage’s independently observed process and its teardown. This
+can prove cleanup while the Bash stop sequence remains unproved.
+
 An independently reviewed native witness can settle a case when its
 canonical receipt has the exact digest declared for that case. Its
 receipt must also name the exact artifact, case and contract revision.

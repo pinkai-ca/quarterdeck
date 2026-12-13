@@ -366,6 +366,7 @@ class Attempt:
         self.holds = {}
         self.hold_branches = {}
         self.baseline_launch = self.candidate_launch = None
+        self.remote_history = self.restart_binding = None
         self.private = None
         self.spent = ZERO
 
@@ -481,10 +482,19 @@ class Attempt:
             self.candidate_launch = data['launch']
             return True
         if case.name == 'remote-resume':
-            return (data['launch'] == self.candidate_launch
-                    and data['baseline_remote']['launch'] == self.baseline_launch)
+            from .claude_qualification_evidence import resume_history
+
+            if data['launch'] != self.candidate_launch or data['baseline_remote']['launch'] != self.baseline_launch:
+                return False
+            if 'prefix' in data:
+                self.remote_history = resume_history(data)
+            return True
         if case.name == 'remote-cleanup':
-            return data['launch'] == self.candidate_launch
+            if 'history' not in data:
+                return self.remote_history is None and self.restart_binding is None and data['launch'] == self.candidate_launch
+            return (self.remote_history is not None and data['history'] == self.remote_history
+                    and self.restart_binding == (self.remote_history['launch'], data['launch'], data['restart_prefix'])
+                    and self.candidate_launch in (self.remote_history['launch'], data['launch']))
         if case.name == 'bash-restart':
             # The same-version restart's own launch replaces the candidate's for every later case.
             if data['before'] != self.candidate_launch:
@@ -521,6 +531,9 @@ class Attempt:
                         and prior.source == forms.WITNESS):
                     continue
                 self.observe(item, ticket)
+            if stage == Step.CANDIDATE_RESTART:
+                # The launch comes from the restart stage, never from the later cleanup capture.
+                self.restart_binding = getattr(transport, 'restart_binding', None)
 
     def exclude(self):
         """The approved exclusions (forms.EXCLUSIONS), only where nothing observed the case: a native or witnessed

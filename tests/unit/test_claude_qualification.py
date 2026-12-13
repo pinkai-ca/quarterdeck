@@ -1190,6 +1190,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
         def publish_launch(self):
             seen = launch(world, not self.resumed)
+            if state.restarted:
+                seen.update(pid=102, start='3000', at=moment(34))
             spec = self.adapter_spec()
             brief = self.ship.runtime / 'brief' / f'{self.name}.md'
             native_launch = self.harness.launch(spec, self.pool, self.home, brief, seen['resume'], None)
@@ -1212,6 +1214,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
 
         def register_bridge(self, rows):
             seen = launch(world, not self.resumed)
+            if state.restarted:
+                seen.update(pid=102, start='3000', at=moment(34))
             path = self.home / 'sessions' / f"{seen['pid']}.json"
             path.parent.mkdir(exist_ok=True)
             fields = bridge_registration(seen, rows)
@@ -1253,6 +1257,13 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             if state.resumed:  # the same-version restart of the restart step: the candidate stopped and resumed
                 state.restarted = True
                 self.publish_launch()
+                if missing != 'remote-candidate-absent':
+                    rows = bridge_rows(baseline=False)
+                    rows[1].update(uuid='last-status', timestamp=moment(35))
+                    event = rows[2]['records'][0]
+                    event['event_id'] = event['event_id'][:-1] + '3'
+                    self.append(rows)
+                    self.register_bridge(rows)
                 return
             state.resumed = True
             self.publish_launch()

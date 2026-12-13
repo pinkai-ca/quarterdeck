@@ -16,7 +16,7 @@ from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refu
 from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, WATCH
 from .claude_background import (ABSORBED_LEAD, LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS,
                                 WatchOrigin, absorbed_input_attachment, absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
-                                bridge_status_shape, cost_checkpoint, linked_notice_origin, linked_root,
+                                bridge_status_shape, cost_checkpoint, late_bookkeeping, linked_notice_origin, linked_root,
                                 linked_user_notice_shape, mid_turn_removal, native_task_id, root_tool_result, shell_notice_text,
                                 _recorded_task_notice_text_shape)
 from .claude_record import file_history_checkpoint
@@ -756,15 +756,89 @@ def triple_positions(rows, session, launch, bridge=None, *, start=0, limit=8):
     return dict(triples=positions, omitted_triples=len(current) - len(positions))
 
 
+def _registered(remote, launch, session):
+    return (remote.keys() == {'sessionId', 'bridgeSessionId', 'pid'} and remote['sessionId'] == session
+            and type(remote['pid']) is int and remote['pid'] == launch['pid']
+            and isinstance(remote['bridgeSessionId'], str) and bool(remote['bridgeSessionId']))
+
+
 def bridge_connection(rows, session, launch, remote):
     """One link from this process and a versioned native pointer, status and event for the same session."""
-    if (remote.keys() != {'sessionId', 'bridgeSessionId', 'pid'} or remote['sessionId'] != session
-            or type(remote['pid']) is not int or remote['pid'] != launch['pid']
-            or not isinstance(remote['bridgeSessionId'], str) or not remote['bridgeSessionId']):
+    if not _registered(remote, launch, session):
         return None
     triples = bridge_triples(rows, session, launch, remote['bridgeSessionId'])
     events = [event for _, measured, same, status, event in triples if measured and same and status and event]
     return events[0] if len(events) == 1 else None
+
+
+def record_boundary(raw):
+    return dict(length=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+
+
+def _boundary(raw, mark):
+    length = mark['length']
+    if type(length) is int and 0 < length < len(raw) and raw[length - 1:length] == b'\n':
+        prefix = raw[:length]
+        if record_boundary(prefix) == mark:
+            return prefix.count(b'\n')
+    return None
+
+
+def _links(rows):
+    for index, row in enumerate(rows):
+        if row.get('type') == 'data-flow-records':
+            for item in row.get('records', ()):
+                if isinstance(item, dict) and item.get('tool_name') == 'RemoteControlLinked':
+                    yield index, item.get('event_id')
+
+
+def resumed_connection(rows, session, launch, remote, start):
+    """Only after a verified boundary. A full new link or a fresh, parented continuation of this session.
+    A continuation has no link event. Bind teardown to the status UUID in that case."""
+    if not _registered(remote, launch, session) or launch['resume'] != session or not start:
+        return None
+    current = rows[start:]
+    pointers = [n for n, row in enumerate(current) if row.get('type') == 'bridge-session']
+    statuses = [n for n, row in enumerate(current) if row.get('subtype') == 'bridge_status']
+    if len(pointers) != 1 or statuses != [pointers[0] + 1]:
+        return None
+    index = start + pointers[0]
+    pointer, status = rows[index:index + 2]
+    uid = status.get('uuid')
+    if (not _fresh(status, launch, session) or not native_task_id(uid)
+            or sum(row.get('uuid') == uid for row in rows) != 1):
+        return None
+    links = list(_links(current))
+    if links:
+        event = bridge_connection(rows, session, launch, remote)
+        if (event and links == [(pointers[0] + 2, event)]
+                and all(previous != event for _, previous in _links(rows[:start]))):
+            return event
+        return None
+    bridge = remote['bridgeSessionId']
+    if (pointer.get('sessionId') != session or not (bridge_pointer(pointer)
+            or late_bookkeeping(pointer, session) == 'bridge-session')
+            or not same_bridge(pointer['bridgeSessionId'], bridge)
+            or not bridge.startswith(NATIVE_PREFIX) or not BRIDGE_BODY.fullmatch(bridge[len(NATIVE_PREFIX):])):
+        return None
+    parent = status.get('parentUuid')
+    parents = [row for row in rows[:index] if row.get('uuid') == parent]
+    slug = status.get('slug')
+    plain = {key: value for key, value in status.items() if key != 'slug'}
+    if (not native_task_id(parent) or len(parents) != 1 or parents[0].get('sessionId') != session
+            or sum(row.get('uuid') == parent for row in rows) != 1
+            or parents[0].get('isSidechain') is not False or not isinstance(slug, str)
+            or re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)+', slug) is None or parents[0].get('slug') != slug
+            or any('slug' in row and row['slug'] != slug for row in rows[:index] if row.get('sessionId') == session)
+            or not bridge_status_shape(plain, parent)
+            or not re.fullmatch(r'https://[A-Za-z0-9.-]+/(?:[^/?#\s]+/)*' + re.escape(bridge), status['url'])):
+        return None
+    return 'status:' + uid
+
+
+def resume_history(data):
+    return dict(launch=data['launch'], remote=data['remote'], baseline_remote=data['baseline_remote'],
+                prefix=data['prefix'], observed=record_boundary(data['record'].encode()))
 
 
 def _remote_resume(rows, data, launch, baseline, j=PLAIN):
@@ -777,19 +851,43 @@ def _remote_resume(rows, data, launch, baseline, j=PLAIN):
             or launch['remote'] != before['remote'] or launch['resume'] != data['session'])):
         return False
     j.saw(row for row in rows if row.get('type') == 'bridge-session' or row.get('subtype') == 'bridge_status')
-    first = bridge_connection(rows, data['session'], before, previous['remote'])
-    resumed = bridge_connection(rows, data['session'], launch, data['remote'])
+    if 'prefix' in data:
+        start = _boundary(data['record'].encode(), data['prefix'])
+        if not j.need('original prefix', start is not None):
+            return False
+        first = bridge_connection(rows[:start], data['session'], before, previous['remote'])
+        resumed = resumed_connection(rows, data['session'], launch, data['remote'], start)
+    else:  # Original evidence can prove a full second link only.
+        first = bridge_connection(rows, data['session'], before, previous['remote'])
+        resumed = bridge_connection(rows, data['session'], launch, data['remote'])
     return (j.need('baseline connection', first is not None) and j.need('resumed connection', resumed is not None)
             and j.need('distinct connections', first != resumed))
 
 
-def _remote_cleanup(rows, data, launch, j=PLAIN):
+def _remote_cleanup(rows, data, launch, artifact, baseline, j=PLAIN):
     session = data['session']
     j.saw(row for row in rows if row.get('type') == 'bridge-session' or row.get('subtype') == 'bridge_status')
-    event = bridge_connection(rows, session, launch, data['remote'])
+    if 'history' in data:
+        history = data['history']
+        before = history['launch']
+        raw = data['record'].encode()
+        observed, restart = _boundary(raw, history['observed']), _boundary(raw, data['restart_prefix'])
+        if not j.need('restart boundaries', history.keys() == {'launch', 'remote', 'baseline_remote', 'prefix', 'observed'}
+                      and observed is not None and restart is not None and observed <= restart
+                      and _launch(before, artifact) and before['remote'] == launch['remote']
+                      and when(before['at']) < when(launch['at'])
+                      and (before['pid'], before['start']) != (launch['pid'], launch['start'])):
+            return False
+        previous = history | dict(session=session, record=raw[:history['observed']['length']].decode())
+        if not _remote_resume(rows[:observed], previous, before, baseline, j):
+            return False
+        event = resumed_connection(rows, session, launch, data['remote'], restart)
+    else:
+        event = bridge_connection(rows, session, launch, data['remote'])
     return (j.need('resumed session', launch['resume'] == session)
             and j.need('resumed connection', event is not None)
-            and j.need('teardown fields', data['closed'] == dict(
+            and j.need('teardown fields', data['closed']['seat_retired'] is True
+                       and data['closed']['server_removed'] is True and data['closed'] == dict(
                 pane=launch['pane'], pid=launch['pid'], start=launch['start'], sessionId=session,
                 bridgeSessionId=data['remote']['bridgeSessionId'], event=event, seat_retired=True,
                 server_removed=True)))
@@ -1329,8 +1427,12 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
         expected.add('child')
     elif name == 'remote-resume':
         expected.update(('remote', 'baseline_remote'))
+        if 'prefix' in data:
+            expected.add('prefix')
     elif name == 'remote-cleanup':
         expected.update(('remote', 'closed'))
+        if 'history' in data:
+            expected.update(('history', 'restart_prefix'))
     elif name in WRAPPED_CASES or name == 'baseline-turn':
         expected.add('submission')
     if not j.need('evidence fields', data.keys() == expected):
@@ -1387,7 +1489,7 @@ def _matches(name, artifact, data, baseline, j=PLAIN):
     if name == 'remote-resume':
         return _remote_resume(rows, data, launch, baseline, j)
     if name == 'remote-cleanup':
-        return _remote_cleanup(rows, data, launch, j)
+        return _remote_cleanup(rows, data, launch, artifact, baseline, j)
     if name in ('background-stop', 'child'):
         chain = _chain(rows, launch, data['session'], TASK, j=j)
         if not j.need('task chain', bool(chain)):
