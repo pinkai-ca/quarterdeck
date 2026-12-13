@@ -858,8 +858,10 @@ happened; nothing signs in again.
 
 Each account-free start runs offline under bwrap (`harness.rehearsal_jail`): an environment built from nothing, no
 network, its own process and session, the system folders and the bound bundle read-only, and only the start's own
-place writable; no home folder. A missing or failing bwrap holds the start before anything is launched, with no
-fallback. What ran is read from each process's executable, by path, device and inode against the bundle's own
+place writable; no home folder. A missing bwrap holds the start before anything is launched, with no fallback. A
+bwrap that is present but fails when it runs is an invocation that exits at startup: the start was launched, and it
+is read as not reached, by its fixed reason that the program exited; the account-free grid then does not pass whole,
+so no live turn follows. Nothing runs outside bwrap either way. What ran is read from each process's executable, by path, device and inode against the bundle's own
 files as checked just before the launch. The disposable root is swept only by the rehearsal that holds its lock,
 at its start and at its end, and never by one that was refused. Each private tmux server a start or live part
 makes is recorded, socket, process and start time, the moment it exists. A sweep ends a server a cut left only
@@ -881,7 +883,16 @@ record holds each typed input (exact, final newline dropped, another boundary
 the receipt's rule reads, or absent). No screen text, record text, credential,
 header or environment is kept. The evidence lies under
 `runtime/release-rehearsals/<program>/<run>/`, folders 0700, files 0600, each
-file and the run bounded. Six observations are read from each version's
+file bounded at 256 KiB and the run at 4 MiB, of which 64 KiB is kept back for a
+held record. A result that would not fit, by its own file or by the run's total
+with its report, is never dropped: before anything is written it becomes its
+held record, with the fixed reason `the result exceeded its evidence bound; only
+its held record was kept` in `bound`, and in `held` unless an earlier hold is
+already there. The held record keeps the run, the code, each version's
+identity, the paid turns, the fence, the pool and the hold, and nothing of the
+starts, cases, observations or cleanup, so nothing in it reads as a pass or a
+clean teardown; the saved result, the returned one, the report, its delivery
+and the command's failing outcome all say the same. Six observations are read from each version's
 structure and labelled `shared` or `differs` by that evidence alone, or
 `unknown` where either version gave no reading: the composer's framing, the
 input boundary, the counted finished messages, the reasoning summary's shape,

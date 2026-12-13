@@ -44,6 +44,8 @@ STARTUP_PREFIX = 'startup-'  # an account-free disposable the rehearsal made its
 LIVE_PREFIX = 'qd-daily-live-'  # a disposable ship daily_live.invoke made inside the rehearsal's root
 FILE_BYTES = 256 * 1024
 RUN_BYTES = 4 * 1024 * 1024
+HELD_RESERVE = 64 * 1024  # kept back inside RUN_BYTES for the held record, its report and the delivery note
+OVERSIZED = 'the result exceeded its evidence bound; only its held record was kept'
 VERDICTS = ('passed', 'failed', 'not-reached')
 LABELS = ('shared', 'differs', 'unknown')
 PAID_TURNS = 4  # a hard cap across both versions, failures included: at most one plain and one tool turn each
@@ -234,11 +236,22 @@ class Evidence:
         self.folder.mkdir(mode=0o700)
         self.written = 0
 
-    def write(self, name: str, value) -> Path:
+    @staticmethod
+    def encoded(value) -> bytes:
+        return (value if isinstance(value, str) else json.dumps(value, sort_keys=True, indent=1, default=str)).encode()
+
+    def fits(self, *values) -> bool:
+        """Whether every value fits its file's bound, and all of them the run's ordinary bound together."""
+        sizes = [len(self.encoded(value)) for value in values]
+        return all(size <= FILE_BYTES for size in sizes) and self.written + sum(sizes) <= RUN_BYTES - HELD_RESERVE
+
+    def write(self, name: str, value, *, reserved: bool = False) -> Path:
+        """Write one bounded file. Every write but the held record's own stays out of HELD_RESERVE, so that record,
+        its report and the delivery note always have room within RUN_BYTES."""
         if not LABEL.fullmatch(name.removesuffix('.json').removesuffix('.txt')):
             raise Refused('invalid evidence name')
-        raw = (value if isinstance(value, str) else json.dumps(value, sort_keys=True, indent=1, default=str)).encode()
-        if len(raw) > FILE_BYTES or self.written + len(raw) > RUN_BYTES:
+        raw = self.encoded(value)
+        if len(raw) > FILE_BYTES or self.written + len(raw) > RUN_BYTES - (0 if reserved else HELD_RESERVE):
             raise Refused('rehearsal evidence exceeded its bound')
         path = self.folder / name
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -578,6 +591,7 @@ class Result:
     held: str | None = None
     evidence: str | None = None
     delivered: bool | None = None  # the report reached its recipients: True, False, or None where none was named
+    bound: str | None = None  # OVERSIZED where the whole result did not fit its evidence bound: a held record instead
 
 
 def compare(observed: dict, names) -> dict:
@@ -901,15 +915,34 @@ def _left_total(result: Result) -> dict:
     return total
 
 
+def _held_record(result: Result) -> None:
+    """Cut RESULT down, in place, to its held record: what was bound and spent and why it holds. An earlier hold is
+    kept, and OVERSIZED is recorded beside it. No startup, case, observation or cleanup reading is kept, so nothing
+    of it can read as a pass or a clean teardown."""
+    result.bound = OVERSIZED
+    result.held = result.held or OVERSIZED
+    result.versions = {side: dict(identity=version.get('identity', {})) for side, version in result.versions.items()}
+    result.observations, result.cleanup, result.swept = {}, {}, []
+
+
 def _report(evidence: Evidence, result: Result, deliver) -> None:
-    """Written on every path, then delivered where a recipient is named; neither may undo the other."""
-    text = report_text(result)
+    """Written on every path, then delivered where a recipient is named; neither may undo the other. A result too
+    large for its bounds, by its file or by the run's total, becomes its held record before anything is written, so
+    the saved result, the returned one, the report, its delivery and the command's outcome all say the same."""
     try:
-        evidence.write('result.json', asdict(result))
+        whole = evidence.fits(asdict(result), report_text(result))
+    except Exception:
+        whole = True  # an unreadable size is no bound: the writes below refuse or write as before
+    if not whole:
+        _held_record(result)
+    text = report_text(result)
+    reserved = result.bound is not None
+    try:
+        evidence.write('result.json', asdict(result), reserved=reserved)
     except Exception:
         pass
     try:
-        evidence.write('report.txt', text)
+        evidence.write('report.txt', text, reserved=reserved)
     except Exception:
         pass
     if deliver is not None:
@@ -919,7 +952,7 @@ def _report(evidence: Evidence, result: Result, deliver) -> None:
         except Exception:
             result.delivered = False
         try:
-            evidence.write('delivery.json', dict(delivered=result.delivered))
+            evidence.write('delivery.json', dict(delivered=result.delivered), reserved=True)
         except Exception:
             pass
 
@@ -930,11 +963,15 @@ def report_text(result: Result) -> str:
     if result.code:
         lines.append(f"Code: {result.code['kind']} {result.code['commit'][:12]}"
                      + (f" tree {result.code['tree'][:12]}" if result.code.get('tree') else ''))
+    if result.bound:
+        lines.append(f'Evidence bound: {result.bound}; startup, cases, observations and cleanup are not kept')
     for side, version in result.versions.items():
         identity = version.get('identity', {})
         lines.append(f"{side}: {identity.get('version')} {_named(identity)} "
                      f"({identity.get('source')}" + (f", archive {identity['archive_sha256']}" if identity.get('archive_sha256')
                                                      else '') + ")")
+        if result.bound:
+            continue
         starts = version.get('startup', [])
         launched = [s for s in starts if 'left' in s and s.get('launched') is not False]
         held = [s for s in starts if s.get('launched') is False]
@@ -957,7 +994,8 @@ def report_text(result: Result) -> str:
                         f" ({observation['prerequisite']})" if observation.get('prerequisite') else ''))
     lines.append(f'Paid turns: {result.paid_turns} of at most {PAID_TURNS} (each reserved before its input; a failed one counts)')
     left_total = result.cleanup.get('left') or {}
-    lines.append('Left after cleanup: ' + ', '.join(f'{key} {value}' for key, value in left_total.items()))
+    lines.append('Left after cleanup: ' + (', '.join(f'{key} {value}' for key, value in left_total.items())
+                                           if left_total else 'not kept'))
     lines.append('Ship file, claims and fleet: ' + ('unchanged' if result.fence.get('unchanged') else 'CHANGED'))
     if result.pool:
         lines.append(f"Pool sign-in: before {result.pool.get('before', 'not read')}, after {result.pool.get('after')}")
