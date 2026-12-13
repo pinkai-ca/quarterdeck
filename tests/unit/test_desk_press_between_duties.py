@@ -1,11 +1,12 @@
-"""The desk's press is taken between duties, in the quick lane; every other press keeps the full request step.
+"""A press its own authority admits is taken between duties, in the quick lane; every other press keeps the full step.
 
 A permission prompt that the desk may answer blocks itself when its countdown runs out (120 s in the pinned 2.1.331),
 and a service pass can take 34 to 87 s under load: a press that waited for the full step, once a pass, could arrive
-after the prompt was gone. Only the press of a declared desk seat that the press's own authority lets press that crew
-seat is taken between duties; a systems seat's press, any other caller's, a press on a person's seat and a press behind
-an earlier request for its seat wait for the full step, as before. The press itself (acts.press) decides everything
-else at dispatch, unchanged. The drydock ship and a stand-in answer; names are synthetic.
+after the prompt was gone. A press whose caller the press's own authority (acts.authority) lets press that crew seat is
+taken between duties, the desk's and a systems seat's alike; a caller with no such authority, a press on a person's seat
+and a press behind an earlier request for its seat wait for the full step, as before. The press itself (acts.press)
+decides everything else at dispatch, unchanged, and refuses there what its guard refuses. The drydock ship and a
+stand-in answer; names are synthetic.
 """
 from dataclasses import replace
 import os
@@ -61,9 +62,20 @@ def test_the_desks_press_is_taken_at_the_next_pause_between_duties(owner):
     assert len(owner.calls) == 1, 'answered once'
 
 
-@pytest.mark.parametrize('case', ['systems', 'no-caller', 'captain', 'tended-actor', 'persons-seat', 'unknown-seat'])
+def test_a_systems_seats_press_that_its_authority_admits_is_taken_at_the_next_pause(owner):
+    """The lane admits by the press's own authority, so a systems seat's press on a crew seat is taken between duties;
+    the press itself, at dispatch, still decides and refuses what its guard refuses."""
+    path = press(owner, 'systems-press', 1, caller='sentry')
+    pause(owner)
+    assert [(row['kind'], row['caller'], row['seat']) for row in owner.calls] == [('press', 'sentry', CREW)]
+    assert not path.exists() and path.with_suffix('.done').read_text() == 'answered press\n'
+    owner.requests()
+    assert len(owner.calls) == 1, 'answered once'
+
+
+@pytest.mark.parametrize('case', ['no-caller', 'captain', 'tended-actor', 'persons-seat', 'unknown-seat'])
 def test_every_other_press_waits_for_the_full_step(owner, case):
-    caller, seat = dict(systems=('sentry', CREW), captain=('captain', CREW), persons_seat=('desk', PERSON)).get(
+    caller, seat = dict(captain=('captain', CREW), persons_seat=('desk', PERSON)).get(
         case.replace('-', '_'), ('desk', CREW))
     caller = {'no-caller': None, 'tended-actor': 'other-ship@desk'}.get(case, caller)
     seat = 'synthetic-absent-seat' if case == 'unknown-seat' else seat
