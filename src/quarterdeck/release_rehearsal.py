@@ -344,10 +344,11 @@ class Servers:
         entries.append(dict(socket=str(socket), pid=pid, start=start))
         temporary = self.path.with_suffix('.new')
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        # Written whole and renamed, with no sync (DECISIONS.md, ordinary writes): the record proves a private server
+        # ended to cleanup after a process stops, when the system still holds the write; a power cut ends the server
+        # with every other process, so there is then nothing left for the record to find.
         with os.fdopen(fd, 'w') as stream:
             json.dump(entries, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
         os.replace(temporary, self.path)
         self.written.add((str(socket), pid, start))
 
