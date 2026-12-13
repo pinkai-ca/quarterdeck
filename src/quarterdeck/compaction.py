@@ -729,9 +729,19 @@ def obstruction(seat, data, record, reading):
         return 'incoming work has not reached the seat; automatic fresh held'
     # The tool state, once, from the one proof relaunch, failover and select use: the record first, the screen
     # second where the record cannot say. Never from this protocol's own reading.
-    proved = idle.reading(seat)
+    record_hold = None
+
+    def observe(event, **fields):
+        nonlocal record_hold
+        if event == 'record':
+            record_hold = fields['hold']
+
+    proved = idle.reading(seat, observe=observe)
     hold, witness = proved.hold, proved.witness
     if hold is not None and hold.dimension in ('queue-pending', 'queue-unknown', 'queue-unrecorded') and counted():
+        # Only the screen can turn tools-unknown into the sole remaining unrecorded queue hold.
+        if hold.dimension == 'queue-unrecorded' and record_hold is not None and record_hold.dimension == 'tools-unknown':
+            witness = idle.RECORD_AND_SCREEN
         # A queue can mask a second hold. Recheck the same execution state without that one dimension.
         hold = idle.check(proved.state, ignore_waiting=True)
         if hold is not None and hold.dimension == 'tools-unknown':

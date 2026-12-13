@@ -11,6 +11,7 @@ from quarterdeck.service import Service
 from quarterdeck.ship import ShipError
 
 from .test_codex_background_177 import NATIVE, ONE, framed
+from .test_compaction_protocol import FIXTURES
 from .test_delivery_hold import handoff, held, world  # noqa: F401
 from .test_restart_input_proof import direct_fresh, publish_reply, queue_own_fresh, stand_in, went_ahead
 
@@ -187,3 +188,44 @@ def test_a_draft_cannot_mask_an_independent_arm_hold(held, monkeypatch, guard):
     data = compaction.load(w.svc.runtime, w.seat.name)
     reason = {'recovery': 'recovery held', 'starting': 'program starting', 'interruption': 'screen interrupted'}
     assert data['ready'] is None and data['reason'] == f'readiness refused: {reason[guard]}'
+
+
+@pytest.mark.parametrize('world', ['claude'], indirect=True)
+@pytest.mark.parametrize('case', ['record', 'screen', 'busy', 'unproved'])
+def test_unrecorded_queue_preserves_the_tool_witness(held, monkeypatch, case):
+    w = held
+    replace(w.seat.launched(), version='2.1.317').write(w.seat.trusted / 'launch.json')
+    reply = handoff(w)
+    compaction.arm(w.seat, **compaction.prepare_ready(w.seat, w.request.id, reply.id))
+    finish(w)
+    w.source[0].add('queue-operation', operation='enqueue')
+    harness = w.seat.harness
+    state = harness.state
+    if case != 'record':
+        monkeypatch.setattr(harness, 'state', lambda path: replace(state(path), pending_tools=None))
+    waiting_state = harness.state(w.source[0].path)
+    assert waiting_state.queue_error is None and waiting_state.unrecorded_queued == len(waiting_state.queued) == 1
+    assert idle.check(waiting_state).dimension == ('queue-unrecorded' if case == 'record' else 'tools-unknown')
+
+    fixture = 'rest-one-shell-one-monitor.txt' if case == 'busy' else 'rest-nothing-running.txt'
+    screen = type(harness).screen(harness, (FIXTURES / fixture).read_text())
+    if case == 'unproved':
+        screen = Screen('Synthetic unreadable footer', '', working=False)
+    monkeypatch.setattr(harness, 'screen', lambda _: screen)
+    second, readings = idle.second, []
+
+    def observe_second(*args, **kwargs):
+        result = second(*args, **kwargs)
+        readings.append(result[1].dimension)
+        return result
+
+    monkeypatch.setattr(idle, 'second', observe_second)
+    compaction.tick(w.seat)
+    data = compaction.load(w.svc.runtime, w.seat.name)
+    if case in ('busy', 'unproved'):
+        assert readings == ['tools-pending' if case == 'busy' else 'tools-unknown']
+        assert not w.calls and data['transition'] is None and data['ready'] is not None
+    else:
+        assert readings == ([] if case == 'record' else ['queue-unrecorded'])
+        assert w.calls == ['down', 'fresh']
+        assert data['transition']['witness'] == (idle.RECORD if case == 'record' else idle.RECORD_AND_SCREEN)
