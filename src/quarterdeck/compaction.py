@@ -787,7 +787,7 @@ def armed(runtime, name):
 
 
 @resting_failover.reading_pass()
-def tick(seat):
+def tick(seat, *, store=None):
     from . import ship_locks
     from .seat import BusyHeld, TransitionBusy
     runtime = seat.ship.runtime
@@ -832,7 +832,7 @@ def tick(seat):
             automatic = auto_refresh.eligible(seat)
             if reading.count >= seat.spec.fresh_after_compactions:
                 if automatic:  # a person's seat set for refresh: the ship asks for its handoff (auto_refresh)
-                    auto_act = auto_refresh.step(seat, data, reading)
+                    auto_act = auto_refresh.step(seat, data, reading, store=store)
                 else:
                     threshold(seat, data)
             else:

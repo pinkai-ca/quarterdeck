@@ -3214,7 +3214,7 @@ class Service:
             held = None  # a busy post's hold, in its own words, whole: nothing was ended; any other outcome clears it
             try:
                 try:  # the pass's short wait for its post; once owned, its fresh start waits for no post
-                    compaction.tick(seat)
+                    compaction.tick(seat, store=self.store)
                 except BusyHeld as busy:
                     held = str(busy)
                 compaction_alert.step(self, seat)

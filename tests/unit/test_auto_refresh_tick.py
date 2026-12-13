@@ -5,11 +5,13 @@ Synthetic records (tests.compaction_shapes); the quiet reading is stood in. Name
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from quarterdeck import auto_refresh, compaction, handoff_refresh, post, request_queue
+from quarterdeck import auto_refresh, compaction, handoff_refresh, post, record_owner, request_queue
 from quarterdeck.seat import Seat
+from quarterdeck.service import Service
 from tests.compaction_shapes import AT
 
 from .test_compaction_status import ship_view  # noqa: F401 (fixture)
@@ -152,3 +154,93 @@ def test_refusal_reask_counts_a_registered_own_watch_as_infrastructure(person, m
     assert 'tools pending' in auto_refresh._reask_hold(person.seat, reading, person.store)
     monkeypatch.setattr(inbox_watch, 'current', lambda seat, at: seat is person.seat and at == AT)
     assert auto_refresh._reask_hold(person.seat, reading, person.store) is None
+
+
+@pytest.fixture
+def pending_service(person, monkeypatch, synthetic_disk_room):
+    monkeypatch.setattr(post, 'POST_TIMESTAMP_TICK_NS', 0)
+    service = Service(person.ship, person.seat.tmux)
+    try:
+        person.native.compact()
+        person.native.compact()
+        duty(service)
+        [asked] = ship_requests(person)
+        service.store.get(asked.id)  # the service already knows its post before this duty
+        yield service, asked
+    finally:
+        service.ledger.close()
+
+
+def duty(service):
+    with post.service_pass():
+        service.compactions()
+
+
+@pytest.mark.parametrize('replacement', [False, True])
+def test_pending_service_validates_both_lookups_and_sees_a_changed_reply(person, pending_service, monkeypatch,
+                                                                       replacement):
+    service, asked = pending_service
+    store = service.store
+    if replacement:
+        other = person.store.new('report', 'elsewhere', post.SHIP, 'Synthetic reply', re=asked.id)
+        store.get(asked.id)
+    load = Mock(wraps=store._load_current)
+    inventory = Mock(wraps=store._refresh_messages)
+    monkeypatch.setattr(store, '_load_current', load)
+    monkeypatch.setattr(store, '_refresh_messages', inventory)
+
+    for _ in range(2):
+        duty(service)
+        assert 'waiting for its reply' in compaction.load(service.runtime, 'office')['reason']
+    assert load.call_count == 4  # get and replies, with no reading pass spanning them
+    inventory.assert_not_called()
+
+    body = 'Handoff: ord-synthetic-handoff'
+    if replacement:
+        # Synthetic change to the directory between passes, including a changed sender at the same name.
+        temp = store.dir / 'replacement'
+        temp.write_text(replace(other, sender='office', body=body).to_json())
+        temp.replace(store.dir / f'{other.id}.json')
+    else:
+        person.store.new('report', 'office', post.SHIP, body, re=asked.id)
+    person.quiet.span = timedelta(minutes=1)
+    duty(service)
+    inventory.assert_called_once()
+    data = compaction.load(service.runtime, 'office')
+    [request] = data['auto']['requests']
+    assert request['outcome'] == auto_refresh._outcome(
+        service.runtime, post.Store(service.runtime), person.seat, request, AT) == 'answered'
+    assert request['filed'] is None and 'twenty minutes of quiet' in data['reason']
+    person.quiet.span = timedelta(minutes=21)
+    duty(service)
+    duty(service)
+    [path] = (service.runtime / 'requests').glob('*.json')
+    assert request_queue.load(path)['order'] == asked.id
+
+
+def test_pending_service_reads_ownership_again_before_accepting_an_answer(person, pending_service):
+    service, asked = pending_service
+    duty(service)
+    record_owner.register(person.seat.trusted, person.native.path, 'codex')
+    person.store.new('report', 'office', post.SHIP, 'Handoff: ord-synthetic-handoff', re=asked.id)
+    duty(service)
+    data = compaction.load(service.runtime, 'office')
+    assert data['reading_unknown'] and 'identity not proved' in data['reason']
+    assert data['auto']['requests'][0]['outcome'] is None
+    assert not list((service.runtime / 'requests').glob('*.json'))
+
+
+def test_service_reask_waits_for_delivery_and_rechecks_attempts(person, pending_service):
+    service, asked = pending_service
+    person.store.new('report', 'office', post.SHIP, 'Handoff: ord-synthetic-handoff', re=asked.id)
+    duty(service)
+    [path] = (service.runtime / 'requests').glob('*.json')
+    request_queue.answer(path, 'refused: office: a synthetic check refused it; nothing was ended')
+    request_queue.retire(path)
+    duty(service)
+    assert 'ship messages are waiting for delivery' in compaction.load(service.runtime, 'office')['reason']
+    assert ship_requests(person) == [asked]
+    attempts = post.Attempts(service.runtime)
+    attempts.close(attempts.open(asked, 'office', None, None, None), 'delivered')
+    duty(service)
+    assert len(ship_requests(person)) == 2

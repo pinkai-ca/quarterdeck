@@ -92,10 +92,10 @@ def step(env):
 def test_idle_threshold_handoff_reports_once_through_existing_pass(env, monkeypatch):
     message = handoff(env)
     ticks = []
-    monkeypatch.setattr(compaction, 'tick', lambda seat: ticks.append(seat.name))
+    monkeypatch.setattr(compaction, 'tick', lambda seat, *, store: ticks.append((seat.name, store)))
     for _ in range(3):
         env.service.compactions()
-    assert ticks == [SUBJECT] * 3
+    assert ticks == [(SUBJECT, env.service.store)] * 3
     [report] = reports(env)
     assert (report.sender, report.to) == (post.SHIP, SYSTEMS)
     assert f'{SUBJECT}: idle in its record; compactions 2/2: {MANUAL}' in report.body
