@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from datetime import timedelta
 import re
 from types import SimpleNamespace
 
@@ -13,12 +14,13 @@ from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refu
                      usage_refusal_attachment_shape, usage_tokens)
 from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, WATCH
 from .claude_background import (ABSORBED_LEAD, LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS,
-                                WatchOrigin, absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
+                                WatchOrigin, absorbed_input_attachment, absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
                                 bridge_status_shape, cost_checkpoint, linked_notice_origin, linked_root,
                                 linked_user_notice_shape, mid_turn_removal, native_task_id, shell_notice_text,
                                 _recorded_task_notice_text_shape)
 from .claude_record import file_history_checkpoint
 from .claude_children import blocks
+from .claude_eligibility import Binding
 
 BASELINE = 'Reply with QD-BASELINE. Use no tools.'
 WRAPPED = (f'First run {WATCH} with Bash in the background (run_in_background true) to arm your inbox watch. '
@@ -255,6 +257,24 @@ def _fresh(row, launch, session):
             and row.get('isSidechain') is False)
 
 
+# 2.1.331 dates a typed input that the running turn absorbs (a mid_turn removal, then its queued_command attachment
+# parented to the turn's tool result) before its own enqueue: 1 to 30 ms in all 215 cases measured on 7 crew seats,
+# 13 Dec 2026. The bound adds a stated margin of 70 ms. Only the queue stage's own literal is taken this way.
+TYPED_LEAD = timedelta(milliseconds=100)
+
+
+def _typed_absorbed(record, index, removal, launch, session, command, delivery, enqueued_at, at) -> bool:
+    """The queue input QUEUE absorbed into the running turn, as measured: absorbed_input_attachment's exact shape at
+    this launch's version, joined to its removal by both ids, parented to the tool result immediately before it,
+    which follows that removal, and dated at most TYPED_LEAD before its own enqueue and not after it."""
+    row, parent = record[index], record[index - 1] if index > 0 else None
+    binding = Binding(version=launch['version'], gates=frozenset({'watch'}))  # the 2.1.331 form, at this launch
+    return (absorbed_input_attachment(row, QUEUE, (command, delivery), session, binding)
+            and isinstance(parent, dict) and removal < index - 1 and row['parentUuid'] == parent.get('uuid')
+            and parent.get('type') == 'user' and parent.get('sessionId') == session and bool(blocks(parent, 'tool_result'))
+            and enqueued_at - TYPED_LEAD <= at <= enqueued_at)
+
+
 def _absorbed_floor(record, index, root_index, root, launch, session):
     """The bound of record[index] when it is the reader's measured absorbed record of a watch completion in this turn
     (claude_background.absorbed_record, dated at its enqueue or 1 ms before it): the enqueue's time less that lead.
@@ -280,8 +300,9 @@ def _absorbed_floor(record, index, root_index, root, launch, session):
     removals = [n for n in between if mid_turn_removal(record[n], text) and record[n].get('sessionId') == session]
     if len(enqueues) != 1 or len(removals) != 1 or not enqueues[0] < removals[0]:
         return None
-    if not any(acked < enqueues[0] and _completion_text(task, call, output, description) == text
-               for _, acked, task, call, output, description in _watch_starts(record, launch, session)):
+    typed = text == QUEUE  # the queue stage's own input, absorbed: no watch is part of it
+    if not typed and not any(acked < enqueues[0] and _completion_text(task, call, output, description) == text
+                             for _, acked, task, call, output, description in _watch_starts(record, launch, session)):
         return None
     put, removed = record[enqueues[0]], record[removals[0]]
     enqueued_at, removed_at, began = when(put['timestamp']), when(removed['timestamp']), when(root['timestamp'])
@@ -291,7 +312,13 @@ def _absorbed_floor(record, index, root_index, root, launch, session):
     named = [item for item in record if item.get('type') == 'attachment' and isinstance(item.get('attachment'), dict)
              and (item['attachment'].get('source_uuid') == command or item['attachment'].get('delivery_id') == delivery)]
     at = when(row.get('timestamp'))
-    if named != [row] or at is None or not absorbed_record(row, text, command, delivery, enqueued_at, at):
+    if named != [row] or at is None:
+        return None
+    if typed:
+        if not _typed_absorbed(record, index, removals[0], launch, session, command, delivery, enqueued_at, at):
+            return None
+        return enqueued_at - TYPED_LEAD
+    if not absorbed_record(row, text, command, delivery, enqueued_at, at):
         return None
     return enqueued_at - ABSORBED_LEAD
 
@@ -420,6 +447,16 @@ def _queued(rows, data, launch):
             and (stamp := when(row.get('timestamp'))) is not None and stamp.tzinfo is not None and stamp >= at]
 
 
+def _running_turn(rows, launch, session):
+    """The wrapped input's turn, the one the queue stage types into: its one fresh native root's index and its
+    chain, or (None, [])."""
+    roots = [n for n, row in enumerate(rows) if _fresh(row, launch, session) and prompt_text(row) == WRAPPED_NATIVE]
+    if len(roots) != 1:
+        return None, []
+    return roots[0], _chain(rows[roots[0]:], launch, session, WRAPPED_NATIVE, wrapped=True, record=rows,
+                            offset=roots[0])
+
+
 def _settled_queue(rows, data, launch, judge=PLAIN):
     queue = _queued(rows, data, launch)
     judge.saw(row for _, row in queue)
@@ -430,6 +467,18 @@ def _settled_queue(rows, data, launch, judge=PLAIN):
     for n, row in queue:
         if n <= start or row.get('operation') not in ('remove', 'dequeue'):
             continue
+        if mid_turn_removal(row, QUEUE):
+            # The measured 2.1.331 form: the running wrapped turn absorbs the queued input, and that turn settles it.
+            began, chain = _running_turn(rows, launch, data['session'])
+            joined = [n for n, item in enumerate(rows) if any(item is linked for linked in chain)
+                      and item.get('type') == 'attachment' and isinstance(value := item.get('attachment'), dict)
+                      and (value.get('source_uuid'), value.get('delivery_id')) == (row['commandUuid'], row['deliveryId'])]
+            # Settled only by the exact typed join, whatever the attachment's time against its parent: the chain
+            # itself takes a later-dated attachment without it (_chain applies _absorbed_floor only below its bound).
+            exact = (len(joined) == 1 and rows[joined[0]]['attachment'].get('prompt') == QUEUE
+                     and _absorbed_floor(rows, joined[0], began, rows[began], launch, data['session']) is not None)
+            return (judge.need('absorbed into the running turn', exact) and _ended(chain, judge)
+                    and judge.need('removal after enqueue', when(put['timestamp']) < when(row['timestamp'])))
         exact_remove = row.get('content') == QUEUE
         # Textless dequeue can bind only an unambiguous queue since enqueue.
         single = (row.keys() == {'type', 'operation', 'sessionId', 'timestamp'}
