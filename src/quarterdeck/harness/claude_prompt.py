@@ -14,10 +14,12 @@ FIRST_CHOICE = re.compile(r' *(?:[❯>] )? *1\. .+')
 
 
 def _measured_place(rows, at, indent, tail):
-    """The countdown row at AT sits where 2.1.331 draws it: its whole warning on the row, or the warning's start there
-    and exactly its rest, at the same indent, on the next row; then one blank row, or the two that every captured
-    2.1.331 frame shows there, the question at the same indent and the first choice. Returns whether that holds."""
-    if tail == AUTO_BLOCK_TAIL:
+    """The countdown row at AT sits where 2.1.331 draws it: its whole warning on the row, bare or followed by the
+    spaces that pad it towards the pane's width in some captured frames, or the warning's start there and exactly its
+    rest, at the same indent, on the next row; then one blank row, or the two that every captured 2.1.331 frame shows
+    there, the question at the same indent, bare or padded with spaces as captured, and the first choice. Returns
+    whether that holds."""
+    if tail.rstrip(' ') == AUTO_BLOCK_TAIL:
         after = at + 1
     elif tail and AUTO_BLOCK_TAIL.startswith(tail.rstrip()) and tail.rstrip() != AUTO_BLOCK_TAIL:
         rest = AUTO_BLOCK_TAIL[len(tail.rstrip()):].strip()
@@ -30,14 +32,15 @@ def _measured_place(rows, at, indent, tail):
     while blanks < 2 and after + blanks < len(rows) and rows[after + blanks] == '':
         blanks += 1
     question = after + blanks
-    return (blanks > 0 and question + 1 < len(rows) and rows[question] == indent + QUESTION
+    return (blanks > 0 and question + 1 < len(rows) and rows[question].rstrip(' ') == indent + QUESTION
             and FIRST_CHOICE.fullmatch(rows[question + 1]) is not None)
 
 
 def countdown_tick(first: str, second: str) -> bool:
     """Two reads of the measured permission prompt are one frame when they differ only in the value of its
     auto-block countdown, at its measured place above the question and choices, and that value went down by exactly
-    one second. Every other character of both reads is compared exactly as read; a countdown gone, moved, grown,
+    one second. Every other character of both reads is compared exactly as read, the trailing padding of the
+    countdown row and of the question row included, which must be the same in both; a countdown gone, moved, grown,
     wrapped otherwise or in another form refuses, as does any second change."""
     before, after = first.split('\n'), second.split('\n')
     if len(before) != len(after):
