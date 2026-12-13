@@ -105,16 +105,31 @@ def test_old_footer_is_consumed_once_in_a_mixed_bundle(tmp_path, kind):
 def test_current_and_legacy_queue_previews_and_claude_queue_echo(tmp_path, monkeypatch, kind, second, old):
     m = message(kind)
     payload = legacy(m, second) if old else post.typed([m], second=[m.id] if second else [])
-    sample = Path(__file__).parents[1] / 'fixtures/grok/1.0.77/queue-native-112.json'
-    data = json.loads(sample.read_text())
-    rows = data['screens']['1']
-    rows = ['     #1 ' + grok_screen.queue_preview(payload) if row.startswith('     #1 ') else row
-            for row in rows]
+    fixtures = Path(__file__).parents[1] / 'fixtures/grok/1.0.77'
+
+    def shown(name):
+        data = json.loads((fixtures / name).read_text())
+        rows = ['     #1 ' + grok_screen.queue_preview(payload) if row.startswith('     #1 ') else row
+                for row in data['screens']['1']]
+        return data, rows
+
     grok = GrokHarness()
-    before = grok.screen('\n'.join(data['draft']) + '\n')
-    after = grok.screen('\n'.join(rows) + '\n')
+    wide, wide_rows = shown('queue-native-256.json')
+    before = grok.screen('\n'.join(wide['draft']) + '\n')
+    after = grok.screen('\n'.join(wide_rows) + '\n')
     assert grok.queued_waiting(payload, after)
     assert grok.queued_input(payload, before, after)
+    narrow, narrow_rows = shown('queue-native-112.json')
+    edge = next(row.index('╮') for row in narrow['screens']['1'] if row.startswith('  ╭'))
+    entry = next(row for row in narrow_rows if row.startswith('     #1 '))
+    narrow_before = grok.screen('\n'.join(narrow['draft']) + '\n')
+    narrow_after = grok.screen('\n'.join(narrow_rows) + '\n')
+    if len(entry.rstrip(' ')) < edge:
+        assert grok.queued_waiting(payload, narrow_after)
+        assert grok.queued_input(payload, narrow_before, narrow_after)
+    else:
+        assert not grok.queued_waiting(payload, narrow_after)
+        assert grok.queued_input(payload, narrow_before, narrow_after) is None
     clock = [AT + timedelta(seconds=10)]
     monkeypatch.setattr(synthetic_record, 'now', lambda: clock[0])
     record = synthetic_record.ClaudeShape(tmp_path / 'home', tmp_path, 'synthetic-queue', 'fake-model')

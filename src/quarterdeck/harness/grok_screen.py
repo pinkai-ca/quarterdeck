@@ -101,6 +101,43 @@ def queue_preview(text: str) -> str:
     return text.split("\n", 1)[0] + (f" (+{lines - 1} lines)" if lines > 1 else "")
 
 
+# A typed envelope's first line: kind, sender, and its own short id. The id is four or six hex
+# digits, the widths the post allocates. Anything after the id is the same line's re, subject or due.
+_QD_HEAD = re.compile(
+    r"qd > (?:order|report|question|answer|ack) from [^·]+ · "
+    r"(?:ord|rep|que|ans|ack)-(?:[0-9a-f]{6}|[0-9a-f]{4})(?: · .*)?"
+)
+_SECOND_HEAD = re.compile(
+    r"qd > second delivery of (?:ord|rep|que|ans|ack)-[A-Za-z0-9][A-Za-z0-9_.-]*; "
+    r"you may have it already: act on it once"
+)
+
+
+def _message_head(head: str) -> bool:
+    """A complete qd head that names its id. A bare first line of other text is not one."""
+    return _QD_HEAD.fullmatch(head) is not None or _SECOND_HEAD.fullmatch(head) is not None
+
+
+def queue_row_texts(payload: str) -> tuple[str, ...]:
+    """The exact numbered-row texts for this payload.
+
+    The measured preview is one line: the head, plus a line-count suffix when
+    the payload has more than one line. The head alone counts only when that
+    whole line is a complete qd head naming its id. A prefix, a different id,
+    or the bare first line of other multiline text is not a row text.
+    """
+    head = payload.split("\n", 1)[0]
+    preview = queue_preview(payload)
+    if preview == head:
+        return (head,)
+    if _message_head(head):
+        return (preview, head)
+    return (preview,)
+
+
+_QUEUE_ENTRY = re.compile(r"     #([1-9][0-9]*) (\S.*)")
+
+
 def lf_layout(text: str) -> bool:
     """LF observations establish no other control or line-separator layout."""
     return not any((ord(char) < 32 and char != "\n") or ord(char) == 127
@@ -148,9 +185,11 @@ def hint_working(rows: list[str], *, native_queue: bool = False) -> bool | None:
 def queue_entries(text: str, *, complete_previews: bool = False) -> tuple[str, ...] | None:
     """The complete native list immediately above the composer, not transcript echoes.
 
-    1.0.77 at 112/256 columns shows a blank row, `   ▾ Queued N`, N numbered
-    previews, and a blank row before the composer's top border. Previews are
-    display evidence only; no preview supplies the recorded input body.
+    1.0.77 at 112/256 columns shows a blank row, `   ▾ Queued N`, one numbered
+    row for each preview, and a blank row before the composer's top border.
+    Each numbered row is one line. A further row in that block is unmeasured,
+    so the list is unreadable rather than joined. Previews are display
+    evidence only; no preview supplies the recorded input body.
     """
     rows = text.splitlines()
     footer = next((i for i in range(len(rows) - 1, -1, -1) if FOOTER.fullmatch(rows[i])), None)
@@ -159,22 +198,31 @@ def queue_entries(text: str, *, complete_previews: bool = False) -> tuple[str, .
     top = next((i for i in range(footer - 1, -1, -1) if re.fullmatch(r"  ╭─+╮ *", rows[i])), None)
     if top is None or top < 2 or rows[top - 1].strip():
         return None
-    index, found = top - 2, []
-    while index >= 0:
-        match = re.fullmatch(r"     #([1-9][0-9]*) (\S.*)", rows[index].rstrip(" "))
-        if match is None:
-            break
-        if complete_previews:
-            width = _cells(match[0])
-            if width is None or width >= rows[top].index("╮"):
-                return None  # no complete preview proved where the row reaches the frame edge
-        found.append((match[1], match[2]))
+    index, block = top - 2, []
+    while index >= 0 and rows[index].strip():
+        block.append(rows[index].rstrip(" "))
         index -= 1
-    title = re.fullmatch(r"   ▾ Queued ([1-9][0-9]*) *", rows[index]) if index >= 0 else None
+    block.reverse()
+    if not block:
+        return ()
+    title = re.fullmatch(r"   ▾ Queued ([1-9][0-9]*) *", block[0])
     if title is None:
-        return None if found or index >= 0 and "Queued" in rows[index] else ()
-    found.reverse()
-    if (index == 0 or rows[index - 1].strip() or str(len(found)) != title[1]
+        broken = any("Queued" in raw or _QUEUE_ENTRY.fullmatch(raw) for raw in block)
+        return None if broken else ()
+    if index < 0 or rows[index].strip():
+        return None
+    found: list[tuple[str, str]] = []
+    edge = rows[top].index("╮") if complete_previews else None
+    for raw in block[1:]:
+        match = _QUEUE_ENTRY.fullmatch(raw)
+        if match is None:
+            return None
+        if complete_previews:
+            width = _cells(raw)
+            if width is None or width >= edge:
+                return None
+        found.append((match[1], match[2]))
+    if (str(len(found)) != title[1]
             or any(number != str(position) for position, (number, _) in enumerate(found, 1))):
         return None
     return tuple(preview for _, preview in found)
@@ -195,16 +243,17 @@ def visible_queue(screen: Screen | None) -> tuple[str, ...] | None:
 
 
 def matches_queue(payload: str, screen: Screen | None, before: Screen | None = None) -> bool:
-    """One exact preview, or one new exact entry appended since the matched paste."""
+    """One exact head or preview, or one new exact entry appended since the matched paste."""
     entries = visible_queue(screen)
-    preview = queue_preview(payload)
-    if entries is None or entries.count(preview) != 1:
+    accepted = queue_row_texts(payload)
+    if entries is None or sum(entry in accepted for entry in entries) != 1:
         return False
     if before is None:
         return True
     previous = queue_entries(before.text, complete_previews=True)
     return (before.working is True and not before.unknown and not before.interruption
-            and previous is not None and entries == (*previous, preview))
+            and previous is not None and len(entries) == len(previous) + 1
+            and entries[:-1] == previous and entries[-1] in accepted)
 
 
 @dataclass(frozen=True)

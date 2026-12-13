@@ -400,14 +400,15 @@ class GrokHarness(Harness):
         if (screen.working is not True or screen.unknown or screen.interruption
                 or screen.box is None or screen.box.strip()):
             return False
-        entries = grok_screen.queue_entries(screen.text)
-        if entries and grok_screen.queue_preview(text) in entries:
+        entries = grok_screen.queue_entries(screen.text, complete_previews=True)
+        accepted = grok_screen.queue_row_texts(text)
+        if entries and sum(entry in accepted for entry in entries) == 1:
             return True
-        if entries is None or record is None or now is None:
+        if entries != () or record is None or now is None:
             return False
-        # The queue can disappear between the service's record read and screen
-        # read. A newly closed preceding turn bounds that transition without a
-        # mutable screen-reading clock or an unbounded extension of the hold.
+        # The proved list can disappear between the service's record read and
+        # screen read. A newly closed preceding turn bounds that gap. A near
+        # row, a duplicate, a clipped row or an unreadable block is not it.
         try:
             state, turns = grok_record.Reader.read(record)
         except (OSError, ValueError):
@@ -420,9 +421,10 @@ class GrokHarness(Harness):
         """An exact new preview after the Door matched the full paste, not a delivery receipt."""
         if before.working is not True or not self.queued_waiting(text, after):
             return None
-        previous, current = grok_screen.queue_entries(before.text), grok_screen.queue_entries(after.text)
+        previous = grok_screen.queue_entries(before.text, complete_previews=True)
+        current = grok_screen.queue_entries(after.text, complete_previews=True)
         if (previous is not None and current is not None and len(current) == len(previous) + 1
-                and current[:-1] == previous and current[-1] == grok_screen.queue_preview(text)):
+                and current[:-1] == previous and current[-1] in grok_screen.queue_row_texts(text)):
             return "native Grok queue shows the submitted envelope; awaiting exact record receipt"
         return None
 
