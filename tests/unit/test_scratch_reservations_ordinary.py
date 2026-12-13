@@ -396,3 +396,36 @@ def test_a_lock_seen_busy_keeps_retirement_read_only_though_it_frees_a_moment_la
     assert scratch.path(root, run).is_dir() and (folder / 'ownership.json').is_file()
     guard.acquire()  # the invocation released its guard: nothing of the run is left held by it
     guard.release()
+
+
+
+def test_an_unusual_run_lock_is_left_alone_and_a_later_run_still_recovers(capacity, monkeypatch):
+    """A run whose lock is not a plain file of this user is named and left as it is; recovery goes on to the next."""
+    import stat as stat_module
+    root, free = capacity
+    free.bytes = 0  # scratch on disk: no memory promise, so each run takes recovery's ordinary path
+    odd, later = sorted(reserve_run_id(root) for _ in range(2))  # recovery takes runs in sorted order: odd comes first
+    for run in (odd, later):
+        scratch.prepare(root, run)
+        fd = scratch.child(root, run)
+        try:
+            write_json(fd, 'state.json', {'run': run, 'change': 'mine', 'scratch': identity(os.fstat(fd)),
+                                          'owner': 'generated'})
+        finally:
+            os.close(fd)
+    os.mkfifo(scratch.path(root, odd) / 'lock')  # not a regular file: try_lock refuses it
+    (scratch.path(root, later) / 'lock').write_text('')
+    acted = []
+    for name in ('require_gone', 'finish_abandoned', 'record', 'retire_run', 'discard_records'):
+        monkeypatch.setattr(clean, name, lambda *args, _name=name, **kwargs: acted.append(
+            (_name, [arg for arg in args if arg in (odd, later)])) or {'outcome': 'complete'})
+    lock_before = os.lstat(scratch.path(root, odd) / 'lock')
+    lines = clean.recover(root, 'mine')
+    assert f'runs/{odd}: left alone (unverified run lock)' in lines
+    lock_after = os.lstat(scratch.path(root, odd) / 'lock')
+    assert stat_module.S_ISFIFO(lock_after.st_mode) and (lock_after.st_ino, lock_after.st_mtime_ns) == (
+        lock_before.st_ino, lock_before.st_mtime_ns), 'the unusual lock stays untouched'
+    assert all(odd not in runs for _, runs in acted), 'nothing of the unusual run is acted on'
+    assert ('retire_run', [later]) in acted, 'the later run reaches its retirement'
+    assert any(line.startswith(f'run {later}: abandoned · cleanup complete') for line in lines), (
+        'and its cleanup completes')

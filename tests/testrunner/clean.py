@@ -693,7 +693,11 @@ def recover(root: Root, change: str | None) -> list[str]:
                     if kept(root, name):
                         lines.append(f'run {name}: kept by note; left alone')
                         continue
-                    lock = try_lock(fd)
+                    try:
+                        lock = try_lock(fd)
+                    except Refused as refused:  # an unusual lock: this run is left alone, and recovery goes on
+                        lines.append(f'runs/{name}: left alone ({refused})')
+                        continue
                     if lock is None:
                         lines.append(f'run {name}: live (its lock is held by a run process); left alone')
                         continue
