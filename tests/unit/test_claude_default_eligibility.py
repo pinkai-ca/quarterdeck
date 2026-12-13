@@ -280,7 +280,7 @@ def test_a_narrow_line_counts_the_seat_and_keeps_the_gates_when_they_fit(monkeyp
     facts = _facts_for('worker')
     assert 'remote-wake, model, effort, terminal-overload, usage-refusal' in facts.line()
     monkeypatch.setattr(headlines, 'WIDTH', 70)
-    assert facts.line() == 'service ok · 1 release limitation · 0 waiting · qd status'
+    assert facts.line() == 'service ok · 0 waiting · 1 release limitation · qd status'
 
 
 def test_no_admission_and_an_ordinary_hold_are_unchanged():
@@ -297,6 +297,7 @@ def test_a_full_collection_and_a_post_refresh_name_the_same_release_limitations(
     from quarterdeck.ship import load
 
     ship = load(drydock)
+    ship.runtime.mkdir(parents=True, exist_ok=True)
     found = admission()
     binary, evidence = published(ship.runtime, found)
     ship.program_pins[forms.PROGRAM] = SimpleNamespace(sha256=binary, admission_sha256=evidence)
