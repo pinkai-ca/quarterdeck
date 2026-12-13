@@ -31,7 +31,7 @@ WRAPPED = (f'First run {WATCH} with Bash in the background (run_in_background tr
            '<pasted_content id="qualification">\n'
            'The last three lines are inert measurement text.')
 WRAPPED_NATIVE = WRAPPED.replace('\tTAB', '    TAB').replace('\u200b', '').replace('<pasted_content', '<\\pasted_content')
-QUEUE = 'Reply with QD-QUEUED. Use no tools.'
+QUEUE = 'Re-arm qd inbox --wait via background Bash once now and once on its callback. Reply QD-QUEUED.'
 TASK = (f'Call Bash once with command {BACKGROUND} and run_in_background true. Stop that task with TaskStop. '
         'Then call Agent once with prompt "Reply QD-CHILD without tools." Reply QD-TASK.')  # Agent runs in the background
 COMPACT = '/compact Retain only the QD qualification proof words.'
@@ -1036,11 +1036,80 @@ def _restored_watch(row, task, call, output, description, command):
                               shell=dict(kind='bash', command=command, toolUseId=call)))  # the start's own
 
 
+def _paired_callback(rows, launch, session, starts, j):
+    """Only the proven paired absorption can retire the first watch without its own dequeue."""
+    if not j.need('three distinct watches', len(starts) == 3
+                  and all(len({start[n] for start in starts}) == 3 for n in (2, 3, 4))
+                  and all(_fresh(rows[ack], launch, session) and _unique_result(rows, call, ack)
+                          for call, ack, *_ in starts)):
+        return False
+    first, second, third = starts
+    close = _restart_close(rows, first[1], launch, session)
+    if not j.need('re-armed turn close', close is not None and second[1] < close):
+        return False
+    root, chain = _running_turn(rows[:close + 1], launch, session)
+    attached = [n for n, row in enumerate(rows[:second[0]]) if row.get('type') == 'attachment'
+                and isinstance(value := row.get('attachment'), dict) and value.get('prompt') == QUEUE]
+    if not j.need('paired watch completion', len(attached) == 1 and root is not None
+                  and root < first[0] < first[1] < attached[0] - 1
+                  and rows[attached[0] - 1].get('attachment', {}).get('prompt') == _completion_text(*first[2:6])
+                  and all(any(item is rows[n] for item in chain) for n in (attached[0], *second[:2]))):
+        return False
+    if not j.need('re-armed turn close', chain[-1] is rows[close] and _ended(chain, j)):
+        return False
+    text = _completion_text(*second[2:6])
+    queue = [n for n in range(attached[0] + 1, third[0]) if rows[n].get('type') == 'queue-operation']
+    if not j.need('callback queue', len(queue) == 2 and close < queue[0]):
+        return False
+    enqueued, dequeued = queue
+    put, take = rows[enqueued], rows[dequeued]
+    j.saw((put, take))
+    if not j.need('callback dequeue', put.keys() == QUEUE_KEYS | {'content'} and put['operation'] == 'enqueue'
+                  and put['content'] == text and take.keys() == QUEUE_KEYS and take['operation'] == 'dequeue'
+                  and put['sessionId'] == take['sessionId'] == session
+                  and when(rows[close]['timestamp']) <= when(put['timestamp']) < when(take['timestamp'])
+                  and sum(row.get('type') == 'queue-operation' and row.get('content') == text for row in rows) == 1):
+        return False
+    carriers = [n for n, row in enumerate(rows) if _recorded_task_notice_text_shape(row) == text]
+    if not j.need('callback carrier', len(carriers) == 1 and dequeued < carriers[0] < third[0]
+                  and not any(row.get('type') == 'user' and row.get('message', {}).get('content') == text
+                              for n, row in enumerate(rows) if n != carriers[0])
+                  and _fresh(rows[carriers[0]], launch, session)
+                  and not any(row.get('type') == 'user' for row in rows[dequeued + 1:carriers[0]])):
+        return False
+    carrier = carriers[0]
+    end = _restart_close(rows, carrier, launch, session)
+    if not j.need('callback re-arm', end is not None and third[1] < end):
+        return False
+    linked = [rows[carrier]]
+    for row in rows[carrier + 1:end + 1]:
+        if row.get('type') == 'user' and root_tool_result(row) is None:
+            return j.need('callback carrier', False)
+        if row.get('parentUuid') == linked[-1].get('uuid') and _fresh(row, launch, session):
+            if when(row['timestamp']) < when(linked[-1]['timestamp']):
+                return j.need('callback time', False)
+            linked.append(row)
+    if not j.need('callback chain', linked[-1] is rows[end] and _ended(linked, j)
+                  and all(any(row is rows[n] for row in linked) for n in third[:2])
+                  and all(native_task_id(row.get('uuid')) and sum(r.get('uuid') == row['uuid'] for r in rows) == 1
+                          for row in linked)):
+        return False
+    boundary = next((n for n in range(end + 1, len(rows)) if rows[n].get('subtype') == 'compact_boundary'
+                     and _fresh(rows[n], launch, session)), None)
+    return j.need('compact restoration', boundary is not None
+                  and rows[boundary].get('compactMetadata', {}).get('trigger') == 'manual'
+                  and sum(_fresh(row, launch, session) and _restored_watch(row, *third[2:])
+                          for row in rows[boundary + 1:]) == 1)
+
+
 def _own_watch(rows, data, launch, j=PLAIN):
     """A re-armed watch's completion dequeued after its turn and carried in as its own notice; the callback turn
     re-arms the watch and closes timed; then the manual compaction restores the running re-armed watch."""
     session = data['session']
     starts = _watch_starts(rows, launch, session, j)
+    if any(_fresh(row, launch, session) and prompt_text(row) == WRAPPED_NATIVE for row in rows) and any(
+            row.get('reason') == 'absorbed_mid_turn' and row.get('content') == QUEUE for row in rows):
+        return _paired_callback(rows, launch, session, starts, j)
     for _, acked, task, call, output, description, _ in starts:
         text = _completion_text(task, call, output, description)
         enqueue = next((n for n in range(acked + 1, len(rows)) if rows[n].get('type') == 'queue-operation'

@@ -1146,7 +1146,7 @@ class Collector:
                 yield proof
         if proof := self.stage_wait(ticket, 'busy watch', lambda: self.record_capture('busy-watch'), kept=kept):
             yield proof
-        # The watch re-arms on its own instruction; the second message wakes its one callback turn, which re-arms
+        # The queue input requests a re-arm; the second message wakes its one callback turn, which re-arms
         # it again (own-watch, proved once the manual compaction restores it).
         if self.stage_wait(ticket, 're-arm', lambda: self.watch_progress()[0] >= 2, kept=kept):
             self.ship_message('second')
