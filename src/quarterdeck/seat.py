@@ -582,6 +582,11 @@ class ProgramObservationChanged(ShipError):
 class Seat:
     _withdrawn_launch: Launched | None = None
     _check_opening_readiness = None  # set only by the temporary check that observes this launch
+    # The release check's restart guard: called with a launch's final opening before its window opens (None: no guard).
+    opening_guard = None
+    # (resume id, opening) of this seat's last launch as it was finally planned, file fallback included; None until
+    # a launch reaches its plan. Only what the adapter was handed, never read back from the saved argv.
+    planned_launch: tuple[str | None, str | None] | None = None
     _staged_handoff = False
 
     def __init__(self, ship: Ship, spec: SeatSpec, tmux: Tmux, *, launching: bool = False):
@@ -1763,6 +1768,7 @@ class Seat:
 
     def _start(self, resume, *, observation, target):
         from . import program_rollout
+        self.planned_launch = None  # a launch that ends before its plan leaves no earlier launch's plan behind
         program_rollout.require_launch(self)
         self.migrate()
         fresh_only = self.fresh_only_reason() is not None
@@ -1963,6 +1969,10 @@ class Seat:
         if misfit(launch, argv):
             planned = plan(force_files=True)
             launch, argv, version, effort_note, executable = command(planned.opening)
+        opening = self._check_opening if self._check_opening is not None else planned.opening  # as command() takes it
+        if self.opening_guard is not None:
+            self.opening_guard(opening)  # before anything is published, prepared or opened
+        self.planned_launch = (resume_id, opening)
         carried_file = planned.index_path
         known = {**launch.env, "QD_SHIP": str(self.ship.folder), "QD_SEAT": self.name}  # a lower bound: tmux adds its own
         if reason := carriagemod.refused(words(argv, launch.env), known):  # refused only where exec surely would

@@ -1205,6 +1205,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
                 native_launch = binding.apply(native_launch)
             receipt = seat.Launched(seen['pane'], seen['pid'], seen['at'], self.pool.name, seen['resume'],
                                     list(native_launch.argv), seen['version'], self.spec.harness, start=seen['start'])
+            self.planned_launch = (seen['resume'], None)  # as the seat's own plan records it: no opening
             if missing == 'implicit-opening':
                 receipt.argv.append('Unreserved opening')
             receipt.write(self.trusted / trusted_files.LAUNCH)

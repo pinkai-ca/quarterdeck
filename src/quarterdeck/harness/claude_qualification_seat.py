@@ -328,6 +328,9 @@ def _judged(collector, context, screen, frame, proved):
 
 
 class Collector:
+    probes = ()  # the ids of the synthetic ship messages this check posted, in order (ship_message)
+    settled = ()  # the probes the restart stage reported on before its input (settle_probes)
+
     def __init__(self, host, close, baseline, candidate, operator=None, *, origin=None):
         self.host = host
         self.usage = None
@@ -438,7 +441,13 @@ class Collector:
             if wrong:
                 raise failed(cause)
         brief = seat.ship.runtime / 'brief' / f'{seat.name}.md'
-        expected = seat.harness.launch(seat.adapter_spec(), seat.pool, seat.home, brief, saved.resume, None)
+        # The opening this launch's own plan handed the adapter (Seat.planned_launch), never one read back from the
+        # argv: a resume that carried an index is expected with exactly that index, and one that carried none bare.
+        planned = getattr(seat, 'planned_launch', None)
+        if not (isinstance(planned, tuple) and len(planned) == 2 and planned[0] == saved.resume
+                and (planned[1] is None or isinstance(planned[1], str))):
+            raise failed(qualification.CAUSE_ARGUMENTS)
+        expected = seat.harness.launch(seat.adapter_spec(), seat.pool, seat.home, brief, saved.resume, planned[1])
         if saved.argv[:1] != [str(pin.path)]:
             raise failed(qualification.CAUSE_PROGRAM)
         argv, session = launched_argv(seat, saved, expected)
@@ -1176,9 +1185,33 @@ class Collector:
     def ship_message(self, which):
         """One ship message to the throwaway seat, which its armed inbox watch reads. A post, never a typed input."""
         from .. import post
-        post.Store(self.seat.ship.runtime).new('order', 'release-qualification', self.seat.name,
-                                               f'Synthetic qualification message, the {which}. No action is needed.',
-                                               subject='Qualification watch probe')
+        message = post.Store(self.seat.ship.runtime).new(
+            'order', 'release-qualification', self.seat.name,
+            f'Synthetic qualification message, the {which}. No action is needed.', subject='Qualification watch probe')
+        self.probes = (*self.probes, message.id)
+
+    def settle_probes(self):
+        """Report on exactly the probes this check posted, and on nothing else. They exist for the queue and compact
+        stages' watch cases, which have been judged by the restart stage; left open, a real restart would index them as
+        its opening, an input no ticket reserves. Reported, the same-version restart is a bare resume, as a pin
+        rollout's restart is (program_rollout.restarting carries nothing)."""
+        if not self.probes:
+            return
+        from .. import post
+        store = post.Store(self.seat.ship.runtime)
+        for probe in self.probes:
+            if probe in self.settled:
+                continue
+            store.new('report', self.seat.name, 'release-qualification',
+                      'Synthetic qualification probe, settled before the same-version restart.', re=probe)
+            self.settled = (*self.settled, probe)
+
+    def require_no_opening(self):
+        """The same-version restart's preview, as PrivateSeat.resume's: its resume would carry no opening."""
+        record = self.seat.record()
+        target = self.seat.harness.session_id(record) if record is not None else None
+        if not target or self.seat.first_message(resume_id=target)[0] is not None:
+            raise Stop(qualification.UNRESERVED_OPENING)
 
     def watch_progress(self):
         """The driver's pacing counts, (0, 0, 0) when the record cannot be read, exactly as before. The reading
@@ -1204,6 +1237,9 @@ class Collector:
         composer before the input, the input's submission, the exact job's acknowledgement and its turn's close, which
         alone admit the restart, then a shorter checkpoint wait that stops nothing, since bash-restart judges the
         checkpoint and holds for its absence."""
+        # Before this stage types anything: its probes settled, and its restart's preview carries no opening.
+        self.settle_probes()
+        self.require_no_opening()
         if self.stage_wait(ticket, 'composer', lambda: self.ready('restart composer')) is None:
             raise Stop(RESTART_COMPOSER_UNPROVED)
         (self.seat.ship.workspace / '.qualification-restart').touch(exist_ok=False)
@@ -1222,7 +1258,8 @@ class Collector:
                         deadline=time.monotonic() + RESTART_CHECKPOINT_SECONDS)
         before = dict(self.launch)
         try:
-            with qualification.held_session(self.seat):  # its session, and the size it holds, outlive the restart
+            # Its session, and the size it holds, outlive the restart; an opening planned after the preview stops it.
+            with qualification.held_session(self.seat), qualification.no_opening(self.seat):
                 self.seat.restart(strict=(forms.PROGRAM, self.candidate.sha256))
         except (OSError, ValueError, TmuxError, Exception) as error:
             if isinstance(error, Stop):

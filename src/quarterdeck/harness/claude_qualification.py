@@ -56,6 +56,7 @@ CANDIDATE_COMPOSER_UNPROVED = 'candidate composer unproved'  # no frame the evid
 RESTART_COMPOSER_UNPROVED = 'restart composer unproved'
 RESTART_UNACKNOWLEDGED = 'restart job acknowledgement unconfirmed'
 RESTART_UNCLOSED = 'restart turn close unconfirmed'
+UNRESERVED_OPENING = 'unreserved launch opening'  # a launch would carry an opening no ticket reserved
 PRIVATE_PATH_TOO_LONG = 'private tmux path too long'
 PRIVATE_RENEWAL_HELD = 'private renewal held'
 RECORD_SHAPES = 'record-shapes.json'
@@ -87,7 +88,7 @@ BASELINE_RECORD_STOPS = ('baseline record file still missing', 'baseline record 
                          'baseline record contradictory')
 SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'input or child budget exhausted', 'malformed observation', 'undeclared observation case',
-              'unreserved launch opening', 'exact submission unconfirmed', 'baseline submit transport unconfirmed',
+              UNRESERVED_OPENING, 'exact submission unconfirmed', 'baseline submit transport unconfirmed',
               'working tool unconfirmed',
               'baseline record unavailable', 'baseline record ambiguous', 'baseline record changed',
               'baseline composer unproved', CANDIDATE_COMPOSER_UNPROVED, RESTART_COMPOSER_UNPROVED,
@@ -810,6 +811,22 @@ PLACEHOLDER = 'qd'
 
 
 @contextmanager
+def no_opening(seat):
+    """Every launch of the release check carries no opening: it reserves no input for one. The seat's own plan calls
+    this guard with the opening it finally planned, file fallback included, before any window opens, so a message
+    that arrives after the preview (first_message) stops the launch instead of reaching the program."""
+    def guard(opening):
+        if opening is not None:
+            raise Stop(UNRESERVED_OPENING)
+
+    seat.opening_guard = guard
+    try:
+        yield
+    finally:
+        seat.opening_guard = None
+
+
+@contextmanager
 def held_session(seat):
     """Keep the seat's session, and the geometry it holds, across the seat's restart: a placeholder window opened in
     it before the restart closes the seat's own window. The seat's next window closes it as it opens; whatever the
@@ -845,8 +862,9 @@ class PrivateSeat:
 
         try:
             if self.baseline.first_message()[0] is not None:
-                raise Stop('unreserved launch opening')
-            self.baseline.up(resume=False)
+                raise Stop(UNRESERVED_OPENING)
+            with no_opening(self.baseline):
+                self.baseline.up(resume=False)
         except (OSError, ShipError, TmuxError) as error:
             raise LaunchFailed(CAUSE_START, error) from None
         return self.baseline
@@ -868,8 +886,8 @@ class PrivateSeat:
             record = self.baseline.record()
             target = resumed.harness.session_id(record) if record is not None else None
             if not target or resumed.first_message(resume_id=target)[0] is not None:
-                raise Stop('unreserved launch opening')
-            with held_session(self.baseline):
+                raise Stop(UNRESERVED_OPENING)
+            with held_session(self.baseline), no_opening(resumed):
                 resumed.restart(strict=(forms.PROGRAM, self.candidate_pin.sha256))
         except (OSError, ShipError, TmuxError) as error:
             raise LaunchFailed(CAUSE_RESTART, error) from None

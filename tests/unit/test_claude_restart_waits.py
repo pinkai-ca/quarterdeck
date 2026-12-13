@@ -57,7 +57,11 @@ def stage(tmp_path, monkeypatch):
     state = SimpleNamespace(rows=[], ready=True, key='sent', pressed=0, restarted=0, grow=None, press=None)
     c.launch = measured_launch(-1)
     c.seat = SimpleNamespace(ship=SimpleNamespace(workspace=tmp_path),
-                             restart=lambda strict: setattr(state, 'restarted', state.restarted + 1))
+                             restart=lambda strict: setattr(state, 'restarted', state.restarted + 1),
+                             # the restart's preview (require_no_opening): its conversation resumes with no opening
+                             record=lambda: tmp_path / 'record.jsonl',
+                             harness=SimpleNamespace(session_id=lambda record: own_watch.SESSION),
+                             first_message=lambda resume_id=None: (None, []))
     c.door = SimpleNamespace(submit_key=None)
 
     def press(ticket):  # the transport began: the door's key, then the ticket's own reading of it

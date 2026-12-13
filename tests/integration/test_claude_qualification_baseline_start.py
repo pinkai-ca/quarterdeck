@@ -164,3 +164,157 @@ def test_a_placeholder_is_closed_when_the_restart_fails_before_its_next_window(o
                 assert qualification.PLACEHOLDER in [pane.window for pane in seat.tmux.panes(seat.session.title)]
                 raise RuntimeError('restart refused')
         assert [(pane.id, pane.window) for pane in seat.tmux.panes(seat.session.title)] == [(before.id, before.window)]
+
+
+
+def baseline_started(collector):
+    seat = collector.host.start()
+    collector.started(seat, collector.baseline, resumed=False)
+    assert joined(seat).record is not None
+    return seat
+
+
+def restart(seat, *guards):
+    from contextlib import ExitStack
+    from quarterdeck import end_proof
+    with ExitStack() as stack:
+        # The stand-in shows no closed turn; the end proof is not what these read, the restart's plan and argv are.
+        stack.enter_context(end_proof.automatic())
+        stack.enter_context(qualification.held_session(seat))
+        for guard in guards:
+            stack.enter_context(guard(seat))
+        seat.restart(strict=(forms.PROGRAM, seat.ship.program_pins[forms.PROGRAM].sha256))
+
+
+def other_order(seat):
+    from quarterdeck import post
+    return post.Store(seat.ship.runtime).new('order', 'someone-else', seat.name, 'Not a probe.', subject='Other')
+
+
+def test_a_same_version_restart_that_carries_an_opening_passes_with_exactly_that_opening(origin):
+    """2.1.346, attempt 1: the queue stage's probe was still open at the same-version restart, so the real restart
+    carried its index as its opening, and the check compared its arguments with a bare resume: 'launch check:
+    arguments'. The expected arguments are the adapter's resume built with the opening the restart planned."""
+    ship = origin()
+    candidate, body = candidate_of(ship)
+    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        seat = baseline_started(collector)
+        other_order(seat)
+        restart(seat)
+        saved = seat.launched()
+        resume, opening = seat.planned_launch
+        assert resume == saved.resume is not None and opening is not None and saved.argv[-1] == opening
+        collector.started(seat, collector.baseline, resumed=True)  # refused 'launch check: arguments' before the mend
+        from dataclasses import replace
+        altered = replace(saved, argv=[*saved.argv[:-1], opening + ' '])  # the same launch, one byte off its plan
+        seat.launched = lambda: altered
+        with pytest.raises(qualification.LaunchFailed) as failed:
+            collector.started(seat, collector.baseline, resumed=True)
+        assert failed.value.cause == qualification.CAUSE_ARGUMENTS
+
+
+def test_the_restart_stage_settles_exactly_its_own_probes_and_resumes_bare(origin):
+    from quarterdeck import post
+    ship = origin()
+    candidate, body = candidate_of(ship)
+    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        seat = baseline_started(collector)
+        collector.ship_message('first')
+        collector.ship_message('second')
+        assert len(collector.probes) == 2
+        store = post.Store(seat.ship.runtime)
+        assert {m.id for m in store.open_for(seat.name)} == set(collector.probes)
+        with pytest.raises(qualification.Stop, match=qualification.UNRESERVED_OPENING):
+            collector.require_no_opening()  # open probes would be its opening
+        collector.settle_probes()
+        collector.settle_probes()  # once each
+        store = post.Store(seat.ship.runtime)
+        assert store.open_for(seat.name) == [] and collector.settled == collector.probes
+        reports = [m for m in store.all() if m.kind == 'report' and m.sender == seat.name]
+        assert sorted(m.re for m in reports) == sorted(collector.probes)
+        collector.require_no_opening()
+        before = seat.launched()
+        restart(seat, qualification.no_opening)
+        saved = seat.launched()
+        assert seat.planned_launch == (saved.resume, None) and saved.pid != before.pid
+        assert saved.argv[-2:] == ['--resume', saved.resume]  # a bare resume: nothing after its own arguments
+        collector.started(seat, collector.baseline, resumed=True)
+
+
+def test_another_open_message_stops_the_restart_stage_before_it_types_or_launches(origin):
+    ship = origin()
+    candidate, body = candidate_of(ship)
+    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        seat = baseline_started(collector)
+        collector.ship_message('first')
+        other = other_order(seat)
+        before = seat.launched()
+        typed = []
+        collector.press_input = lambda ticket: typed.append(ticket)
+        collector.stage_wait = lambda *a, **k: typed.append('wait')
+        with pytest.raises(qualification.Stop, match=qualification.UNRESERVED_OPENING):
+            next(collector.restart(None))
+        assert typed == [] and seat.launched() == before  # nothing typed, waited on or launched
+        from quarterdeck import post
+        assert [m.id for m in post.Store(seat.ship.runtime).open_for(seat.name)] == [other.id]  # only probes settle
+
+
+def test_an_opening_planned_after_the_preview_stops_the_launch_before_its_window(origin):
+    """The preview passed, then a message arrived: the seat's own final plan meets the guard before any window opens,
+    so the program never receives an input no ticket reserved."""
+    ship = origin()
+    candidate, body = candidate_of(ship)
+    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        seat = baseline_started(collector)
+        collector.require_no_opening()
+        before = seat.launched()
+        other_order(seat)  # after the preview
+        with pytest.raises(qualification.Stop, match=qualification.UNRESERVED_OPENING):
+            restart(seat, qualification.no_opening)
+        assert seat.planned_launch is None and seat.opening_guard is None
+        after = seat.launched()
+        assert after is None or after.pid == before.pid  # no launch of the planned opening was recorded
+    # The usage reading before teardown still sees the stopped seat's record. The stand-in's one bare row proves no
+    # spend, so the reading is incomplete (spend_unmeasured); what matters here is that it found and read the record.
+    from quarterdeck.harness import claude_qualification_usage as meter
+    root = collector.usage['root']
+    assert meter.valid(collector.usage) and root['records'] >= 1
+    assert root['missing_records'] == root['unreadable_records'] == 0
+
+
+def test_the_expected_opening_is_the_file_fallback_the_launch_finally_planned(origin, monkeypatch):
+    """When the inline index would not fit, the seat plans again with files; the check expects that final opening,
+    which no preview or argv reading supplies."""
+    from quarterdeck import seat as seatmod
+    ship = origin()
+    candidate, body = candidate_of(ship)
+    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        seat = baseline_started(collector)
+        other_order(seat)
+        inline = seat.first_message(resume_id=seat.launched().argv[2])[0]
+        misfit, calls = seatmod.carriagemod.misfit, []
+
+        def first_misfits(words, env):
+            calls.append(1)
+            return 'stand-in: inline too long' if len(calls) == 1 else misfit(words, env)
+
+        monkeypatch.setattr(seatmod.carriagemod, 'misfit', first_misfits)
+        restart(seat)
+        saved = seat.launched()
+        resume, opening = seat.planned_launch
+        assert len(calls) == 1 and resume == saved.resume and opening is not None
+        assert opening != inline and saved.argv[-1] == opening  # the files' opening, not the inline one
+        collector.started(seat, collector.baseline, resumed=True)
+
+
+def test_the_restart_stage_with_only_its_probes_open_passes_its_preview_and_reaches_its_waits(origin):
+    ship = origin()
+    candidate, body = candidate_of(ship)
+    with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+        seat = baseline_started(collector)
+        collector.ship_message('first')
+        reached = []
+        collector.stage_wait = lambda ticket, name, *a, **k: reached.append(name)  # each wait expires at once
+        with pytest.raises(qualification.Stop, match=collector_module.RESTART_COMPOSER_UNPROVED):
+            next(collector.restart(None))
+        assert reached == ['composer'] and collector.settled == collector.probes

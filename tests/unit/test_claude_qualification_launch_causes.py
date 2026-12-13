@@ -25,7 +25,7 @@ ADAPTER = ('--setting-sources', 'user', '--append-system-prompt-file', 'brief.md
 
 
 def stand_in(tmp_path, *, argv=None, resume=None, version='2.1.331', harness='claude', remote=True, bound=True,
-             launched=True):
+             launched=True, opening=None):
     pin = tmp_path / 'runtime' / 'programs' / 'claude-2.1.331'
     session = uuid4()
     trusted = tmp_path / 'trusted'
@@ -40,14 +40,14 @@ def stand_in(tmp_path, *, argv=None, resume=None, version='2.1.331', harness='cl
     spec = SimpleNamespace(remote_control=remote, role='worker', display='release-check-x')
 
     def launch(spec, pool, home, brief, resume_id, first):
-        return Launch((str(pin), *ADAPTER), {})
+        return Launch((str(pin), *ADAPTER, *(() if first is None else (first,))), {})  # as claude.py appends it
 
     seat = SimpleNamespace(
         name='release-check-x', spec=spec, pool=None, home=tmp_path / 'home', folder=tmp_path / 'seat',
         trusted=trusted, ship=SimpleNamespace(program_pins={forms.PROGRAM: SimpleNamespace(sha256=PIN_DIGEST, path=pin)},
                                               runtime=tmp_path / 'runtime'),
         harness=SimpleNamespace(name='claude', launch=launch), adapter_spec=lambda: spec,
-        launched=lambda: saved if launched else None)
+        launched=lambda: saved if launched else None, planned_launch=(resume, opening))
     return seat, session
 
 
@@ -127,6 +127,55 @@ def test_a_session_argument_in_another_spelling_is_not_the_bound_one(tmp_path, c
     seat, session = stand_in(tmp_path)
     seat.launched().argv[2] = session.hex  # the same UUID, not as the launch writes it
     assert cause_of(collector, seat) == qualification.CAUSE_SCRATCH
+
+
+INDEX = 'qd > index of open messages (stand-in)'
+
+
+def test_a_resume_that_carried_an_opening_passes_with_exactly_that_opening(tmp_path, collector):
+    """2.1.346 attempt 1: the restart carried its open-message index, and a bare resume was expected."""
+    pin = str(tmp_path / 'runtime' / 'programs' / 'claude-2.1.331')
+    seat, _ = stand_in(tmp_path, argv=[pin, *ADAPTER, INDEX], resume='resumed-session', opening=INDEX)
+    collector.started(seat, collector.baseline, resumed=True)
+    assert collector.bound_session is None
+
+
+@pytest.mark.parametrize('saved, planned', [
+    (lambda pin: [pin, *ADAPTER], INDEX),                         # the planned opening is missing
+    (lambda pin: [pin, *ADAPTER, INDEX + ' '], INDEX),            # an altered opening
+    (lambda pin: [pin, *ADAPTER, 'another opening'], INDEX),      # another opening
+    (lambda pin: [pin, *ADAPTER, INDEX], None),                   # an opening nothing planned
+    (lambda pin: [pin, *ADAPTER, INDEX, '--extra'], INDEX),       # an extra flag after it
+    (lambda pin: [pin, *ADAPTER, '--extra', INDEX], INDEX),       # an extra flag before it
+    (lambda pin: [pin, *ADAPTER[:-1], 'other-name', INDEX], INDEX),  # another argument changed
+    (lambda pin: [pin, INDEX, *ADAPTER], INDEX),                  # the opening out of place
+])
+def test_a_resume_with_any_other_opening_or_argument_fails(tmp_path, collector, saved, planned):
+    pin = str(tmp_path / 'runtime' / 'programs' / 'claude-2.1.331')
+    seat, _ = stand_in(tmp_path, argv=saved(pin), resume='resumed-session', opening=planned)
+    assert cause_of(collector, seat, resumed=True) == qualification.CAUSE_ARGUMENTS
+
+
+@pytest.mark.parametrize('planned', [None, ('another-session', None), ('resumed-session',), [None, None],
+                                     ('resumed-session', 7)])
+def test_a_launch_whose_own_plan_is_not_on_hand_fails(tmp_path, collector, planned):
+    """The expected opening is the one the launch's plan handed the adapter, never inferred from the argv: no plan, a
+    plan of another launch, or a malformed one fails, even with a bare argv."""
+    seat, _ = stand_in(tmp_path, resume='resumed-session')
+    seat.planned_launch = planned
+    assert cause_of(collector, seat, resumed=True) == qualification.CAUSE_ARGUMENTS
+
+
+def test_a_fresh_start_with_a_planned_opening_expects_it_after_its_conversation_pair(tmp_path, collector):
+    seat, session = stand_in(tmp_path, opening=INDEX)
+    pin = str(seat.ship.program_pins[forms.PROGRAM].path)
+    seat.launched().argv[:] = [pin, '--session-id', str(session), *ADAPTER, INDEX]
+    collector.started(seat, collector.baseline, resumed=False)
+    assert collector.bound_session == str(session)
+    bare, session = stand_in(tmp_path / 'bare', opening=INDEX)  # planned, but not in its argv
+    own = str(bare.ship.program_pins[forms.PROGRAM].path)
+    bare.launched().argv[:] = [own, '--session-id', str(session), *ADAPTER]
+    assert cause_of(collector, bare) == qualification.CAUSE_ARGUMENTS
 
 
 class Odd(OSError):
