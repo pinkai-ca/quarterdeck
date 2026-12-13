@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterator, Sequence, TYPE_CHECKING
 from . import durable, pane_obstruction, post, post_dir, ship_locks
 from . import input_receipt
 from .harness import closed_record
-from .harness.capabilities import persistent_screen_queue
+from .harness.capabilities import persistent_screen_queue, screen_queue_turn
 from .harness.json_record import RecordError
 from .harness.types import Screen
 from .ship import ShipError
@@ -292,14 +292,35 @@ class Proof:
             return uncertain('paste/submit outcome uncertain: owned unsubmitted-paste cleanup unconfirmed; never resent')
 
         screen_queue = holds_screen_queue(self.data)
-        if screen_queue or self.late_queue_candidate():
-            policy = self.screen_queue_policy()
+        policy = self.screen_queue_policy()
+        # An exact row can appear after submit, before the screen flag is saved. Only this journal's envelope counts.
+        visible = bool(policy is not None and self.same_launch(seat)
+                       and self.native_queue_visible(seat, screen, policy))
+        if screen_queue or (self.late_queue_candidate() and not seat.session.human):
             if self.same_launch(seat):
                 record = self.data["record"] or seat.lookup_record()
                 if self._record_receipt(record, seat) == "delivered" and self.same_launch(seat):
                     return None
-                if self.native_queue_visible(seat, screen, policy):
-                    return ("queued on screen; waiting for record confirmation", "record confirmation", True)
+                if visible:
+                    hold = None
+                    bound = screen_queue_turn(self.data["identity"]["harness"])
+                    if bound is not None and record:
+                        try:
+                            since = datetime.fromisoformat(self.data["since"])
+                        except ValueError:
+                            since = None
+                        if since is not None:
+                            hold = bound(record, since, now or post.now())
+                    # Past 600 seconds only a proved open turn, or its own five-second grace, stays quiet.
+                    if hold == "expired":
+                        return uncertain("queued past the turn that was open at submission; not resent")
+                    if hold in ("open", "grace"):
+                        return ("queued on screen; waiting for record confirmation", "record confirmation", True)
+                    age = ((now or post.now()) - datetime.fromisoformat(self.data["at"])).total_seconds()
+                    if age >= WAIT_SECONDS:
+                        return uncertain(policy.QUEUE_TURN_UNKNOWN)
+                    return (f"queued on screen; waiting for record confirmation ({int(max(0, age))}s of 600s)",
+                            "record confirmation", True)
             if screen_queue:
                 return uncertain(policy.QUEUE_LOST)
 
@@ -964,7 +985,8 @@ def _reconcile_claimed(service: Service, seat: Seat, attempts: dict[str, post.At
             proof.finish("queued")
         elif proof.late_queue_candidate() and proof.same_launch(seat) and not seat.session.human:
             from .door import Door
-            if proof.native_queue_visible(seat, Door(seat).screen(), proof.screen_queue_policy()):
+            policy = proof.screen_queue_policy()
+            if policy is not None and proof.native_queue_visible(seat, Door(seat).screen(), policy):
                 proof.save(phase="queued", screen_queue=True)
         from .pending_lifecycle import settle_reported
         if settle_reported(service, seat, proof, attempts):
@@ -1269,6 +1291,9 @@ def _one_look_claimed(service: Service, seat: Seat, attempts: Sequence[post.Atte
             reading = proof.reading(seat, screen)
             if reading is None or reading[1] != 'needs a human':
                 continue
+        if (proof.late_queue_candidate() and (policy := proof.screen_queue_policy()) is not None
+                and proof.native_queue_visible(seat, screen, policy)):
+            continue  # this message's exact row is still shown; never typed again
         clear = screen is not None and not screen.unknown and not screen.interruption and not screen.starting
         pane = seat.pane()
         if (seen is None and clear and pane is not None and screen.box

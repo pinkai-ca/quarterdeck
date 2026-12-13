@@ -47,6 +47,16 @@ def persistent_screen_queue(harness: str):
     return None
 
 
+def screen_queue_turn(harness: str):
+    """Optional bound on a visible native queue: the turn that was open at submission.
+
+    None where the program has no such bound. The function reads the owned record and does not write it."""
+    if harness == "grok":
+        from .grok_screen import queue_turn_hold
+        return queue_turn_hold
+    return None
+
+
 def complete_box_wrap_slack(harness: str, default: int) -> int:
     """The adapter's word-break margin when checking a complete draft."""
     if harness == "claude":

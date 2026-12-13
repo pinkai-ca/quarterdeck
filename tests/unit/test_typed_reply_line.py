@@ -52,7 +52,8 @@ def test_only_obligations_have_a_reply_line_and_no_inbox_path(kind, second):
     if second:
         expected = f'qd > second delivery of {m.id}; you may have it already: act on it once\n' + expected
     assert text == expected + '\n'
-    assert grok_screen.queue_preview(text).endswith(f'(+{text.count(chr(10)) - 1} lines)')
+    extra = text.count(chr(10)) - 1
+    assert grok_screen.queue_preview(text).endswith(f"(+{extra} {'line' if extra == 1 else 'lines'})")
     # Claude's folding count derives from the exact outgoing payload, including its final LF.
     assert ClaudeHarness().box(text).matches(f'[Pasted text #1 +{text.count(chr(10))} lines]')
 

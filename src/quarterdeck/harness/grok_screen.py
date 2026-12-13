@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
 
 from .types import Box, Interruption, Screen, _cells
 
@@ -62,6 +64,7 @@ RESPONSE_QUEUE_HINT = ("Enter:send now", "Shift+Tab:mode", "Ctrl+c:cancel", "Ctr
 UNKNOWN_HINT = "unmeasured Grok composer hint"
 QUEUE_DETAIL = "native Grok queue shows the submitted envelope; awaiting exact record receipt"
 QUEUE_LOST = "pending delivery; native Grok queue entry cannot be verified; never resent"
+QUEUE_TURN_UNKNOWN = "queued in Grok; turn state unknown"
 HINT_STATES = {
     ("Shift+Tab:mode", "Ctrl+x:shortcuts"): False,
     ("Enter:send", "Alt+Enter:newline", "Shift+Tab:mode", "Ctrl+x:shortcuts"): False,
@@ -97,8 +100,17 @@ def paste_lines(text: str) -> int:
 
 
 def queue_preview(text: str) -> str:
-    lines = paste_lines(text)
-    return text.split("\n", 1)[0] + (f" (+{lines - 1} lines)" if lines > 1 else "")
+    """The numbered row: the first line, plus the measured count of the lines after it.
+
+    One further line is the singular suffix. Two or more keep the plural.
+    """
+    extra = paste_lines(text) - 1
+    head = text.split("\n", 1)[0]
+    if extra == 1:
+        return head + " (+1 line)"
+    if extra > 1:
+        return head + f" (+{extra} lines)"
+    return head
 
 
 # A typed envelope's first line: kind, sender, and its own short id. The id is four or six hex
@@ -122,9 +134,10 @@ def queue_row_texts(payload: str) -> tuple[str, ...]:
     """The exact numbered-row texts for this payload.
 
     The measured preview is one line: the head, plus a line-count suffix when
-    the payload has more than one line. The head alone counts only when that
-    whole line is a complete qd head naming its id. A prefix, a different id,
-    or the bare first line of other multiline text is not a row text.
+    the payload has more than one line. One further line is ' (+1 line)'; two
+    or more are ' (+N lines)'. The head alone counts only when that whole line
+    is a complete qd head naming its id. A prefix, a different id, or the bare
+    first line of other multiline text is not a row text.
     """
     head = payload.split("\n", 1)[0]
     preview = queue_preview(payload)
@@ -133,6 +146,58 @@ def queue_row_texts(payload: str) -> tuple[str, ...]:
     if _message_head(head):
         return (preview, head)
     return (preview,)
+
+
+# The same five seconds as a disappeared proved list. It is the recorded completion of the turn that was open at
+# submission, not a clock started when a poll first noticed the end, and not the end of a later turn.
+_QUEUE_GRACE = timedelta(seconds=5)
+
+
+def _recorded_input_still_open(state, turns, since: datetime) -> bool:
+    """The user input at or before submission is still the open turn.
+
+    An agent or tool row after a recorded close opens a turn without a new user input and leaves
+    ``last_input_at`` on that closed turn. A completed turn that already has this input and its start is
+    not evidence the input is still open.
+    """
+    if state.turn_open is not True or state.last_input_at is None or state.last_input_at > since:
+        return False
+    return not any(turn.started == state.last_input_at and turn.input == state.last_input for turn in turns)
+
+
+def queue_turn_hold(record: Path | str, since: datetime, now: datetime) -> str | None:
+    """'open', 'grace' or 'expired' for the turn that contained ``since``.
+
+    None when the owned record cannot prove that boundary. A turn that ended before submission did not
+    contain it. A later turn does not move the completion this uses.
+    """
+    from . import grok_record
+
+    try:
+        state, turns = grok_record.Reader.read(Path(record))
+    except (OSError, ValueError):
+        return None
+    if getattr(since, "tzinfo", None) is None or getattr(now, "tzinfo", None) is None:
+        return None
+    if _recorded_input_still_open(state, turns, since):
+        return "open"
+    prior = [turn for turn in turns if turn.started is not None and turn.started <= since]
+    if not prior:
+        return None
+    turn = max(prior, key=lambda item: (item.started, item.index))
+    if not turn.timed or turn.ended is None:
+        # A closed turn with no completion time gives no grace clock. A later turn does not supply one.
+        return None
+    if turn.ended < since:
+        # Finished strictly before submission, so this turn does not enclose it and supplies no grace clock.
+        return None
+    try:
+        delta = now - turn.ended
+    except TypeError:
+        return None
+    if delta < timedelta(0):
+        return None
+    return "grace" if delta < _QUEUE_GRACE else "expired"
 
 
 _QUEUE_ENTRY = re.compile(r"     #([1-9][0-9]*) (\S.*)")
