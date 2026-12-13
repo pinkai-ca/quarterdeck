@@ -1222,12 +1222,24 @@ def _validate(ship: Ship, *, read_homes: bool = True) -> None:
 _HEADER = re.compile(r"^\s*\[([^\]]+)\]\s*(#.*)?$")
 
 
+class _Removed:
+    """The value that takes a key out of its table: a setting whose absence is its measured default."""
+
+    def __repr__(self) -> str:
+        return 'REMOVED'
+
+
+REMOVED = _Removed()
+
+
 def _key_line(key: str) -> re.Pattern[str]:
     return re.compile(rf"^(\s*){re.escape(key)}\s*=\s*(.*?)(\s+#.*)?\s*$")
 
 
 def literal(value: object) -> str:
     """A TOML literal for the values the ship file uses."""
+    if value is REMOVED:
+        return "(removed)"  # a proof line's word: never written into the file (edit takes the line out)
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
@@ -1246,9 +1258,20 @@ def literal(value: object) -> str:
 
 
 def edit(text: str, table: str, key: str, value: object) -> str:
-    """Return ``text`` with ``key = value`` set in ``[table]``, every other line kept."""
+    """Return ``text`` with ``key = value`` set in ``[table]``, every other line kept. ``REMOVED`` takes the key's one
+    line out of the table instead, and leaves a table or a file without it as it is."""
     lines = StringIO(text).readlines()
     start, end = _table_span(lines, table)
+    if value is REMOVED:
+        if start is None:
+            return text
+        pattern = _key_line(key)
+        for index in range(start + 1, end):
+            line = lines[index].rstrip("\r\n")
+            if pattern.match(line) and _toml_boundary(lines, start, index):
+                del lines[index]
+                return "".join(lines)
+        return text
     rendered = literal(value)
     newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
     if start is None:

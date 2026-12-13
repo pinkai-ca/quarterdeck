@@ -43,7 +43,7 @@ EMPTY = framed('› Ask Codex to do anything')
 def test_the_framed_empty_composer_reads_empty_and_idle():
     screen = NATIVE.screen(EMPTY)
     assert (screen.box, screen.working, screen.unknown, screen.interruption) == ('', False, None, None)
-    assert screen.shows == {'model': 'gpt-6.2-sol', 'effort': 'high'}
+    assert screen.shows == {'model': 'gpt-6.2-sol', 'effort': 'high', 'service_tier': 'standard'}
 
 
 @pytest.mark.parametrize(('rows', 'box'), [
@@ -113,7 +113,7 @@ def test_the_folder_trust_question_is_never_a_box():
 
 
 def test_the_framed_empty_composer_reads_empty_and_idle_with_the_declared_model():
-    assert NATIVE.screen(EMPTY).shows == {'model': 'gpt-6.2-sol', 'effort': 'high'}
+    assert NATIVE.screen(EMPTY).shows == {'model': 'gpt-6.2-sol', 'effort': 'high', 'service_tier': 'standard'}
 
 
 @pytest.mark.parametrize(('shown', 'read'), [

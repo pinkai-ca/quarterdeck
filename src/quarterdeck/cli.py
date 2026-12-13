@@ -444,6 +444,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("changes", nargs="*", metavar="KEY=VALUE", help="model=…, effort=…, pool=a,b, up=true")
     p.add_argument("--adopt", action="store_true", help="write what the seat is running into the ship file")
     p.add_argument("--declare", action="store_true", help="edit the seat declaration, including a one-pool list")
+    p.add_argument("--on-operator-word", action="store_true",
+                   help="the desk only, on a tended ship: a live program setting on the operator's own word, recorded "
+                        "with the act")
     p = verb("controls", cmd_controls, "list a seat's controls with the form each has")
     p.add_argument("seat", nargs="?", help="default: this seat (QD_SEAT)")
     p.add_argument("--harness", choices=harnesses.NAMES, help="read a program's capabilities without a ship")
@@ -1250,17 +1253,30 @@ def cmd_credential(args: argparse.Namespace) -> str:
 
 
 def cmd_set(args: argparse.Namespace) -> list[str]:
+    from . import tended_access
+    word = getattr(args, 'on_operator_word', False)
+    if word and tended_access.actor() is None:
+        raise ShipError("--on-operator-word is the desk's, on a tended ship alone; nothing was set")
     return set_seat(load_ship(args), args.seat, list(args.changes), adopt_running=args.adopt,
-                    declaration_edit=getattr(args, 'declare', False))
+                    declaration_edit=getattr(args, 'declare', False), operator_word=word)
 
 
 def set_seat(ship: shipmod.Ship, name: str | None, changes: list[str], *, adopt_running: bool = False,
-             declaration_edit: bool = False) -> list[str]:
+             declaration_edit: bool = False, operator_word: bool = False) -> list[str]:
     """The qd set selection/write/application path, also used by setup's existing-seat edits."""
     if name and "=" in name:  # qd set model=x from inside a seat: the seat is this one
         changes.insert(0, name)
         name = None
     seat = seat_of(ship, this_seat(ship, name))
+    from . import tended_access
+    if (actor := tended_access.actor()) is not None:
+        # The target's own copy proves it again, for this seat: its live settings alone, never in a human's session.
+        if (refused := tended_access.authority(ship, actor, 'set', seat, word=operator_word)) is not None:
+            raise ShipError(refused)
+        if adopt_running or declaration_edit or not changes or any(
+                change.partition('=')[0].removeprefix('settings.') not in tended_access.LIVE_SET_KEYS
+                for change in changes):
+            raise ShipError(f"qd set on a tended ship sets only {', '.join(sorted(tended_access.LIVE_SET_KEYS))}")
     if adopt_running:
         return adopt(ship, seat)
     if not changes:
@@ -1288,7 +1304,25 @@ def set_seat(ship: shipmod.Ship, name: str | None, changes: list[str], *, adopt_
         parsed.append((table, key, raw))
     # One edit: a seat's program and its pool are only valid together, so all are validated and written at once.
     from . import compaction
-    edits = [(table, key, parse_value(raw)) for table, key, raw in parsed]
+
+    # Each value is checked against its adapter's declared choices before anything is written, so a malformed control
+    # is never saved, even for a seat that is down: the adapter it will run under, where this edit switches it.
+    switched = next((raw for _, key, raw in parsed if key == 'harness'), None)
+    adapter = seat.harness
+    if switched is not None:
+        adapter = harnesses.get(switched) if switched in harnesses.NAMES else None
+    for table, key, raw in parsed:
+        if adapter is not None and (control := adapter.control(key)) is not None and (
+                refused := adapter.written_value_error(control, raw)) is not None:
+            raise ShipError(f"{key}={raw!r} is not one of {adapter.name}'s declared choices: {refused}; nothing was written")
+
+    def declared(table, key, raw):
+        # A program setting whose ship-file form its adapter declares (a tier whose standard is the key's absence).
+        if table.endswith('.settings') and (form := (adapter or seat.harness).declared_setting(key, raw)) is not None:
+            return form
+        return parse_value(raw)
+
+    edits = [(table, key, declared(table, key, raw)) for table, key, raw in parsed]
     if any(key in {'model_mode', 'effort_mode'} for _, key, _ in edits):
         candidate = ship.file.read_text()
         for table, key, value in edits:
@@ -1311,7 +1345,7 @@ def set_seat(ship: shipmod.Ship, name: str | None, changes: list[str], *, adopt_
         if key == "pool":
             proofs.append(pool_order_guidance(ship, seat, raw, switching=switching))
         else:
-            proofs.append(apply_control(ship, seat, key, raw))
+            proofs.append(apply_control(ship, seat, key, raw, operator_word=operator_word))
     return proofs
 
 
@@ -1395,7 +1429,7 @@ def pool_order_guidance(ship: shipmod.Ship, seat: seatmod.Seat, raw: str, *, swi
             f"and its next launch takes {where}")
 
 
-def apply_control(ship: shipmod.Ship, seat: seatmod.Seat, key: str, value: str) -> str:
+def apply_control(ship: shipmod.Ship, seat: seatmod.Seat, key: str, value: str, *, operator_word: bool = False) -> str:
     """Hand a written change to the service, or say when the declaration is used."""
     if key in {'model_mode', 'effort_mode'}:
         return f"  {key} written; qd restart {seat.name} applies it"
@@ -1415,15 +1449,29 @@ def apply_control(ship: shipmod.Ship, seat: seatmod.Seat, key: str, value: str) 
         return f"  {key} written; {seat.name} is down: qd up {seat.name} --fresh applies it"
     if key in RESTART_CONTROLS:
         return f"  {key} written; qd {RESTART_CONTROLS[key]} {seat.name} applies it"
-    if key not in shipmod.SEAT_KEYS:
+    if key not in shipmod.SEAT_KEYS and (control is None or control.session is None):
         return f"  {key} written under [seats.{seat.name}.settings]; qd restart {seat.name} passes it to the program"
     if control is None or control.session is None:
         return f"  {key} written; qd restart {seat.name} applies it"
+    # Deferred is written for the next start, never typed later by itself. A program whose resumed conversation
+    # keeps its own settings takes it at a fresh start; a resume may keep what the conversation had.
+    fresh_only = getattr(seat.harness, 'decisive_controls', False)
+    later = f"a fresh start of {seat.name} takes it, and a resumed conversation may keep its own"
+    # Only the command the running version may carry is ever named or typed: none for a value the launch takes but
+    # no live command does (an effort outside that version's live choices), nor for another or an unknown version.
+    command = seat.harness.session_command(control, value, seat.harness.running_version(seat)) if seat.is_up else None
     if seat.session.human:
-        return f"  {key} written; the ship sends no controls into a human's session: qd restart {seat.name} applies it, or type {control.command(value)} there"
+        guidance = f", or type {command} there" if command else ""
+        return (f"  {key} written; the ship sends no controls into a human's session: "
+                f"{later if fresh_only else f'qd restart {seat.name} applies it'}{guidance}")
     if not seat.is_up:
-        return f"  {key} written; {seat.name} is down, so qd up {seat.name} applies it"
-    return "  " + service.request(ship.runtime, "control", seat=seat.name, name=key, value=value)
+        return (f"  {key} written; {seat.name} is down: {later}" if fresh_only else
+                f"  {key} written; {seat.name} is down, so qd up {seat.name} applies it")
+    if fresh_only and command is None:
+        return f"  {key} written; {seat.name}'s program has no measured live form of {key}={value}: {later}"
+    word = {'on_operator_word': True} if operator_word else {}  # recorded with the act, for the service to prove
+    return "  " + service.request(ship.runtime, "control", seat=seat.name, name=key, value=value, **actor_field(),
+                                  **word)
 
 
 def cmd_controls(args: argparse.Namespace) -> Reading:
