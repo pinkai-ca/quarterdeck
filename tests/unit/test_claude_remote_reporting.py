@@ -185,3 +185,91 @@ def test_a_saved_notification_is_replayed_unchanged(posting):
     bodies = report([line])
     assert bodies['captain'] == saved['captain']
     assert ', baseline unproved (no proved connection).' in bodies['desk']
+
+
+def test_every_unobserved_exclusion_is_that_exclusion_and_other_gaps_stay_missing():
+    state = attempt_with({}, observed=False)
+    lines = state.missing()
+    assert 'remote-wake' in forms.EXCLUSIONS and len(forms.EXCLUSIONS) == 4
+    for name in forms.EXCLUSIONS:
+        assert qualification.case_line(name, forms.EXCLUDED) in lines
+        assert not any(line.startswith(f'{name}: missing observation') for line in lines)
+    for name in ('bash-timed', 'remote-resume', 'manual-compact'):
+        assert name not in forms.EXCLUSIONS
+        assert qualification.case_line(name, 'missing observation') in lines
+    assert state.observed == {}
+
+
+def test_an_observed_exclusion_is_not_relabeled():
+    state = attempt_with({}, observed=False)
+    state.observed['remote-wake'] = seen = object()
+    lines = state.missing()
+    assert not any(line.startswith('remote-wake:') for line in lines)
+    for name in forms.EXCLUSIONS:
+        if name != 'remote-wake':
+            assert qualification.case_line(name, forms.EXCLUDED) in lines
+    assert state.observed == {'remote-wake': seen}
+
+
+def test_an_error_or_a_hold_on_an_exclusion_stays_that_reason():
+    state = attempt_with({}, observed=False)
+    state.errors['usage-refusal'] = 'form differs'
+    state.holds['remote-wake'] = 'explicit hold'
+    state.hold_branches['remote-wake'] = (('baseline', 'connected'),)
+    lines = state.missing()
+    assert qualification.case_line('usage-refusal', 'form differs') in lines
+    assert qualification.case_line('remote-wake', 'explicit hold', (('baseline', 'connected'),)) in lines
+    assert qualification.case_line('reactive-compact', forms.EXCLUDED) in lines
+    assert qualification.case_line('terminal-overload', forms.EXCLUDED) in lines
+    for name in ('usage-refusal', 'remote-wake'):
+        assert qualification.case_line(name, forms.EXCLUDED) not in lines
+    assert state.observed == {}
+    state.errors['remote-wake'] = 'bytes do not match'
+    lines = state.missing()
+    assert qualification.case_line('remote-wake', 'bytes do not match') in lines
+    assert not any('explicit hold' in line for line in lines)
+
+
+def test_a_completed_fill_reports_the_gap_and_not_the_exclusions():
+    state = attempt_with({}, observed=False)
+    state.candidate = forms.Artifact('2.1.332', 'ab' * 32)
+    state.observed = {case.name: object() for case in forms.CASES
+                      if case.name not in forms.EXCLUSIONS and case.name != 'bash-timed'}
+    state.exclude()
+    assert state.missing() == (qualification.case_line('bash-timed', 'missing observation'),)
+    assert {name: state.observed[name].source for name in forms.EXCLUSIONS} == dict.fromkeys(forms.EXCLUSIONS,
+                                                                                               forms.EXCLUDED)
+
+
+def _sentence(body, marker):
+    sentence = body.split(marker, 1)[1].split('.', 1)[0]
+    return [name.strip() for name in sentence.split(',') if name.strip()]
+
+
+def test_a_held_report_names_exclusions_apart_from_missing_evidence(posting):
+    report, _ = posting
+    lines = [qualification.case_line(name, forms.EXCLUDED) for name in forms.EXCLUSIONS]
+    lines.append(qualification.case_line('bash-timed', 'missing observation'))
+    bodies = report(lines)
+    expected = ', '.join(forms.EXCLUSIONS)
+    for body in bodies.values():
+        assert _sentence(body, 'Evidence is still needed for ') == ['bash-timed']
+        assert f'Contract exclusions: {expected}.' in body
+        assert 'missing observation' not in body
+        for name in forms.EXCLUSIONS:
+            assert f'Evidence is still needed for {name}' not in body
+
+
+def test_a_held_report_keeps_an_error_or_a_hold_out_of_the_exclusion_list(posting):
+    report, _ = posting
+    lines = [
+        qualification.case_line('remote-wake', 'explicit hold', (('baseline', 'connected'),)),
+        qualification.case_line('usage-refusal', 'form differs'),
+        qualification.case_line('bash-timed', 'missing observation'),
+        *[qualification.case_line(name, forms.EXCLUDED)
+          for name in forms.EXCLUSIONS if name not in ('remote-wake', 'usage-refusal')],
+    ]
+    body = next(iter(report(lines).values()))
+    assert _sentence(body, 'Evidence is still needed for ') == ['remote-wake', 'bash-timed', 'usage-refusal']
+    assert _sentence(body, 'Contract exclusions: ') == ['reactive-compact', 'terminal-overload']
+    assert 'explicit hold' not in body and 'form differs' not in body

@@ -430,7 +430,11 @@ An exclusion is a `contract exclusion` source whose evidence digest binds
 the contract, the case and that hold. Admission accepts one for those four
 names alone, and refuses any other case's exclusion or an altered record.
 The attempt fills them only where nothing observed the case, so a witnessed
-or native form stands as itself.
+or native form stands as itself. A held attempt that stops before that fill
+does not record one. Its report labels each unobserved name from that table
+as a contract exclusion, never as missing evidence, and an error or an
+explicit hold on the case stays that reason. Any other unobserved case stays
+missing evidence.
 
 Contract revision 3 requires these readiness, turn and remote proofs.
 Earlier claims remain spent. Earlier receipts do not supply revision 3

@@ -617,7 +617,9 @@ def test_prior_receipt_must_match_declared_digest_case_and_artifact(world):
     path.chmod(0o600)
     path.write_bytes(path.read_bytes() + b' ')
     path.chmod(0o400)
-    assert run(world, prior=proof).details[0].startswith('busy-watch: same-digest witness receipt')
+    result = run(world, prior=proof)
+    assert result.details[0].startswith('busy-watch: same-digest witness receipt')
+    assert [line.split(':', 1)[0] for line in result.details] == ['busy-watch']
 
 
 def test_earlier_contract_receipts_remain_on_disk_without_admitting_or_retrying(world):
@@ -2116,6 +2118,68 @@ def test_the_trace_names_the_kinds_the_reader_knows():
 
 
 # -- the four approved exclusions (contract 4) ----------------------------------------------------------------------
+
+def _held_at_resume(ticket):
+    if ticket.step == forms.Step.CANDIDATE_RESUME:
+        raise qualification.Stop('sign-in required')
+
+
+def test_a_held_stop_labels_every_unobserved_exclusion_and_keeps_a_real_gap(world):
+    prior = witnesses(world, forms.BY_NAME.keys() - DIRECT - forms.EXCLUSIONS.keys())
+    result = run(world, Transport(world, before=_held_at_resume), prior=prior)
+    assert (result.state, result.stage, result.details[0]) == ('held', forms.Step.CANDIDATE_RESUME, 'sign-in required')
+    assert 'remote-wake' in forms.EXCLUSIONS
+    for name in forms.EXCLUSIONS:
+        assert qualification.case_line(name, forms.EXCLUDED) in result.details
+        assert not any(line.startswith(f'{name}: missing observation') for line in result.details)
+    assert qualification.case_line('bash-timed', 'missing observation') in result.details
+    assert qualification.case_line('candidate-pin', 'missing observation') in result.details
+    assert not any(line.startswith('baseline-pin:') or line.startswith('busy-watch:') for line in result.details)
+    assert not (world.folder / 'admission.json').exists()
+
+
+def test_a_transport_failure_labels_the_same_unobserved_exclusions(world):
+    def fail(ticket):
+        if ticket.step == forms.Step.CANDIDATE_RESUME:
+            raise RuntimeError('synthetic transport')
+
+    prior = witnesses(world, forms.BY_NAME.keys() - DIRECT - forms.EXCLUSIONS.keys())
+    result = run(world, Transport(world, before=fail), prior=prior)
+    assert result.details[0] == 'private transport failed'
+    for name in forms.EXCLUSIONS:
+        assert qualification.case_line(name, forms.EXCLUDED) in result.details
+    assert qualification.case_line('remote-resume', 'missing observation') in result.details
+
+
+def test_a_witnessed_exclusion_stays_unlabeled_on_a_held_stop(world):
+    def stop(ticket):
+        if ticket.step == forms.Step.CANDIDATE_RESUME:
+            raise qualification.Stop('sign-in required')
+
+    prior = witnesses(world, (forms.BY_NAME.keys() - DIRECT - forms.EXCLUSIONS.keys()) | {'remote-wake'})
+    result = run(world, Transport(world, before=stop), prior=prior)
+    assert not any(line.startswith('remote-wake:') for line in result.details)
+    for name in forms.EXCLUSIONS:
+        if name != 'remote-wake':
+            assert qualification.case_line(name, forms.EXCLUDED) in result.details
+
+
+def test_an_evidence_hold_names_the_gap_and_not_the_filled_exclusions(world):
+    def drop_bash(item):
+        return None if item.observation.name == 'bash-timed' else item
+
+    prior = witnesses(world, forms.BY_NAME.keys() - DIRECT - forms.EXCLUSIONS.keys())
+    result = run(world, Transport(world, modify=drop_bash), prior=prior)
+    assert result.state == 'held' and result.stage == 'evidence'
+    assert result.details == (qualification.case_line('bash-timed', 'missing observation'),)
+    assert not (world.folder / 'admission.json').exists()
+
+
+def test_a_completed_result_keeps_its_evidence_line(world):
+    result = run(world)
+    assert result.state == EVIDENCE_STATE
+    assert result.details == (EVIDENCE_DETAIL,)
+
 
 def test_an_attempt_admits_the_four_exclusions_by_name_and_no_other(world):
     prior = witnesses(world, forms.BY_NAME.keys() - DIRECT - forms.EXCLUSIONS.keys())

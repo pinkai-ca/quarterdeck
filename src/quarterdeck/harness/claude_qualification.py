@@ -532,9 +532,19 @@ class Attempt:
                 self.observed[name] = forms.excluded(name, self.candidate)
 
     def missing(self):
-        return tuple(case_line(case.name, self.errors[case.name]) if case.name in self.errors
-                     else case_line(case.name, self.holds[case.name], self.hold_branches.get(case.name, ()))
-                     if case.name in self.holds else case_line(case.name, 'missing observation')
+        """Cases still unproved, in contract order. An error, then an explicit hold, is that reason. An unobserved
+        name in the shared table forms.EXCLUSIONS is that exclusion. Every other unobserved case is missing evidence.
+        An observed case stands as itself and is named here only when its observation was rejected."""
+        def reason(name):
+            if name in self.errors:
+                return self.errors[name], ()
+            if name in self.holds:
+                return self.holds[name], self.hold_branches.get(name, ())
+            if name in forms.EXCLUSIONS:
+                return forms.EXCLUDED, ()
+            return 'missing observation', ()
+
+        return tuple(case_line(case.name, *reason(case.name))
                      for case in forms.CASES if case.name not in self.observed or case.name in self.errors)
 
     def remote_holds(self):
@@ -994,7 +1004,11 @@ def report_hold(ship, digest, result, *, attempt=1):
                 return
             store = post.Store(ship.runtime)
             # Reconstruct safe detail from the contract. Native text and paths never leave the attempt.
-            names = [name for name in forms.BY_NAME if any(line.startswith(name + ':') for line in result.details)]
+            # An unobserved exclusion is labeled from forms.EXCLUSIONS. It is not missing evidence. An error or an
+            # explicit hold on that case keeps its own line and stays with the other gaps.
+            labeled = [name for name in forms.EXCLUSIONS if case_line(name, forms.EXCLUDED) in result.details]
+            names = [name for name in forms.BY_NAME if name not in labeled
+                     and any(line.startswith(name + ':') for line in result.details)]
             reason = next((line for line in result.details if line in SAFE_STOPS), None)
             details = f' The reason was {reason}.' if reason else ''
             cause = next((line.removeprefix(LAUNCH_CHECK) for line in result.details if line in LAUNCH_LABELS), None)
@@ -1002,6 +1016,8 @@ def report_hold(ship, digest, result, *, attempt=1):
                 details += f' The launch check that failed was {cause}.'
             if names:
                 details += f' Evidence is still needed for {", ".join(names)}.'
+            if labeled:
+                details += f' Contract exclusions: {", ".join(labeled)}.'
             try:
                 totals = spend(folder.path)
             except ValueError:
