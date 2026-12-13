@@ -543,6 +543,24 @@ def _child(chain, data, launch, rows, judge=PLAIN):
         and when(row['timestamp']) >= max(endings[0], when(result['timestamp'])) for row in rows))
 
 
+# The pointer's and the native file's names for one bridge, as 2.1.331 writes them (measured 13 Dec 2026 on two live
+# seats, structure only): the record's pointer 'cse_' + B, the native sessions/<pid>.json and the status URL's last
+# segment 'session_' + B, one 24-character base62 body B. No other spelling is the same bridge.
+BRIDGE_BODY = re.compile(r'[0-9A-Za-z]{24}')
+POINTER_PREFIX, NATIVE_PREFIX = 'cse_', 'session_'
+
+
+def same_bridge(own, named) -> bool:
+    """Whether the pointer's bridge id OWN names the bridge NAMED: the same id, or the measured prefix pair."""
+    if own == named:
+        return True  # as before: with no bridge to name, the pointer names its own (bridge_triples)
+    if not isinstance(own, str) or not isinstance(named, str):
+        return False
+    body = own.removeprefix(POINTER_PREFIX)
+    return (own.startswith(POINTER_PREFIX) and named == NATIVE_PREFIX + body
+            and BRIDGE_BODY.fullmatch(body) is not None)
+
+
 def bridge_triples(rows, session, launch, bridge=None):
     """Each bridge-session row of SESSION with the two rows after it, by index: (index, whether it is the measured
     native pointer, whether it names BRIDGE (its own, when BRIDGE is None), whether the next row is this launch's
@@ -561,9 +579,11 @@ def bridge_triples(rows, session, launch, bridge=None):
                          and isinstance(url := status.get('url'), str) and url.rstrip('/').endswith('/' + named)
                          and _fresh(status, launch, session) and bridge_status_shape(status, status.get('parentUuid'))
                          and (status['parentUuid'] is None or status['parentUuid'] in previous))
-        event = (bridge_link_event(snapshot, snapshot=True) or None
+        # The link event right after the status: the snapshot envelope, or the plain data-flow v1 envelope that
+        # 2.1.331 writes there (measured 13 Dec 2026), each with its one RemoteControlLinked record.
+        event = (bridge_link_event(snapshot, snapshot=True) or bridge_link_event(snapshot) or None
                  if status_ok and snapshot.get('sessionId') == session else None)
-        found.append((index, measured, own == named, status_ok, event))
+        found.append((index, measured, same_bridge(own, named), status_ok, event))
     return found
 
 
