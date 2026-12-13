@@ -47,6 +47,30 @@ def register_reviewed_retry(verb, run):
                    help="2 (the default): the reviewed retry; 3: the one reviewed third attempt, after the retry held")
     p.set_defaults(retry_source=source)
 
+
+PUBLICATION_PROGRAMS = ('claude',)  # the programs whose reviewed results are published through the common core
+
+
+def register_reviewed_publication(verb, publish, revert):
+    """Bind the program's reviewed publication and its revert to the common publication core; the commands
+    themselves (cli) know no program."""
+    def source():
+        from . import claude_publication
+        return claude_publication
+
+    p = verb('release-publish-claude-reviewed', publish,
+             "make a reviewed Claude Code release check's result the next launches' default, once, on its original review")
+    p.add_argument('digest', help="the staged executable's SHA-256, as its attempts name it")
+    p.add_argument('--admission', required=True, metavar='SHA256', help="the attempt's exact terminal admission digest")
+    p.add_argument('--attempt', type=int, choices=(2, 3), required=True, help='the reviewed attempt whose result it is')
+    p.add_argument('--review', required=True, metavar='MESSAGE', help="the captain's original review message id, in full")
+    p.set_defaults(publication_source=source, publication_program=PUBLICATION_PROGRAMS[0])
+    p = verb('release-revert-claude-publication', revert,
+             "take back one reviewed Claude Code publication by its exact commit")
+    p.add_argument('commit', help='the publication commit, all 40 hexadecimal characters')
+    p.set_defaults(publication_source=source, publication_program=PUBLICATION_PROGRAMS[0])
+
+
 def rehearsal(program):
     """The uncounted release rehearsal's adapter for PROGRAM, or None."""
     if program == 'codex':

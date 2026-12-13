@@ -362,6 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--retry-proof', metavar='REVIEW', help='use the next reviewed qualification of the exact retained artifact')
     from .harness import release_sources
     release_sources.register_reviewed_retry(verb, cmd_release_qualify_retry)
+    release_sources.register_reviewed_publication(verb, cmd_release_publish_reviewed, cmd_release_revert_publication)
     p = verb('release-unfreeze', cmd_release_review, 'release a frozen wave after operator review')
     p.set_defaults(review_verb='release-unfreeze')
     p.add_argument('program')
@@ -902,6 +903,60 @@ def _release_qualify_retry(args, ship, qualification, attempt) -> str:
         return f'the {name} held at {result.stage} ({result.details[0]}); it is spent, and {kept}'
     return (f'the {name} is claimed and its result is not known ({result.details[0]}); it is spent, and '
             'running this command again settles it')
+
+
+PUBLICATION_EXITS = {'published': 0, 'reverted': 0, 'refused': 2, 'held': 3}  # any other state: 1
+
+
+def _publication_act(args, ship, verb: str, fields: dict, act) -> str:
+    """One reviewed publication act, by an admitted caller (retry_caller.admit), recorded before it is taken and
+    after it, in its own record beside the retry's: nothing is taken unrecorded. The act is the common core's, which
+    its registration names (release_sources); its Outcome's state decides the exit code."""
+    from . import retry_caller
+    from .servicectl import process_start
+
+    program = args.publication_program
+
+    caller = retry_caller.admit(ship)
+    asked = dict(act='asked', verb=verb, caller=caller.seat or 'operator', how=caller.how, pid=os.getpid(),
+                 start=process_start(os.getpid()), **fields)
+    retry_caller.record(ship, program, asked, journal=retry_caller.PUBLICATIONS)  # its failure takes nothing
+
+    def after(entry):  # never raises past the act: its own answer, code or exception stands
+        if not retry_caller.record_after(ship, program, {**asked, 'act': 'outcome', **entry}):
+            sys.stderr.write(retry_caller.UNRECORDED_WARNING + '\n')
+
+    try:
+        try:
+            core = args.publication_source()
+        except ImportError:
+            raise ShipError('the common publication is not installed here; nothing was published or reverted') from None
+        outcome = act(core)
+    except BaseException as error:
+        after({'raised': error.__class__.__name__})
+        raise
+    args.exit_code = PUBLICATION_EXITS.get(outcome.state, 1)
+    after({'state': outcome.state, 'result_commit': outcome.commit, 'exit': args.exit_code,
+           'outcome': outcome.message[:retry_caller.OUTCOME_CHARS]})
+    return f'{outcome.state}: {outcome.message}' + (f' ({outcome.commit})' if outcome.commit else '')
+
+
+def cmd_release_publish_reviewed(args: argparse.Namespace) -> str:
+    ship = load_ship(args)
+    if not all(re.fullmatch(r'[0-9a-f]{64}', value or '') for value in (args.digest, args.admission)):
+        raise ShipError('the candidate and admission digests are each 64 lowercase hexadecimal characters')
+    return _publication_act(args, ship, 'publish', dict(digest=args.digest, admission=args.admission,
+                                                        attempt=args.attempt, review=args.review),
+                            lambda core: core.publish_reviewed(ship, args.digest, args.admission,
+                                                               attempt=args.attempt, review=args.review))
+
+
+def cmd_release_revert_publication(args: argparse.Namespace) -> str:
+    ship = load_ship(args)
+    if re.fullmatch(r'[0-9a-f]{40}', args.commit or '') is None:
+        raise ShipError('a publication is taken back by its exact commit: all 40 lowercase hexadecimal characters')
+    return _publication_act(args, ship, 'revert', dict(commit=args.commit),
+                            lambda core: core.revert(ship, args.commit))
 
 
 def cmd_release_qualify_authorized(args: argparse.Namespace) -> str:

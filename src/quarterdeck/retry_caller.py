@@ -26,6 +26,7 @@ from .ship import ShipError
 
 ROLE = 'first-officer'
 JOURNAL = 'retry-callers.jsonl'
+PUBLICATIONS = 'publish-callers.jsonl'  # the reviewed publication's and its revert's acts, beside it
 OUTCOME_CHARS = 300  # the command's own answer, bounded
 REFUSED = "a release check's reviewed retry is taken from an operator shell or by the first officer in that seat"
 
@@ -62,18 +63,69 @@ def admit(ship) -> Caller:
     return Caller(seat, 'QD_SEAT and its session' if claimed else 'its session, with QD_SEAT unset')
 
 
-def record(ship, program: str, entry: dict) -> None:
-    """Append one complete line to the program's retry caller record; raises ShipError when it cannot be written."""
+def record(ship, program: str, entry: dict, *, journal: str = JOURNAL) -> None:
+    """Append one complete line to the program's retry caller record (or another of its act records, ``journal``);
+    raises ShipError when it cannot be written."""
     from . import release_discovery as discovery
     line = json.dumps({'at': datetime.now(timezone.utc).isoformat(), **entry}, sort_keys=True) + '\n'
     try:
         with (discovery.directory(ship.runtime / 'program-releases', 0o700, create=True) as parent,
               discovery.directory(parent.path / program, 0o700, create=True) as folder):
-            fd = os.open(JOURNAL, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+            fd = os.open(journal, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                          dir_fd=folder.fd)
             try:
                 os.write(fd, line.encode())
             finally:
                 os.close(fd)
     except (OSError, discovery.UnownedFile) as error:
-        raise ShipError(f'the retry caller record cannot be written ({error.__class__.__name__}); nothing was taken')
+        kind = 'retry caller' if journal == JOURNAL else 'publication caller'
+        raise ShipError(f'the {kind} record cannot be written ({error.__class__.__name__}); nothing was taken')
+
+
+UNRECORDED_WARNING = 'qd: warning: the outcome of this act could not be recorded; the status line shows it'
+UNRECORDED = 'a reviewed release act has no recorded outcome'
+UNREADABLE = 'the reviewed release act record cannot be read'
+
+
+def record_after(ship, program: str, entry: dict, *, journal: str = PUBLICATIONS) -> bool:
+    """The line after an act: True when written. It never raises past the act, so the act's own answer, exit code or
+    exception stands; on failure the caller prints UNRECORDED_WARNING alone, and the status line reads the asked line
+    without its outcome (unrecorded)."""
+    try:
+        record(ship, program, entry, journal=journal)
+        return True
+    except ShipError:
+        return False
+
+
+def _ended(entry) -> bool:
+    from .servicectl import process_start
+    pid, start = entry.get('pid'), entry.get('start')
+    if type(pid) is not int or pid <= 0:
+        return True
+    current = process_start(pid)
+    return current is None or (isinstance(start, str) and current != start)
+
+
+def unrecorded(ship, program: str, *, journal: str = PUBLICATIONS) -> list[str]:
+    """The status line's alert, content-free: an act asked whose process has ended without its outcome line, or the
+    record unreadable. Nothing of the act is shown."""
+    path = ship.runtime / 'program-releases' / program / journal
+    try:
+        raw = path.read_bytes() if path.is_file() and not path.is_symlink() else b''
+    except OSError:
+        return [UNREADABLE]
+    try:
+        entries = [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
+    except (UnicodeError, ValueError):
+        return [UNREADABLE]
+    open_acts = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return [UNREADABLE]
+        key = (entry.get('pid'), entry.get('start'))
+        if entry.get('act') == 'asked':
+            open_acts[key] = entry
+        elif entry.get('act') == 'outcome':
+            open_acts.pop(key, None)
+    return [UNRECORDED] if any(_ended(entry) for entry in open_acts.values()) else []
