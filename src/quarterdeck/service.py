@@ -2788,6 +2788,8 @@ class Service:
                 return f'refused: {seat.name}: {why}; no deferred fresh start'
             if counted_record is not None and handoff_refresh.joined_record(seat) != counted_record:
                 return f'refused: {seat.name}: its joined record changed; no deferred fresh start'
+            acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=counted,
+                                     counted_record=counted_record, metadata=getattr(self, 'request_metadata', None))
         if pane is not None and not pane.dead:
             proved = reading if reading is not None else idle.reading(seat, explicit=True, relaunch=True)
             state, hold = proved
@@ -2798,8 +2800,6 @@ class Service:
                     if self is not None:
                         self.request_wait = ('turn-open', 'its counted handoff turn has not ended')
                     return None
-                acting = SimpleNamespace(request=getattr(self, 'request_path', None), handoff=handoff.id,
-                                         counted_record=counted_record)
                 runtime = seat.ship.runtime
                 _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), seat, order.id, Store(runtime),
                                                acting=acting)
@@ -2807,9 +2807,12 @@ class Service:
                     return f'refused: {seat.name}: {why}; no deferred fresh start'
                 if hold is not None and hold.dimension in ('queue-unrecorded', 'queue-pending', 'queue-unknown'):
                     hold = idle.check(state, explicit=True, ignore_waiting=True)
+                if (hold is not None and hold.dimension == 'tools-unknown' and acting.takeover is not None
+                        and state is not None and not state.active_tools and not state.open_tool):
+                    hold = None  # the same automatic revision must pass again under lifecycle and post admission
             if state is None or not seat.harness.waiting_for_human(state):
                 witness = getattr(proved, 'witness', idle.RECORD)
-                if hold is not None and released is not None:
+                if hold is not None and released is not None and (candidate is None or acting.takeover is None):
                     if counted is None:
                         hold = idle.release(seat, state, hold, released)
                     else:
@@ -2829,7 +2832,7 @@ class Service:
                 proof = seat.restart(strict=strict) if strict is not None else seat.restart()
             elif counted is not None:
                 proof = seat.fresh(explicit=getattr(seat, 'withdrawn_pool', None) is not None, counted=counted,
-                                   counted_record=counted_record)
+                                   counted_record=counted_record, counted_act=acting)
             elif getattr(seat, 'withdrawn_pool', None) is not None:
                 proof = seat.fresh(explicit=True)
             else:

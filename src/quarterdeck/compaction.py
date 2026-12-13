@@ -116,6 +116,7 @@ def release(data, reason):
         data['used'].append(data['reserved'])
     data.update(reserved=None, handoff_digest=None, ready=None, attestation=None, reason=reason)
     data.pop('witness', None)
+    data.pop('manual', None)
 
 
 def disarm(seat, reason='ordinary lifecycle action; prepare a current handoff', *, adopt_successor=False):
@@ -589,6 +590,12 @@ ARM_UNCERTAINTIES = ('task notification queue unresolved', 'input queued', 'reco
                      'screen interrupted', 'program starting')
 
 
+def _posting_turn(seat, record, reading):
+    info = record.stat()
+    return dict(record=str(record), file=[info.st_dev, info.st_ino], conversation=reading.conversation,
+                turn=reading.turn, input_at=reading.state.last_input_at.isoformat(), start=seat.launched().start)
+
+
 def _counted_turn(seat, data, record, reading):
     """Under post admission, only the crew reply the carriage proves, still reserved in this attested turn."""
     from . import delivery_hold, handoff_refresh
@@ -605,11 +612,8 @@ def _counted_turn(seat, data, record, reading):
                 or not handoff_refresh.threshold_reserves(seat, store.get(reply.re), reply, data)):
             return False
         evidence = delivery_hold.publication(delivery_hold.load(runtime, seat.name), reply.id)
-        info = record.stat()
-        latest = reading.state.last_input_at
-        turn = dict(record=str(record), file=[info.st_dev, info.st_ino], conversation=reading.conversation,
-                    turn=reading.turn, input_at=latest.isoformat(), start=seat.launched().start)
-        return evidence is not None and latest <= reply.at and evidence.get('turn') == turn
+        return (evidence is not None and reading.state.last_input_at <= reply.at
+                and evidence.get('turn') == _posting_turn(seat, record, reading))
     except (ShipError, OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
@@ -767,6 +771,47 @@ def obstruction(seat, data, record, reading):
             or (screen.box != '' or screen.queued) and not counted()):
         return 'composer/queue not proved empty and idle'
     return None
+
+
+def manual_ready(seat, data, store, selected, screen):
+    """Prove the gate's execution-unknown result again for this exact armed crew turn.
+
+    The counted fresh check owns the independent holds, including protected work and other lifecycle requests.
+    The gate's saved label alone cannot establish the turn, the automatic control or current execution.
+    """
+    from dataclasses import replace
+    from . import handoff_refresh, idle
+
+    order, handoff, evidence = selected
+    ready, intent = data['ready'], data['attestation']
+    if (seat.session.human or not seat.spec.up or screen.unknown or data.get('reading_unknown')
+            or data['transition'] is not None
+            or not ready or not intent or intent.get('refused') or not intent['revision'] or intent['binding'] != ready
+            or not isinstance(data.get('manual'), str) or not data['manual'].startswith(GATE_UNKNOWN)
+            or not handoff_refresh.threshold_reserves(seat, order, handoff, data)):
+        return False
+    report = decode(intent['report'])
+    if (refusal(seat.name, data, report) or report.kind != 'report' or store.get(report.id) != report
+            or report.at < handoff.at):
+        return False
+    record, reading, launched = current(seat)
+    if (not reading.complete or not reading.turn or not reading.state.last_input_at
+            or reading.count < seat.spec.fresh_after_compactions or reading.count != data['count']
+            or data['source_launch'] != key_for(launched)
+            or data['source'] != dict(record=str(record), harness=seat.spec.harness, conversation=reading.conversation)
+            or not reading.matches_prefix(data['extent'], data['digest'])
+            or not valid_binding(seat, data, reading, ready)
+            or evidence.get('turn') != _posting_turn(seat, record, reading)):
+        return False
+    # Only waiting input has already been lifted. A known tool, even beside an unknown one, still holds.
+    state = replace(reading.state, queued=(), queue_error=None)
+    hold = idle.check(state)
+    if (not hold or hold.dimension != 'tools-unknown' or state.active_tools or state.open_tool
+            or not state.completed_turns or not state.completed_turns[-1].ended
+            or report.at > state.completed_turns[-1].ended):
+        return False
+    _, hold, _ = idle.second(seat, state, hold, screen=screen)
+    return hold is not None and hold.dimension == 'tools-unknown'
 
 
 def carried_handoff(seat, data):

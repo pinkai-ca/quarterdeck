@@ -2735,6 +2735,9 @@ class Seat:
             from . import end_proof
             # the last step, after every other hold: nothing has ended yet
             if proving.get('handoff') is None:
+                if proving['verb'] == 'fresh':
+                    from . import handoff_refresh
+                    handoff_refresh.require_unarmed(self)
                 proving['blind'] = end_proof.require(self, proving['verb']).blind
             else:
                 self._require_counted_handoff(proving)
@@ -3026,10 +3029,8 @@ class Seat:
         from . import end_proof, handoff_refresh, write_bound
         runtime = self.ship.runtime
         write_bound.require_clear(self)
-        acting = SimpleNamespace(request=getattr(self, 'acting_request', None), handoff=proving['handoff'],
-                                 counted_record=proving.get('counted_record'))
         _, why = handoff_refresh.check(SimpleNamespace(runtime=runtime), self, proving['order'],
-                                       post.Store(runtime), own=proving['order'], acting=acting)
+                                       post.Store(runtime), own=proving['order'], acting=proving['acting'])
         if why is not None:
             raise end_proof.Held(end_proof.words(self, 'fresh', why, look=False))
 
@@ -3043,7 +3044,7 @@ class Seat:
         return proof + ("\n" + added if added else "")
 
     @resting_failover.reading_pass()
-    def fresh(self, *, explicit: bool = False, recheck=None, counted=None, counted_record=None) -> str:
+    def fresh(self, *, explicit: bool = False, recheck=None, counted=None, counted_record=None, counted_act=None) -> str:
         """Relaunch without resume: a new conversation that begins with the brief and the open messages.
 
         What waits in the program is proved as for restart (end_proof)."""
@@ -3066,7 +3067,7 @@ class Seat:
                     store = post.Store(self.ship.runtime)
                     candidate, why = handoff_refresh.explicit_handoff(self, store, expected=counted)
                     if candidate is not None:
-                        proof = self._fresh_with_counted_handoff(store, candidate, start, counted_record)
+                        proof = self._fresh_with_counted_handoff(store, candidate, start, counted_record, counted_act)
                     elif counted is not None or why == handoff_refresh.COUNTED_UNSETTLED:
                         raise end_proof.Held(end_proof.words(self, 'fresh', why, look=False))
                     else:
@@ -3079,13 +3080,15 @@ class Seat:
             proof = f'{self.name} {resume_target.NEW_CONVERSATION} on the explicit fresh request.\n{proof}'
         return proof
 
-    def _fresh_with_counted_handoff(self, store, candidate, start, counted_record):
+    def _fresh_with_counted_handoff(self, store, candidate, start, counted_record, acting):
         from types import SimpleNamespace
         from . import end_proof, handoff_refresh
         order, handoff, held = candidate
-        self._end_proof.update(order=order.id, handoff=handoff.id, counted_record=counted_record)
-        acting = SimpleNamespace(request=getattr(self, 'acting_request', None), handoff=handoff.id,
-                                 counted_record=counted_record)
+        if acting is None:
+            request = getattr(self, 'acting_request', None)
+            acting = SimpleNamespace(request=request, handoff=handoff.id, counted_record=counted_record,
+                                     direct=request is None)
+        self._end_proof.update(order=order.id, handoff=handoff.id, acting=acting)
         desks = [spec.name for spec in self.ship.seats.values() if spec.role == 'desk']
         if len(desks) > 1:
             raise ShipError(f'{self.name}: the counted fresh start has more than one desk for its notices')

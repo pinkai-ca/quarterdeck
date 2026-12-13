@@ -425,7 +425,7 @@ def _request_delivery(seat, launched, store, order, handoff_at, attempts):
     return direct, tuple(batches.values()) if len(batches) == 1 else ()
 
 
-def lifecycle_hold(seat, *, acting=None, published=()) -> str | None:
+def lifecycle_hold(seat, *, acting=None, published=(), takeover=None) -> str | None:
     """Why the seat is held, or None. ``acting`` is a hand fresh start checking its own seat's handoff (end_proof):
     its own relaunch intent and its own request (``acting.request``) are not another change of it."""
     from . import compaction, fresh_handoff, recovery, refusal, relaunch_intent, write_bound
@@ -439,7 +439,7 @@ def lifecycle_hold(seat, *, acting=None, published=()) -> str | None:
                 and 'a relaunch of it is pending')
             or (compaction.lifecycle_pending(runtime, name, excluding=own)
                 and 'a request that could change it is pending, or a request cannot be read')
-            or compaction_hold(runtime, name, published=published)
+            or compaction_hold(runtime, name, published=published, takeover=takeover)
             or (fresh_handoff.active(runtime, name) and 'a conversation handoff of it is staged')
             or (refusal.launch_key(seat) in [event.get('launch')
                                              for event in refusal.conversations(refusal.load(runtime, name))]
@@ -499,6 +499,27 @@ def threshold_reserves(seat, request, handoff, data):
 
 def explicit_handoff(seat, store=None, *, expected=None, own=None):
     """Select from the live requests, then require this exact handoff's durable posting proof."""
+    candidate, why = _explicit_handoff(seat, store, expected=expected, own=own)
+    if candidate is None and expected is None and getattr(getattr(seat, 'spec', None), 'fresh_after_compactions', None):
+        require_unarmed(seat)  # the caller must not fall through to ordinary fresh
+    return candidate, why
+
+
+def require_unarmed(seat):
+    """An ordinary fresh cannot disarm a pending automatic start in place of proving its handoff."""
+    from . import compaction, end_proof
+    data = compaction.load(seat.ship.runtime, seat.name)
+    if data is None:
+        return
+    if data['transition'] is not None:
+        raise end_proof.Held('a compaction fresh start of it is claimed or unresolved')
+    if data['ready'] is not None or data['attestation'] is not None:
+        reply = post.short_of(data['reserved']) if '-' in (data['reserved'] or '') else 'unknown'
+        raise end_proof.Held(f'{seat.name}: its reply {reply} to its compaction request is not proved by its publication '
+                             'for this fresh start; nothing was ended')
+
+
+def _explicit_handoff(seat, store, *, expected, own):
     from . import compaction, delivery_hold
 
     try:
@@ -640,6 +661,29 @@ def _threshold_report(seat, order, handoff, held, reports):
             or held.get('clear_report') != delivery_hold.digest(report)):
         return None, 'its threshold report does not prove that protected work is clear on this handoff'
     return report, None
+
+
+def _can_take_over(seat, acting):
+    """A direct caller or the service's enqueue evidence, never the daemon's own environment."""
+    from . import request_queue, tended_access
+
+    if getattr(acting, 'direct', False):
+        caller = tended_access.caller()
+        if caller == seat.name:
+            return bool(request_queue.own_proof(seat.name, request_queue.launch_binding(seat)))
+    else:
+        meta = getattr(acting, 'metadata', None)
+        if not meta or meta.get('origin') != request_queue.launch_binding(seat):
+            return False
+        caller = meta.get('caller')
+        if caller == seat.name:
+            return request_queue.proved_own(seat.name, meta, meta['origin'])
+        if meta.get('expected_handoff') != acting.handoff:
+            return False
+        if tended_access.qualified(caller):
+            return tended_access.authority(seat.ship, caller, 'fresh', seat) is None
+    spec = seat.ship.seats.get(caller) if isinstance(caller, str) else None
+    return spec is not None and spec.role == 'systems'
 
 
 def check(service, seat, order_id, store, *, own=None, acting=None, evidence=None):
@@ -809,8 +853,23 @@ def check(service, seat, order_id, store, *, own=None, acting=None, evidence=Non
     # A threshold request and its handoff were read as exact immutable posts above. Their publication intents
     # may still await the journal's next housekeeping pass, but neither can publish anything different.
     published = (order.to_json(), handoff.to_json()) if threshold else ()
-    if held := lifecycle_hold(seat, acting=acting, published=published):
+    verified = None
+
+    def take_over(data):
+        nonlocal verified
+        from . import compaction
+        if not _can_take_over(seat, acting) or not compaction.manual_ready(seat, data, store, selected, screen):
+            return False
+        verified = data['attestation']
+        return True
+
+    if held := lifecycle_hold(seat, acting=acting, published=published, takeover=take_over if threshold else None):
         return None, f'it is held: {held}'
+    if explicit is not None:
+        # Keep the same automatic revision through the notice, the lifecycle claim and the admitted last check.
+        if getattr(acting, 'takeover', verified) != verified:
+            return None, 'its compaction readiness changed'
+        acting.takeover = verified
     resting_failover.require_clear(seat)
     if why := open_caller_request(service.runtime, seat.name, excluding=getattr(acting, 'request', None)):
         return None, why
@@ -1033,12 +1092,13 @@ def act(service, data) -> str:
                     'nothing was ended')
 
 
-def compaction_hold(runtime, name, *, published=()) -> str | None:
+def compaction_hold(runtime, name, *, published=(), takeover=None) -> str | None:
     """Why this seat's compaction journal holds a refresh, or None, read by compaction's own reader. It holds what
     could start or recover the seat, or publish its messages: a readiness ('ready'), the seat's automatic attestation,
     a claimed or unresolved fresh transition, saved intents not yet published or an unresolved error, and a journal
     that cannot be read. An open compaction request, a reserved handoff, a manual attestation, a disabled or finished
-    journal start nothing, so they do not hold: the refresh's disarm releases them, as any lifecycle act's does."""
+    journal start nothing, so they do not hold. Only the counted explicit act can prove a manual takeover of
+    the same readiness. Even that act cannot take over a transition, an unfinished intent or an error."""
     from . import compaction
     try:
         data = compaction.load(runtime, name)
@@ -1050,10 +1110,11 @@ def compaction_hold(runtime, name, *, published=()) -> str | None:
         return None
     if data.get('transition') is not None:
         return 'a compaction fresh start of it is claimed or unresolved'
-    if data.get('ready') is not None or data.get('attestation') is not None:
-        return 'a compaction fresh start of it is ready'
     if any(intent not in published for intent in data['intents']) or data.get('error') is not None:
         return 'its compaction record holds unfinished work'
+    if data.get('ready') is not None or data.get('attestation') is not None:
+        if takeover is None or not takeover(data):
+            return 'a compaction fresh start of it is ready'
     return None
 
 
