@@ -95,8 +95,9 @@ def test_the_generated_prompt_reads_as_the_measured_permission_prompt(ship):
     assert screen.interruption is PERMISSION_QUESTION and screen.box is None
     assert acts.desk_screen(screen, "claude") and desk_screens("claude") == (PERMISSION_QUESTION,)
     assert not acts.desk_screen(screen, "codex") and not acts.desk_screen(screen, None)
-    assert acts.guard(screen, choice="2. No", program="claude") == (
+    assert acts.guard(screen, choice="1. Yes", program="claude") == (
         "its screen is the measured 'permission prompt', which grants a permission"), "the guard assigns it the desk"
+    assert acts.guard(screen, choice="2. No", program="claude") is None, "its one-time No is a systems seat's too"
 
 
 @pytest.mark.parametrize("choice, key", [("2. No", "2"), ("1. Yes", "1")])
@@ -218,8 +219,9 @@ def test_the_desk_is_refused_when_the_seats_launch_changes_between_its_reads(shi
 
 
 def test_systems_stays_refused_on_the_desks_prompt_and_the_desk_is_told(ship):
+    """Its Yes stays the desk's; the one-time No is a systems seat's (tests/unit/test_systems_decline_once.py)."""
     svc, live = ship
-    line = press(svc, "2. No", "sentry")
+    line = press(svc, "1. Yes", "sentry")
     assert line.startswith("refused: its screen is the measured 'permission prompt', which grants a permission; ")
     assert DESK_TOLD in line and "the desk is told (" in line
     assert live["sent"] == [] and acts_of(svc.seat("crew")) == [] and len(told(svc.seat("crew"))) == 1

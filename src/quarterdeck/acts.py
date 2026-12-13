@@ -6,7 +6,9 @@ or type one line into a stalled seat's empty box. Only a caller whose seat the s
 ``systems`` may act, and never into a seat in a session marked human, whoever asks. The one exception is the
 desk's: the guard sends a measured permission prompt to the desk, so a declared desk seat may press a one-time
 Yes or No of exactly that screen (its adapter's ``desk_screens``) on a crew seat, through this same path, and
-nothing else. Each act is written to ``runtime/seats/<seat>/acts.jsonl`` before a key is sent, with the screen as
+nothing else. On that same screen a systems seat may press only its one-time No (``declines_once``): a plain No,
+which grants and trusts nothing; its Yes, every choice that lasts beyond the prompt and every row that is not a
+plain No stay refused and go to the desk as before. A trust prompt is not that screen: its No ends the program. Each act is written to ``runtime/seats/<seat>/acts.jsonl`` before a key is sent, with the screen as
 shown (bounded), the choice or line, the caller and the time, then once more with its outcome; nothing is sent
 when that record cannot be written. ``qd watch`` shows the last act.
 
@@ -339,6 +341,8 @@ def guard(screen, choice: str | None = None, line: str | None = None, program: s
         if known.click is not None and (choice is None or plain(choice) != plain(known.click)):
             return (f"its screen is the measured {known.name!r}, an account holder's question whose answer the orders "
                     f"fix: only {known.click!r} is pressed there")
+        if line is None and choice is not None and declines_once(screen, choice, program):
+            return None  # the measured permission prompt's one-time No: it grants and trusts nothing
         if found := _kind(known.name, SECURITY):
             return f"its screen is the measured {known.name!r}, which {found[0]}"
         if known.name == "login" and (choice is None or plain(choice) not in DECLINES):
@@ -441,6 +445,16 @@ def one_time(text: str, choice: str) -> bool:
     persists an approval or suppresses a later prompt."""
     words = POINTER.sub("", normalised(option(text, choice)))
     return bool(ONE_TIME.match(words)) and dict(KINDS)["allows a command always"].search(words) is None
+
+
+def declines_once(screen, choice: str, program: str | None) -> bool:
+    """A systems seat's one press on the measured permission prompt (the screen rule of 12 December
+    2026): the screen is a form its program's adapter names for the desk (desk_screen), and the option ``choice``
+    names is a one-time answer (one_time) whose whole words, its pointer, label and trailing key hint set aside, are
+    a plain No. A No that wraps on into more words (such as 'and tell the program what to do differently', which
+    opens a box to type into) is not that, nor is any Yes."""
+    return (desk_screen(screen, program) and one_time(screen.text, choice)
+            and plain(option(screen.text, choice)) == "no")
 
 
 def notices(seat) -> Path:
@@ -652,8 +666,9 @@ def _frame(door):
 
 def _settled(door, screen, *, countdown=False):
     """The same frame read again a moment later, or None: an act is made only on a screen that stands still. Only
-    for the desk's press on its own measured prompt (COUNTDOWN) is that prompt's ticking countdown, its program's
-    measured live element, the one change it stands; every other act needs the identical frame."""
+    for a press on the measured prompt that the guard has let through (COUNTDOWN: the desk's own one-time answer, or
+    a systems seat's one-time No) is that prompt's ticking countdown, its program's measured live element, the one
+    change it stands; every other act needs the identical frame."""
     from .door import SETTLE_SECONDS
     from .harness.capabilities import settled_frames
     time.sleep(SETTLE_SECONDS)
@@ -712,6 +727,7 @@ def press(service, seat, choice: str, caller: str | None) -> str:
     elif reason := guard(screen, choice=choice, program=seat.harness.name):
         told, owner = tell(service, seat, launched, caller, f"press {choice!r}", reason, screen)
         return _refusal(reason, owner, "pressed", told)
+    measured = as_desk or declines_once(screen, choice, seat.harness.name)  # the guard let it through, above
     terms = None if as_desk else accepts_terms(screen, choice, seat.harness.name)
     key = label_key(screen.text, choice) if screen.box is None else None  # a key into a drawn box would be typed
     how = None
@@ -724,7 +740,7 @@ def press(service, seat, choice: str, caller: str | None) -> str:
     if how is None:
         return (f"refused: {choice!r} names no key of its own and {seat.name}'s program takes no mouse; "
                 "nothing is pressed")
-    pane, screen = _settled(door, screen, countdown=as_desk)  # as_desk: authorized, on its measured prompt, above
+    pane, screen = _settled(door, screen, countdown=measured)  # authorized, on its measured prompt, above
     if screen is None:
         return f"refused: {seat.name}'s screen changed while it was read; nothing is pressed"
     if isinstance(screen, ProviderWaitScreen):
