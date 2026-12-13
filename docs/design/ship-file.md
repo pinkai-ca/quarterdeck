@@ -162,6 +162,18 @@ Here STARTED and RESULT are the SHA-256 of the first attempt's `started.json` an
 current contract. Only a first attempt that held at its zero-input baseline
 launch (`launch failed`, nothing reserved) is retried, on the same pending
 release and baseline pin it claimed. Both are verified again before the claim.
+One other first attempt is retried, the same way: one that held at the
+candidate's same-version restart launch (`launch failed`, then
+`launch check: arguments`, with no admission) after reserving every stage from
+the baseline's start to that restart in order. Each of those nine reservations
+must match the one this code writes for the claimed candidate and baseline, byte
+for byte: one baseline input, five candidate inputs and one child. Each of the
+six inputs must have its receipt bound to its own reservation and saying
+`submitted`, and nothing else may be numbered in the folder. For that shape
+everything is decided again under the attempt lock before the claim: the first
+attempt's files, the pending release, the baseline pin, the review and the
+running mend. That retry has no reviewed third attempt. Either retry counts its
+own fresh ceiling against its own reservations and never the first attempt's.
 The retry's claim, scratch, evidence, result and holds are its own, in the
 digest's `retry-2/` folder. The first attempt's folder is never written. The
 claim is consumed under the attempt lock, held to its terminal result, before

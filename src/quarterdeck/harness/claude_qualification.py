@@ -1099,9 +1099,12 @@ def _settle_interrupted(runtime, digest, *, attempt=1):
 # attempt may follow, by an operator's explicit command alone, on the captain's review message naming exactly what it
 # retries: the digest, the first attempt's started.json and result.json by their SHA-256, the mend's commit and the
 # contract. It retries only a first attempt that held at its zero-input baseline launch ('launch failed', no input
-# reserved). Its claim, scratch, evidence, result and holds are all its own, in the digest's retry-2 folder; the first
-# attempt's folder is never written. It is consumed under the same attempt lock, held to its terminal result, before
-# any launch, so neither an interruption nor an overlapping entry can give a third attempt.
+# reserved), or one that held at its candidate's same-version restart launch by its arguments check after every
+# earlier stage was reserved and every input submitted (_restart_attempt); that second shape is rechecked whole under
+# the lock and has no reviewed third attempt. Either retry measures against its own fresh ceiling. Its claim,
+# scratch, evidence, result and holds are all its own, in the digest's retry-2 folder; the first attempt's folder is
+# never written. It is consumed under the same attempt lock, held to its terminal result, before any launch, so
+# neither an interruption nor an overlapping entry can give a third attempt.
 
 REVIEW_HOURS = 24  # a review older than this approves nothing
 RETRY_REVIEW = 'claude release retry approved: digest {digest} attempt 2 started {started} result {result} ' \
@@ -1165,9 +1168,79 @@ def _first_attempt(runtime, digest):
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, releases.Held):
         raise RetryRefused('the first attempt cannot be read whole') from None
     if not exact:
-        raise RetryRefused('the first attempt is not a held zero-input baseline launch')
+        raise RetryRefused(FIRST_NOT_BASELINE)
     return dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
                 result=hashlib.sha256(raws['result.json']).hexdigest()), started
+
+
+FIRST_NOT_BASELINE = 'the first attempt is not a held zero-input baseline launch'
+FIRST_NOT_RETRIABLE = ('the first attempt is neither a held zero-input baseline launch nor a held same-version '
+                       'restart launch of the one reviewed shape')
+RESTART_NO_THIRD = 'a first attempt held at its same-version restart launch has one reviewed retry and no third attempt'
+# The one other first attempt a reviewed retry takes: every stage from the baseline's start to the candidate's
+# same-version restart reserved in order, each by its own exact ticket (one baseline input, five candidate inputs,
+# one child), every input's receipt bound to its ticket and saying 'submitted', and nothing else in that namespace;
+# held at the restart's own launch by its arguments check, with no admission.
+RESTART_STEPS = tuple(Step)[:list(Step).index(Step.CANDIDATE_RESTART) + 1]
+RESTART_DETAILS = (LAUNCH_FAILED, LAUNCH_CHECK + CAUSE_ARGUMENTS)
+STARTED_KEYS = frozenset(('contract', 'candidate', 'baseline', 'ship'))
+RESULT_KEYS = frozenset(('contract', 'state', 'stage', 'details', 'admission'))
+
+
+def _restart_attempt(runtime, digest):
+    """The first attempt's two digests and its claim, only when it is exactly the one held same-version restart
+    launch above. Every ticket and receipt is compared by its exact canonical bytes against the ones this code would
+    write for the claim's own candidate and baseline, so neither a substituted digest nor an uncertain receipt
+    passes."""
+    folder = forms.location(runtime, digest)
+    try:
+        raws, tickets = _attempt_files(folder)
+        started, result = (json.loads(raws[name]) for name in ('started.json', 'result.json'))
+        exact = (isinstance(started, dict) and isinstance(result, dict)
+                 and started.keys() == STARTED_KEYS and result.keys() == RESULT_KEYS
+                 and isinstance(started['candidate'], dict) and isinstance(started['baseline'], dict)
+                 and forms.canonical([started['contract'], result['contract'], result['state'], result['stage'],
+                                      result['admission']])
+                 == forms.canonical([forms.CONTRACT, forms.CONTRACT, 'held', Step.CANDIDATE_RESTART.value, None])
+                 and isinstance(result['details'], list) and all(type(line) is str for line in result['details'])
+                 and tuple(result['details'][:2]) == RESTART_DETAILS
+                 and started['candidate'].get('sha256') == digest)
+        if exact:
+            candidate = SimpleNamespace(sha256=digest)
+            baseline = SimpleNamespace(sha256=started['baseline']['sha256'])
+            expected, receipts, spent = {}, {}, ZERO
+            for step in RESTART_STEPS:
+                index = list(Step).index(step)
+                cost = COSTS.get(step, ZERO)
+                raw = reservation_bytes(step, cost, candidate, baseline)
+                expected[f'{index:02d}.json'] = raw
+                spent = tuple(total + added for total, added in zip(spent, cost, strict=True))
+                if sum(cost[:2]) == 1:
+                    receipts[input_receipt_name(index)] = forms.canonical(dict(
+                        contract=forms.CONTRACT, stage=step, reservation=hashlib.sha256(raw).hexdigest(),
+                        input=INPUT_SUBMITTED))
+            numbered = sorted(path.name for path in folder.iterdir() if path.name[:2].isdigit())
+            exact = (spent == LIMITS and tickets == sorted(expected)
+                     and numbered == sorted((*expected, *receipts))
+                     and all(forms.canonical(_saved_metadata(folder / name)) == raw
+                             for name, raw in (*expected.items(), *receipts.items())))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, releases.Held):
+        raise RetryRefused('the first attempt cannot be read whole') from None
+    if not exact:
+        raise RetryRefused(FIRST_NOT_RETRIABLE)
+    return dict(started=hashlib.sha256(raws['started.json']).hexdigest(),
+                result=hashlib.sha256(raws['result.json']).hexdigest()), started
+
+
+def _retriable_first(runtime, digest):
+    """The first attempt a reviewed retry may take, and which shape it is: the zero-input baseline launch, read
+    exactly as before, or else the one held same-version restart launch."""
+    try:
+        return (*_first_attempt(runtime, digest), 'baseline')
+    except RetryRefused as refused:
+        if str(refused) != FIRST_NOT_BASELINE:
+            raise
+    return (*_restart_attempt(runtime, digest), 'restart')
 
 
 def _second_attempt(runtime, digest, claim):
@@ -1312,7 +1385,20 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
         if saved is not None and saved.state == 'held':
             report_hold(ship, digest, saved, attempt=attempt)
         raise RetryRefused(spent_reason, spent=True)
-    first, claim = _first_attempt(ship.runtime, digest)
+    if attempt == 2:
+        first, claim, shape = _retriable_first(ship.runtime, digest)
+    else:
+        try:
+            first, claim = _first_attempt(ship.runtime, digest)
+        except RetryRefused as refused:
+            if str(refused) != FIRST_NOT_BASELINE:
+                raise
+            try:
+                _restart_attempt(ship.runtime, digest)
+            except RetryRefused:
+                raise refused from None
+            raise RetryRefused(RESTART_NO_THIRD) from None
+        shape = 'baseline'
     # Attempt 3 is approved on the reviewed retry's own files; attempt 2 on the first attempt's.
     named = first if attempt == 2 else _second_attempt(ship.runtime, digest, claim)
     message, mend, commit = _reviewed(ship, review, digest, named, now=now, running=running, contains=contains,
@@ -1354,10 +1440,30 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
                 inside = False
             if not inside:
                 raise RetryRefused('the running code is no longer the reviewed mend')
+    elif shape == 'restart':
+        def third():
+            """Everything a retry of the held restart stands on, decided again under the lock, never wider than
+            before it: the first attempt's files, the staged release and the baseline pin, the review itself and the
+            running mend."""
+            try:
+                staged = releases.staged_candidate(ship.runtime)
+                current = ship.program_pins.get(forms.PROGRAM)
+                active = forms.Artifact(releases._active_version(current), current.sha256)
+            except (OSError, releases.Held, ValueError, AttributeError):
+                raise RetryRefused('the verified pending release or the baseline pin cannot be read') from None
+            if staged is None or staged.receipt() != claim.get('candidate') or staged != candidate:
+                raise RetryRefused('the verified pending release changed since its review')
+            if active != baseline or current != pin:
+                raise RetryRefused('the baseline pin changed since its review')
+            again, mended, running_now = _reviewed(ship, review, digest, first, now=now, running=running,
+                                                   contains=contains)
+            if (again.body, mended, running_now) != (message.body, mend, commit):
+                raise RetryRefused('the review or the running mend changed since its review')
     try:
         result = _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline,
                                transport=transport, sweep=sweep, clock=clock, fresh=lambda: _recent(message, now()),
-                               attempt=attempt, second=named if attempt == 3 else None, third=third)
+                               attempt=attempt, second=named if attempt == 3 else None, third=third,
+                               reread=_restart_attempt if shape == 'restart' else None)
     except RetryRefused:
         raise
     except (OSError, releases.Held, ValueError, ProgramPinError):
@@ -1371,7 +1477,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
 
 
 def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline, *, transport, sweep, clock,
-                  fresh, attempt=2, second=None, third=None):
+                  fresh, attempt=2, second=None, third=None, reread=None):
     folder_name = forms.RETRY_FOLDER if attempt == 2 else forms.THIRD_FOLDER
     spent_reason, running_reason = (RETRY_SPENT, RETRY_RUNNING) if attempt == 2 else (THIRD_SPENT, THIRD_RUNNING)
     with releases._directory(ship.runtime) as root, releases._state_folder(root) as source:
@@ -1385,7 +1491,7 @@ def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, bas
                         raise RetryRefused(running_reason, spent=True) from None
                     return Result('deferred', 'preflight', ('qualification already running',))
                 # Held to the terminal result: everything below is decided again under the lock.
-                if _first_attempt(ship.runtime, digest)[0] != first:
+                if (reread or _first_attempt)(ship.runtime, digest)[0] != first:
                     raise RetryRefused('the first attempt changed since its review')
                 if not fresh():
                     raise RetryRefused(f'the review is not from the last {REVIEW_HOURS} hours')
