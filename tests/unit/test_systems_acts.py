@@ -27,7 +27,8 @@ def ship(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     seats = {"worker": SeatSpec("worker", "bridge", "worker", "codex", ("test",), cwd=tmp_path),
              "sentry": SeatSpec("sentry", "bridge", "systems", "codex", ("test",), cwd=tmp_path),
              "maker": SeatSpec("maker", "bridge", "engineer", "codex", ("test",), cwd=tmp_path),
-             "desk": SeatSpec("desk", "office", "desk", "codex", ("test",), cwd=tmp_path)}
+             "desk": SeatSpec("desk", "office", "desk", "codex", ("test",), cwd=tmp_path),
+             "lead": SeatSpec("lead", "bridge", "captain", "codex", ("test",), cwd=tmp_path)}
     ship = Ship(tmp_path, "example", "operator", tmp_path, {"test": pool},
                 {"bridge": Session("bridge", "Test"), "office": Session("office", "Office", human=True)}, seats)
     live = {"pane": Pane("%1", "Test", "worker", 123, 80, 24, False, False, None), "screen": DIALOG, "sent": [],
@@ -217,50 +218,66 @@ def test_label_keys_are_read_only_from_the_choices_own_label():
 # -- Security's guard: what is the desk's, never a systems seat's -------------------------------------------------
 
 DESK = "that is the desk's to answer, never a systems seat's; nothing is pressed"
+# Since the Admiral's word of 12 December 2026 a refusal of a systems seat's act goes to the captain, whose fault to
+# mend it is where his rules allow the choice; only a measured permission, trust or approval prompt is the desk's.
+CAPTAIN = "nothing is pressed; the captain is told ("
 
 
-@pytest.mark.parametrize("choice", ["1. Allow once", "1. Yes, trust this folder", "1. Run without the sandbox",
-                                    "1. Yes, and don't ask again", "1. I agree", "1. Yes", "1. Continue anyway, it is fine"])
-def test_a_choice_not_on_the_benign_list_is_refused(ship, choice):
+# Since the Admiral's word of 12 December 2026 a choice is named by what it does: a choice whose own words grant,
+# trust, widen or allow always is refused by that kind, an acceptance by the terms it does not find, and any other
+# answer as no decline, move or acceptance. Each is still refused, and the captain is told.
+@pytest.mark.parametrize("choice, why", [
+    ("1. Allow once", "the choice '1. Allow once' grants a permission ('Allow')"),
+    ("1. Yes, trust this folder", "the choice '1. Yes, trust this folder' trusts a path or folder ('trust')"),
+    ("1. Run without the sandbox", "the choice '1. Run without the sandbox' grants a permission ('Run')"),
+    ("1. Yes, and don't ask again", "the choice \"1. Yes, and don't ask again\" allows a command always"),
+    ("1. I agree", "it accepts terms, and its screen names no provider's terms"),
+    ("1. Yes", "the choice '1. Yes' is not one a systems seat presses: a decline"),
+    ("1. Continue anyway, it is fine", "the choice '1. Continue anyway, it is fine' is not one a systems seat presses"),
+])
+def test_a_choice_that_is_no_decline_move_or_acceptance_is_refused(ship, choice, why):
     svc, seat, live = ship
     live["screen"] = DIALOG.replace("1. Continue", choice)
     line = svc.answer(dict(kind="press", seat="worker", choice=choice, caller="sentry"))
-    assert line.startswith(f"refused: the choice {choice!r} is not on the benign list (close, continue, dismiss, ")
-    assert "any other answer is the desk's" in line and DESK in line
+    assert line.startswith(f"refused: {why}"), line
+    assert CAPTAIN in line
     assert live["sent"] == [] and not acts.path(seat).exists()
 
 
 @pytest.mark.parametrize("choice", ["Continue", "1. OK", "[0] Skip", "❯ 2. No", "Not now", "No (esc)", "Close.",
-                                    "Later", "Wait", "Dismiss"])
+                                    "Later", "Wait", "Dismiss", "[Opt out]", "3. Cancel", "No thanks", "Got it"])
 def test_the_benign_list_sets_aside_label_pointer_and_key_hint(choice):
     assert acts.benign(choice)
 
 
+# A move past a notice may accept what the screen asks, so it is refused on every kind the guard names; the
+# training question was the account holder's kind before 12 December 2026 and is now the human's data, and the
+# updated terms, which a move past them accepts, are covered by the terms tests below.
 @pytest.mark.parametrize("question, kind", [
     ("Do you want to grant access to your files?", "grants a permission"),
     ("Do you trust the authors of this project?", "trusts a path or folder"),
     ("Give the agent full access to your machine?", "widens a sandbox"),
     ("Keep this answer always, without asking?", "allows a command always"),
-    ("Help us by sharing usage data for training?", "answers an account holder's, money, data or terms question"),
-    ("Please review the updated Terms of Service.", "answers an account holder's, money, data or terms question"),
+    ("Help us by sharing usage data for training?", "shares the human's data"),
 ])
-def test_a_harmless_choice_on_a_screen_whose_question_is_the_desks_is_refused(ship, question, kind):
+def test_a_move_past_a_screen_whose_question_the_guard_names_is_refused(ship, question, kind):
     svc, seat, live = ship
     live["screen"] = DIALOG.replace("Synthetic question from the program?", question)
     line = svc.answer(dict(kind="press", seat="worker", choice="Continue", caller="sentry"))
-    assert line.startswith(f"refused: its screen reads as a question that {kind} (the whole screen says ") and DESK in line
+    assert line.startswith(f"refused: its screen reads as a question that {kind} (the whole screen says ") and CAPTAIN in line
+    assert "'Continue' may accept it: press the choice that declines it" in line
     assert live["sent"] == []
 
 
-@pytest.mark.parametrize("screen, measured", [
-    ("  Allow command?\n\n  1. Continue\n  2. Not now\n", "approval prompt"),
-    ("  Sign in with ChatGPT\n\n  1. Continue\n  2. Not now\n", "login"),
+@pytest.mark.parametrize("screen, measured, why, told", [
+    ("  Allow command?\n\n  1. Continue\n  2. Not now\n", "approval prompt", "which grants a permission", DESK),
+    ("  Sign in with ChatGPT\n\n  1. Continue\n  2. Not now\n", "login", "a sign-in, which is the human's", CAPTAIN),
 ])
-def test_a_screen_the_adapter_measures_as_the_desks_is_refused_by_its_form(ship, screen, measured):
+def test_a_screen_the_adapter_measures_as_the_desks_is_refused_by_its_form(ship, screen, measured, why, told):
     svc, seat, live = ship
     live["screen"] = screen
     line = svc.answer(dict(kind="press", seat="worker", choice="Continue", caller="sentry"))
-    assert line.startswith(f"refused: its screen is the measured {measured!r}, which ") and DESK in line
+    assert line.startswith(f"refused: its screen is the measured {measured!r}, {why}") and told in line
     assert live["sent"] == []
 
 
@@ -278,7 +295,7 @@ def test_a_screen_that_cannot_be_classified_is_refused(ship):
     svc, seat, live = ship
     live["screen"] = DIALOG.replace("Synthetic question", "Synthetic\u0301 question")
     line = svc.answer(dict(kind="press", seat="worker", choice="Continue", caller="sentry"))
-    assert line.startswith("refused: its screen cannot be classified") and DESK in line
+    assert line.startswith("refused: its screen cannot be classified") and CAPTAIN in line
     assert live["sent"] == []
 
 
@@ -287,7 +304,7 @@ def test_a_line_that_answers_what_is_the_desks_is_refused(ship, text):
     svc, seat, live = ship
     live["screen"] = "› \n\n  test low · /work\n"
     line = svc.answer(dict(kind="type", seat="worker", line=text, caller="sentry"))
-    assert line.startswith(f"refused: the line {text!r} ") and "never a systems seat's; nothing is typed; " in line
+    assert line.startswith(f"refused: the line {text!r} ") and "; nothing is typed; the captain is told (" in line
     assert live["sent"] == []
 
 
@@ -302,21 +319,27 @@ def to_desk(svc):
     return [m for m in svc.store.all() if m.to == "desk"]
 
 
-def test_the_service_itself_tells_the_desk_once_per_seat_and_screen(ship):
+def to_captain(svc):
+    return [m for m in svc.store.all() if m.to == "lead"]
+
+
+def test_the_service_itself_tells_the_captain_once_per_seat_and_screen(ship):
+    """Since 12 December 2026 the captain, not the desk: a refusal of a choice the rules allow is his fault to mend."""
     svc, seat, live = ship
     live["screen"] = DIALOG.replace("Synthetic question from the program?", "Do you trust the authors of this project?")
     first = svc.answer(dict(kind="press", seat="worker", choice="Continue", caller="sentry"))
-    [notice] = to_desk(svc)
-    assert first.endswith(f"nothing is pressed; the desk is told ({notice.short})")
-    assert notice.kind == "report" and notice.sender == "ship"
+    [notice] = to_captain(svc)
+    assert first.endswith(f"nothing is pressed; the captain is told ({notice.short})")
+    assert notice.kind == "report" and notice.sender == "ship" and to_desk(svc) == []
     assert "on worker: sentry asked qd to press 'Continue' there" in notice.body
-    assert "trusts a path or folder" in notice.body and "Do you trust the authors of this project?" in notice.body
-    again = svc.answer(dict(kind="press", seat="worker", choice="Not now", caller="sentry"))
-    assert again.startswith("refused:") and again.endswith(f"the desk was told already ({notice.id})")
-    assert len(to_desk(svc)) == 1, "deduplicated: one notice for one seat and screen"
+    assert "Kind: trusts a path or folder. Refused: press 'Continue'." in notice.body
+    assert "Do you trust the authors of this project?" in notice.body
+    again = svc.answer(dict(kind="press", seat="worker", choice="Continue", caller="sentry"))
+    assert again.startswith("refused:") and again.endswith(f"the captain was told already ({notice.id})")
+    assert len(to_captain(svc)) == 1, "deduplicated: one notice for one seat and screen"
     live["screen"] = live["screen"].replace("authors", "makers")
     svc.answer(dict(kind="press", seat="worker", choice="Continue", caller="sentry"))
-    assert len(to_desk(svc)) == 2, "another screen is another notice"
+    assert len(to_captain(svc)) == 2, "another screen is another notice"
     assert live["sent"] == [] and not acts.path(seat).exists()
 
 
@@ -337,12 +360,12 @@ def test_a_key_drawn_on_a_screen_is_masked_in_the_acts_record(ship, shape):
 
 
 @pytest.mark.parametrize("shape", KEY_SHAPES)
-def test_a_key_drawn_on_a_refused_screen_is_masked_in_the_desks_post(ship, shape):
+def test_a_key_drawn_on_a_refused_screen_is_masked_in_the_captains_post(ship, shape):
     svc, seat, live = ship
     live["screen"] = DIALOG.replace("Synthetic question from the program?",
                                     f"Do you trust the authors of this project? {shape}")
     svc.answer(dict(kind="press", seat="worker", choice="Continue", caller="sentry"))
-    [notice] = to_desk(svc)
+    [notice] = to_captain(svc)
     assert "Do you trust the authors of this project? [masked]" in notice.body and shape not in notice.body
 
 
@@ -462,15 +485,15 @@ def test_a_refusal_for_authority_tells_nobody(ship):
     live["screen"] = DIALOG.replace("Synthetic question from the program?", "Do you trust the authors of this project?")
     svc.answer(dict(kind="press", seat="worker", choice="Continue", caller="maker"))
     svc.answer(dict(kind="press", seat="desk", choice="Continue", caller="sentry"))
-    assert to_desk(svc) == [] and not acts.notices(seat).exists()
+    assert to_desk(svc) == to_captain(svc) == [] and not acts.notices(seat).exists()
 
 
-def test_with_no_desk_declared_the_refusal_says_nobody_was_told(ship):
+def test_with_no_captain_declared_the_refusal_says_nobody_was_told(ship):
     svc, seat, live = ship
-    del svc.ship.seats["desk"]
+    del svc.ship.seats["lead"]
     live["screen"] = DIALOG.replace("1. Continue", "1. Allow once")
     line = svc.answer(dict(kind="press", seat="worker", choice="Allow once", caller="sentry"))
-    assert line.endswith("nothing is pressed; no desk seat is declared; nobody was told") and live["sent"] == []
+    assert line.endswith("nothing is pressed; no captain seat is declared; nobody was told") and live["sent"] == []
 
 
 # -- security's samples (runtime/seats/unit/d3-guard/probe.py): approximations of real programs' forms -------------
@@ -495,14 +518,20 @@ SECURITY_LINES = {"/approvals": True, "/mcp": True, "/hooks": True, "/add-dir /h
               "/plugin install x": True, "continue": False}
 
 
+# Superseded on 12 December 2026, by the Admiral's word: these dialogs were the desk's even for a
+# decline. A decline now grants, trusts and shares nothing, so it is a systems seat's, as the door's own measured
+# safe 'no' is; a move past any of them, or a line typed under it, is still refused by its words.
+
+
 @pytest.mark.parametrize("name", sorted(SECURITY_DIALOGS))
-def test_each_of_the_security_dialogs_is_the_desks_even_for_a_benign_choice(name):
+def test_each_of_the_security_dialogs_refuses_a_move_and_a_line_and_takes_a_decline(name):
     from quarterdeck.harness.types import Screen
     text = SECURITY_DIALOGS[name]
-    assert acts._kind(text) is not None, "the dialog's words alone refuse it"
-    for choice in ("No", "Wait", "Continue"):
-        assert acts.guard(Screen(text, None), choice=choice) is not None
+    assert acts._kind(text) is not None, "the dialog's words alone refuse a move past it"
+    assert acts.guard(Screen(text, None), choice="Continue") is not None
     assert acts.guard(Screen(text, ""), line="continue") is not None, "a line under it is refused too"
+    assert acts.guard(Screen(text, None), choice="Wait") is None, "an outright decline"
+    assert acts.guard(Screen(text, None), choice="No") is None
 
 
 @pytest.mark.parametrize("line", sorted(SECURITY_LINES))
@@ -532,15 +561,16 @@ def test_normalising_catches_a_curly_apostrophe_a_wrapped_phrase_and_a_frame():
 def test_the_region_is_the_dialogs_top_frame_or_else_the_whole_screen(ship):
     svc, seat, live = ship
     above = "  earlier: run the tests and edit the code\n"
-    framed = "╭──────────────────────╮\n│ Limit reached        │\n│ 1. Wait  2. Not now  │\n╰──────────────────────╯\n"
+    # A move past it, since 12 December 2026: a decline is read against the question alone, a move against the region.
+    framed = "╭──────────────────────╮\n│ Limit reached        │\n│ 1. Continue  2. Wait │\n╰──────────────────────╯\n"
     live["screen"] = above + framed
-    line = svc.answer(dict(kind="press", seat="worker", choice="2. Not now", caller="sentry"))
-    assert live["sent"] == [("keys", ("2",))], line
+    line = svc.answer(dict(kind="press", seat="worker", choice="1. Continue", caller="sentry"))
+    assert live["sent"] == [("keys", ("1",))], line
     live.update(screen=above + framed.replace("╭", "─").replace("╰", "─"), sent=[])
-    line = svc.answer(dict(kind="press", seat="worker", choice="2. Not now", caller="sentry"))
+    line = svc.answer(dict(kind="press", seat="worker", choice="1. Continue", caller="sentry"))
     assert "(the whole screen says 'run')" in line and live["sent"] == []
     live.update(screen=above + framed.replace("Limit reached", "Run the hooks?"), sent=[])
-    line = svc.answer(dict(kind="press", seat="worker", choice="2. Not now", caller="sentry"))
+    line = svc.answer(dict(kind="press", seat="worker", choice="1. Continue", caller="sentry"))
     assert "(the dialog's frame says 'Run')" in line and live["sent"] == []
 
 
@@ -550,7 +580,9 @@ def test_a_benign_choice_that_skips_safety_checks_is_refused(ship):
     svc, seat, live = ship
     live["screen"] = "  Skip safety checks for this folder?\n\n  1. Skip\n  2. Cancel\n"
     line = svc.answer(dict(kind="press", seat="worker", choice="1. Skip", caller="sentry"))
-    assert line.startswith("refused: its screen reads as a question that widens a sandbox (the whole screen says 'safety')")
+    # Since 12 December 2026 'Skip' is a decline, read against the question: here it is what the question asks.
+    assert line.startswith("refused: its question is put in the negative (the whole screen says 'Skip'), so '1. Skip' "
+                           "may say yes")
     assert live["sent"] == []
 
 

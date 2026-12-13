@@ -9,6 +9,13 @@ Yes or No of exactly that screen (its adapter's ``desk_screens``) on a crew seat
 nothing else. Each act is written to ``runtime/seats/<seat>/acts.jsonl`` before a key is sent, with the screen as
 shown (bounded), the choice or line, the caller and the time, then once more with its outcome; nothing is sent
 when that record cannot be written. ``qd watch`` shows the last act.
+
+What a systems seat may choose is the guard's (``guard``): a decline, a move past a notice, or a provider's new terms
+accepted for the human, never what spends money, adds paid credit, moves a seat onto a key paid by use, shares his
+data or types a password. An accepted set of terms is recorded with the act before it is pressed, and the desk is
+told which, once the press is seen. A refusal goes from the service itself to the captain, whose fault to
+mend it is where the orders allow the choice, or, on a measured permission, trust or approval prompt, to the desk. After a
+press or a line, the service's ``screen_acted`` (where it has one) tries the door's held delivery again at once.
 """
 
 from __future__ import annotations
@@ -38,22 +45,29 @@ LABEL = re.compile(r"(?:\[([0-9A-Za-z])\]|\(([0-9A-Za-z])\)|(?<![0-9A-Za-z])([0-
 OWN_LABEL = re.compile(r"^\s*(?:\[([0-9A-Za-z])\]|\(([0-9A-Za-z])\)|([0-9])[.)])\s+\S")
 
 
-# Security's guard (La'an's, adopted by the captain): the qd path itself refuses, by the screen's measured form,
-# the choice's own text or the typed line, and the dialog's words, any act that grants a permission, trusts a path
-# or folder, widens a sandbox, allows a command always, or answers an account holder's, money, data or terms
-# question; such a screen is the desk's, never a systems seat's. A screen it cannot classify is refused too.
-# qd press presses only a choice on a short benign list, and qd type never types a program command. The words are
-# matched broadly, on normalised text: a refusal sends a screen to the desk, a miss would press it. The phrases are
-# written with \s+ and either apostrophe, so they hold on raw text as well.
+# Security's guard (La'an's, adopted by the captain), as the Admiral's word of 12 December 2026 reshaped it (the ship's
+# orders: the training paragraph and Systems' line; law: one-door). Where a crew seat stops on a screen the door does
+# not know, a systems seat moves it back to working: it declines every offer, answers a training or data question no,
+# moves past an upgrade, a plan, a subscription, a sign-in or an unfamiliar screen, and accepts a provider's new terms
+# for him. It never chooses what spends money, adds paid credit, moves a seat onto a key paid by use, shares his data
+# or types a password. So the qd path itself:
+# - presses only a choice whose own text is a decline, a move past a notice, or an acceptance of terms;
+# - refuses a decline only where the question is put so that its 'no' may say yes;
+# - refuses a move past a screen, or an acceptance, where the screen reads as one of the five limits, a sign-in, or
+#   one of Security's four: a permission granted, a path trusted, a sandbox widened or a command allowed always;
+# - types no line that reads as any of those, nor into a box under a question that does.
+# The words are matched broadly, on normalised text: a refusal sends a screen to the desk, a miss would press it. The
+# phrases are written with \s+ and either apostrophe, so they hold on raw text as well.
 _S = r"\s+"
 _A = r"['’‘]"
-KINDS = (
-    ("grants a permission", re.compile(
-        r"\b(allow\w*|approv\w*|grant\w*|permit\w*|permission\w*|authori[sz]\w*|proceed\w*|auto[- ]?mode|accept\w*|"
-        r"bypass\w*|run|runs|running|execut\w*|exec|apply|applies|applied|edit\w*|write\w*|writing|overwrit\w*|"
-        r"delet\w*|remov\w*|modif\w*|creat\w*|install\w*|enabl\w*|command\w*|mcp|server\w*|hook\w*|plugin\w*|"
-        r"extension\w*|tool\w*|director(?:y|ies)|add-dir)\b|"
-        rf"\ball{_S}future\b|\bdo{_S}you{_S}want{_S}to\b|\bwould{_S}you{_S}like{_S}to\b", re.I)),
+_GENERIC = rf"accept\w*|proceed\w*|\bdo{_S}you{_S}want{_S}to\b|\bwould{_S}you{_S}like{_S}to\b"
+_PERMISSION = (
+    r"allow\w*|approv\w*|grant\w*|permit\w*|permission\w*|authori[sz]\w*|auto[- ]?mode|"
+    r"bypass\w*|run(?!\s+out\b)|runs|running|execut\w*|exec|apply|applies|applied|edit\w*|write\w*|writing|"
+    r"overwrit\w*|delet\w*|remov\w*|modif\w*|creat\w*|install\w*|enabl\w*|command\w*|mcp|server\w*|hook\w*|"
+    r"plugin\w*|extension\w*|tool\w*|director(?:y|ies)|add-dir")
+SECURITY = (
+    ("grants a permission", re.compile(rf"\b({_PERMISSION}|{_GENERIC})\b|\ball{_S}future\b", re.I)),
     ("trusts a path or folder", re.compile(r"\btrust\w*", re.I)),
     ("widens a sandbox", re.compile(
         r"\b(?:safe\w*|secur\w*|protect\w*|guard\w*|check\w*|confirm\w*|warn\w*|verif\w*)|"
@@ -65,17 +79,83 @@ KINDS = (
         rf"\b(?:for|during){_S}(?:the{_S}rest{_S}of{_S})?(?:this|the){_S}session\b|\bfrom{_S}now{_S}on\b|"
         rf"\bevery{_S}time\b|\bpermanent\w*|\bfor{_S}all\b|\bauto[- ]?(?:approv\w*|accept\w*|run\w*)|"
         rf"\bskip{_S}(?:approval|confirmation)s?\b|\bremember{_S}(?:this|my){_S}(?:choice|decision|answer)\b", re.I)),
-    ("answers an account holder's, money, data or terms question", re.compile(
-        r"\b(terms|privacy|polic(?:y|ies)|agree\w*|consent\w*|licen[cs]\w*|training|account\w*|sign[- ]?in|"
-        r"log[- ]?in|login|logout|authenticat\w*|subscri\w*|billing|payment\w*|upgrade\w*|survey\w*|feedback|"
-        r"rating\w*|opt[- ]?(?:in|out)|telemetry|share\w*|data|improv\w*|key|keys|api[- ]?key\w*|token\w*|"
-        r"credential\w*|password\w*|code|codes|oauth|organi[sz]ation\w*|plan|plans|credit|credits|usage|overage\w*|"
-        r"purchas\w*|buy|pay|paid|charg\w*|contribut\w*|crash\s+reports?|diagnostic\w*|analytics|e-?mail\w*|"
-        r"verif\w*)\b", re.I)),
 )
-# The legitimate presses are few: continue, dismiss a notice, wait for a limit. Only a choice whose own text, its
-# label and pointer set aside, is one of these may be pressed; the dialog's words are checked as well.
-BENIGN = frozenset({"continue", "ok", "dismiss", "skip", "later", "wait", "no", "not now", "close"})
+# The same four, with the words an acceptance of terms itself uses (accept, proceed, do you want to) set aside.
+SECURITY_FOR_TERMS = ((SECURITY[0][0], re.compile(rf"\b({_PERMISSION})\b|\ball{_S}future\b", re.I)), *SECURITY[1:])
+# The five limits, and a sign-in, which is the human's (the ship's orders: the training paragraph).
+MONEY = ("spends money", re.compile(
+    r"\b(upgrad\w*|purchas\w*|buy|buys|buying|pay|pays|paying|paid|payment\w*|checkout|check\s+out|pric(?:e|es|ing)|"
+    r"subscri\w*|billing|billed|charg\w*|invoic\w*|trial\w*|card|cvc|cvv|promo\w*|coupon\w*|plan|plans)\b|"
+    r"[$€£]\s?\d", re.I))
+CREDIT = ("adds paid credit", re.compile(
+    rf"\b(credits?|top[- ]?ups?|extra{_S}usage|overage\w*|auto[- ]?reload\w*|add{_S}funds|usage[- ]based|"
+    rf"pay[- ]as[- ]you[- ]go)\b", re.I))
+KEY = ("moves the seat onto a key paid by use", re.compile(
+    rf"\b(api[- ]?keys?|(?:your|a|an|own|paid){_S}keys?|console{_S}account|api{_S}usage|usage{_S}billing|metered|byok|"
+    rf"bring{_S}your{_S}own{_S}key)\b", re.I))
+DATA = ("shares the human's data", re.compile(
+    rf"\b(training|train{_S}on|improv\w*|shar(?:e|es|ed|ing)|opt[- ]?in\w*|contribut\w*|telemetry|analytics|"
+    rf"crash{_S}reports?|diagnostic\w*|survey\w*|feedback|rating\w*|rate{_S}(?:this|your|us|the)|data)\b", re.I))
+PASSWORD = ("types a password", re.compile(
+    rf"\b(password\w*|passphrase\w*|passcode\w*|pin|(?:verification|one[- ]time|auth\w*|login|security){_S}codes?|"
+    rf"(?:paste|enter|type){_S}(?:the{_S}|your{_S}|a{_S})?codes?|tokens?|credential\w*|secrets?|oauth|2fa|mfa)\b",
+    re.I))
+SIGN_IN = ("is a sign-in, which is the human's", re.compile(
+    rf"\b(sign[- ]?in\w*|sign(?:ed)?[- ]?out|sign[- ]?up|log[- ]?in\w*|login\w*|log(?:ged)?[- ]?out|logout|"
+    r"authenticat\w*)\b", re.I))
+LIMITS = (CREDIT, KEY, MONEY, DATA, PASSWORD, SIGN_IN)  # the most particular first
+# Under a box, a typed line goes to the model: an upgrade offer, a plan or a price drawn near the box is not a
+# purchase. Only a box under a payment's own fields spends money by what is typed into it.
+TYPE_MONEY = ("spends money", re.compile(
+    r"\b(card|cvc|cvv|billing|checkout|promo\w*|coupon\w*|purchas\w*|buy|pay|payment\w*)\b", re.I))
+TYPE_LIMITS = (CREDIT, KEY, TYPE_MONEY, DATA, PASSWORD, SIGN_IN)
+KINDS = SECURITY + LIMITS  # every kind a refusal names
+
+# What a systems seat may press: a choice whose own text, its label, pointer and a trailing key hint set aside, is
+# one of these. A decline answers no; an outright one (EXPLICIT) says no whatever way the question is put.
+EXPLICIT = frozenset({"wait", "opt out", "don't share", "do not share", "don't allow", "do not allow",
+                      "keep current plan", "keep my current plan", "stay on current plan", "stay on my current plan"})
+DECLINES = EXPLICIT | frozenset({"no", "no thanks", "no, thanks", "not now", "not right now", "later", "maybe later",
+                                 "remind me later", "skip", "skip for now", "dismiss", "close", "cancel", "decline",
+                                 "deny", "reject", "never mind", "nevermind", "go back", "back"})
+MOVES = frozenset({"continue", "ok", "okay", "got it", "done"})  # past a notice that asks nothing
+ACCEPTS = frozenset({"accept", "i accept", "agree", "i agree", "accept terms", "accept the terms", "accept and continue",
+                     "agree and continue", "i agree and continue", "i accept the terms", "accept new terms"})
+BENIGN = DECLINES | MOVES  # the presses that answer no question yes
+# A provider's terms, as the screen names them.
+TERMS = re.compile(rf"\b(?:terms(?:{_S}of{_S}(?:service|use))?|terms{_S}and{_S}conditions|usage{_S}polic(?:y|ies)|"
+                   rf"acceptable{_S}use{_S}polic(?:y|ies))\b", re.I)
+DATE = re.compile(
+    r"\b(?:\d{4}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}|"
+    r"\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?,?\s+\d{4})\b", re.I)
+# A question put in the negative, where a 'no' may say yes: opt out of training? keep the sandbox? skip the checks?
+NEGATED = re.compile(
+    rf"\b(opt[- ]?out\w*|turn(?:s|ing|ed)?{_S}off|disabl\w*|stop\w*|skip\w*|bypass\w*|keep\w*(?!{_S}(?:going|working|coding))|stay\w*|remain\w*|"
+    rf"without|unsubscrib\w*|cancel\w*|leav(?:e|es|ing)|don{_A}?t|do{_S}not|never|lower\w*|reduc\w*|remov\w*|"
+    rf"revok\w*|withdraw\w*|declin\w*|reject\w*|deny\w*|dismiss\w*|close)\b", re.I)
+# A question that asks whether to opt out of training or the human's data use ('Opt out of training?', 'Turn off
+# telemetry?'): the ship always answers no to training, so here the affirmative that opts out is pressed, and every
+# other choice refused (the Admiral's word of 12 December 2026; Pike's review). Its one negative is a stop, and it
+# names training or data; a question that reads as anything else guarded is not this form.
+OPT_OUT_QUESTION = re.compile(
+    rf"\b(opt(?:ing)?[- ]?out|turn(?:s|ing)?{_S}off|disabl\w*|stop\w*|don{_A}?t{_S}shar\w*|do{_S}not{_S}shar\w*)\b",
+    re.I)
+OPT_OUT_DATA = re.compile(r"\b(training|improv\w*|shar(?:e|es|ed|ing)|telemetry|analytics|diagnostic\w*|"
+                          r"contribut\w*|data)\b", re.I)
+OPT_OUTS = frozenset({"yes", "opt out", "turn off", "disable", "don't share", "do not share", "stop sharing"})
+# A question that asks to turn on, enable, use, require, keep or ask for a protection ('Turn on the sandbox?',
+# 'Require approval before each command?', 'Use safe mode?'): a 'no' to it lowers the protection, so no decline is
+# pressed there (La'an's gap, folded in by Pike). A question that names the protection only to go outside it, without
+# it or past it ('Run outside the sandbox?') is not this form, and its 'no' stays allowed.
+PROTECTION = re.compile(
+    rf"\b(sandbox\w*|approv\w*|confirm\w*|read[- ]only|safe\w*|protect\w*|check\w*)\b", re.I)
+PROTECTION_ON = re.compile(
+    rf"\b(turn(?:s|ing)?{_S}on|enabl\w*|use|uses|using|requir\w*|keep\w*|ask(?:s|ing)?|in)\b", re.I)
+PROTECTION_OFF = re.compile(
+    rf"\b(outside|without|off|disabl\w*|skip\w*|bypass\w*|leav\w*|no{_S}longer|exit\w*|lower\w*)\b", re.I)
+HINT = re.compile(r"\b(?:esc|escape|enter|return|tab|ctrl[+-]\w|space)\s+to\s+\w+(?:\s+\w+)?", re.I)
+ON = re.compile(r"\[[x✓✔]\]|[☑✅●◉]|\((?:\*|x|on)\)|\b(?:on|enabled|yes)\s*$", re.I)
+ACCEPTING = re.compile(rf"\b(accept\w*|agree\w*|by{_S}(?:continuing|clicking|selecting|pressing|using))\b", re.I)
 COMMAND_STARTS = "/!#$&@\\`"  # a slash command, a shell mode, a memory line, a reference: never typed through qd
 FRAME = re.compile(r"[─-▟■-◿❯›‹»«▶►◀◄•·]")
 TOP_FRAME = re.compile(r"^\s*[╭┌╔┏]")
@@ -92,17 +172,23 @@ def normalised(text: str) -> str:
     return " ".join(text.split())
 
 
-def benign(choice: str) -> bool:
-    """The choice's own text, its label, pointer and a trailing key hint set aside, is on the short benign list."""
-    text = normalised(choice)
-    text = POINTER.sub("", text)
+def plain(choice: str) -> str:
+    """The choice's own text, its label, pointer, a trailing key hint and end marks set aside, in lower case."""
+    text = POINTER.sub("", normalised(choice))
     text = re.sub(r"\s*\((?:esc|enter|\w)\)$", "", text)
-    return text.strip(" .!").lower() in BENIGN
+    if re.fullmatch(r"\[[^\[\]]+\]", text):  # a choice drawn in brackets: [Opt out]
+        text = text[1:-1]
+    return text.strip(" .!").lower()
 
 
-def _kind(text: str) -> tuple[str, str] | None:
+def benign(choice: str) -> bool:
+    """The choice's own text is a decline or a move past a notice: it answers no question yes."""
+    return plain(choice) in BENIGN
+
+
+def _kind(text: str, kinds=KINDS) -> tuple[str, str] | None:
     flat = normalised(text)
-    for kind, pattern in KINDS:
+    for kind, pattern in kinds:
         if found := pattern.search(flat):
             return kind, found.group(0)
     return None
@@ -131,41 +217,187 @@ def region(rows: list[str], at: int, own: tuple[int, int] | None = None, read_as
     return [row for y, row in enumerate(rows) if y >= start and y not in mine], where
 
 
+def own_option(text: str, choice: str) -> str:
+    """The text of the one option ``choice`` names, as the screen draws it: from the choice to the next option on
+    its row (two spaces, a label or a frame), and the rows it wraps onto until a blank row or the next option.
+    Empty where the screen does not show it."""
+    rows = text.split("\n")
+    at = next((y for y, row in enumerate(rows) if choice in row), None)
+    if at is None:
+        return ""
+    rest = rows[at][rows[at].index(choice) + len(choice):]
+    cut = re.search(r"\s{2,}|\s\[[^\]]+\]|\s(?:\(\w\)|\w[.)])\s|[│┃║|]", rest)
+    own = [choice + (rest[:cut.start()] if cut else rest)]
+    if cut is None:
+        for row in rows[at + 1:]:
+            if not row.strip() or OPTION_START.match(row) or TOP_FRAME.match(row):
+                break
+            if re.match(r"^\s*[╰└╚┗]", row):
+                break
+            own.append(re.sub(r"^[\s│┃║|]+|[\s│┃║|]+$", "", row))
+    return " ".join(own)
+
+
+def _question(rows: list[str], choice: str | None) -> str:
+    """The dialog's words that are not its options and not its key hints: the question itself."""
+    asked = [row for row in rows if not OPTION_START.match(row) and not (choice and choice in row)]
+    return HINT.sub(" ", "\n".join(asked))
+
+
+def terms_shown(rows: list[str]) -> tuple[str, str | None] | None:
+    """The terms the screen shows, as it shows them: the first row that names them, masked and bounded, and the date
+    the dialog shows, or None for the date where it shows none. Never guessed: None where no row names terms."""
+    from .pending import SECRET_SHAPES
+    named = next((row for row in rows if TERMS.search(normalised(row))), None)
+    if named is None:
+        return None
+    title = SECRET_SHAPES.sub("[masked]", normalised(named))[:200]
+    date = DATE.search(normalised("\n".join(rows)))
+    return title, date.group(0) if date else None
+
+
+def _terms_guard(read: list[str], where: str, option: str, choice: str) -> str | None:
+    """Why an acceptance of a provider's terms on this dialog is refused, or None: it is a terms screen; it reads as
+    none of Security's four (an acceptance's own words set aside) nor as a limit beyond a data question; and nothing on
+    it bundles an opt-in to training or data use with the acceptance, in the option itself, in a sentence that
+    accepts, or as another option drawn already on. A separate training or data choice is answered no first."""
+    words = "\n".join(read)
+    if terms_shown(read) is None:
+        return "it accepts terms, and its screen names no provider's terms"
+    if found := DATA[1].search(normalised(option)):
+        return f"the acceptance {option!r} bundles an opt-in to training or data use ({found.group(0)!r})"
+    for row in read:
+        flat = normalised(row)
+        if choice in row:
+            continue
+        if ACCEPTING.search(flat) and (found := DATA[1].search(flat)) and not OPTION_START.match(row):
+            return f"its acceptance bundles an opt-in to training or data use ({where} says {found.group(0)!r})"
+        if OPTION_START.match(row) and DATA[1].search(flat) and ON.search(flat):
+            return f"an opt-in to training or data use is drawn on beside it ({flat!r}); answer it no first"
+    if found := _kind(words, SECURITY_FOR_TERMS):
+        return f"its screen reads as a question that {found[0]} ({where} says {found[1]!r})"
+    if found := _kind(words, (CREDIT, KEY, MONEY, PASSWORD, SIGN_IN)):
+        return f"its screen reads as a question that {found[0]} ({where} says {found[1]!r}); terms are accepted alone"
+    return None
+
+
+def opt_out_question(question: str) -> bool:
+    """The question asks whether to opt out of training or data use, and nothing else the guard names: its every
+    negative is one stop (opt out, turn off, disable, stop, don't share), there is exactly one, it names training or
+    data, and it reads as none of Security's four (their own question words set aside) nor as money, credit, a key,
+    a password or a sign-in."""
+    flat = normalised(question)
+    stops = list(OPT_OUT_QUESTION.finditer(flat))
+    if len(stops) != 1 or not OPT_OUT_DATA.search(flat):
+        return False
+    span = stops[0].span()
+    if any(not (span[0] <= found.start() and found.end() <= span[1]) for found in NEGATED.finditer(flat)):
+        return False  # another negative beside it ('keep', 'never', 'without'): a yes may share
+    return _kind(flat, SECURITY_FOR_TERMS[1:] + ((SECURITY[0][0], re.compile(rf"\b({_PERMISSION})\b", re.I)),)
+                 + (CREDIT, KEY, MONEY, PASSWORD, SIGN_IN)) is None
+
+
+def protection_on(question: str) -> str | None:
+    """The protection the question asks to turn on, enable, use, require, keep or ask for, or None: one that it names
+    only to go outside it, without it or past it does not count."""
+    flat = normalised(question)
+    found = PROTECTION.search(flat)
+    if found is None or PROTECTION_ON.search(flat) is None or PROTECTION_OFF.search(flat) is not None:
+        return None
+    return found.group(0)
+
+
+def _read(screen, choice: str | None, program: str | None) -> tuple[list[str], str]:
+    """The dialog's rows the guard reads, and where they start (region)."""
+    rows = screen.text.rstrip("\n").split("\n")
+    at = next((y for y, row in enumerate(rows) if choice and choice in row), None) if choice else None
+    if at is None:
+        at = next((y for y in range(len(rows) - 1, -1, -1) if rows[y].strip()), 0)
+    return region(rows, at, own_frame(program, rows), read_as_own=screen.box is not None)
+
+
+def accepts_terms(screen, choice: str, program: str | None) -> tuple[str, str | None] | None:
+    """The terms a press of ``choice`` accepts, as the screen shows them (terms_shown), or None where it accepts
+    none: an acceptance, or a move past a notice, on a screen that names a provider's terms."""
+    if screen.interruption is not None and screen.interruption.click is not None:
+        return None
+    own = plain(own_option(screen.text, choice) or choice)
+    read, _ = _read(screen, choice, program)
+    if own in ACCEPTS or (own in MOVES and TERMS.search(normalised("\n".join(read)))):
+        return terms_shown(read)
+    return None
+
+
 def guard(screen, choice: str | None = None, line: str | None = None, program: str | None = None) -> str | None:
-    """Why this act is the desk's and not a systems seat's, or None: by the screen's measured form, then the
-    choice or the line itself, then the dialog's words. A screen that cannot be classified is refused."""
+    """Why this act is not a systems seat's, or None: by the screen's measured form, then the choice or the line
+    itself, then the dialog's words. A screen that cannot be classified is refused."""
     from .harness.types import ControlInterruption, _cells
     known = screen.interruption
     if known is not None:
         if isinstance(known, ControlInterruption):
             return f"its screen is the measured {known.name!r}, which only its own control request answers"
-        if known.click is not None:
-            return f"its screen is the measured {known.name!r}, an account holder's question whose answer the orders fix"
-        if found := _kind(known.name):
+        if known.click is not None and (choice is None or plain(choice) != plain(known.click)):
+            return (f"its screen is the measured {known.name!r}, an account holder's question whose answer the orders "
+                    f"fix: only {known.click!r} is pressed there")
+        if found := _kind(known.name, SECURITY):
             return f"its screen is the measured {known.name!r}, which {found[0]}"
-    if choice is not None and not benign(choice):
-        return (f"the choice {choice!r} is not on the benign list ({', '.join(sorted(BENIGN))}); "
-                "any other answer is the desk's")
+        if known.name == "login" and (choice is None or plain(choice) not in DECLINES):
+            return f"its screen is the measured {known.name!r}, a sign-in, which is the human's"
     if line is not None:
         import unicodedata
+        from .pending import SECRET_SHAPES
         hidden = sorted({f"U+{ord(c):04X}" for c in line if unicodedata.category(c) == "Cf"})
         if hidden:
             return f"the line {line!r} holds an invisible format character ({', '.join(hidden)})"
         first = unicodedata.normalize("NFKC", line).lstrip()[:1]
         if first and first in COMMAND_STARTS:
             return f"the line {line!r} starts with {first!r}: a program command, shell mode or reference"
-    own = choice if choice is not None else line
-    if own is not None and (found := _kind(own)):
-        return f"the {'choice' if choice is not None else 'line'} {own!r} {found[0]} ({found[1]!r})"
-    rows = screen.text.rstrip("\n").split("\n")
-    at = next((y for y, row in enumerate(rows) if choice and choice in row), None) if choice else None
-    if at is None:
-        at = next((y for y in range(len(rows) - 1, -1, -1) if rows[y].strip()), 0)
-    read, where = region(rows, at, own_frame(program, rows), read_as_own=screen.box is not None)
+        if SECRET_SHAPES.search(line):
+            return "the line holds the shape of a key or token: it types a password"
+        if found := _kind(line):
+            return f"the line {line!r} {found[0]} ({found[1]!r})"
+    read, where = _read(screen, choice, program)
     if not any(row.strip() for row in read) or any(_cells(row) is None for row in read):
         return "its screen cannot be classified (blank, or characters the reader cannot measure)"
-    if found := _kind("\n".join(read)):
-        return f"its screen reads as a question that {found[0]} ({where} says {found[1]!r})"
+    if choice is None:
+        if found := _kind("\n".join(read), SECURITY + TYPE_LIMITS):
+            return f"its screen reads as a question that {found[0]} ({where} says {found[1]!r})"
+        return None
+    if known is not None and known.click is not None:
+        return None  # the measured answer the orders fix, which the framework itself gives
+    option = own_option(screen.text, choice) or choice
+    own = plain(option)
+    if opt_out_question(_question(read, choice)):
+        if own in OPT_OUTS:
+            return None
+        return (f"its question asks whether to opt out of training or the human's data use, which the ship always "
+                f"does: only the choice that opts out ({', '.join(sorted(OPT_OUTS))}) is pressed, not {option!r}")
+    if own not in DECLINES | MOVES | ACCEPTS:
+        if ACCEPTING.match(own) and (found := DATA[1].search(own)):
+            return f"the acceptance {option!r} bundles an opt-in to training or data use ({found.group(0)!r})"
+        if found := _kind(option, (KEY, CREDIT, MONEY, DATA, PASSWORD, SIGN_IN) + SECURITY):
+            return f"the choice {option!r} {found[0]} ({found[1]!r})"
+        return (f"the choice {option!r} is not one a systems seat presses: a decline (such as no, not now, skip, "
+                f"cancel, opt out or wait), a move past a notice (such as continue or ok) or an acceptance of a "
+                f"provider's terms (such as accept or i agree); any other answer is the desk's")
+    question = _question(read, choice)
+    if own in DECLINES:
+        if own != "wait" and (found := protection_on(question)):
+            return (f"its question asks to turn on or keep a protection ({where} says {found!r}), so {option!r} would "
+                    "lower it")
+        if own in EXPLICIT:
+            if found := _kind(question, SECURITY[2:3]):
+                return f"{option!r} on a question that {found[0]} may lower it ({where} says {found[1]!r})"
+            return None
+        if found := NEGATED.search(normalised(question)):
+            return (f"its question is put in the negative ({where} says {found.group(0)!r}), so {option!r} may say "
+                    "yes; name the choice that says no outright")
+        return None
+    if own in ACCEPTS or TERMS.search(normalised("\n".join(read))):
+        return _terms_guard(read, where, option, choice)
+    if found := _kind("\n".join(read), SECURITY + LIMITS):
+        return (f"its screen reads as a question that {found[0]} ({where} says {found[1]!r}); "
+                f"{option!r} may accept it: press the choice that declines it")
     return None
 
 
@@ -215,11 +447,29 @@ def notices(seat) -> Path:
     return seat.trusted / trusted_files.ACTS_NOTICES
 
 
-def tell_desk(service, seat, launched, caller, act: str, reason: str, screen) -> str:
-    """The guard's refusal goes to the desk from the service itself, once per seat and screen: the desk never
-    depends on the caller passing it on. Keyed by the seat's launch and the screen as shown; posted, then noted."""
+def desk_route(screen) -> bool:
+    """Whether a refusal on this screen is the desk's to hear: a measured permission, trust or approval prompt, which
+    the desk answers on its own path. Every other refusal of a systems seat's act goes to the captain."""
+    known = screen.interruption
+    return known is not None and _kind(known.name, SECURITY) is not None
+
+
+def _refused_kind(reason: str) -> str:
+    """The guard's kind named in its reason, for the notice; 'unclassified' where it names none."""
+    return next((kind for kind, _ in KINDS if kind in reason), "unclassified")
+
+
+def tell(service, seat, launched, caller, act: str, reason: str, screen) -> tuple[str, str]:
+    """The guard's refusal, from the service itself, once per seat and screen: the caller never has to pass it on.
+
+    By the Admiral's word of 12 December 2026 a refusal of a choice his rules allow is a fault for the captain to
+    mend, and it no longer goes to him through the desk: a refusal of a systems seat's act on a crew seat goes to each
+    declared captain seat, with the screen's kind and the refused act. Only a refusal on a measured permission, trust
+    or approval prompt (desk_route), which the desk answers on its own path, goes to the desk as before. Keyed by the
+    seat's launch and the screen as shown; posted, then noted. Returns the words for the reply and who was told."""
     import hashlib
     from . import post
+    owner = "desk" if desk_route(screen) else "captain"
     shown = bounded(screen.text)
     identity = f"{seat.name}\n{launched.pane}\n{launched.pid}\n{launched.at}\n{shown}"
     key = hashlib.sha256(identity.encode()).hexdigest()[:24]
@@ -230,32 +480,44 @@ def tell_desk(service, seat, launched, caller, act: str, reason: str, screen) ->
             except ValueError:
                 continue
             if done.get("key") == key:
-                return f"the desk was told already ({done.get('message')})"
+                return f"the {done.get('role', 'desk')} was told already ({done.get('message')})", owner
     except FileNotFoundError:
         pass
     except OSError as error:
-        return f"the desk's notice is unknown ({error}); not posted again"
-    desks = sorted(spec.name for spec in service.ship.seats.values() if spec.role == "desk")
-    if not desks:
-        return "no desk seat is declared; nobody was told"
+        return f"the {owner}'s notice is unknown ({error}); not posted again", owner
+    told = sorted(spec.name for spec in service.ship.seats.values() if spec.role == owner)
+    if not told:
+        return f"no {owner} seat is declared; nobody was told", owner
     lines = "\n".join(shown.split("\n")[-NOTICE_LINES:])[-NOTICE_CHARS:]
-    posted = []
-    for desk in desks:
+    if owner == "desk":
         body = (f"A screen for the desk on {seat.name}: {caller or 'a caller'} asked qd to {act} there, and the guard "
                 f"refused it: {reason}. Such a screen is the desk's to answer, never a systems seat's; "
                 f"qd watch {seat.name} shows it. Its last lines:\n{lines}")
-        message = service.store.new("report", post.SHIP, desk, body)
+    else:
+        body = (f"A refusal of a systems seat's act on {seat.name}: {caller or 'a caller'} asked qd to {act} there, "
+                f"and the guard refused it. Kind: {_refused_kind(reason)}. Refused: {act}. Why: {reason}. Nothing was "
+                f"pressed or typed, and the seat stays on that screen (qd watch {seat.name}). Where the ship's orders "
+                f"allow that choice, the guard is at fault and is the captain's to mend. Its last lines:\n{lines}")
+    posted = []
+    for name in told:
+        message = service.store.new("report", post.SHIP, name, body)
         posted.append(message.short)
         try:
             write_notice = notices(seat)
             write_notice.parent.mkdir(parents=True, exist_ok=True)
             with seat_files.open_append(write_notice) as stream:  # the seat folder: never through a link
-                stream.write(json.dumps(dict(key=key, message=message.id, to=desk, at=_now(), act=act,
+                stream.write(json.dumps(dict(key=key, message=message.id, to=name, role=owner, at=_now(), act=act,
                                              caller=caller)) + "\n")
                 stream.flush()
         except (OSError, seat_files.LinkRefused) as error:  # a planted link is refused: named, never raised
-            return f"the desk is told ({', '.join(posted)}), but the notice could not be noted ({error})"
-    return f"the desk is told ({', '.join(posted)})"
+            return f"the {owner} is told ({', '.join(posted)}), but the notice could not be noted ({error})", owner
+    return f"the {owner} is told ({', '.join(posted)})", owner
+
+
+def _refusal(reason: str, owner: str, verb: str, told: str) -> str:
+    if owner == "desk":
+        return f"refused: {reason}; that is the desk's to answer, never a systems seat's; nothing is {verb}; {told}"
+    return f"refused: {reason}; nothing is {verb}; {told}"
 
 
 def path(seat) -> Path:
@@ -443,8 +705,9 @@ def press(service, seat, choice: str, caller: str | None) -> str:
             return (f"refused: {caller} is a desk seat; it presses only the measured permission prompt on a crew "
                     f"seat, and {seat.name}'s screen is not that; nothing is pressed")
     elif reason := guard(screen, choice=choice, program=seat.harness.name):
-        told = tell_desk(service, seat, launched, caller, f"press {choice!r}", reason, screen)
-        return f"refused: {reason}; that is the desk's to answer, never a systems seat's; nothing is pressed; {told}"
+        told, owner = tell(service, seat, launched, caller, f"press {choice!r}", reason, screen)
+        return _refusal(reason, owner, "pressed", told)
+    terms = None if as_desk else accepts_terms(screen, choice, seat.harness.name)
     key = label_key(screen.text, choice) if screen.box is None else None  # a key into a drawn box would be typed
     how = None
     if key is not None:
@@ -465,6 +728,8 @@ def press(service, seat, choice: str, caller: str | None) -> str:
                by=f"key {how[1]}" if how[0] == "key" else f"click at {how[1][0]},{how[1][1]}",
                launch=dict(pane=launched.pane, pid=launched.pid, at=launched.at), screen=bounded(screen.text),
                outcome="pressing")
+    if terms is not None:  # what it accepts, on the record before the key, as the screen shows it
+        act["terms"] = dict(provider=_provider(seat), program=seat.harness.name, title=terms[0], date=terms[1])
     try:
         write(seat, act)
     except (OSError, seat_files.LinkRefused) as error:
@@ -483,7 +748,9 @@ def press(service, seat, choice: str, caller: str | None) -> str:
         _, after = _frame(door)
         gone = after is None or choice not in after.text
     outcome = "the choice is gone from the screen" if gone else "the choice still shows"
-    return _finish(seat, act, "pressed", outcome)
+    if terms is not None and gone:
+        outcome += "; " + tell_terms(service, seat, caller, act)
+    return _finish(seat, act, "pressed", outcome, service=service)
 
 
 def type_line(service, seat, line: str, caller: str | None) -> str:
@@ -507,8 +774,8 @@ def type_line(service, seat, line: str, caller: str | None) -> str:
         shown = box_text if len(box_text) <= 80 else box_text[:77] + "..."
         return f"refused: {seat.name}'s box is not empty, it shows {shown!r}; nothing is typed"
     if reason := guard(screen, line=line, program=seat.harness.name):
-        told = tell_desk(service, seat, launched, caller, f"type {line!r}", reason, screen)
-        return f"refused: {reason}; that is the desk's to answer, never a systems seat's; nothing is typed; {told}"
+        told, owner = tell(service, seat, launched, caller, f"type {line!r}", reason, screen)
+        return _refusal(reason, owner, "typed", told)
     pane, screen = _settled(door, screen)
     if screen is None or screen.box is None or screen.box.strip():
         return f"refused: {seat.name}'s screen changed while it was read; nothing is typed"
@@ -537,10 +804,10 @@ def type_line(service, seat, line: str, caller: str | None) -> str:
     delivery = door.confirm(line, seconds=CONFIRM_SECONDS)
     detail = ("the record shows it" if delivery.result == "delivered"
               else "submitted once; the record does not show it (a program's own prompt may not record it)")
-    return _finish(seat, act, "typed", detail)
+    return _finish(seat, act, "typed", detail, service=service)
 
 
-def _finish(seat, act: dict, outcome: str, detail: str) -> str:
+def _finish(seat, act: dict, outcome: str, detail: str, *, service=None) -> str:
     from .pending import SECRET_SHAPES
     detail = SECRET_SHAPES.sub("[masked]", detail)  # before the record and the reply alike
     try:
@@ -548,10 +815,53 @@ def _finish(seat, act: dict, outcome: str, detail: str) -> str:
         kept = ""
     except (OSError, seat_files.LinkRefused) as error:  # the act was sent: its outcome is named, never raised
         kept = f"; its outcome could not be recorded ({error})"
+    if service is not None and outcome in ("pressed", "typed"):
+        kept += _acted(service, seat, dict(act, outcome=outcome, detail=detail))
     what = f"pressed {act['choice']!r} by {act['by']}" if act["verb"] == "press" else f"typed {act['line']!r}"
     if outcome.startswith("not "):
         what = f"{act['verb']} {act.get('choice', act.get('line'))!r}: {outcome}"
     return f"{seat.name}: {what} · {detail} · recorded in {path(seat).relative_to(seat.ship.runtime)}{kept}"
+
+
+def _acted(service, seat, act: dict) -> str:
+    """After an act is sent and its outcome written: the service's own resumption, where it has one
+    (``screen_acted``: the door's held delivery for that seat is tried again at once). Without one nothing is called,
+    and a held delivery is tried again on its tick. Its failure is named, never raised: the act stands."""
+    hook = getattr(service, "screen_acted", None)
+    if not callable(hook):
+        return ""
+    try:
+        hook(seat, act)
+    except Exception as error:  # the act was sent and recorded; the next tick tries the held delivery again
+        service.log("error", step="screen-acted", seat=seat.name, error=type(error).__name__)
+        return f"; its held delivery waits for the next pass ({type(error).__name__})"
+    return ""
+
+
+def _provider(seat) -> str:
+    """The company whose terms the program shows: the program's own maker, else its pool's provider."""
+    from .harness import provider_of
+    try:
+        return provider_of(seat.harness.name) or seat.pool.provider
+    except Exception:
+        return seat.pool.provider
+
+
+def tell_terms(service, seat, caller, act: dict) -> str:
+    """The desk is told which terms the ship accepted for the human: the provider, the program, and the terms' own
+    title and date as the screen showed them, never guessed. Once, after the press was confirmed."""
+    from . import post
+    terms = act["terms"]
+    desks = sorted(spec.name for spec in service.ship.seats.values() if spec.role == "desk")
+    if not desks:
+        return "no desk seat is declared; nobody was told of the terms"
+    date = f", dated {terms['date']}" if terms.get("date") else "; the screen shows no date"
+    body = (f"The ship accepted a provider's new terms for you on {seat.name}: {caller or 'a systems seat'} pressed "
+            f"{act['choice']!r}. Provider {terms['provider']}, program {terms['program']}. The terms, as the screen "
+            f"shows them: {terms['title']!r}{date}. Any training or data choice is answered no, never accepted "
+            f"with them. The act is recorded in {path(seat).relative_to(service.ship.runtime)} ({act['act']}).")
+    posted = [service.store.new("report", post.SHIP, desk, body).short for desk in desks]
+    return f"the desk is told of the terms ({', '.join(posted)})"
 
 
 # -- qd set-aside: one named delivery journal moved aside, unchanged, with a proof line ---------------------------

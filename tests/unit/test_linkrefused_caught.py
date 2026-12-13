@@ -61,15 +61,18 @@ def test_an_outcome_whose_record_became_a_planted_link_is_named_after_the_act(sh
     assert REFUSED in line and outside.read_text() == DECOY
 
 
-def test_a_desk_notice_whose_note_is_a_planted_link_is_posted_and_named(ship, tmp_path):  # noqa: F811
+def test_a_refusal_notice_whose_note_is_a_planted_link_is_posted_and_named(ship, tmp_path):  # noqa: F811
+    # Since 12 December 2026 a refusal of a systems seat's act goes to the captain, not the desk (the Admiral's word):
+    # the planted link is refused and named the same way.
     svc, seat, live = ship
-    desks = systems(svc)
+    systems(svc)
+    captains = [spec.name for spec in svc.ship.seats.values() if spec.role == 'captain']
     outside = decoy(tmp_path)
     acts.notices(seat).symlink_to(outside)
     live["screen"] = DIALOG.replace("Synthetic question from the program?", "Do you trust the authors of this project?")
     line = svc.answer(dict(kind="press", seat="worker", choice="Continue", caller=CALLER))
-    assert "the desk is told (" in line and "but the notice could not be noted (" in line and REFUSED in line
-    assert [m.to for m in svc.store.all()] == desks and outside.read_text() == DECOY
+    assert "the captain is told (" in line and "but the notice could not be noted (" in line and REFUSED in line
+    assert captains and [m.to for m in svc.store.all()] == captains and outside.read_text() == DECOY
 
 
 def test_a_bring_up_through_a_planted_folder_link_is_retained_and_named(tmp_path):

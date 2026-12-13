@@ -61,7 +61,7 @@ def request_snapshot(folder):
 
 # What the service writes itself, on every pass or with each collection: a change there is the service's own
 # doing, never a reason to collect again. The periodic refresh reads these idle, move and compaction observations.
-SERVICE_WRITTEN = frozenset({'move-hold.json', WALL_MOVE, 'compaction.json'})
+SERVICE_WRITTEN = frozenset({'move-hold.json', WALL_MOVE, 'compaction.json', 'signed-out.json'})
 
 # Classification of the fixed non-post inputs. Ownership describes the file's defined publisher.
 RUNTIME_SOURCES = {

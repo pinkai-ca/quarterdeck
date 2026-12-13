@@ -31,7 +31,7 @@ from types import SimpleNamespace
 from . import trusted_files
 from . import harness as harnesses
 from . import file_watch, service_status, service_timing, service_wait
-from . import shutdown, lifecycle, resting_failover
+from . import shutdown, lifecycle, resting_failover, signed_out
 from .harness import admission_keys, held_reading
 from . import pending as pending_delivery, delivery_record
 from . import accounting_health, credential, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
@@ -1586,6 +1586,7 @@ class Service:
         release_hold = release_hold or program_rollout.fresh_start_hold(seat)
         reason, renewing = release_hold or turn_failure.error_hold(seat), False
         provider_wait = None
+        signed = None
         if reason is None:
             reading, reason = Door(seat).human_obstruction()
             provider_wait = getattr(reading, 'provider_wait', None)
@@ -1593,6 +1594,7 @@ class Service:
             authentication = authentication_status(seat)
             # A pending renewal stays visible in status; call a person only after its bounded retries.
             renewing = authentication_waiting(authentication)
+            signed = signed_out.cause(reason, authentication, renewing)
             reason = None if renewing else authentication or reason
             if not reason:
                 detached = pending_delivery.detached(seat)
@@ -1600,6 +1602,8 @@ class Service:
                     service_wait.defer(self)
                 unconfirmed_alert.step(self, seat, detached)
                 reason = next(iter(detached), None)
+        if not seat.session.human:
+            signed_out.observe(self, seat, signed)  # the failover pass moves it to another subscription it names
         # A door obstruction masks the detached observation; it does not clear
         # that standing reading or change the door alarm's ownership.
         if seat.session.human and release_hold is None:
@@ -3788,6 +3792,11 @@ class Service:
                     quota.observe_key_refusal(book, seat, commit=False)
             except (OSError, ValueError) as error:
                 self.log('failover', seat=seat.name, skipped=f'key refusal unread: {type(error).__name__}')
+        signed = signed_out.observed(self, seat)
+        if signed is None:
+            signed_out.clear(seat)
+        elif len(seat.spec.pools) < 2:
+            signed_out.publish(seat, signed, signed_out.SINGLE)  # law: nothing-waits-silently
         if len(seat.spec.pools) < 2 or recovery.held(seat) or relaunch_intent.pending(seat):
             Service._clear_relaunch_retry(self, seat, 'pool move')
             return
@@ -3803,8 +3812,13 @@ class Service:
             if screen is not None and screen.quota:
                 with self.ledger.record_pass() as book:
                     quota.observe_screen(book, seat, screen, seat.launched(), commit=False)
-        if not quota.current_walled(seat, self.ledger):
+        walled = quota.current_walled(seat, self.ledger)
+        if not walled and signed is None:
             self._back_from_key(seat)
+            return
+        if not walled:
+            # Signed out, at no wall: moved as at one, to another subscription it names (signed_out).
+            Service._signed_out_move(self, seat, signed)
             return
 
         binding, came_from = move_hold.generation(seat), seat.pool.name
@@ -3843,7 +3857,38 @@ class Service:
                                       lambda: self._move_at_break(seat, target, unproved=unproved),
                                       target=target)
 
-    def _move_at_break(self, seat, pool, *, returning=False, unproved=None):
+    def _signed_out_move(self, seat: Seat, signed: str) -> None:
+        """A signed-out crew seat: its idle proof as at a wall, then the first open subscription it names. Where it
+        cannot move, its hold is named for the status line; nothing signs in and nothing is typed."""
+        from .harness import resume_target
+
+        unproved = None
+        if hold := self._wall_idle_hold(seat):
+            if self._record_identity_hold(hold.reason):
+                try:
+                    seat._require_resume(seat.spec)
+                except resume_target.Unproved as error:
+                    unproved = error
+                except resume_target.Refused:
+                    pass
+            if unproved is None:
+                signed_out.publish(seat, signed, f'its move waits: {hold.reason}')
+                return
+        target, why = quota.destination(self.ledger, seat, lambda name: self.known_open(seat, name))
+        if target is None:
+            signed_out.publish(seat, signed, f'{signed_out.NO_DESTINATION}' + (f' ({why})' if why else ''))
+            Service._clear_relaunch_retry(self, seat, 'pool move')
+            return
+        if unproved is not None and not self.resumes_on(seat, target):
+            signed_out.publish(seat, signed, f'its move waits: {hold.reason}')
+            return
+        signed_out.clear(seat)
+        Service._automatic_transition(self, seat, 'pool move',
+                                      lambda: self._move_at_break(seat, target, unproved=unproved,
+                                                                  cause=f'signed out: {signed}'),
+                                      target=target)
+
+    def _move_at_break(self, seat, pool, *, returning=False, unproved=None, cause=None):
         from . import fresh_handoff, keyfile, program_holds, relaunch_intent
         from .harness import resume_target
 
@@ -3896,11 +3941,12 @@ class Service:
                     raise FreshMoveHeld()
                 proof = result.proof
         if proof is not None:
-            self._report_failover(seat, pool, source, proof, returning=returning)
+            self._report_failover(seat, pool, source, proof, returning=returning, cause=cause)
 
-    def _report_failover(self, seat, pool, source, proof, *, returning):
+    def _report_failover(self, seat, pool, source, proof, *, returning, cause=None):
         notice = (f'moved back to pool {pool} from its key {source}: the subscription has room'
-                  if returning else f'moved to pool {pool} from {source} at its wall')
+                  if returning else f'moved to pool {pool} from {source}: {cause}' if cause
+                  else f'moved to pool {pool} from {source} at its wall')
         self.report_pool_move(seat, notice)
         self.log('failover', seat=seat.name, pool=pool, came_from=source, proof=proof)
 
