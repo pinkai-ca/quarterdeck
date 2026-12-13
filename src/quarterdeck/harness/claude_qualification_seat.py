@@ -501,7 +501,7 @@ class Collector:
             decisions = self.tool_decisions()
         except Exception:
             decisions = 'unreadable'
-        return shapes.diagnostics(decisions=decisions,
+        return shapes.diagnostics(decisions=decisions, child=getattr(self, 'child_reading', None),
             prefix=self.prefix, baseline=self.baseline_record, baseline_launch=self.baseline_launch,
             turn=self.baseline_turn, ready=self.baseline_ready, resume=self.resume_record,
             resume_checked=self.resume_checked, cleanup=found[0] if found else None, attempt=self.baseline_attempt,
@@ -1177,10 +1177,33 @@ class Collector:
         finally:
             (self.seat.ship.workspace / '.qualification-task').unlink(missing_ok=True)
 
+    def child_seen(self, record):
+        """What child_paths sees beside this root record, in fixed words: kept for the record shapes, so that a held
+        check tells a child that never wrote from a record it could not read. No path or name is kept."""
+        seen = getattr(self, 'child_reading', None) or {'polls': 0, 'state': None, 'count': None, 'most': 0}
+        record = Path(record)
+        try:
+            if record.suffix != '.jsonl':
+                state, count = 'not a native root', None
+            else:
+                paths = child_paths(record)
+                folder = record.with_suffix('') / 'subagents'
+                state, count = (('observed', len(paths)) if paths
+                                else ('empty', 0) if folder.is_dir() and not folder.is_symlink() else ('absent', 0))
+        except OSError:
+            paths, state, count = [], 'unreadable', None
+        self.child_reading = {'polls': seen['polls'] + 1, 'state': state, 'count': count,
+                              'most': max(seen['most'], count or 0)}
+        return paths if state == 'observed' else []
+
     def child_capture(self):
         self.inspect()
-        if found := self.record():
-            paths = child_paths(found[0][0])
+        found = self.record()
+        if not found:
+            seen = getattr(self, 'child_reading', None) or {'polls': 0, 'state': None, 'count': None, 'most': 0}
+            self.child_reading = {**seen, 'polls': seen['polls'] + 1, 'state': 'record unavailable', 'count': None}
+        if found:
+            paths = self.child_seen(found[0][0])
             if len(paths) == 1:
                 try:
                     raw, _ = read_bytes(paths[0], RECORD_BYTES)

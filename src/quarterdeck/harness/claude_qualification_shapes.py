@@ -428,13 +428,29 @@ def tool_decisions(raw):
             'decisions': kept}
 
 
+CHILD_STATES = ('observed', 'empty', 'absent', 'unreadable', 'record unavailable', 'not a native root')
+
+
+def child_reading(seen):
+    """What the child capture saw beside the root record, in fixed words: 'unobserved' when it never looked (the task
+    stage not reached); else its polls, its last reading (observed with a count, empty: the folder with no agent file,
+    absent: no folder, unreadable, the root record unavailable) and the most agent files any poll saw. A count is
+    None where nothing could be counted, never zero by default."""
+    if not isinstance(seen, dict) or not seen.get('polls'):
+        return {'state': 'unobserved'}
+    state = seen.get('state') if seen.get('state') in CHILD_STATES else 'unreadable'
+    count = seen.get('count') if type(seen.get('count')) is int and seen['count'] >= 0 else None
+    most = seen.get('most') if type(seen.get('most')) is int and seen['most'] >= 0 else None
+    return {'state': state, 'polls': int(seen['polls']), 'count': count, 'most_seen': most}
+
+
 # The fixed words a watch wait may keep in place of counts (claude_qualification_seat.watch_reading).
 WATCH_WORDS = {'record unavailable': 'record unavailable', 'record unreadable': 'record unreadable'}
 
 
 def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False, ready=False,
                 resume=None, resume_checked=False, cleanup=None, attempt=None, failures=None, frames=None,
-                remote=None, launch_failure=None, waits=None, queue_waits=None, decisions=None):
+                remote=None, launch_failure=None, waits=None, queue_waits=None, decisions=None, child=None):
     base_lines, baseline_lines, resume_lines, cleanup_lines = map(_lines, (prefix, baseline, resume, cleanup))
     zero = _input_time(baseline_launch, prefix, base_lines) or _input_time(baseline_launch, baseline, baseline_lines)
     aliases = {}
@@ -451,7 +467,7 @@ def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False,
             'saved_prefix': saved, 'resume_comparison': resumed, 'before_cleanup': final,
             'failures': {name: failure(item, aliases=aliases) for name, item in sorted((failures or {}).items())},
             'frames': dict(sorted((frames or {}).items())), 'remote': dict(sorted((remote or {}).items())),
-            'tool_decisions': tool_decisions(decisions),
+            'tool_decisions': tool_decisions(decisions), 'child_paths': child_reading(child),
             **({'restart_waits': {name: wait(item, aliases=aliases) for name, item in waits.items()}}
                if waits else {}),
             **({'queue_waits': {name: wait(item, aliases=aliases) for name, item in queue_waits.items()}}
