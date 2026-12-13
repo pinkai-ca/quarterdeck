@@ -863,22 +863,27 @@ def cmd_release_qualify_retry(args: argparse.Namespace) -> str:
     if tended_access.caller() is not None:
         raise ShipError("a release check's reviewed retry is taken from an operator shell")
     ship = load_ship(args)
+    attempt = getattr(args, 'attempt', 2)
+    name, short, kept = (('reviewed retry', 'retry', 'both attempts are kept') if attempt == 2 else
+                         ('reviewed third attempt', 'third attempt', 'every earlier attempt is kept'))
     try:
-        result = qualification.retry(ship, args.digest, args.review)
+        # Attempt 2 is taken exactly as it always was; attempt 3 names itself.
+        result = (qualification.retry(ship, args.digest, args.review) if attempt == 2 else
+                  qualification.retry(ship, args.digest, args.review, attempt=3))
     except qualification.RetryRefused as refusal:
         args.exit_code = 2
         if refusal.spent:
-            return f'refused: {refusal}; the retry is already claimed, and both attempts are kept'
+            return f'refused: {refusal}; the {short} is already claimed, and {kept}'
         return f'refused: {refusal}; nothing was claimed or launched'
     if result.state == 'deferred':
         args.exit_code = 3
         return f'not started: {result.details[0]}; nothing was claimed'
     if result.state == qualification.EVIDENCE_ONLY:
-        return f'the reviewed retry ended {result.state}: {result.details[0]}; both attempts are kept'
-    args.exit_code = 1  # only a terminal result of the retry's own evidence succeeds
+        return f'the {name} ended {result.state}: {result.details[0]}; {kept}'
+    args.exit_code = 1  # only a terminal result of the attempt's own evidence succeeds
     if result.state == 'held':
-        return f'the reviewed retry held at {result.stage} ({result.details[0]}); it is spent, and both attempts are kept'
-    return (f'the reviewed retry is claimed and its result is not known ({result.details[0]}); it is spent, and '
+        return f'the {name} held at {result.stage} ({result.details[0]}); it is spent, and {kept}'
+    return (f'the {name} is claimed and its result is not known ({result.details[0]}); it is spent, and '
             'running this command again settles it')
 
 

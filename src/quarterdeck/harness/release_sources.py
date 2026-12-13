@@ -43,6 +43,8 @@ def register_reviewed_retry(verb, run):
              "take a Claude Code release check's one reviewed retry, on the captain's review message")
     p.add_argument('digest', help="the staged executable's SHA-256, as its first attempt names it")
     p.add_argument('--review', required=True, metavar='MESSAGE', help="the captain's review message id")
+    p.add_argument('--attempt', type=int, choices=(2, 3), default=2,
+                   help="2 (the default): the reviewed retry; 3: the one reviewed third attempt, after the retry held")
     p.set_defaults(retry_source=source)
 
 def rehearsal(program):

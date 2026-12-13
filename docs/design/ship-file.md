@@ -134,8 +134,8 @@ unspent. The daily claim, its state and its schedule are not touched. The
 qualification receipt is the same one, keyed by the artifact and the contract,
 and the declared pin stays in use.
 
-A Claude Code release check has one attempt per staged digest, and at most one
-reviewed retry. From an operator shell, `qd release-qualify-claude-retry DIGEST
+A Claude Code release check has one attempt per staged digest, at most one
+reviewed retry and at most one reviewed third attempt. From an operator shell, `qd release-qualify-claude-retry DIGEST
 --review MESSAGE` takes it, and the service never does. It runs only from the
 ship's own installed copy, recorded as good with no copy operation pending, and
 only when the command's own process is that copy. The mend is looked up in the
@@ -161,6 +161,30 @@ The command exits 0 only for the retry's own evidence. It exits 1 for a held
 retry, or a claimed one whose result is not known; 2 for a refusal, which says
 whether the retry was already claimed; and 3 when it did not start, with nothing
 claimed.
+
+The reviewed third attempt is taken the same way, by naming it:
+`qd release-qualify-claude-retry DIGEST --review MESSAGE --attempt 3`. Without
+`--attempt 3` the command takes the retry exactly as before, and once the retry
+is spent it says so. The third attempt is offered only after the retry held at
+exactly its three reservations: the baseline's start, its one input and the
+candidate's resume, so one baseline input and no candidate input, each compared
+by its exact bytes. The retry must also have been attempt 2 of the first
+attempt's own candidate and baseline. The review is again the captain's own
+message from the last 24 hours, and its whole body is exactly this one line:
+
+    claude release retry approved: digest DIGEST attempt 3 started STARTED result RESULT mend COMMIT contract N
+
+Here STARTED and RESULT are the SHA-256 of the retry's own `started.json` and
+`result.json` in `retry-2/`, and COMMIT is the new mend the running code must
+contain. Under the attempt lock, before its claim, the command checks again the
+first attempt, the retry's files, the review's age, the pending release's receipt
+(the digest of its signed manifest with it) and the baseline pin, and that the
+running code is still the reviewed commit and contains the mend. Its claim,
+scratch, evidence, result and holds are its own, in the digest's `retry-3/`
+folder, and are consumed before any launch, with the same budget as the earlier
+attempts and the lock held to the terminal result. Neither earlier attempt's
+folder is written. Status names all three attempts. A fourth attempt is never
+offered, and the service never takes the third.
 
 For the next reviewed attempt on this exact artifact, use
 `qd release-qualify-authorized codex TAG ARCHIVE_SHA256 --retry-proof REVIEW`

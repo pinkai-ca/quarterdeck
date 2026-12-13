@@ -764,13 +764,20 @@ def status(ship) -> tuple[list[str], list[str]]:
         if candidate is not None and (result := saved_result(ship.runtime, candidate.sha256)) is not None:
             alarms, notices = [], []
             retried = saved_result(ship.runtime, candidate.sha256, attempt=2)
+            third = saved_result(ship.runtime, candidate.sha256, attempt=3) if retried is not None else None
             if retried is not None and result.state == 'held':
                 # Its reviewed retry stands for it now: the first attempt is named, no longer alarmed.
                 notices.append(f'{SOURCE} release qualification first attempt held at {result.stage}; retried')
                 result = None
-            # Both attempts are named: the first as it ended, and its one reviewed retry, where there is one.
+            if third is not None and retried.state == 'held':
+                # Its reviewed third attempt stands for the retry in turn.
+                notices.append(f'{SOURCE} release qualification reviewed retry held at {retried.stage}; tried a third time')
+                retried = None
+            # Every attempt is named: the first as it ended, its one reviewed retry and its one reviewed third attempt,
+            # where there are.
             for attempt, name, found in ((1, 'release qualification', result),
-                                         (2, 'release qualification reviewed retry', retried)):
+                                         (2, 'release qualification reviewed retry', retried),
+                                         (3, 'release qualification reviewed third attempt', third)):
                 if found is None:
                     continue
                 if found.state == 'held':
