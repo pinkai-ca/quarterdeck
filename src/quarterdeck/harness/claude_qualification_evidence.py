@@ -1286,6 +1286,37 @@ def _restart_close(rows, acked, launch, session):
                  and _fresh(rows[n], launch, session)), None)
 
 
+def _inventory_diagnostic(rows, position, session):
+    """Compare only on a held tools-used step. Never return tool names or accept a new form."""
+    unavailable = 'stop join tools-used inventory unavailable'
+    if position >= len(rows):
+        return unavailable
+    row = rows[position]
+    if (row.keys() != {'type', 'sessionId', 'tools'} or row['type'] != 'tools-used' or row['sessionId'] != session
+            or not isinstance(row['tools'], list) or not all(isinstance(name, str) and name for name in row['tools'])):
+        return unavailable
+    first = {}
+    for item in rows[:position]:
+        if item.get('type') != 'assistant' or item.get('isSidechain') is True:
+            continue
+        message = item.get('message')
+        if (item.get('sessionId') != session or item.get('isSidechain') is not False or not isinstance(message, dict)
+                or message.get('role') != 'assistant' or not isinstance(message.get('content'), list)):
+            return unavailable
+        for block in message['content']:
+            if not isinstance(block, dict) or not isinstance(block.get('type'), str):
+                return unavailable
+            if block['type'] == 'tool_use':
+                if not isinstance(name := block.get('name'), str) or not name:
+                    return unavailable
+                first[name] = None
+    if 'Bash' not in first:
+        return unavailable
+    if row['tools'] == list(first):
+        return 'stop join tools-used inventory match'
+    return 'stop join tools-used inventory mismatch'
+
+
 def _bash_restart(rows, data, launch, j=PLAIN):
     """A Bash acknowledged in the background at its start, its turn closed with the cost checkpoint while it runs,
     then the same-version stop join as the reader measures it (BashRelaunchQueue.advance_ordinary): the kill
@@ -1320,6 +1351,8 @@ def _bash_restart(rows, data, launch, j=PLAIN):
     position, textless_at, stop_dequeued_at = kill + 1, None, None
     for step in ORDINARY_RELAUNCH_STEPS:
         if position >= len(rows):
+            if step == 'tools-used':
+                return j.need(_inventory_diagnostic(rows, position, session), False)
             return j.need(f'stop join {step}', False)
         row = rows[position]
         j.saw((row,))
@@ -1330,6 +1363,9 @@ def _bash_restart(rows, data, launch, j=PLAIN):
             valid = native_task_id(row.get('messageId')) and stamp is not None and stamp > at
         elif step == 'tools-used':
             valid, stamp = row == {'type': 'tools-used', 'sessionId': session, 'tools': ['Bash']}, None
+            if not valid:
+                j.saw(item for item in rows[:position] if item.get('type') == 'assistant')
+                return j.need(_inventory_diagnostic(rows, position, session), False)
         elif step == 'notice':
             valid = (own and stamp is not None and stop_dequeued_at is not None and textless_at is not None
                      and stamp > stop_dequeued_at and textless_at - stamp == LATE_ATTACHMENT_LEAD

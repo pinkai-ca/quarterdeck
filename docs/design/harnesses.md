@@ -383,6 +383,12 @@ observed baseline input and equality numbers local to the file. Unrecognized
 keys are counted by type. Text, native identifiers, paths and raw captures
 stay in the disposable seat and are removed by ordinary cleanup.
 
+A held restart at the tools-used step records whether the list matches
+the distinct root tools in first-use order across the whole preceding
+record, including earlier launches. An unreadable list or incomplete
+root inventory gives “unavailable”. Only the verdict is reported. The
+existing singleton and every following stop step are still required.
+
 Remote Control starts with the original pointer, native status and link
 event. Each resume preserves the record identity and bytes through the
 pre-launch boundary. A fresh complete link still qualifies. A continuation
