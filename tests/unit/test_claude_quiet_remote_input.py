@@ -343,3 +343,258 @@ def test_the_status_reads_the_remote_input_through_the_service(desk, tmp_path): 
     json_record._snapshots.clear()
     fact = person_quiet.observe(w.seat, at(600 + 25 * 60))
     assert fact['at'] is None and fact['reason'] == ROW_WORDS
+
+
+# The queued row the program writes right after the event may carry no content key at all, only its type,
+# operation, session and time (a measured form, read by structure alone): that time is the input's.
+# The same input is then restated in the snapshot written after each compaction, and may be repeated in a later
+# plain row. A repeat of an input already dated in this record is no new input; an event id never dated stays
+# unknown, and every real queued or typed row after a repeat still counts at its own time.
+
+
+def bare_enqueue(seconds, **extra):
+    row = dict(type='queue-operation', operation='enqueue', sessionId=SESSION, timestamp=at(seconds).isoformat())
+    row.update(extra)
+    return row
+
+
+def bare_phone(native, seconds, n=1):
+    """The measured order: the plain event, a queued row with no content key, its dequeue."""
+    native.rows.extend([flow([event(n)]), bare_enqueue(seconds), dequeue(seconds)])
+    native.serial = max(native.serial, seconds)
+
+
+def compacted(native, *remote):
+    native.compact()
+    native.rows.append(snapshot(*remote))
+    native.flush()
+
+
+def test_a_queued_row_without_content_dates_the_remote_input(tmp_path):
+    native = record(tmp_path, remote_only=True)
+    bare_phone(native, 60)
+    assert max(read(native)) == at(60)
+
+
+def test_two_snapshots_restating_an_input_dated_without_content_add_nothing(tmp_path):
+    native = record(tmp_path)
+    typed(native, 30)
+    bare_phone(native, 600)
+    before = read(native)
+    assert max(before) == at(600)
+    compacted(native, event(1))
+    compacted(native, event(1))
+    assert read(native) == before
+
+
+def test_typing_after_the_two_snapshots_moves_the_quiet_time_later(tmp_path):
+    native = record(tmp_path)
+    bare_phone(native, 60)
+    compacted(native, event(1))
+    compacted(native, event(1))
+    typed(native, 3000)
+    assert max(read(native)) == at(3000)
+
+
+def test_a_new_remote_input_after_the_snapshots_is_still_typing(tmp_path):
+    native = record(tmp_path)
+    bare_phone(native, 60)
+    compacted(native, event(1))
+    compacted(native, event(1))
+    bare_phone(native, 3000, n=2)
+    assert max(read(native)) == at(3000)
+
+
+def test_a_new_remote_input_whose_queued_row_is_not_written_yet_stays_unknown(tmp_path):
+    native = record(tmp_path)
+    bare_phone(native, 60)
+    compacted(native, event(1))
+    native.rows.append(flow([event(2)]))
+    with pytest.raises(ValueError) as raised:
+        read(native)
+    assert str(raised.value) == ROW_WORDS
+
+
+def test_a_snapshot_with_an_id_never_seen_stays_unknown_after_a_content_less_input(tmp_path):
+    native = record(tmp_path)
+    bare_phone(native, 60)
+    compacted(native, event(1), event(2))
+    with pytest.raises(ValueError) as raised:
+        read(native)
+    assert str(raised.value) == claude.UNKNOWN_ROW + ' [data-flow-records]'
+
+
+def test_a_plain_row_repeating_a_dated_input_adds_nothing(tmp_path):
+    native = record(tmp_path)
+    phone(native, 60)
+    before = read(native)
+    native.rows.append(flow([event(1)]))  # the same id again, with no queued row after it
+    assert read(native) == before
+
+
+def test_a_queued_input_after_a_repeated_id_still_counts_at_its_own_time(tmp_path):
+    native = record(tmp_path)
+    bare_phone(native, 60)
+    native.rows.extend([flow([event(1)]), enqueue(900, 'Synthetic later input')])
+    assert max(read(native)) == at(900)
+    native.rows[-1] = bare_enqueue(1200)  # activity alone, with no content key
+    assert max(read(native)) == at(1200)
+
+
+def test_a_typed_input_after_a_repeated_id_still_counts_at_its_own_time(tmp_path):
+    native = record(tmp_path)
+    phone(native, 60)
+    native.rows.append(flow([event(1)]))
+    typed(native, 900)
+    assert max(read(native)) == at(900)
+
+
+def test_a_repeated_id_never_dated_stays_unknown(tmp_path):
+    native = record(tmp_path)
+    phone(native, 60)
+    native.rows.append(flow([event(2)]))  # an id no earlier row dated: a new input with no queued row yet
+    with pytest.raises(ValueError) as raised:
+        read(native)
+    assert str(raised.value) == ROW_WORDS
+
+
+def bare_other_session(native):
+    native.rows.extend([flow([event()]), bare_enqueue(60, sessionId='other-session')])
+
+
+def bare_without_time(native):
+    row = bare_enqueue(60)
+    del row['timestamp']
+    native.rows.extend([flow([event()]), row])
+
+
+def bare_bad_time(native):
+    native.rows.extend([flow([event()]), bare_enqueue(60, timestamp='not a time')])
+
+
+def bare_with_another_field(native):
+    native.rows.extend([flow([event()]), bare_enqueue(60, deliveryId='synthetic')])
+
+
+def content_none(native):
+    native.rows.extend([flow([event()]), bare_enqueue(60, content=None)])  # a content key, present and not text
+
+
+def bare_dequeue_first(native):
+    native.rows.extend([flow([event()]), dequeue(60), bare_enqueue(60)])
+
+
+def bare_not_right_after(native):
+    native.rows.extend([flow([event()]), dict(type='file-history-snapshot', messageId='m', snapshot={},
+                                              isSnapshotUpdate=False), bare_enqueue(60)])
+
+
+def bare_another_operation(native):
+    native.rows.extend([flow([event()]), bare_enqueue(60, operation='remove')])
+
+
+@pytest.mark.parametrize('build', [bare_other_session, bare_without_time, bare_bad_time, bare_with_another_field,
+                                   content_none, bare_dequeue_first, bare_not_right_after, bare_another_operation])
+def test_every_other_content_less_queued_form_stays_unknown(tmp_path, build):
+    native = record(tmp_path)
+    build(native)
+    with pytest.raises(ValueError) as raised:
+        read(native)
+    assert str(raised.value) == ROW_WORDS
+
+
+def repeat_with_another_field(native):
+    native.rows.append(flow([dict(event(1), source='synthetic')]))
+
+
+def repeat_of_another_session(native):
+    native.rows.append(dict(flow([event(1)]), sessionId='other-session'))
+
+
+def repeat_row_with_another_field(native):
+    native.rows.append(flow([event(1)], agentId='synthetic-child'))
+
+
+def repeat_beside_a_new_id(native):
+    native.rows.append(flow([event(1), event(2)]))
+
+
+def repeat_twice_in_one_row(native):
+    native.rows.append(flow([event(1), event(1)]))
+
+
+def repeat_of_another_version(native):
+    native.rows.append(dict(flow([event(1)]), v=2))
+
+
+REPEATS = {
+    'another-field': (repeat_with_another_field, ROW_WORDS),
+    'another-session': (repeat_of_another_session, ROW_WORDS),
+    'row-with-another-field': (repeat_row_with_another_field, ROW_WORDS),
+    'beside-a-new-id': (repeat_beside_a_new_id, ROW_WORDS),
+    'twice-in-one-row': (repeat_twice_in_one_row, ROW_WORDS),
+    'another-data-flow-version': (repeat_of_another_version, ROW_WORDS),
+}
+
+
+@pytest.mark.parametrize('case', REPEATS)
+def test_a_repeat_in_any_other_form_stays_unknown_whatever_its_id(tmp_path, case):
+    build, words = REPEATS[case]
+    native = record(tmp_path)
+    phone(native, 60)
+    build(native)
+    with pytest.raises(ValueError) as raised:
+        read(native)
+    assert str(raised.value) == words
+
+
+def test_a_repeat_beside_response_entries_stays_mixed(tmp_path):
+    native = record(tmp_path)
+    phone(native, 60)
+    native.rows.append(flow([event(1), dict(response_id='msg_Synthetic1')]))
+    with pytest.raises(ValueError, match=claude.MIXED_REMOTE_INPUT):
+        read(native)
+
+
+def test_a_repeat_needs_the_linked_version_where_it_stands(tmp_path):
+    native = record(tmp_path)
+    phone(native, 60)
+    typed(native, 120)
+    native.rows[-1]['version'] = '2.1.330'  # the record's latest root version is no longer the measured one
+    native.rows.append(flow([event(1)]))
+    with pytest.raises(ValueError) as raised:
+        read(native)
+    assert str(raised.value) == ROW_WORDS
+
+
+def test_the_receipt_reader_is_unchanged_for_a_content_less_queued_row(tmp_path):
+    native = record(tmp_path)
+    bare_phone(native, 60)
+    compacted(native, event(1))
+    line = next(n for n, row in enumerate(native.rows, 1) if row.get('type') == 'data-flow-records')
+    assert dict(line=line, kind='data-flow-records', reason=UNJOINED) in claude.inputs(native.path).skipped
+
+
+def test_the_content_less_form_read_through_appends_equals_a_whole_reading(tmp_path):
+    native = record(tmp_path)
+    typed(native, 30)
+    bare_phone(native, 600)
+    compacted(native, event(1))
+    compacted(native, event(1))
+    native.rows.append(flow([event(1)]))
+    typed(native, 3000)
+    rows, native.rows = native.rows, []
+    readings = []
+    for row in rows:
+        native.rows.append(row)
+        native.flush()
+        try:
+            readings.append(max(ClaudeHarness().person_inputs(native.path, ())))
+        except ValueError as error:
+            readings.append(str(error))
+    whole = read(native)
+    assert readings[-1] == max(whole) == at(3000)
+    assert ROW_WORDS in readings  # only while the event waits for its queued row
+    times = [item for item in readings if not isinstance(item, str)]
+    assert times == sorted(times), 'an append never makes the person seem quieter'
+    assert readings[readings.index(ROW_WORDS) + 1] == at(600)

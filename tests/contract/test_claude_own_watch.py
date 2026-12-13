@@ -13,6 +13,7 @@ import pytest
 from quarterdeck import door, human_wake, idle, inbox_watch, input_receipt, post, post_retirement, presentation
 from quarterdeck import recovery, relaunch_intent, resting_failover, watch, watch_absorption
 from quarterdeck.harness import claude, claude_background, claude_watch
+from quarterdeck.harness.record_file import RecordError
 from quarterdeck.seat_command import qd_command, watch_instruction
 from quarterdeck.service import Service
 
@@ -1311,6 +1312,95 @@ def test_a_remote_input_with_a_broken_join_keeps_quiet_time_unknown(tmp_path, fa
     assert claude.inputs(path).skip_counts['data-flow-records', 'unknown native data-flow metadata'] == 1
     with pytest.raises(ValueError, match='unknown native data-flow metadata'):
         claude.person_inputs(path, (human_wake.LINE,))
+
+
+TYPED_LATER = 'event_00000000-0000-4000-8000-000000000077'
+
+
+def restating_snapshot(*events):
+    """The snapshot the program writes after a compaction, restating the inputs it holds beside its bookkeeping."""
+    return flow('data-flow-records', snapshot=True, records=[
+        dict(tool_name='RemoteControlLinked', event_id=REMOTE_EVENT),
+        dict(tool_name='Read', tool_use_id='toolu_synthetic1'),
+        *(dict(tool_name='RemoteControlInput', event_id=event) for event in events)])
+
+
+def plain_repeat(event=TYPED_EVENT):
+    return flow('data-flow-records', records=[dict(tool_name='RemoteControlInput', event_id=event)])
+
+
+def joined_record(tmp_path, *later, text='A person typed this.'):
+    rows = remote_origin(OLD) + remote_resume(OLD) + remote_typed(9, text)
+    return record(tmp_path, rows + list(later))
+
+
+def test_snapshots_restating_an_input_joined_to_its_typed_root_add_nothing(tmp_path):
+    expected = [AT, AT + timedelta(seconds=9)]
+    assert claude.person_inputs(joined_record(tmp_path), ()) == expected
+    path = joined_record(tmp_path, restating_snapshot(TYPED_EVENT), restating_snapshot(TYPED_EVENT))
+    assert claude.person_inputs(path, ()) == expected
+    path = joined_record(tmp_path, plain_repeat())
+    assert claude.person_inputs(path, ()) == expected
+
+
+def test_typing_after_a_restated_joined_input_still_counts(tmp_path):
+    path = joined_record(tmp_path, restating_snapshot(TYPED_EVENT), plain_repeat(),
+                         typed(30, 'later-prompt', 'A later typed input.'))
+    assert max(claude.person_inputs(path, ())) == AT + timedelta(seconds=30)
+
+
+@pytest.mark.parametrize('later', [
+    [restating_snapshot(TYPED_EVENT, TYPED_LATER)], [plain_repeat(TYPED_LATER)],
+], ids=['snapshot-with-an-id-never-dated', 'plain-row-with-an-id-never-dated'])
+def test_an_id_the_join_never_dated_stays_unknown(tmp_path, later):
+    path = joined_record(tmp_path, *later)
+    with pytest.raises(ValueError, match='unknown native data-flow metadata'):
+        claude.person_inputs(path, ())
+
+
+@pytest.mark.parametrize('later', [
+    [restating_snapshot(TYPED_EVENT)], [restating_snapshot(TYPED_EVENT), restating_snapshot(TYPED_EVENT)],
+    [plain_repeat()],
+], ids=['one-snapshot', 'two-snapshots', 'plain-repeat'])
+def test_a_join_whose_root_is_an_excluded_line_keeps_the_earlier_quiet_time(tmp_path, later):
+    """The bound root's text is exactly the waking line: it stays excluded, as before, and what restates its event
+    afterwards is no new input, so the earlier quiet time stands."""
+    path = joined_record(tmp_path, text=human_wake.LINE)
+    assert claude.person_inputs(path, (human_wake.LINE,)) == [AT]  # the older typing alone
+    path = joined_record(tmp_path, *later, text=human_wake.LINE)
+    assert claude.person_inputs(path, (human_wake.LINE,)) == [AT]
+    assert claude.person_inputs(path, ()) == [AT, AT + timedelta(seconds=9)]  # not excluded: the root counts
+
+
+def test_a_new_input_after_an_excluded_join_still_counts_at_its_own_time(tmp_path):
+    later = [restating_snapshot(TYPED_EVENT), plain_repeat(),
+             plain_repeat(TYPED_LATER), dict(type='queue-operation', operation='enqueue', sessionId=SESSION,
+                                             timestamp=stamp(40), content=human_wake.LINE)]
+    path = joined_record(tmp_path, *later, text=human_wake.LINE)
+    assert claude.person_inputs(path, (human_wake.LINE,)) == [AT, AT + timedelta(seconds=40)]  # whatever its text
+
+
+def test_a_restated_undated_input_keeps_quiet_time_unknown(tmp_path):
+    rows = remote_origin(OLD) + remote_resume(OLD) + remote_continuation()
+    path = record(tmp_path, rows + [restating_snapshot('event_00000000-0000-4000-8000-000000000032')])
+    with pytest.raises(ValueError):
+        claude.person_inputs(path, ())
+
+
+def test_a_restated_joined_input_reads_the_same_through_appends(tmp_path):
+    whole = joined_record(tmp_path, restating_snapshot(TYPED_EVENT), plain_repeat(), restating_snapshot(TYPED_EVENT))
+    rows = [json.loads(line) for line in whole.read_text().splitlines()]
+    expected = claude.person_inputs(whole, ())
+    record(tmp_path, [])
+    readings = []
+    for entry in rows:
+        with whole.open('a') as stream:
+            stream.write(json.dumps(entry) + '\n')
+        try:
+            readings.append(claude.person_inputs(whole, ()))
+        except (ValueError, RecordError):  # the leading rows alone are no Claude record yet
+            readings.append(None)
+    assert readings[-4:] == [expected] * 4  # the request that dates it, then each restatement
 
 
 @pytest.mark.parametrize(('version', 'resume_rows'), [

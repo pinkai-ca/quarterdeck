@@ -817,12 +817,18 @@ def _remote_input_event(row, session: str) -> str | None:
     return None
 
 
+_REMOTE_ENQUEUE_KEYS = frozenset({'type', 'operation', 'sessionId', 'timestamp'})
+
+
 def _remote_input_enqueue(row, session: str) -> datetime | None:
     """The time of the queued input written on the row right after that event, as measured on 2.1.331: an enqueue of
-    the same session, with its text and its time. Anything else is None, and the event stays unknown."""
-    if (isinstance(row, dict) and row.keys() == {'type', 'operation', 'sessionId', 'timestamp', 'content'}
-            and row['type'] == 'queue-operation' and row['operation'] == 'enqueue'
-            and row['sessionId'] == session and isinstance(row['content'], str)):
+    the same session with its time, and either its text or no content key at all. Its own recorded time is the
+    input's; nothing is inferred. A content key present but not text, or any other field, is None, and the event
+    stays unknown."""
+    if not isinstance(row, dict) or row.keys() not in (_REMOTE_ENQUEUE_KEYS, _REMOTE_ENQUEUE_KEYS | {'content'}):
+        return None
+    if (row['type'] == 'queue-operation' and row['operation'] == 'enqueue' and row['sessionId'] == session
+            and ('content' not in row or isinstance(row['content'], str))):
         return when(row['timestamp'])
     return None
 
@@ -1430,7 +1436,8 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
     an unrecognized row can only make the person seem more recent, never quieter. An enqueue without
     a content key records activity at its own time, but cannot identify excluded text or a receipt.
     The person's input from Remote Control, in its measured 2.1.331 form, counts at the time of the queued
-    row written right after it; a compaction snapshot that restates only inputs counted so is no new input.
+    row written right after it, or of the typed root the receipt reader joins it to; a compaction snapshot that
+    restates only inputs counted so, or a plain row repeating one, is no new input.
     Any other form of such a row, or one whose queued row is not (yet) written right after it, leaves the time
     unknown, in the words it had before.
     """
@@ -1486,6 +1493,8 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
             if line not in remote_events:
                 if binding.measured('remote-wake', version) == LINKED_VERSION:
                     event = _remote_input_event(row, session)
+                    if event in counted:
+                        continue  # a repeat of an input already dated in this record: no new input
                     if event is not None:
                         phone, flow_row = (line, event), row
                         continue
@@ -1495,6 +1504,10 @@ def person_inputs(record: Path, excluded: tuple[str, ...], binding=UNBOUND, *, s
                     raise ValueError(MIXED_REMOTE_INPUT)
                 raise UnknownDataFlow.of(row)
             undated_remote |= remote_events[line]
+            if not remote_events[line] and (event := _remote_input_event(row, session)) is not None:
+                # Bound by the receipt reader's join to its typed root, which is read as before (an excluded line
+                # stays excluded): a later restatement of the same event is no new input.
+                counted.add(event)
             continue
         if 'isSidechain' in row and type(row['isSidechain']) is not bool:
             raise ValueError('an input row has an unknown history identity')
