@@ -53,6 +53,11 @@ UNREAD = "screen not read; typed and confirmed by the record"  # law: one-door
 # In the seat's trusted folder: the latest delivery typed without reading the screen, shown by qd watch. Named here,
 # not in trusted_files, which every record reader's stamp hashes.
 UNREAD_NOTE = "unread-delivery.json"
+# Also there: each list of choices the door refused with its safe 'no' and that did not clear, by a digest of the
+# list's rows (unread_screen.list_mark, never its text) and launch, with the message whose delivery pressed it: the key
+# goes once for that list in that launch, across retries, messages and restarts.
+REFUSED_NOTE = "refused-choices.json"
+REFUSED_KEEP = 32  # the newest refusals kept; a launch's own are the only ones read
 HEAD = "qd > "  # every message the service types begins with it: the standing-orders head and the message's own
 # The reading of a crew seat's screen whose box the door cannot read: it types into it all the same (law: one-door).
 # A box it can read keeps every rule it has: empty, and its activity known.
@@ -893,6 +898,11 @@ class Door:
             # Only where the ordinary reading itself reached the refusal, past every hold before it (law: one-door).
             screen = self.refuse_choices(screen)
             if self.refusal_failed:
+                from . import unread_screen
+                if self.refusal_of(screen, self.seat.launched()) is not None:
+                    # The list ignored its safe 'no': held for Systems, which this pass's alarm wakes, never pressed again.
+                    return Delivery("withheld", str(Reading(False, unread_screen.held("choices"), "needs a human",
+                                                            named_hold=True)))
                 return Delivery("withheld", f"refused a list of choices; {self.refusal_failed}; nothing typed")
             reading = self.initial_obstruction(screen)
         if reading:
@@ -1379,11 +1389,59 @@ class Door:
         if (key is None or pane is None or getattr(pane, "dead", None) is not False
                 or getattr(pane, "in_mode", None) is not False or launched is None):
             return None
+        if self.refusal_of(screen, launched) is not None:
+            return None  # pressed once already on this list in this launch, and it stayed: held for Systems
         if not self.turn_closed():
             # The same key would interrupt a running turn. A frame with no box never reads idle by itself (types.Screen),
             # so its activity is the record's, read first: no turn open, and no working sign on the screen.
             return None
         return key
+
+    def delivery_message(self) -> str | None:
+        """The id of the message this delivery carries, or None for a reading outside one."""
+        data = getattr(self.proof, 'data', None)
+        message = data.get('message') if isinstance(data, dict) else None
+        return message if isinstance(message, str) else None
+
+    @staticmethod
+    def launch_of(launched) -> dict | None:
+        return None if launched is None else dict(pane=launched.pane, pid=launched.pid, at=launched.at)
+
+    def refusals(self) -> list[dict]:
+        """The refusals remembered in the seat's trusted folder (REFUSED_NOTE); unreadable reads as none."""
+        try:
+            items = json.loads((self.seat.trusted / REFUSED_NOTE).read_text())
+        except (OSError, ValueError, TypeError, AttributeError):
+            return []
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    def refusal_of(self, screen: Screen | None, launched) -> dict | None:
+        """The remembered refusal of this frame's list in this launch, or None where it was not refused there. Read
+        alike by a delivery, the service's look before it and the alarm's reading, none of which knows another's
+        message: a list that ignored its safe 'no' for one message is held for every message, and pressed no more."""
+        from . import unread_screen
+        mark = unread_screen.list_mark(self.harness.name, getattr(screen, 'text', None))
+        launch = self.launch_of(launched)
+        if mark is None or launch is None:
+            return None
+        return next((item for item in self.refusals() if item.get('list') == mark and item.get('launch') == launch),
+                    None)
+
+    def remember_refusal(self, screen: Screen, launched, act: str) -> None:
+        """Remember, before the key, that this list was refused in this launch, and by which message's delivery;
+        raises where it cannot."""
+        from . import unread_screen
+        launch = self.launch_of(launched)
+        item = dict(message=self.delivery_message(), list=unread_screen.list_mark(self.harness.name, screen.text),
+                    launch=launch, act=act)
+        kept = [old for old in self.refusals() if old.get('launch') == launch and old.get('act') != act]
+        durable.replace_file(self.seat.trusted / REFUSED_NOTE, json.dumps([*kept, item][-REFUSED_KEEP:], sort_keys=True))
+
+    def forget_refusal(self, act: str) -> None:
+        """A refusal that cleared its list is forgotten: the same list later is refused afresh."""
+        kept = [old for old in self.refusals() if old.get('act') != act]
+        with suppress(OSError, ValueError, TypeError, AttributeError):
+            durable.replace_file(self.seat.trusted / REFUSED_NOTE, json.dumps(kept, sort_keys=True))
 
     def turn_closed(self) -> bool:
         """The seat's record shows no turn open; unreadable or open is not closed."""
@@ -1396,8 +1454,10 @@ class Door:
 
     def refuse_choices(self, screen: Screen | None) -> Screen | None:
         """A crew seat's unread screen that shows only a list of choices, and no sign of harm, is refused with the
-        program's own safe 'no' (capabilities.safe_no), once, recorded in the seat's acts before it is pressed and
-        shown on its watch; then the screen is read again and delivery goes on as usual (law: one-door). Never on a
+        program's own safe 'no' (capabilities.safe_no), once for that list in a launch, recorded in the seat's acts
+        and remembered (REFUSED_NOTE) before it is pressed, and shown on its watch; then the screen is read again and
+        delivery goes on as usual (law: one-door). A list that stays is held for Systems and never pressed again; one
+        that clears is forgotten. Never on a
         known screen, a person's session or a starting frame, never while the record shows a turn open, and never
         where the program has no safe key: the screen is returned as it was, and holds."""
         from . import acts
@@ -1422,6 +1482,13 @@ class Door:
                 acts.write(self.seat, dict(act=act["act"], verb=act["verb"], at=act["at"], outcome="not pressed"))
             self.refusal_failed = "a turn opened before the refusal"
             return screen
+        try:
+            self.remember_refusal(screen, launched, act["act"])  # before the key: a crash after it never presses twice
+        except Exception:
+            with suppress(Exception):
+                acts.write(self.seat, dict(act=act["act"], verb=act["verb"], at=act["at"], outcome="not pressed"))
+            self.refusal_failed = "the refusal could not be recorded"
+            return screen
         self.tmux.keys(pane.id, key)
         with suppress(Exception):
             acts.write(self.seat, dict(act=act["act"], verb=act["verb"], at=act["at"], outcome="pressed"))
@@ -1434,6 +1501,8 @@ class Door:
             self.refusal_failed = "the pane or its program changed after the refusal"
         elif again is None or again.box != "" or (again.text == screen.text):
             self.refusal_failed = "the screen is still not read after the refusal"
+        else:
+            self.forget_refusal(act["act"])
         return again
 
     def escape_wait(self) -> float:

@@ -13,7 +13,8 @@ named kinds, found by plain signs, not by a reading:
 - an undo, rewind, delete or restore, on the bottom rows (at least twelve, more where a program's tallest dialog needs
   them) and by the program's own phrases over the whole capture;
 - and a list of choices with no box: the program's own measured safe 'no' refuses it first where one is measured
-  (refusal_key); where none is, it is held for a systems seat like the kinds above.
+  (refusal_key), once for that list in a launch (list_mark); where none is, or the list still shows after its
+  refusal, it is held for a systems seat like the kinds above.
 
 Every program's known startup and question screens are read before any of this (door.unread_admission). Text is
 normalised before a sign is sought (escape sequences and format characters dropped, NFKC, casefolded) and signs match
@@ -147,6 +148,23 @@ def refusal_key(program: str | None, text: str | None) -> str | None:
         if not any(re.search(hint, region) for region in ('\n'.join(bottom), ' '.join(l.strip() for l in bottom))):
             return None
     return key
+
+
+MARKER = re.compile(r'^\s*[›>❯▸•*]?\s*')
+
+
+def list_mark(program: str | None, text: str | None) -> str | None:
+    """A digest of this frame's list of choices, its choice rows on the bottom rows (normalised, without the selection
+    marker), or None where it shows none. It tells the same list from another across deliveries and restarts, and
+    keeps nothing of the screen's text (door.refuse_choices)."""
+    import hashlib
+    if not text:
+        return None
+    _, bottom = _rows(program, text)
+    rows = [MARKER.sub('', line).strip() for line in bottom if CHOICE.match(line)]
+    if not rows:
+        return None
+    return hashlib.sha256('\n'.join([program or '', *rows]).encode()).hexdigest()
 
 
 def without(text: str, payload: str) -> str:
