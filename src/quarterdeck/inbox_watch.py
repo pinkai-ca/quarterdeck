@@ -490,49 +490,62 @@ OFFER_RECORD_BOUND = 32 * 1024 * 1024  # the largest record a waiter parses at i
 
 
 def _publish(folder, name, text, *, malformed=None, reread=None):
-    """Publish NAME in FOLDER whole: the complete bytes are written to an exclusive temporary file (hidden, and no
-    '.json', so no reader lists it) and closed, then
-    - where NAME was absent (MALFORMED None), hard-linked to NAME, which fails where any binding is already there, a
-      concurrent writer's included, and that first one stands;
+    """Publish NAME in FOLDER whole, under one name in a single step: the folder is opened once, and the complete
+    bytes are written to an exclusive temporary file in it (hidden, and no '.json', so no reader lists it), closed,
+    then, by names relative to that folder,
+    - where NAME was absent (MALFORMED None), renamed to NAME without replacing anything (renameat2's
+      RENAME_NOREPLACE, post_dir._rename_noreplace), which fails where any binding is already there, a concurrent
+      writer's included, and that first one stands; the binding never has a second name;
     - where NAME held malformed bytes (MALFORMED: the identity of the file read then), renamed over NAME only where
-      REREAD, at publication, still finds that very malformed file; where NAME is absent by then, the hard link
-      once, as above; anything else there stands untouched: a well-formed winner, a changed file, doubt.
-    The temporary is removed. An interrupted write leaves at most a temporary, never a partial binding. Like every
-    ordinary write (durable.replace_file) nothing is synced: an operating-system crash or power cut can lose a recent
-    binding. Both writers, the service and the seat's own waiter, publish under the seat's post admission, so neither
-    replaces what the other wrote between the re-read and the rename; a process outside it is not held off."""
-    target = folder / name
-    if malformed is None and os.path.lexists(target):
-        return
-    temporary = folder / f'.{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp'
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+      REREAD, at publication, still finds that very malformed file; where NAME is absent by then, the same
+      no-replace rename once, as above; anything else there stands untouched: a well-formed winner, a changed file,
+      doubt.
+    No hard link is made. The temporary is removed where it is still there. An interrupted write leaves at most a
+    temporary, never a partial binding. Like every ordinary write (durable.replace_file) nothing is synced: an
+    operating-system crash or power cut can lose a recent binding. Both writers, the service and the seat's own
+    waiter, publish under the seat's post admission, so neither replaces what the other wrote between the re-read and
+    the rename; a process outside it is not held off."""
+    parent = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
+        if malformed is None:
+            try:
+                os.stat(name, dir_fd=parent, follow_symlinks=False)
+                return  # a binding is already there
+            except FileNotFoundError:
+                pass
+        temporary = f'.{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp'
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=parent)
         try:
-            data = text.encode('utf-8')
-            written = 0
-            while written < len(data):
-                step = os.write(descriptor, data[written:])
-                if step <= 0:
-                    raise OSError('a binding write made no progress')  # never loops on a zero-length write
-                written += step
+            try:
+                data = text.encode('utf-8')
+                written = 0
+                while written < len(data):
+                    step = os.write(descriptor, data[written:])
+                    if step <= 0:
+                        raise OSError('a binding write made no progress')  # never loops on a zero-length write
+                    written += step
+            finally:
+                os.close(descriptor)
+            if malformed is not None:
+                found, identity = reread()
+                if found == 'malformed' and identity == malformed:
+                    # that very malformed file, and nothing written since, is replaced
+                    os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+                    return
+                if found != 'absent':
+                    return  # a well-formed winner, a changed file or doubt stands
+            try:
+                post_dir._rename_noreplace(temporary, name, parent, parent)
+            except FileExistsError:
+                return  # the first binding stands
         finally:
-            os.close(descriptor)
-        if malformed is not None:
-            found, identity = reread()
-            if found == 'malformed' and identity == malformed:
-                os.replace(temporary, target)  # that very malformed file, and nothing written since, is replaced
-                return
-            if found != 'absent':
-                return  # a well-formed winner, a changed file or doubt stands
-        try:
-            os.link(temporary, target, follow_symlinks=False)
-        except FileExistsError:
-            return  # the first binding stands
+            try:
+                os.unlink(temporary, dir_fd=parent)
+            except FileNotFoundError:
+                pass
     finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+        os.close(parent)
 
 
 def _own_waiter(runtime, name, token, evidence, waiter):

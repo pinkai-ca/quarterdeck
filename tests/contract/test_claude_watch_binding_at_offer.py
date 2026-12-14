@@ -5,11 +5,12 @@ nothing else binds there. Synthetic Claude records and launches (test_claude_wat
 import json
 import os
 from pathlib import Path
+import stat
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import copy_state, inbox_watch, install, post, watch_broker
+from quarterdeck import copy_state, inbox_watch, install, post, post_dir, watch_broker
 from quarterdeck.harness import claude_record, claude_watch, json_record, record_file
 
 from .test_claude_own_watch import CALL, TASK, record, started_watch
@@ -277,13 +278,29 @@ def test_other_malformed_bytes_written_at_publication_stand(waiter, monkeypatch)
     assert w.saved.read_bytes() == b'{"format": 1' and leftovers(w) == []
 
 
-def test_a_malformed_binding_gone_at_publication_is_linked_once(waiter, monkeypatch):
+def test_a_malformed_binding_gone_at_publication_is_published_once_by_the_no_replace_rename(waiter, monkeypatch):
     w = waiter
     raw = proved_bytes(w)
     w.saved.write_bytes(b'')
     at_publication(w, monkeypatch, lambda path: path.unlink())
+    renames = Renames()
+    monkeypatch.setattr(inbox_watch, 'post_dir', renames)
+    monkeypatch.setattr(inbox_watch, 'os', NoLink())
     offer(w)
-    assert w.saved.read_bytes() == raw and leftovers(w) == []
+    assert w.saved.read_bytes() == raw and leftovers(w) == [] and len(renames.calls) == 1
+
+
+def test_a_winner_after_a_malformed_binding_is_gone_at_publication_stands(waiter, monkeypatch):
+    w = waiter
+    proved_bytes(w)
+    w.saved.write_bytes(b'')
+    at_publication(w, monkeypatch, lambda path: path.unlink())
+
+    def winner(destination, fd):
+        Path(w.saved.parent / destination).write_text('{"format": 1, "synthetic": "winner"}\n')
+    monkeypatch.setattr(inbox_watch, 'post_dir', Renames(before=winner))
+    offer(w)
+    assert json.loads(w.saved.read_text()) == {'format': 1, 'synthetic': 'winner'} and leftovers(w) == []
 
 
 @pytest.mark.parametrize('doubt', ['a link', 'a fifo', 'a folder', 'past the bound', 'a second name', 'unreadable'])
@@ -344,18 +361,60 @@ def test_the_reader_and_the_writer_judge_a_binding_by_one_rule(waiter):
     assert claude_watch.retained_binding(w.path, marker) == claude_watch.binding_verdict(raw, marker)[1]
 
 
+class Renames:
+    """inbox_watch's view of post_dir, its no-replace rename stood in: nothing else in the process is touched."""
+
+    def __init__(self, before=None, after=None):
+        self.before, self.after, self.calls = before, after, []
+
+    def __getattr__(self, name):
+        return getattr(post_dir, name)
+
+    def _rename_noreplace(self, source, destination, source_fd, destination_fd):
+        self.calls.append((source, destination, source_fd == destination_fd))
+        if self.before:
+            self.before(destination, destination_fd)
+        post_dir._rename_noreplace(source, destination, source_fd, destination_fd)
+        if self.after:
+            self.after(source, destination, destination_fd)
+
+
+class NoLink(Proxy):
+    @staticmethod
+    def link(*args, **kwargs):
+        raise AssertionError('a binding is never hard-linked')
+
+
 def test_a_concurrent_winner_at_publication_stands_and_no_temporary_is_left(waiter, monkeypatch):
     w = waiter
 
-    class Raced(Proxy):
-        @staticmethod
-        def link(source, target, **kwargs):
-            Path(target).write_text('{"format": 1, "synthetic": "winner"}\n')  # the other writer published first
-            return os.link(source, target, **kwargs)
-    monkeypatch.setattr(inbox_watch, 'os', Raced())
+    def winner(destination, fd):  # the other writer published first
+        Path(w.saved.parent / destination).write_text('{"format": 1, "synthetic": "winner"}\n')
+    renames = Renames(before=winner)
+    monkeypatch.setattr(inbox_watch, 'post_dir', renames)
+    monkeypatch.setattr(inbox_watch, 'os', NoLink())
     offer(w)
     assert json.loads(w.saved.read_text()) == {'format': 1, 'synthetic': 'winner'}
     assert [p.name for p in w.saved.parent.iterdir()] == [w.saved.name]
+    assert [(destination, same) for _, destination, same in renames.calls] == [(w.saved.name, True)]
+
+
+@pytest.mark.parametrize('writer', ['offer', 'service'])
+def test_a_published_binding_has_one_name_at_publication_before_cleanup(waiter, monkeypatch, writer):
+    """Right after the rename, before the temporary's removal runs, the binding is one file with one link, and the
+    temporary's name is already gone: there is no moment with a second name, which the reader refuses."""
+    w = waiter
+    seen = []
+
+    def one_link(source, destination, fd):
+        info = os.stat(destination, dir_fd=fd, follow_symlinks=False)
+        seen.append((info.st_nlink, os.path.lexists(w.saved.parent / source), stat.S_ISREG(info.st_mode)))
+        seen.append(claude_watch.retained_binding(w.path, marker_of(w)) is not None)
+    monkeypatch.setattr(inbox_watch, 'post_dir', Renames(after=one_link))
+    monkeypatch.setattr(inbox_watch, 'os', NoLink())
+    (offer if writer == 'offer' else service_bind)(w)
+    assert seen == [(1, False, True), True], 'one name, no temporary, read as a binding at once'
+    assert leftovers(w) == []
 
 
 def test_an_interrupted_write_exposes_no_binding_and_leaves_no_temporary(waiter, monkeypatch):
