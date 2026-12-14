@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import post, post_sender
+from quarterdeck import post, post_sender, retry_caller
 from quarterdeck.harness import claude_admission as forms
 from quarterdeck.harness import claude_qualification as qualification
 from quarterdeck.harness import claude_reviewed_publication as reviewed
@@ -28,6 +28,7 @@ from .test_claude_qualification_retry import MEND, NOW, RUNNING, first_unchanged
 Step = forms.Step
 THIRD_MEND = '3' * 40
 OFFICER = SimpleNamespace(seat='una', how='the first officer in its own seat')
+REAL_ADMIT = retry_caller.admit
 
 
 class EvidenceHold(SubmittingRetry):
@@ -59,7 +60,21 @@ def take(world, message, transport, *, attempt=2, mend=MEND, **options):
 
 
 @pytest.fixture
-def pair(world):
+def officer(monkeypatch):
+    """This test's caller is the declared first officer in its own seat, as retry_caller.admit proves one; each
+    caller test sets its own."""
+    asked = []
+
+    def admitted(ship):
+        asked.append(ship.name)
+        return OFFICER
+
+    monkeypatch.setattr(retry_caller, 'admit', admitted)
+    return asked
+
+
+@pytest.fixture
+def pair(world, officer):
     result = take(world, review(world), EvidenceHold(world))
     assert (result.state, result.stage, result.admission) == ('held', 'evidence', None)
     second = world.folder / forms.RETRY_FOLDER
@@ -92,7 +107,6 @@ def third_review(world, *, at=NOW - timedelta(hours=1), body=None, **line):
 
 
 def third(world, message=None, transport=None, **options):
-    options.setdefault('admit', lambda ship: OFFICER)
     return take(world, message or third_review(world), transport or ThirdTransport(world), attempt=3, mend=THIRD_MEND,
                 **options)
 
@@ -141,7 +155,7 @@ def test_one_third_attempt_after_the_held_restart_runs_once_in_its_own_folder(pa
         third(pair, third_review(pair))
     assert again.value.spent
     with pytest.raises(qualification.RetryRefused, match='attempt 2 or attempt 3'):
-        take(pair, third_review(pair), ThirdTransport(pair), attempt=4, admit=lambda ship: OFFICER)
+        take(pair, third_review(pair), ThirdTransport(pair), attempt=4)
 
 
 def test_the_service_never_takes_it(pair):
@@ -164,18 +178,26 @@ def test_an_interrupted_third_attempt_is_spent_once_and_never_runs_again(pair):
 
 # ---- who takes it -------------------------------------------------------------------------------------------------
 
-def test_an_operator_shell_does_not_take_it(pair):
-    refused(pair, qualification.RESTART_THIRD_CALLER, admit=lambda ship: SimpleNamespace(seat=None, how='shell'))
+def test_the_first_officer_is_asked_once_by_the_retry_itself(pair, officer):
+    third(pair)
+    assert officer == [pair.origin.name]
 
 
-def test_another_seat_does_not_take_it(pair):
+def test_an_operator_shell_does_not_take_it(pair, monkeypatch):
+    monkeypatch.setattr(retry_caller, 'admit', lambda ship: retry_caller.Caller(None, 'an operator shell'))
+    refused(pair, qualification.RESTART_THIRD_CALLER)
+
+
+def test_another_seat_does_not_take_it(pair, monkeypatch):
     def other(ship):
         raise qualification.ShipError('worker is a worker seat')
-    refused(pair, qualification.RESTART_THIRD_CALLER + ' (worker is a worker seat)', admit=other)
+    monkeypatch.setattr(retry_caller, 'admit', other)
+    refused(pair, qualification.RESTART_THIRD_CALLER + ' (worker is a worker seat)')
 
 
 def test_direct_entry_is_checked_too(pair, monkeypatch):
-    """Called directly, as no command would: the first officer's check is the retry's own."""
+    """Called directly, as no command would, through the real retry_caller.admit: an operator shell is refused."""
+    monkeypatch.setattr(retry_caller, 'admit', REAL_ADMIT)  # the real admit, in place of this test's fixture
     monkeypatch.delenv('QD_SEAT', raising=False)
     monkeypatch.setattr(post_sender, 'seat_session', lambda ship: None)  # an operator shell
     transport = ThirdTransport(pair)
@@ -261,14 +283,15 @@ def test_the_retrys_exact_files_bind_it(pair, tamper):
     assert not (pair.folder / forms.THIRD_FOLDER / 'started.json').exists()
 
 
-def test_a_restart_first_with_any_other_retry_still_has_no_third_attempt(world):
+def test_a_restart_first_with_any_other_retry_still_has_no_third_attempt(world, monkeypatch):
     """The shape before this change: a retry held at its baseline start is no reviewed shape for a third."""
     from .test_claude_qualification_retry import FailingStart
     held = SimpleNamespace(**{**vars(world), 'folder': world.folder / forms.RETRY_FOLDER})
     take(world, review(world), FailingStart(held))
     world.second = {path.name: path.read_bytes() for path in (world.folder / forms.RETRY_FOLDER).iterdir()}
+    monkeypatch.setattr(retry_caller, 'admit', lambda ship: pytest.fail('asked who before the shape'))
     with pytest.raises(qualification.RetryRefused) as caught:
-        third(world, third_review(world, files='0' * 64), admit=lambda ship: pytest.fail('asked who before the shape'))
+        third(world, third_review(world, files='0' * 64))
     assert str(caught.value) == qualification.RESTART_NO_THIRD
 
 
@@ -310,6 +333,61 @@ def test_a_change_before_the_lock_takes_nothing(pair, monkeypatch, what):
     assert transport.opened == 0 and not (pair.folder / forms.THIRD_FOLDER / 'started.json').exists()
 
 
+@pytest.mark.parametrize('when', ['preflight', 'lock', 'claim'])
+def test_the_first_attempts_entry_must_be_this_ships_at_each_check(pair, monkeypatch, when):
+    """The ship's name changes: before the review is read, just before the lock's checks, or at the claim itself
+    once the artifacts are verified again and the sweep is read. Each takes nothing."""
+    if when == 'preflight':
+        monkeypatch.setattr(pair.origin, 'name', 'another')
+    elif when == 'lock':
+        locked = qualification._retry_locked
+
+        def renamed(*args, **kwargs):
+            monkeypatch.setattr(pair.origin, 'name', 'another')
+            return locked(*args, **kwargs)
+        monkeypatch.setattr(qualification, '_retry_locked', renamed)
+    else:
+        blocked = qualification._blocked
+
+        def slow(*args):
+            monkeypatch.setattr(pair.origin, 'name', 'another')  # the sweep read is the last step before the claim
+            return blocked(*args)
+        monkeypatch.setattr(qualification, '_blocked', slow)
+    refused(pair, qualification.ENTRY_DIFFERS)
+
+
+def test_a_review_that_expires_during_the_slow_steps_claims_nothing(pair, monkeypatch):
+    """Fresh at every earlier check; the artifacts' verification and the sweep's read take long enough that it
+    expires before the claim, which is checked once they are done."""
+    blocked, late = qualification._blocked, []
+
+    def slow(*args):
+        late.append(True)
+        return blocked(*args)
+
+    monkeypatch.setattr(qualification, '_blocked', slow)
+    expired = NOW + timedelta(hours=qualification.REVIEW_HOURS)
+    refused(pair, 'the review is not from the last', now=lambda: expired if late else NOW)
+    assert late == [True]  # it was the check at the claim, after the sweep was read
+
+
+@pytest.mark.parametrize('change', ['duplicate', 'spacing'])
+def test_the_retrys_claims_are_exact_canonical_bytes(pair, change):
+    folder = pair.folder / forms.RETRY_FOLDER
+    message = third_review(pair)
+    raw = pair.second['started.json'].decode('ascii')
+    if change == 'duplicate':  # the same fields, one of them twice: never read as the reviewed claim
+        altered = raw.replace('{', '{"ship":"another",', 1)
+    else:
+        altered = raw.replace(':', ': ', 1)
+    folder.chmod(0o700)
+    rewrite(folder / 'started.json', altered.encode('ascii'))
+    with pytest.raises(qualification.RetryRefused) as caught:
+        third(pair, message)
+    assert str(caught.value) in (qualification.RESTART_NO_THIRD, 'the reviewed retry cannot be read whole')
+    assert not (pair.folder / forms.THIRD_FOLDER / 'started.json').exists()
+
+
 # ---- the inventory ------------------------------------------------------------------------------------------------
 
 def test_the_inventory_is_the_documented_recipe(pair):
@@ -322,10 +400,20 @@ def test_the_inventory_is_the_documented_recipe(pair):
 
 def test_an_inventory_past_its_bounds_refuses(tmp_path, monkeypatch):
     (tmp_path / 'a').write_bytes(b'x' * 5)
+    monkeypatch.setattr(qualification, 'INVENTORY_CHUNK', 2)  # read in parts, never whole
     monkeypatch.setattr(qualification, 'INVENTORY_FILE_BYTES', 4)
     with pytest.raises(ValueError):
         qualification.inventory(tmp_path)
     monkeypatch.setattr(qualification, 'INVENTORY_FILE_BYTES', 64)
+    (tmp_path / 'z').write_bytes(b'z' * 5)
+    monkeypatch.setattr(qualification, 'INVENTORY_BYTES', 9)  # each within its bound, both past the folder's
+    with pytest.raises(ValueError):
+        qualification.inventory(tmp_path)
+    (tmp_path / 'z').unlink()
+    monkeypatch.setattr(qualification, 'INVENTORY_BYTES', 64)
+    chunked = qualification.inventory(tmp_path)
+    monkeypatch.setattr(qualification, 'INVENTORY_CHUNK', 1024)
+    assert qualification.inventory(tmp_path) == chunked  # the digest is the same however it is read
     (tmp_path / 'b').write_bytes(b'y')
     monkeypatch.setattr(qualification, 'INVENTORY_FILES', 1)
     with pytest.raises(ValueError):

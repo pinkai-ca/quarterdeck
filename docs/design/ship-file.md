@@ -216,7 +216,11 @@ ten reservations matching the one this code writes for the claimed candidate and
 baseline byte for byte and each of its six inputs' receipts bound to its own
 reservation and saying `submitted`, with nothing else numbered. It must be
 attempt 2 of the first attempt's own candidate, baseline and ship, link the first
-attempt's exact `started.json` and `result.json`, and carry a valid usage. Only
+attempt's exact `started.json` and `result.json`, and carry a valid usage. Both
+of its claims must be their own canonical bytes, with no field twice, and its
+`started.json` must be the first attempt's own entry with the retry's links. The
+first attempt's `started.json` must be, byte for byte, the entry this ship would
+write now for the pending release and baseline, its name included. Only
 the ship's declared first officer, proved running in its own seat, takes it:
 an operator shell and every other seat are refused, whether the command or a
 direct call enters it. The review's whole body is exactly this one line:
@@ -227,8 +231,8 @@ FSTARTED and FRESULT are the SHA-256 of the first attempt's files, STARTED and
 RESULT the retry's, COMMIT the reviewed change, containing every fix the attempt
 needs (the private home among them), that the running installed code must
 contain, and INVENTORY the digest of the retry's whole folder. That folder must
-hold only regular files, each within its bound; a link, a folder or any other
-entry refuses. INVENTORY is the SHA-256 of the canonical JSON of the sorted list
+hold only regular files, each within its bound (8 MiB) and all of them within
+32 MiB, read in parts; a link, a folder or any other entry refuses. INVENTORY is the SHA-256 of the canonical JSON of the sorted list
 of `[name, SHA-256 of its raw bytes]`, one pair per file. By hand, from inside
 `retry-2/`:
 
@@ -238,7 +242,11 @@ Under the attempt lock, before its claim, everything is decided again:
 - both attempts' exact files and the inventory;
 - the pending release's whole receipt and the baseline pin;
 - the review, read again as a fresh approval of exactly these;
-- that the running code still contains the mend.
+- that the running code still contains the mend;
+- that the first attempt's entry is still this ship's.
+
+Once the artifacts are verified again and the sweep is read, the review's age
+and the first attempt's entry are checked once more, at the claim itself.
 
 The claim keeps contract N's own shape, naming the two earlier attempts by their
 `started.json` and `result.json` alone. Its spend, its budget (eight paid turns,

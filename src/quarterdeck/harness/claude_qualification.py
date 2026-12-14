@@ -1354,9 +1354,12 @@ def _second_attempt(runtime, digest, claim):
 RESTART_THIRD_REVIEW = ('claude release third attempt approved after restart: digest {digest} first {first_started} '
                         '{first_result} second {started} {result} files {files} mend {mend} contract {contract}')
 RESTART_THIRD_CALLER = 'this third attempt is taken only by the declared first officer in its own seat'
+ENTRY_DIFFERS = "the first attempt's claim is not this ship's entry for the pending release and baseline"
 SECOND_NOT_EVIDENCE = 'the reviewed retry is not a held attempt of every stage, its inputs submitted, held at evidence'
 INVENTORY_FILES = 256  # a retry folder's bound, in regular files
-INVENTORY_FILE_BYTES = 64 * 1024 * 1024  # and each one's, far above any capture an attempt saves
+INVENTORY_FILE_BYTES = 8 * 1024 * 1024  # each one's: above a record capture's own bound (claude_qualification_seat)
+INVENTORY_BYTES = 32 * 1024 * 1024  # and all of them together
+INVENTORY_CHUNK = 1024 * 1024  # read and hashed incrementally, never held whole
 
 
 def inventory(folder) -> str:
@@ -1367,7 +1370,7 @@ def inventory(folder) -> str:
     The same recipe by hand, for a folder that holds regular files only:
     sha256( json.dumps(sorted([name, sha256(bytes).hexdigest()] for each file), sort_keys=True,
                        separators=(',', ':')) + '\\n' ), the JSON in ASCII."""
-    pairs = []
+    pairs, total = [], 0
     with os.scandir(folder) as entries:
         for entry in entries:
             if len(pairs) >= INVENTORY_FILES or not entry.is_file(follow_symlinks=False):
@@ -1376,10 +1379,14 @@ def inventory(folder) -> str:
             with os.fdopen(descriptor, 'rb') as stream:
                 if not os.path.samestat(os.fstat(stream.fileno()), entry.stat(follow_symlinks=False)):
                     raise ValueError('an attempt file changed while it was read')
-                raw = stream.read(INVENTORY_FILE_BYTES + 1)
-            if len(raw) > INVENTORY_FILE_BYTES:
-                raise ValueError('an attempt file is larger than its bound')
-            pairs.append([entry.name, hashlib.sha256(raw).hexdigest()])
+                digest, size = hashlib.sha256(), 0
+                while chunk := stream.read(INVENTORY_CHUNK):
+                    size += len(chunk)
+                    total += len(chunk)
+                    if size > INVENTORY_FILE_BYTES or total > INVENTORY_BYTES:
+                        raise ValueError('an attempt folder is larger than its bound')
+                    digest.update(chunk)
+            pairs.append([entry.name, digest.hexdigest()])
     return hashlib.sha256(forms.canonical(sorted(pairs))).hexdigest()
 
 
@@ -1389,8 +1396,10 @@ def _second_after_restart(runtime, digest, first, claim):
     folder = forms.location(runtime, digest, 2)
     try:
         raws, tickets = _attempt_files(folder)
-        started, result = (json.loads(raws[name]) for name in ('started.json', 'result.json'))
+        started, result = (json.loads(raws[name], object_pairs_hook=releases._unique)
+                           for name in ('started.json', 'result.json'))  # duplicate fields refuse
         exact = (isinstance(started, dict) and isinstance(result, dict)
+                 and raws['result.json'] == forms.canonical(result)
                  and started.keys() == STARTED_KEYS | {'retry'}
                  and result.keys() == RESULT_KEYS | {'usage'} and meter.valid(result['usage'])
                  and forms.canonical([started['contract'], result['contract'], result['state'], result['stage'],
@@ -1401,7 +1410,9 @@ def _second_after_restart(runtime, digest, first, claim):
                  and forms.canonical([started['candidate'], started['baseline'], started['ship']])
                  == forms.canonical([claim['candidate'], claim['baseline'], claim['ship']])
                  and forms._retry(started['retry'], 2)
-                 and forms.canonical(started['retry']['first']) == forms.canonical(first))
+                 and forms.canonical(started['retry']['first']) == forms.canonical(first)
+                 # Its whole claim, by its raw bytes: the first attempt's own entry and this retry's links.
+                 and raws['started.json'] == forms.canonical(dict(claim, retry=started['retry'])))
         exact = exact and _as_planned(folder, tickets, tuple(Step), digest, claim['baseline']['sha256'])
         files = inventory(folder) if exact else None
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, releases.Held):
@@ -1527,13 +1538,13 @@ def _contains(ship):
     return contains
 
 
-def _first_officer(ship, admit=None):
+def _first_officer(ship):
     """The restart shape's third attempt is the declared first officer's alone, proved running in its own seat:
     retry_caller.admit's officer branch, with an operator shell refused too."""
     from .. import retry_caller
 
     try:
-        caller = (admit or retry_caller.admit)(ship)
+        caller = retry_caller.admit(ship)
     except ShipError as error:
         raise RetryRefused(f'{RESTART_THIRD_CALLER} ({error})') from None
     if getattr(caller, 'seat', None) is None:
@@ -1542,7 +1553,7 @@ def _first_officer(ship, admit=None):
 
 
 def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=time.time, now=None, running=None,
-          contains=None, admit=None) -> Result:
+          contains=None) -> Result:
     """Take the one reviewed second attempt of DIGEST on the captain's REVIEW message, or with ATTEMPT 3 its one
     reviewed third attempt, after the second held, on a new mend and a fresh review naming the second's own files.
     An explicit operator action: the service never calls it. Raises RetryRefused before any claim; returns the
@@ -1579,7 +1590,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
     else:
         first, claim, named, shape, files = third_chain(ship.runtime, digest)
         if shape == 'restart':
-            _first_officer(ship, admit)  # whoever enters, by the command or directly
+            _first_officer(ship)  # whoever enters, by the command or directly
             approval = third_approval(digest, first, named, shape, files)
     message, mend, commit = _reviewed(ship, review, digest, named, now=now, running=running, contains=contains,
                                       attempt=attempt, approval=approval)
@@ -1593,11 +1604,14 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
         raise RetryRefused('the verified pending release is not the one the first attempt claimed')
     if dict(version=baseline.version, sha256=baseline.sha256) != claim.get('baseline'):
         raise RetryRefused('the baseline pin is not the one the first attempt ran')
+    current_entry = lambda: hashlib.sha256(forms.canonical(_entry(ship, candidate, baseline))).hexdigest()
+    if attempt == 3 and shape == 'restart' and current_entry() != first['started']:
+        raise RetryRefused(ENTRY_DIFFERS)  # the first attempt's whole claim, as this ship would write it now
     try:
         private_declaration(ship, candidate, retried / 'private')
     except PrivateForm as refusal:
         raise RetryRefused(str(refusal)) from None
-    third = None
+    third = at_claim = None
     if attempt == 3 and shape == 'restart':
         def third():
             """Everything this third attempt stands on, decided again under the lock before its claim: both earlier
@@ -1623,6 +1637,16 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
                                                       contains=contains, attempt=3, approval=approval)
             if (reviewed.body, mended, running_now) != (message.body, mend, commit):
                 raise RetryRefused('the review or the running mend changed since its review')
+            if current_entry() != first['started']:
+                raise RetryRefused(ENTRY_DIFFERS)
+
+        def at_claim():
+            """Once the artifacts are verified again and the sweep is read, at the claim itself: the review still
+            fresh and the first attempt's entry still this ship's."""
+            if not _recent(message, now()):
+                raise RetryRefused(f'the review is not from the last {REVIEW_HOURS} hours')
+            if current_entry() != first['started']:
+                raise RetryRefused(ENTRY_DIFFERS)
     elif attempt == 3:
         def third():
             """Everything attempt 3 stands on, decided again under the lock: the reviewed retry's files, the staged
@@ -1668,7 +1692,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
         result = _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline,
                                transport=transport, sweep=sweep, clock=clock, fresh=lambda: _recent(message, now()),
                                attempt=attempt, second=named if attempt == 3 else None, third=third,
-                               reread=_restart_attempt if shape == 'restart' else None)
+                               reread=_restart_attempt if shape == 'restart' else None, at_claim=at_claim)
     except RetryRefused:
         raise
     except (OSError, releases.Held, ValueError, ProgramPinError):
@@ -1682,7 +1706,7 @@ def retry(ship, digest, review, *, attempt=2, transport=None, sweep=None, clock=
 
 
 def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, baseline, *, transport, sweep, clock,
-                  fresh, attempt=2, second=None, third=None, reread=None):
+                  fresh, attempt=2, second=None, third=None, reread=None, at_claim=None):
     folder_name = forms.RETRY_FOLDER if attempt == 2 else forms.THIRD_FOLDER
     spent_reason, running_reason = (RETRY_SPENT, RETRY_RUNNING) if attempt == 2 else (THIRD_SPENT, THIRD_RUNNING)
     with releases._directory(ship.runtime) as root, releases._state_folder(root) as source:
@@ -1710,6 +1734,8 @@ def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, bas
                     with releases.verified_executable(ship.runtime, candidate) as executable:
                         if reason := _blocked(sweep, clock):
                             return Result('deferred', 'preflight', (reason,))
+                        if at_claim is not None:
+                            at_claim()  # after the slow steps above, nothing yet claimed
                         entry = dict(_entry(ship, candidate, baseline), retry=dict(
                             attempt=attempt, review=review, mend=mend, running=commit, first=first,
                             **({'second': second} if second is not None else {})))
