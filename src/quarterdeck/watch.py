@@ -13,10 +13,12 @@ import json
 import os
 import sqlite3
 import tempfile
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
+from time import monotonic
 
 from . import delivery_hold, handoff_refresh, keyfile, trusted_files
 from . import post_retirement, accounting_health, acts, check_outcome, credential, idle, ledger, move_hold, server_recovery, pending as pending_delivery, post, post_dir, program_use, providers, quota, record_owner, recovery, request_queue, servicectl as service
@@ -484,10 +486,13 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
     if keyed := [pool for pool in getattr(ship, 'pools', {}).values() if getattr(pool, 'paid_by_key', False)]:
         inside = _caller_jailed(ship)
         data['key_pools'] = [keyfile.status_line(pool, jailed_caller=inside) for pool in keyed]
+    memo = reading_scope._READING.get()
+    inventory = memo.inventory if isinstance(memo, HeldReadings) else None
     data['native_records'] = None
+    opened = None
     try:
         path = ship.runtime / 'ledger.sqlite'
-        path.stat()
+        opened = path.stat()
         book = ledger.Ledger.reading(path)
         if book is not None:
             with book:
@@ -496,11 +501,18 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
                 if keyed:
                     from .ledger_reading import key_spends
                     data['key_pools'] += key_spends(ship, book, datetime.now().astimezone())
-                data['native_records'] = book.source_counts()
+                data['native_records'] = book.source_counts() if inventory is None else inventory.read(book, opened)
     except FileNotFoundError:
-        data['native_records'] = ledger.SourceCounts()
+        if opened is None and (inventory is None or inventory.identity is None):
+            data['native_records'] = ledger.SourceCounts()
     except (OSError, sqlite3.Error):
         data['native_records'] = None
+        data['native_records_note'] = 'ledger record inventory unreadable'
+    finally:
+        if inventory is not None and (opened is None or data['native_records'] is None):
+            inventory.close()
+    if data['native_records'] is None:
+        data.setdefault('native_records_note', 'counts unavailable during ledger change')
     return data
 
 
@@ -533,7 +545,8 @@ def render_table(data: dict) -> list[str]:
         rows.insert(1, accounting)
     if 'native_records' in data:
         counts = data['native_records']
-        rows.insert(1, 'native records · ' + (counts.detail() if counts else 'ledger record inventory unreadable'))
+        detail = counts.detail() if counts else data.get('native_records_note', 'ledger record inventory unreadable')
+        rows.insert(1, 'native records · ' + detail)
     if data.get('accounting_note'):
         rows.insert(1, data['accounting_note'])
     for r in data["seats"]:
@@ -1123,6 +1136,52 @@ class _HeldStore:
         return None
 
 
+class _SourceInventory:
+    """One status worker, one ledger. SQLite data_version is local to a connection."""
+
+    def __init__(self):
+        self.identity = self.witness = self.saved = None
+
+    def close(self):
+        if self.witness is not None:
+            self.witness.close()
+        self.identity = self.witness = self.saved = None
+
+    def version(self):
+        # Finish the statement here. No cursor or read transaction survives the probe.
+        rows = self.witness.execute('PRAGMA data_version').fetchall()
+        if len(rows) != 1 or len(rows[0]) != 1 or type(rows[0][0]) is not int:
+            raise sqlite3.OperationalError('ledger revision unavailable')
+        return rows[0][0]
+
+    def read(self, book, opened):
+        # The first stat preceded the ordinary book's open. Check again on both
+        # sides of the witness open so a replacement cannot join two ledgers.
+        path = book.path.absolute()
+        if not os.path.samestat(opened, path.stat()):
+            return None
+        identity = path, opened.st_dev, opened.st_ino
+        if self.identity != identity:
+            self.close()
+            self.witness = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, isolation_level=None)
+            self.identity = identity
+        revision = self.version()
+        if not os.path.samestat(opened, path.stat()):
+            return None
+        now = monotonic()
+        if self.saved is not None:
+            previous, started, counts = self.saved
+            if previous == revision and 0 <= now - started < 600:
+                return counts
+        self.saved = None
+        counts = book.source_counts()
+        if self.version() != revision or not os.path.samestat(opened, path.stat()):
+            return None
+        if not counts.unreadable:
+            self.saved = revision, now, counts
+        return counts
+
+
 class HeldReadings(dict):
     """The service's native record readings, kept across its status collections (held_readings).
 
@@ -1135,6 +1194,9 @@ class HeldReadings(dict):
     def __init__(self):
         super().__init__()
         self.used = set()
+        # Separate from per-record pruning, including on metadata-only passes.
+        self.inventory = _SourceInventory()
+        weakref.finalize(self, self.inventory.close)
 
     def __setitem__(self, key, value):
         self.used.add(key)

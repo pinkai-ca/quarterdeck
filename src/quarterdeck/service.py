@@ -285,6 +285,8 @@ class Service:
         finally:
             try:
                 status_closed = self.status_reader is None or self.status_reader.close()
+                if (readings := getattr(self, 'status_readings', None)) is not None:
+                    readings.inventory.close()
                 arrival_status.clear()
                 arrivals.close()
                 beat_stop.set()

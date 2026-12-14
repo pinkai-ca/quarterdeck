@@ -1,13 +1,18 @@
 """Generated records only. A disappearance is a fact about a source, independent of attribution."""
 
 from dataclasses import replace
+import io
+import os
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import doctor, output, watch
+from quarterdeck import doctor, output, ship, status_snapshot, status_worker, watch
 from quarterdeck.accounting_slices import Driver
+from quarterdeck.ledger import Ledger, SourceCounts
+from quarterdeck.tmux import Tmux
 from quarterdeck.record_location import destination
 from tests.unit.test_account_record_stamps import restart
 from tests.unit.test_accounting_slices import finish, world as planning_world
@@ -253,5 +258,202 @@ def test_historical_losses_are_visible_but_do_not_fail_doctor(tmp_path, monkeypa
         assert errors(w) == [COUNTED]
         assert_inventory(w, True, inventory(rows=1, empty=1, unproved=1))
         assert errors(w) == []
+    finally:
+        w.svc.ledger.close()
+
+
+@pytest.fixture
+def scans(monkeypatch):
+    calls = []
+    count = Ledger.source_counts
+
+    def counted(book):
+        calls.append(book.db)
+        return count(book)
+
+    monkeypatch.setattr(Ledger, 'source_counts', counted)
+    return calls
+
+
+def held_status(memo, current):
+    with watch.held_readings(memo):
+        return watch.status_reading(current, SimpleNamespace())
+
+
+def test_worker_reuses_counts_across_whole_readings_and_metadata(tmp_path, monkeypatch, scans):
+    # Exercise the worker loop and presentation.prepare, replacing only the transport and service observation.
+    (tmp_path / 'ship.toml').write_text('[ship]\nname="synthetic"\ncode="checkout"\n')
+    current = ship.load(tmp_path)
+    with Ledger(current.runtime / 'ledger.sqlite'):
+        pass
+    commands = iter(dict(folder=str(tmp_path), socket='test', mode=mode, reuse=index - 1, generation=index,
+                         doors=[], profile=None, line_only=False)
+                    for index, mode in enumerate(('full', 'metadata', 'full'), 1))
+    packets, opens, witnesses = [], [], []
+    original = watch._SourceInventory.read
+
+    def observed(cache, book, opened):
+        opens.append(book.db)
+        counts = original(cache, book, opened)
+        witnesses.append(cache.witness)
+        return counts
+
+    monkeypatch.setattr(watch._SourceInventory, 'read', observed)
+    monkeypatch.setattr(watch, 'service_state', lambda *args, **kwargs: 'ok')
+    monkeypatch.setattr(Tmux, 'for_ship', lambda current: SimpleNamespace(socket='test'))
+    monkeypatch.setattr(status_worker, 'sys', SimpleNamespace(stdin=SimpleNamespace(buffer=io.BytesIO(b'...'))))
+    monkeypatch.setattr(status_worker, 'os', SimpleNamespace(write=lambda *args: None))
+    monkeypatch.setattr(status_worker, 'signal', SimpleNamespace(alarm=lambda seconds: None))
+    monkeypatch.setattr(status_worker, '_read', lambda channel: next(commands))
+    monkeypatch.setattr(status_worker, '_write', lambda channel, packet: packets.append(packet))
+    status_worker._worker(None, os.getpid())
+    assert [p['mode'] for p in packets] == ['full', 'metadata', 'full']
+    assert packets[1]['prepared']['documents'] is None
+    for packet in (packets[0], packets[2]):
+        reading = packet['prepared']['documents'][status_snapshot.NAME]['reading']
+        assert reading['native_records'] == output.value(SourceCounts())
+    assert len(scans) == 1
+    assert len(opens) == 2 and opens[0] is not opens[1]
+    assert witnesses[0] is witnesses[1]
+    for db in [*opens, witnesses[0]]:
+        with pytest.raises(sqlite3.ProgrammingError):
+            db.execute('SELECT 1')
+
+
+def test_expiry_is_from_computation_and_doctor_always_reads(tmp_path, monkeypatch, scans):
+    w = world(tmp_path, monkeypatch)
+    memo = watch.HeldReadings()
+    monkeypatch.setattr(watch, 'monotonic', w.clock.monotonic)
+    try:
+        assert errors(w) == []
+        assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
+        w.paths[0].unlink()
+        w.clock.now += 599
+        assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
+        assert len(scans) == 1
+        with watch.held_readings(memo):
+            for _ in range(2):
+                assert doctor.native_record_check(w.svc.runtime).detail == inventory(rows=1, new=1)
+        assert len(scans) == 3
+        w.clock.now += 1
+        assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts(with_rows=1, newly_gone=1)
+        assert len(scans) == 4
+    finally:
+        w.svc.ledger.close()
+
+
+def test_commit_invalidates_immediately_and_cache_never_holds_a_read_lock(tmp_path, monkeypatch, scans):
+    w = world(tmp_path, monkeypatch)
+    memo = watch.HeldReadings()
+    try:
+        assert errors(w) == []
+        assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
+        witness = memo.inventory.witness
+        assert not witness.in_transaction
+        with w.svc.ledger.db as db:
+            db.execute('BEGIN EXCLUSIVE')
+        w.paths[0].unlink()
+        _, notices, _ = w.svc.account_records()
+        assert [data['newly_gone'] for event, data in notices if event == 'error'] == [True]
+        for _ in range(2):
+            assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts(with_rows=1, newly_gone=1)
+        assert len(scans) == 2
+        assert memo.inventory.witness is witness and not witness.in_transaction
+    finally:
+        w.svc.ledger.close()
+
+
+def test_replacement_and_other_ledgers_evict_and_close_the_witness(tmp_path, monkeypatch, scans):
+    w = world(tmp_path, monkeypatch)
+    other = ship.Ship(tmp_path / 'other', 'other', 'operator', tmp_path, {}, {}, {})
+    memo = watch.HeldReadings()
+    path = w.svc.ledger.path
+    w.svc.ledger.close()
+    with Ledger(other.runtime / 'ledger.sqlite'):
+        pass
+    new_path = tmp_path / 'new' / 'ledger.sqlite'
+    with Ledger(new_path) as new:
+        new.mark_record(tmp_path / 'gone', 'seat', 'pool', 'old')
+    assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
+    witness = memo.inventory.witness
+    new_path.replace(path)
+    assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts(without_rows=1)
+    with pytest.raises(sqlite3.ProgrammingError):
+        witness.execute('SELECT 1')
+    assert held_status(memo, other)['native_records'] == SourceCounts()
+    assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts(without_rows=1)
+    assert len(scans) == 4
+
+
+@pytest.mark.parametrize('change', ['between-opens', 'witness-open', 'during-count', 'removed', 'commit'])
+def test_changed_ledger_cannot_publish_or_cache_a_count(tmp_path, monkeypatch, change):
+    w = world(tmp_path, monkeypatch)
+    memo = watch.HeldReadings()
+    path = w.svc.ledger.path
+    new_path = tmp_path / 'new' / 'ledger.sqlite'
+    with Ledger(new_path) as new:
+        new.mark_record(tmp_path / 'absent', 'seat', 'pool', 'old')
+    w.svc.ledger.close()
+    original = Ledger.source_counts
+    read = watch._SourceInventory.read
+    version = watch._SourceInventory.version
+
+    def replace_between_opens(cache, book, opened):
+        new_path.replace(path)
+        return read(cache, book, opened)
+
+    def replace_at_witness_probe(cache):
+        new_path.replace(path)
+        return version(cache)
+
+    def change_during_count(book):
+        result = original(book)
+        if change == 'commit':
+            with Ledger(path) as writer:
+                writer.mark_record(tmp_path / 'absent', 'seat', 'pool', 'old')
+        elif change == 'removed':
+            path.unlink()
+        else:
+            new_path.replace(path)
+        return result
+
+    with monkeypatch.context() as patch:
+        if change == 'between-opens':
+            patch.setattr(watch._SourceInventory, 'read', replace_between_opens)
+        elif change == 'witness-open':
+            patch.setattr(watch._SourceInventory, 'version', replace_at_witness_probe)
+        else:
+            patch.setattr(Ledger, 'source_counts', change_during_count)
+        reading = held_status(memo, w.svc.ship)
+    assert reading['native_records'] is None and memo.inventory.witness is None
+    assert 'native records · counts unavailable during ledger change' in watch.render_table(reading)
+    if change == 'removed':
+        new_path.replace(path)
+    assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts(without_rows=1)
+
+
+def test_unavailable_revision_discards_the_entry(tmp_path, monkeypatch, scans):
+    w = world(tmp_path, monkeypatch)
+    w.svc.ledger.close()
+    memo = watch.HeldReadings()
+    assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
+    witness = memo.inventory.witness
+    witness.set_authorizer(lambda *args: sqlite3.SQLITE_DENY)
+    reading = held_status(memo, w.svc.ship)
+    assert reading['native_records'] is None and memo.inventory.witness is None
+    assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
+    assert len(scans) == 2
+
+
+def test_unreadable_source_metadata_is_rechecked(tmp_path, monkeypatch, scans):
+    w = world(tmp_path, monkeypatch)
+    memo = watch.HeldReadings()
+    try:
+        assert errors(w) == []
+        with monkeypatch.context() as patch:
+            patch.setattr('quarterdeck.harness.record_presence.source_present', lambda record: None)
+            assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts(unreadable=1)
+        assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
+        assert len(scans) == 2
     finally:
         w.svc.ledger.close()

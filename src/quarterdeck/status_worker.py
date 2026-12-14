@@ -1,5 +1,6 @@
 """One service-owned status reader. Its sole output to the publisher is an unpublished reading."""
 
+from contextlib import closing
 from dataclasses import dataclass
 import json
 import os
@@ -35,6 +36,14 @@ def _read(channel):
 
 
 def _worker(channel, owner):
+    from . import watch
+
+    readings = watch.HeldReadings()
+    with closing(readings.inventory):
+        _jobs(channel, owner, readings)
+
+
+def _jobs(channel, owner, readings):
     from . import fleet_post, pending, post, ship, status_profile, watch
     from .tmux import Tmux
     from types import SimpleNamespace
@@ -42,7 +51,7 @@ def _worker(channel, owner):
     framework = presentation.framework_stamp()
     kept = generation = None
     store = attempts = None
-    readings, journals = watch.HeldReadings(), pending.JournalReader()
+    journals = pending.JournalReader()
     exports = fleet_post.ExportWorklist()
     while sys.stdin.buffer.read(1):
         signal.alarm(LIMIT)
