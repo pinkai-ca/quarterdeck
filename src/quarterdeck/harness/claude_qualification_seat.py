@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 
+from .. import daily_live, version_reading
 from ..door import Door
 from ..jail_environment import service_environment
 from ..seat import process_alive
@@ -30,7 +31,8 @@ from .claude_qualification import (Capture, CaseHold, GUARD_STOPS, PRIVATE_PATH_
                                    PRIVATE_RENEWAL_HELD, RECORD_SHAPES, REMOTE_CONTRADICTORY, REMOTE_DISCONNECTED,
                                    CANDIDATE_COMPOSER_UNPROVED, RESTART_COMPOSER_UNPROVED, RESTART_UNACKNOWLEDGED,
                                    RESTART_UNCLOSED, STATUSLINE_FAILED,
-                                   REMOTE_TEARDOWN, REMOTE_UNREADABLE, SAFE_STOPS, Stop, WRAPPED_UNCONFIRMED)
+                                   PRIVATE_HOME_UNPROVED, REMOTE_TEARDOWN, REMOTE_UNREADABLE, SAFE_STOPS, Stop,
+                                   WRAPPED_UNCONFIRMED)
 from .claude_qualification import _publish, capture_bound, private_seat
 from . import claude_qualification as qualification
 from .claude_qualification_hook import FOREGROUND
@@ -49,6 +51,10 @@ WATCH_COUNTS = ('starts', 'enqueues', 'closes')  # evidence.watch_progress's cou
 # paces on (0, 0, 0); the trace keeps the word, never those zeros.
 WATCH_UNAVAILABLE = 'record unavailable'
 WATCH_UNREADABLE = 'record unreadable'
+# The attempt's private home: its stages' fixed verdicts, by daily_live's words, in a file of their own beside the
+# attempt's other evidence, whose shapes are unchanged.
+PRIVATE_HOME = 'private-home.json'
+HOME_STAGES = ('server', 'probes', 'launch')
 # A record read covers startup and a first turn, measured at 0.2 to 0.9 MB on 2.1.331 and 2.1.333. It is bounded on
 # its own: saved evidence keeps its case's capture_bound, and a read past this bound is its own hold, never
 # 'unreadable'.
@@ -229,7 +235,16 @@ def pool_sign_in(host) -> str:
 def open_collector(origin, candidate, executable, *, attempt=1):
     parent = forms.location(origin.runtime, candidate.sha256, attempt)  # a retry's scratch stays in its own folder
     scratch = Path(tempfile.mkdtemp(prefix='witness-', dir=parent))
-    with ExitStack() as cleanup, ExitStack() as finish:
+    try:
+        # The private roots go with the scratch, which its teardown removes: made before the server, every probe and
+        # every program, by the daily live check's own helpers, so that nothing of the operator's home is used.
+        roots = daily_live.private_roots(scratch)
+    except OSError as error:
+        shutil.rmtree(scratch)
+        raise qualification.LaunchFailed(qualification.CAUSE_PRIVATE_SERVER, error) from None
+    home = {}
+    # Every version probe of this attempt, in this process or in its seat's own qd, runs with the private roots.
+    with version_reading.private_roots(roots, str(scratch)), ExitStack() as cleanup, ExitStack() as finish:
         collector = None
 
         def save_shapes():
@@ -241,10 +256,25 @@ def open_collector(origin, candidate, executable, *, attempt=1):
         # temporary_seat retires its home. The coordinator drops it on success.
         finish.callback(cleanup.close)
         finish.callback(save_shapes)
+
+        def save_home():
+            """The stages' fixed verdicts, read before the scratch that holds them is removed; a stage that left none
+            reads 'not observed', never 'private'. A file of its own: the attempt's other evidence keeps its shape."""
+            try:
+                home.setdefault('server', daily_live.NOT_OBSERVED)
+                home['probes'] = daily_live.recorded_verdicts(scratch, 'probe')
+                home['launch'] = daily_live.recorded_verdicts(scratch, 'launch')
+            except Exception:
+                home.update(dict.fromkeys(HOME_STAGES, daily_live.NOT_OBSERVED))
+            with releases._directory(parent, 0o700) as attempt:
+                _publish(attempt, PRIVATE_HOME, forms.canonical(
+                    {'contract': forms.CONTRACT, 'home': {stage: home[stage] for stage in HOME_STAGES}}))
+
+        finish.callback(save_home)
         try:
-            tmux = Tmux.private(origin.runtime, use_environment=False, environment=service_environment(os.environ))
+            tmux = Tmux.private(origin.runtime, use_environment=False, environment=private_environment(scratch, roots))
         except TmuxError as error:
-            scratch.rmdir()
+            shutil.rmtree(scratch)
             if isinstance(error, PrivateTmuxPathTooLong):
                 raise Stop(PRIVATE_PATH_TOO_LONG) from None
             raise qualification.LaunchFailed(qualification.CAUSE_PRIVATE_SERVER, error) from None
@@ -266,6 +296,9 @@ def open_collector(origin, candidate, executable, *, attempt=1):
             _publish(attempt, 'socket.json', forms.canonical({'contract': forms.CONTRACT, 'socket': tmux.socket}))
         host = cleanup.enter_context(private_seat(origin, candidate, executable, tmux=tmux, folder=scratch / 'ship',
                                                   geometry=evidence.GEOMETRY))
+        home['server'] = daily_live.server_verdict(tmux, roots, scratch)  # its server is up; no program has started
+        if home['server'] == 'not private':
+            raise Stop(PRIVATE_HOME_UNPROVED)  # judged before anything runs: nothing ran outside its roots
         pin = origin.program_pins[forms.PROGRAM]
         baseline = forms.Artifact(releases._active_version(pin), pin.sha256)
         collector = Collector(host, finish.close, baseline, forms.Artifact(candidate.version, candidate.sha256),
@@ -288,6 +321,17 @@ def open_collector(origin, candidate, executable, *, attempt=1):
                 raise
             if collector.operator_before is not None and collector.operator_after is None:
                 collector.check_operator()
+            if 'not private' in home.values():  # a probe or a launch judged outside its roots names itself first
+                raise Stop(PRIVATE_HOME_UNPROVED) from stopped
+
+
+def private_environment(scratch: Path, roots: dict[str, str]) -> dict[str, str]:
+    """What the attempt's private server starts with: the service's own list (service_environment), as before, with
+    the private roots and the two markers that carry them through its seat's probes and its start gate, as the daily
+    live check gives them (daily_live.private_environment). Nothing else of this process's environment is added."""
+    private = daily_live.private_environment(scratch, roots)
+    names = (*roots, version_reading.PRIVATE_ROOT, version_reading.PRIVATE_NAMES)
+    return {**service_environment(os.environ), **{name: private[name] for name in names}}
 
 
 FAILURE_SHAPES = 6  # the read rows whose shapes a failure keeps: its first three and its last three

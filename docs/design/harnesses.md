@@ -201,7 +201,16 @@ Its conversation and workspace belong to the disposable check. Its private
 tmux server gets a fresh mode-0700 socket directory directly under the runtime
 that owns the attempt. The attempt records the endpoint in `socket.json`
 before the server starts. This creator and its clients use the declared
-service environment. The ordinary seat launch supplies the seat's own ship,
+service environment. Its HOME, XDG roots and every program's home variable
+are private roots inside the attempt's scratch instead, made by the daily
+live check's own helpers (`daily_live.private_roots`) before the server, and
+carried with their two markers to every version probe and to the start gate.
+The server's environment is judged once it is up and before any program
+starts; `not private` there holds the attempt as `private home not in place`,
+as does a probe or a launch judged `not private`. The verdicts by stage
+(server, probes, launch: `private`, `not private` or `not observed`) are kept
+in `private-home.json` beside the attempt's other evidence, whose files keep
+their shapes. The ordinary seat launch supplies the seat's own ship,
 home, configuration, pin and socket. The collector removes the socket directory after
 confirming server shutdown. If the endpoint is still too long, the hold gives
 the reason `private tmux path too long`.

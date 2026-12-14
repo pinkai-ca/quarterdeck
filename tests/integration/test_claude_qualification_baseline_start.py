@@ -31,6 +31,7 @@ session=""; prev=""
 for word in "$@"; do [ "$prev" = "--session-id" ] && session="$word"; prev="$word"; done
 if [ -n "$session" ]; then
   [ -n "{foreign}" ] && session="{foreign}"
+  [ -n "{seen}" ] && printf '%s\\n' "$HOME" > "$CLAUDE_CONFIG_DIR/{seen}"
   mkdir -p "$CLAUDE_CONFIG_DIR/projects/stand-in"
   sleep 1; stamp=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
   printf '{{"type":"user","sessionId":"%s","timestamp":"%s","uuid":"stand-in-%s","parentUuid":null,"isSidechain":false,"message":{{"role":"user","content":"stand-in"}},"version":"{version}"}}\\n' "$session" "$stamp" "$$" >> "$CLAUDE_CONFIG_DIR/projects/stand-in/$session.jsonl"
@@ -49,9 +50,9 @@ def origin():
     config = base / 'c'
     config.mkdir(mode=0o700)  # an empty sign-in folder: nothing is signed in, and nothing needs to be
 
-    def make(foreign=''):
+    def make(foreign='', seen=''):
         pin = programs / 'claude-2.1.331'
-        pin.write_text(STAND_IN.format(version='2.1.331', foreign=foreign))
+        pin.write_text(STAND_IN.format(version='2.1.331', foreign=foreign, seen=seen))
         pin.chmod(0o500)
         digest = hashlib.sha256(pin.read_bytes()).hexdigest()
         (folder / 'ship.toml').write_text(
@@ -65,7 +66,7 @@ def origin():
 
 
 def candidate_of(ship):
-    body = STAND_IN.format(version='2.1.333', foreign='').encode()
+    body = STAND_IN.format(version='2.1.333', foreign='', seen='').encode()
     candidate = release.Candidate('2.1.333', 'linux-x64', hashlib.sha256(body).hexdigest(), len(body), 'c' * 64)
     place = forms.location(ship.runtime, candidate.sha256)
     for part in reversed([place, *place.parents][:4]):
@@ -105,6 +106,34 @@ def test_a_fresh_baseline_start_passes_with_its_conversation_bound_and_its_recor
             collector.baseline_snapshot()
         except qualification.Stop as stop:  # a stand-in's one row need not satisfy the full evidence
             assert str(stop) != 'baseline record contradictory'
+
+
+def test_every_stage_runs_in_the_attempts_private_roots_and_a_personal_home_is_untouched(origin, monkeypatch):
+    """The private server, its seat's version probes and its program's launch all take the attempt's own roots, inside
+    its scratch; a generated personal home, named by every variable the process holds, gains nothing."""
+    from quarterdeck import daily_live
+    personal = Path(tempfile.mkdtemp(prefix='qp-', dir=os.environ.get('TMUX_TMPDIR')))
+    names = ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR')
+    try:
+        for name in names:
+            (personal / name.lower()).mkdir(mode=0o700)
+            monkeypatch.setenv(name, str(personal / name.lower()))
+        ship = origin(seen='stand-in-home')
+        candidate, body = candidate_of(ship)
+        with collector_module.open_collector(ship, candidate, io.BytesIO(body)) as collector:
+            seat = baseline_started(collector)
+            scratch = seat.ship.folder.parent
+            seen = (seat.home / 'stand-in-home').read_text().strip()
+            assert seen == str(scratch / 'private-home' / 'home')  # the program's own HOME
+            assert {name: os.environ[name] for name in names} == {name: str(personal / name.lower()) for name in names}
+        kept = json.loads((forms.location(ship.runtime, candidate.sha256) / collector_module.PRIVATE_HOME).read_bytes())
+        assert kept == {'contract': forms.CONTRACT, 'home': {'server': 'private', 'probes': 'private',
+                                                               'launch': 'private'}}
+        assert set(daily_live.home_names()) >= set(names)
+        assert all(not any((personal / name.lower()).iterdir()) for name in names), 'nothing under the personal home'
+        assert not scratch.exists()  # the private roots went with the scratch
+    finally:
+        shutil.rmtree(personal, ignore_errors=True)
 
 
 def test_a_record_of_another_conversation_is_contradictory(origin):

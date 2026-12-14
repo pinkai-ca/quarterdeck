@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import check, harness, post, program_bundle, provenance, seat, ship, trusted_files, unit_hold, watch
+from quarterdeck import (check, daily_live, harness, post, program_bundle, provenance, seat, ship, trusted_files,
+                         unit_hold, version_reading, watch)
 from quarterdeck.door import Delivery, Door
 from quarterdeck.service import Service
 from quarterdeck.tmux import SOCKET_LIMIT, TmuxError, socket_bytes
@@ -937,7 +938,15 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
                            if '=' in line)
         assert environment['LANG'] == 'C'
         assert environment['HTTPS_PROXY'] == 'https://fixture.invalid:8443'
-        assert not {'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'QD_SEAT'} & environment.keys()
+        assert not {'CLAUDE_CODE_CHILD_SESSION', 'ANTHROPIC_BASE_URL', 'QD_SEAT'} & environment.keys()
+        # The caller's own homes never reach it: HOME, the XDG roots and every program's home variable are the
+        # attempt's private roots, inside its scratch, which the attempt's teardown removes.
+        scratch = Path(environment[version_reading.PRIVATE_ROOT])
+        assert scratch.parent == world.folder and scratch.name.startswith('witness-')
+        names = environment[version_reading.PRIVATE_NAMES].split(':')
+        assert sorted(names) == sorted(daily_live.home_names()) and {'HOME', 'CLAUDE_CONFIG_DIR'} <= set(names)
+        assert all(environment[name] == str(scratch / 'private-home' / name.lower()) for name in names)
+        assert environment['CLAUDE_CONFIG_DIR'] != '/fixture/caller/config'
         assert server.session_environment(self.host.baseline.spec.session, 'QD_SHIP') == str(
             self.host.baseline.ship.folder)
         # A later client's desktop settings have the same filtered environment as the creator.
@@ -958,7 +967,10 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
         assert not list(ambient.iterdir())
         assert os.environ.get('TMUX_TMPDIR') == (None if case == 'absent' else str(ambient))
         assert os.environ['CLAUDE_CONFIG_DIR'] == '/fixture/caller/config'
+        home = json.loads((world.folder / collector.PRIVATE_HOME).read_bytes())
+        assert home['contract'] == forms.CONTRACT and list(home['home']) == list(collector.HOME_STAGES)
         if case == 'too-long':
+            assert home['home'] == dict.fromkeys(collector.HOME_STAGES, 'not observed')  # never 'private' unseen
             assert not observed and not socket_receipt.exists()
             shapes = json.loads((world.folder / qualification.RECORD_SHAPES).read_bytes())
             assert shapes['saved_prefix'] == {'status': 'unavailable'}
@@ -969,6 +981,9 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
             assert {message.to for message in reports} == {'captain', 'desk'}
             assert all('The reason was private tmux path too long.' in message.body for message in reports)
         else:
+            # Its server was judged before any program; the start was stopped before a launch was judged.
+            assert home['home']['server'] == 'private' and home['home']['launch'] == 'not observed'
+            assert home['home']['probes'] in ('private', 'not observed')
             assert len(observed) == 1 and not observed[0].parent.exists(), stopped
             assert json.loads(socket_receipt.read_bytes()) == {'contract': forms.CONTRACT, 'socket': str(observed[0])}
             assert result.stage == forms.Step.BASELINE_START and result.details[0] == 'sign-in required'
@@ -1100,6 +1115,8 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     private.close = close
 
     def geometry(*words):
+        if words == ('show-environment', '-g'):  # the server's own environment, as it was born with it
+            return ''.join(f'{name}={value}\n' for name, value in state.server_environment.items())
         assert words[:2] in (('set-option', '-t'), ('new-window', '-d')), words
         if words[0] == 'new-window':  # the session held across a restart (held_session), by its placeholder alone
             assert words[2] == '-t' and words[3].startswith('=qd-release-check-') and words[3].endswith(':')
@@ -1114,6 +1131,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
     private.panes = lambda session: []
     def private_server(path, *, use_environment, environment):
         assert path == origin.runtime and not use_environment
+        state.server_environment = environment
         return private
 
     monkeypatch.setattr(collector.Tmux, 'private', private_server)

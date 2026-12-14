@@ -54,6 +54,7 @@ RESTART_UNCLOSED = 'restart turn close unconfirmed'
 UNRESERVED_OPENING = 'unreserved launch opening'  # a launch would carry an opening no ticket reserved
 PRIVATE_PATH_TOO_LONG = 'private tmux path too long'
 PRIVATE_RENEWAL_HELD = 'private renewal held'
+PRIVATE_HOME_UNPROVED = 'private home not in place'  # a stage judged outside the attempt's private roots
 RECORD_SHAPES = 'record-shapes.json'
 REMOTE_DISCONNECTED = 'remote control did not connect'
 REMOTE_UNREADABLE = 'remote control evidence unreadable'
@@ -92,7 +93,7 @@ SAFE_STOPS = (*ABORTS, *GUARD_STOPS, *BASELINE_RECORD_STOPS,
               'resumed record identity changed', 'baseline prefix changed', 'private cleanup unconfirmed',
               'operator executable unavailable',
               'operator executable changed', 'qualification interrupted', WRAPPED_UNCONFIRMED,
-              PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD)
+              PRIVATE_PATH_TOO_LONG, PRIVATE_RENEWAL_HELD, PRIVATE_HOME_UNPROVED)
 MAX_CAPTURE = 256 * 1024
 # The cases whose saved evidence is the native record itself. Each replays on every row: one session on every row
 # for all of them, and per case the reserved input, the prefix digest, the turn's chain or the resumed prefix. A

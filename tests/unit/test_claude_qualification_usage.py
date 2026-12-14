@@ -144,7 +144,12 @@ def test_both_closes_measure_once_before_cleanup_and_preserve_outcome(tmp_path, 
     staged = staged_world(tmp_path / 'origin')
     events = []
     server = SimpleNamespace(socket='fake', close=lambda: events.append('server') or True)
-    monkeypatch.setattr(seat.Tmux, 'private', lambda *a, **kw: server)
+
+    def private(*args, environment, **kwargs):  # the server reports the environment it was born with
+        server.run = lambda *words: ''.join(f'{name}={value}\n' for name, value in environment.items())
+        return server
+
+    monkeypatch.setattr(seat.Tmux, 'private', private)
 
     @contextmanager
     def disposable(*args, folder, **kwargs):
