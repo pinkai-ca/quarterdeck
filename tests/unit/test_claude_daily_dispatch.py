@@ -95,36 +95,52 @@ def cut_write(monkeypatch, day, ends, *, after=True):
             day.dispatch()
 
 
+def rehearsal_files(day):
+    roots = (chain.folder(day.runtime, 'claude'), day.runtime / rr.EVIDENCE)
+    return {path: (path.stat().st_ino, path.read_bytes()) for root in roots
+            for path in root.rglob('*') if path.is_file()}
+
+
 @pytest.mark.parametrize('problem', [None, 'version'])
 def test_historical_pair_is_bounded_from_found_through_delivery(day, monkeypatch, problem):
     day.problem = problem
     day.move(24)
     write, deliver = chain._write, daily.deliver
-    stages, clocks = [], []
+    stages, found, sends = [], [], []
 
     def journal(place, record):
         write(place, record)
         if record.stage == chain.FOUND:
-            assert not record.spend and not day.events
-            assert record.timing == dict(recipients=PAIRS, delivery_at=None, completed_at=None, alarms={})
-            assert record.look_at == START.isoformat()
+            found.append((day.read(), list(day.events)))
         stages.append(record.stage)
 
     def send(*args, **kwargs):
-        if args[3] == daily.REPORT:
-            row = day.read()
-            assert row.stage == chain.REHEARSING and kwargs['timely']()
-            assert row.timing['delivery_at'] == day.clock.wall.isoformat()
-            clocks.append((day.clock.armed, chain.rehearsal_deadline(row)))
+        row = day.read()
+        sends.append((args[3], row.stage, row.timing['delivery_at'], day.clock.armed,
+                      chain.rehearsal_deadline(row), kwargs['timely']()))
         return deliver(*args, **kwargs)
 
     monkeypatch.setattr(chain, '_write', journal)
     monkeypatch.setattr(daily, 'deliver', send)
     step = day.step()
     assert stages[:2] == [chain.FOUND, chain.REHEARSING]
-    assert clocks == [(60, day.clock.wall + timedelta(seconds=60))]
+    (initial, events), = found
+    assert not initial.spend and not events
+    assert initial.timing == dict(recipients=PAIRS, delivery_at=None, completed_at=None, alarms={})
+    assert initial.look_at == START.isoformat()
     row = day.read()
     assert step.record == row
+    # The version failure leaves the baseline unverified. Recheck the saved report, then send the keyed hold.
+    expected = [(daily.REPORT, chain.REHEARSING)]
+    if problem:
+        key = chain.delivery_key(row)
+        assert row.report == dict(key=key, state='delivered', attempts=1)
+        assert step.action == 'reported'
+        expected.extend([(daily.REPORT, chain.HELD), (f'hold-{key}', chain.HELD)])
+    assert sorted(to for to, _ in day.messages()) == sorted(list(PAIRS.values()) * (2 if problem else 1))
+    assert [(name, stage) for name, stage, *_ in sends] == expected
+    deadline = day.clock.wall + timedelta(seconds=60)
+    assert all(observation[2:] == (day.clock.wall.isoformat(), 60, deadline, True) for observation in sends)
     assert row.identity['candidate']['version'] == '2.1.346'
     assert row.identity['baseline']['version'] == '2.1.331'
     assert row.spend == dict(rehearsal=dict(at=day.clock.wall.isoformat()))
@@ -132,8 +148,9 @@ def test_historical_pair_is_bounded_from_found_through_delivery(day, monkeypatch
     assert row.stage == (chain.HELD if problem else chain.REHEARSED)
     assert row.timing['completed_at'] == (None if problem else day.clock.wall.isoformat())
     assert len(day.starts) == (1 if problem else 2)
-    before = list(day.events), day.messages()
-    assert day.step().record == row and (day.events, day.messages()) == before
+    before = rehearsal_files(day), list(day.events), day.messages(), list(sends)
+    assert day.step().record == row
+    assert (rehearsal_files(day), day.events, day.messages(), sends) == before
 
 
 @pytest.mark.parametrize('age,delivery,remaining', [(0, 0, 60), (1500, 270, 30), (0, 555, 45)])
@@ -191,7 +208,7 @@ def test_replay_cannot_mask_changed_evidence(day, monkeypatch, stage, change):
         assert day.step().action == chain.REHEARSED
     else:
         cut_write(monkeypatch, day, 'identity.json' if stage == 'identity' else day.digest + '.json')
-    before = day.read(), list(day.events), day.messages()
+    before = day.read(), rehearsal_files(day), list(day.events), day.messages()
     if change == 'tree':
         day.tree = 'b' * 40
     elif change == 'receipt':
@@ -205,8 +222,13 @@ def test_replay_cannot_mask_changed_evidence(day, monkeypatch, stage, change):
         day.offer(batch='b', first=state.look)
     else:
         day.offer(batch='b')
-    assert day.step().action == 'mismatch'
-    assert (day.read(), day.events, day.messages()) == before
+    monkeypatch.setattr(chain, 'advance', unexpected)
+    step = day.step()
+    if (change, stage) == ('tree', 'found'):
+        assert step.action == 'changed' and step.record == before[0]
+    else:
+        assert step.action == 'mismatch'
+    assert (day.read(), rehearsal_files(day), day.events, day.messages()) == before
 
 
 def test_busy_manual_legacy_and_journal_locks_are_outside_both_legs(day, monkeypatch):
