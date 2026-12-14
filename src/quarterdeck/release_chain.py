@@ -36,7 +36,7 @@ report are passed in, and the chain only decides, claims and records.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import fcntl
 import hashlib
@@ -61,6 +61,8 @@ LABELS = ('shared', 'differs', 'unknown')
 TEARDOWN = ('processes', 'listeners', 'folders', 'sockets')
 MAX_CASES = 64  # with names of at most 64 characters, the largest record fits RECORD_BYTES with room to report
 REASON_CHARS = 512
+REHEARSAL_SECONDS = 600
+DELIVERY_SECONDS = 60
 FINISH_SECONDS = 2.0  # how long an owner tries to apply its own outcome before leaving it to the next entry
 # An ordinary route's evidence, kept only once verified: each phase's proof in at most PROOF_BYTES canonical bytes.
 # Two full proofs beside the largest eligible rehearsal still fit RECORD_BYTES with room to report.
@@ -214,6 +216,7 @@ class Record:
     report: dict | None = None
     counted_result: dict | None = None  # an ordinary route only, and written only there
     ordinary_result: dict | None = None
+    timing: dict | None = None  # bounded daily rehearsal only, including its first delivery and overdue notices
 
     def deadline(self, name: str) -> datetime:
         return datetime.fromisoformat(self.look_at) + timedelta(minutes=DEADLINES[name])
@@ -616,6 +619,71 @@ def _canonical_utc(value) -> bool:
     return _aware(value) and _moment(value).astimezone(UTC).isoformat() == value
 
 
+def rehearsal_deadline(record: Record) -> datetime:
+    """The original look and claim include cleanup. All sends share the first delivery's remaining minute."""
+    end = record.deadline('rehearsed')
+    if 'rehearsal' in record.spend:
+        end = min(end, _moment(record.spend['rehearsal']['at']) + timedelta(seconds=REHEARSAL_SECONDS))
+    if record.timing['delivery_at'] is not None:
+        end = min(end, _moment(record.timing['delivery_at']) + timedelta(seconds=DELIVERY_SECONDS))
+    return end
+
+
+def _on_time(record, at):
+    start = record.timing['delivery_at'] or record.spend.get('rehearsal', {}).get('at') or record.look_at
+    return isinstance(at, datetime) and at.tzinfo is not None and _moment(start) <= at < rehearsal_deadline(record)
+
+
+def _valid_timing(record):
+    timing = record.timing
+    if timing is None:
+        return True
+    if (record.stage not in (*REHEARSAL_HOLDS, HELD)
+            or record.identity is not None and (_ordinary(record.identity) or not record.identity['counted'])
+            or not _canonical_utc(record.look_at) or not isinstance(timing, dict)
+            or set(timing) != {'recipients', 'delivery_at', 'completed_at', 'alarms'}):
+        return False
+    pairs, alarms = timing['recipients'], timing['alarms']
+    if (not isinstance(pairs, dict) or set(pairs) != {'engineering', 'captain'}
+            or not all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._@-]{0,127}', name)
+                       for name in pairs.values()) or pairs['engineering'] == pairs['captain']
+            or not isinstance(alarms, dict) or not set(alarms) <= {REHEARSING, 'dispatching'}
+            or not all(isinstance(token, str) and TOKEN.fullmatch(token) for token in alarms.values())):
+        return False
+    claim = record.spend.get('rehearsal', {}).get('at')
+    if claim is not None and (not _canonical_utc(claim)
+                              or not _moment(record.look_at) <= _moment(claim) < record.deadline('rehearsed')):
+        return False
+    start, finish = timing['delivery_at'], timing['completed_at']
+    if start is not None and (not _canonical_utc(start) or _moment(start) < _moment(claim or record.look_at)
+                              or not _on_time(record, _moment(start)) or record.stage == FOUND):
+        return False
+    if record.report is not None and start is None:
+        return False
+    if REHEARSING in alarms and (claim is None or record.stage == REHEARSING
+                                  and alarms[REHEARSING] != record.owner['token']):
+        return False
+    if 'dispatching' in alarms and (record.report is None or record.report['state'] == 'dispatching'
+                                    and alarms['dispatching'] != record.report['owner']['token']):
+        return False
+    if record.stage == REHEARSED:
+        return start is not None and _canonical_utc(finish) and _on_time(record, _moment(finish))
+    return finish is None
+
+
+def delivery_claim(claim: Record, current: Record, deadline: datetime) -> bool:
+    """Admit exactly one change to a running claim: its first delivery start, with the resulting bound."""
+    try:
+        if (not isinstance(claim, Record) or not isinstance(current, Record) or claim.stage != REHEARSING
+                or not claim.timing or claim.timing['delivery_at'] is not None or not current.timing
+                or current.timing['delivery_at'] is None or not _valid_timing(current)):
+            return False
+        expected = replace(claim, timing=dict(claim.timing, delivery_at=current.timing['delivery_at']))
+        return current == expected and rehearsal_deadline(current) == deadline
+    except (TypeError, KeyError, ValueError, AttributeError, OverflowError):
+        return False
+
+
 def _valid_claim_spend(spend: dict, record: Record) -> bool:
     """A phase's own claim time, look day, entry and token."""
     return (isinstance(spend, dict) and set(spend) == {'at', 'day', 'entry', 'claim'} and _canonical_utc(spend['at'])
@@ -711,8 +779,8 @@ def _validate(raw, program: str, digest: str) -> Record:
               and (record.hold is None or isinstance(record.hold, dict) and set(record.hold) == {'stage', 'reason'}
                    and record.hold['stage'] in STAGES and isinstance(record.hold['reason'], str)
                    and len(record.hold['reason']) <= REASON_CHARS)
-              and _valid_report(record))
-    except (TypeError, KeyError, AttributeError, ValueError):
+              and _valid_report(record) and _valid_timing(record))
+    except (TypeError, KeyError, AttributeError, ValueError, OverflowError):
         ok = False
     if not ok:
         raise Unreadable('release chain record is inconsistent')
@@ -731,7 +799,7 @@ def _fields(record: Record) -> dict:
     """The record as written: an ordinary route's two results only where they stand, so a route without ordinary
     work writes exactly the fields it always has."""
     return {key: value for key, value in record.__dict__.items()
-            if key not in ('counted_result', 'ordinary_result') or value is not None}
+            if key not in ('counted_result', 'ordinary_result', 'timing') or value is not None}
 
 
 def _write(place: Path, record: Record) -> None:
@@ -917,7 +985,7 @@ class Proved:
 def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artifact, code: dict, look: Look,
             rehearse, report, qualify=None, proved: Proved | None = None, pool: str | None = None,
             staged: Staged | None = None, entry=_ENTRY_UNSET, now=None, owner: Owner | None = None,
-            starts=process_start, ceiling: str | None = None) -> Step:
+            starts=process_start, ceiling: str | None = None, bounded_recipients=None) -> Step:
     """Take the candidate one step along its chain, at most one spend per call.
 
     ``rehearse(candidate, baseline)`` returns the rehearsal's report (a dict, see ``normalized``). On a route without
@@ -934,6 +1002,9 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
     ordinary route still binds its pool and staged identity, which are identity). A rehearsed record and every later
     stage, a hold of counted or ordinary work included, are returned exactly as they are: no verifier, claim, hold or
     report. A hold of the rehearsal is still reported, so its delivery recovers on any entry.
+
+    With bounded_recipients, the daily rehearsal callback takes a third argument, begin_delivery. Call it once
+    before settlement for the first delivery time and deadline. Bounded records stay under this ceiling.
     """
     if not isinstance(route, Route) or not isinstance(look, Look):
         raise Refused('invalid release route or look')
@@ -948,6 +1019,8 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
     if ceiling not in CEILINGS:
         raise Refused('the only ceiling is the rehearsal')
     capped = ceiling == REHEARSED
+    if bounded_recipients is not None and (not capped or route.ordinary or not route.counted or entry != 'daily'):
+        raise Refused('only a daily rehearsal without an ordinary phase can take a bounded claim')
     if route.ordinary:
         if (qualify is not None or not (isinstance(proved, Proved) or capped and proved is None)
                 or not isinstance(staged, Staged) or not isinstance(pool, str) or not POOL.fullmatch(pool)):
@@ -975,15 +1048,32 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
             if _completions_left(place, candidate.digest):
                 return Step('unreadable')  # a journal gone with its stages' outcomes still on disk: never respent
             record = Record(route.program, candidate.version, candidate.digest, look.at.astimezone(UTC).isoformat())
+            if bounded_recipients is not None:
+                record.timing = dict(recipients=dict(bounded_recipients), delivery_at=None, completed_at=None, alarms={})
+                if not _valid_timing(record):
+                    raise Refused('a bounded rehearsal needs engineering and the captain')
             _write(place, record)
+        if record.timing is not None or bounded_recipients is not None:
+            if (record.timing is None or bounded_recipients is None
+                    or record.timing['recipients'] != dict(bounded_recipients)
+                    or _moment(record.look_at) != look.at or record.version != candidate.version
+                    or record.identity is not None and not _same(record.identity, identity)):
+                return Step('mismatch', record)
         try:
             seen = place.identity
             step = _claim(place, record, route, identity, now(), me, starts, entry, reverified, ceiling)
         except Unreadable:
             return Step('unreadable')  # a recorded outcome that is no legal transition: nothing written over it
     if step.action == REHEARSING:
+        def run(cand, base):
+            if record.timing is None:
+                return rehearse(cand, base)
+            if not _on_time(record, now()):
+                raise Declined('the rehearsal deadline passed before work began')
+            return rehearse(cand, base, lambda: _begin_delivery(runtime, record, seen, now))
+
         step = _run(runtime, route.program, step.record, REHEARSING,
-                    lambda: _rehearsal_outcome(route, identity, rehearse, candidate, baseline), seen)
+                    lambda: _rehearsal_outcome(route, identity, run, candidate, baseline), seen, now=now)
     elif capped:
         pass  # under the ceiling a later stage is only returned: its work is never run from here
     elif step.action == COUNTING and route.ordinary:
@@ -999,7 +1089,7 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
                     lambda: _proof_outcome('ordinary', claim, counted, proved.check, proved.verify_ordinary), seen)
     if step.record is not None and step.record.stage == HELD and (
             not capped or (step.record.hold or {}).get('stage') in REHEARSAL_HOLDS):
-        return _report(runtime, route.program, step.record, report, me, starts) or step
+        return _report(runtime, route.program, step.record, report, me, starts, now) or step
     return step
 
 
@@ -1085,6 +1175,8 @@ def _claim(place, record, route, identity, at, me, starts, entry, reverified=Non
         # An owner records its outcome before it lets its token go: one seen ended may have recorded it just now.
         if _reconcile(place, record):
             return _claim(place, record, route, identity, at, me, starts, entry, ceiling=ceiling)
+        if record.timing is not None and state == 'unknown':
+            return Step('unknown', record)
         why = {'gone': 'its owner ended without recording an outcome'}.get(state, 'its owner cannot be read')
         return Step(HELD, _hold(place, record, record.stage, f'interrupted while {record.stage} ({why}); held for review'))
     if record.stage == HELD:
@@ -1097,6 +1189,8 @@ def _claim(place, record, route, identity, at, me, starts, entry, reverified=Non
     if record.stage in (REHEARSED, QUALIFIED) and not _same(record.identity, identity):
         return Step(HELD, _hold(place, record, record.stage, 'the route, baseline, code, contract, pool or staged '
                                                              'identity changed since the rehearsal; held for review'))
+    if record.timing is not None and not _on_time(record, at):
+        return Step(HELD, _hold(place, record, FOUND, 'the rehearsal clock is outside the original look window'))
     if at > record.deadline('outer'):
         return Step(HELD, _hold(place, record, record.stage, 'two hours from the look have passed; held for review'))
     if record.stage == QUALIFIED:
@@ -1181,6 +1275,14 @@ def _reconcile(place: Path, record: Record) -> bool:
         outcome = _read_json(place / name)
     except FileNotFoundError:
         return False
+    completed = None
+    if record.timing is not None and isinstance(outcome, dict) and outcome.get('stage') == REHEARSED:
+        # The completion is decisive even if this reader is much later. Bind its time to this delivery.
+        completed = outcome.pop('completed_at', None)
+        if (not _canonical_utc(completed) or record.timing['delivery_at'] is None
+                or outcome.pop('delivery_at', None) != record.timing['delivery_at']
+                or not _on_time(record, _moment(completed))):
+            raise Unreadable('the rehearsal lacks a timely completion')
     proved = _ordinary(record.identity) and stage in PROVED_LEGAL
     if (not isinstance(outcome, dict)
             or not (set(outcome) == {'stage', 'result'} | ({'hold'} if outcome.get('stage') == HELD else set())
@@ -1192,6 +1294,8 @@ def _reconcile(place: Path, record: Record) -> bool:
         raise Unreadable('a recorded outcome is not a legal transition')
     moved = Record(**{**record.__dict__, 'owner': None, 'stage': outcome['stage'],
                       'spend': dict(record.spend)})
+    if record.timing is not None and moved.stage == REHEARSED:
+        moved.timing = dict(record.timing, completed_at=completed)
     if 'rehearsal' in outcome:
         moved.rehearsal = outcome['rehearsal']
     if 'outcome' in outcome:
@@ -1213,6 +1317,8 @@ def _reconcile(place: Path, record: Record) -> bool:
         # Bounded routes keep every outcome inside the cap; should one still not fit, the stage is never stranded:
         # it holds, small, without the evidence that did not fit.
         record.rehearsal = None
+        if record.timing is not None:
+            record.timing['completed_at'] = None
         record.counted_result = record.ordinary_result = None
         record.outcome = None if _ordinary(record.identity) else record.outcome
         _hold(place, record, stage, 'its recorded outcome could not be kept; held for review')
@@ -1297,7 +1403,20 @@ def _proof_outcome(phase, claim, counted, produce, verify) -> dict:
     return dict(stage=passed_stage, result=dict(outcome='passed', claim=_snapshot(claim), sha256=digest, proof=kept))
 
 
-def _run(runtime, program, record, stage, work, seen=None) -> Step:
+def _begin_delivery(runtime, record, seen, now):
+    # Set the first send time under the same claim before the caller arms its one settlement timer.
+    with _locked(runtime, record.program) as place:
+        if place is None or place.identity != seen or _read(place, record.program, record.digest) != record:
+            raise Declined('the rehearsal claim could not be confirmed for delivery')
+        at = now()
+        if record.timing['delivery_at'] is not None or not _on_time(record, at):
+            raise Declined('the rehearsal deadline passed before delivery')
+        record.timing['delivery_at'] = at.astimezone(UTC).isoformat()
+        _write(place, record)
+    return at, rehearsal_deadline(record)
+
+
+def _run(runtime, program, record, stage, work, seen=None, *, now=None) -> Step:
     """Run a claimed stage outside the lock, record its outcome in its own completion file, then apply it if the
     lock comes within FINISH_SECONDS. Whatever fails, the token is released, so the next entry settles the stage.
     The outcome is written only into the folder SEEN under the claim's lock, checked by descriptor."""
@@ -1305,6 +1424,13 @@ def _run(runtime, program, record, stage, work, seen=None) -> Step:
     place = folder(runtime, program)
     try:
         outcome = work()
+        if record.timing is not None and outcome['stage'] == REHEARSED:
+            # Check after the whole callback (including teardown, delivery and any final validation).
+            at = now()
+            if record.timing['delivery_at'] is None or not _on_time(record, at):
+                outcome = dict(stage=HELD, hold=dict(stage=stage, reason='the rehearsal missed its deadline'))
+            else:
+                outcome.update(delivery_at=record.timing['delivery_at'], completed_at=at.astimezone(UTC).isoformat())
         name = _completion_name(record, stage, token)
         try:
             _durable(place, name, outcome, exclusive=True, expected=seen)
@@ -1358,10 +1484,16 @@ def _delivered(place: Path, record: Record, key: str) -> bool:
         return False
     except Unreadable:
         return False
-    return marker == dict(key=key)
+    if record.timing is None:
+        return marker == dict(key=key)
+    intent = record.report
+    return (intent is not None and intent['state'] == 'dispatching' and isinstance(marker, dict)
+            and set(marker) == {'key', 'token', 'completed_at'} and marker['key'] == key
+            and marker['token'] == intent['owner']['token'] and _canonical_utc(marker['completed_at'])
+            and _on_time(record, _moment(marker['completed_at'])))
 
 
-def _report(runtime, program, record, report, me, starts) -> Step | None:
+def _report(runtime, program, record, report, me, starts, now) -> Step | None:
     """Deliver a hold once under a durable intent. Overlapping entries never dispatch together; a delivery known to
     have failed, or whose dispatcher ended without a marker, is sent again with the same key; one whose exact-key
     marker stands is never sent again."""
@@ -1374,6 +1506,8 @@ def _report(runtime, program, record, report, me, starts) -> Step | None:
             return Step('unreadable')
         if saved is None or saved.stage != HELD:
             return None
+        if (record.timing is not None or saved.timing is not None) and saved != record:
+            return Step('changed', saved)
         seen = place.identity
         key = delivery_key(saved)
         intent = saved.report if saved.report is not None and saved.report['key'] == key else None
@@ -1389,10 +1523,17 @@ def _report(runtime, program, record, report, me, starts) -> Step | None:
         if _delivered(place, saved, key):
             return settle_delivered()
         if intent is not None and intent['state'] == 'dispatching':
-            if _owner_state(intent['owner'], me, starts) == 'alive':
-                return Step('busy', saved)
+            state = _owner_state(intent['owner'], me, starts)
+            if state == 'alive' or saved.timing is not None and state == 'unknown':
+                return Step('busy' if state == 'alive' else 'unknown', saved)
             if _delivered(place, saved, key):  # its dispatcher may have marked the delivery just before it ended
                 return settle_delivered()
+        if saved.timing is not None:
+            at = now()
+            if saved.timing['alarms'] or not _on_time(saved, at):
+                return Step(HELD, saved)  # status retains the keyed hold, never start a late send
+            if saved.timing['delivery_at'] is None:
+                saved.timing['delivery_at'] = at.astimezone(UTC).isoformat()
         owner = _owned(me)
         saved.report = dict(key=key, state='dispatching', owner=owner, attempts=attempts + 1)
         try:
@@ -1403,13 +1544,20 @@ def _report(runtime, program, record, report, me, starts) -> Step | None:
     try:
         try:
             delivered = report(saved, key) is True
+            marker = dict(key=key)
+            if delivered and saved.timing is not None:
+                at = now()
+                delivered = _on_time(saved, at)
+                if delivered:
+                    marker.update(token=owner['token'], completed_at=at.astimezone(UTC).isoformat())
         except Exception:
             delivered = False
         if delivered:
             try:
-                _durable(place, _delivered_name(saved, key), dict(key=key), exclusive=True, expected=seen)
+                _durable(place, _delivered_name(saved, key), marker, exclusive=True, expected=seen)
             except FileExistsError:
-                pass
+                if saved.timing is not None and not _delivered(place, saved, key):
+                    return Step('unreadable')
             except OSError:
                 return Step('pending', saved)  # delivered, unrecorded: the same key makes a resend harmless
         with _locked(runtime, program, wait=FINISH_SECONDS) as held:
@@ -1430,6 +1578,75 @@ def _report(runtime, program, record, report, me, starts) -> Step | None:
     return Step('reported' if delivered else HELD, saved)
 
 
+# ---- bounded rehearsal owners ---------------------------------------------------------------------------------------
+
+
+def _check_owner(place, record, now, me, starts) -> Step:
+    """Read a bounded claim under the journal lock. Never dispatch, release or replace an owner here."""
+    if record.stage == REHEARSING:
+        stage, owner = REHEARSING, record.owner
+
+        def completed():
+            return _reconcile(place, record)
+
+    elif (record.report or {}).get('state') == 'dispatching':
+        stage, owner = 'dispatching', record.report['owner']
+
+        def completed():
+            if not _delivered(place, record, record.report['key']):
+                return False
+            record.report = dict(key=record.report['key'], state='delivered', attempts=record.report['attempts'])
+            _write(place, record)
+            return True
+    else:
+        return Step(record.stage, record)
+
+    if completed():
+        return Step(record.stage, record)
+    state = _owner_state(owner, me, starts)
+    try:
+        at = now()
+    except Exception:
+        at = None
+    if completed():  # a completion can appear without this lock, even during the owner read
+        return Step(record.stage, record)
+    if state != 'alive':
+        return Step(state, record)
+    start = record.timing['delivery_at'] or record.spend['rehearsal']['at']
+    if not isinstance(at, datetime) or at.tzinfo is None or at < _moment(start):
+        return Step('clock-unknown', record)
+    if at > rehearsal_deadline(record) + timedelta(seconds=FINISH_SECONDS):
+        # Retain the obligation even if this owner exits during a cut between the two recipients.
+        alarms = record.timing['alarms']
+        if alarms.get(stage) != owner['token']:
+            alarms[stage] = owner['token']
+            _write(place, record)
+        return Step('overdue', record)
+    return Step('busy', record)
+
+
+def check_owners(runtime, program, *, recipients, now, owner, starts) -> list[Step]:
+    """One pass at entry, including other digests of this program. No lock held while sending alarms."""
+    steps = []
+    with _locked(runtime, program) as place:
+        if place is None:
+            return [Step('lock-busy')]
+        for name in sorted(os.listdir(place)):
+            if not name.endswith('.json') or not DIGEST.fullmatch(name[:-5]):
+                continue
+            try:
+                record = _read(place, program, name[:-5])
+                if record is None or record.timing is None:
+                    continue
+                if record.timing['recipients'] != dict(recipients):
+                    steps.append(Step('mismatch', record))
+                else:
+                    steps.append(_check_owner(place, record, now, owner, starts))
+            except (OSError, Unreadable, OverflowError, TypeError, ValueError):
+                steps.append(Step('unreadable'))
+    return steps
+
+
 # ---- the reading --------------------------------------------------------------------------------------------------
 
 def status(runtime: Path, program: str, *, now=None) -> list[str]:
@@ -1441,7 +1658,10 @@ def status(runtime: Path, program: str, *, now=None) -> list[str]:
         lines = []
         for record in found:
             if record.stage == HELD:
-                lines.append(f'{program} {record.version} held at {record.hold["stage"]} ({record.hold["reason"]})')
+                pending = ''
+                if record.timing is not None and (record.report or {}).get('state') != 'delivered':
+                    pending = f' (delivery {delivery_key(record)} outstanding)'
+                lines.append(f'{program} {record.version} held at {record.hold["stage"]} ({record.hold["reason"]}){pending}')
                 continue
             target = {FOUND: 'rehearsed', REHEARSING: 'rehearsed', REHEARSED: 'counted', COUNTING: 'counted',
                       QUALIFIED: 'checked', CHECKING: 'checked'}.get(record.stage)

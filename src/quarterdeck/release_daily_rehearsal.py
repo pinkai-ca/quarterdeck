@@ -20,6 +20,7 @@ can be eligible; anything unread stays unread.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import UTC, datetime
 import fcntl
 import hashlib
 import json
@@ -34,7 +35,7 @@ from .release_rehearsal import EVIDENCE, FILE_BYTES, Evidence, Result, report_te
 
 LABEL = re.compile(r'[a-z][a-z0-9-]{0,31}')
 SEAT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._@-]{0,127}')
-NAME = re.compile(r'rehearsal|hold-[a-f0-9]{32}')  # the folder of one report's intents
+NAME = re.compile(r'rehearsal|hold-[a-f0-9]{32}|alarm-(?:rehearsing|dispatching)-[a-f0-9]{32}')
 FOLDER = 'daily'  # under release-rehearsals/<program>: the saved intents of each report, by digest
 REPORT = 'rehearsal'  # the rehearsal report's own intents; a hold notice is 'hold-<key>'
 VALID_POOL = ('valid', 'renewable')
@@ -86,7 +87,7 @@ def _saved(folder: Path, name: str):
 
 
 def deliver(runtime: Path, program: str, digest: str, name: str, body: str | None, recipients, *,
-            store=None) -> bool:
+            store=None, timely=None) -> bool:
     """Post BODY once to each recipient by an intent saved before publication, and prove it: True only when every
     recipient's stored message is exactly its saved intent. BODY None only finishes intents already saved. A saved
     intent that names another recipient or other words, a stored message that differs, or anything unreadable, is
@@ -99,9 +100,21 @@ def deliver(runtime: Path, program: str, digest: str, name: str, body: str | Non
     folder = _private(runtime, EVIDENCE, program, FOLDER, digest, name)
     lock = os.open(folder / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if timely or name.startswith('alarm-') else 0))
+        except BlockingIOError:
+            return False
+        if name.startswith('alarm-'):
+            try:
+                posted = chain._read_json(folder / 'posted')
+            except FileNotFoundError:
+                pass
+            else:
+                return posted == dict(posted=sorted(label for label, _ in pairs))
         proved = True
         for label, to in pairs:
+            if timely and not timely():
+                return False
             intent = f'{label}.json'
             try:
                 saved = _saved(folder, intent)
@@ -118,13 +131,17 @@ def deliver(runtime: Path, program: str, digest: str, name: str, body: str | Non
                 return False  # the saved intent is another delivery: it is never rewritten, and nothing more is sent
             try:
                 if not post_dir.exists(store.dir / f'{saved.id}.json'):
+                    if timely and not timely():
+                        return False
                     store.write(saved)
                 proved = proved and store.get(saved.id) == saved
             except Exception:
                 proved = False  # this recipient waits for a later entry; the others still get their saved intent
         if proved and not os.path.lexists(folder / 'posted'):
             try:
-                chain._durable(folder, 'posted', dict(posted=[label for label, _ in pairs]), exclusive=True)
+                labels = [label for label, _ in pairs]
+                chain._durable(folder, 'posted', dict(posted=sorted(labels) if name.startswith('alarm-') else labels),
+                               exclusive=True)
             except FileExistsError:
                 pass
         return proved
@@ -254,6 +271,37 @@ def translate(route: chain.Route, result: dict | None, delivered: bool | None, *
 
 # ---- the entry ------------------------------------------------------------------------------------------------------
 
+def _bounded_pairs(program, recipients):
+    from .harness.claude_rehearsal_launch import PROGRAM
+    pairs = recipients_of(recipients)
+    if (program != PROGRAM or set(dict(pairs)) != {'engineering', 'captain'}
+            or len({to for _, to in pairs}) != 2):
+        raise Refused('a bounded rehearsal needs distinct engineering and captain recipients')
+    return pairs
+
+
+def check_owners(runtime: Path, program: str, *, recipients, now=None, owner=None, starts=chain.process_start,
+                 store=None) -> list[chain.Step]:
+    """Before any early return, reconcile completions and finish both immutable intents for each overdue owner."""
+    pairs = _bounded_pairs(program, recipients)
+    steps = chain.check_owners(runtime, program, recipients=pairs, now=now or (lambda: datetime.now(UTC)),
+                               owner=owner or chain.current_owner(), starts=starts)
+    for step in tuple(steps):
+        record = step.record
+        if record is None or step.action == 'mismatch':
+            continue
+        for stage, token in record.timing['alarms'].items():
+            body = (f'Daily rehearsal of {program} {record.version} (digest {record.digest}) is overdue '
+                    f'at {stage} under owner {token}. Check the outstanding work before proceeding.')
+            try:
+                sent = deliver(runtime, program, record.digest, f'alarm-{stage}-{token}', body, pairs, store=store)
+            except (OSError, ValueError, chain.Unreadable, chain.Oversized):
+                sent = False
+            if not sent:
+                steps.append(chain.Step('alarm-pending', record))
+    return steps
+
+
 def attempted(runtime: Path, program: str, digest: str) -> bool:
     """Whether this candidate's one live attempt on the ship is spent, by a manual or a daily rehearsal alike."""
     return os.path.lexists(runtime / EVIDENCE / program / 'attempts' / f'{digest}.json')
@@ -262,19 +310,30 @@ def attempted(runtime: Path, program: str, digest: str) -> bool:
 def enter(runtime: Path, route: chain.Route, *, candidate: chain.Artifact, baseline: chain.Artifact, code: dict,
           look: chain.Look, run, contract, recipients, attempting: bool, pool: str | None = None,
           staged: chain.Staged | None = None, now=None, owner=None, starts=chain.process_start,
-          store=None, settlement=None) -> chain.Step:
+          store=None, settlement=None, bounded=False) -> chain.Step:
     """One daily entry for one candidate, no further than its rehearsal.
 
     ``run(candidate, baseline)`` runs the program's live rehearsal once, with no delivery of its own, and returns its
     own Result, whose saved files are then checked against it; ``contract()`` names the fixed case contract the rehearsal is judged under.
     ``attempting``: the program's batch is still qualifying this day, and the entry starts nothing.
-    An optional settlement context bounds delivery and rechecks a completed run before the chain accepts it."""
+    An optional settlement context bounds delivery and rechecks a completed run before the chain accepts it.
+    Bounded entries require settlement(result, deadline=absolute_utc), with result None on recovery.
+    The caller checks owners separately if it returns before this entry, including on a busy dispatcher."""
+    program = route.program
     pairs = recipients_of(recipients)
+    if bounded:
+        now = now or (lambda: datetime.now(UTC))
+        checks = check_owners(runtime, program, recipients=pairs, now=now, owner=owner, starts=starts, store=store)
+        for step in checks:
+            if step.record is None or step.record.digest == candidate.digest and step.action in (
+                    'busy', 'overdue', 'unknown', 'clock-unknown', 'mismatch', 'alarm-pending'):
+                return step
     if attempting:
         return chain.Step('deferred')
-    program = route.program
+    if bounded and not callable(settlement):
+        raise Refused('bounded delivery needs its settlement timer')
 
-    def rehearse(cand, base):
+    def rehearse(cand, base, begin=None):
         if attempted(runtime, program, cand.digest):
             raise chain.Declined('its one live attempt was already spent by another rehearsal; held for review')
         before = contract()
@@ -283,30 +342,44 @@ def enter(runtime: Path, route: chain.Route, *, candidate: chain.Artifact, basel
         saved = saved_run(result, program)
         delivered = None
         if saved is not None:
-            with settlement(result) if settlement else nullcontext():
+            if bounded:
+                started, deadline = begin()
+                context = settlement(result, deadline=deadline)
+            else:
+                context = settlement(result) if settlement else nullcontext()
+            with context:
                 delivered = deliver(runtime, program, cand.digest, REPORT,
-                                    report_body(program, cand, base, result.run, saved[1]), pairs, store=store)
+                                    report_body(program, cand, base, result.run, saved[1]), pairs, store=store,
+                                    timely=(lambda: started <= now() < deadline) if bounded else None)
                 if settlement and delivered and saved_run(result, program) != saved:
                     raise chain.Declined('the saved rehearsal changed during report delivery')
         return translate(route, saved[0] if saved else None, delivered, candidate=cand, baseline=base,
                          contract=before if before == after else None)
 
     def report(record, key):
+        if not bounded:
+            return finish(record, key)
+        deadline = chain.rehearsal_deadline(record)
+        with settlement(None, deadline=deadline):
+            return finish(record, key, timely=lambda: chain._on_time(record, now()))
+
+    def finish(record, key, timely=None):
         # A rehearsal report whose intents were saved before a cut is finished first, from those intents alone. Its
         # failure is never made good by a hold notice: the hold is delivered only when both are.
         body = saved_body(runtime, program, record.digest, REPORT, pairs)
-        recovered = body is None or deliver(runtime, program, record.digest, REPORT, body, pairs, store=store)
+        recovered = body is None or deliver(runtime, program, record.digest, REPORT, body, pairs, store=store, timely=timely)
         if body is not None and recovered and conveyed(record, body):
             return True  # the delivered rehearsal report states every reason of this hold: no second message
         hold = record.hold or {}
         notice = (f'The daily rehearsal of {program} {record.version} (digest {record.digest[:12]}) held at '
                   f'{hold.get("stage")}: {hold.get("reason")}')
-        noticed = deliver(runtime, program, record.digest, f'hold-{key}', notice, pairs, store=store)
+        noticed = deliver(runtime, program, record.digest, f'hold-{key}', notice, pairs, store=store, timely=timely)
         return recovered and noticed
 
     return chain.advance(runtime, route, candidate=candidate, baseline=baseline, code=code, look=look,
                          rehearse=rehearse, report=report, pool=pool, staged=staged, entry='daily', now=now,
-                         owner=owner, starts=starts, ceiling=chain.REHEARSED)
+                         owner=owner, starts=starts, ceiling=chain.REHEARSED,
+                         bounded_recipients=pairs if bounded else None)
 
 
 def conveyed(record: chain.Record, body: str) -> bool:
