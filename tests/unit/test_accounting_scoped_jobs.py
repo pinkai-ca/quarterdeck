@@ -43,7 +43,8 @@ def world(tmp_path, monkeypatch):
     pending = [False]
     service = SimpleNamespace(runtime=runtime,
                 ship=SimpleNamespace(folder=tmp_path, seats=[s.name for s in seats]),
-                ledger=SimpleNamespace(db=db, catching_up=lambda: pending[0]),
+                ledger=SimpleNamespace(db=db, catching_up=lambda: pending[0],
+                                       record_completion=lambda epoch, at=None: False),  # a real writer's interface
                 accounting_epoch='ordinary-engine', resolved_seats=lambda: seats)
     gate = Gate()
     def begin(scope=None):

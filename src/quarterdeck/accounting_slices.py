@@ -329,6 +329,9 @@ class Driver:
         self.progress = 0
         self.reset_child = False
         self.changed = False
+        # Whether this job's own screen observations, committed before its start, changed the ledger: counted with its
+        # generation's accounting changes at its 'done' (never in Driver.changed, never for a start that is refused).
+        self.screen_changed = False
         self.announce = True  # the first valid full job after the start, or after a catch-up begins, says caught up
         self.retry_seats = set()
         self.scope = None
@@ -555,7 +558,8 @@ class Driver:
                 # current continuation. Every slice before 'done' has committed; a failed one never reaches here.
                 generation = (self.full_generation if self.scope is None
                               else self.continuing.generation if self.current_continuation() else None)
-                if generation is not None and self.changed and self.generation_changed[0] == generation:
+                if (generation is not None and (self.changed or self.screen_changed)
+                        and self.generation_changed[0] == generation):
                     self.generation_changed = (generation, True)
                 self.valid(service, tuple(self.watched))
                 moved, emptied = (), False
@@ -582,7 +586,9 @@ class Driver:
                     # Completion is global. Validate even identities changed after the last
                     # record group before committing it; never finish and then reopen history.
                     with service.ledger.record_pass() as book:
-                        settling = book.catching_up()  # a read: no transaction begins for it
+                        # Only a full job or a retry of its continuation can complete: no other job reads the flag.
+                        eligible = self.scope is None or self.current_continuation()
+                        settling = eligible and book.catching_up()  # a read: no transaction begins for it
                         for sql, parameters, many in self.completion:
                             (book.db.executemany if many else book.db.execute)(sql, parameters)
                         accepted = self.job_epoch if self.scope is None else None
@@ -602,7 +608,7 @@ class Driver:
                                         and self.job_epoch == self.full_epoch[1]):
                                     accepted = self.full_epoch[1]  # one epoch through the full job and its retries
                                     completed_generation = generation
-                        settled = settling and not book.catching_up()
+                        settled = settling and not book.catching_up()  # read only where settling was
                         changed = self.generation_changed == (completed_generation, True)
                         if (accepted is not None and accepted == service.accounting_epoch
                                 and (settled or changed)):
@@ -679,6 +685,7 @@ class Driver:
                 self.active = True
                 self.started = None
                 self.changed = False
+                self.screen_changed = False
                 if service.ledger.catching_up():
                     self.announce = True  # a catch-up begun anew: an epoch change, or a failure's forced restart
                 self.invalid = set()
@@ -707,6 +714,7 @@ class Driver:
                 self.observations = iter(self.screens)
             if self.observations is not None:
                 with service.ledger.record_pass() as book:
+                    observed = book.db.total_changes  # this transaction's own observation writes, nothing between steps
                     while time.monotonic() < deadline:
                         try:
                             seat, screen, launch = next(self.observations)
@@ -714,6 +722,8 @@ class Driver:
                             self.observations = None
                             break
                         quota.observe_screen(book, seat, screen, launch, commit=False)
+                    observed = book.db.total_changes != observed
+                self.screen_changed |= observed  # committed: the record pass has ended without an error
                 if self.observations is not None:
                     return
                 self.screens = []

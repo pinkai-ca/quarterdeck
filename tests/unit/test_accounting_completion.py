@@ -692,3 +692,134 @@ def test_doctor_names_the_last_recorded_full_pass_with_changes_in_the_same_words
             book.db.execute("UPDATE accounting_completion SET completed_at='garbled'")
     check = doctor.accounting_completion_check(runtime)
     assert check.passed is True and check.detail == ledgermod.COMPLETION_BAD and 'garbled' not in check.detail
+
+
+# -- screen observations: the synchronous pass and the driver agree ---------------------------------------------
+
+def screen_changes(monkeypatch, svc):
+    """A generated screen observation: once armed, the next observe_screen call writes one synthetic row, as a newly
+    read wall would; unarmed, it writes nothing."""
+    from quarterdeck import quota
+    with svc.ledger.db:
+        svc.ledger.db.execute('CREATE TABLE IF NOT EXISTS synthetic_screen (n TEXT)')
+    armed = [None]
+
+    def observe(book, seat, screen, launch, commit=False):
+        if armed[0] is not None:
+            book.db.execute('INSERT INTO synthetic_screen VALUES (?)', (armed[0],))
+            armed[0] = None
+    monkeypatch.setattr(quota, 'observe_screen', observe)
+    return armed
+
+
+def test_a_screen_only_change_records_in_the_synchronous_pass(tmp_path, monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    armed = screen_changes(monkeypatch, svc)
+    svc.account_records()
+    assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))]
+    clock.at, armed[0] = '2026-12-14T06:00:00+00:00', 'wall'
+    svc.account_records()  # settled and otherwise unchanged: the screen observation alone changes the ledger
+    assert stored(svc.ledger) == [('2026-12-14T06:00:00+00:00', json.dumps(EPOCH))]
+    clock.at = '2026-12-14T07:00:00+00:00'
+    seen = statements(svc.ledger.db)
+    svc.account_records()
+    svc.ledger.db.set_trace_callback(None)
+    assert writes(seen) == [] and stored(svc.ledger) == [('2026-12-14T06:00:00+00:00', json.dumps(EPOCH))]
+    svc.ledger.close()
+
+
+def test_a_screen_only_change_records_on_the_driver_as_in_the_synchronous_pass(tmp_path, monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    armed = screen_changes(monkeypatch, svc)
+    driver = Driver()
+    try:
+        finish(driver, svc)
+        assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))]
+        clock.at, armed[0] = '2026-12-14T06:00:00+00:00', 'wall'
+        full_job(driver, svc)  # the observation committed before the job's start, outside Driver.changed
+        assert driver.changed is False, 'Driver.changed keeps its meaning'
+        assert stored(svc.ledger) == [('2026-12-14T06:00:00+00:00', json.dumps(EPOCH))], 'parity with the pass'
+        clock.at = '2026-12-14T07:00:00+00:00'
+        full_job(driver, svc)  # nothing observed now: the earlier generation's change does not carry
+        assert stored(svc.ledger) == [('2026-12-14T06:00:00+00:00', json.dumps(EPOCH))]
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_a_screen_change_before_a_scoped_job_records_nothing(tmp_path, monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, seat, record = epoch_world(tmp_path, monkeypatch)
+    armed = screen_changes(monkeypatch, svc)
+    driver = Driver()
+    try:
+        finish(driver, svc)
+        recorded = stored(svc.ledger)
+        clock.at, armed[0] = '2026-12-14T06:00:00+00:00', 'wall'
+        record.write_text(record.read_text() + '\n')  # a record change: the next job is scoped to its seat
+        finish(driver, svc)
+        if driver.scope is not None:
+            assert stored(svc.ledger) == recorded, 'a scoped job outside a continuation is no completion'
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+# -- a retry that fails ------------------------------------------------------------------------------------
+
+def run_until_idle(driver, svc, limit=4000):
+    """Steps until the driver is idle, without finish()'s assertion that no failure was reported."""
+    import time
+    for _ in range(limit):
+        driver.step(svc)
+        if not driver.active:
+            return
+        time.sleep(0.005)
+    pytest.fail('the driver did not become idle')
+
+
+def test_a_retry_that_fails_records_nothing_and_carries_nothing_into_a_later_unchanged_generation(tmp_path,
+                                                                                                    monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, changed, other = two_seats(tmp_path, monkeypatch)
+    svc.accounting_epoch = EPOCH
+    svc.ledger.begin_catchup(EPOCH)
+    starts = []
+
+    class Moved(Driver):
+        def start(self, service):
+            starts.append(self.scope)
+            super().start(service)
+            if len(starts) == 1:
+                fresh_start(changed)
+    driver = Moved()
+    callbacks = driver.callbacks
+    failed = []
+
+    def fail_the_retry(service, deadline):
+        if (driver.scope is not None and not failed
+                and any(packet[0] == 'done' for packet, _ in driver.events)):
+            failed.append(True)
+            raise OSError('synthetic failure in the retry')
+        return callbacks(service, deadline)
+    monkeypatch.setattr(driver, 'callbacks', fail_the_retry)
+    try:
+        finish(driver, svc)
+        assert starts == [None] and stored(svc.ledger) == []
+        run_until_idle(driver, svc)
+        assert failed and driver.full_continuation is None, 'the failed retry ends its generation'
+        assert stored(svc.ledger) == [], 'a failed retry records no completion'
+        monkeypatch.setattr(driver, 'callbacks', callbacks)
+        clock.at = '2026-12-14T08:00:00+00:00'
+        run_until_idle(driver, svc)  # the next job is full and reads what the failure left
+        later = stored(svc.ledger)
+        assert all(at == '2026-12-14T08:00:00+00:00' for at, _ in later), 'only a later generation records'
+        clock.at = '2026-12-14T09:00:00+00:00'
+        driver.gate.reject()
+        run_until_idle(driver, svc)  # unchanged now: nothing carries from the failed generation
+        assert stored(svc.ledger) == later
+    finally:
+        driver.close()
+        svc.ledger.close()

@@ -46,7 +46,8 @@ def example(tmp_path, monkeypatch):
                            spec=SimpleNamespace(model='ordinary-model'),
                            pool=SimpleNamespace(name='ordinary-pool'), session=SimpleNamespace(human=False))
     service = SimpleNamespace(runtime=runtime, ship=SimpleNamespace(folder=tmp_path, seats=['ordinary-builder']),
-                              ledger=SimpleNamespace(db=db), resolved_seats=lambda: [seat],
+                              ledger=SimpleNamespace(db=db, record_completion=lambda epoch, at=None: False),
+                              resolved_seats=lambda: [seat],
                               accounting_epoch='ordinary-epoch')
     gate = Gate()
     def complete():
