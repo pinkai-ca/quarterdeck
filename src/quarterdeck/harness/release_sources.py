@@ -44,6 +44,14 @@ class SourceProof:
 SOURCE_PROOFS = {'grok': SourceProof(signed=False, independent=False)}
 
 
+def confirmed_recovery(runtime, program, look, identity):
+    """A new clock needs the adapter's durable daily reservation and start evidence."""
+    if program == 'grok':
+        from . import grok_release
+        return grok_release.confirmed_recovery(runtime, look, identity)
+    return False
+
+
 def wait_end(program, look):
     """Only an explicitly unsigned, single-source release waits a day."""
     proof = SOURCE_PROOFS.get(program)

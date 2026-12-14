@@ -49,6 +49,7 @@ def proof(old, pin, staged, look, when):
     record = chain.Record('grok', candidate.version, candidate.digest, look.at.isoformat(), chain.COUNTED,
                           identity=identity, outcome='passed', spend=dict(rehearsal=dict(at=when.isoformat())),
                           wait_until=look.wait_until.isoformat(),
+                          recovery_at=look.recovery_at and look.recovery_at.isoformat(),
                           rehearsal=dict(evidence=evidence, complete=True, eligible=True, reasons=[]))
     for phase, token in [('counted', '1'), ('ordinary', '2')]:
         record.spend[phase] = dict(day=look.at.date().isoformat(), at=when.isoformat(), claim=token * 32, entry='daily')
@@ -709,10 +710,10 @@ def test_late_continuation_cannot_move_the_window(lab, late):
         assert lab.record.deadline('published') == DUE + release.HOUR
         assert lab.resume()[0][-1] == (lab.clock + release.HOUR).isoformat()
     else:
-        with pytest.raises(release.Hold, match='verified budget exhausted'):
+        with pytest.raises(release.Hold, match='late continuation'):
             lab.finish()
         lab.clock = DUE
-        with pytest.raises(release.Hold, match='already spent'):
+        with pytest.raises(release.Hold, match='late continuation'):
             lab.finish()
         assert len(lab.calls) == 2 and not lab.actions
 
@@ -727,7 +728,7 @@ def test_disappeared_version_at_expiry_cannot_enter_the_test(lab, status):
     assert lab.roles() == (['security', 'desk'] if status != 503 else [])
     assert not lab.actions and lab.current == lab.old and len(lab.calls) == 3
     assert lab.calls[-1][:2] == ('GET', BINARY)
-    with pytest.raises(release.Hold, match='already spent'):
+    with pytest.raises(release.Hold, match='unresolved' if status == 503 else 'previous source change'):
         lab.finish()
     assert not lab.resume()
 
@@ -747,7 +748,7 @@ def test_next_day_can_discover_a_distinct_release_during_wait_and_after_an_inter
 
     def cut(response):
         assert response.url == BINARY
-        with pytest.raises(release.Hold, match='already spent'):
+        with pytest.raises(release.Hold, match='unresolved'):
             lab.finish()
         raise InterruptedError
 
@@ -755,7 +756,7 @@ def test_next_day_can_discover_a_distinct_release_during_wait_and_after_an_inter
     with pytest.raises(release.Hold):
         lab.finish()
     lab.modify = lambda response: None
-    with pytest.raises(release.Hold, match='already spent'):
+    with pytest.raises(release.Hold, match='unresolved'):
         lab.finish()
     assert not lab.actions and len(lab.resume()) == 1
     lab.advance(50000)
@@ -819,14 +820,15 @@ def test_recovery_needs_original_evidence_and_current_clocks(lab, cut):
     assert not lab.actions and not lab.receipts
 
 
-def test_real_chain_preserves_first_day_and_uses_only_the_declared_wait(lab):
+@pytest.mark.parametrize('recover', [False, True])
+def test_real_chain_preserves_first_day_and_uses_only_the_declared_wait(lab, recover):
     from .test_release_chain_ordinary import Proofs
 
     proofs = Proofs()
 
     def prove(old, pin, staged, look, *, start, remaining):
         start()
-        assert look == chain.Look(START, DUE)
+        assert look == chain.Look(START, DUE, origin if recover else None)
         for expected in (chain.REHEARSED, chain.QUALIFIED, chain.COUNTED):
             result = chain.advance(lab.runtime, ROUTE, candidate=release.describe(pin, lab.programs).artifact,
                                    baseline=release.describe(old, lab.programs).artifact, code=CODE, look=look,
@@ -837,15 +839,18 @@ def test_real_chain_preserves_first_day_and_uses_only_the_declared_wait(lab):
         return result.record
 
     lab.prove = prove
-    assert 'published' in lab.daily()
+    origin = DUE + (release.HOUR if recover else timedelta())
+    lab.discover()
+    lab.advance((origin - START).total_seconds())
+    assert 'published' in (lab.discover() if recover else lab.finish())
     record = chain.read(lab.runtime, 'grok', lab.current.sha256)
     assert record.stage == chain.COUNTED and record.look_at == START.isoformat()
     assert record.wait_until == DUE.isoformat()
     assert [record.deadline(phase) for phase in chain.DEADLINES] == [
-        DUE + timedelta(minutes=n) for n in (10, 30, 50, 58, 60, 120)]
+        origin + timedelta(minutes=n) for n in (10, 30, 50, 58, 60, 120)]
     assert len(proofs.counts) == len(proofs.checks) == 1
     assert proofs.counts[0]['day'] == proofs.checks[0][0]['day'] == START.date().isoformat()
-    assert proofs.counts[0]['started_at'] == DUE.isoformat()
+    assert proofs.counts[0]['started_at'] == origin.isoformat()
 
 
 @pytest.mark.parametrize('signed,independent', [(False, False), (False, True), (True, False), (True, True)])
@@ -879,6 +884,8 @@ def test_chain_rejects_renewed_or_missing_wait_and_preserves_old_records(tmp_pat
         step(chain.Look(START))
     with pytest.raises(chain.Refused):
         step(chain.Look(START, DUE + release.HOUR))
+    with pytest.raises(chain.Refused, match='unconfirmed daily recovery'):
+        step(chain.Look(START, DUE, DUE + release.HOUR))
     with pytest.raises(chain.Refused):
         step(original, entry='manual')
     with pytest.raises(chain.Refused):
@@ -899,3 +906,226 @@ def test_chain_rejects_renewed_or_missing_wait_and_preserves_old_records(tmp_pat
     assert 'wait_until' not in chain._fields(legacy)
     kept = chain._validate(chain._fields(legacy), 'grok', candidate.digest)
     assert kept.deadline('outer') == START + 2 * release.HOUR
+
+
+def window_of(lab):
+    place = chain.folder(lab.runtime, 'grok-watch')
+    return release.Window.read(place, *release.Pending.read(place, '1.0.10'))
+
+
+@pytest.mark.parametrize('late', [False, True])
+def test_only_next_daily_look_recovers_an_unspent_miss(lab, late):
+    lab.discover()
+    lab.advance(86400 + 600)
+    if late:
+        with pytest.raises(release.Hold, match='late continuation'):
+            lab.finish()
+    assert not lab.actions and len(lab.calls) == 2
+    reason = 'late continuation' if late else 'no continuation recorded'
+    version, status, due = lab.resume()[0]
+    assert version == '1.0.10' and due is None and reason in status
+    assert START.isoformat() in status and DUE.isoformat() in status
+    missed = window_of(lab)
+    assert missed.original is missed.recovery is missed.schedule is missed.started is None
+    lab.advance(50000)
+    with pytest.raises(release.Hold, match=reason):
+        lab.finish()
+    origin = lab.clock
+    lab.advance(599)
+    assert 'published' in lab.discover(origin)
+    window = window_of(lab)
+    assert window.miss == missed.miss and window.original is None
+    assert window.schedule['look'] == lab.record.recovery_at == origin.isoformat()
+    assert window.started == lab.clock.isoformat()
+    assert lab.record.look_at == START.isoformat() and lab.record.wait_until == DUE.isoformat()
+    assert lab.record.deadline('verified') == origin + timedelta(seconds=600)
+    assert lab.record.deadline('published') == origin + release.HOUR
+    assert [c[:2] for c in lab.calls] == [('GET', url) for url in [STABLE, BINARY, STABLE, BINARY, BINARY, BINARY]]
+    assert [c[-1] for c in lab.calls[2:5]] == [1, 1, 1]
+    assert lab.actions == ['prove', 'publish']
+    assert reason in lab.resume()[0][1]
+    with pytest.raises(release.Hold, match='already used'):
+        lab.discover()
+    with pytest.raises(release.Hold, match='already spent'):
+        lab.finish()
+
+
+@pytest.mark.parametrize('cut', ['before-check', 'ready', 'checking', 'started', 'bad-pair'])
+def test_interrupted_owner_only_recovers_with_definite_unspent_evidence(lab, monkeypatch, cut):
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(*args, **kwargs):
+        raise Interrupted
+
+    lab.discover()
+    lab.advance(86400)
+    with monkeypatch.context() as patch:
+        if cut == 'before-check':
+            patch.setattr(release.Adapter, '_finish', interrupt)
+        elif cut == 'checking':
+            patch.setattr(lab, 'modify', interrupt)
+        elif cut == 'ready':
+            patch.setattr(lab, 'before_start', interrupt)
+        elif cut == 'started':
+            patch.setattr(lab, 'after_proof', interrupt)
+        else:
+            patch.setattr(lab, 'current', None)
+        with pytest.raises(release.Hold if cut == 'bad-pair' else Interrupted):
+            lab.finish()
+    original = window_of(lab)
+    assert original.original and (original.started is not None) == (cut == 'started')
+    lab.advance(601)
+    if cut in ('before-check', 'ready'):
+        assert 'published' in lab.discover()
+        window = window_of(lab)
+        assert window.miss['reason'] == 'owner ended before testing'
+        assert window.original == original.original and window.recovery != window.original
+        assert lab.actions == ['prove', 'publish']
+    else:
+        with pytest.raises(release.Hold):
+            lab.discover()
+        assert window_of(lab).recovery is None
+        assert lab.actions == (['prove'] if cut == 'started' else [])
+
+
+def test_competing_owner_cannot_take_or_close_the_window(lab):
+    lab.discover()
+    lab.advance(86400)
+
+    def compete():
+        lab.advance(601)
+        with pytest.raises(release.Hold, match='unresolved'):
+            lab.finish()
+        with pytest.raises(release.Hold, match='active or unresolved'):
+            lab.discover()
+        assert window_of(lab).miss is None and not lab.resume()
+
+    lab.before_start = compete
+    with pytest.raises(release.Hold, match='budget exhausted'):
+        lab.finish()
+    assert not lab.actions
+    lab.before_start = lambda: None
+    lab.advance(86400)
+    assert 'published' in lab.discover()
+    assert lab.actions == ['prove', 'publish']
+
+
+@pytest.mark.parametrize('fault', ['stable', 'checksum', 'headers', 'withdrawn', 'unavailable', 'start', 'late'])
+def test_a_failed_recovery_cannot_take_another_daily_budget(lab, fault):
+    lab.discover()
+    lab.advance(90000)
+
+    def change(response):
+        if fault == 'stable' and response.url == STABLE:
+            response.status = 503
+        if response.url == BINARY:
+            if fault == 'headers':
+                response.headers[1] = ('ETag', '"other"')
+            if fault == 'checksum':
+                response.write(b'?')
+                response.seek(0)
+            if fault in ('withdrawn', 'unavailable'):
+                response.status = 410 if fault == 'withdrawn' else 503
+
+    if fault == 'start':
+        lab.after_proof = lambda: setattr(lab.record, 'recovery_at', None)
+    if fault == 'late':
+        lab.before_start = lambda: lab.advance(600)
+    lab.modify = change
+    with pytest.raises(release.Hold):
+        lab.discover()
+    saved = window_of(lab)
+    assert saved.miss and saved.schedule
+    assert lab.roles() == (['security', 'desk'] if fault in ('checksum', 'headers', 'withdrawn') else [])
+    lab.advance(86400)
+    lab.modify = lambda response: None
+    lab.before_start = lab.after_proof = lambda: None
+    with pytest.raises(release.Hold):
+        lab.discover()
+    assert window_of(lab) == saved and lab.current == lab.old
+    assert lab.actions == (['prove'] if fault == 'start' else [])
+
+
+@pytest.mark.parametrize('kind', ['newer', 'same-bytes', 'bad-source'])
+def test_stranded_wait_closes_only_for_verified_newer_different_bytes(lab, kind):
+    lab.discover()
+    lab.advance(86400)
+    lab.before_start = lambda: lab.advance(600)
+    with pytest.raises(release.Hold, match='budget exhausted'):
+        lab.finish()
+    assert 'missed' in lab.resume()[0][1]
+    original = window_of(lab)
+    lab.latest = b'1.0.11'
+    if kind == 'newer':
+        lab.data = b'next generated!!'
+    if kind == 'bad-source':
+        lab.data = b''
+        with pytest.raises(release.Hold):
+            lab.discover()
+    else:
+        assert '1.0.11 waiting' in lab.discover()
+    saved = window_of(lab)
+    assert saved.original == original.original and saved.miss == original.miss
+    assert saved.recovery is saved.started is None and not lab.actions
+    line = lab.resume()[0][1]
+    assert 'owner ended before testing' in line and START.isoformat() in line and DUE.isoformat() in line
+    if kind == 'newer':
+        assert 'closed at' in line and '1.0.11' in line and saved.closed['raw'] == sha(lab.data)
+        with pytest.raises(release.Hold, match='closed'):
+            lab.finish()
+        lab.before_start = lambda: None
+        lab.advance(86400)
+        assert 'published' in lab.finish('1.0.11')
+        assert window_of(lab) == saved
+    else:
+        assert 'closed' not in line and saved.closed is None
+
+
+def test_recovery_is_exclusive_and_verifies_again_at_start(lab):
+    lab.discover()
+    lab.advance(90000)
+
+    def compete():
+        with pytest.raises(release.Hold, match='already used'):
+            lab.discover()
+        with pytest.raises(release.Hold, match='missed'):
+            lab.finish()
+        assert window_of(lab).phase == 'ready' and not lab.actions
+        lab.data = b'?' * len(DATA)
+
+    lab.before_start = compete
+    with pytest.raises(release.Hold, match='metadata changed'):
+        lab.discover()
+    assert lab.roles() == ['security', 'desk'] and not lab.actions
+    assert window_of(lab).recovery and window_of(lab).started is None
+    assert sum(c[1] == STABLE for c in lab.calls) == 2
+
+
+@pytest.mark.parametrize('fault', ['unknown', 'chain-marker', 'legacy', 'missing-window', 'changed-window'])
+def test_uncertain_history_cannot_authorize_a_new_test(lab, monkeypatch, fault):
+    lab.discover()
+    lab.advance(86400)
+    lab.before_start = lambda: lab.advance(600)
+    with pytest.raises(release.Hold, match='budget exhausted'):
+        lab.finish()
+    lab.before_start = lambda: None
+    place = chain.folder(lab.runtime, 'grok-watch')
+    version = '1.0.10'
+    first, pending = release.Pending.read(place, version)
+    if fault == 'unknown':
+        monkeypatch.setattr(release, 'ownership', lambda acquisition: 'unknown')
+    elif fault == 'chain-marker':
+        with chain._locked(lab.runtime, 'grok') as folder:
+            chain._durable(folder, chain._marker_name(pending.bundle, chain.REHEARSING), {}, exclusive=True)
+    elif fault == 'legacy':
+        chain._durable(place, version + '.started', dict(pending=release.key_of(vars(pending)),
+                                                        at=DUE.isoformat()), exclusive=True)
+    elif fault == 'missing-window':
+        (place / (version + '.window')).unlink()
+    else:
+        window = release.Window.read(place, first, pending)
+        replace(window, binding='f' * 64).save(place, version)
+    with pytest.raises(release.Hold):
+        lab.discover()
+    assert not lab.actions and not lab.receipts and lab.current == lab.old

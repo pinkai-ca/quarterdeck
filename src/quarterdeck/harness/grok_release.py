@@ -1,6 +1,7 @@
 """Dormant Grok Build release route. No transport, launcher, scheduler or default writer.
 
-The daily dispatcher owns the original Look. Daily discovery stages only.
+The daily dispatcher owns the original Look. Daily discovery stages new versions
+and can recover an earlier version that missed its window without starting.
 At the fixed wait end the caller supplies the saved version to continue_wait.
 A transfer supplies a closing response
 with status, url, raw header pairs and read(n). It must enforce the supplied limits
@@ -38,6 +39,7 @@ ASSURANCE = 'x.ai only, local SHA-256, no publisher signature or independent che
 COMMIT_SECONDS = 10
 HOUR = timedelta(hours=1)
 DAY = 24 * HOUR
+WINDOW = timedelta(minutes=chain.DEADLINES['verified'])
 RECIPIENTS = ('security', 'desk')  # roles, resolved by the supplied alarm sender
 MISSING = 'version missing on reread'
 CHANGED_BYTES = 'published SHA-256 changed'
@@ -353,6 +355,112 @@ class Pending:
             require(notice.name not in names, 'previous source change')
 
 
+@dataclass
+class Window:
+    """One version's history, written under the watch lock. Only start grants test permission."""
+
+    binding: str
+    phase: str = 'waiting'
+    original: dict | None = None
+    miss: dict | None = None
+    schedule: dict | None = None
+    recovery: dict | None = None
+    started: str | None = None
+    closed: dict | None = None
+
+    @property
+    def acquisition(self):
+        return self.recovery or self.original
+
+    def save(self, place, version, *, new=False):
+        save_state(place, version + '.window', self, new=new)
+
+    @classmethod
+    def read(cls, place, first, pending):
+        saved = read_state(place, first.version + '.window')
+        value = cls(**saved)
+        due = instant(pending.due)
+        require(saved == asdict(value) and value.binding == key_of(asdict(pending)) and value.phase in
+                ('waiting', 'observing', 'acquired', 'checking', 'ready', 'started'),
+                'invalid source window')
+        if value.miss is not None:
+            require(set(value.miss) == {'at', 'reason'} and instant(value.miss['at']) >= due + WINDOW
+                    and value.miss['reason'] in ('no continuation recorded', 'late continuation',
+                                                'owner ended before testing'), 'invalid missed window')
+        if value.schedule is not None:
+            at = instant(value.schedule['look'])
+            require(value.miss is not None and at >= instant(value.miss['at'])
+                    and set(value.schedule) == {'day', 'look', 'failures'}
+                    and value.schedule['day'] == at.date().isoformat()
+                    and type(value.schedule['failures']) is int and value.schedule['failures'] > 0,
+                    'invalid recovery look')
+        scheduled = value.schedule and instant(value.schedule['look'])
+        for attempt, start in ((value.original, due), (value.recovery, scheduled)):
+            if attempt is not None:
+                require(start is not None and set(attempt) == {'at', 'owner'} and chain._valid_owner(attempt['owner'])
+                        and start <= instant(attempt['at']) < start + WINDOW, 'invalid source acquisition')
+        require((value.acquisition is None) == (value.phase in ('waiting', 'observing'))
+                and (value.started is not None) == (value.phase == 'started')
+                and (value.started is None or instant(value.acquisition['at']) <= instant(value.started)
+                     < (scheduled if value.recovery else due) + WINDOW)
+                and (value.miss is None or (value.original is not None)
+                     == (value.miss['reason'] == 'owner ended before testing')), 'inconsistent source window')
+        if value.closed is not None:
+            end = value.closed
+            require(set(end) == {'at', 'version', 'raw', 'binding'} and value.miss is not None
+                    and instant(end['at']) >= instant(value.miss['at'])
+                    and version_of(end['version']) > version_of(first.version)
+                    and chain.DIGEST.fullmatch(end['raw']) and end['raw'] != first.raw
+                    and chain.DIGEST.fullmatch(end['binding']), 'invalid source closure')
+        return value
+
+    def status(self, first, pending):
+        line = pending.status(first)
+        if self.miss:
+            line = (f'{first.version} first seen {first.look}, wait ended {pending.due}, '
+                    f'missed at {self.miss["at"]} ({self.miss["reason"]})')
+            if self.schedule:
+                line += f', scheduled look {self.schedule["look"]}'
+            if self.closed:
+                return line + f', closed at {self.closed["at"]} by {self.closed["version"]}'
+        return line if self.phase == 'waiting' else f'{line}, {self.phase}'
+
+
+def ownership(acquisition):
+    def starts(pid):
+        start = chain.process_start(pid)
+        if start is None:
+            # An unreadable start alone cannot establish that the owner ended.
+            try:
+                os.stat(f'/proc/{pid}')
+            except FileNotFoundError:
+                return None
+            raise PermissionError
+        return start
+
+    return chain._owner_state(acquisition['owner'], chain.current_owner(), starts)
+
+
+def confirmed_recovery(runtime, look, identity):
+    """A timestamp alone cannot move a shared deadline. Match the one durable start."""
+    version = identity['candidate']['version']
+    try:
+        with chain._locked(runtime, 'grok-watch', create=False) as place:
+            if place is None:
+                return False
+            first, pending = Pending.read(place, version)
+            window = Window.read(place, first, pending)
+            return (window.phase == 'started' and window.recovery is not None and not window.closed
+                    and ownership(window.recovery) == 'alive'
+                    and chain._read_json(place / 'daily') == window.schedule
+                    and stamp(look.at) == first.look and stamp(look.wait_until) == pending.due
+                    and stamp(look.recovery_at) == window.schedule['look']
+                    and pending.identity_digest == key_of(identity)
+                    and chain._read_json(place / (version + '.started')) == asdict(window))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return False
+
+
 @dataclass(frozen=True)
 class Receipt:
     key: str
@@ -562,13 +670,78 @@ class Adapter:
     def _transition(self, claim):
         original, name, reservation = claim
         with chain._locked(self.runtime, 'grok-watch') as place:
-            require(place is not None and place.identity == original.identity
-                    and chain._read_json(place / name) == reservation, 'release claim changed or busy')
+            require(place is not None and place.identity == original.identity, 'release claim changed or busy')
+            if isinstance(reservation, Window):
+                require(read_state(place, name) == asdict(reservation)
+                        and ownership(reservation.acquisition) == 'alive', 'source window changed')
+                if reservation.recovery:
+                    require(chain._read_json(place / 'daily') == reservation.schedule, 'daily claim changed')
+            else:
+                require(chain._read_json(place / name) == reservation, 'daily claim changed')
             yield place
+
+    def _unspent(self, pending):
+        # No operation takes the program lock while waiting for the watch lock.
+        with chain._locked(self.runtime, 'grok') as place:
+            require(place is not None and chain._read(place, 'grok', pending.bundle) is None
+                    and not chain._completions_left(place, pending.bundle), 'existing chain attempt, no further spend')
+
+    def _miss(self, place, first, pending, window, now, *, late=False):
+        """Do not infer downtime or absence of work from a late clock alone."""
+        if window.miss or now < instant(pending.due) + WINDOW:
+            return
+        if window.phase not in ('waiting', 'acquired', 'ready'):
+            return
+        reason = 'late continuation' if late else 'no continuation recorded'
+        if window.original:
+            if ownership(window.original) != 'gone':
+                return
+            reason = 'owner ended before testing'
+        self._unspent(pending)
+        window.miss = dict(at=stamp(now), reason=reason)
+        window.save(place, first.version)
+
+    def _windows(self, place):
+        names = set(os.listdir(place))
+        for name in sorted(names):
+            if not name.endswith('.wait'):
+                continue
+            version = name.removesuffix('.wait')
+            if version + '.started' in names or version + '.watch' in names:
+                continue
+            first, pending = Pending.read(place, version)
+            window = Window.read(place, first, pending)
+            if not window.closed:
+                yield first, pending, window
+
+    def _schedule(self, place, reservation):
+        # Bind the very next look before even fetching stable. A failed or
+        # interrupted discovery is not permission to substitute a later look.
+        at = instant(reservation['look'])
+        for first, pending, window in self._windows(place):
+            self._miss(place, first, pending, window, at)
+            if window.miss and not window.schedule and at >= instant(window.miss['at']):
+                window.schedule = reservation
+                window.save(place, first.version)
+
+    def _supersede(self, place, successor, verified):
+        verified.check(place, successor)
+        for first, pending, window in self._windows(place):
+            if (not window.miss or first.raw == successor.raw
+                    or version_of(first.version) >= version_of(successor.version)
+                    or instant(first.look) >= instant(successor.look)):
+                continue
+            if window.acquisition and ownership(window.acquisition) != 'gone':
+                continue
+            self._unspent(pending)
+            window.closed = dict(at=stamp(self.now()), version=successor.version, raw=successor.raw,
+                                 binding=key_of(asdict(verified)))
+            window.save(place, first.version)
 
     def daily(self, look, route, code, pool):
         """Only for the dispatcher's already claimed daily look. No retry or new look here."""
-        require(route.program == 'grok' and route.ordinary and look.wait_until is None, 'ordinary Grok route required')
+        require(route.program == 'grok' and route.ordinary and look.wait_until is None
+                and look.recovery_at is None, 'ordinary Grok route required')
         budget = Budget(self, look.at.astimezone(UTC))
         with chain._locked(self.runtime, 'grok-watch') as place:
             require(place is not None, 'Grok route busy')
@@ -581,6 +754,10 @@ class Adapter:
             require(day > previous['day'], 'daily look already used')
             failures = previous['failures'] + 1
             reservation = dict(day=day, failures=failures, look=stamp(budget.began))
+            try:
+                self._schedule(place, reservation)
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                raise Hold('source window unavailable') from None
             chain._durable(place, 'daily', reservation)
             claim = place, 'daily', reservation
         try:
@@ -616,16 +793,32 @@ class Adapter:
             except FileNotFoundError:
                 require(not waiting and version + '.started' not in names, 'missing first reading')
                 first = None
+            window = None
+            if waiting and version + '.started' not in names:
+                window = Window.read(place, first, Pending.read(place, version)[1])
+                require(not window.closed, 'source window closed')
+                if window.miss:
+                    require(window.schedule == claim[2] and window.recovery is None,
+                            'missed window already reserved')
+                elif window.phase == 'checking' and ownership(window.acquisition) == 'gone':
+                    window = None  # compare again for an alarm only, never another test
+                else:
+                    require(window.phase == 'waiting', 'source check active or unresolved')
+                    window.phase = 'observing'
+                    window.save(place, version)
+        if window and window.miss:
+            return self._acquire(version, route, code, pool, daily=claim, budget=budget)
         if first is not None:
-            # A new day permits a comparison, never a new testing budget or spend.
             watched = watch if watch and (not watch.published or watch.active(self.now())) else None
             self._compare(claim, first, size, budget.attempt('verified'), watched, waiting=waiting)
             budget.remaining('verified')
             with self._transition(claim) as place:
-                names = os.listdir(place)
-                if version + '.wait' in names and version + '.started' not in names:
+                if window:
                     _, pending = Pending.read(place, version)
                     pending.check(place, first)
+                    require(window == Window.read(place, first, pending), 'source window changed')
+                    window.phase = 'waiting'
+                    window.save(place, version)
                     return pending.status(first)
             reason = 'publication already attempted' if watch else 'previous attempt incomplete'
             raise Hold(f'{version} existing hold from {first.look}, identical source, {reason}')
@@ -652,12 +845,14 @@ class Adapter:
         require(chain._valid_identity(identity, copy.bundle), 'invalid release identity')
         require(self.active() == old and describe(old, self.programs) == prior
                 and describe(pin, self.programs) == copy, 'release pair changed')
-        require(chain.read(self.runtime, 'grok', copy.bundle) is None, 'existing chain attempt, no further spend')
         pending = Pending(key_of(asdict(first)), copy.bundle, key_of(identity), stamp(wait_end('grok', budget.began)))
+        self._unspent(pending)
         with self._transition(claim) as place:
             require(FirstReading.read(place, version) == first, 'first reading changed')
             budget.remaining('verified')
+            Window(key_of(asdict(pending))).save(place, version, new=True)
             save_state(place, version + '.wait', pending, new=True)
+            self._supersede(place, first, pending)
         return pending.status(first)
 
     def continue_wait(self, version, route, code, pool):
@@ -665,31 +860,66 @@ class Adapter:
         require(route.program == 'grok' and route.ordinary, 'ordinary Grok route required')
         version_of(version)
         try:
-            with chain._locked(self.runtime, 'grok-watch') as place:
-                require(place is not None, 'Grok route busy')
-                first, pending = Pending.read(place, version)
-                name = version + '.started'
-                require(name not in os.listdir(place), 'source wait already spent')
-                due = instant(pending.due)
-                now = self.now()
-                require(now >= instant(first.look), 'future look')
-                if now < due:
-                    return pending.status(first)
-                budget = Budget(self, due)
-                require(budget.first >= now, 'release clock moved backwards')
-                reservation = dict(pending=key_of(asdict(pending)), at=stamp(budget.first))
-                chain._durable(place, name, reservation, exclusive=True)
-                claim = place, name, reservation
-            result = self._finish(claim, first, pending, route, dict(code), pool, budget)
+            result = self._acquire(version, route, dict(code), pool)
         except Hold:
             raise
         except (ValueError, OSError, ShipError, KeyError, TypeError, OverflowError):
             raise Hold('release continuation unavailable') from None
-        return f'{result}. {ASSURANCE}'
+        return result
+
+    def _acquire(self, version, route, code, pool, *, daily=None, budget=None):
+        owner = None
+        try:
+            with chain._locked(self.runtime, 'grok-watch') as place:
+                require(place is not None, 'Grok route busy')
+                first, pending = Pending.read(place, version)
+                names = os.listdir(place)
+                require(version + '.started' not in names and version + '.watch' not in names,
+                        'source wait already spent')
+                window = Window.read(place, first, pending)
+                require(not window.closed, 'source window closed')
+                due, now = instant(pending.due), self.now()
+                require(now >= instant(first.look), 'future look')
+                pending.check(place, first)
+                if daily is None:
+                    self._miss(place, first, pending, window, now, late=True)
+                    require(not window.miss, window.status(first, pending))
+                    require(window.phase == 'waiting', 'source acquisition active or unresolved')
+                    if now < due:
+                        return pending.status(first)
+                    budget = Budget(self, due)
+                    require(budget.first >= now, 'release clock moved backwards')
+                else:
+                    require(place.identity == daily[0].identity and window.miss and window.schedule == daily[2]
+                            and chain._read_json(place / 'daily') == window.schedule
+                            and window.recovery is None and window.phase in ('waiting', 'acquired', 'ready')
+                            and stamp(budget.began) == window.schedule['look'], 'recovery not reserved')
+                self._unspent(pending)
+                budget.remaining('verified')
+                owner = chain._owned(chain.current_owner())
+                acquisition = dict(at=stamp(budget.wall), owner=owner)
+                if daily is None:
+                    window.original = acquisition
+                else:
+                    window.recovery = acquisition
+                window.phase = 'acquired'
+                window.save(place, version)
+                claim = place, version + '.window', window
+            result = self._finish(claim, first, pending, route, code, pool, budget)
+            return f'{window.status(first, pending)}. {result}' if daily else f'{result}. {ASSURANCE}'
+        finally:
+            if owner is not None:
+                chain._release(owner['token'])
 
     def _finish(self, claim, first, pending, route, code, pool, budget):
         version, prior = first.version, first.prior
-        look = chain.Look(instant(first.look), budget.began)
+        window = claim[2]
+        recovery = budget.began if window.recovery else None
+        look = chain.Look(instant(first.look), instant(pending.due), recovery)
+        with self._transition(claim) as place:
+            budget.remaining('verified')
+            window.phase = 'checking'
+            window.save(place, version)
         old = prior.pin(self.programs)
         copy = Copy(version, first.raw, pending.bundle)
         pin = copy.pin(self.programs)
@@ -710,26 +940,44 @@ class Adapter:
             left()
             return self.monotonic() - start
 
-        reread('verified')  # expiry, even when the proof owner takes time to prepare
-        pair()
-        require(chain.read(self.runtime, 'grok', copy.artifact.digest) is None,
-                'existing chain attempt, no further spend')
+        def verify(*, testing=False):
+            # Only acquired and ready are recoverable after a proven owner
+            # exit. A cut during verification leaves its result unknown.
+            if testing:
+                with self._transition(claim) as place:
+                    budget.remaining('verified')
+                    window.phase = 'checking'
+                    window.save(place, version)
+                require(self.active() == old, 'default changed before test')
+            elapsed = reread('verified')
+            pair()
+            with self._transition(claim) as place:
+                pending.check(place, first)
+                self._unspent(pending)
+                if not testing:
+                    self._supersede(place, first, pending)
+                window.phase = 'ready'
+                window.save(place, version)
+                budget.remaining('verified')
+                if testing:
+                    window.phase = 'started'
+                    window.started = stamp(budget.wall)
+                    chain._durable(place, version + '.started', asdict(window), exclusive=True)
+                    window.save(place, version)
+                    budget.remaining('verified')
+            return elapsed
+
+        verify()
         began = duration = None
         requested = False
 
         def start():
             nonlocal began, duration, requested
-            require(not requested and self.active() == old, 'test already started or default changed')
+            require(not requested, 'test already started')
             requested = True
-            duration = reread('verified')
-            pair()
-            with self._transition(claim) as place:
-                pending.check(place, first)
-            budget.remaining('verified')
+            duration = verify(testing=True)
             began = budget.wall
 
-        with self._transition(claim) as place:
-            pending.check(place, first)
         budget.remaining('verified')
         result = self.prove(old, pin, staged, look, start=start, remaining=budget.remaining)
         budget.remaining('checked', completed=True)
@@ -737,6 +985,7 @@ class Adapter:
         record = chain._validate(vars(result), 'grok', copy.artifact.digest)
         require(record.stage == chain.COUNTED and record.identity == identity
                 and record.look_at == first.look and record.wait_until == pending.due
+                and record.recovery_at == (stamp(recovery) if recovery else None)
                 and all(record.spend[phase]['entry'] == 'daily' for phase in ('counted', 'ordinary'))
                 and began <= instant(record.spend['rehearsal']['at']) < record.deadline('verified')
                 and instant(record.spend['rehearsal']['at']) <= instant(record.spend['counted']['at'])
@@ -750,6 +999,7 @@ class Adapter:
         pair()
         with self._transition(claim) as place:
             pending.check(place, first)
+            require(chain._read_json(place / (version + '.started')) == asdict(window), 'test start changed')
             require(proof == key_of(vars(result)), 'ordinary proof changed')
             require(self.active() == old and remaining() > COMMIT_SECONDS, 'default changed or no commit margin')
             watch = Watch(prior, copy, first.seen, first.look, stamp(self.now()), proof)
@@ -770,11 +1020,18 @@ class Adapter:
             present = set(os.listdir(place))
             names = sorted(present)
             for name in names:
-                if name.endswith('.wait') and name.removesuffix('.wait') + '.started' not in present:
+                if name.endswith('.wait'):
                     try:
                         version = name.removesuffix('.wait')
                         first, pending = Pending.read(place, version)
-                        results.append((version, pending.status(first), pending.due))
+                        if version + '.window' not in present and version + '.started' in present:
+                            continue  # legacy reservation, never authority for recovery
+                        window = Window.read(place, first, pending)
+                        if version + '.started' not in present and version + '.watch' not in present:
+                            self._miss(place, first, pending, window, self.now())
+                        if window.miss or window.phase == 'waiting':
+                            due = None if window.miss else pending.due
+                            results.append((version, window.status(first, pending), due))
                     except (OSError, ValueError, TypeError, KeyError, OverflowError):
                         results.append((None, 'source wait unavailable', None))
             for name in names:

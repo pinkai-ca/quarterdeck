@@ -22,7 +22,8 @@ Only a compact, fixed form of the report is kept: verdicts, labels, counts and b
 
 The look that found a candidate is kept as it was, across midnight: its time stays the first one, the counted
 attempt takes its day, and deadlines count from it unless the source requires a wait. In that case they
-count from the fixed end of the wait, even after a restart. A stage's owner records its outcome in a completion file
+count from the fixed end of the wait, even after a restart. Only an adapter-confirmed daily recovery can
+use its scheduled look after an unspent miss. A stage's owner records its outcome in a completion file
 of its own, without waiting for the lock; the next entry under the lock applies it. A stage whose owner is gone, or
 cannot be read, or ended without recording an outcome, holds for review and is not retried.
 
@@ -50,7 +51,7 @@ import stat
 import threading
 import time
 
-from .harness.release_sources import EXPIRING_REHEARSALS, wait_end
+from .harness.release_sources import EXPIRING_REHEARSALS, confirmed_recovery, wait_end
 
 FOLDER = 'release-chain'
 RECORD_BYTES = 64 * 1024
@@ -190,6 +191,7 @@ class Look:
 
     at: datetime
     wait_until: datetime | None = None
+    recovery_at: datetime | None = None
 
     def __post_init__(self):
         if not isinstance(self.at, datetime) or self.at.tzinfo is None:
@@ -228,9 +230,11 @@ class Record:
     timing: dict | None = None  # bounded daily rehearsal only, including its first delivery and overdue notices
     closure: dict | None = None  # terminal supersession, preserving the original fields above
     wait_until: str | None = None  # fixed end of a declared source wait, absent on legacy records
+    recovery_at: str | None = None  # the scheduled look that recovered a missed, unspent window
 
     def deadline(self, name: str) -> datetime:
-        return datetime.fromisoformat(self.wait_until or self.look_at) + timedelta(minutes=DEADLINES[name])
+        start = self.recovery_at or self.wait_until or self.look_at
+        return datetime.fromisoformat(start) + timedelta(minutes=DEADLINES[name])
 
 
 def identity_of(route: Route, *, candidate: Artifact, baseline: Artifact, code: dict, pool: str | None = None,
@@ -800,11 +804,14 @@ def _valid_expiry(record):
 
 def _valid_wait(record):
     if record.wait_until is None:
-        return True
+        return record.recovery_at is None
+    if record.recovery_at is not None and (not _canonical_utc(record.recovery_at)
+            or _moment(record.recovery_at) < _moment(record.wait_until) + timedelta(minutes=DEADLINES['verified'])):
+        return False
     return (_ordinary(record.identity) and record.timing is None
             and _canonical_utc(record.look_at) and _canonical_utc(record.wait_until)
             and _moment(record.wait_until) == wait_end(record.program, _moment(record.look_at))
-            and all(_moment(row['at']) >= _moment(record.wait_until)
+            and all(_moment(row['at']) >= _moment(record.recovery_at or record.wait_until)
                     and (phase == 'rehearsal' or row['entry'] == 'daily')
                     for phase, row in record.spend.items()))
 
@@ -864,8 +871,8 @@ def _read(place: Path, program: str, digest: str) -> Record | None:
 def _fields(record: Record) -> dict:
     """The record as written: an ordinary route's two results only where they stand, so a route without ordinary
     work writes exactly the fields it always has."""
-    return {key: value for key, value in record.__dict__.items()
-            if key not in ('counted_result', 'ordinary_result', 'timing', 'closure', 'wait_until') or value is not None}
+    optional = ('counted_result', 'ordinary_result', 'timing', 'closure', 'wait_until', 'recovery_at')
+    return {key: value for key, value in record.__dict__.items() if key not in optional or value is not None}
 
 
 def _write(place: Path, record: Record) -> None:
@@ -1100,6 +1107,14 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
     now = now or (lambda: datetime.now(UTC))
     me = owner or current_owner()
     identity = identity_of(route, candidate=candidate, baseline=baseline, code=code, pool=pool, staged=staged)
+    recovery = None
+    if look.recovery_at is not None:
+        if (due is None or look.wait_until is None or not isinstance(look.recovery_at, datetime)
+                or look.recovery_at.utcoffset() is None
+                or look.recovery_at < due + timedelta(minutes=DEADLINES['verified'])
+                or not confirmed_recovery(runtime, route.program, look, identity)):
+            raise Refused('unconfirmed daily recovery')
+        recovery = look.recovery_at.astimezone(UTC).isoformat()
     reverified = _reverify(runtime, route, candidate, identity, proved) if route.ordinary and not capped else None
 
     with _locked(runtime, route.program) as place:
@@ -1123,6 +1138,7 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
             record = Record(route.program, candidate.version, candidate.digest, look.at.astimezone(UTC).isoformat())
             if due is not None:
                 record.wait_until = due.isoformat()
+                record.recovery_at = recovery
                 record.identity = identity
             if bounded_recipients is not None:
                 record.timing = dict(recipients=dict(bounded_recipients), delivery_at=None, completed_at=None, alarms={})
@@ -1131,7 +1147,7 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
             _write(place, record)
         if record.wait_until is not None or look.wait_until is not None:
             if (look.wait_until is None or record.wait_until != due.isoformat() or _moment(record.look_at) != look.at
-                    or not _same(record.identity, identity)):
+                    or record.recovery_at != recovery or not _same(record.identity, identity)):
                 return Step('mismatch', record)
         elif due is not None and record.stage not in TERMINAL:
             return Step('mismatch', record)  # no new daily spend or migration from a legacy clock
@@ -1278,10 +1294,10 @@ def _claim(place, record, route, identity, at, me, starts, entry, reverified=Non
     if record.wait_until is not None:
         if any(at < _moment(row['at']) for row in record.spend.values()):
             return Step(HELD, _hold(place, record, record.stage, 'the clock went back before a recorded claim'))
-        if at < _moment(record.wait_until):
+        if at < _moment(record.recovery_at or record.wait_until):
             return Step('waiting', record)
         if at > record.deadline('outer'):
-            return Step(HELD, _hold(place, record, record.stage, 'two hours from the source wait have passed'))
+            return Step(HELD, _hold(place, record, record.stage, 'two hours from the stage clock have passed'))
         limit = {FOUND: 'verified', REHEARSED: 'rehearsed', QUALIFIED: 'counted'}[record.stage]
         if at > record.deadline(limit) or (record.stage == FOUND and at == record.deadline(limit)):
             return Step(HELD, _hold(place, record, record.stage, 'the stage deadline after the source wait passed'))
@@ -1790,6 +1806,8 @@ def status(runtime: Path, program: str, *, now=None) -> list[str]:
             if target is not None and at > record.deadline(target):
                 late = 'stalled' if at > record.deadline('outer') else 'late'
                 wait = f', waited until {record.wait_until}' if record.wait_until else ''
+                if record.recovery_at:
+                    wait += f', recovered at {record.recovery_at}'
                 lines.append(f'{program} {record.version} {late} at {record.stage} (look {record.look_at}{wait})')
         return lines
     except (OSError, ValueError, TypeError, KeyError):

@@ -172,17 +172,36 @@ A repeat observation cannot renew the clock. A missing wait for an older
 reading grants no permission to test.
 
 The dispatcher must call `continue_wait(version, route, code, pool)`
-at the due time. An early call only reports the wait. At or after expiry
-the continuation claims the version once, without reading stable or taking
+at the due time. An early call only reports the wait. In the first ten minutes
+the continuation acquires the version without reading stable or taking
 another daily reservation. It reads the exact version again at expiry,
 immediately before testing and before changing the default. Each comparison
 requires the original SHA-256 and object headers. A missing version or a
-change holds the release and alerts Security and the desk. An interruption
-after the claim leaves the attempt spent. Publication still requires the
-original staged bundle, baseline, code, pool and complete daily proof.
+change holds the release and alerts Security and the desk. Publication still
+requires the original staged bundle, baseline, code, pool and complete daily proof.
+
+Acquiring the version gives one owner the right to verify it. The proof
+owner must call `start()` immediately before testing. Once the final
+comparison passes, that callback saves an exclusive start marker. Even a
+crash between writing the marker and returning permission spends the test.
+An unresolved verification, a live or uncertain owner, a failed comparison
+or evidence of a prior test blocks another start.
 
 The original look supplies the claim day. The 10, 30, 50, 58, 60 and 120
 minute limits count from that instant plus exactly 24 hours, even after
-a late wake or restart. The separate withdrawal watch starts at the
+a late wake or restart. If ten minutes pass without a test, `resume()`
+and the next entry record and show the miss. The evidence distinguishes
+a late continuation, no recorded continuation and an owner known to have
+ended before testing. It cannot say why the service did not enter.
+
+Only the next scheduled daily look can recover a proven miss. It reserves
+the opportunity before reading stable, verifies the same version in full
+against the first headers and SHA-256, and repeats the comparisons before
+testing and publication. The six limits run from that scheduled instant.
+An interruption cannot move the reservation to another day. A verified
+higher version with different bytes closes a stranded miss visibly.
+The original times, reason and claims remain on disk.
+
+The separate withdrawal watch starts at the
 confirmed publication instant and lasts 24 hours. This route has no live
 caller, transport or schedule of its own.
