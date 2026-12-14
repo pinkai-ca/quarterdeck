@@ -66,10 +66,20 @@ class CheckRun:
     operator_home: bool = False  # the named exception ran, in the operator's own home (OPERATOR_HOME)
 
 
-# Every check's program runs in private roots of its own under its throwaway, with one named exception: Antigravity
-# has no home switch, so it runs in the operator's home, as before, and says so each time it runs.
-OPERATOR_HOME_PROGRAMS = frozenset({'antigravity'})
-OPERATOR_HOME = "ran in the operator's home: Antigravity has no home switch"
+# Every check's program runs in private roots of its own under its throwaway. The one exception is a native program
+# whose adapter declares no home switch at all, neither a home variable nor a private home of its own: it runs in the
+# operator's home, as before, and its report says so each time it runs, by its adapter's own display name.
+OPERATOR_HOME = "ran in the operator's home: {program} has no home switch"
+
+
+def runs_in_operator_home(adapter) -> bool:
+    """The named exception, from adapter metadata alone."""
+    return not adapter.synthetic and adapter.home_variable is None and not adapter.private_version_home
+
+
+def operator_home_line(program: str) -> str:
+    adapter = harnesses.get(program)
+    return OPERATOR_HOME.format(program=getattr(adapter, 'display_name', None) or program)
 PRIVATE_XDG = ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR')
 NOT_OBSERVED = 'not observed'
 
@@ -539,7 +549,7 @@ def invoke(origin: Ship, program: str, root: Path, qd: str | None = None, *,
     roots = None  # the private roots, from staging to teardown; None for the named exception
     home = None
     ran = False
-    private = adapter.name not in OPERATOR_HOME_PROGRAMS
+    private = not runs_in_operator_home(adapter)
     try:
         parent.mkdir(mode=0o700, parents=True, exist_ok=False)
         owned = parent
@@ -705,7 +715,7 @@ def report_body(day: datetime, choices: list[Choice], results: dict[str, CheckRu
         if run.week:
             lines.append(f"  {run.week}")
         if run.operator_home:
-            lines.append(f"  {OPERATOR_HOME}")
+            lines.append(f"  {operator_home_line(run.program)}")
         if run.home:
             lines.append("  home: " + " · ".join(f"{stage} {verdict}" for stage, verdict in run.home.items()))
         if run.retained:

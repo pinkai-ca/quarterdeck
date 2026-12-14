@@ -90,7 +90,7 @@ def contained(value: str | None, root: str) -> bool:
 
 def private_verdict(effective: dict[str, str], names, root: str) -> str:
     """'private' where HOME is set and inside the scratch root and every other private name the command keeps lies
-    inside it too (a program's own private HOME or XDG folders, as Grok's, OpenCode's and Muse's, included); else
+    inside it too (a program's own private HOME or XDG folders included); else
     'not private'. An unset XDG root or home variable falls back under HOME."""
     if not contained(effective.get('HOME'), root):
         return 'not private'

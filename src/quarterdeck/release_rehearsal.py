@@ -272,6 +272,20 @@ def _private_directory(path: Path) -> None:
 
 # -- the disposable root, its sweep and the proof that nothing is left -----------------------------------------------
 
+def _log_home(origin, program, run) -> None:
+    """The live part's private-home verdicts, by stage, in fixed words, into the service's log. A 'not private' stage
+    has already made the live part fail (daily_live.invoke), which its teardown reading shows."""
+    from .servicectl import append_log
+    runtime = getattr(origin, 'runtime', None)
+    if runtime is None:
+        return  # no runtime to log in: nothing of the rehearsal's own reading depends on this line
+    try:
+        append_log(runtime, 'rehearsal-home', program=program, home=getattr(run, 'home', None),
+                   operator_home=bool(getattr(run, 'operator_home', False)))
+    except OSError:
+        pass
+
+
 def disposable_root(base: Path | None = None) -> Path:
     """The rehearsal's own folder under the system's temporary folder, private: never ~/dev, ~/data or a scratch
     disk. Everything in it is the rehearsal's."""
@@ -896,8 +910,8 @@ def _live(origin, rehearsal, bundle: Bundle, root: Path, result: Result, invoke,
             run = invoke(origin, bundle.program, root, exercise=exercise, artifact=declared)  # the release in use
         else:
             run = invoke(origin, bundle.program, root, exercise=exercise, artifact=bundle.pin, discovered=True)
-        reading['teardown'] = dict(exit=run.exit_code, retained=run.retained is not None, not_tested=run.not_tested,
-                                   home=run.home, operator_home=run.operator_home)  # each stage's fixed verdict
+        reading['teardown'] = dict(exit=run.exit_code, retained=run.retained is not None, not_tested=run.not_tested)
+        _log_home(origin, bundle.program, run)  # the evidence keeps its own shape; the verdicts go to the log
     except Refused as error:
         reading.setdefault('held', str(error))
     except Exception as error:

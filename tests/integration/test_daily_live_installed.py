@@ -79,9 +79,9 @@ sandbox = true
     child_env = daily_live._child_env
     selections = []
 
-    def observe_selection(copied, socket):
+    def observe_selection(copied, socket, base=None):
         selections.append((copied, copy_state.select(copied)))
-        return child_env(copied, socket)
+        return child_env(copied, socket, base)
 
     monkeypatch.setattr(daily_live, '_child_env', observe_selection)
     monkeypatch.setattr(daily_live, 'memory_root', lambda: None)

@@ -214,16 +214,17 @@ def test_each_stage_reaches_the_report_in_fixed_words():
     run = CheckRun('codex', 0, '', home={'server': 'private', 'child': 'private', 'probes': 'private',
                                          'launch': daily_live.NOT_OBSERVED})
     assert '  home: server private · child private · probes private · launch not observed' in report(run)
-    assert daily_live.OPERATOR_HOME not in '\n'.join(report(run))
+    assert "ran in the operator's home" not in '\n'.join(report(run))
 
 
 def test_antigravity_says_it_ran_in_the_operator_s_home_only_when_it_ran():
     ran = CheckRun('antigravity', 0, '', operator_home=True)
-    assert f'  {daily_live.OPERATOR_HOME}' in report(ran)
-    assert daily_live.OPERATOR_HOME == "ran in the operator's home: Antigravity has no home switch"
+    assert "  ran in the operator's home: Antigravity has no home switch" in report(ran)
+    assert daily_live.operator_home_line('antigravity') == "ran in the operator's home: Antigravity has no home switch"
     held = CheckRun('antigravity', None, '', not_tested='generated reason')
-    assert daily_live.OPERATOR_HOME not in '\n'.join(report(held))
-    assert daily_live.OPERATOR_HOME_PROGRAMS == frozenset({'antigravity'})
+    assert "ran in the operator's home" not in '\n'.join(report(held))
+    from quarterdeck import harness as harnesses
+    assert {name for name in harnesses.NAMES if daily_live.runs_in_operator_home(harnesses.get(name))} == {'antigravity'}
 
 
 def test_every_registered_adapter_s_home_variable_is_private():
@@ -276,13 +277,13 @@ pool = "generated"
     monkeypatch.setattr(daily_live.subprocess, 'run', cannot_start)
     run = daily_live.invoke(origin, 'antigravity', tmp_path / 'scratch', '/generated/qd')
     assert run.exit_code is None and run.operator_home is False and run.home is None
-    assert daily_live.OPERATOR_HOME not in '\n'.join(report(run))
+    assert "ran in the operator's home" not in '\n'.join(report(run))
 
     monkeypatch.setattr(daily_live.subprocess, 'run', lambda argv, **kwargs: SimpleNamespace(
         returncode=0, stdout='generated check', stderr=''))
     run = daily_live.invoke(origin, 'antigravity', tmp_path / 'scratch', '/generated/qd')
     assert run.exit_code == 0 and run.operator_home is True and run.home is None
-    assert f'  {daily_live.OPERATOR_HOME}' in report(run)
+    assert "  ran in the operator's home: Antigravity has no home switch" in report(run)
 
 
 # -- the real jailed launch of a local program check ---------------------------------------------------------------
