@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import fleet_post, pending, post, post_notices
+from quarterdeck import fleet_post, pending, post, post_notices, seat_exit
 from .test_delivery_reading import human_delivery
 from .test_door_one_look import ready_to_retype, retyped_once, setup
 from .test_fleet_post import pair
@@ -251,3 +251,82 @@ def test_lost_selection_does_not_keep_a_watch_or_a_delivery_context(store):
             with check.selected(observation):
                 raise RuntimeError('interrupted')
     assert check.watch.fd is None and post_notices._DELIVERY.get() is None
+
+
+@crew
+def test_nested_selection_cannot_borrow_another_watch_or_its_cached_settlement(delivery):
+    w = delivery
+    store = w.svc.store
+    message = store.new('order', 'worker', w.seat.name, 'Work')
+
+    def late_notice():
+        alias = replace(message, kind='report', sender='ship', body=BRIEF, at=message.at - timedelta(days=2))
+        (store.dir / 'other.json').write_text(alias.to_json())
+
+    w.change = late_notice
+    with closing(post_notices.DeliveryPass(store)) as outer:
+        with post.reading_pass(store=store, observe_store=outer.observe):
+            assert not store.settled_notices(w.seat.name)
+            assert outer.observation_for_selection() is not None
+            w.svc.deliveries()
+    assert w.checks == [(False, False), (True, True)]
+    assert w.reads == [False, True]
+    assert not w.terminal.typed and not w.svc.attempts.for_message(message.id)
+
+
+@crew
+@pytest.mark.parametrize('alarm', [False, True])
+def test_scheduled_exit_shares_selection_until_an_alarm_changes_the_store(delivery, monkeypatch, alarm):
+    w = delivery
+    svc, store = w.svc, w.svc.store
+    ended = svc.seat('worker')
+    ended.trusted.mkdir(parents=True, exist_ok=True)
+    launch = replace(w.seat.launched(), pane='%2', pid=5002, start='567')
+    launch.write(ended.trusted / 'launch.json')
+    monkeypatch.setattr(seat_exit, '_gone', lambda current: current == launch)
+    svc.ship.seats['sentry'] = replace(ended.spec, name='sentry', role='systems')
+    svc._up = lambda name: name == 'sentry'
+    svc.resolved_seats = lambda: [ended, w.seat]
+    if alarm:
+        store.new('order', 'operator', ended.name, 'Unattended')
+    message = store.new('order', 'operator', w.seat.name, 'For the live seat')
+
+    loads, selected, observations = [], [], []
+    load = store._load_current
+    select = svc.attempts.undelivered
+    observe_open = seat_exit._open
+
+    def counted():
+        reading = post._READING.get()
+        if reading is not None and reading.observe_store is not None:
+            loads.append(reading)
+        return load()
+
+    def opened(reader, name):
+        result = observe_open(reader, name)
+        observations.append(post.store_observation(svc.runtime))
+        return result
+
+    def pending_for(reader, name, **kwargs):
+        result = select(reader, name, **kwargs)
+        selected.append((name, post.store_observation(svc.runtime)))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, '_load_current', counted)
+        patch.setattr(seat_exit, '_open', opened)
+        patch.setattr(svc.attempts, 'undelivered', pending_for)
+        svc.deliveries()
+    assert [name for name, _ in selected] == [ended.name, w.seat.name]
+    first, = observations
+    assert first is not None and first[1] is not None and first[1] == first[2]
+    assert (selected[0][1] is first) == (not alarm)
+    assert len(loads) == 2 + int(alarm)  # only a publication requires a new candidate read
+    assert (loads[0] is loads[1]) == alarm and loads[0] is not loads[-1]
+    assert seat_exit._saved(ended)['logged'] and not svc.seat_holds
+    reports = [m for m in store.for_seat('sentry') if m.sender == post.SHIP and m.kind == 'report']
+    assert [m.body for m in reports] == (['seat worker is down with an open order'] if alarm else [])
+    assert w.checks == [(False, False), (True, False)]
+    # Draining the alarm event while reloading cannot give the next seat a clean watch.
+    assert w.reads == ([False, True] if alarm else [])
+    accepted_once(w, message)

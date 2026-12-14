@@ -133,10 +133,10 @@ def reading_value(kind, key, read):
     return reading.values[key]
 
 
-def store_observation(runtime):
-    """The current pass's loaded messages and their before/after generation, if requested."""
+def store_observation(runtime, *, observer=None):
+    """Return the complete reading only to the requested observer when one is specified."""
     reading = _READING.get()
-    if reading is not None:
+    if reading is not None and (observer is None or reading.observe_store is observer):
         return reading.values.get(('complete_store', (runtime / 'post' / 'store').absolute()))
 
 

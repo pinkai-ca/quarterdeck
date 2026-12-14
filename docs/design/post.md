@@ -39,6 +39,10 @@ and delivery. It checks the exact selected message against its immutable file
 and requires the same complete inventory of single-link files, unchanged
 routing inputs past the timestamp margin and an uninterrupted quiet watch.
 This covers freshly filed mail without certifying a young inventory for reuse.
+On a scheduled pass, the seat-exit order check and pending selection share
+this observed read. An alarm suspends the read and clears its observations.
+If it publishes a report, the directory change invalidates the watch even
+when the next candidate read consumes the event before delivery.
 A change, lost event or uncertain identity restores the full lookup for the
 rest of the selection. Ship reports, including qualified ones, direct calls
 outside selection and resends keep the full checks.

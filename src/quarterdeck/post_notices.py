@@ -264,8 +264,9 @@ class DeliveryPass:
             return None
 
     def observation_for_selection(self):
-        if self.observe and post.reading_names_complete():
-            return post.store_observation(self.runtime)
+        # A nested reading_pass can join a presentation that used another observer.
+        if self.watch is not None and self.watch.fd is not None and post.reading_names_complete():
+            return post.store_observation(self.runtime, observer=self.observe)
         return None
 
     def close(self):
@@ -316,7 +317,9 @@ def delivery_settled(store, seat, message, *, resend=False):
         if check.excludes(message, seat):
             return False
         check.observation = None  # loss of proof lasts through admission, even after a drained event
-    return message.id in store.settled_notices(seat)
+    # A joined presentation must not supply a cached answer across admission.
+    with post.suspend_reading():
+        return message.id in store.settled_notices(seat)
 
 
 def settled(store, seat, *, brief_at=None):
