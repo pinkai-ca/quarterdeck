@@ -342,20 +342,23 @@ def _checked_settlement(origin, digest, recipients, adapter, result, *, deadline
         identity.check_delivery(origin, digest, recipients, timed=deadline is not None)
 
 
-def enter(origin, *, candidate, look, engineering, attempting):
-    """Future dispatcher seam. The original durable look belongs to discovery, never reconstructed from file times."""
+def enter(origin, *, candidate, look, engineering, attempting, bounded=False, found=None, limit=None, source=None):
+    """The bounded dispatcher supplies its exact FOUND snapshot and original monotonic ceiling."""
     if attempting:
         return chain.Step('deferred')
     require(isinstance(candidate, releases.Candidate) and isinstance(look, chain.Look),
             'a verified candidate and original look are required')
     record = chain.read(origin.runtime, PROGRAM, candidate.sha256)
-    if record and record.stage == chain.REHEARSING:
+    if bounded:
+        if (record is None or record != found or record.stage != chain.FOUND or record.timing is None
+                or source is None or limit is None or time.monotonic() >= limit):
+            return chain.Step('changed', record)
+    elif record and record.stage == chain.REHEARSING:
         if chain._owner_state(record.owner, chain.current_owner(), chain.process_start) == 'alive':
             return chain.Step('busy', record)
         recover()
     elif record and record.stage == chain.HELD and record.hold['stage'] in chain.REHEARSAL_HOLDS:
         recover()
-    code, package = installed(origin)
     pin = origin.program_pins[PROGRAM]
     route = chain_route()
     cand = chain.Artifact(candidate.version, candidate.sha256)
@@ -363,7 +366,33 @@ def enter(origin, *, candidate, look, engineering, attempting):
     recipients = identity.recipients(origin, engineering)
     require(identity.recipients(ship.load(origin.folder), engineering) == recipients,
             'the rehearsal recipients changed before claim')
+    if bounded:
+        # Stop the preflight timer before the chain starts its claim and delivery timers.
+        with Budget(delivery_end=chain.rehearsal_deadline(found)).working(cleanup=True):
+            proof = identity.verify(origin, candidate, look, route, found, stage=chain.FOUND)
+            if (identity.check_delivery(origin, candidate.sha256, recipients) != found
+                    or time.monotonic() >= limit):
+                return chain.Step('changed', found)
+            code, package = proof.installation.code, proof.installation.package
+    else:
+        code, package = installed(origin)
     adapter = None
+    claimed = None
+
+    def journal_time():
+        # advance samples this clock under the claim lock, with FOUND still on disk.
+        # Keep that instant, so a changed spend timestamp cannot grant another budget.
+        nonlocal claimed
+        if adapter is None and chain.read(origin.runtime, PROGRAM, candidate.sha256) == found:
+            # Only compare the small discovery row here. Verify the bytes outside the lock on both sides.
+            with releases._directory(origin.runtime) as root, releases._state_folder(root) as folder:
+                require(releases._read_state(folder.path) == source, 'the discovery changed before claim')
+            tick = time.monotonic()
+            require(tick < limit, 'the original rehearsal window ended before claim')
+            at = now()
+            claimed = at, tick
+            return at
+        return now()
 
     def run(bound, baseline):
         nonlocal adapter
@@ -372,7 +401,13 @@ def enter(origin, *, candidate, look, engineering, attempting):
         require(claim.stage == chain.REHEARSING and original == look.at,
                 'the original daily look or claim differs')
         try:
-            budget = Budget(datetime.fromisoformat(claim.spend['rehearsal']['at']), original)
+            at = datetime.fromisoformat(claim.spend['rehearsal']['at'])
+            budget = Budget(at, original)
+            if bounded:
+                require(claimed is not None and claimed[0] == at and claim.timing == found.timing
+                        and claim.identity == found.identity and claim.look_at == found.look_at,
+                        'the bounded rehearsal claim changed')
+                budget.limit = min(budget.limit, limit, claimed[1] + chain.REHEARSAL_SECONDS)
             # Include both sweeps, teardown and the evidence writes outside Adapter.work.
             with budget.working(cleanup=True):
                 adapter = Adapter(origin, candidate, code, package, claim, budget, look=look, recipients=recipients)
@@ -384,6 +419,7 @@ def enter(origin, *, candidate, look, engineering, attempting):
     def settlement(result, *, deadline=None):
         return _checked_settlement(origin, candidate.sha256, recipients, adapter, result, deadline=deadline)
 
+    options = dict(bounded=True, now=journal_time) if bounded else {}
     return daily.enter(origin.runtime, route, candidate=cand, baseline=base, code=dict(commit=code.commit, tree=code.tree),
                        look=look, run=run, contract=case_contract, recipients=recipients, attempting=False,
-                       settlement=settlement)
+                       settlement=settlement, **options)

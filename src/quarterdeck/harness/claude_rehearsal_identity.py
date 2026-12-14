@@ -26,12 +26,18 @@ def subscription(origin):
     return pool
 
 
-def recipients(origin, engineering):
+def declared(origin):
     names = [seat.name for seat in origin.seats.values() if seat.role in ('engineer', 'engineering')]
     captain = getattr(getattr(origin, 'release_qualification', None), 'captain', None)
-    require(names == [engineering] and engineering in origin.seats and captain in origin.seats and captain != engineering,
+    require(len(names) == 1 and names[0] in origin.seats and captain in origin.seats and captain != names[0],
             'the two declared rehearsal recipients are not unambiguous')
-    return (('engineering', engineering), ('captain', captain))
+    return (('engineering', names[0]), ('captain', captain))
+
+
+def recipients(origin, engineering):
+    pairs = declared(origin)
+    require(dict(pairs)['engineering'] == engineering, 'the supplied engineering recipient differs')
+    return pairs
 
 
 @dataclass(frozen=True)
@@ -177,35 +183,40 @@ def _compare(path, binding):
     require(chain._same(saved, binding.fields), 'the original rehearsal binding differs')
 
 
+def prepare_locked(origin, candidate, binding, place):
+    """Compare or publish under the caller's program journal lock, before its FOUND write."""
+    path = _path(origin, candidate)
+    record = chain._read(place, PROGRAM, candidate.sha256)
+    require(not chain._completions_left(place, candidate.sha256), 'the release journal already has work')
+    if record is None:
+        folder = daily._private(origin.runtime, rr.EVIDENCE, PROGRAM, daily.FOLDER, candidate.sha256)
+        try:
+            chain._durable(folder, path.name, binding.fields, exclusive=True)
+        except FileExistsError:
+            pass
+    else:
+        require(record.stage == chain.FOUND and record.look_at == binding.fields['look_at']
+                and record.version == candidate.version and record.identity in (None, binding.fields['identity']),
+                'the existing rehearsal differs')
+    _compare(path, binding)
+
+
 def prepare(origin, candidate, look, route):
     """Dispatcher only, inside the original time limit and before FOUND. No claim, timer or recovery write."""
     binding = _binding(origin, candidate, look, route)
-    path = _path(origin, candidate)
     try:
         with chain._locked(origin.runtime, PROGRAM) as place:
             require(place is not None, 'the release journal is busy')
-            record = chain._read(place, PROGRAM, candidate.sha256)
-            require(not chain._completions_left(place, candidate.sha256), 'the release journal already has work')
-            if record is None:
-                folder = daily._private(origin.runtime, rr.EVIDENCE, PROGRAM, daily.FOLDER, candidate.sha256)
-                try:
-                    chain._durable(folder, path.name, binding.fields, exclusive=True)
-                except FileExistsError:
-                    pass
-            else:
-                require(record.stage == chain.FOUND and record.look_at == binding.fields['look_at']
-                        and record.version == candidate.version and record.identity in (None, binding.fields['identity']),
-                        'the existing rehearsal differs')
-            _compare(path, binding)
+            prepare_locked(origin, candidate, binding, place)
     except (OSError, chain.Unreadable, chain.Oversized):
         raise rr.Refused('the release journal or rehearsal binding is unavailable') from None
     return binding
 
 
-def verify(origin, candidate, look, route, claim) -> Binding:
-    """Inside the original claim budget, before use and settlement. Read only, including on missing evidence."""
+def verify(origin, candidate, look, route, claim, *, stage=chain.REHEARSING) -> Binding:
+    """Check this exact stage against discovery. Read only, including on missing evidence."""
     binding = _binding(origin, candidate, look, route)
-    require(claim.stage == chain.REHEARSING and claim.program == PROGRAM
+    require(claim.stage == stage and claim.program == PROGRAM
             and claim.digest == candidate.sha256 and claim.version == candidate.version
             and claim.look_at == binding.fields['look_at'] and claim.identity == binding.fields['identity'],
             'the rehearsal claim differs from discovery')
