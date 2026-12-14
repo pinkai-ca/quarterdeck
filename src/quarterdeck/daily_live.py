@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
-from . import check_capacity, durable, harness as harnesses, install, post, program_use, ship as shipmod
+from . import check_capacity, durable, harness as harnesses, install, program_use, ship as shipmod
 from .ship import Ship, ShipError
 from .tmux import Tmux, TmuxError
 
@@ -741,11 +741,24 @@ def run(ship: Ship, *, now: datetime | None = None, readings=None, history_error
     The day is ``covered_day``. A day already reported is not run again: nothing is checked
     or filed, and the message is None. Returns the message and whether any check failed.
     """
+    from . import daily_report, ship_locks
+
     moment = covered_day(now if now is not None else current_time())
-    to = desk_name(ship)
+    filing = daily_report.Filing(ship.runtime, REPORTED, desk_name(ship), moment)
     reported = last_reported(ship)
-    if reported is not None and reported[0] >= moment.date():
+    if reported and reported[0] >= moment.date() and filing.settled(reported):
         return None, False
+    shipmod.fence(ship)
+    # Only another daily run waits here. Neither post admission nor the release journal spans a check.
+    with ship_locks.held(ship_locks.path(ship.runtime, "daily-live.lock"), "daily live report"):
+        recovered = filing.recover(last_reported(ship))
+        if recovered is not None:
+            return recovered
+        body, failed = _checks(ship, moment, now, readings, history_error, runner, scratch, qd)
+        return filing.file(body, failed)
+
+
+def _checks(ship, moment, now, readings, history_error, runner, scratch, qd):
     if readings is None:
         from .seat import seats
         readings, history_error = program_use.collect(ship, seats(ship, Tmux.for_ship(ship), False))
@@ -775,19 +788,8 @@ def run(ship: Ship, *, now: datetime | None = None, readings=None, history_error
                 results[choice.program] = check(ship, choice.program, root, qd)
         except Exception as error:  # a stand-in or a copy that raises still has to be reported
             results[choice.program] = CheckRun(choice.program, None, _bounded(f"check did not finish: {error}"))
-    from . import release_chain
-    closures = release_chain.expiry_lines(ship.runtime, day=moment)
-    shipmod.fence(ship)
-    message = post.Store(ship.runtime).new(
-        "report", post.SHIP, to,
-        report_body(moment, choices, results, history_error) + ''.join(line + '\n' for line in closures),
-        subject="Daily live test",
-    )
-    # Recorded once the report is filed: a cut between the two can repeat a report, never lose one.
-    durable.replace_file(ship.runtime / REPORTED,
-                         json.dumps({"day": moment.date().isoformat(), "report": message.id}) + "\n")
     failed = any((item.exit_code != 0 or item.retained) and not item.not_tested for item in results.values())
-    return message, failed
+    return report_body(moment, choices, results, history_error), failed
 
 
 def installed_qd(ship: Ship) -> str:
