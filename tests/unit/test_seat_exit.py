@@ -171,6 +171,16 @@ def test_lifecycle_busy_and_stale_observation_cannot_publish(rig, monkeypatch):
     assert not r.events() and not r.reports()
 
 
+def test_legacy_launch_with_a_live_matching_pane_is_inconclusive(rig):
+    r = rig
+    r.order()
+    replace(r.launch, start=None).write(r.seat.trusted / 'launch.json')
+    r.ended.add((r.launch.pid, None))
+    r.panes[r.pane.id] = replace(r.pane, dead=False)
+    seat_exit.observe(r.svc, r.seat)
+    assert not r.events() and not r.reports()
+
+
 def test_retry_delivery_of_alarm_separate_from_durable_exit_and_clears_on_report(rig, monkeypatch):
     r = rig
     order = r.order()

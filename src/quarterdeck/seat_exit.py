@@ -119,6 +119,8 @@ def _notify(service, seat, key):
 
 def observe(service, seat):
     """The normal service pass, independent of record accounting and of delivery eligibility."""
+    if not hasattr(seat, 'trusted'):
+        return  # a delivery-only view supplies no trusted launch evidence
     launch = seat.launched()
     gone = launch is not None and _gone(launch)
     if not gone:
@@ -141,6 +143,9 @@ def observe(service, seat):
                 pane = seat.pane()
             except (OSError, TmuxError):
                 pane = None  # process evidence still stands, but there is no exit status
+            if not launch.start and pane is not None and not pane.dead:
+                # Old launches have no process start. A live matching pane contradicts an absent PID.
+                return
             if seat.launched() != launch:
                 service_wait.defer(service)
                 return
