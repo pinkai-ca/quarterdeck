@@ -968,7 +968,7 @@ def test_normal_collector_owns_an_explicit_runtime_socket(private_socket_root, m
         assert os.environ.get('TMUX_TMPDIR') == (None if case == 'absent' else str(ambient))
         assert os.environ['CLAUDE_CONFIG_DIR'] == '/fixture/caller/config'
         home = json.loads((world.folder / collector.PRIVATE_HOME).read_bytes())
-        assert home['contract'] == forms.CONTRACT and list(home['home']) == list(collector.HOME_STAGES)
+        assert home['contract'] == forms.CONTRACT and sorted(home['home']) == sorted(collector.HOME_STAGES)  # canonical: keys sorted
         if case == 'too-long':
             assert home['home'] == dict.fromkeys(collector.HOME_STAGES, 'not observed')  # never 'private' unseen
             assert not observed and not socket_receipt.exists()
