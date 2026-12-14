@@ -84,13 +84,13 @@ def quiet(service, seat) -> str:
         if spec.role != 'desk':
             continue
         desk = seat if spec.name == seat.name else service.seat(spec.name)
-        try:
+        try:  # a fact that is missing, malformed or cannot be shown is unknown: it never holds the notice back
             data = person_quiet.fact(desk)
             at = datetime.fromisoformat(data['at']) if data.get('at') is not None else None
+            label = f'{spec.name} quiet since {_utc(at)}' if at is not None and at.tzinfo is not None else None
         except Exception:
-            at = None
-        words.append(f'{spec.name} quiet since {_utc(at)}' if at is not None and at.tzinfo is not None
-                     else f'{spec.name} quiet unknown')
+            label = None
+        words.append(label or f'{spec.name} quiet unknown')
     return '; '.join(words) or 'no desk declared'
 
 

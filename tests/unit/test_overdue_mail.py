@@ -243,3 +243,13 @@ def test_the_shared_wake_predicate_is_the_status_lines(yard):
             or reason in human_wake.FAILURE_REASONS
             or reason.startswith(('human wake held', 'human wake box ', 'human wake pending metadata hold'))
             or reason.endswith(('human wake held', 'person must intervene', 'no waking input'))))
+
+
+@pytest.mark.parametrize('fact', ['not a time', '2026-12-14T08:30:00', datetime.min.replace(
+    tzinfo=timezone(timedelta(hours=1))).isoformat(), 12])
+def test_a_malformed_or_unrepresentable_quiet_fact_is_unknown_and_files(yard, fact):
+    yard.quiet['desk'] = fact
+    yard.send('desk', at(0))
+    yard.step('desk', at(61))
+    bodies = [body for _, body in yard.notices()]
+    assert len(bodies) == 2 and all(body.endswith('desk quiet unknown') for body in bodies)
