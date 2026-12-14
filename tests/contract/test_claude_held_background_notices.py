@@ -97,8 +97,15 @@ def test_consumption_after_the_first_break_never_ends_the_task(tmp_path, form, c
     append_rows(path, tail[-1:])
     state, _, receipts = agree(tmp_path, path, start + queued + tail, (-1,))
     assert state.queue_error is None and not reasons(receipts)
-    assert state.pending_tools is None and state.open_tool is None
-    assert [tool.name for tool in state.active_tools] == ['Bash']
+    if form == 'B':  # its one exact root callback ends the projected tool state alone ('ended-native')
+        # The callback opens a separate root turn while this cross-turn's prompt is open: an independent hold
+        # (start_notice_turn sets the reader's tools_known False), so the tool state stays unknown.
+        assert state.pending_tools is None and state.open_tool is None and state.active_tools == ()
+        from .test_claude_native_task_terminal import overlap_hold
+        overlap_hold(path)
+    else:
+        assert state.pending_tools is None and state.open_tool is None
+        assert [tool.name for tool in state.active_tools] == ['Bash']
     assert all(item.text != pending.text for item in receipts)
     reader = claude._Reader(path)
     queue = reader.task_queue
@@ -111,6 +118,8 @@ def test_consumption_after_the_first_break_never_ends_the_task(tmp_path, form, c
     assert member_rows(path) == ()
     task = reader.background.tasks[bash.SHELL_CALL]
     assert task.invalid and task.phase == 'unknown' and task.terminal is None
+    # Only form B carries the exact, unique call, acknowledgement and root callback that the projection needs.
+    assert reader.background.native_ended(task) == (form == 'B')
     errors = {'held-task-notification'}
     if form != 'B':
         errors.add('unmeasured-or-conflicting-task-notification')

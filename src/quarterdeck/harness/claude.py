@@ -2668,16 +2668,26 @@ class _Reader(JsonLinesReader):
         unsettled_stops = len(notices) - len(settled)
         stopped = unsettled_stops != 0
         bash_unknown = self.bash_relaunch.unresolved(boundary, settled_calls)
-        state = replace(self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
-                                              launched_at=launched_at, settled_watches=settled_calls),
-                        walls=tuple(self.walls), input_id=self.watch_input_id)
+        # The native view ('ended-native') is applied last, to the tool projection alone: every reading below, turn
+        # closure, watch completion, the queue and its holds, reads the view as before. Both views come from one
+        # reading of the children: their paths, leaves, launch, errors and extra work.
+        if any(self.background.native_ended(task) for task in self.background.tasks.values()):
+            base, native = self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
+                                                 launched_at=launched_at, settled_watches=settled_calls, pair=True)
+        else:
+            base, native = self.children.project(super().state(), self.background, INPUT_IGNORED, ai_title,
+                                                 launched_at=launched_at, settled_watches=settled_calls), None
+        state = replace(base, walls=tuple(self.walls), input_id=self.watch_input_id)
+        base_pending, tools_held = state.pending_tools, False
         if self.refresh_history_note and not read_history_note:
             state = replace(state, pending_tools=None)
+            tools_held = True
         startup = self.remote_control_startup
         if (self.remote_input.pending
                 or self.metadata_session is not None and self.children.sessions != {self.metadata_session}
                 or startup.linked and self.children.sessions - {startup.session}):
             state = replace(state, pending_tools=None)
+            tools_held = True
         if state.queue_error is None and any(slot.uncertain and slot.phase in ('queued', 'pending')
                                              for slot in self.queue_slots):
             state = replace(state, queue_error='unknown queue operation')
@@ -2712,6 +2722,7 @@ class _Reader(JsonLinesReader):
             reason = STOPPED_RESUME if named else (UNPROVED_MONITOR_LAUNCH if monitor else
                                                  'task notification queue unresolved')
             state = replace(state, pending_tools=None, queue_error=state.queue_error or reason)
+            tools_held = True
         if self.answering_notice():
             state = replace(state, turn_open=None)
         if self.open is None and self.orphan_auth:
@@ -2736,6 +2747,10 @@ class _Reader(JsonLinesReader):
             state = replace(state, turn_open=False, turns=len(self.turns) + 1,
                             completed_turns=(*state.completed_turns, terminal))
             error_hold = None
+        if native is not None:  # the tools alone; a hold set above keeps its pending_tools unknown
+            state = replace(state, active_tools=native.active_tools,
+                            pending_tools=state.pending_tools if tools_held or state.pending_tools != base_pending
+                            else native.pending_tools)
         if self.extra_usage or absorbed is not None or held is not None or queue_holds or error_hold or unrecorded:
             return _ClaudeState(**vars(state), extra_usage=tuple(self.extra_usage), absorbed_watch=absorbed,
                                 input_hold=held, queue_holds=queue_holds, error_hold=error_hold,
@@ -2807,6 +2822,7 @@ class _Reader(JsonLinesReader):
         self.scheduled_text = None
         if entry is not self.unterminated:
             self.task_queue.ledger.observe(entry, at, line=line)  # every complete row, before any reader takes it
+            self.background.native_row(entry, at)  # its native terminal evidence alone, before the queue takes it
             head = next((slot.text for slot in self.queue_slots if slot.phase == 'queued'), None)
             self.scheduled_text = self.scheduled_fire.take(entry, head)
         duration = kind == 'system' and entry.get('subtype') == 'turn_duration'

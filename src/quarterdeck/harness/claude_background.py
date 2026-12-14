@@ -1803,6 +1803,44 @@ class WatchOrigin:
     cwd: str | None = None
 
 
+class NativeSeen:
+    """Bounded native evidence about one call id or task id (BackgroundBash.native_row): never a row."""
+    __slots__ = ('count', 'place', 'at', 'version', 'root', 'names', 'texts', 'callbacks', 'callback_place',
+                 'callback_at', 'callback_version', 'callback_root', 'callback_text', 'contrary', 'void')
+
+    def __init__(self):
+        self.count, self.place, self.at, self.version, self.root = 0, None, None, None, False
+        self.names, self.texts, self.callbacks, self.contrary, self.void = set(), set(), 0, None, False
+        self.callback_place = self.callback_at = self.callback_version = self.callback_text = None
+        self.callback_root = False
+
+    def add(self, place, at, version, root):
+        self.count = min(self.count + 1, 2)
+        if self.count == 1:
+            self.place, self.at, self.version, self.root = place, at, version, root
+
+    def name(self, other):
+        if len(self.names) < 2:
+            self.names.add(other)
+
+    def text(self, text):
+        if len(self.texts) < 2 and text not in self.texts:
+            self.texts.add(text)
+
+    def callback(self, place, at, version, root, text):
+        self.callbacks = min(self.callbacks + 1, 2)
+        if self.callbacks == 1:
+            self.callback_place, self.callback_at, self.callback_version = place, at, version
+            self.callback_root, self.callback_text = root, text
+
+    def __deepcopy__(self, memo):
+        copy = NativeSeen()
+        for name in self.__slots__:
+            value = getattr(self, name)
+            setattr(copy, name, set(value) if isinstance(value, set) else value)
+        return copy
+
+
 @dataclass(frozen=True)
 class BashAcknowledgement:
     description: str
@@ -1984,6 +2022,12 @@ class BackgroundBash:
         self.bash_calls = []
         self.named_by_command = set()  # Bash calls with no description, named by their escaped command
         self.tasks = {}  # includes terminal identities so later duplicate carriers can be joined
+        # A task's own native terminal chain, for the projected tool state alone (native_ended): bounded per call id
+        # and per task id, never rows. Each holds a NativeSeen: a count (1, or 2 for more than one), the first row's
+        # place, time, version and whether it was a dated root row of this session; and for a task id the calls
+        # that named it, and for either the distinct notice texts (at most 2) and the last contrary row.
+        self.native = {}
+        self.native_rows = 0
         self.carrier_of = None  # the task queue's lookup: the provisional carrier turn a row was written in
         self.call_carriers = {}
         self.task_calls = {}
@@ -2360,6 +2404,122 @@ class BackgroundBash:
             return
         self.notice(task, identity, status, note, at, version, carrier)
 
+    NATIVE_HELD = frozenset({'held-task-notification'})  # the one invalidity a native terminal proof may look past
+
+    def _native(self, kind, key):
+        return self.native.setdefault((kind, key), NativeSeen())
+
+    def native_row(self, entry, at):
+        """Every complete row, once and in order, from the reader's take(), before the task queue or any other reader
+        takes it. Only what native_ended needs is kept, as bounded counts and places, and nothing is changed but
+        this evidence: a root call, its result, a task id's own mappings, every notice on any carrier, and every
+        later row about the task (a running status or a stop) that could contradict its callback."""
+        self.native_rows += 1
+        place, kind = self.native_rows, entry.get('type')
+        root = (entry.get('isSidechain', False) is False and linked_root(entry, self.session)
+                and dated_row(at, entry) is not None and isinstance(entry.get('version'), str))
+        version = entry.get('version') if isinstance(entry.get('version'), str) else None
+        message = entry.get('message')
+        content = message.get('content') if isinstance(message, dict) else None
+        if kind == 'assistant' and isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get('type') == 'tool_use' and isinstance(block.get('id'), str):
+                    self._native('call', block['id']).add(place, at, version, root)
+                    arguments = block.get('input')
+                    if block.get('name') == 'TaskStop' and isinstance(arguments, dict) \
+                            and isinstance(arguments.get('task_id'), str):
+                        self._native('task', arguments['task_id']).contrary = place  # a stop asked of it
+            return
+        if kind == 'user' and isinstance(content, list):
+            result = entry.get('toolUseResult')
+            task = result.get('backgroundTaskId') if isinstance(result, dict) else None
+            for block in content:
+                if isinstance(block, dict) and block.get('type') == 'tool_result' \
+                        and isinstance(block.get('tool_use_id'), str):
+                    seen = self._native('ack', block['tool_use_id'])
+                    seen.add(place, at, version, root)
+                    seen.name(task if isinstance(task, str) else None)
+                    if isinstance(task, str):
+                        self._native('task', task).name(block['tool_use_id'])
+            return
+        if kind == 'attachment' and isinstance(entry.get('attachment'), dict):
+            attachment = entry['attachment']
+            if attachment.get('type') == 'task_status' and isinstance(attachment.get('taskId'), str):
+                self._native('task', attachment['taskId']).contrary = place  # it was seen running, or otherwise
+                return
+            text = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
+            callback = False
+        elif kind == 'queue-operation' and entry.get('operation') in ('enqueue', 'remove'):
+            text, callback = entry.get('content'), False
+        elif kind == 'user' and isinstance(entry.get('origin'), dict) \
+                and entry['origin'].get('kind') == 'task-notification':
+            text, callback = content, True
+        else:
+            return
+        if not isinstance(text, str) or '<task-notification>' not in text:
+            return
+        fields = notification(text)
+        if fields is None:
+            for identity in identities(text):  # an unparsed notice naming either id: never a native end
+                self._native('call', identity).void = self._native('task', identity).void = True
+            return
+        call, identity, _, _ = fields
+        for seen in (self._native('call', call), self._native('task', identity)):
+            seen.text(text)
+            if callback:
+                seen.callback(place, at, version, root, text)
+        self._native('task', identity).name(call)
+
+    def native_linked_form(self, task, text):
+        """On the linked releases, the callback forms the task queue itself proves, by their exact text alone, on an
+        exact acknowledgement: the completion it measures, the timed-out task's 'no matches' completion, and that
+        task's failure. Its status, or None. Never killed or stopped, never a watch whose arm was not exact."""
+        ack = task.watch or task.bash_ack or task.absorption_ack or task.timeout_ack
+        if ack is None or ack is task.watch and not task.watch.exact_acknowledgement or not isinstance(text, str):
+            return None
+        if text == shell_notice_text(task, 'completed', ack):
+            return 'completed'
+        if ack is task.timeout_ack and not ack.named_by_command and task.version == LINKED_VERSION:
+            if text == shell_notice_text(task, 'completed', ack, disposition=NO_MATCHES):
+                return 'completed'
+            summary = FAILED_BASH.fullmatch(text.partition('<summary>')[2].partition('</summary>')[0])
+            if (summary is not None and summary[1] == ack.description
+                    and text == shell_notice_text(task, 'failed', ack, exit_code=summary[2])):
+                return 'failed'
+        return None
+
+    def native_ended(self, task) -> bool:
+        """'ended-native', for the projected tool state alone. The chain is exact and unique: one dated root call,
+        one dated root result of it naming this task, one dated root callback in a measured form on that same
+        explicit version, in that row order and time order; no other call, result or callback for either id, before
+        or after; one notice text for each; no running status, stop or other row about it after the callback, nor
+        any evidence after its time; and nothing against the task but the queue's hold. The task itself is never
+        changed, it settles no queue item and no watch, and it says nothing of a process exit."""
+        call, identity = str(task.call), task.task
+        calls, acks = self.native.get(('call', call)), self.native.get(('ack', call))
+        own, named = self.native.get(('call', call)), self.native.get(('task', identity))
+        if calls is None or acks is None or named is None or own is None:
+            return False
+        version = task.version
+        if (calls.count != 1 or acks.count != 1 or own.callbacks != 1 or named.callbacks != 1
+                or calls.void or own.void or named.void or len(own.texts) != 1 or len(named.texts) != 1
+                or acks.names != {identity} or named.names != {call} or self.task_calls.get(identity) != call
+                or not (calls.root and acks.root and own.callback_root)
+                or not (calls.version == acks.version == own.callback_version == version)
+                or version not in self.binding.versions('watch', DEQUEUE_VERSIONS)
+                or LINKED_VERSION != self.binding.measured('background-stop', version)
+                or not (calls.place < acks.place < own.callback_place)
+                or not (calls.at < acks.at <= own.callback_at)
+                or named.contrary is not None and named.contrary > own.callback_place):
+            return False
+        status = self.native_linked_form(task, own.callback_text)
+        at = own.callback_at
+        return (status is not None and status in TERMINAL and task.phase == 'unknown'
+                and set(task.evidence_errors) == self.NATIVE_HELD and task.call not in self.unknown_calls
+                and task.call not in self.early and not task.undated_evidence and task.resume_stopped_at is None
+                and task.called_at == calls.at and task.acknowledged_at == acks.at and task.latest <= at
+                and (task.other_evidence_at is None or task.other_evidence_at <= at))
+
     def unparsed(self, text, version, at=None):
         """A notice the Bash reading cannot parse holds only itself, never the record's tool state.
 
@@ -2500,11 +2660,13 @@ class BackgroundBash:
         return dict(call=call, task=task.task, called_at=at.isoformat(),
                     acknowledged_at=task.acknowledged_at.isoformat())
 
-    def state(self, state, *, launched_at=None, settled_watches=()):
-        # A separate admission view; the cached native tasks and their completion state stay unchanged.
+    def state(self, state, *, launched_at=None, settled_watches=(), native=False):
+        # A separate admission view; the cached native tasks and their completion state stay unchanged. Only the
+        # reader's final tool projection asks for native: every other use reads as before ('ended-native').
         active = [task for task in self.task_states(launched_at)
                   if task.call not in settled_watches
-                  and task.phase not in ('ended', 'ended-by-relaunch', 'ended-by-relaunch-after-unreadable-evidence')]
+                  and task.phase not in ('ended', 'ended-by-relaunch', 'ended-by-relaunch-after-unreadable-evidence')
+                  and not (native and self.native_ended(task))]
         unknown = (self.unbound or self.early or self.unknown_calls
                    or any(task.phase == 'unknown' for task in active))
         return replace(state,

@@ -293,20 +293,30 @@ class Children:
             return
         agent.finished_at = at if notice.kind == 'finished' else None
 
-    def project(self, state, background, ignored, title_valid, *, launched_at=None, settled_watches=()):
-        """A fresh view: never mutate the root reader's cached tasks or buffered notices."""
+    def project(self, state, background, ignored, title_valid, *, launched_at=None, settled_watches=(), native=False,
+                pair=False):
+        """A fresh view: never mutate the root reader's cached tasks or buffered notices.
+
+        ``pair``: both tool views from this one reading of the children, (as before, 'ended-native'), so the two
+        can never differ in their child paths, leaves, launch, errors or extra work."""
         self.tasks = {}
+        flags = (False, True) if pair else (native,)
+
+        def views(source, finish=lambda found: found):
+            found = tuple(finish(source.state(state, launched_at=launched_at, settled_watches=settled_watches,
+                                              native=flag)) for flag in flags)
+            return found if pair else found[0]
         try:
             paths = child_paths(self.record)
             if not paths and not self.agents and not self.unknown:
-                return background.state(state, launched_at=launched_at, settled_watches=settled_watches)
+                return views(background)
             if self.sessions != {self.record.stem}:
-                return replace(background.state(state, launched_at=launched_at, settled_watches=settled_watches), pending_tools=None)
+                return views(background, lambda found: replace(found, pending_tools=None))
             leaves = {path.stem.removeprefix('agent-'): Leaf(path, self.record.stem, ignored, title_valid,
                                                              self.binding)
                       for path in paths}
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
-            return replace(background.state(state, launched_at=launched_at, settled_watches=settled_watches), pending_tools=None)
+            return views(background, lambda found: replace(found, pending_tools=None))
         view = deepcopy(background)
         unknown = self.unknown
         ownership = {}
@@ -362,8 +372,7 @@ class Children:
                 unknown = True
             if identity not in associated and (leaf.open is not False or leaf.queued):
                 extra.append(ActiveTool('Agent', leaf.started))
-        projected = view.state(state, launched_at=launched_at, settled_watches=settled_watches)
-        return replace(projected,
-                       pending_tools=None if projected.pending_tools is None or unknown else
-                       projected.pending_tools + tuple(tool.name for tool in extra),
-                       active_tools=projected.active_tools + tuple(extra))
+        return views(view, lambda projected: replace(
+            projected, pending_tools=None if projected.pending_tools is None or unknown else
+            projected.pending_tools + tuple(tool.name for tool in extra),
+            active_tools=projected.active_tools + tuple(extra)))
