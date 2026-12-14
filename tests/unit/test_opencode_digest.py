@@ -659,6 +659,65 @@ def test_failed_space_reservation_precedes_archive_reads(world, monkeypatch):
     assert not world.syncs and not world.measures
 
 
+@pytest.mark.parametrize('outcome', ['success', 'lost-reply', 'parent-sync'])
+def test_sealed_bundle_and_reused_scratch_name_survive_rename(world, monkeypatch, outcome):
+    rename = route.post_dir._rename_noreplace
+    moved = []
+
+    def publish(source, destination, source_fd, destination_fd):
+        assert source_fd == destination_fd
+        assert os.path.samestat(os.fstat(source_fd), world.programs.stat())
+        scratch = world.programs / source
+        bundle = world.programs / destination
+        assert source.startswith('.opencode-pair-')
+        assert [mode & 0o777 for mode in world.syncs] == [0o500, 0o500]
+        assert scratch.stat().st_mode & 0o777 == 0o500
+        assert (scratch / 'opencode').stat().st_mode & 0o777 == 0o500
+        inode = scratch.stat().st_ino
+        rename(source, destination, source_fd, destination_fd)
+        moved.append((bundle, inode, scratch))
+        scratch.mkdir(mode=0o700)
+        (scratch / 'opencode').write_bytes(b'new occupant')
+        if outcome == 'lost-reply':
+            raise OSError('reply lost')
+
+    monkeypatch.setattr(route.post_dir, '_rename_noreplace', publish)
+    check = world.open()
+    sync = check.sync
+
+    def barrier(fd):
+        sync(fd)
+        return outcome != 'parent-sync' or len(world.syncs) < 3
+
+    check.sync = barrier
+    expected = {'success': 'published', 'lost-reply': 'unproved', 'parent-sync': 'sync-failed'}
+    assert check.daily(START) == expected[outcome]
+    (bundle, inode, scratch), = moved
+    assert bundle.stat().st_ino == inode and bundle.stat().st_mode & 0o777 == 0o500
+    assert (bundle / 'opencode').stat().st_mode & 0o777 == 0o500
+    assert (bundle / 'opencode').read_bytes() == BYTES
+    assert (scratch / 'opencode').read_bytes() == b'new occupant'
+    assert len(world.measures) == (4 if outcome == 'success' else 0)
+    assert check.journal.read('candidate', (route.NATIVE, V)).spent
+
+
+def test_failed_stage_leaves_a_replacement_entry_alone(world):
+    check = world.open()
+
+    def failed(fd):
+        scratch, = world.programs.glob('.opencode-pair-*')
+        entry = scratch / 'opencode'
+        entry.unlink()
+        entry.write_bytes(b'new occupant')
+        return False
+
+    check.sync = failed
+    assert check.daily(START) == 'sync-failed'
+    scratch, = world.programs.glob('.opencode-pair-*')
+    assert (scratch / 'opencode').read_bytes() == b'new occupant'
+    assert not world.measures and world.current() == world.prior
+
+
 def test_verified_version_is_reused_only_after_rehash_and_never_replaced(world):
     check = world.open()
     budget = route.discovery.Budget(world.clock)

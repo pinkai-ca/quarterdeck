@@ -7,7 +7,7 @@ measurements and the host publication ports. Only an exact-version read can be u
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import gzip
@@ -439,44 +439,79 @@ def _extract(archive, identity, entry, budget, *, npm):
     _left(budget)
 
 
+def _named(path, fd):
+    try:
+        return os.path.samestat(path.lstat(), os.fstat(fd))
+    except FileNotFoundError:
+        return False
+
+
+def _discard_stage(parent, name, tree, created):
+    # A lost rename reply may leave the open descriptor pointing at the published bundle.
+    # Never walk a reused scratch name or make a moved directory writable.
+    scratch = parent.path / name
+    if not _named(scratch, tree.fd):
+        return
+    if created is not None:
+        path = tree.path / 'opencode'
+        if not _named(path, created):
+            return
+        os.fchmod(tree.fd, 0o700)
+        path.unlink()
+    if _named(scratch, tree.fd):
+        os.rmdir(name, dir_fd=parent.fd)
+
+
+def _compare(path, created, github, npm, identity, budget, sync):
+    with os.fdopen(discovery.owned_file(path, os.O_RDWR), 'r+b') as entry:
+        require(os.path.sameopenfile(entry.fileno(), created))
+        _extract(github, identity, entry, budget, npm=False)
+        _extract(npm, identity, entry, budget, npm=True)
+        os.fchmod(entry.fileno(), 0o500)
+        require(sync(entry.fileno()) is not False, 'sync-failed')
+        entry.seek(0)
+        return hashlib.file_digest(entry, 'sha256').hexdigest()
+
+
 def stage(programs, identity, sources, budget, *, reserve, sync):
     """Reserve both compressed files and one expanded copy. The second native stream compares in place."""
     needed = identity.github_size + 2 * LIMIT + META
     free, total = write_bound.disk_space(programs)
     require(free - needed >= write_bound.floor(total), 'space')
     with discovery.directory(programs, 0o700) as parent, reserve(programs, needed):
-        with tempfile.TemporaryDirectory(prefix='.opencode-pair-', dir=programs) as temporary:
-            root = Path(temporary)
-            prepared = root / 'verified'
-            prepared.mkdir(mode=0o700)
-            path = prepared / 'opencode'
-            with tempfile.TemporaryFile(dir=root) as github, tempfile.TemporaryFile(dir=root) as npm:
-                sources.download(identity, github, npm, budget)
-                with path.open('x+b') as entry:
-                    _extract(github, identity, entry, budget, npm=False)
-                    _extract(npm, identity, entry, budget, npm=True)
-                    os.fchmod(entry.fileno(), 0o500)
-                    require(sync(entry.fileno()) is not False, 'sync-failed')
-                    entry.seek(0)
-                    executable = hashlib.file_digest(entry, 'sha256').hexdigest()
-            with discovery.directory(root, 0o700) as folder, discovery.directory(prepared, 0o700) as tree:
-                os.fchmod(tree.fd, 0o500)
+        with tempfile.TemporaryFile(dir=parent.path) as github, tempfile.TemporaryFile(dir=parent.path) as npm:
+            sources.download(identity, github, npm, budget)
+            # A sealed directory can be renamed without changing its parent link.
+            scratch = Path(tempfile.mkdtemp(prefix='.opencode-pair-', dir=parent.path))
+            prepared = programs / scratch.name
+            with discovery.directory(scratch, 0o700) as tree, ExitStack() as held:
+                created = None
+                published = False
                 try:
+                    # Pin the original inode for cleanup. Close the writer before publication.
+                    path = tree.path / 'opencode'
+                    created = discovery.owned_file(path, os.O_RDONLY | os.O_CREAT | os.O_EXCL)
+                    held.callback(os.close, created)
+                    executable = _compare(path, created, github, npm, identity, budget, sync)
+                    os.fchmod(tree.fd, 0o500)
                     require(sync(tree.fd) is not False, 'sync-failed')
                     pin = Pin(identity, executable, program_bundle.bundle_digest(prepared, Path('opencode')))
                     pin.verify_tree(prepared)
                     _left(budget)
+                    require(_named(programs, parent.fd) and _named(prepared, tree.fd) and _named(path, created))
                     try:
-                        post_dir._rename_noreplace(prepared.name, pin.directory, folder.fd, parent.fd)
+                        post_dir._rename_noreplace(prepared.name, pin.directory, parent.fd, parent.fd)
                     except FileExistsError:
-                        pass
+                        pass  # Verify the existing destination against both freshly compared archives.
+                    else:
+                        published = True
                     require(sync(parent.fd) is not False, 'sync-failed')
+                    pin.verify(programs)
+                    _left(budget)
+                    return pin
                 finally:
-                    if prepared.exists():
-                        os.fchmod(tree.fd, 0o700)
-            pin.verify(programs)
-            _left(budget)
-            return pin
+                    if not published:
+                        _discard_stage(parent, scratch.name, tree, created)
 
 
 @dataclass(frozen=True)
