@@ -144,6 +144,10 @@ class Route:
             raise Refused('invalid release route')
         object.__setattr__(self, 'required', frozenset(self.required))
 
+    @property
+    def supports_bounded_rehearsal(self) -> bool:
+        return self.counted and not self.ordinary
+
 
 @dataclass(frozen=True)
 class Artifact:
@@ -1019,7 +1023,7 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
     if ceiling not in CEILINGS:
         raise Refused('the only ceiling is the rehearsal')
     capped = ceiling == REHEARSED
-    if bounded_recipients is not None and (not capped or route.ordinary or not route.counted or entry != 'daily'):
+    if bounded_recipients is not None and (not capped or not route.supports_bounded_rehearsal or entry != 'daily'):
         raise Refused('only a daily rehearsal without an ordinary phase can take a bounded claim')
     if route.ordinary:
         if (qualify is not None or not (isinstance(proved, Proved) or capped and proved is None)
@@ -1627,6 +1631,8 @@ def _check_owner(place, record, now, me, starts) -> Step:
 
 def check_owners(runtime, program, *, recipients, now, owner, starts) -> list[Step]:
     """One pass at entry, including other digests of this program. No lock held while sending alarms."""
+    if not isinstance(program, str) or not NAME.fullmatch(program):
+        raise Refused('invalid program name')
     steps = []
     with _locked(runtime, program) as place:
         if place is None:

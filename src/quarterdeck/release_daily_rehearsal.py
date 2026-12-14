@@ -271,11 +271,9 @@ def translate(route: chain.Route, result: dict | None, delivered: bool | None, *
 
 # ---- the entry ------------------------------------------------------------------------------------------------------
 
-def _bounded_pairs(program, recipients):
-    from .harness.claude_rehearsal_launch import PROGRAM
+def _bounded_pairs(recipients):
     pairs = recipients_of(recipients)
-    if (program != PROGRAM or set(dict(pairs)) != {'engineering', 'captain'}
-            or len({to for _, to in pairs}) != 2):
+    if set(dict(pairs)) != {'engineering', 'captain'} or len({to for _, to in pairs}) != 2:
         raise Refused('a bounded rehearsal needs distinct engineering and captain recipients')
     return pairs
 
@@ -283,7 +281,7 @@ def _bounded_pairs(program, recipients):
 def check_owners(runtime: Path, program: str, *, recipients, now=None, owner=None, starts=chain.process_start,
                  store=None) -> list[chain.Step]:
     """Before any early return, reconcile completions and finish both immutable intents for each overdue owner."""
-    pairs = _bounded_pairs(program, recipients)
+    pairs = _bounded_pairs(recipients)
     steps = chain.check_owners(runtime, program, recipients=pairs, now=now or (lambda: datetime.now(UTC)),
                                owner=owner or chain.current_owner(), starts=starts)
     for step in tuple(steps):
@@ -317,11 +315,14 @@ def enter(runtime: Path, route: chain.Route, *, candidate: chain.Artifact, basel
     own Result, whose saved files are then checked against it; ``contract()`` names the fixed case contract the rehearsal is judged under.
     ``attempting``: the program's batch is still qualifying this day, and the entry starts nothing.
     An optional settlement context bounds delivery and rechecks a completed run before the chain accepts it.
-    Bounded entries require settlement(result, deadline=absolute_utc), with result None on recovery.
+    The adapter opts into bounded work on its own route. It must supply settlement(result, deadline=absolute_utc),
+    with result None on recovery.
     The caller checks owners separately if it returns before this entry, including on a busy dispatcher."""
     program = route.program
     pairs = recipients_of(recipients)
     if bounded:
+        if not route.supports_bounded_rehearsal:
+            raise Refused('this route does not support bounded rehearsal')
         now = now or (lambda: datetime.now(UTC))
         checks = check_owners(runtime, program, recipients=pairs, now=now, owner=owner, starts=starts, store=store)
         for step in checks:

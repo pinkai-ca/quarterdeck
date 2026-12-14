@@ -225,14 +225,22 @@ def test_delivery_transition_is_exact(day):
     assert day.read().look_at == LOOK.at.isoformat()
 
 
-def test_a_bounded_claim_cannot_adopt_an_older_entry_or_change_program(day):
+def test_a_bounded_claim_cannot_adopt_an_older_entry(day):
     legacy = daily.enter(day.runtime, ROUTE, candidate=CANDIDATE, baseline=BASELINE, code=CODE, look=LOOK,
                          run=day.run, contract=lambda: ROUTE.contract, recipients=RECIPIENTS, attempting=False,
                          now=lambda: LOOK.at, owner=ME)
     assert legacy.action == chain.REHEARSED and 'timing' not in chain._fields(legacy.record)
     assert day.enter().action == 'mismatch'
-    with pytest.raises(daily.Refused):
-        daily.check_owners(day.runtime, 'codex', recipients=RECIPIENTS)
+    assert day.check(2000) == []
+
+
+@pytest.mark.parametrize('route', [replace(ROUTE, program='codex', ordinary=True), replace(ROUTE, counted=False)])
+def test_ordinary_and_evidence_only_routes_cannot_opt_in_even_before_a_deferred_return(day, route):
+    with pytest.raises(daily.Refused, match='does not support bounded rehearsal'):
+        daily.enter(day.runtime, route, candidate=CANDIDATE, baseline=BASELINE, code=CODE, look=LOOK,
+                    run=day.run, contract=lambda: route.contract, recipients=RECIPIENTS, attempting=True,
+                    owner=ME, bounded=True, settlement=day.settle)
+    assert day.claim is None and not (day.runtime / chain.FOLDER).exists()
 
 
 @pytest.mark.parametrize('resume', [59, 60])
