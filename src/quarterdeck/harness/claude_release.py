@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 from selectors import DefaultSelector, EVENT_READ
 import shutil
 import stat
@@ -42,6 +43,8 @@ FILE_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 STAGE = '.claude-stage'
 BAD_WAIT = (None, None)
 VERIFIED_RESULTS = ('staged', 'duplicate', 'unchanged')
+DAILY_ROUTE = 'claude-daily'
+LEGACY_ROUTE = 'legacy'
 
 
 class Reason(StrEnum):
@@ -127,6 +130,8 @@ class State:
     etag: str | None = None
     modified: str | None = None
     pending: dict | None = None
+    look: dict | None = None
+    binding: str | None = None
 
     def __post_init__(self):
         if (type(self.failures) is not int or not 0 <= self.failures <= 6
@@ -150,6 +155,26 @@ class State:
 class Waiting:
     version: str
     found_at: str | None
+
+
+@dataclass(frozen=True)
+class DailyLook:
+    """The first verified discovery, with the batch that verified the same receipt most recently."""
+    candidate: Candidate
+    at: datetime
+    day: str
+    batch: str
+    route: str
+    current_at: datetime
+    current_batch: str
+
+
+@dataclass(frozen=True)
+class _First:
+    digest: str
+    look: dict | None
+    result: str
+    binding: str | None
 
 
 def _clock() -> datetime:
@@ -207,8 +232,10 @@ def _read_state(folder: Path, *, saved_at=None) -> State:
         return State()
 
 
-def _write_state(folder: Directory, state: State | Waiting) -> None:
+def _write_state(folder: Directory, state: State | Waiting | _First) -> None:
     name = 'waiting' if isinstance(state, Waiting) else 'state'
+    if isinstance(state, _First):
+        name = f'first-{state.digest}'
     temporary = folder.path / f'.{name}.tmp'
     temporary.unlink(missing_ok=True)
     fd = _owned_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -217,7 +244,10 @@ def _write_state(folder: Directory, state: State | Waiting) -> None:
         stream.write('\n')
         stream.flush()
         os.fsync(stream.fileno())
-    temporary.replace(folder.path / f'{name}.json')
+    if isinstance(state, _First):
+        _publish_once(temporary, folder.path / f'{name}.json')
+    else:
+        temporary.replace(folder.path / f'{name}.json')
     os.fsync(folder.fd)
 
 
@@ -667,9 +697,79 @@ def _discover(folder: Path, programs: Directory, pin, state: State) -> State:
                        pending=candidate.receipt() if candidate is not None else None)
 
 
-def _claim_day(folder: Directory, state: State, now: datetime) -> State | None:
-    """Consume today's batch under the poll lock before any source can run."""
-    return release_discovery.claim_day(state, now, lambda claimed: _write_state(folder, claimed))
+def _preserve_first(folder: Directory, state: State) -> None:
+    """Before rotating the only copy of a discovery, keep its first sight, even an undated legacy one."""
+    digest = state.pending.get('sha256') if isinstance(state.pending, dict) else None
+    if not _digest(digest):
+        return
+    try:
+        (folder.path / f'first-{digest}.json').lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return
+    if (state.result in VERIFIED_RESULTS and state.error is None and state.failures == 0
+            and state.version is not None and state.version == _pending_version(state) and isinstance(state.look, dict)
+            and state.look.get('day') == state.used_date):
+        first = _First(digest, state.look, state.result, state.binding)
+    else:
+        first = _First(digest, None, '', None)
+    _write_state(folder, first)
+
+
+def _first(folder: Path, digest: str) -> _First | None:
+    try:
+        fd = _owned_file(folder / f'first-{digest}.json', FILE_READ, 0o600)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        raw = stream.read(METADATA_BYTES + 1)
+    if len(raw) > METADATA_BYTES:
+        raise ValueError('oversized first observation')
+    first = _First(**json.loads(raw, object_pairs_hook=_unique))
+    if first.digest != digest:
+        raise ValueError('different first observation')
+    return first
+
+
+def _binding(look: dict, result: str, candidate: Candidate, pin, first_look: dict | None) -> str:
+    """Bind both batches and the exact pair, including the admission and the whole publisher receipt."""
+    baseline = dict(name=pin.name, version=_active_version(pin), path=pin.program_path,
+                    sha256=pin.sha256, admission=pin.admission_sha256)
+    fields = dict(look=look, result=result, candidate=candidate.receipt(), baseline=baseline, first=first_look)
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, allow_nan=False).encode('ascii')).hexdigest()
+
+
+def _claim_day(folder: Directory, state: State, now: datetime, route: str) -> State | None:
+    """Use the existing day claim. Archive before replacement so either side of a cut retains the first sight."""
+    def save(claimed):
+        if claimed.result == 'attempting':
+            _preserve_first(folder, state)
+            claimed.look = dict(program=SOURCE, route=route, day=claimed.used_date, at=now.isoformat(),
+                                batch=secrets.token_hex(16))
+        _write_state(folder, claimed)
+
+    return release_discovery.claim_day(replace(state, look=None, binding=None), now, save)
+
+
+def _completed(folder: Directory, reserved: State, success: State, pin) -> State:
+    saved = replace(success, used_date=reserved.used_date, look=reserved.look, binding=None)
+    if saved.result not in VERIFIED_RESULTS:
+        return saved
+    candidate = saved.candidate()
+    if saved.look['route'] == LEGACY_ROUTE:
+        # Keep the existing discovery outcome even without a receipt. No legacy consumer depends on the archive.
+        if candidate is not None:
+            saved.binding = _binding(saved.look, saved.result, candidate, pin, saved.look)
+        return saved
+    if (candidate is None or candidate.version != saved.version or candidate.platform != _platform()
+            or saved.result == 'unchanged' and saved.pending != reserved.pending
+            or saved.error is not None or saved.failures
+            or _version_parts(candidate.version) <= _version_parts(_active_version(pin))):
+        raise Held(Reason.MANIFEST)
+    first = _first(folder.path, candidate.sha256)
+    saved.binding = _binding(saved.look, saved.result, candidate, pin, first.look if first else saved.look)
+    return saved
 
 
 def poll(runtime: Path, pin, *, clock=None) -> datetime:
@@ -680,7 +780,7 @@ def poll(runtime: Path, pin, *, clock=None) -> datetime:
             return _poll(root, folder, pin, clock) if held else clock() + RETRY
 
 
-def _poll(root: Directory, folder: Directory, pin, clock) -> datetime:
+def _poll(root: Directory, folder: Directory, pin, clock, *, route=LEGACY_ROUTE) -> datetime:
     state = _read_state(folder.path)
     if state.result == 'attempting':
         try:
@@ -691,21 +791,25 @@ def _poll(root: Directory, folder: Directory, pin, clock) -> datetime:
         state = replace(state, result='held', error=Reason.INTERRUPTED)
         _write_state(folder, state)
     now = clock()
-    reserved = _claim_day(folder, state, now)
+    if now.utcoffset() is None or route not in (LEGACY_ROUTE, DAILY_ROUTE):
+        raise Held(Reason.STORAGE)
+    now = now.astimezone(UTC)
+    reserved = _claim_day(folder, state, now, route)
     if reserved is None:
         return _next_window(now, _used_day(state.used_date))
     try:
         with _directory(root.path / 'programs', 0o700, create_in=root) as programs:
             current = clock()
-            if current.date() != now.date() or current < _window(now.date()):
+            if (current.utcoffset() is None or current.astimezone(UTC).date() != now.date()
+                    or current < _window(now.date())):
                 raise Held(Reason.INTERRUPTED)
             success = _discover(folder.path, programs, pin, state)
+            saved = _completed(folder, reserved, success, pin)
     except Held as error:
         _write_state(folder, replace(reserved, result='held', error=error.reason))
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         _write_state(folder, replace(reserved, result='held', error=Reason.STORAGE))
     else:
-        saved = replace(success, used_date=reserved.used_date)
         _write_state(folder, saved)
         # The optional status history cannot change the saved look or its next time.
         with suppress(Exception):
@@ -810,6 +914,60 @@ def _discovery_status(ship):
 class Schedule(release_discovery.Schedule):
     def __init__(self):
         super().__init__(SOURCE, lambda runtime, pin: poll(runtime, pin), lambda: _clock(), (Held, OSError))
+
+
+def _daily_time(look: dict) -> datetime:
+    day = _used_day(look['day'])
+    at = datetime.fromisoformat(look['at'])
+    if (set(look) != {'program', 'route', 'day', 'at', 'batch'} or look['program'] != SOURCE
+            or look['route'] != DAILY_ROUTE or not re.fullmatch('[0-9a-f]{32}', look['batch'])
+            or at.utcoffset() != timedelta() or at.isoformat() != look['at']
+            or day != at.date() or at < _window(day)):
+        raise ValueError('invalid daily look')
+    return at
+
+
+def daily_look(runtime: Path, pin) -> DailyLook | None:
+    """Read only a current verified daily pair. Never date a legacy receipt from a subsequent look.
+
+    Discovery keeps the original in state.json until the next reservation archives it. Neither a repeat
+    nor an archive alone authorizes work. A dispatcher must recheck this snapshot before use.
+    """
+    from ..ship import ProgramPinError
+
+    try:
+        with _directory(runtime) as root, _state_folder(root) as folder:
+            state = _read_state(folder.path)
+            if (state.result not in VERIFIED_RESULTS or state.error is not None or state.failures
+                    or state.look is None or state.used_date != state.look['day'] or pin is None
+                    or pin.name != SOURCE or pin.trial is not None or not _digest(pin.sha256)):
+                return None
+            current = _daily_time(state.look)
+            candidate = state.candidate()
+            if (candidate is None or candidate.version != state.version or candidate.platform != _platform()
+                    or candidate.sha256 == pin.sha256
+                    or _version_parts(candidate.version) <= _version_parts(_active_version(pin))
+                    or pin.path != runtime / 'programs' / pin.program_path):
+                return None
+            first = _first(folder.path, candidate.sha256)
+            if first is None:
+                first = _First(candidate.sha256, state.look, state.result, state.binding)
+            if first.look is None or first.result not in VERIFIED_RESULTS:
+                return None
+            at = _daily_time(first.look)
+            if (at > current or (at.date() == current.date() and first.look != state.look)
+                    or (at < current and first.look['batch'] == state.look['batch'])
+                    or first.binding != _binding(first.look, first.result, candidate, pin, first.look)
+                    or state.binding != _binding(state.look, state.result, candidate, pin, first.look)):
+                return None
+            pin.verified()
+            with verified_executable(runtime, candidate):
+                if state != _read_state(folder.path):
+                    return None
+            return DailyLook(candidate, at, first.look['day'], first.look['batch'], DAILY_ROUTE,
+                             current, state.look['batch'])
+    except (OSError, Held, ProgramPinError, KeyError, TypeError, ValueError, RecursionError):
+        return None
 
 
 def staged_candidate(runtime: Path) -> Candidate | None:
