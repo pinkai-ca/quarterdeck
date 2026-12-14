@@ -7,6 +7,7 @@ measurements and the host publication ports. Only an exact-version read can be u
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import gzip
@@ -21,6 +22,7 @@ import stat
 import tarfile
 import zlib
 import tempfile
+from typing import Callable
 from urllib.parse import urlsplit
 
 from .. import post_dir, program_bundle, release_discovery as discovery, write_bound
@@ -192,19 +194,24 @@ class Backoff:
         return not saved or _time(self.now) >= saved[1]
 
     def failure(self, origin):
-        saved = self.journal.read('retry', origin)
-        count = min(6, saved[0] + 1) if saved else 1
-        self.journal.save('retry', origin, (count, _time(self.now) + timedelta(minutes=2 ** (count - 1))))
+        with self.journal.lock(wait=True) as acquired:
+            require(acquired, 'busy')
+            saved = self.journal.read('retry', origin)
+            count = min(6, saved[0] + 1) if saved else 1
+            self.journal.save('retry', origin, (count, _time(self.now) + timedelta(minutes=2 ** (count - 1))))
 
     def success(self, origin, status, size, digest):
-        self.journal.save('transport', origin, (status, size, digest))
-        self.journal.save('retry', origin, None)
+        with self.journal.lock(wait=True) as acquired:
+            require(acquired, 'busy')
+            self.journal.save('transport', origin, (status, size, digest))
+            self.journal.save('retry', origin, None)
 
     def repeated(self):
         return [origin for origin in self.journal.keys('retry')
                 if (self.journal.read('retry', origin) or (0,))[0] >= 2]
 
 
+@dataclass(frozen=True)
 class Sources:
     """GET returns one response context with status, length, location and read(n). No implicit redirects.
 
@@ -212,9 +219,12 @@ class Sources:
     A verifier must affirm absence or verify the exact archive subject, publisher, tag and approved signing identity.
     """
 
-    def __init__(self, get, attest, signature, ledger, clock, pause):
-        self.get, self.attest, self.ledger = get, attest, ledger
-        self.signature, self.clock, self.pause = signature, clock, pause
+    get: Callable
+    attest: Callable
+    signature: Callable
+    ledger: Backoff
+    clock: Callable
+    confirmation: Callable | None = None
 
     def _read(self, url, output, budget, *, confirm=False, asset=False, size=None, npm=False):
         for hop in range(2):
@@ -257,16 +267,10 @@ class Sources:
         try:
             digest, complete = self._read(url, body, budget, confirm=confirm)
         except Missing:
-            first = self.clock()
-            require(_left(budget) > 60, 'unreachable')
-            self.pause(60)
-            require(self.clock() - first >= 60, 'unreachable')
             _left(budget)
-            try:
-                digest, complete = self._read(url, body, budget, confirm=True)
-            except Missing:
-                _left(budget)
-                raise Hold('withdrawn') from None
+            if self.confirmation is None:
+                raise Hold('unreachable') from None
+            raise Hold(self.confirmation(url)) from None
         try:
             data = _object(body.getvalue())
         except BAD:
@@ -292,7 +296,7 @@ class Sources:
         self.ledger.success(*log)
         return v
 
-    def _github(self, v, expected, budget):
+    def _github(self, v, expected, budget, require_attestation):
         data, complete, log = self._metadata(f'{upstream.RELEASE_API}/tags/v{v}', budget,
                                               confirm=expected is not None)
         require(data['tag_name'] == f'v{v}' and data['html_url'] == f'{upstream.REPOSITORY}/releases/tag/v{v}')
@@ -311,7 +315,8 @@ class Sources:
             require((asset.digest, asset.size) == (expected.github_sha256, expected.github_size), 'changed')
         proof = self.attest(asset, data, remaining=_left(budget))
         require(proof in ('absent', 'verified'))
-        require(proof == 'verified' or not (expected and expected.attested or 'attestations' in data))
+        require(proof == 'verified' or not (require_attestation or expected and expected.attested
+                                            or 'attestations' in data))
         self.ledger.success(*log)
         return asset, number, proof == 'verified'
 
@@ -332,10 +337,12 @@ class Sources:
         require(dist['tarball'] == f'{REGISTRY}/{PACKAGE}/-/{PACKAGE}-{v}.tgz'
                 and type(dist['fileCount']) is int and dist['fileCount'] == 2)
         signatures = dist['signatures']
-        require(type(signatures) is list and len(signatures) == 1 and signatures[0]['keyid'] == KEY)
-        sig = base64.b64decode(signatures[0]['sig'], validate=True)
+        require(type(signatures) is list and 1 <= len(signatures) <= 4)
         payload = f"{PACKAGE}@{v}:{dist['integrity']}".encode()
-        require(sig and self.signature(KEY, payload, sig, remaining=_left(budget)) is True)
+        for entry in signatures:
+            require(entry['keyid'] == KEY and type(entry['sig']) is str and len(entry['sig']) <= 1024)
+            sig = base64.b64decode(entry['sig'], validate=True)
+            require(sig and self.signature(KEY, payload, sig, remaining=_left(budget)) is True)
         # The registry signature is an integrity check only.
         root, _, root_log = self._metadata(f'{ROOT}/{v}', budget)
         require(root['name'] == 'opencode-ai' and root['version'] == v, 'mismatch')
@@ -349,20 +356,23 @@ class Sources:
         self.ledger.success(*root_log)
         return sri, shasum, unpacked
 
-    def identify(self, v, budget, expected=None):
+    def identify(self, v, budget, expected=None, *, require_attestation=False):
         version(v)
         errors = []
         results = []
-        for origin, read in (('registry.npmjs.org', self._npm), ('api.github.com', self._github)):
+        for origin, read, extra in (('registry.npmjs.org', self._npm, ()),
+                                    ('api.github.com', self._github, (require_attestation,))):
             try:
-                results.append(read(v, expected, budget))
+                results.append(read(v, expected, budget, *extra))
             except BAD as error:
                 reason = error.reason if isinstance(error, Hold) else 'unreachable'
                 if reason in ('withdrawn', 'changed'):
                     raise
-                if reason != 'unreachable' or not isinstance(error, Hold):
+                if reason not in ('confirming', 'unreachable') or not isinstance(error, Hold):
                     self.ledger.failure(origin)
                 errors.append(reason)
+        if 'confirming' in errors:
+            raise Hold('confirming')
         if errors:
             raise Hold('mismatch' if 'mismatch' in errors else 'unreachable')
         _left(budget)
@@ -374,7 +384,8 @@ class Sources:
             current = self.identify(identity.version, _budget(remaining, self.clock), identity)
             return 'unchanged' if current == identity else 'unproved'
         except Hold as error:
-            return error.reason if error.reason in ('withdrawn', 'changed', 'unreachable', 'mismatch') else 'unproved'
+            outcomes = ('withdrawn', 'changed', 'unreachable', 'mismatch', 'confirming')
+            return error.reason if error.reason in outcomes else 'unproved'
         except BAD:
             return 'unreachable'
 
@@ -445,13 +456,13 @@ def stage(programs, identity, sources, budget, *, reserve, sync):
                     _extract(github, identity, entry, budget, npm=False)
                     _extract(npm, identity, entry, budget, npm=True)
                     os.fchmod(entry.fileno(), 0o500)
-                    sync(entry.fileno())
+                    require(sync(entry.fileno()) is not False, 'sync-failed')
                     entry.seek(0)
                     executable = hashlib.file_digest(entry, 'sha256').hexdigest()
             with discovery.directory(root, 0o700) as folder, discovery.directory(prepared, 0o700) as tree:
                 os.fchmod(tree.fd, 0o500)
                 try:
-                    sync(tree.fd)
+                    require(sync(tree.fd) is not False, 'sync-failed')
                     pin = Pin(identity, executable, program_bundle.bundle_digest(prepared, Path('opencode')))
                     pin.verify_tree(prepared)
                     _left(budget)
@@ -459,7 +470,7 @@ def stage(programs, identity, sources, budget, *, reserve, sync):
                         post_dir._rename_noreplace(prepared.name, pin.directory, folder.fd, parent.fd)
                     except FileExistsError:
                         pass
-                    sync(parent.fd)
+                    require(sync(parent.fd) is not False, 'sync-failed')
                 finally:
                     if prepared.exists():
                         os.fchmod(tree.fd, 0o700)
@@ -527,6 +538,13 @@ class Proof:
 
 
 @dataclass(frozen=True)
+class Candidate:
+    look: datetime
+    identity: Identity | None = None
+    spent: bool = False
+
+
+@dataclass(frozen=True)
 class Publication:
     key: str
     prior: Selection
@@ -539,6 +557,8 @@ class Publication:
     missed: int = 0
     result: str = 'pending'
     ended: bool = False
+    checking: bool = False
+    confirmations: tuple[tuple[str, datetime], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -558,7 +578,10 @@ def _binding(value, key, prior, pin, earliest, now):
 
 
 class RouteCheck:
-    """The journal serializes one program and durably saves immutable values before returning.
+    """The journal serializes transitions and durably saves immutable values before returning.
+
+    lock(wait=True) waits only for short transitions. work(key) gives a nonblocking process lifetime
+    lock for one daily worker, one publication check or one alarm and rollback duty.
 
     No installed ports. Measurements and pin changes here are generated exercises only. A caller must
     supply exact scope and route receipt rereads, a remaining-time-aware publisher and keyed acknowledgements.
@@ -571,6 +594,13 @@ class RouteCheck:
         self.journal, self.local, self.now = journal, local, now
         self.reserve, self.sync = reserve, sync
         self.recipients = (recipients['security'], recipients['desk'])
+
+    @contextmanager
+    def _transition(self):
+        # Only short journal transitions share this lock. Work locks are independent by duty.
+        with self.journal.lock(wait=True) as acquired:
+            require(acquired, 'busy')
+            yield
 
     def _remaining(self, end):
         at = _time(self.now)
@@ -618,7 +648,8 @@ class RouteCheck:
                 proof = self.local.measure(trial, remaining=self._remaining(due))
                 require(isinstance(proof, Proof) and proof.matches(trial), 'proof-missing')
                 self._remaining(due)
-                self.journal.save('proof', trial, proof)
+                with self._transition():
+                    self.journal.save('proof', trial, proof)
                 self._check(trial, due)
                 trials.append(trial)
         return trials
@@ -629,28 +660,53 @@ class RouteCheck:
         due = look + timedelta(minutes=10)
         budget = _budget(self._remaining(due), self.sources.clock)
         v = self.sources.latest(budget)
-        high = self.journal.read('latest', NATIVE) or before.version
-        if version(v) < max(version(high), version(before.version)):
-            if version(v) < version(before.version):
-                self._incident(scope.prior, 'regression', v)
-            else:
-                self._raise(f'opencode-regression-{high}-{v}', 'regression')
-            return 'older'
-        self.journal.save('latest', NATIVE, v)
-        previous = self.journal.read('source', (NATIVE, v))
-        if v == before.version:
-            require(previous is None or previous == before, 'changed')
-            previous = before
+        name = (NATIVE, v)
+        with self._transition():
+            high = self.journal.read('latest', NATIVE) or before.version
+            if version(v) < max(version(high), version(before.version)):
+                if version(v) < version(before.version):
+                    self._incident(scope.prior, 'regression', v)
+                else:
+                    self._raise(f'opencode-regression-{high}-{v}', 'regression')
+                return 'older'
+            self.journal.save('latest', NATIVE, v)
+            claim = self.journal.read('candidate', name)
+            if claim is None:
+                claim = Candidate(look, before if v == before.version else None)
+                self.journal.save('candidate', name, claim)
+            if before.attested or claim.identity and claim.identity.attested:
+                self.journal.save('attested', NATIVE, True)
+            strongest = self.journal.read('attested', NATIVE) is True
         try:
-            identity = self.sources.identify(v, budget, previous)
+            identity = self.sources.identify(v, budget, claim.identity, require_attestation=strongest)
+            if claim.identity is not None:
+                require(replace(identity, attested=claim.identity.attested) == claim.identity, 'changed')
+            if v == before.version:
+                require(replace(identity, attested=before.attested) == before, 'changed')
         except Hold as error:
-            if error.reason in ('changed', 'withdrawn') and v == before.version:
-                self._incident(scope.prior, error.reason, f'{v}-{before.release_id}')
+            if error.reason in ('changed', 'withdrawn'):
+                with self._transition():
+                    if v == before.version:
+                        self._incident(scope.prior, error.reason, f'{v}-{before.release_id}')
+                    else:
+                        self._raise(f'opencode-{v}-{error.reason}', error.reason)
                 return error.reason
             raise
-        self.journal.save('source', (NATIVE, v), identity)
-        if v == before.version:
-            return 'equal'
+        with self._transition():
+            require(self.journal.read('candidate', name) == claim, 'changed')
+            if identity.attested:
+                self.journal.save('attested', NATIVE, True)
+            require(identity.attested or not self.journal.read('attested', NATIVE))
+            claim = replace(claim, identity=identity)
+            self.journal.save('candidate', name, claim)
+            if v == before.version:
+                return 'equal'
+            if claim.spent:
+                return 'spent'
+            if claim.look != look:
+                return 'expired'
+            # A cut after this write cannot transfer or qualify the same identity on another day.
+            self.journal.save('candidate', name, replace(claim, spent=True))
         current_size = (self.programs / scope.prior.pin.directory / 'opencode').stat().st_size
         require(current_size <= 4 * identity.unpacked and identity.unpacked <= 4 * current_size)
         pin = stage(self.programs, identity, self.sources, budget, reserve=self.reserve, sync=self.sync)
@@ -669,37 +725,51 @@ class RouteCheck:
         require(self.local.current() == scope.prior)
         self._remaining(end)
         publication = Publication(key, scope.prior, pin, look, end, _time(self.now))
-        self.journal.save('publication', key, publication)
+        with self._transition():
+            require(self.journal.read('publication', key) is None, 'pending')
+            require(not self._pending(), 'pending')
+            self.journal.save('publication', key, publication)
         try:
             self.local.publish(scope.prior, pin, key=key, remaining=self._remaining(end))
         except OSError:
             pass  # only the durable receipt can settle the intent
         return self._recover(publication).result
 
+    def _pending(self):
+        return (any(p.receipt is None for p in self.journal.values('publication'))
+                or any(a.rollback in ('due', 'pending') for a in self.journal.values('action')))
+
     def daily(self, look, *, extended_testing=False):
-        """One supplied daily look. A cut after reservation never starts a second discovery or trial."""
-        with self.journal.lock() as acquired:
-            if not acquired:
+        """Reserve this day before discovery. A daily worker excludes only other daily workers."""
+        with self.journal.work('daily') as owned:
+            if not owned:
                 return 'busy'
             now = self.last = _time(self.now)
             require(look.tzinfo is UTC and look <= now and look.date() == now.date(), 'clock-unknown')
             key = 'opencode-' + look.date().isoformat()
-            saved = self.journal.read('daily', key)
-            if saved is not None:
-                return saved[1]
-            if (any(p.receipt is None for p in self.journal.values('publication'))
-                    or any(a.rollback in ('due', 'pending') for a in self.journal.values('action'))):
-                return 'pending'
-            self.journal.save('daily', key, (look, 'interrupted'))
+            with self.journal.lock() as acquired:
+                if not acquired:
+                    return 'busy'
+                saved = self.journal.read('daily', key)
+                if saved is not None:
+                    return saved[1]
+                if self._pending():
+                    return 'pending'
+                self.journal.save('daily', key, (look, 'interrupted'))
             try:
                 result = self._prepare(key, look, look + (2 * HOUR if extended_testing is True else HOUR))
             except BAD as error:
                 result = error.reason if isinstance(error, Hold) else 'unproved'
                 if result in ('changed', 'withdrawn', 'mismatch'):
-                    self._raise(key, result)
-            self.journal.save('daily', key, (look, result))
-            self._actions()
-            return result
+                    with self._transition():
+                        self._raise(key, result)
+            with self._transition():
+                recovered = self.journal.read('publication', key)
+                if recovered and recovered.receipt and result == 'pending':
+                    result = recovered.result
+                self.journal.save('daily', key, (look, result))
+        self._actions()
+        return result
 
     def _recover(self, publication):
         try:
@@ -714,8 +784,12 @@ class RouteCheck:
             if found.published_at >= publication.deadline:
                 result = 'late'
             updated = replace(publication, receipt=found, result=result)
-            self.journal.save('publication', publication.key, updated)
-            return updated
+            with self._transition():
+                current = self.journal.read('publication', publication.key)
+                if current != publication:
+                    return current
+                self.journal.save('publication', publication.key, updated)
+                return updated
         except BAD:
             return publication
 
@@ -740,77 +814,149 @@ class RouteCheck:
         expected, prior = receipt.current, receipt.prior.pin
         mutation = key + '-restore'
         if action.rollback == 'due':
-            if self.local.current() != expected:
+            current = self.local.current()
+            require(isinstance(current, Selection) and current.generation)
+            if current != expected:
                 return replace(action, rollback='superseded')
             prior.verify(self.programs)
             action = replace(action, rollback='pending')
-            self.journal.save('action', key, action)
+            with self._transition():
+                self.journal.save('action', key, action)
             self.local.rollback(expected, prior, key=mutation)
         found = self.local.receipt(mutation)
         if _binding(found, mutation, expected, prior, receipt.published_at, _time(self.now)):
-            if self.local.current() == found.current:
-                prior.verify(self.programs)
-                return replace(action, rollback='restored')
+            current = self.local.current()
+            require(isinstance(current, Selection) and current.generation)
+            if current != found.current:
+                return replace(action, rollback='restored-then-superseded')
+            prior.verify(self.programs)
+            return replace(action, rollback='restored')
         return action
 
-    def _actions(self):
-        for key in self.journal.keys('action'):
-            action = self.journal.read('action', key)
-            if action.rollback in ('due', 'pending'):
-                try:
-                    action = self._rollback(key, action)
-                    self.journal.save('action', key, action)
-                except BAD:
-                    action = self.journal.read('action', key)
-            for recipient in action.recipients:
-                try:
-                    acknowledged = self.local.alarm(recipient, f'{key}-{recipient}', action.reason)
-                except BAD:
+    def _actions(self, keys=None):
+        if keys is None:
+            with self._transition():
+                keys = tuple(self.journal.keys('action'))
+        for key in keys:
+            with self.journal.work('action-' + key) as acquired:
+                if not acquired:
                     continue
-                if acknowledged is True:
-                    action = replace(action, recipients=tuple(r for r in action.recipients if r != recipient))
-                    self.journal.save('action', key, action)
+                action = self.journal.read('action', key)
+                if action.rollback in ('due', 'pending'):
+                    try:
+                        action = self._rollback(key, action)
+                        with self._transition():
+                            self.journal.save('action', key, action)
+                    except BAD:
+                        action = self.journal.read('action', key)
+                for recipient in action.recipients:
+                    try:
+                        acknowledged = self.local.alarm(recipient, f'{key}-{recipient}', action.reason)
+                    except BAD:
+                        continue
+                    if acknowledged is True:
+                        action = replace(action, recipients=tuple(r for r in action.recipients if r != recipient))
+                        with self._transition():
+                            self.journal.save('action', key, action)
 
-    def _watch(self, publication):
-        if publication.receipt is None:
-            publication = self._recover(publication)
+    def _watch(self, key):
+        # Work ownership ends automatically on exit. A reserved but unfinished hour can be resumed.
+        with self.journal.work('watch-' + key) as acquired:
+            if not acquired:
+                return 'busy'
+            publication = self.journal.read('publication', key)
             if publication.receipt is None:
-                return 'pending'
-        saved = self.journal.read('daily', publication.key)
-        if saved and saved[1] in ('interrupted', 'pending'):
-            self.journal.save('daily', publication.key, (publication.look, publication.result))
-        if publication.ended:
-            return publication.result
-        start = publication.receipt.published_at
-        now = _time(self.now)
-        elapsed = now - start
-        slot = elapsed // HOUR
-        if self.journal.read('action', publication.key) is not None or elapsed >= DAY:
-            publication = replace(publication, ended=True,
-                                  missed=publication.missed + (23 - publication.slot if elapsed >= DAY else 0))
-        elif slot > publication.slot:
-            result = self.sources.verify_exact(publication.candidate.source,
-                                               remaining=(start + DAY - now).total_seconds())
-            if not now <= _time(self.now) < start + DAY:
-                result = 'unreachable'
+                publication = self._recover(publication)
+                if publication.receipt is None:
+                    return 'pending'
+            with self._transition():
+                saved = self.journal.read('daily', key)
+                if saved and saved[1] in ('interrupted', 'pending'):
+                    self.journal.save('daily', key, (publication.look, publication.result))
+                if publication.ended:
+                    return publication.result
+                start = publication.receipt.published_at
+                now = _time(self.now)
+                slot = (now - start) // HOUR
+                incident = self.journal.read('action', key)
+                if incident or now >= start + DAY:
+                    missed = publication.missed
+                    result = incident.reason if incident else publication.result
+                    if now >= start + DAY:
+                        missed += 23 - publication.slot + int(publication.checking)
+                        if not incident and publication.checking:
+                            result = 'unreachable'
+                    updated = replace(publication, ended=True, checking=False, confirmations=(), missed=missed,
+                                      result=result)
+                    self.journal.save('publication', key, updated)
+                    return result
+                if slot < publication.slot:
+                    return 'clock-unknown'
+                if slot == publication.slot:
+                    if not publication.checking:
+                        return publication.result
+                    if publication.confirmations and all(now - at < timedelta(seconds=60)
+                                                         for _, at in publication.confirmations):
+                        return 'confirming'
+                else:
+                    missed = publication.missed + slot - publication.slot - 1 + int(publication.checking)
+                    publication = replace(publication, slot=slot, missed=missed, checking=True, confirmations=())
+                    self.journal.save('publication', key, publication)
+            return self._verify_hour(publication, now, start + (slot + 1) * HOUR)
+
+    def _verify_hour(self, publication, now, end):
+        key = publication.key
+        outstanding = {}
+
+        def missing(endpoint):
+            nonlocal publication
+            at = _time(self.now)
+            if not now <= at < end:
+                return 'unreachable'
+            first = dict(publication.confirmations).get(endpoint)
+            if first is not None:
+                if at - first < timedelta(seconds=60):
+                    outstanding[endpoint] = first
+                    return 'confirming'
+                with self._transition():
+                    self._raise(key, 'withdrawn', publication.receipt)
+                return 'withdrawn'
+            if at + timedelta(seconds=60) >= end:
+                return 'unreachable'
+            outstanding[endpoint] = at
+            publication = replace(publication, confirmations=(*publication.confirmations, (endpoint, at)))
+            with self._transition():
+                self.journal.save('publication', key, publication)
+            return 'confirming'
+
+        reader = replace(self.sources, confirmation=missing)
+        result = reader.verify_exact(publication.candidate.source, remaining=(end - now).total_seconds())
+        if not now <= _time(self.now) < end:
+            result = 'unreachable'
+        with self._transition():
             if result in ('changed', 'withdrawn'):
-                self._raise(publication.key, result, publication.receipt)
+                self._raise(key, result, publication.receipt)
             elif result == 'mismatch':
-                self._raise(publication.key + '-mismatch', result)
-            publication = replace(publication, slot=slot, missed=publication.missed + slot - publication.slot - 1,
-                                  result=result, ended=result in ('changed', 'withdrawn'))
-        elif slot < publication.slot:
-            return 'clock-unknown'
-        else:
-            return publication.result
-        self.journal.save('publication', publication.key, publication)
-        return publication.result
+                self._raise(key + '-mismatch', result)
+            pending = result == 'confirming'
+            updated = replace(publication, result=result, ended=result in ('changed', 'withdrawn'),
+                              checking=pending, confirmations=tuple(outstanding.items()) if pending else ())
+            self.journal.save('publication', key, updated)
+        return result
 
     def recover(self):
         """One external entry, including pending actions beyond expiry. Never asks for a latest version."""
         with self.journal.lock() as acquired:
             if not acquired:
                 return ['busy']
-            results = [self._watch(p) for p in self.journal.values('publication')]
-            self._actions()
-            return results
+            publications = tuple(self.journal.keys('publication'))
+            existing = set(self.journal.keys('action'))
+        self._actions(existing)
+        results = []
+        for key in publications:
+            results.append(self._watch(key))
+            with self._transition():
+                added = set(self.journal.keys('action')) - existing
+            self._actions(added)
+            existing.update(added)
+        return results

@@ -4,6 +4,7 @@ import base64
 from contextlib import contextmanager
 from dataclasses import fields, is_dataclass, replace
 from datetime import UTC, datetime, timedelta
+import fcntl
 import hashlib
 from io import BytesIO
 import json
@@ -71,8 +72,18 @@ class Journal:
     def __init__(self, folder):
         self.folder = folder
 
-    def lock(self):
-        return route.discovery.poll_lock(self.folder / 'lock')
+    @contextmanager
+    def lock(self, *, wait=False):
+        with (self.folder / 'lock').open('a') as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+
+    def work(self, key):
+        return route.discovery.poll_lock(self.path('work', key))
 
     def path(self, table, key):
         return self.folder / (table + '-' + digest(json.dumps(encode(key)).encode()))
@@ -231,7 +242,7 @@ class World:
         return True
 
     def open(self, machine=('Linux', 'x86_64', 'glibc')):
-        sources = route.Sources(self.get, self.attest, self.signature, self, self.clock, self.pause)
+        sources = route.Sources(self.get, self.attest, self.signature, self, self.clock)
         return route.RouteCheck(self.programs, machine, sources, Journal(self.folder), self, now=lambda: self.time,
                                 reserve=self.reserve, sync=lambda fd: self.syncs.append(os.fstat(fd).st_mode),
                                 recipients=dict(security='reviewer', desk='office'))
@@ -398,11 +409,20 @@ def test_generated_routes_must_be_distinct_complete_and_current(world, change):
 
 @pytest.mark.parametrize('url', [NPM, TAG])
 @pytest.mark.parametrize('status', [404, 410, 429, 500])
-def test_only_two_exact_404s_in_one_tick_prove_withdrawal(world, url, status):
+def test_only_two_exact_404s_in_one_hour_prove_withdrawal(world, url, status):
     assert world.open().daily(START) == 'published'
     world.responses[url] = status
     world.urls.clear()
-    assert world.watch(1) == ['withdrawn' if status == 404 else 'unreachable']
+    if status == 404:
+        assert world.watch(1) == ['confirming']
+        saved = world.open().journal.read('publication', KEY)
+        assert saved.confirmations == ((url, START + route.HOUR),) and saved.slot == 1
+        world.pause(59)
+        assert world.open().recover() == ['confirming'] and not world.messages
+        world.pause(1)
+        assert world.open().recover() == ['withdrawn']
+    else:
+        assert world.watch(1) == ['unreachable']
     assert [second for name, second in world.urls if name == url] == ([3600, 3660] if status == 404 else [3600])
     assert all(name in (NPM, TAG, EXACT) for name, _ in world.urls)
     assert len(world.messages) == (2 if status == 404 else 0)
@@ -413,8 +433,12 @@ def test_single_404_or_two_separate_ticks_do_not_prove_withdrawal(world):
     assert world.open().daily(START) == 'published'
     values = iter((404, 410, 404, world.responses[NPM]))
     world.responses[NPM] = lambda: next(values)
-    assert world.watch(1) == ['unreachable']
-    assert world.watch(2) == ['unchanged']
+    assert world.watch(1) == ['confirming']
+    world.pause(60)
+    assert world.open().recover() == ['unreachable']
+    assert world.watch(2) == ['confirming']
+    world.pause(60)
+    assert world.open().recover() == ['unchanged']
     assert 'rollback' not in world.events
 
 
@@ -586,8 +610,7 @@ def test_no_new_budget_at_a_late_first_entry_and_no_late_default_credit(world):
 def test_exact_watch_never_confirms_too_early_or_outside_its_window(world):
     assert world.open().daily(START) == 'published'
     world.responses[TAG] = 404
-    world.pause = lambda _: None
-    assert world.watch(1) == ['unreachable']
+    assert world.watch(1.999) == ['unreachable']
     assert world.watch(23.999) == ['unreachable']
     assert len([name for name, _ in world.urls if name == TAG]) == 8
     assert not world.messages
@@ -655,3 +678,175 @@ def test_verified_version_is_reused_only_after_rehash_and_never_replaced(world):
         stage()
     assert entry.read_bytes() == b'other' and entry.stat().st_ino == inode
     assert not list(world.programs.glob('.opencode-pair-*'))
+
+@pytest.mark.parametrize('second', ['verified', 'unknown-key', 'invalid', 'empty', 'excess'])
+def test_registry_verifies_each_signature_on_one_exact_payload(world, second):
+    signatures = world.responses[NPM]['dist']['signatures']
+    signatures.append(dict(keyid=route.KEY, sig=base64.b64encode(b'second').decode()))
+    if second == 'unknown-key':
+        signatures[1]['keyid'] = 'unknown'
+    if second == 'empty':
+        signatures.clear()
+    if second == 'excess':
+        signatures.extend([signatures[0]] * 3)
+    seen = []
+
+    def verify(key, payload, signature, *, remaining):
+        assert key == route.KEY and payload == world.signed and remaining > 0
+        seen.append(signature)
+        return signature == b'sig' or signature == b'second' and second == 'verified'
+
+    world.signature = verify
+    result = world.open().daily(START)
+    if second == 'verified':
+        assert result == 'published' and seen == [b'sig', b'second'] * 6
+    else:
+        assert result == 'unreachable' and not world.measures and not world.syncs
+        if second == 'invalid':
+            assert seen == [b'sig', b'second']
+
+
+def test_installed_attestation_applies_to_a_new_version_even_before_its_first_receipt(world):
+    world.attestation = 'absent'
+    assert world.open().daily(START) == 'unreachable'
+    assert world.open().journal.read('attested', route.NATIVE) is True
+    first = world.open().journal.read('candidate', (route.NATIVE, V))
+    assert first.look == START and first.identity is None and not first.spent
+    world.time += route.DAY
+    world.attestation = 'verified'
+    assert world.open().daily(world.time) == 'expired'
+    assert not world.measures and not world.syncs
+
+
+@pytest.mark.parametrize('cut', ['transfer', 'trial', 'failed-proof'])
+def test_first_candidate_receipt_and_spend_survive_a_second_and_third_day(world, cut):
+    original = world.measure
+
+    def interrupted(trial, **options):
+        proof = original(trial, **options)
+        if cut == 'trial':
+            raise SystemExit('during trial')
+        return replace(proof, cleaned=False)
+
+    world.measure = interrupted
+    if cut == 'transfer':
+        world.cuts.add('transfer')
+        world.responses[ASSET] = lambda: world.cut('transfer')
+    if cut == 'failed-proof':
+        assert world.open().daily(START) == 'proof-missing'
+    else:
+        with pytest.raises(SystemExit):
+            world.open().daily(START)
+    first = world.open().journal.read('candidate', (route.NATIVE, V))
+    assert first.look == START and first.identity.attested and first.spent
+    world.time += route.DAY
+    assert world.open().daily(world.time, extended_testing=True) == 'spent'
+    world.time += route.DAY
+    world.responses[TAG]['id'] += 1
+    assert world.open().daily(world.time) == 'changed'
+    assert world.open().journal.read('candidate', (route.NATIVE, V)) == first
+    assert len(world.messages) == 2 and len(world.measures) == int(cut != 'transfer')
+    assert sum(url == ASSET for url, _ in world.urls) == 1
+
+
+@pytest.mark.parametrize('position', [1, 2, 3])
+def test_explicit_sync_failure_never_permits_a_trial(world, position):
+    check = world.open()
+
+    def sync(fd):
+        world.syncs.append(os.fstat(fd).st_mode)
+        return len(world.syncs) != position
+
+    check.sync = sync
+    assert check.daily(START) == 'sync-failed'
+    assert len(world.syncs) == position and not world.measures and world.current() == world.prior
+    assert not list(world.programs.glob('.opencode-pair-*'))
+
+
+def test_daily_transfers_and_trials_leave_room_for_independent_recovery(world):
+    get, measure = world.get, world.measure
+    observed = []
+
+    def concurrent(point):
+        journal = Journal(world.folder)
+        with journal.lock() as owned:
+            assert owned
+            journal.save('action', point, route.Action('older', ('reviewer',)))
+        assert world.open().recover() == []
+        assert journal.read('action', point).recipients == ()
+        assert world.open().daily(START) == 'busy'
+        observed.append(point)
+
+    def transfer(url, **options):
+        if url in (ASSET, TARBALL):
+            concurrent('archive-' + str(len(observed)))
+        return get(url, **options)
+
+    def trial(*args, **options):
+        concurrent('trial-' + str(len(observed)))
+        return measure(*args, **options)
+
+    world.get, world.measure = transfer, trial
+    assert world.open().daily(START) == 'published'
+    assert len(observed) == len(world.messages) == 6
+
+
+def test_confirmations_are_endpoint_specific_and_expire_at_the_publication_hour(world):
+    publish = world.publish
+
+    def delayed(*args, **options):
+        world.pause(120)
+        publish(*args, **options)
+
+    world.publish = delayed
+    assert world.open().daily(START) == 'published'
+    original = world.responses[NPM]
+    world.responses[NPM] = 404
+    assert world.watch(1) == ['published']
+    world.pause(120)
+    assert world.open().recover() == ['confirming']
+    world.responses[NPM], world.responses[TAG] = original, 404
+    world.pause(60)
+    assert world.open().recover() == ['confirming']
+    assert not world.messages
+    world.time = START + 2 * route.HOUR + timedelta(seconds=120)
+    assert world.open().recover() == ['confirming']
+    assert not world.messages
+    world.pause(60)
+    assert world.open().recover() == ['withdrawn']
+    assert world.events.count('rollback') == 1
+
+
+def test_first_404_survives_cut_during_other_source_and_watch_never_holds_global_lock(world):
+    assert world.open().daily(START) == 'published'
+    world.responses[NPM] = 404
+    original = world.responses[TAG]
+
+    def other_source():
+        with world.open().journal.lock() as owned:
+            assert owned
+        assert world.open().recover() == ['busy']
+        raise SystemExit('interrupted hour')
+
+    world.responses[TAG] = other_source
+    with pytest.raises(SystemExit):
+        world.watch(1)
+    world.responses[TAG] = original
+    assert world.open().recover() == ['confirming']
+    world.pause(60)
+    assert world.open().recover() == ['withdrawn']
+    assert len(world.messages) == 2 and world.events.count('rollback') == 1
+
+
+def test_lost_rollback_reply_then_supersession_uses_the_durable_receipt(world):
+    assert world.open().daily(START) == 'published'
+    world.responses[TAG]['draft'] = True
+    world.cuts.add('rollback')
+    with pytest.raises(SystemExit):
+        world.watch(1)
+    successor = replace(world.active, generation='fourth')
+    world.active = successor
+    world.watch(26)
+    assert world.active == successor and world.events.count('rollback') == 1
+    assert world.open().journal.read('action', KEY).rollback == 'restored-then-superseded'
+    assert len(world.messages) == 2

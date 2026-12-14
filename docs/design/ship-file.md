@@ -93,10 +93,11 @@ match both versions. The native package declares Linux and x64, no bin or
 scripts, the GitHub Actions publisher and only the thdxr maintainer. Its
 two files together must be between one quarter and four times the installed
 executable size. The adapter checks registry integrity with SHA-512, the
-registry shasum and a signature verifier bound to the pinned registry key.
-The registry signature proves integrity only. The release asset needs its
-host SHA-256 and size, plus verified attestation when offered. Losing that
-proof holds the change.
+registry shasum and one to four signatures. Every signature must verify
+against the pinned registry key and exact package, version and integrity.
+Registry signatures prove integrity only. The release asset needs its
+host SHA-256 and size, plus verified attestation when offered. Once the
+installed or a verified release has that proof, later versions must keep it.
 
 The proposed archive layouts are provisional. The adapter compares the
 GitHub `opencode` entry with npm `package/bin/opencode` byte for byte.
@@ -110,7 +111,10 @@ distinct keyless loopback routes and again before publication. Each route
 needs its own complete rehearsal and fixed case receipts, positive queue,
 limit and refusal observations, and cleanup. The current code, contract,
 route, prior and candidate must still agree. The hour starts at the original
-look, with a two-hour outer bound for extended testing. Generated results
+look, with a two-hour outer bound for extended testing. The first look
+and verified identity survive a change of date. The durable reservation
+before transfer prevents a second attempt after a cut or failed proof.
+A later discovery still checks the recorded identity. Generated results
 cannot qualify a live release or authorize a move. Staged per-pool
 qualification and a measured native verifier remain outstanding.
 
@@ -122,7 +126,10 @@ A changed native integrity or shasum, asset SHA-256 or size, or release id
 is a mutation. New deprecation, a draft or prerelease transition, or loss
 of the asset from a complete release proves withdrawal. A 404 requires a
 second 404 from the same native npm or GitHub tag endpoint at least 60 seconds
-later within that check. A 410 alone, incomplete replies and rate limits
+later in the same hour measured from publication. The watch saves the
+endpoint and first observation and returns. A later entry can confirm it
+without sleeping in the service. Transfers, checks and alarms run outside
+the shared journal lock. A 410 alone, incomplete replies and rate limits
 leave the result uncertain. Failures back off by origin.
 
 A proved change or withdrawal requests restoration only while the exact
