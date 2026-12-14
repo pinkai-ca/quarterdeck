@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from time import monotonic
@@ -317,6 +317,9 @@ CREATE TABLE IF NOT EXISTS record_projection_usage (
 CREATE TABLE IF NOT EXISTS accounting_progress (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL, pending INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS accounting_completion (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), completed_at TEXT NOT NULL, epoch TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS usage_commit (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), attempt TEXT NOT NULL
 );
@@ -424,6 +427,27 @@ class _Writer(sqlite3.Connection):
     commit = _observe_transaction(sqlite3.Connection.commit)
     rollback = _observe_transaction(sqlite3.Connection.rollback)
     __exit__ = _observe_transaction(sqlite3.Connection.__exit__)
+
+
+
+COMPLETION_ABSENT = 'the ledger records none'
+COMPLETION_MALFORMED = 'malformed'
+
+
+@dataclass(frozen=True)
+class Completion:
+    """``at``: the last accepted pass's time, re-rendered from the parsed value; ``reason``: why there is none
+    (COMPLETION_ABSENT or COMPLETION_MALFORMED); ``current``: whether it was recorded under the progress row's current
+    epoch (False: an earlier epoch's completion, kept while the current one has not completed; None: not known)."""
+
+    at: str | None
+    reason: str | None
+    current: bool | None
+
+
+def completion_time() -> str:
+    """The parent's UTC wall clock to the second, sampled just before the completing commit."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 class Ledger:
@@ -619,6 +643,53 @@ class Ledger:
         if epoch is not None and self.catching_up():
             self.db.execute('UPDATE accounting_progress SET pending=0 WHERE singleton=1 AND epoch=?',
                             (json.dumps(epoch),))
+
+    def record_completion(self, epoch, at: str | None = None) -> bool:
+        """The time of an accepted global accounting pass, at the point of its commit, inside the transaction that
+        commits it (Driver's global completion, Service.account_records' synchronous pass).
+
+        The one statement is its own guard: it writes only while the progress row names this exact epoch, in its
+        stored form, with pending the integer 0, so a stale epoch, a pending catch-up or an empty plan whose
+        decision was read earlier never relabels a pass. A pass that changed nothing is recorded too; an identical
+        epoch and second change nothing. The time is the parent's UTC wall clock to the second, as sampled: a clock
+        set back records an earlier time, never an invented one. Returns whether the row changed."""
+        if epoch is None:
+            return False
+        stamp = completion_time() if at is None else at
+        changes = self.db.total_changes
+        self.db.execute(
+            "INSERT INTO accounting_completion (singleton, completed_at, epoch) "
+            "SELECT 1, ?, epoch FROM accounting_progress "
+            "WHERE singleton=1 AND epoch=? AND typeof(pending)='integer' AND pending=0 "
+            "ON CONFLICT(singleton) DO UPDATE SET completed_at=excluded.completed_at, epoch=excluded.epoch "
+            "WHERE accounting_completion.completed_at IS NOT excluded.completed_at "
+            "OR accounting_completion.epoch IS NOT excluded.epoch",
+            (stamp, json.dumps(epoch)))
+        return self.db.total_changes != changes
+
+    def last_completion(self) -> Completion:
+        """The last recorded accepted pass, read as stored and never echoed unvalidated: absent where the book (an
+        older one, or one never completed since) holds none, malformed where the value is not a time with an offset,
+        and whether it was recorded under the progress row's current epoch."""
+        tables = {row[0] for row in self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accounting_completion', 'accounting_progress')")}
+        if 'accounting_completion' not in tables:
+            return Completion(None, COMPLETION_ABSENT, None)
+        row = self.db.execute('SELECT completed_at, epoch FROM accounting_completion WHERE singleton=1').fetchone()
+        if row is None:
+            return Completion(None, COMPLETION_ABSENT, None)
+        stored, epoch = row
+        try:
+            at = datetime.fromisoformat(stored) if isinstance(stored, str) else None
+        except ValueError:
+            at = None
+        if at is None or at.utcoffset() is None or not isinstance(epoch, str):
+            return Completion(None, COMPLETION_MALFORMED, None)
+        current = None
+        if 'accounting_progress' in tables:
+            progress = self.db.execute('SELECT epoch FROM accounting_progress WHERE singleton=1').fetchone()
+            current = progress is not None and progress[0] == epoch
+        return Completion(at.isoformat(), None, current)
 
     @staticmethod
     def accounting_evidence(seat, stamp, reason, launch, framework):

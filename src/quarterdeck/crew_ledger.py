@@ -6,7 +6,9 @@ crew's service, heartbeat, post, records, panes or pools are read, so whether a 
 
 Only a ship that declares itself a crew is shown. A crew whose files cannot be inspected, or whose book cannot be
 read, is shown unavailable in fixed words, and every other crew is still shown. A tool count the rollup sums to null is
-printed 'unknown' in the table, never zero, and the JSON keeps it as the rollup gives it.
+printed 'unknown' in the table, never zero, and the JSON keeps it as the rollup gives it. The last accepted full
+accounting pass is shown with its time as the ledger recorded it (Ledger.record_completion): that a pass was accepted
+then, never that every source was read or the figures are current; an earlier epoch's completion is said to be one.
 
 Rows and gaps are built from named fields alone: a column the ledger gains later stays out until it is named here.
 A row is labelled with a subject only for an order the desk itself sent, read from the office's own store. Outside a
@@ -22,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import fleet, ledger_reading, post, ship as shipmod
-from .ledger import Ledger, Row
+from .ledger import COMPLETION_ABSENT, Ledger, Row
 from .provenance import UNKNOWN
 from .ship import ShipError
 from .tended_access import inside_jail
@@ -38,6 +40,11 @@ ROW_FIELDS = ('key', 'turns', 'read_cached', 'read_uncached', 'cache_written', '
 ATTRIBUTION_COUNTED = ('shared', 'unresolved', 'pending', 'unassociated')
 NOT_RUNNING = "whether the crew is running is not read"
 NO_TIME = "Last accounting time unavailable (the ledger records none)"
+BAD_TIME = "Last accounting time unreadable (malformed)"
+COMPLETED = ("Last accounting completed at {at}: a full pass was accepted then, not that every source was read "
+             "or that the figures are current")
+EARLIER = ("Last accounting completed at {at}, under an earlier accounting epoch: "
+           "the current one has not completed a pass")
 PENDING = "Accounting pending"
 NEWEST = "Newest turn ended at {at}: the end of a turn, not an accounting time"
 NO_NEWEST = "Newest turn end unavailable: {why}"
@@ -56,6 +63,7 @@ UNREADABLE_DECLARATION = "declaration unreadable"
 LINKED = "ledger is a link: not read"
 MISSING = "no ledger yet: the service writes it once the ship is up"
 BUSY = "ledger busy: not read now"
+CHANGED = "ledger changed while read: not read now"
 MALFORMED = "ledger unreadable: malformed"
 UNREADABLE = "ledger unreadable"
 METADATA_UNREADABLE = "ledger metadata unreadable: not read"
@@ -180,18 +188,17 @@ def _read(folder: Path, by: str, timeout: float) -> dict:
         return dict(available=False, reason=METADATA_UNREADABLE)
     try:
         with Ledger.reading(path, timeout=timeout) as book:
-            rows = book.rollup(by)
-            gaps = dict(unknown_pool_turns=book.db.execute("SELECT COUNT(*) FROM turns WHERE pool = ?",
-                                                           (UNKNOWN,)).fetchone()[0],
-                        unreadable_records=len(book.incomplete_records()),
-                        unread_spans=len(book.unread_spans()),
-                        stream_row_limits=len(book.projection_refusals()))
-            attribution = None
-            if by == 'order':
-                statuses = [item['status'] for item in book.attributions.details()]
-                attribution = {status: statuses.count(status) for status in ATTRIBUTION_COUNTED}
-            pending = _pending(book)
-            newest = _newest(book)
+            # No transaction spans the reads, which can be long (every turn, every attribution's evidence), so a
+            # reader never holds the service's writer back. The same connection's data_version, read before and
+            # after with every cursor finished, says whether a commit landed between them: then the reads are taken
+            # once more, and a second change gives this crew its fixed busy result. Nothing is paired across one.
+            for _attempt in range(2):
+                before = _version(book)
+                reading = _readings(book, by)
+                if _version(book) == before:
+                    break
+            else:
+                return dict(available=False, reason=CHANGED)
     except sqlite3.OperationalError as error:
         words = str(error).lower()
         return dict(available=False, reason=BUSY if 'locked' in words or 'busy' in words else UNREADABLE)
@@ -201,8 +208,27 @@ def _read(folder: Path, by: str, timeout: float) -> dict:
                     else UNREADABLE)
     except (OSError, ValueError, TypeError, KeyError):
         return dict(available=False, reason=UNREADABLE)
-    return dict(available=True, reason=None, rows=rows, gaps=gaps, attribution=attribution, pending=pending,
-                newest=newest)
+    return dict(available=True, reason=None, **reading)
+
+
+def _version(book: Ledger) -> int:
+    return book.db.execute('PRAGMA data_version').fetchone()[0]
+
+
+def _readings(book: Ledger, by: str) -> dict:
+    """Every reading of one crew's book, each statement fetched whole."""
+    rows = book.rollup(by)
+    gaps = dict(unknown_pool_turns=book.db.execute("SELECT COUNT(*) FROM turns WHERE pool = ?",
+                                                   (UNKNOWN,)).fetchone()[0],
+                unreadable_records=len(book.incomplete_records()),
+                unread_spans=len(book.unread_spans()),
+                stream_row_limits=len(book.projection_refusals()))
+    attribution = None
+    if by == 'order':
+        statuses = [item['status'] for item in book.attributions.details()]
+        attribution = {status: statuses.count(status) for status in ATTRIBUTION_COUNTED}
+    return dict(rows=rows, gaps=gaps, attribution=attribution, pending=_pending(book), newest=_newest(book),
+                completion=book.last_completion())
 
 
 def collect(office: shipmod.Ship, *, by: str | None = None, crew: str | None = None,
@@ -237,6 +263,10 @@ def collect(office: shipmod.Ship, *, by: str | None = None, crew: str | None = N
         if read['available']:
             subjects = (_subjects(office, desks, [row.key for row in read['rows']]) if by == 'order'
                         else {})  # a seat rollup carries no order, so no subject is looked up
+            completion = read['completion']
+            item.update(last_accounting=completion.at, last_accounting_unavailable=(
+                            None if completion.at else NO_TIME if completion.reason == COMPLETION_ABSENT else BAD_TIME),
+                        last_accounting_current_epoch=completion.current)
             item.update(accounting_pending=read['pending'], newest_turn_end=read['newest'][0],
                         newest_turn_end_unavailable=read['newest'][1], gaps=read['gaps'],
                         rows=[_row(row, subjects.get(row.key)) for row in read['rows']])
@@ -266,7 +296,12 @@ def render(data: dict) -> list[str]:
         if not item['available']:
             lines.append(f"{heading} · {item['reason']}")
             continue
-        lines.append(f"{heading} · {NO_TIME} · {NOT_RUNNING}")
+        if item.get('last_accounting'):
+            said = (EARLIER if item.get('last_accounting_current_epoch') is False else COMPLETED).format(
+                at=item['last_accounting'])
+        else:
+            said = item.get('last_accounting_unavailable') or NO_TIME
+        lines.append(f"{heading} · {said} · {NOT_RUNNING}")
         if item.get('accounting_pending') is True:
             lines.append(PENDING)
         lines.append(NEWEST.format(at=item['newest_turn_end']) if item['newest_turn_end']

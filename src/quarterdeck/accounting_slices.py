@@ -343,6 +343,10 @@ class Driver:
         self.full_generation = 0
         self.full_continuation = self.continuing = None
         self.retry_generation = None
+        # The accounting epoch each job was sent, and the full job's (generation, epoch): a continuation's retries
+        # complete under the epoch of the full job that began it, never under one the service has replaced since.
+        self.job_epoch = None
+        self.full_epoch = (None, None)
 
     def reap(self):
         """Collect retired children without waiting for one that is still exiting."""
@@ -437,7 +441,10 @@ class Driver:
         self.plan_offset = 0
         names = sorted(self.gate.partitions.seats) if self.gate.partitions is not None else []
         self.scopes = None
-        self.outgoing.extend(frame(dict(runtime=str(service.runtime), epoch=service.accounting_epoch,
+        self.job_epoch = service.accounting_epoch
+        if self.scope is None:
+            self.full_epoch = (self.full_generation, self.job_epoch)
+        self.outgoing.extend(frame(dict(runtime=str(service.runtime), epoch=self.job_epoch,
                                         trial=admission_keys.trial_job(getattr(service, 'ship', None)),
                                         admission=admission_keys.reference(getattr(service, 'ship', None)),
                                         seats=self.seats, reset=self.reset_child, names=names,
@@ -560,7 +567,9 @@ class Driver:
                     with service.ledger.record_pass() as book:
                         for sql, parameters, many in self.completion:
                             (book.db.executemany if many else book.db.execute)(sql, parameters)
+                        accepted = self.job_epoch if self.scope is None else None
                         if self.current_continuation():
+                            generation = self.continuing.generation
                             self.continuing.remaining.difference_update(self.scope)
                             if not self.continuing.remaining:
                                 # This fence came from the preceding full job,
@@ -570,6 +579,13 @@ class Driver:
                                 self.full_continuation = None
                                 self.retry_generation = None
                                 emptied = True  # every seat has been read whole once: the gate may stitch
+                                if self.full_epoch[0] == generation:
+                                    accepted = self.full_epoch[1]
+                        if accepted is not None and accepted == service.accounting_epoch:
+                            # An accepted global pass, at its commit, under the epoch it was read for; the upsert's
+                            # own guard needs that epoch settled in the progress row. Not counted as this job's
+                            # writing (Driver.changed), and the gate's later decision is its own.
+                            book.record_completion(accepted)
                 self.active = False
                 accounting_health.report_success(service, service.accounting_health)
                 service.log('accounting-job-end', job=self.job, seconds=time.monotonic() - self.started,

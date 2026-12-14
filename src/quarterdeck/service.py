@@ -3648,6 +3648,8 @@ class Service:
     def account_records(self, *, source_records=None, source_screens=None, source_walls=None,
                         replay=True, process_table=None, source_reader_keys=None, program_reader=None):
         """Prepare and commit the pass; callers handle only its accounting outcome."""
+        # The epoch this pass reads for: a full replay pass that commits under it records its completion.
+        epoch = getattr(self, 'accounting_epoch', None)
         # Settle a standalone usage write before reading records. A failed settlement counts as a failed pass.
         self.ledger.prepare_usage()
         if process_table is None:
@@ -3863,6 +3865,8 @@ class Service:
                                          release=admission_keys.service_attribution_release(
                                              getattr(self, 'ship', None), self.resolved_seats()))
                 book.finish_catchup(getattr(self, 'accounting_epoch', None))
+                if source_records is None and epoch is not None and epoch == getattr(self, 'accounting_epoch', None):
+                    book.record_completion(epoch)  # guarded on the progress row itself (Ledger.record_completion)
 
         self.read_marks, self.account_errors, self.meters = marks, errors, meters
         self.read_holds = {record: hold for record, hold in holds.items() if record in marks}

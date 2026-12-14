@@ -1,0 +1,396 @@
+"""The last accepted global accounting pass: recorded at its commit under the epoch it was read for, by the parent
+alone, and read back by the office's crew view without a long transaction. Synthetic books and records only; every
+time comes from an injected clock."""
+
+import json
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from quarterdeck import crew_ledger, ledger as ledgermod
+from quarterdeck.accounting_slices import Driver
+from quarterdeck.ledger import COMPLETION_ABSENT, COMPLETION_MALFORMED, Ledger
+from .test_accounting_slices import finish, world
+from .test_accounting_stitched import fresh_start, two_seats
+
+EPOCH = {'synthetic': 'epoch-a'}
+LATER = {'synthetic': 'epoch-b'}
+
+
+class Clock:
+    """The parent's wall clock, set by the test: completion_time is sampled just before the commit."""
+
+    def __init__(self, monkeypatch, at='2026-12-14T01:00:00+00:00'):
+        self.at = at
+        monkeypatch.setattr(ledgermod, 'completion_time', lambda: self.at)
+
+
+def stored(book):
+    return book.db.execute('SELECT completed_at, epoch FROM accounting_completion').fetchall()
+
+
+def progress(book, epoch, pending):
+    with book.db:
+        book.db.execute('INSERT OR REPLACE INTO accounting_progress VALUES (1,?,?)', (json.dumps(epoch), pending))
+
+
+@pytest.fixture
+def book(tmp_path):
+    opened = Ledger(tmp_path / 'ledger.sqlite')
+    yield opened
+    opened.close()
+
+
+# -- the guard: one statement, on the stored progress row -------------------------------------------------------
+
+def test_an_accepted_pass_is_recorded_only_under_its_settled_epoch(book):
+    progress(book, EPOCH, 0)
+    with book.db:
+        assert book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00') is True
+    assert stored(book) == [('2026-12-14T01:00:00+00:00', json.dumps(EPOCH))]
+
+
+@pytest.mark.parametrize('epoch, pending', [(LATER, 0), (EPOCH, 1), (EPOCH, '0'), (EPOCH, 0.0)])
+def test_a_stale_epoch_a_pending_catch_up_or_a_pending_that_is_not_the_integer_zero_records_nothing(book, epoch,
+                                                                                                    pending):
+    progress(book, epoch, pending)
+    with book.db:
+        assert book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00') is False
+    assert stored(book) == []
+
+
+def test_no_progress_row_and_no_epoch_record_nothing(book):
+    with book.db:
+        assert book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00') is False
+    progress(book, EPOCH, 0)
+    with book.db:
+        assert book.record_completion(None, '2026-12-14T01:00:00+00:00') is False
+    assert stored(book) == []
+
+
+def test_an_identical_epoch_and_second_change_nothing_and_a_new_second_or_a_clock_set_back_is_recorded(book):
+    progress(book, EPOCH, 0)
+    with book.db:
+        book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00')
+    before = book.db.total_changes
+    with book.db:
+        assert book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00') is False
+    assert book.db.total_changes == before, 'one singleton change per accepted pass, none for the same second'
+    with book.db:
+        assert book.record_completion(EPOCH, '2026-12-14T01:00:01+00:00') is True
+    with book.db:
+        assert book.record_completion(EPOCH, '2026-12-14T00:59:00+00:00') is True  # set back: as read, never invented
+    assert stored(book) == [('2026-12-14T00:59:00+00:00', json.dumps(EPOCH))]
+
+
+def test_a_rolled_back_pass_leaves_no_completion(book):
+    progress(book, EPOCH, 0)
+    with pytest.raises(RuntimeError):
+        with book.record_pass() as staged:
+            staged.record_completion(EPOCH, '2026-12-14T01:00:00+00:00')
+            raise RuntimeError('synthetic failure after the write')
+    assert stored(book) == []
+    with book.record_pass() as staged:
+        staged.record_completion(EPOCH, '2026-12-14T01:00:00+00:00')
+    assert stored(book) == [('2026-12-14T01:00:00+00:00', json.dumps(EPOCH))], 'committed with its pass'
+
+
+# -- reading it back --------------------------------------------------------------------------------------------
+
+def test_a_book_never_completed_reads_absent_and_an_earlier_epochs_completion_is_said_to_be_one(book):
+    assert book.last_completion() == ledgermod.Completion(None, COMPLETION_ABSENT, None)
+    progress(book, EPOCH, 0)
+    with book.db:
+        book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00')
+    assert book.last_completion() == ledgermod.Completion('2026-12-14T01:00:00+00:00', None, True)
+    book.begin_catchup(LATER)  # a newer epoch's catch-up keeps the previous completion
+    with book.db:
+        assert book.record_completion(LATER, '2026-12-14T02:00:00+00:00') is False, 'pending: not completed'
+    assert book.last_completion() == ledgermod.Completion('2026-12-14T01:00:00+00:00', None, False)
+
+
+@pytest.mark.parametrize('value', ['not a time', '2026-12-14T01:00:00', 12345])
+def test_a_malformed_value_is_malformed_never_echoed(book, value):
+    progress(book, EPOCH, 0)
+    with book.db:
+        book.db.execute('INSERT INTO accounting_completion VALUES (1,?,?)', (value, json.dumps(EPOCH)))
+    assert book.last_completion() == ledgermod.Completion(None, COMPLETION_MALFORMED, None)
+
+
+def test_an_older_book_without_the_table_reads_absent_and_a_reader_creates_nothing(tmp_path):
+    path = tmp_path / 'ledger.sqlite'
+    db = sqlite3.connect(path)
+    db.execute('CREATE TABLE accounting_progress (singleton INTEGER PRIMARY KEY CHECK(singleton=1), '
+               'epoch TEXT NOT NULL, pending INTEGER NOT NULL)')
+    db.execute('INSERT INTO accounting_progress VALUES (1,?,0)', (json.dumps(EPOCH),))
+    db.commit()
+    db.close()
+    with Ledger.reading(path) as old:
+        assert old.last_completion() == ledgermod.Completion(None, COMPLETION_ABSENT, None)
+    tables = {row[0] for row in sqlite3.connect(path).execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert 'accounting_completion' not in tables
+
+
+def test_a_reread_value_is_rendered_from_its_parse(book):
+    progress(book, EPOCH, 0)
+    with book.db:
+        book.db.execute('INSERT INTO accounting_completion VALUES (1,?,?)',
+                        ('2026-12-14T01:00:00.000+00:00', json.dumps(EPOCH)))
+    assert book.last_completion().at == '2026-12-14T01:00:00+00:00'
+
+
+# -- the driver: accepted global completion only --------------------------------------------------------------
+
+def epoch_world(tmp_path, monkeypatch, **options):
+    svc, seat, record, _ = world(tmp_path, monkeypatch, **options)
+    svc.accounting_epoch = EPOCH
+    svc.ledger.begin_catchup(EPOCH)
+    return svc, seat, record
+
+
+def full_job(driver, svc):
+    driver.gate.reject()  # one more full job, as after a rejected one
+    finish(driver, svc)
+    assert driver.scope is None and not driver.invalid
+
+
+def test_a_valid_full_job_records_its_completion_and_an_unchanged_one_records_its_own(tmp_path, monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    notices = []
+    svc.log = lambda *args, **kwargs: notices.append((args, kwargs))
+    driver = Driver()
+    try:
+        finish(driver, svc)
+        assert driver.scope is None and not svc.ledger.catching_up()
+        assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))]
+        clock.at = '2026-12-14T01:00:07+00:00'
+        full_job(driver, svc)  # nothing new to read: its plan has no completion statement, and it is still accepted
+        assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))]
+        before = svc.ledger.db.total_changes
+        full_job(driver, svc)  # the same second: nothing changes
+        assert svc.ledger.db.total_changes == before
+        ended = [kwargs for args, kwargs in notices if args == ('accounting-job-end',)]
+        assert all('completion_recorded' not in item for item in ended), 'no new log field'
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_the_completion_write_is_not_this_jobs_writing(tmp_path, monkeypatch):
+    Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    driver = Driver()
+    try:
+        finish(driver, svc)
+        full_job(driver, svc)
+        assert driver.changed is False, 'Driver.changed counts the applied plan alone'
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_an_epoch_replaced_while_a_job_is_active_records_nothing_for_it(tmp_path, monkeypatch):
+    Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    driver = Driver()
+    callbacks = driver.callbacks
+    replaced = []
+
+    def replace_before_done(service, deadline):
+        if not replaced and any(packet[0] == 'done' for packet, _ in driver.events):
+            service.accounting_epoch = LATER
+            service.ledger.begin_catchup(LATER)
+            replaced.append(True)
+        return callbacks(service, deadline)
+    monkeypatch.setattr(driver, 'callbacks', replace_before_done)
+    try:
+        finish(driver, svc)
+        assert replaced and stored(svc.ledger) == [], 'the old job relabels no pass under either epoch'
+        assert svc.ledger.catching_up(), 'the newer epoch stays pending'
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_a_scoped_job_records_nothing(tmp_path, monkeypatch):
+    Clock(monkeypatch)
+    svc, seat, record = epoch_world(tmp_path, monkeypatch)
+    driver = Driver()
+    try:
+        finish(driver, svc)
+        recorded = stored(svc.ledger)
+        record.write_text(record.read_text() + '\n')  # a record change: the next job is scoped to its seat
+        finish(driver, svc)
+        if driver.scope is not None:
+            assert stored(svc.ledger) == recorded, 'a scoped job is no global completion'
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_a_continuation_completes_under_its_full_jobs_epoch_and_not_after_the_epoch_moves(tmp_path, monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, changed, other = two_seats(tmp_path, monkeypatch)
+    svc.accounting_epoch = EPOCH
+    svc.ledger.begin_catchup(EPOCH)
+    starts = []
+
+    class Moved(Driver):
+        def start(self, service):
+            starts.append(self.scope)
+            super().start(service)
+            if len(starts) == 1:
+                fresh_start(changed)  # the changed seat starts fresh while the full job reads it
+    driver = Moved()
+    try:
+        finish(driver, svc)
+        assert starts == [None] and driver.retry_seats == {changed.name}
+        assert stored(svc.ledger) == [], 'a full job with a moved seat is not yet a completion'
+        clock.at = '2026-12-14T01:00:09+00:00'
+        finish(driver, svc)
+        assert starts == [None, {changed.name}] and driver.full_continuation is None
+        assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))], 'the emptied continuation, under its epoch'
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_an_epoch_replaced_mid_continuation_records_nothing(tmp_path, monkeypatch):
+    Clock(monkeypatch)
+    svc, changed, other = two_seats(tmp_path, monkeypatch)
+    svc.accounting_epoch = EPOCH
+    svc.ledger.begin_catchup(EPOCH)
+    starts = []
+
+    class Moved(Driver):
+        def start(self, service):
+            starts.append(self.scope)
+            if len(starts) == 2:  # the service replaces its epoch before the retry
+                service.accounting_epoch = LATER
+                service.ledger.begin_catchup(LATER)
+            super().start(service)
+            if len(starts) == 1:
+                fresh_start(changed)
+    driver = Moved()
+    try:
+        finish(driver, svc)
+        finish(driver, svc)
+        assert len(starts) >= 2 and stored(svc.ledger) == []
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_an_error_after_the_commit_keeps_the_accepted_completion(tmp_path, monkeypatch):
+    Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    driver = Driver()
+    real = driver.gate.finish
+    raised = []
+
+    def fail_once(*args, **kwargs):
+        if not raised:
+            raised.append(True)
+            raise OSError('synthetic failure after the commit')
+        return real(*args, **kwargs)
+    monkeypatch.setattr(driver.gate, 'finish', fail_once)
+    try:
+        for _ in range(4000):
+            driver.step(svc)
+            if raised and not driver.active:
+                break
+        assert raised and stored(svc.ledger), 'accepted at its commit, whatever followed'
+        assert svc.ledger.catching_up(), 'the failure path asks for a catch-up again, truthfully'
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+# -- the synchronous full pass -----------------------------------------------------------------------------
+
+def test_the_synchronous_full_pass_records_and_a_partial_one_does_not(tmp_path, monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, seat, record = epoch_world(tmp_path, monkeypatch)
+    svc.account_records(source_records={seat.name: []}, source_screens={})
+    assert stored(svc.ledger) == [], 'a pass over named sources is not global'
+    svc.account_records()
+    assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))]
+    svc.ledger.close()
+
+
+# -- the crew view ---------------------------------------------------------------------------------------------
+
+def crew_book(tmp_path, *, at=None, epoch=EPOCH, current=EPOCH):
+    path = tmp_path / 'crew' / 'runtime' / 'ledger.sqlite'
+    path.parent.mkdir(parents=True)
+    with Ledger(path) as book:
+        progress(book, current, 0)
+        if at is not None:
+            with book.db:
+                book.db.execute('INSERT INTO accounting_completion VALUES (1,?,?)', (at, json.dumps(epoch)))
+    return path.parent.parent
+
+
+def test_the_view_reads_the_completion_with_its_figures_and_says_what_it_means(tmp_path):
+    folder = crew_book(tmp_path, at='2026-12-14T01:00:00+00:00')
+    read = crew_ledger._read(folder, 'order', 2.0)
+    assert read['available'] and read['completion'].at == '2026-12-14T01:00:00+00:00'
+    item = dict(crew='crew', available=True, reason=None, last_accounting=read['completion'].at,
+                last_accounting_unavailable=None, last_accounting_current_epoch=True, accounting_pending=False,
+                newest_turn_end=None, newest_turn_end_unavailable='no turn has ended', gaps=read['gaps'], rows=[])
+    text = '\n'.join(crew_ledger.render(dict(by='order', crews=[item])))
+    assert crew_ledger.COMPLETED.format(at='2026-12-14T01:00:00+00:00') in text
+    earlier = dict(item, last_accounting_current_epoch=False)
+    text = '\n'.join(crew_ledger.render(dict(by='order', crews=[earlier])))
+    assert crew_ledger.EARLIER.format(at='2026-12-14T01:00:00+00:00') in text
+
+
+@pytest.mark.parametrize('at, words', [(None, crew_ledger.NO_TIME), ('garbled <script>', crew_ledger.BAD_TIME)])
+def test_absent_and_malformed_are_told_apart_and_nothing_stored_is_echoed(tmp_path, at, words):
+    folder = crew_book(tmp_path, at=at)
+    read = crew_ledger._read(folder, 'order', 2.0)
+    item = dict(crew='crew', available=True, reason=None, last_accounting=read['completion'].at,
+                last_accounting_unavailable=(None if read['completion'].at else crew_ledger.NO_TIME
+                                             if read['completion'].reason == COMPLETION_ABSENT else crew_ledger.BAD_TIME),
+                last_accounting_current_epoch=None, accounting_pending=False, newest_turn_end=None,
+                newest_turn_end_unavailable='no turn has ended', gaps=read['gaps'], rows=[])
+    text = '\n'.join(crew_ledger.render(dict(by='order', crews=[item])))
+    assert words in text and 'garbled' not in text
+
+
+def test_a_commit_between_the_reads_is_read_again_and_a_second_one_gives_the_fixed_busy_result(tmp_path, monkeypatch):
+    folder = crew_book(tmp_path, at='2026-12-14T01:00:00+00:00')
+    path = folder / 'runtime' / 'ledger.sqlite'
+    real = crew_ledger._readings
+    commits = []
+
+    def commit_during(book, by, times):
+        result = real(book, by)
+        if len(commits) < times:
+            other = sqlite3.connect(path)
+            other.execute("UPDATE accounting_completion SET completed_at='2026-12-14T01:00:0%d+00:00'" % (len(commits) + 1))
+            other.commit()
+            other.close()
+            commits.append(True)
+        return result
+
+    monkeypatch.setattr(crew_ledger, '_readings', lambda book, by: commit_during(book, by, 1))
+    read = crew_ledger._read(folder, 'order', 2.0)
+    assert read['available'] and read['completion'].at == '2026-12-14T01:00:01+00:00', 'paired after the commit'
+    commits.clear()
+    monkeypatch.setattr(crew_ledger, '_readings', lambda book, by: commit_during(book, by, 2))
+    read = crew_ledger._read(folder, 'order', 2.0)
+    assert read == dict(available=False, reason=crew_ledger.CHANGED)
+
+
+def test_a_commit_outside_the_reads_pairs_nothing_falsely(tmp_path):
+    folder = crew_book(tmp_path, at='2026-12-14T01:00:00+00:00')
+    path = folder / 'runtime' / 'ledger.sqlite'
+    other = sqlite3.connect(path)
+    other.execute("UPDATE accounting_completion SET completed_at='2026-12-14T01:05:00+00:00'")
+    other.commit()
+    other.close()
+    read = crew_ledger._read(folder, 'order', 2.0)
+    assert read['available'] and read['completion'].at == '2026-12-14T01:05:00+00:00'
