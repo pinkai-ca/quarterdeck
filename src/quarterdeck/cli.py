@@ -2263,7 +2263,7 @@ def cmd_service(args: argparse.Namespace) -> str | None:
 
 def cmd_ledger(args: argparse.Namespace) -> Reading:
     ship = load_ship(args)
-    if getattr(args, 'crews', False) or getattr(args, 'crew', None):
+    if getattr(args, 'crews', False) or getattr(args, 'crew', None) is not None:  # presence: an empty --crew too
         from . import crew_ledger
         if not args.crews or args.tools or getattr(args, 'recover', False) or getattr(args, 'clear_recovery', False):
             raise ShipError(crew_ledger.ALONE)

@@ -226,8 +226,55 @@ def test_refusals_name_their_reason(fleet, capsys, monkeypatch, env, ship_key, a
     assert words in err
 
 
-def test_crew_without_crews_is_refused(fleet, capsys):
-    assert 'is read with --crews' in run(capsys, fleet['office'], 'ledger', '--crew', 'alpha', ok=False)
+@pytest.mark.parametrize('value', ['alpha', ''])
+def test_crew_without_crews_is_refused_even_when_empty(fleet, capsys, value):
+    err = run(capsys, fleet['office'], 'ledger', '--crew', value, ok=False)
+    assert 'is read with --crews' in err
+    err = run(capsys, fleet['alpha'], 'ledger', '--crew', value, ok=False)
+    assert 'is read with --crews' in err, 'never the ordinary local ledger'
+
+
+def test_an_empty_crew_with_crews_names_no_crew(fleet, capsys):
+    err = run(capsys, fleet['office'], 'ledger', '--crews', '--crew', '', ok=False)
+    assert 'an empty --crew names no crew of this project' in err
+
+
+@pytest.mark.parametrize('value, pending', [(1, True), (0, False), (2, None), ('yes', None), (1.5, None),
+                                            (-1, None)])
+def test_only_the_literal_pending_flag_says_accounting_pending(fleet, capsys, value, pending):
+    path = fleet['beta'] / 'runtime' / 'ledger.sqlite'
+    with Ledger(path) as book:
+        book.begin_catchup('synthetic epoch')
+    db = sqlite3.connect(path)
+    db.execute('UPDATE accounting_progress SET pending=? WHERE singleton=1', (value,))
+    db.commit()
+    db.close()
+    item = crews_of(run(capsys, fleet['office'], 'ledger', '--crews', '--crew', 'beta'))['beta']
+    assert item['accounting_pending'] is pending
+    text = run(capsys, fleet['office'], 'ledger', '--crews', '--crew', 'beta', json_out=False)
+    assert ('Accounting pending' in text) is (pending is True)
+
+
+def test_a_book_without_a_progress_row_implies_nothing(fleet, capsys):
+    item = crews_of(run(capsys, fleet['office'], 'ledger', '--crews', '--crew', 'beta'))['beta']
+    assert item['accounting_pending'] is None
+    assert 'Accounting pending' not in run(capsys, fleet['office'], 'ledger', '--crews', '--crew', 'beta',
+                                           json_out=False)
+
+
+def test_a_null_row_key_gets_no_subject_and_renders(fleet):
+    from quarterdeck.ledger import Row
+    office = shipmod.load(fleet['office'])
+    assert crew_ledger._order_of(None) is None
+    assert crew_ledger._subjects(office, {'desk'}, [None, fleet['desk_order'].id]) == {
+        fleet['desk_order'].id: DESK_SUBJECT}
+    row = crew_ledger._row(Row(None, 1, 0, 0, 0, 0, None, 0, 0, 0.0, None, 0), None)
+    assert row['key'] is None
+    lines = crew_ledger.render(dict(by='order', crews=[dict(
+        crew='beta', available=True, reason=None, last_accounting=None, running_read=False, accounting_pending=None,
+        newest_turn_end=None, newest_turn_end_unavailable='no turn has ended',
+        gaps=dict(unknown_pool_turns=0, unreadable_records=0, unread_spans=0, stream_row_limits=0), rows=[row])]))
+    assert any(line.startswith('[no key]') for line in lines)
 
 
 def test_a_jailed_desk_is_refused_in_words_that_name_the_coming_view(fleet, capsys, monkeypatch):

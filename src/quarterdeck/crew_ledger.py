@@ -76,11 +76,12 @@ def _crews(office: shipmod.Ship, project: Path, named: str | None) -> list[Path]
     folders = [file.parent for file in fleet.declaration_files(office, include_office=False)]
     if named is None:
         return folders
+    refused = ShipError(NO_CREW.format(name=named or 'an empty --crew'))
     if not shipmod.valid_name(named) or '@' in named or named == 'office':
-        raise ShipError(NO_CREW.format(name=named))
+        raise refused
+    if fleet.address_folder(project, named) not in folders:
+        raise refused
     folder = fleet.address_folder(project, named)
-    if folder not in folders:
-        raise ShipError(NO_CREW.format(name=named))
     return [folder]
 
 
@@ -96,11 +97,15 @@ def _no_link(path: Path, *, directory: bool = False, allow_missing: bool = False
 
 
 def _pending(book: Ledger) -> bool | None:
-    """The book's own pending flag: True or False where it says, None where it holds none. None is no currency."""
+    """The book's own pending flag, literally: True for the writer's 1, False for its 0, and None where the book holds
+    no flag or any other value. Neither False nor None says the figures are current."""
     if not book.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounting_progress'").fetchone():
         return None
     row = book.db.execute('SELECT pending FROM accounting_progress WHERE singleton=1').fetchone()
-    return None if row is None else bool(row[0])
+    value = row[0] if row is not None else None
+    if type(value) is not int or value not in (0, 1):
+        return None
+    return value == 1
 
 
 def _newest(book: Ledger) -> tuple[str | None, str | None]:
@@ -120,7 +125,9 @@ def _newest(book: Ledger) -> tuple[str | None, str | None]:
     return latest.isoformat(), None
 
 
-def _order_of(key: str) -> str | None:
+def _order_of(key) -> str | None:
+    if not isinstance(key, str):
+        return None  # a NULL key, as an old book without attribution can give: no subject, never a failure
     key = key.removeprefix('pending: ')
     return key if key.startswith('ord-') else None
 
@@ -261,4 +268,7 @@ def render(data: dict) -> list[str]:
 
 
 def _as_row(item: dict) -> Row:
-    return Row(**{name: item[name] for name in ROW_FIELDS})
+    shown = {name: item[name] for name in ROW_FIELDS}
+    if shown['key'] is None:
+        shown['key'] = '[no key]'  # a NULL key from an old book; the JSON keeps it null, as the book does
+    return Row(**shown)
