@@ -236,93 +236,107 @@ def open_collector(origin, candidate, executable, *, attempt=1):
     parent = forms.location(origin.runtime, candidate.sha256, attempt)  # a retry's scratch stays in its own folder
     scratch = Path(tempfile.mkdtemp(prefix='witness-', dir=parent))
     try:
-        # The private roots go with the scratch, which its teardown removes: made before the server, every probe and
-        # every program, by the daily live check's own helpers, so that nothing of the operator's home is used.
+        # The private roots live in the scratch from before the server until the attempt's last probe, by the daily
+        # live check's own helpers, so that nothing of the operator's home is used; they go once, with the scratch.
         roots = daily_live.private_roots(scratch)
     except OSError as error:
         shutil.rmtree(scratch)
         raise qualification.LaunchFailed(qualification.CAUSE_PRIVATE_SERVER, error) from None
     home = {}
-    # Every version probe of this attempt, in this process or in its seat's own qd, runs with the private roots.
-    with version_reading.private_roots(roots, str(scratch)), ExitStack() as cleanup, ExitStack() as finish:
-        collector = None
-
-        def save_shapes():
-            data = collector.diagnostics() if collector is not None else shapes.diagnostics()
-            with releases._directory(parent, 0o700) as attempt:
-                _publish(attempt, RECORD_SHAPES, forms.canonical(data))
-
-        # Both the explicit close step and an early exit save the reading before
-        # temporary_seat retires its home. The coordinator drops it on success.
-        finish.callback(cleanup.close)
-        finish.callback(save_shapes)
-
-        def save_home():
-            """The stages' fixed verdicts, read before the scratch that holds them is removed; a stage that left none
-            reads 'not observed', never 'private'. A file of its own: the attempt's other evidence keeps its shape."""
-            try:
-                home.setdefault('server', daily_live.NOT_OBSERVED)
-                home['probes'] = daily_live.recorded_verdicts(scratch, 'probe')
-                home['launch'] = daily_live.recorded_verdicts(scratch, 'launch')
-            except Exception:
-                home.update(dict.fromkeys(HOME_STAGES, daily_live.NOT_OBSERVED))
-            with releases._directory(parent, 0o700) as attempt:
-                _publish(attempt, PRIVATE_HOME, forms.canonical(
-                    {'contract': forms.CONTRACT, 'home': {stage: home[stage] for stage in HOME_STAGES}}))
-
-        finish.callback(save_home)
+    try:
+        # Every version probe of this attempt, in this process or in its seat's own qd, runs with the private roots.
+        with version_reading.private_roots(roots, str(scratch)), ExitStack() as cleanup, ExitStack() as finish:
+            yield from _collect_privately(origin, candidate, executable, parent, scratch, roots, home, cleanup,
+                                          finish)
+    finally:
+        # After the last operation of the attempt, its operator check included: the verdicts, then the scratch once.
         try:
-            tmux = Tmux.private(origin.runtime, use_environment=False, environment=private_environment(scratch, roots))
-        except TmuxError as error:
-            shutil.rmtree(scratch)
-            if isinstance(error, PrivateTmuxPathTooLong):
-                raise Stop(PRIVATE_PATH_TOO_LONG) from None
-            raise qualification.LaunchFailed(qualification.CAUSE_PRIVATE_SERVER, error) from None
-
-        def close_server():
-            if not tmux.close():
-                raise Stop('private cleanup unconfirmed')  # a fenced origin's lease still names it
-            if private_retained(scratch / 'ship'):
-                # A renewal not yet carried, or a seat not proved ended: the scratch and its binding stay, so the
-                # fence can still carry it (qd down, settlement or the lease); the attempt never clears it itself.
-                raise Stop(PRIVATE_RENEWAL_HELD)
-            shutil.rmtree(scratch)
-            from .. import pool_fence
-
-            pool_fence.release_nested(scratch / 'ship')
-
-        cleanup.callback(close_server)
-        with releases._directory(parent, 0o700) as attempt:
-            _publish(attempt, 'socket.json', forms.canonical({'contract': forms.CONTRACT, 'socket': tmux.socket}))
-        host = cleanup.enter_context(private_seat(origin, candidate, executable, tmux=tmux, folder=scratch / 'ship',
-                                                  geometry=evidence.GEOMETRY))
-        home['server'] = daily_live.server_verdict(tmux, roots, scratch)  # its server is up; no program has started
-        if home['server'] == 'not private':
-            raise Stop(PRIVATE_HOME_UNPROVED)  # judged before anything runs: nothing ran outside its roots
-        pin = origin.program_pins[forms.PROGRAM]
-        baseline = forms.Artifact(releases._active_version(pin), pin.sha256)
-        collector = Collector(host, finish.close, baseline, forms.Artifact(candidate.version, candidate.sha256),
-                              operator_program, origin=origin)
-        finish.callback(collector.measure_usage)
-        try:
-            yield collector
+            save_home(parent, scratch, home)
         finally:
-            stopped = sys.exception()
-            collector.note_launch(stopped)  # before finish.close saves the shapes: a failed start is named in them
-            if (isinstance(stopped, Stop) and str(stopped) in GUARD_STOPS and collector.baseline_ready
-                    and collector.baseline_attempt['stage'] == 'not reached'):
-                # The coordinator checked its guard before it could issue the baseline input reservation.
-                collector.baseline_attempt.update(stage='guard', hold=str(stopped))
-            try:
-                finish.close()
-            except Exception as error:
-                if isinstance(stopped, Stop) and collector.baseline_attempt['hold'] == str(stopped):
-                    raise error from stopped
-                raise
-            if collector.operator_before is not None and collector.operator_after is None:
-                collector.check_operator()
-            if 'not private' in home.values():  # a probe or a launch judged outside its roots names itself first
-                raise Stop(PRIVATE_HOME_UNPROVED) from stopped
+            if not os.path.lexists(scratch / 'ship'):  # a held renewal keeps its private ship, and the scratch
+                shutil.rmtree(scratch)
+        if 'not private' in home.values():  # a stage judged outside its roots names itself first
+            raise Stop(PRIVATE_HOME_UNPROVED) from sys.exception()
+
+
+def save_home(parent: Path, scratch: Path, home: dict) -> None:
+    """The stages' fixed verdicts, read from the scratch that holds them before it is removed; a stage that left none
+    reads 'not observed', never 'private'. A file of its own: the attempt's other evidence keeps its shape."""
+    try:
+        home.setdefault('server', daily_live.NOT_OBSERVED)
+        home['probes'] = daily_live.recorded_verdicts(scratch, 'probe')
+        home['launch'] = daily_live.recorded_verdicts(scratch, 'launch')
+    except Exception:
+        home.update(dict.fromkeys(HOME_STAGES, daily_live.NOT_OBSERVED))
+    with releases._directory(parent, 0o700) as attempt:
+        _publish(attempt, PRIVATE_HOME, forms.canonical(
+            {'contract': forms.CONTRACT, 'home': {stage: home[stage] for stage in HOME_STAGES}}))
+
+
+def _collect_privately(origin, candidate, executable, parent, scratch, roots, home, cleanup, finish):
+    """The collector's own lifetime inside the attempt's private roots: its server and seat end at its close step or
+    its exit, before the remote cleanup is proved; the private ship goes with them, the private roots stay."""
+    collector = None
+
+    def save_shapes():
+        data = collector.diagnostics() if collector is not None else shapes.diagnostics()
+        with releases._directory(parent, 0o700) as attempt:
+            _publish(attempt, RECORD_SHAPES, forms.canonical(data))
+
+    # Both the explicit close step and an early exit save the reading before
+    # temporary_seat retires its home. The coordinator drops it on success.
+    finish.callback(cleanup.close)
+    finish.callback(save_shapes)
+    try:
+        tmux = Tmux.private(origin.runtime, use_environment=False, environment=private_environment(scratch, roots))
+    except TmuxError as error:
+        if isinstance(error, PrivateTmuxPathTooLong):
+            raise Stop(PRIVATE_PATH_TOO_LONG) from None
+        raise qualification.LaunchFailed(qualification.CAUSE_PRIVATE_SERVER, error) from None
+
+    def close_server():
+        if not tmux.close():
+            raise Stop('private cleanup unconfirmed')  # a fenced origin's lease still names it
+        if private_retained(scratch / 'ship'):
+            # A renewal not yet carried, or a seat not proved ended: the scratch and its binding stay, so the
+            # fence can still carry it (qd down, settlement or the lease); the attempt never clears it itself.
+            raise Stop(PRIVATE_RENEWAL_HELD)
+        if os.path.lexists(scratch / 'ship'):
+            shutil.rmtree(scratch / 'ship')  # the private ship; its roots stay until the attempt's last probe
+        from .. import pool_fence
+
+        pool_fence.release_nested(scratch / 'ship')
+
+    cleanup.callback(close_server)
+    with releases._directory(parent, 0o700) as attempt:
+        _publish(attempt, 'socket.json', forms.canonical({'contract': forms.CONTRACT, 'socket': tmux.socket}))
+    host = cleanup.enter_context(private_seat(origin, candidate, executable, tmux=tmux, folder=scratch / 'ship',
+                                              geometry=evidence.GEOMETRY))
+    home['server'] = daily_live.server_verdict(tmux, roots, scratch)  # its server is up; no program has started
+    if home['server'] == 'not private':
+        raise Stop(PRIVATE_HOME_UNPROVED)  # judged before anything runs: nothing ran outside its roots
+    pin = origin.program_pins[forms.PROGRAM]
+    baseline = forms.Artifact(releases._active_version(pin), pin.sha256)
+    collector = Collector(host, finish.close, baseline, forms.Artifact(candidate.version, candidate.sha256),
+                          operator_program, origin=origin)
+    finish.callback(collector.measure_usage)
+    try:
+        yield collector
+    finally:
+        stopped = sys.exception()
+        collector.note_launch(stopped)  # before finish.close saves the shapes: a failed start is named in them
+        if (isinstance(stopped, Stop) and str(stopped) in GUARD_STOPS and collector.baseline_ready
+                and collector.baseline_attempt['stage'] == 'not reached'):
+            # The coordinator checked its guard before it could issue the baseline input reservation.
+            collector.baseline_attempt.update(stage='guard', hold=str(stopped))
+        try:
+            finish.close()
+        except Exception as error:
+            if isinstance(stopped, Stop) and collector.baseline_attempt['hold'] == str(stopped):
+                raise error from stopped
+            raise
+        if collector.operator_before is not None and collector.operator_after is None:
+            collector.check_operator()  # inside the private roots, which outlive the server and the seat
 
 
 def private_environment(scratch: Path, roots: dict[str, str]) -> dict[str, str]:

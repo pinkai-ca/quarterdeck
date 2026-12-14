@@ -205,6 +205,11 @@ service environment. Its HOME, XDG roots and every program's home variable
 are private roots inside the attempt's scratch instead, made by the daily
 live check's own helpers (`daily_live.private_roots`) before the server, and
 carried with their two markers to every version probe and to the start gate.
+The server and the seat end at the close step, before the remote cleanup is
+proved, and the private ship goes with them; the roots stay through the
+attempt's last probe, the operator check after the close included, and go
+once with the scratch after the verdicts are saved. A held renewal keeps its
+private ship and the scratch, as before.
 The server's environment is judged once it is up and before any program
 starts; `not private` there holds the attempt as `private home not in place`,
 as does a probe or a launch judged `not private`. The verdicts by stage
