@@ -5,7 +5,8 @@ changes, and nothing is read again to explain one."""
 from __future__ import annotations
 
 import json
-import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -148,10 +149,14 @@ def test_a_proved_turn_has_no_label_and_reads_each_source_once(monkeypatch):
 
 
 def log_lines(runtime: Path, event: str) -> list[dict]:
+    """The named event's lines, each without its time stamp, so a test can compare every other field exactly."""
     log = runtime / 'log' / 'service.jsonl'
     if not log.exists():
         return []
-    return [line for line in map(json.loads, log.read_text().splitlines()) if line['event'] == event]
+    lines = [line for line in map(json.loads, log.read_text().splitlines()) if line['event'] == event]
+    for line in lines:
+        assert isinstance(line.pop('at'), str)
+    return lines
 
 
 def counted_seat(runtime):
@@ -159,15 +164,13 @@ def counted_seat(runtime):
 
 
 @pytest.mark.parametrize('path', ['direct', 'queued'])
-def test_a_refused_counted_recheck_logs_its_fixed_label_and_path(tmp_path, monkeypatch, path):
+def test_a_refused_counted_recheck_logs_its_fixed_label_and_path_and_no_seat(tmp_path, monkeypatch, path):
     monkeypatch.setattr(handoff_refresh, '_can_take_over', lambda seat, acting: True)
     monkeypatch.setattr(compaction, 'manual_ready_refusal', lambda *a: 'record-prefix')
     with post.shared_limit(handoff_refresh.POST_LIMIT), post.limit_label(path):
         assert handoff_refresh._counted_takeover(counted_seat(tmp_path), None, {}, None, None, None) is False
-    [line] = log_lines(tmp_path, 'counted-fresh-refused')
-    assert {key: line[key] for key in ('seat', 'path', 'reason')} == {'seat': 'worker-1', 'path': path,
-                                                                      'reason': 'record-prefix'}
-    assert set(line) == {'at', 'event', 'seat', 'path', 'reason'}, 'fixed labels only'
+    assert log_lines(tmp_path, 'counted-fresh-refused') == [
+        {'event': 'counted-fresh-refused', 'path': path, 'reason': 'record-prefix'}]
 
 
 def test_a_takeover_the_act_may_not_make_is_named_without_reading_the_proof(tmp_path, monkeypatch):
@@ -175,8 +178,8 @@ def test_a_takeover_the_act_may_not_make_is_named_without_reading_the_proof(tmp_
     monkeypatch.setattr(compaction, 'manual_ready_refusal',
                         lambda *a: pytest.fail('the proof is not read where the act may not take over'))
     assert handoff_refresh._counted_takeover(counted_seat(tmp_path), None, {}, None, None, None) is False
-    [line] = log_lines(tmp_path, 'counted-fresh-refused')
-    assert (line['reason'], line['path']) == ('takeover-not-allowed', None)
+    assert log_lines(tmp_path, 'counted-fresh-refused') == [
+        {'event': 'counted-fresh-refused', 'path': None, 'reason': 'takeover-not-allowed'}]
 
 
 def test_a_proved_takeover_logs_nothing(tmp_path, monkeypatch):
@@ -187,52 +190,121 @@ def test_a_proved_takeover_logs_nothing(tmp_path, monkeypatch):
     assert log_lines(tmp_path, 'counted-fresh-refused') == []
 
 
-def hold_admission(runtime, seat, release: threading.Event, taken: threading.Event):
-    with ship_locks.held(post._admission_lock(runtime, seat), 'generated holder', wait=1.0):
-        taken.set()
-        release.wait(10)
+def test_a_refusal_whose_log_cannot_be_written_decides_the_same(tmp_path, monkeypatch):
+    from quarterdeck import servicectl
+
+    def unwritable(*a, **k):
+        raise OSError('generated')
+    monkeypatch.setattr(servicectl, 'append_log', unwritable)
+    monkeypatch.setattr(handoff_refresh, '_can_take_over', lambda seat, acting: True)
+    monkeypatch.setattr(compaction, 'manual_ready_refusal', lambda *a: 'posting-turn')
+    assert handoff_refresh._counted_takeover(counted_seat(tmp_path), None, {}, None, None, None) is False
 
 
-def contended(runtime, seat, *, for_seconds):
-    release, taken = threading.Event(), threading.Event()
-    holder = threading.Thread(target=hold_admission, args=(runtime, seat, release, taken))
-    holder.start()
-    assert taken.wait(5)
-    if for_seconds is not None:
-        threading.Timer(for_seconds, release.set).start()
-    return holder, release
+class Clock:
+    """An injected monotonic clock for post: time moves only when a test or the generated lock moves it."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):  # everything else of time, as post has it
+        return getattr(time, name)
 
 
-def test_a_contended_admission_logs_its_actual_wait_against_the_budget_left(tmp_path):
-    holder, release = contended(tmp_path, 'worker-1', for_seconds=0.4)
-    try:
-        with post.shared_limit(5.0), post.limit_label('queued'):
+class GeneratedLock:
+    """ship_locks.held for a generated contended lock: it takes ``waits`` seconds of the injected clock to be
+    admitted, or, when ``busy``, spends its whole bound and refuses as the real lock does. No real time passes."""
+
+    def __init__(self, clock, *, waits=0.0, busy=False):
+        self.clock, self.waits, self.busy = clock, waits, busy
+        self.bounds, self.entered, self.released = [], 0, 0
+
+    @contextmanager
+    def held(self, lock, what, *, wait=ship_locks.WAIT, shared=False, create=True):
+        self.bounds.append(wait)
+        if self.busy:
+            self.clock.now += wait
+            raise ship_locks.Busy(f'{what}: generated contention')
+        self.clock.now += self.waits
+        self.entered += 1
+        try:
+            yield 7
+        finally:
+            self.released += 1
+
+
+def generated(monkeypatch, **kwargs):
+    clock = Clock()
+    monkeypatch.setattr(post, 'time', clock)
+    lock = GeneratedLock(clock, **kwargs)
+    monkeypatch.setattr(ship_locks, 'held', lock.held)
+    return clock, lock
+
+
+def test_a_contended_admission_logs_its_actual_wait_against_the_whole_budget(tmp_path, monkeypatch):
+    _, lock = generated(monkeypatch, waits=0.4)
+    with post.shared_limit(5.0), post.limit_label('queued'):
+        with post.admission(tmp_path, 'worker-1'):
+            assert (lock.entered, lock.released) == (1, 0)
+    assert (lock.bounds, lock.released) == ([5.0], 1)
+    assert log_lines(tmp_path, 'counted-fresh-admission') == [
+        {'event': 'counted-fresh-admission', 'path': 'queued', 'outcome': 'admitted',
+         'waited_s': 0.4, 'bound_s': 5.0, 'budget_s': 5.0}]
+
+
+def test_the_budget_logged_is_what_the_act_had_left_when_the_wait_began(tmp_path, monkeypatch):
+    clock, lock = generated(monkeypatch, waits=0.5)
+    with post.shared_limit(5.0), post.limit_label('direct'):
+        clock.now += 3.25  # the act's checks spent part of its budget first
+        with post.admission(tmp_path, 'worker-1'):
+            pass
+    assert lock.bounds == [1.75], 'the budget bounds the wait, as before'
+    assert log_lines(tmp_path, 'counted-fresh-admission') == [
+        {'event': 'counted-fresh-admission', 'path': 'direct', 'outcome': 'admitted',
+         'waited_s': 0.5, 'bound_s': 1.75, 'budget_s': 1.75}]
+
+
+def test_an_admission_busy_for_its_whole_budget_logs_the_wait_and_stays_busy(tmp_path, monkeypatch):
+    _, lock = generated(monkeypatch, busy=True)
+    with post.shared_limit(0.3), post.limit_label('direct'):
+        with pytest.raises(ship_locks.Busy):
             with post.admission(tmp_path, 'worker-1'):
-                pass
-    finally:
-        release.set()
-        holder.join(5)
-    [line] = log_lines(tmp_path, 'counted-fresh-admission')
-    assert (line['seat'], line['path'], line['outcome']) == ('worker-1', 'queued', 'admitted')
-    assert 0.3 <= line['waited_s'] < 5.0
-    assert 4.5 < line['budget_s'] <= 5.0, 'the budget that remained when the wait began'
-    assert line['bound_s'] <= line['budget_s'] + 0.01, 'the budget bounds the wait, as before'
-    assert set(line) == {'at', 'event', 'seat', 'path', 'outcome', 'waited_s', 'bound_s', 'budget_s'}
+                pytest.fail('a busy post admits nothing')
+    assert (lock.bounds, lock.entered) == ([0.3], 0)
+    assert log_lines(tmp_path, 'counted-fresh-admission') == [
+        {'event': 'counted-fresh-admission', 'path': 'direct', 'outcome': 'busy',
+         'waited_s': 0.3, 'bound_s': 0.3, 'budget_s': 0.3}]
 
 
-def test_an_admission_busy_for_its_whole_budget_logs_the_wait_and_stays_busy(tmp_path):
-    holder, release = contended(tmp_path, 'worker-1', for_seconds=None)
-    try:
-        with post.shared_limit(0.3), post.limit_label('direct'):
-            with pytest.raises(ship_locks.Busy):
-                with post.admission(tmp_path, 'worker-1'):
-                    pass
-    finally:
-        release.set()
-        holder.join(5)
-    [line] = log_lines(tmp_path, 'counted-fresh-admission')
-    assert (line['path'], line['outcome']) == ('direct', 'busy')
-    assert line['budget_s'] <= 0.3 and line['waited_s'] >= line['bound_s'] - 0.01
+def test_an_admission_whose_log_cannot_be_written_is_admitted_and_released_as_ever(tmp_path, monkeypatch):
+    from quarterdeck import servicectl
+
+    def unwritable(*a, **k):
+        raise OSError('generated')
+    _, lock = generated(monkeypatch, waits=0.1)
+    monkeypatch.setattr(servicectl, 'append_log', unwritable)
+    admitted = []
+    with post.shared_limit(5.0), post.limit_label('queued'):
+        with post.admission(tmp_path, 'worker-1'):
+            admitted.append(True)
+    assert admitted == [True] and (lock.entered, lock.released) == (1, 1)
+
+
+def test_an_unexpected_log_error_still_releases_the_admission(tmp_path, monkeypatch):
+    from quarterdeck import servicectl
+
+    def broken(*a, **k):
+        raise RuntimeError('generated')
+    _, lock = generated(monkeypatch, waits=0.1)
+    monkeypatch.setattr(servicectl, 'append_log', broken)
+    with post.shared_limit(5.0), post.limit_label('queued'):
+        with pytest.raises(RuntimeError):
+            with post.admission(tmp_path, 'worker-1'):
+                pytest.fail('not reached: the error comes before the act is admitted')
+    assert (lock.entered, lock.released) == (1, 1), 'the admission never stays held'
 
 
 def test_once_the_act_owns_its_post_the_budget_is_logged_as_lifted(tmp_path):
@@ -243,11 +315,13 @@ def test_once_the_act_owns_its_post_the_budget_is_logged_as_lifted(tmp_path):
             with post.admission(tmp_path, 'desk'):
                 pass
     first, second = log_lines(tmp_path, 'counted-fresh-admission')
-    assert (first['seat'], second['seat']) == ('worker-1', 'desk')
-    assert first['budget_s'] is not None and second['budget_s'] is None
+    assert set(first) == set(second) == {'event', 'path', 'outcome', 'waited_s', 'bound_s', 'budget_s'}
+    assert (first['outcome'], second['outcome']) == ('admitted', 'admitted')
+    assert isinstance(first['budget_s'], float) and second['budget_s'] is None
 
 
-def test_no_admission_line_without_a_named_act(tmp_path):
+def test_no_admission_line_without_a_named_act(tmp_path, monkeypatch):
+    generated(monkeypatch, waits=0.2)
     with post.admission(tmp_path, 'worker-1'):
         pass
     with post.shared_limit(5.0):

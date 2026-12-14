@@ -1124,12 +1124,12 @@ def _counted_takeover(seat, acting, data, store, selected, screen) -> bool:
 
 
 def _log_counted_refusal(seat, label: str) -> None:
-    """One line in the service's log when the counted recheck refuses a manual takeover (compaction_hold): the fixed
-    label of the first predicate that differed, as the deciding evaluation gave it, and the act's path where it runs
+    """One line in the service's log when the counted recheck refuses a manual takeover (compaction_hold), with no
+    seat name: the fixed label of the first predicate that differed, as the deciding evaluation gave it, and the act's path where it runs
     under its labelled limit. Nothing is read again to explain it; a log that cannot be written changes nothing."""
     from .servicectl import append_log
     try:
-        append_log(seat.ship.runtime, 'counted-fresh-refused', seat=seat.name, path=post.limit_name(), reason=label)
+        append_log(seat.ship.runtime, 'counted-fresh-refused', path=post.limit_name(), reason=label)
     except OSError:
         pass
 

@@ -292,14 +292,14 @@ def limit_name() -> str | None:
     return limit.get('label') if limit is not None else None
 
 
-def _log_admission_wait(runtime: Path, seat: str, label: str, began: float, budget: float | None, bound: float,
+def _log_admission_wait(runtime: Path, label: str, began: float, budget: float | None, bound: float,
                         outcome: str) -> None:
     """One line in the service's log: a named act's admission, its actual wait, the bound it waited under and the
     shared budget that remained when it began (None once the act owns its post and the budget is lifted). Fixed labels
-    and seconds only; a log that cannot be written changes nothing."""
+    and seconds only, no seat name; a log that cannot be written changes nothing."""
     from .servicectl import append_log
     try:
-        append_log(runtime, 'counted-fresh-admission', seat=seat, path=label, outcome=outcome,
+        append_log(runtime, 'counted-fresh-admission', path=label, outcome=outcome,
                    waited_s=round(time.monotonic() - began, 3), bound_s=round(bound, 3),
                    budget_s=None if budget is None else round(budget, 3))
     except OSError:
@@ -377,13 +377,13 @@ def _held(runtime: Path, seat: str, wait: float | None):
         if spent is not None:
             spent[seat] = PASS_WAIT  # its share is spent: later tries in this pass do not wait
         if label is not None:
-            _log_admission_wait(runtime, seat, label, began, budget, seconds, 'busy')
+            _log_admission_wait(runtime, label, began, budget, seconds, 'busy')
         raise
     if spent is not None:
         spent[seat] = spent.get(seat, 0.0) + (time.monotonic() - began)
-    if label is not None:
-        _log_admission_wait(runtime, seat, label, began, budget, seconds, 'admitted')
-    with stack:
+    with stack:  # the admission is released whatever the log line meets
+        if label is not None:
+            _log_admission_wait(runtime, label, began, budget, seconds, 'admitted')
         yield descriptor
 
 
