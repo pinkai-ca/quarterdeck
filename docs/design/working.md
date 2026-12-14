@@ -22,6 +22,7 @@ Receipt-bearing output remains strict: `qd inbox --wait` must serialize, write a
 | `run --ci-layout --whole -n 8` | Use the independent repository/environment layout described below. |
 | `run --ci-layout --ci-ordered --whole -n 8` | Measurement only, experimental: the same CI layout with the shared queue (longest known files first, `--maxschedchunk 1`) in place of ci.yml's distribution. The result records `experimental` and never `ci_full_invocation`; it is not a signing run. Without `--ci-layout` it refuses. |
 | `run --jail` | Execute target code inside the tool's bubblewrap boundary. |
+| `select --base B --tip T [--list FILE]... --out DIR` | Compare likely affected test files with one or more lists, without running tests. |
 | `check-selection RUN FILE [FILE ...]` | Compare reviewer-supplied repository-relative test files with the selectors in one saved run. |
 | `catalogue RUN --output tests/testrunner/durations.json` | Write the duration catalogue that orders runs' tests, from one passed whole run. |
 | `keep RUN --reason TEXT` | Retain one run's scratch with its reason. |
@@ -43,6 +44,25 @@ An execution mapping probe disrupted five tests. Require these files when valida
 - `tests/integration/test_testrun_long_path.py`
 - `tests/unit/test_status_profile.py`
 - `tests/unit/test_testrun_stopped_sessions.py`
+
+#### Preview a selection
+
+From the worktree under review, use `python3 -I tests/testrun.py select --base main --tip HEAD --list files.txt --out work/preview`. Both revisions must be available locally. Supply one repository-relative test file or pytest node per line. Blank lines and lines beginning with `#` are ignored. Repeat `--list` for a stack. A full file in any list covers that file. With no list every required file appears in the omissions. To compare a completed run, list all whole files covered by its expanded selection, including files under directories. The preview never expands a supplied node into a whole file or assumes any standing file ran.
+
+`select` reads committed Python blobs and follows imports in reverse across the union of both trees. Roots include changed files, deleted paths and both sides of renames. Dependencies include package initializers, function-local and relative imports, test helpers, enclosing `conftest.py` files, literal pytest plugins and exact references to changed paths or module names. A literal dynamic module name gives a dependency, a static prefix includes all local matches, and an unbounded expression adds a warning without guessing a destination. An unparseable changed production file or a changed parse failure with an empty result selects all tip tests for review.
+
+Use a separate output directory for each comparison. The command replaces its six outputs there. Each text file is sorted with one path per line.
+
+| File | Contents |
+| --- | --- |
+| `required.txt` | Test files present at the tip reached by imports, changed test files and the runner's standing groups present at that tip |
+| `omitted.txt` | Every required file absent from the supplied whole files |
+| `node-only.txt` | Omissions named only by individual nodes |
+| `additions.txt` | Listed test files outside the required set |
+| `missing.txt` | Supplied paths absent from the tip's test files, including helpers |
+| `summary.json` | Resolved revisions, counts, changed sources and tests, selection digest and coverage warnings including unresolved local imports, dynamic imports and absent standing files |
+
+Exit 0 means the preview was produced, even with omissions. Exit 2 indicates unavailable inputs or output. Static dependencies cannot establish execution or outcome. Review warnings and indirect dependencies such as subprocesses and data files separately.
 
 `check-selection` reports the receipt's target commit and lists paths absent from that commit, files missing from the selectors, and files covered only by node selectors. A file or an enclosing directory covers a whole file that exists in the tested commit. Exit 0 means all supplied files have full selector coverage, 1 means at least one file falls into a listed category, and 2 means the comparison is unavailable, for example when the exact commit cannot be read or the receipt uses default discovery without explicit selectors. Consult the run report for execution and outcome.
 

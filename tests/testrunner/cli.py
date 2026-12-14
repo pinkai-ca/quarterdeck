@@ -49,6 +49,15 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--jail', action='store_true',
                    help='run the target\'s code inside bubblewrap, built by this copy of the tool: for a change '
                         'from outside the crew')
+    p = verbs.add_parser('select', help='preview affected tests missing from supplied file lists',
+                         description='Advisory only. Parse imports at two local revisions and include changed tests '
+                                     'and standing files. This does not collect tests or change a run.')
+    p.add_argument('--base', required=True, help='local revision before the change')
+    p.add_argument('--tip', required=True, help='local revision under review')
+    p.add_argument('--list', dest='lists', type=Path, action='append', default=[], metavar='FILE',
+                   help='one repository-relative file or node per line, repeat for additional lists')
+    p.add_argument('--out', type=Path, required=True, metavar='DIR', help='directory for the lists and summary.json')
+    p.add_argument('--name', default='preview', help='label in summary.json')
     p = verbs.add_parser('check-selection', help='compare test files with one saved run\'s selectors',
                         description='Check selector coverage for files in the tested commit. See the run report for '
                                     'execution and outcome. Exit 0 for full selection, 1 for absent, missing or partial files, '
@@ -103,6 +112,10 @@ def main(argv: list[str] | None, runner_files: list[Path]) -> int:
             return run.Runner(args, runner_files).main()
         if args.verb == 'catalogue':
             return schedule.write(args.run, args.output)
+        if args.verb == 'select':
+            from . import selection_preview
+
+            return selection_preview.preview(args)
         if args.verb == 'check-selection':
             return selection_check.check(args.run, args.files)
         if args.verb == 'reservations':

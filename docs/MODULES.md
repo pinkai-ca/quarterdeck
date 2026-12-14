@@ -395,6 +395,8 @@ Each template holds a `ship.toml` and an `orders.md`.
 | `hand_evaluation.py` | replays screened hand orders, scores work and report form, rescores saved receipts offline, and exports shuffled results for grading |
 | `hand_evaluation_scores.py` | reads bounded report formats and compares complete answers with expected values and order |
 | `testrunner/selection_check.py` | compares saved run selectors with reviewer-supplied test files |
+| `testrunner/selection_imports.py` | traces local import dependencies across both revisions without loading their code |
+| `testrunner/selection_preview.py` | compares supplied lists against likely affected tests and writes the advisory `select` outputs |
 | `testrunner/standing.py` | groups of standing tests and how fast and named runs include each file once; the Claude-only standing files and each run's record of them |
 | `testrunner/run.py` | one run of a clean committed target, in fresh scratch the run owns |
 | `testrunner/gitops.py` | Git as the authority on what is tested |
