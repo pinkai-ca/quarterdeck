@@ -1601,6 +1601,7 @@ class Service:
                             self.human_wake_error(seat, 'alarm', error)
                         Service.desk_recovery_alarm(self, seat)  # first: a rearm ending the episode never hides it
                         Service.desk_watch_absence(self, seat)
+                        Service.overdue_mail(self, seat)
                         continue
                     if pending and seat.is_up:
                         service_wait.defer(self)
@@ -1637,6 +1638,19 @@ class Service:
             service_wait.defer(self)  # its post is busy: the next pass observes it
         except Exception as error:
             self.log('error', step='desk-watch-absence', seat=seat.name, error=type(error).__name__)
+
+    def overdue_mail(self, seat: Seat) -> None:
+        """A message an hour old for a person's seat, told to the systems seats and the desk. One seat's failure is
+        logged by its kind and never stops the pass; its journal and the status line keep what stands."""
+        from . import alarms, overdue_mail
+        try:
+            overdue_mail.step(self, seat)
+        except ship_locks.Busy:
+            service_wait.defer(self)  # a recipient's post is busy: the journal is unchanged and the next pass files it
+        except alarms.JournalError:
+            self.log('held', step='overdue-mail', seat=seat.name, reason='alarm journal unreadable; reports held')
+        except Exception as error:
+            self.log('error', step='overdue-mail', seat=seat.name, error=type(error).__name__)
 
     def human_wake_error(self, seat: Seat, phase: str, error: Exception, *, publish: bool = True) -> None:
         """One seat's failure cannot stop the crew; no arbitrary exception data escapes."""

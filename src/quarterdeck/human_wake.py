@@ -296,6 +296,15 @@ def observe(seat, reason, identity, source, *, failure=False, successful=True) -
         durable.replace_file(path, text)
 
 
+def held(seat, reason) -> bool:
+    """The wake is held: the one reading the status line and the overdue alarm share. Waiting for work, a receipt,
+    or a new observation is not proof that the wake is held. This never changes wake admission."""
+    return bool(reason and (
+        action_required(seat, reason) or reason in RECORD_HOLDS or reason in FAILURE_REASONS
+        or reason.startswith(('human wake held', 'human wake box ', 'human wake pending metadata hold'))
+        or reason.endswith(('human wake held', 'person must intervene', 'no waking input'))))
+
+
 def action_required(seat, reason) -> bool:
     """Only terminal intervention states generate immutable reports, never waits."""
     if not reason:

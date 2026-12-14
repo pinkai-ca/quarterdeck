@@ -1355,7 +1355,7 @@ POST, SLOW, DOOR = 'post', 'slow', 'door'
 _HUMAN_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW),
                 ('admission', SLOW), ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW),
                 ('human-held', SLOW), ('human-wake', SLOW), ('stalled', POST), ('unarmed', POST),
-                ('desk-recovery', POST))
+                ('desk-recovery', POST), ('overdue', POST))
 _CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('admission', SLOW),
                ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('queue', SLOW),
                ('door', DOOR), ('detached', POST))
@@ -1496,12 +1496,7 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
             from . import human_wake
             reason = human_wake.status(seat)
             intervene = human_wake.action_required(seat, reason)
-            # Keep the observation with the slow reading. Waiting for work, a receipt, or a new
-            # observation is not proof that the wake is held. This never changes wake admission.
-            ctx['wake_held'] = bool(reason and (
-                intervene or reason in human_wake.RECORD_HOLDS or reason in human_wake.FAILURE_REASONS
-                or reason.startswith(('human wake held', 'human wake box ', 'human wake pending metadata hold'))
-                or reason.endswith(('human wake held', 'person must intervene', 'no waking input'))))
+            ctx['wake_held'] = human_wake.held(seat, reason)  # kept with the slow reading (human_wake.held)
             if intervene:
                 ops.append(('needs_human', name, 'once'))
                 ops.append(('pending', f"{name}: {reason}", 'append'))
@@ -1521,6 +1516,11 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
             watch = post.watch_reading(seat.ship.runtime, name)
             if ctx.get('pending') and watch.armed is False:
                 ops.append(('unarmed', name, 'append'))
+        elif step == 'overdue':
+            from . import overdue_mail
+            # The standing hour alarm, its unreadable journal or an unknown time: the waiting messages read above.
+            if words := overdue_mail.status(seat, ctx.get('pending') or ()):
+                ops.append(('pending', words, 'append'))  # law: nothing-waits-silently
         elif step == 'queue':
             # Human alarms use owned metadata only; never read their conversation here.
             if seat.harness.reads_queue_error and (record := seat.record()) is not None:
