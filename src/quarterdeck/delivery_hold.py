@@ -8,7 +8,8 @@ its wake): none opens an attempt, and the fresh start carries every one of them,
 the ship's own messages it holds only its routine notices (post_notices.routine: a fixed notice such as another seat's
 fresh start, never an alarm, an order, a question, or anything fast), and those never past the ten minutes,
 even while a start has taken the hold over, nor once a refusal of its request is on record. A post due by the
-moment the hold would release it, or whose due time cannot be read as one instant, passes (_due_by). Alarms, the ship's orders and questions, acks and the operator's own
+moment the hold would release it, read as one zoned instant, passes (_due_by); a crew post whose due time cannot be
+read so stays held, as every crew post is. Alarms, the ship's orders and questions, acks and the operator's own
 posts keep their route. An attempt already in flight goes on.
 
 The hold ends at its deadline, by `qd fresh --cancel`, when the boot or the seat's launch changes, when its request can
@@ -517,18 +518,21 @@ def _reading(runtime, data, *, now) -> dict:
     return {**data, ROUTINE: _routine_held(runtime, data, now=now), DEADLINE: limit.isoformat()}
 
 
-def _due_by(message, deadline) -> bool:
+def _due_by(message, deadline, *, unknown_passes) -> bool:
     """Whether MESSAGE is due at or before DEADLINE, overdue included, and so passes the hold. qd post stores --due
     as the string it was given, so a due time that is not one timezone-aware instant (a date alone, a time with no
-    zone, any other words) is unknown: it is never guessed at, and the post passes the hold too. A later due time
-    alone exempts nothing. An empty due is no due time, as a post's own line reads it."""
+    zone, any other words) is unknown and never guessed at: a crew post keeps its hold (``unknown_passes`` False),
+    and only one of the ship's routine notices passes on it (True). A later due time alone exempts nothing. An empty
+    due is no due time, as a post's own line reads it."""
     if not message.due:
         return False
     try:
         due = datetime.fromisoformat(message.due)
     except (TypeError, ValueError):
-        return True
-    return due.utcoffset() is None or due <= deadline
+        return unknown_passes
+    if due.utcoffset() is None:
+        return unknown_passes
+    return due <= deadline
 
 
 def ordinary(message, data=None) -> bool:
@@ -545,12 +549,12 @@ def ordinary(message, data=None) -> bool:
             return False
         if data is None:
             return True
-        return data.get(ROUTINE) is True and not _due_by(message, _moment(data['until']))
+        return data.get(ROUTINE) is True and not _due_by(message, _moment(data['until']), unknown_passes=True)
     if data is None:
         return True
     if message.sender == data.get('operator'):
         return False
-    return DEADLINE in data and not _due_by(message, _moment(data[DEADLINE]))
+    return DEADLINE in data and not _due_by(message, _moment(data[DEADLINE]), unknown_passes=False)
 
 
 def holds(runtime, store, seat, message, *, now) -> bool:

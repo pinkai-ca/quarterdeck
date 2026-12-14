@@ -308,13 +308,42 @@ def test_a_later_due_time_alone_exempts_nothing(held, who):
     assert message.id not in waiting(w) and holds(w, message) and message.id in successor(w)
 
 
-@pytest.mark.parametrize('due', ['tomorrow', '2099-12-31', '2099-12-31T23:59:00', '', 'soon, at 23:59'])
-def test_a_due_time_that_is_not_one_instant_is_unknown_and_passes(held, due):
+UNKNOWN = ['tomorrow', '2099-12-31', '2099-12-31T23:59:00', 'soon, at 23:59', '2099-13-45T25:61:00+00:00', '']
+
+
+@pytest.mark.parametrize('due', UNKNOWN)
+def test_a_crew_post_whose_due_time_is_not_one_zoned_instant_stays_held(held, due):
+    """Free text, a date alone, a time with no zone, a malformed time and an empty due: never guessed at, so the crew
+    post keeps its hold, as every crew post does, and the successor carries it."""
     w = held
     handoff(w)
     message = w.svc.store.new('order', 'synthetic-sender', w.seat.name, 'Synthetic work, due unknown', due=due)
-    held_still = due == ''  # an empty due is no due time, as the post's own line reads it: held as any post
-    assert (message.id not in waiting(w)) is held_still
+    assert message.id not in waiting(w) and holds(w, message) and message.id in successor(w)
+
+
+def test_a_naive_time_inside_the_hold_is_no_zoned_instant_and_stays_held(held):
+    w = held
+    handoff(w)
+    naive = (until(w) - timedelta(minutes=5)).replace(tzinfo=None).isoformat()
+    message = w.svc.store.new('order', 'synthetic-sender', w.seat.name, 'Synthetic work, naive due', due=naive)
+    assert message.id not in waiting(w) and holds(w, message)
+
+
+@pytest.mark.parametrize('due', ['tomorrow', '2099-12-31'])
+def test_a_crew_post_of_unknown_due_time_is_released_with_the_hold(held, monkeypatch, due):
+    w = held
+    handoff(w)
+    message = w.svc.store.new('order', 'synthetic-sender', w.seat.name, 'Synthetic work, due unknown', due=due)
+    at(monkeypatch, until(w) + timedelta(seconds=1))
+    assert waiting(w).count(message.id) == 1 and not holds(w, message)
+
+
+@pytest.mark.parametrize('due', [due for due in UNKNOWN if due])
+def test_a_routine_notice_of_unknown_due_time_still_passes(held, due):
+    w = held
+    handoff(w)
+    message = notice(w, due=due)
+    assert message.id in waiting(w) and not holds(w, message) and message.id not in successor(w)
 
 
 def test_crew_posts_with_no_due_time_are_held_as_ever(held):
