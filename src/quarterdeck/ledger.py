@@ -439,11 +439,23 @@ class Completion:
     """``at``: the last accepted pass's time, re-rendered from the parsed value; ``reason``: why there is none
     (COMPLETION_ABSENT or COMPLETION_MALFORMED); ``current``: True where it was recorded under the epoch the progress
     row names now, False where under a different one (which says nothing of whether the current epoch has completed),
-    None where the progress row is missing or unusable."""
+    None where either epoch is unusable: no progress row, the text 'null' that an unknown epoch is stored as, text that
+    is not JSON, or a value that is not text."""
 
     at: str | None
     reason: str | None
     current: bool | None
+
+
+def _usable_epoch(stored) -> bool:
+    """An epoch as stored that names one: text holding JSON of a value. begin_catchup(None) on incomplete reader keys
+    stores the text 'null', which names none, and text that is not JSON names nothing either."""
+    if not isinstance(stored, str):
+        return False
+    try:
+        return json.loads(stored) is not None
+    except ValueError:
+        return False
 
 
 def completion_time() -> str:
@@ -684,13 +696,13 @@ class Ledger:
             at = datetime.fromisoformat(stored) if isinstance(stored, str) else None
         except ValueError:
             at = None
-        if at is None or at.utcoffset() is None or not isinstance(epoch, str):
+        if at is None or at.utcoffset() is None:
             return Completion(None, COMPLETION_MALFORMED, None)
-        current = None  # a missing or unusable progress row establishes nothing either way
-        if 'accounting_progress' in tables:
+        current = None  # an unusable epoch on either side establishes nothing either way
+        if 'accounting_progress' in tables and _usable_epoch(epoch):
             progress = self.db.execute('SELECT epoch FROM accounting_progress WHERE singleton=1').fetchone()
-            if progress is not None and isinstance(progress[0], str):
-                current = progress[0] == epoch
+            if progress is not None and _usable_epoch(progress[0]):
+                current = progress[0] == epoch  # the exact stored text, as the writer compares it
         return Completion(at.isoformat(), None, current)
 
     @staticmethod

@@ -540,3 +540,44 @@ def test_the_idle_certificate_is_still_reused_after_a_recorded_completion(tmp_pa
     finally:
         driver.close()
         svc.ledger.close()
+
+
+# -- an unknown epoch on either side ------------------------------------------------------------------------
+
+def test_a_catch_up_begun_with_no_epoch_after_a_completion_leaves_the_comparison_unknown(book):
+    """Incomplete reader keys: the service begins a catch-up with no epoch, stored as the text 'null'. The completion
+    stays visible, its epoch's comparison is unknown, and pending is read on its own."""
+    progress(book, EPOCH, 0)
+    with book.db:
+        book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00')
+    book.begin_catchup(None)
+    assert book.db.execute('SELECT epoch, pending FROM accounting_progress').fetchone() == ('null', 1)
+    assert book.last_completion() == ledgermod.Completion('2026-12-14T01:00:00+00:00', None, None)
+    assert book.catching_up() is True
+    with book.db:
+        assert book.record_completion(None, '2026-12-14T02:00:00+00:00') is False, 'no epoch: nothing recorded'
+
+
+@pytest.mark.parametrize('progress_epoch, completion_epoch', [
+    ('not json', json.dumps(EPOCH)),     # a progress epoch that is not JSON
+    ('null', 'null'),                    # both unknown: never a known match
+    (json.dumps(EPOCH), 'null'),         # the completion's own epoch unknown
+    (json.dumps(EPOCH), b'\x02'),        # the completion's own epoch not text
+])
+def test_either_epoch_unusable_gives_an_unknown_comparison_and_keeps_the_time(book, progress_epoch, completion_epoch):
+    with book.db:
+        book.db.execute('INSERT OR REPLACE INTO accounting_progress VALUES (1,?,0)', (progress_epoch,))
+        book.db.execute('INSERT INTO accounting_completion VALUES (1,?,?)',
+                        ('2026-12-14T01:00:00+00:00', completion_epoch))
+    assert book.last_completion() == ledgermod.Completion('2026-12-14T01:00:00+00:00', None, None)
+
+
+def test_two_usable_epochs_compare_by_their_exact_stored_text(book):
+    with book.db:
+        book.db.execute('INSERT OR REPLACE INTO accounting_progress VALUES (1,?,0)', ('{"synthetic": "epoch-a"}',))
+        book.db.execute('INSERT INTO accounting_completion VALUES (1,?,?)',
+                        ('2026-12-14T01:00:00+00:00', '{"synthetic":"epoch-a"}'))
+    assert book.last_completion().current is False, 'the same value written differently is not the stored epoch'
+    with book.db:
+        book.db.execute('UPDATE accounting_completion SET epoch=?', ('{"synthetic": "epoch-a"}',))
+    assert book.last_completion().current is True
