@@ -49,12 +49,19 @@ def test_172_unmeasured_composer_and_footer_forms_stay_unknown(old, new):
 @pytest.mark.parametrize(('name', 'expected'), [
     ('background-none', ()), ('background-ended', ()),
     ('background-one', (('terminal', 1),)), ('background-two', (('terminal', 2),)),
-    ('background-near-hint', None), ('background-out-of-place', None),
 ])
 def test_measured_background_frames(name, expected):
     screen = NATIVE.screen(frame(name))
     assert screen.box == '' and screen.working is False
     assert NATIVE.background(screen, VERSION) == expected
+
+
+@pytest.mark.parametrize('name', ['background-near-hint', 'background-out-of-place'])
+def test_a_count_away_from_its_measured_form_leaves_activity_unknown(name):
+    """No count but the sole one in the fully measured rest form can call the composer idle: the box stays visible."""
+    screen = NATIVE.screen(frame(name))
+    assert screen.box == '' and screen.working is None
+    assert NATIVE.background(screen, VERSION) is None
 
 
 @pytest.mark.parametrize('version', [None, '0.165.0', '0.166.1', 'future'])
@@ -131,4 +138,4 @@ def test_second_witness_preserves_unknown_for_near_forms(name):
                                    screen=NATIVE.screen(frame(name)))
     assert after is state and after.pending_tools is None
     assert hold.dimension == 'tools-unknown'
-    assert 'not a measured form' in saw
+    assert saw == 'its screen is not the composer at rest'  # its activity is unknown, never rest

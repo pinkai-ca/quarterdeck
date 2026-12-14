@@ -1196,6 +1196,107 @@ WORKING = re.compile(r"• Working \([^)]*esc to interrupt")  # the elapsed time
 ACTIVITY = re.compile(r"^• \S.* \((?:\d+h )?(?:\d+m )?\d+s • esc to interrupt\)")
 
 
+COUNT_FRAGMENT = re.compile(r"\d+\s+background\b")  # a count or a fragment of one, anywhere in a row
+# The live row in its measured form, the whole row: the standard 'Working' row or a task's activity row, its elapsed time
+# and the interrupt marker once, then at most the program's own inline terminal note, whole or cut at the pane's width
+# with '…' (measured on 0.166.0: '· 1 background terminal running · /ps to vie…' at 80 columns), singular for one.
+LIVE_ROW = re.compile(r"• \S(?:.*\S)? \((?:\d+h )?(?:\d+m )?\d+s • esc to interrupt\)(?P<note>.*)")
+TERMINAL_NOTE = re.compile(r" · (?P<count>[1-9]\d*) background (?P<noun>terminals?) running")
+NOTE_TAIL = " · /ps to view · /stop to close"
+# Newly measured on the unframed empty composer (fixed-label controls): the standard 'Working' row with one
+# indented row under it, and a task's activity row with two, each then exactly PLACED_GAP blank rows to the composer.
+PLACED_ROWS = {True: 1, False: 2}  # keyed by whether the live row is the standard 'Working' row
+PLACED_GAP = 2
+COUNT_ONLY = "count-only"  # no activity anywhere above, and one sole count: rest only through its measured validation
+
+
+def _live_row(line: str) -> bool:
+    """A whole row in LIVE_ROW's measured form: one interrupt marker, and no count fragment but the one of the measured
+    terminal note after it, its noun agreeing. A fragment or a quoted marker in the title is ambiguous, never live."""
+    found = LIVE_ROW.fullmatch(line.rstrip(" "))
+    if found is None or line.count("esc to interrupt") != 1:
+        return False
+    note = found["note"]
+    if COUNT_FRAGMENT.search(line[:found.start("note")]) or len(COUNT_FRAGMENT.findall(note)) > 1:
+        return False
+    if not note:
+        return True
+    counted = TERMINAL_NOTE.match(note)
+    if counted is None or counted["noun"] != ("terminal" if counted["count"] == "1" else "terminals"):
+        return False
+    whole = counted.group(0) + NOTE_TAIL
+    return note == whole or (note.endswith("…") and len(note) > len(counted.group(0))
+                             and whole.startswith(note[:-1]))
+
+
+def _unframed_rest_suffix(lines: list[str], start_at: int) -> bool:
+    """The measured unframed suffix under the empty composer of the indented controls: the placeholder, a blank row, a
+    standard status row and the unframed footer, last."""
+    return (lines[start_at].rstrip(" ") == "› " + PLACEHOLDER and lines[start_at + 1:start_at + 2] == [""]
+            and start_at + 3 == len(lines) - 1 and bool(STATUS_LINE.match(lines[start_at + 2]))
+            and lines[start_at + 3].rstrip(" ") == UNFRAMED_FOOTER.rstrip(" "))
+
+
+def _composer_activity(lines: list[str], start_at: int):
+    """What the rows above the composer (never the draft, which is the composer's own rows) say of the program's
+    activity: True, False, None where it cannot be placed, or COUNT_ONLY.
+
+    True only for one anchored live row (_live_row: the whole row in its measured form) in a known place, with nothing
+    else above: no other working or activity text, interrupt marker or count, inline ones included. Its known places
+    are the nearest row above the composer past its rule and blank rows, as before, and, newly measured, the
+    PLACED_ROWS layouts over the empty unframed composer with its measured suffix (the standard 'Working' row eight
+    rows from the bottom, a task's activity row nine rows up): never extended to frames or drafts. Any such text
+    anywhere else, a second marker, stale-looking transcript text included, is None: never rest, never placed activity.
+    One sole count with no activity at all is COUNT_ONLY, for the screen's full measured rest validation alone to
+    decide; more than one is None. A screen that shows none of them is False."""
+    at = start_at - 1
+    framed = at >= 0 and bool(COMPOSER_RULE.match(lines[at].rstrip(" ")))
+    if framed:
+        at -= 1
+    blanks = 0
+    while at >= 0 and not lines[at].strip():
+        blanks += 1
+        at -= 1
+    indented = 0
+    while at >= 0 and lines[at].startswith("  ") and lines[at].strip() and indented <= max(PLACED_ROWS.values()):
+        indented += 1
+        at -= 1
+    head = at if at >= 0 else None
+    live = head is not None and _live_row(lines[head])
+    if live and indented:
+        live = (indented == PLACED_ROWS[bool(WORKING.match(lines[head]))] and blanks == PLACED_GAP and not framed
+                and _unframed_rest_suffix(lines, start_at))
+    above = lines[:start_at]
+    marked = [index for index, line in enumerate(above)
+              if "esc to interrupt" in line or WORKING.search(line) or ACTIVITY.match(line.rstrip(" "))]
+    counted = [index for index, line in enumerate(above) for _ in COUNT_FRAGMENT.finditer(line)]
+    if live:
+        return True if marked == [head] and counted in ([], [head]) else None
+    if marked or len(counted) > 1:
+        return None
+    return COUNT_ONLY if counted else False
+
+
+def _background_166(lines: list[str]) -> tuple[tuple[str, int], ...] | None:
+    """0.166.0's measured empty composer at rest, with its native terminal count row in its one place, or none."""
+    if (len(lines) < 7 or lines[-4] != '› ' + PLACEHOLDER or lines[-3] != ''
+            or not re.fullmatch(r'  \S+ (?:low|medium|high|xhigh|max) · \S.*', lines[-2])
+            or lines[-1] != '  ? for shortcuts' or lines[-6:-4] != ['', '']):
+        return None
+    # A count or near-form anywhere else is not this measured native status row.
+    counts = [(at, line) for at, line in enumerate(lines)
+              if re.match(r'^\s*\d+\s+background\b', line)]
+    if not counts:
+        return None if 'background' in lines[-7].casefold() else ()
+    if len(counts) != 1 or counts[0][0] != len(lines) - 7:
+        return None
+    found = re.fullmatch(r'  ([1-9]\d*) background (terminals?) running · /ps to view · /stop to close',
+                         counts[0][1])
+    if found is None or found[2] != ('terminal' if found[1] == '1' else 'terminals'):
+        return None
+    return (('terminal', int(found[1])),)
+
+
 def _activity_above(lines: list[str], start_at: int) -> bool:
     """The nearest row above the composer's first row, past blank rows and the frame's own rule, is an activity row."""
     at = start_at - 1
@@ -1735,7 +1836,20 @@ class CodexHarness(Harness):
                 box = "" if len(body) == 1 and body[0].rstrip(" ") == PLACEHOLDER else "\n".join(body)
                 if lone and not box.strip():  # a lone rule beside what would read empty: a possible partial frame
                     return Screen(text, box=None, unknown=FRAME_UNMATCHED, shows=shows), tiered
-        working = bool(WORKING.search(text)) or (start_at is not None and _activity_above(lines, start_at))
+        # With a composer, its rows above say it (_composer_activity: placed, absent, or unplaced and so unknown);
+        # without one the screen's box is unread and the reading is as before.
+        working = _composer_activity(lines, start_at) if start_at is not None else bool(WORKING.search(text))
+        if working == COUNT_ONLY:
+            # A count with no activity rests only as the full measured rest form, its live terminal hold kept by
+            # background(): the framed 0.177.1 form or the 0.166.0 one. Anything else is unknown, never rest.
+            rows = [line.rstrip() for line in text.rstrip().split("\n")]
+            if frame is not None:
+                provisional = FramedScreen(text, box=box, working=False, shows=shows, frame_width=frame[0],
+                                           shown_model=frame[1])
+                counted = _background_177_steps(provisional, rows)[0] if box == "" else None
+            else:
+                counted = _background_166(rows) if box == "" else None
+            working = False if counted else None  # the sole count, read and counted by its measured form, or unknown
         read = dict(box=box, working=working, interruption=self.recognize(text) if box is None else None,
                     shows=shows, echoes=self.echoes(lines) if working else ())
         if frame is not None:
@@ -1759,22 +1873,7 @@ class CodexHarness(Harness):
             return self._background_172(lines)
         if version == '0.177.1':
             return self._background_177(screen, lines)
-        if (len(lines) < 7 or lines[-4] != '› ' + PLACEHOLDER or lines[-3] != ''
-                or not re.fullmatch(r'  \S+ (?:low|medium|high|xhigh|max) · \S.*', lines[-2])
-                or lines[-1] != '  ? for shortcuts' or lines[-6:-4] != ['', '']):
-            return None
-        # A count or near-form anywhere else is not this measured native status row.
-        counts = [(at, line) for at, line in enumerate(lines)
-                  if re.match(r'^\s*\d+\s+background\b', line)]
-        if not counts:
-            return None if 'background' in lines[-7].casefold() else ()
-        if len(counts) != 1 or counts[0][0] != len(lines) - 7:
-            return None
-        found = re.fullmatch(r'  ([1-9]\d*) background (terminals?) running · /ps to view · /stop to close',
-                             counts[0][1])
-        if found is None or found[2] != ('terminal' if found[1] == '1' else 'terminals'):
-            return None
-        return (('terminal', int(found[1])),)
+        return _background_166(lines)
 
     @staticmethod
     def footer_shape(screen: Screen) -> dict:

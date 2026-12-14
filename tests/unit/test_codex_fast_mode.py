@@ -149,7 +149,8 @@ def unframed(box='Ask Codex to do anything', *, above='• Generated reply.', fo
     return '\n'.join([above, '  generated detail', '', '', '› ' + box, '', status, footer]) + '\n'
 
 
-@pytest.mark.parametrize(('above', 'working'), [('• Generated reply.', False), (WORKING, True)], ids=['rest', 'working'])
+# The generated working form has no measured indented placement under a fast status row: unknown, the box still read.
+@pytest.mark.parametrize(('above', 'working'), [('• Generated reply.', False), (WORKING, None)], ids=['rest', 'working'])
 def test_the_measured_unframed_fast_composer_reads_its_empty_box(above, working):
     read = NATIVE.screen(unframed(above=above))
     assert not isinstance(read, FramedScreen) and read.box == '' and read.working is working and not read.unknown
@@ -200,8 +201,9 @@ QUEUE = '  tab to queue message'
 
 @pytest.mark.parametrize('last', [QUEUE, ' ' * 32], ids=['queue hint, as measured while working', 'blank row'])
 def test_text_in_the_unframed_fast_box_while_working_is_read_with_its_activity(last):
+    """The box and the queue hint read as before; the generated activity row over a draft is in no measured place."""
     read = NATIVE.screen(unframed_draft('› generated draft', above=WORKING, last=last))
-    assert read.box == 'generated draft' and read.working is True and not read.unknown
+    assert read.box == 'generated draft' and read.working is None and not read.unknown
 
 
 @pytest.mark.parametrize('text', [
