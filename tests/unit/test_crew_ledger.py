@@ -356,7 +356,9 @@ def _set_ends(path: Path, ends):
     db = sqlite3.connect(path)
     db.execute('DELETE FROM turns')
     for index, ended in enumerate(ends):
-        db.execute("INSERT INTO turns (record, turn, seat, pool, order_id, started, ended) VALUES (?,?,?,?,?,?,?)",
+        # The counts the ledger's writer always records (its tool count is len(turn.tools)); only the end varies.
+        db.execute("INSERT INTO turns (record, turn, seat, pool, order_id, started, ended, read_cached, read_uncached,"
+                   " cache_written, written, tool_calls, tool_failures, write_bytes) VALUES (?,?,?,?,?,?,?,0,0,0,0,0,0,0)",
                    ('synthetic.jsonl', index, 'captain', 'fake', '', '2026-12-13T09:00:00-07:00', ended))
     db.commit()
     db.close()
@@ -408,3 +410,66 @@ def test_ordinary_ledger_forms_are_unchanged(fleet, capsys):
     data = run(capsys, fleet['alpha'], 'ledger', '--by', 'order')
     assert data['kind'] == 'rollup' and 'crews' not in data
     assert run(capsys, fleet['alpha'], 'ledger')['kind'] == 'pools'
+
+
+def test_a_crew_whose_files_cannot_be_inspected_is_unavailable_and_the_others_are_still_shown(fleet, capsys,
+                                                                                              monkeypatch):
+    real = crew_ledger._no_link
+
+    def refused(path, **options):
+        if fleet['beta'] in path.parents or path == fleet['beta']:
+            raise PermissionError('synthetic: permission denied')
+        return real(path, **options)
+    monkeypatch.setattr(crew_ledger, '_no_link', refused)
+    crews = crews_of(run(capsys, fleet['office'], 'ledger', '--crews'))
+    assert crews['beta']['available'] is False and crews['beta']['reason'] == crew_ledger.METADATA_UNREADABLE
+    assert 'rows' not in crews['beta'] and crews['alpha']['available'] is True and crews['alpha']['rows']
+    text = run(capsys, fleet['office'], 'ledger', '--crews', json_out=False)
+    assert f'crew beta · {crew_ledger.METADATA_UNREADABLE}' in text and 'crew alpha · ' in text
+    assert 'synthetic: permission denied' not in text
+
+
+@pytest.mark.parametrize('by, looked_up', [('seat', False), ('order', True)])
+def test_subjects_are_looked_up_only_for_an_order_rollup(fleet, capsys, monkeypatch, by, looked_up):
+    calls = []
+    real = crew_ledger._subjects
+
+    def counted(*args):
+        calls.append(args)
+        return real(*args)
+    monkeypatch.setattr(crew_ledger, '_subjects', counted)
+    data = run(capsys, fleet['office'], 'ledger', '--crews', '--by', by)
+    assert bool(calls) is looked_up
+    if by == 'seat':
+        assert all('subject' not in row for item in data['crews'] for row in item.get('rows', []))
+
+
+def test_a_folder_among_the_ships_that_declares_another_kind_is_no_crew(fleet, capsys):
+    annex = fleet['project'] / 'ships' / 'annex'
+    annex.mkdir()
+    (annex / 'ship.toml').write_text(OFFICE.replace('[ship]\n', '[ship]\nname = "annex"\n', 1))
+    assert set(crews_of(run(capsys, fleet['office'], 'ledger', '--crews'))) == {'alpha', 'beta'}
+    refused = run(capsys, fleet['office'], 'ledger', '--crews', '--crew', 'annex', ok=False)
+    assert crew_ledger.NO_CREW.format(name='annex') in refused
+
+
+@pytest.mark.parametrize('by', ['order', 'seat'])
+def test_a_tool_count_the_rollup_sums_to_null_is_unknown_in_the_table_and_never_zero(fleet, capsys, by):
+    """The schema lets a turn hold no tool count, and SUM over such turns alone is null in Ledger.rollup's own output.
+    Its written bytes come out as 0 there (r[11] or 0), and the view keeps both exactly as the rollup gives them."""
+    db = sqlite3.connect(fleet['beta'] / 'runtime' / 'ledger.sqlite')
+    db.execute("INSERT INTO turns (record, turn, seat, pool, order_id, started, ended) VALUES (?,?,?,?,?,?,?)",
+               ('synthetic.jsonl', 0, 'captain', 'fake', '', '2026-12-13T09:00:00-07:00', '2026-12-13T09:00:05-07:00'))
+    db.commit()
+    db.close()
+    with Ledger.reading(fleet['beta'] / 'runtime' / 'ledger.sqlite') as book:
+        rolled, = book.rollup(by)
+    assert rolled.tool_calls is None and rolled.write_bytes == 0  # the rollup's own output, unchanged
+    row, = crews_of(run(capsys, fleet['office'], 'ledger', '--crews', '--by', by))['beta']['rows']
+    assert row['tool_calls'] is None and row['write_bytes'] == 0
+    text = run(capsys, fleet['office'], 'ledger', '--crews', '--by', by, json_out=False)
+    beta = text[text.index('crew beta'):].splitlines()
+    header = next(index for index, line in enumerate(beta) if line.startswith(by) and 'tools' in line)
+    cells = beta[header + 1].split()
+    assert cells.count('unknown') == 1 and cells[-1] == '0.0', beta[header + 1]  # the tools column alone
+    assert 'crew alpha · ' in text

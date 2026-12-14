@@ -4,6 +4,10 @@ Read on the office's own ship, by its desk or the operator's own shell. Each cre
 read-only and never through a link; nothing else of a crew is opened but its declaration, read for its name. No
 crew's service, heartbeat, post, records, panes or pools are read, so whether a crew is running is not read.
 
+Only a ship that declares itself a crew is shown. A crew whose files cannot be inspected, or whose book cannot be
+read, is shown unavailable in fixed words, and every other crew is still shown. A tool count the rollup sums to null is
+printed 'unknown' in the table, never zero, and the JSON keeps it as the rollup gives it.
+
 Rows and gaps are built from named fields alone: a column the ledger gains later stays out until it is named here.
 A row is labelled with a subject only for an order the desk itself sent, read from the office's own store. Outside a
 jail this narrows what is printed and is no wall: the full ``qd --ship <crew> ledger`` is unchanged.
@@ -54,6 +58,7 @@ MISSING = "no ledger yet: the service writes it once the ship is up"
 BUSY = "ledger busy: not read now"
 MALFORMED = "ledger unreadable: malformed"
 UNREADABLE = "ledger unreadable"
+METADATA_UNREADABLE = "ledger metadata unreadable: not read"
 
 
 def _caller(office: shipmod.Ship) -> set[str]:
@@ -159,17 +164,20 @@ def _row(row, subject: str | None) -> dict:
 def _read(folder: Path, by: str, timeout: float) -> dict:
     """One crew's book, by named fields; a failure gives its fixed words and no figures."""
     runtime = folder / shipmod.RUNTIME
-    shown = _no_link(runtime, directory=True)
-    if shown is None:
-        return dict(available=False, reason=MISSING)
-    if not shown:
-        return dict(available=False, reason=LINKED)
     path = runtime / BOOK
-    plain = _no_link(path)
-    if plain is None:
-        return dict(available=False, reason=MISSING)
-    if not plain or not _no_link(runtime / JOURNAL, allow_missing=True):
-        return dict(available=False, reason=LINKED)
+    try:  # a crew whose files cannot be inspected is that crew unavailable, never the whole view
+        shown = _no_link(runtime, directory=True)
+        if shown is None:
+            return dict(available=False, reason=MISSING)
+        if not shown:
+            return dict(available=False, reason=LINKED)
+        plain = _no_link(path)
+        if plain is None:
+            return dict(available=False, reason=MISSING)
+        if not plain or not _no_link(runtime / JOURNAL, allow_missing=True):
+            return dict(available=False, reason=LINKED)
+    except OSError:
+        return dict(available=False, reason=METADATA_UNREADABLE)
     try:
         with Ledger.reading(path, timeout=timeout) as book:
             rows = book.rollup(by)
@@ -212,16 +220,23 @@ def collect(office: shipmod.Ship, *, by: str | None = None, crew: str | None = N
     crews = []
     for folder in _crews(office, project, crew):
         try:
-            name = fleet._read_declaration(folder).name
+            declaration = fleet._read_declaration(folder)
+            name, kind = declaration.name, declaration.kind
         except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
             crews.append(dict(crew=folder.name, available=False, reason=UNREADABLE_DECLARATION,
                               last_accounting=None, running_read=False))
+            continue
+        if kind != 'crew':
+            # Only a ship that declares itself a crew is shown, wherever its folder lies.
+            if crew is not None:
+                raise ShipError(NO_CREW.format(name=crew))
             continue
         read = _read(folder, by, timeout)
         item = dict(crew=name, available=read['available'], reason=read['reason'],
                     last_accounting=None, running_read=False)
         if read['available']:
-            subjects = _subjects(office, desks, [row.key for row in read['rows']])
+            subjects = (_subjects(office, desks, [row.key for row in read['rows']]) if by == 'order'
+                        else {})  # a seat rollup carries no order, so no subject is looked up
             item.update(accounting_pending=read['pending'], newest_turn_end=read['newest'][0],
                         newest_turn_end_unavailable=read['newest'][1], gaps=read['gaps'],
                         rows=[_row(row, subjects.get(row.key)) for row in read['rows']])
@@ -271,4 +286,8 @@ def _as_row(item: dict) -> Row:
     shown = {name: item[name] for name in ROW_FIELDS}
     if shown['key'] is None:
         shown['key'] = '[no key]'  # a NULL key from an old book; the JSON keeps it null, as the book does
+    if shown['tool_calls'] is None:
+        # ledger.rollup sums tool calls without COALESCE, so turns that hold none give null: the table says
+        # 'unknown', never zero, and the JSON keeps the null as the rollup gives it.
+        shown['tool_calls'] = 'unknown'
     return Row(**shown)
