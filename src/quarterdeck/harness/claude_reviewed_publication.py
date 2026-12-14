@@ -107,14 +107,15 @@ def _invocation(ship, digest, attempt, review) -> tuple[datetime, datetime]:
         raise Held('the invocation of this reviewed attempt has no time that can be read') from None
 
 
-def _approved_on(ship, digest, attempt) -> dict:
-    """The files the review of ATTEMPT names, read as the retry read them: the first attempt's for attempt 2, the
-    reviewed retry's for attempt 3."""
+def _approved_on(ship, digest, attempt):
+    """The approval line the review of ATTEMPT must be, as a function of its mend, and whether that mend must be the
+    claim's own: read as the retry read it, the first attempt's files for attempt 2, for attempt 3 the reviewed
+    retry's, and for the restart shape's third both attempts' files and the retry's inventory, with its mend."""
     if attempt == 2:
         first, _, _ = qualification._retriable_first(ship.runtime, digest)
-        return first
-    first, claim = qualification._first_attempt(ship.runtime, digest)
-    return qualification._second_attempt(ship.runtime, digest, claim)
+        return (lambda mend: qualification._approval(digest, first, mend, attempt=2)), False
+    first, _, second, shape, files = qualification.third_chain(ship.runtime, digest)
+    return qualification.third_approval(digest, first, second, shape, files), shape == 'restart'
 
 
 def verify_locked(ship, digest, admission_digest, *, attempt, review) -> tuple[str, str]:
@@ -125,13 +126,22 @@ def verify_locked(ship, digest, admission_digest, *, attempt, review) -> tuple[s
         raise Refused('invalid candidate or admission digest')
     try:
         message = qualification._review(ship, review)
-        named = _approved_on(ship, digest, attempt)
+        approval, own_mend = _approved_on(ship, digest, attempt)
     except qualification.RetryRefused as refused:
         raise Refused(str(refused)) from None
     body = message.body[:-1] if message.body.endswith('\n') else message.body
-    form = re.escape(qualification._approval(digest, named, 'MEND', attempt=attempt)).replace('MEND', '[0-9a-f]{40}')
-    if re.fullmatch(form, body) is None:
+    form = re.escape(approval('MEND')).replace('MEND', '([0-9a-f]{40})')
+    approved = re.fullmatch(form, body)
+    if approved is None:
         raise Refused('the review is not exactly one approval of exactly this attempt')
+    if own_mend:  # the restart shape's third: the same approval, its mend the one its claim recorded
+        try:
+            claimed = qualification._saved_metadata(forms.location(ship.runtime, digest, attempt) / 'started.json')
+            same = claimed['retry']['mend'] == approved[1]
+        except (OSError, ValueError, TypeError, KeyError, qualification.releases.Held):
+            same = False
+        if not same:
+            raise Refused('the review names another mend than the attempt claimed')
     asked, outcome = _invocation(ship, digest, attempt, review)
     reviewed = message.at if message.at.tzinfo is not None else None
     if reviewed is None:

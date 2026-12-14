@@ -64,9 +64,8 @@ def _claims(ship, request, candidate, baseline):
     links = {}
     if request.attempt == 2:
         links['first'], _, _ = qualification._retriable_first(runtime, digest)
-    elif request.attempt == 3:
-        links['first'], first = qualification._first_attempt(runtime, digest)
-        links['second'] = qualification._second_attempt(runtime, digest, first)
+    elif request.attempt == 3:  # either third shape, read exactly as the attempt read it (third_chain)
+        links['first'], _, links['second'], _, _ = qualification.third_chain(runtime, digest)
     for number in range(1, request.attempt + 1):
         folder = forms.location(runtime, digest, number)
         claim = qualification._saved_metadata(folder / 'started.json')

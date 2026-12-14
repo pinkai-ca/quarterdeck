@@ -172,7 +172,7 @@ six inputs must have its receipt bound to its own reservation and saying
 `submitted`, and nothing else may be numbered in the folder. For that shape
 everything is decided again under the attempt lock before the claim: the first
 attempt's files, the pending release, the baseline pin, the review and the
-running mend. That retry has no reviewed third attempt. Either retry counts its
+running mend. That retry has a reviewed third attempt only in the one shape below. Either retry counts its
 own fresh ceiling against its own reservations and never the first attempt's.
 The retry's claim, scratch, evidence, result and holds are its own, in the
 digest's `retry-2/` folder. The first attempt's folder is never written. The
@@ -207,6 +207,45 @@ folder, and are consumed before any launch, with the same budget as the earlier
 attempts and the lock held to the terminal result. Neither earlier attempt's
 folder is written. Status names all three attempts. A fourth attempt is never
 offered, and the service never takes the third.
+
+One other third attempt is offered, the same way and with `--attempt 3`: after a
+first attempt held at its same-version restart launch, as above, and its
+reviewed retry held at evidence (`held`, stage `evidence`, no admission),
+neither admitted. The retry must have reached every stage in order, each of its
+ten reservations matching the one this code writes for the claimed candidate and
+baseline byte for byte and each of its six inputs' receipts bound to its own
+reservation and saying `submitted`, with nothing else numbered. It must be
+attempt 2 of the first attempt's own candidate, baseline and ship, link the first
+attempt's exact `started.json` and `result.json`, and carry a valid usage. Only
+the ship's declared first officer, proved running in its own seat, takes it:
+an operator shell and every other seat are refused, whether the command or a
+direct call enters it. The review's whole body is exactly this one line:
+
+    claude release third attempt approved after restart: digest DIGEST first FSTARTED FRESULT second STARTED RESULT files INVENTORY mend COMMIT contract N
+
+FSTARTED and FRESULT are the SHA-256 of the first attempt's files, STARTED and
+RESULT the retry's, COMMIT the reviewed change, containing every fix the attempt
+needs (the private home among them), that the running installed code must
+contain, and INVENTORY the digest of the retry's whole folder. That folder must
+hold only regular files, each within its bound; a link, a folder or any other
+entry refuses. INVENTORY is the SHA-256 of the canonical JSON of the sorted list
+of `[name, SHA-256 of its raw bytes]`, one pair per file. By hand, from inside
+`retry-2/`:
+
+    python3 -c 'import hashlib,json,os; p=sorted([n,hashlib.sha256(open(n,"rb").read()).hexdigest()] for n in os.listdir(".")); print(hashlib.sha256((json.dumps(p,sort_keys=True,separators=(",",":"))+"\n").encode("ascii")).hexdigest())'
+
+Under the attempt lock, before its claim, everything is decided again:
+- both attempts' exact files and the inventory;
+- the pending release's whole receipt and the baseline pin;
+- the review, read again as a fresh approval of exactly these;
+- that the running code still contains the mend.
+
+The claim keeps contract N's own shape, naming the two earlier attempts by their
+`started.json` and `result.json` alone. Its spend, its budget (eight paid turns,
+the child's included), its folder and its settlement are those of every third
+attempt. A publication of its evidence reads the same chain. It requires the
+same approval line, with the inventory recomputed and the mend the claim
+recorded.
 
 Each invocation of either attempt is recorded in
 `runtime/program-releases/claude/retry-callers.jsonl`, with its caller, its
