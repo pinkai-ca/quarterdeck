@@ -77,7 +77,7 @@ def test_a_proved_handoff_holds_new_and_older_ordinary_posts_and_carries_them(he
     assert older.id not in waiting(w) and newer.id not in waiting(w) and hand.id not in waiting(w)
     assert {older.id, newer.id, hand.id} <= set(carried(w)), 'the fresh start carries every held post'
     assert delivery_hold.status(w.svc.runtime, [w.seat.name], now=now(w)) == [
-        f'{w.seat.name}: deliveries held for fresh start']
+        f'{w.seat.name}: asked, deliveries held for fresh start']
 
 
 def test_refused_explicit_fresh_leaves_its_reservation_available_to_fresh_ready(held):

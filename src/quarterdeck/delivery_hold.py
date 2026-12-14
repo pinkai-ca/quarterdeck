@@ -4,8 +4,12 @@ When a seat publishes the handoff that answers its own open refresh or compactio
 process in its open turn, the same post admission arms a hold for that seat once the handoff is published, bound to
 the request, the handoff's id and bytes, the seat's launch and the machine's boot. For ten minutes from that
 publication, ordinary posts to the seat are held from every delivery route (the door, a resend, the inbox watch and
-its wake): none opens an attempt, and the fresh start carries every one of them, open, in the successor's index. Ship
-messages, alarms and the operator's own posts keep their route. An attempt already in flight goes on.
+its wake): none opens an attempt, and the fresh start carries every one of them, open, in the successor's index. Of
+the ship's own messages it holds only its routine notices (post_notices.routine: a fixed notice such as another seat's
+fresh start, never an alarm, an order, a question, or anything fast), and those never past the ten minutes,
+even while a start has taken the hold over, nor once a refusal of its request is on record. A post due by the
+moment the hold would release it, or whose due time cannot be read as one instant, passes (_due_by). Alarms, the ship's orders and questions, acks and the operator's own
+posts keep their route. An attempt already in flight goes on.
 
 The hold ends at its deadline, by `qd fresh --cancel`, when the boot or the seat's launch changes, when its request can
 no longer be used, or when a fresh start takes it over into its own launch and then records the successor (done) or
@@ -32,7 +36,7 @@ STATES = ('holding', 'taken', 'expired', 'cancelled', 'failed', 'done')
 ENDED = ('expired', 'cancelled', 'failed', 'done')
 OWNERS = ('refresh', 'compaction')  # the record that owns the request the handoff answers
 KEPT = 32  # the handoffs and requests a seat has armed holds with, newest last: none arms a second
-LINE = '{seat}: deliveries held for fresh start'
+LINE = '{seat}: asked, deliveries held for fresh start'  # the seat was asked for its handoff and has given it
 UNREADABLE = '{seat}: delivery hold unreadable; deliveries go on and it authorizes no fresh start'
 HELD_DETAIL = 'held for its fresh start; carried by the successor'
 RESEND_HELD = '{short}: {seat} holds its deliveries for its fresh start; not resent, the successor carries it'
@@ -486,13 +490,67 @@ def active(runtime, store, seat, *, now) -> dict | None:
         raise ShipError('delivery hold unreadable') from error
 
 
-def ordinary(message, data=None) -> bool:
-    """A post a hold holds: anything but the ship's own messages (its alarms among them), an ack, and the operator's
-    own posts, which are his word as his typing is."""
-    from . import post
-    if message.sender == post.SHIP or message.kind == 'ack':
+ROUTINE = 'routine_held'  # set on the reading in_force and holds give, never saved: whether routine notices wait
+DEADLINE = 'held_until'  # on the same reading: the moment this hold stops holding the seat's other posts
+
+
+def _refused(runtime, data) -> bool:
+    """A refusal of this hold's request on record: its refresh use reads refused, spent or not (an explicit retry
+    that still owns its handoff included), whichever owner armed the hold."""
+    from . import handoff_refresh
+    try:
+        use = json.loads((handoff_refresh.folder(runtime) / f"{data['request']}.json").read_text())
+    except (OSError, ValueError):
+        return False  # none on record, or unreadable: _usable decides the hold itself
+    return isinstance(use, dict) and use.get('phase') == 'refused'
+
+
+def _routine_held(runtime, data, *, now) -> bool:
+    """Whether the ship's routine notices wait under this hold: only before its own deadline, ten minutes from the
+    handoff's publication as the hold file has it (so a restart reads the same one, and a takeover or a later
+    publication never extends it), and only while no refusal of its request is on record."""
+    return now < _moment(data['until']) and not _refused(runtime, data)
+
+
+def _reading(runtime, data, *, now) -> dict:
+    limit = _moment(data['until']) + (HOLD if data['state'] == 'taken' else timedelta(0))  # as _current reads it
+    return {**data, ROUTINE: _routine_held(runtime, data, now=now), DEADLINE: limit.isoformat()}
+
+
+def _due_by(message, deadline) -> bool:
+    """Whether MESSAGE is due at or before DEADLINE, overdue included, and so passes the hold. qd post stores --due
+    as the string it was given, so a due time that is not one timezone-aware instant (a date alone, a time with no
+    zone, any other words) is unknown: it is never guessed at, and the post passes the hold too. A later due time
+    alone exempts nothing. An empty due is no due time, as a post's own line reads it."""
+    if not message.due:
         return False
-    return data is None or message.sender != data.get('operator')
+    try:
+        due = datetime.fromisoformat(message.due)
+    except (TypeError, ValueError):
+        return True
+    return due.utcoffset() is None or due <= deadline
+
+
+def ordinary(message, data=None) -> bool:
+    """A post a hold holds: anything but an ack, the operator's own posts, which are his word as his typing is, the
+    ship's own messages, of which only its routine notices (post_notices.routine) are held, and those only where the
+    hold's reading says they still wait (ROUTINE), and a post due by the moment the hold would release it (_due_by,
+    against the reading's own deadline: the routine notices' deadline for those, DEADLINE for the rest). Without a
+    hold (DATA None) the classes alone decide, so that the hold is read where any post may be held."""
+    from . import post, post_notices
+    if message.kind == 'ack':
+        return False
+    if message.sender == post.SHIP:
+        if post_notices.routine(message) is None:
+            return False
+        if data is None:
+            return True
+        return data.get(ROUTINE) is True and not _due_by(message, _moment(data['until']))
+    if data is None:
+        return True
+    if message.sender == data.get('operator'):
+        return False
+    return DEADLINE in data and not _due_by(message, _moment(data[DEADLINE]))
 
 
 def holds(runtime, store, seat, message, *, now) -> bool:
@@ -501,16 +559,20 @@ def holds(runtime, store, seat, message, *, now) -> bool:
         data = active(runtime, store, seat, now=now)
     except ShipError:
         return False
-    return data is not None and ordinary(message, data) and message.id != data['handoff']
+    return (data is not None and ordinary(message, _reading(runtime, data, now=now))
+            and message.id != data['handoff'])
 
 
 def in_force(runtime, store, seat) -> dict | None:
-    """The hold in force for this seat now, or None; an unreadable hold holds nothing."""
+    """The hold in force for this seat now, as a reading that says whether routine notices still wait (ROUTINE), or
+    None; an unreadable hold holds nothing. The reading is never saved."""
     from . import post
+    now = post.now()
     try:
-        return active(runtime, store, seat, now=post.now())
+        data = active(runtime, store, seat, now=now)
     except ShipError:
         return None
+    return None if data is None else _reading(runtime, data, now=now)
 
 
 def held(runtime, store, seat) -> bool:
@@ -622,7 +684,8 @@ def taken_into(runtime, seat):
 
 
 def line(runtime, store, seat, *, now) -> str | None:
-    """The seat's status line for its hold: held, unreadable, or nothing; never an error past the status step."""
+    """The seat's status line for its hold: asked, deliveries held; unreadable; or nothing. Never an error past the
+    status step."""
     try:
         return LINE.format(seat=seat) if active(runtime, store, seat, now=now) is not None else None
     except ShipError:

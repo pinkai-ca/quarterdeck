@@ -121,3 +121,23 @@ def test_a_refusal_leaves_other_or_running_delivery_holds_unchanged(ship, tmux, 
     assert queue_refresh(case, order.id).startswith('refused:')
     assert delivery_hold.load(ship.runtime, case.name) == data
     assert watch.facts(ship, tmux).delivery_holds == [delivery_hold.LINE.format(seat=case.name)]
+
+
+def test_a_persons_watch_holds_a_routine_notice_prints_due_work_and_then_the_notice_once(ship, tmux, monkeypatch):
+    case = Case(ship, tmux, monkeypatch, name='desk')
+    text, opened = post.wait(ship.runtime, 'desk', interval=0.1, stop_after=2)
+    post.printed(ship.runtime, opened)  # the request itself reaches the person's seat as ever
+    data = armed(case)
+    routine = case.store.new('report', post.SHIP, 'desk', handoff_refresh.before_line(
+        'worker-1', 'ord-20991231-2359-worker-1-5a17c4e', at=post.now(), order_id='ord-20991231-2359-ship-5a17c3e'))
+    due = case.store.new('order', 'synthetic-sender', 'desk', 'synthetic due work', due=data['until'])
+    text, opened = post.wait(ship.runtime, 'desk', interval=0.1, stop_after=2)
+    assert 'synthetic due work' in text and 'starts fresh now' not in text, 'due work passes; the notice waits'
+    assert [attempt.message for attempt in opened] == [due.id]
+    post.printed(ship.runtime, opened)
+    assert post.wait(ship.runtime, 'desk', interval=0.1, stop_after=0.5) is None
+    assert delivery_hold.cancel(ship.runtime, 'desk')['state'] == 'cancelled'
+    text, opened = post.wait(ship.runtime, 'desk', interval=0.1, stop_after=2)
+    assert 'starts fresh now' in text and [attempt.message for attempt in opened] == [routine.id]
+    post.printed(ship.runtime, opened)
+    assert post.wait(ship.runtime, 'desk', interval=0.1, stop_after=0.5) is None, 'printed once'

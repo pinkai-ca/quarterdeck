@@ -31,6 +31,64 @@ def notice_class(message):
     return None
 
 
+_FRESH = []  # built once, from handoff_refresh's own words and builders, so a notice and its form cannot drift
+
+
+def _fresh_forms():
+    """The fresh-start notices the ship posts, each matched whole, in the exact forms its senders give them:
+    before_line as the refresh act tells the desk; started_unconfirmed as the act tells the desk once the start has
+    returned, with its request, its reason, an explicit start's handoff and the first line of the start's proof, which
+    on the ordinary path is that same seat's own down line (Seat._relaunch_down: pane closed, process ended, with or
+    without the wait it measured); started_received as the desk is told once the successor has it, with its request;
+    and stayed_line alone (the ship stopped asking, or re-asks after a refusal) or with the act's own closing
+    statement. A notice with any other tail (another proof line, another seat's, a refusal that also says its record
+    could not be written), a failed or unknown start, and every alarm match none."""
+    if not _FRESH:
+        from . import auto_refresh, handoff_refresh as h
+        from .seat import PROCESS_END_SECONDS
+        name = r'[a-z0-9][a-z0-9-]*'
+        ident = r'[A-Za-z0-9][A-Za-z0-9@._-]*'
+        moment = r'at (?:\d\d-\d\d \d\d:\d\d|a time that cannot be read)'
+        before, after, loss = (re.escape(h.REMOTE_BEFORE), re.escape(h.REMOTE_AFTER), re.escape(h.REMOTE_LOSS))
+        remote = rf'(?:(?:{before}(?:{after})?|{after}){loss})?'  # remote_input_line: nothing, or its warning whole
+        late = r'(?: This notice is late: sent at \d\d-\d\d \d\d:\d\d\.)?'
+        counted = r'(?:1 compaction|(?:[2-9]|[1-9]\d+) compactions)'
+        words = '|'.join([*(re.escape(text) for text in h.REASONS.values()), rf'reason given: {counted}'])
+        nxt = '|'.join(re.escape(text) for text in (
+            h.NO_RETRY, h.STALE_NEXT, h.STALE_UNREAD, f'It was {auto_refresh.CAP}.',
+            'The ship can ask for a new handoff at a quiet natural break if its refusal re-ask limit allows it.'))
+        statement = rf'(?: Handoff {ident} was not used\.| Request {ident} \((?:{words})\) cannot be used again\.)?'
+        waited = (rf'(?: · still ending after {re.escape(f"{PROCESS_END_SECONDS:g}")}s, ended after \d+s; '
+                  r'the relaunch follows)?')
+        _FRESH.extend(re.compile(form) for form in (
+            rf'{name} starts fresh now, {moment}, (?:after {counted}|on request {ident}), on its handoff {ident}\. '
+            rf'{re.escape(h.LOSS_LINE)} The old conversation stays in its record\.{remote}',
+            rf'(?P<seat>{name}) started fresh \(its fresh start began {moment}\); its handoff is not yet confirmed in '
+            rf'its new conversation\.{remote}{late} \(request {ident}, (?:{words})\)(?: Handoff {ident}\.)? '
+            rf'(?P=seat) down · pane %\d+ closed · process ended{waited}',
+            rf'{name} started fresh \(its fresh start began {moment}\) and received its handoff\.{remote}{late}'
+            rf' \(request {ident}\)',
+            rf'{name} stayed on its current conversation: [^\n]+\. (?:{nxt}){statement}',
+        ))
+    return _FRESH
+
+
+def routine(message):
+    """The class of a ship's routine informational notice, or None: a report from the ship naming no message, with
+    no speed, whose whole body is one of the fixed notices (notice_class) or a fresh start's notice (_fresh_forms).
+    Anything else the ship says, an alarm among it, is not routine. A delivery hold holds only these of the ship's
+    messages, and its due rule applies to them as to any post (delivery_hold.ordinary)."""
+    if message.speed is not None:
+        return None
+    if (found := notice_class(message)) is not None:
+        return found
+    if message.sender != post.SHIP or message.kind != 'report' or message.re is not None:
+        return None
+    if any(form.fullmatch(message.body) for form in _fresh_forms()):
+        return 'fresh start'
+    return None
+
+
 def held_request(message):
     """Only the ship's complete held-relaunch report, naming its own request."""
     if message.sender != post.SHIP or message.kind != 'report' or message.re is not None:
