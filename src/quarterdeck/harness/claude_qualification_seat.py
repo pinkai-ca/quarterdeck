@@ -1050,18 +1050,23 @@ class Collector:
                 raw, _ = read_bytes(path, 16 * 1024)
                 native = json.loads(raw, object_pairs_hook=evidence._unique)
                 if not isinstance(native, dict):
-                    return None, None, REMOTE_UNREADABLE, 'native pointer unreadable', positions
+                    return None, None, REMOTE_UNREADABLE, 'native pointer unreadable', dict(
+                        positions, trace=self._trace(rows, data, start, None))
             except FileNotFoundError:
                 native = None
             except (OSError, ValueError, RecursionError):
-                return None, None, REMOTE_UNREADABLE, 'native pointer unreadable', positions
+                return None, None, REMOTE_UNREADABLE, 'native pointer unreadable', dict(
+                    positions, trace=self._trace(rows, data, start, None))
             fields = {key: native.get(key) for key in ('sessionId', 'bridgeSessionId', 'pid')} if native is not None else None
+            named = fields if fields is not None and fields['bridgeSessionId'] is not None else None
+            positions = dict(positions, trace=self._trace(rows, data, start, named))
             if fields is not None and (fields['sessionId'] != data['session'] or type(fields['pid']) is not int
                                        or fields['pid'] != self.launch['pid']):
                 return None, None, REMOTE_CONTRADICTORY, 'native pointer mismatched', positions
             if fields is not None and fields['bridgeSessionId'] is not None:
-                positions = evidence.triple_positions(rows, data['session'], self.launch, fields['bridgeSessionId'],
-                                                      start=start)
+                positions = dict(evidence.triple_positions(rows, data['session'], self.launch,
+                                                           fields['bridgeSessionId'], start=start),
+                                 trace=positions['trace'])
                 event = (evidence.resumed_connection(rows, data['session'], self.launch, fields, start)
                          if start else evidence.bridge_connection(rows, data['session'], self.launch, fields))
                 if event:
@@ -1073,6 +1078,14 @@ class Collector:
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
             return None, None, REMOTE_UNREADABLE, 'record unreadable', positions
         return None, None, REMOTE_DISCONNECTED, 'disconnected', positions
+
+    def _trace(self, rows, data, start, remote):
+        """The remote observation's structure-only trace (evidence.remote_trace), kept with its branch; a trace that
+        cannot be made says so and changes nothing of the verdict."""
+        try:
+            return evidence.remote_trace(rows, data['session'], self.launch, remote, start)
+        except Exception:
+            return dict(verdict='unreadable')
 
     def wrapped_input(self, ticket):
         (self.seat.ship.workspace / '.qualification-foreground').touch(exist_ok=False)

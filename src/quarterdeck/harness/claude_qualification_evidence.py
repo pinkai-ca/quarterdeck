@@ -14,7 +14,7 @@ from .claude import (ClaudeHarness, USAGE_REFUSAL_ATTACHMENTS, _usage_limit_refu
                      reactive_auto_boundary_shape, terminal_api_error_shape, typed_paste_shape, unwrap,
                      usage_refusal_attachment_shape, usage_tokens)
 from .claude_qualification_hook import BACKGROUND, FOREGROUND, RESTART, WATCH
-from .claude_background import (ABSORBED_LEAD, LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS,
+from .claude_background import (ABSORBED_LEAD, BRIDGE_EVENT_ID, LATE_ATTACHMENT_LEAD, ORDINARY_RELAUNCH_STEPS, QUEUE_KEYS,
                                 WatchOrigin, absorbed_input_attachment, absorbed_record, bash_acknowledgement, bridge_link_event, bridge_pointer,
                                 bridge_status_shape, cost_checkpoint, late_bookkeeping, linked_notice_origin, linked_root,
                                 linked_user_notice_shape, mid_turn_removal, native_task_id, root_tool_result, shell_notice_text,
@@ -834,6 +834,215 @@ def resumed_connection(rows, session, launch, remote, start):
             or not re.fullmatch(r'https://[A-Za-z0-9.-]+/(?:[^/?#\s]+/)*' + re.escape(bridge), status['url'])):
         return None
     return 'status:' + uid
+
+
+# ---- how a remote observation reached its verdict: structure only, for the attempt's diagnostics ------------------
+#
+# remote_trace reads what bridge_connection and resumed_connection read, by position, fixed label, count and boolean
+# alone: never a value, an id, a URL or text. It changes no verdict: its own verdict is the first check those two
+# functions would fail, in their own order, and 'accepted' exactly when they return a connection (the tests compare
+# the two). Each list keeps at most TRACE_ROWS entries and says how many it left out.
+TRACE_ROWS = 8
+REMOTE_TRACE_VERDICTS = (
+    'accepted', 'no registration', 'unregistered', 'not a resume', 'no boundary', 'no linked triple',
+    'several linked triples', 'pointer count', 'status not adjacent', 'status not fresh', 'status id',
+    'status id repeated', 'no valid linked triple', 'link not after its status', 'link replayed',
+    'continuation pointer',
+    'continuation parent', 'continuation slug', 'continuation slug disagrees', 'continuation status shape',
+    'continuation url', 'unreadable',
+)
+
+
+def _kind(row):
+    """A row's kind by the shapes' fixed vocabulary: its type, and a system row's subtype; else '<other>'."""
+    from .claude_qualification_shapes import ENUMS
+    kind = row.get('type') if isinstance(row, dict) else None
+    if not isinstance(kind, str) or kind not in ENUMS[((), 'type')]:
+        return '<other>'
+    subtype = row.get('subtype')
+    if kind == 'system' and isinstance(subtype, str):
+        return f"system {subtype if subtype in ENUMS[((), 'subtype')] else '<other>'}"
+    return kind
+
+
+def _slug_ok(slug):
+    return isinstance(slug, str) and re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)+', slug) is not None
+
+
+def _continuation_check(rows, session, remote, index):
+    """The first check resumed_connection's no-link branch fails for the pointer at INDEX, or None: in its order."""
+    pointer, status = rows[index:index + 2]
+    bridge = remote['bridgeSessionId']
+    if (pointer.get('sessionId') != session or not (bridge_pointer(pointer)
+            or late_bookkeeping(pointer, session) == 'bridge-session')
+            or not same_bridge(pointer['bridgeSessionId'], bridge)
+            or not bridge.startswith(NATIVE_PREFIX) or not BRIDGE_BODY.fullmatch(bridge[len(NATIVE_PREFIX):])):
+        return 'continuation pointer'
+    parent = status.get('parentUuid')
+    parents = [row for row in rows[:index] if row.get('uuid') == parent]
+    if (not native_task_id(parent) or len(parents) != 1 or parents[0].get('sessionId') != session
+            or sum(row.get('uuid') == parent for row in rows) != 1 or parents[0].get('isSidechain') is not False):
+        return 'continuation parent'
+    slug = status.get('slug')
+    if not _slug_ok(slug):
+        return 'continuation slug'
+    if (parents[0].get('slug') != slug
+            or any('slug' in row and row['slug'] != slug for row in rows[:index] if row.get('sessionId') == session)):
+        return 'continuation slug disagrees'
+    plain = {key: value for key, value in status.items() if key != 'slug'}
+    if not bridge_status_shape(plain, parent):
+        return 'continuation status shape'
+    if not re.fullmatch(r'https://[A-Za-z0-9.-]+/(?:[^/?#\s]+/)*' + re.escape(bridge), status['url']):
+        return 'continuation url'
+    return None
+
+
+def _trace_verdict(rows, session, launch, remote, start):
+    """The first check bridge_connection (no boundary) or resumed_connection (after one) fails, or 'accepted'."""
+    if remote is None:
+        return 'no registration'
+    if not _registered(remote, launch, session):
+        return 'unregistered'
+    if not start:
+        triples = bridge_triples(rows, session, launch, remote['bridgeSessionId'])
+        events = [event for _, measured, same, status, event in triples if measured and same and status and event]
+        return 'accepted' if len(events) == 1 else 'no linked triple' if not events else 'several linked triples'
+    if launch['resume'] != session:
+        return 'not a resume'
+    current = rows[start:]
+    pointers = [n for n, row in enumerate(current) if row.get('type') == 'bridge-session']
+    statuses = [n for n, row in enumerate(current) if row.get('subtype') == 'bridge_status']
+    if len(pointers) != 1:
+        return 'pointer count'
+    if statuses != [pointers[0] + 1]:
+        return 'status not adjacent'
+    index = start + pointers[0]
+    status = rows[index + 1]
+    uid = status.get('uuid')
+    if not _fresh(status, launch, session):
+        return 'status not fresh'
+    if not native_task_id(uid):
+        return 'status id'
+    if sum(row.get('uuid') == uid for row in rows) != 1:
+        return 'status id repeated'
+    links = list(_links(current))
+    if links:
+        event = bridge_connection(rows, session, launch, remote)
+        if not event:
+            return 'no valid linked triple'  # bridge_connection itself found no one measured, linked triple
+        if links != [(pointers[0] + 2, event)]:
+            return 'link not after its status'  # a valid triple, and another link or the link elsewhere
+        if any(previous == event for _, previous in _links(rows[:start])):
+            return 'link replayed'
+        return 'accepted'
+    return _continuation_check(rows, session, remote, index) or 'accepted'
+
+
+def remote_trace(rows, session, launch, remote, start):
+    """How a remote observation reached its verdict, by structure alone: its boundary; the bridge pointers and bridge
+    statuses after it (positions relative to the boundary, 1-based; <= 0 is before it), each status's shape as it
+    stands and with its slug removed, its slug's presence and its agreement with its parent's and the session's
+    earlier rows (unknown when either has none), its parent's validity and kind; and the data-flow rows after it,
+    with the link records counted across all of them (items) and the rows that carry one placed by row, bounded
+    apart from the rows' detail.
+    REMOTE is the registration that names the bridge, or None. Detail is built for at most TRACE_ROWS of each, and
+    each says how many it left out. A duplicate of the production checks' reading, kept to their order by tests."""
+    current = rows[start:]
+    bridge = remote.get('bridgeSessionId') if isinstance(remote, dict) else None
+    earlier = [event for _, event in _links(rows[:start])]
+    earlier_links = set(earlier)  # membership, for replay; their count is the list's
+    uuids, first = {}, {}  # one pass: each id's count, and where it is first
+    slugged = []  # the session's rows carrying a slug, in order: (index, slug)
+    for index, row in enumerate(rows):
+        uid = row.get('uuid')
+        if isinstance(uid, str):
+            uuids[uid] = uuids.get(uid, 0) + 1
+            first.setdefault(uid, index)
+        if row.get('sessionId') == session and 'slug' in row:
+            slugged.append((index, row['slug']))
+
+    def at(index):
+        return index - start + 1
+
+    pointers, statuses, flows, link_rows = [], [], [], []
+    counts = dict(pointers=0, statuses=0, flows=0, links=0, link_shaped=0, replayed=0)
+    for n, row in enumerate(current):
+        index = start + n
+        if row.get('type') == 'bridge-session':
+            counts['pointers'] += 1
+            if len(pointers) < TRACE_ROWS:
+                pointers.append(dict(
+                    at=at(index), measured=bridge_pointer(row), own_session=row.get('sessionId') == session,
+                    same_bridge=bool(bridge) and same_bridge(row.get('bridgeSessionId'), bridge),
+                    next=_kind(rows[index + 1]) if index + 1 < len(rows) else None,
+                    after=_kind(rows[index + 2]) if index + 2 < len(rows) else None))
+        if row.get('subtype') == 'bridge_status':
+            counts['statuses'] += 1
+            if len(statuses) < TRACE_ROWS:
+                statuses.append(_status_trace(row, index, rows, session, launch, bridge, uuids, first, slugged, at))
+        if row.get('type') == 'data-flow-records':
+            counts['flows'] += 1
+            records = row.get('records')
+            named = [item for item in (records if isinstance(records, list) else ())
+                     if isinstance(item, dict) and item.get('tool_name') == 'RemoteControlLinked']
+            shaped = sum(item.keys() == {'tool_name', 'event_id'} and isinstance(item.get('event_id'), str)
+                         and BRIDGE_EVENT_ID.fullmatch(item['event_id']) is not None for item in named)
+            replayed = sum(item.get('event_id') in earlier_links for item in named)
+            counts['links'] += len(named)
+            counts['link_shaped'] += shaped
+            counts['replayed'] += replayed
+            if named:
+                link_rows.append(at(index))
+            if len(flows) < TRACE_ROWS:
+                flows.append(dict(at=at(index), items=len(records) if isinstance(records, list) else None,
+                                  links=len(named), link_shaped=shaped, replayed=replayed,
+                                  snapshot=row.get('snapshot') is True))
+    try:
+        verdict = _trace_verdict(rows, session, launch, remote, start)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        verdict = 'unreadable'
+
+    def bounded(entries, total):
+        return dict(entries=entries, omitted=total - len(entries))
+
+    return dict(verdict=verdict, boundary=start, rows_after=len(current), earlier_links=len(earlier),
+                pointers=bounded(pointers, counts['pointers']), statuses=bounded(statuses, counts['statuses']),
+                data_flow=bounded(flows, counts['flows']),
+                links=dict(total=counts['links'], link_shaped=counts['link_shaped'], replayed=counts['replayed'],
+                           rows=len(link_rows), rows_at=link_rows[:TRACE_ROWS],
+                           rows_omitted=max(0, len(link_rows) - TRACE_ROWS)))
+
+
+def _status_trace(row, index, rows, session, launch, bridge, uuids, first, slugged, at):
+    """One bridge status's structure: what bridge_triples reads of it (its shape as it stands) and what the
+    continuation reads (its shape without its slug), its slug and its parent's, and their agreement."""
+    parent = row.get('parentUuid')
+    count = uuids.get(parent, 0) if isinstance(parent, str) else 0
+    found = rows[first[parent]] if count == 1 and first[parent] < index else None  # observed once, before it
+    url = row.get('url')
+    has_slug = 'slug' in row
+    slug = row.get('slug')
+    earlier = [value for position, value in slugged if position < index]
+    parent_slugged = found is not None and 'slug' in found
+    return dict(
+        at=at(index), after_pointer=index > 0 and rows[index - 1].get('type') == 'bridge-session',
+        fresh=_fresh(row, launch, session),
+        shape=bridge_status_shape(row, parent),
+        shape_without_slug=bridge_status_shape({key: value for key, value in row.items() if key != 'slug'}, parent),
+        url_names_bridge=bool(bridge) and isinstance(url, str) and url.rstrip('/').endswith('/' + bridge),
+        id_valid=native_task_id(row.get('uuid')),
+        id_unique=uuids.get(row.get('uuid'), 0) == 1 if isinstance(row.get('uuid'), str) else False,
+        slug='absent' if not has_slug else 'valid' if _slug_ok(slug) else 'invalid',
+        parent='none' if parent is None else 'missing' if count == 0 else 'unique' if count == 1 else 'repeated',
+        parent_before=found is not None,
+        parent_at=at(first[parent]) if found is not None else None,
+        parent_kind=_kind(found) if found is not None else None,
+        parent_own_session=found.get('sessionId') == session if found is not None else None,
+        parent_sidechain_false=found.get('isSidechain') is False if found is not None else None,
+        parent_slug='unknown' if found is None else 'present' if parent_slugged else 'absent',
+        slug_agrees_parent=found['slug'] == slug if has_slug and parent_slugged else None,
+        slug_agrees_earlier=all(value == slug for value in earlier) if has_slug and earlier else None,
+        earlier_slugged_rows=len(earlier))
 
 
 def resume_history(data):

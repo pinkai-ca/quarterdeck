@@ -337,7 +337,7 @@ record remain outside the saved byte range.
 
 Before retiring the disposable seat, the collector saves `record-shapes.json`
 in the attempt's runtime directory. A held attempt retains the file. A complete
-qualification removes it. The collector writes format 5. Retained files may use
+qualification removes it. The collector writes format 6. Retained files may use
 earlier formats. Format 3 introduced a record of whether the baseline stopped
 before paste, before Enter, in submit transport, at a post-Enter poll or
 timeout, or on a guard. It marks an accepted baseline turn separately. A
@@ -366,6 +366,31 @@ current launch after any saved prefix and counts later ones. These positions
 are offsets in the whole record. Each shows whether the pointer, status and
 link-event rows held. Rejected turn and resume candidates keep the indexes
 and shapes read at the failing check.
+Format 6 adds, beside each remote branch, how it was reached (`trace`, by
+`claude_qualification_evidence.remote_trace`), by structure alone:
+- `verdict`: the first check `bridge_connection` or `resumed_connection` fails,
+  by a fixed label (`REMOTE_TRACE_VERDICTS`), or `accepted` exactly when it
+  connects. It is a duplicate reading of those checks, kept to them by tests on
+  generated sequences, and changes no verdict.
+- The boundary and the rows after it.
+- Each bridge pointer: position relative to the boundary, measured form,
+  session and bridge, and the kinds of the two rows after it.
+- Each bridge status:
+  - its freshness, its shape as it stands and with its slug removed, and
+    whether its URL names the bridge;
+  - its id's validity and uniqueness, and its slug (absent, valid or invalid);
+  - its parent (none, missing, unique or repeated; observed before it or not),
+    with the parent's position, kind, session and sidechain;
+  - the parent's slug (present, absent, or unknown when no single earlier
+    parent is observed), and its agreement with the parent's and the session's
+    earlier rows, unknown where either side has none.
+- Each data-flow row: its item and link counts.
+- The link records across every row after the boundary: their total, how many
+  have the measured shape, how many replay an earlier link, and the rows that
+  carry one, placed by row.
+- The earlier link records before the boundary, counted.
+Each list keeps at most eight entries in detail and counts the rest. Nothing
+kept is a value, an id, a URL or text.
 The type allowlist includes every row kind the Claude reader itself knows.
 The seat waits for the evidence's own readiness on a frame captured at each
 poll. A candidate that never shows one holds as `candidate composer

@@ -1783,7 +1783,7 @@ def test_staged_service_entry_uses_private_collector_then_saves_evidence_or_post
             assert value.encode() not in raw
         assert stat.S_IMODE(shape_path.stat().st_mode) == 0o400
         shapes = json.loads(raw)
-        assert shapes['format'] == 5
+        assert shapes['format'] == 6
         resumed = shapes['resume_comparison']
         saved = shapes['saved_prefix']
         assert all('text' not in reading for kept in shapes['frames'].values()

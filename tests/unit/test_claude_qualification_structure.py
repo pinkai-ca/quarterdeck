@@ -131,7 +131,7 @@ def test_the_diagnostics_carry_the_structure_of_the_reading_before_cleanup():
     raw = b'\n'.join(records()) + b'\n'
     snapshot = ('path', 'file', 'session', raw)
     data = shapes.diagnostics(cleanup=snapshot)
-    assert data['format'] == 5
+    assert data['format'] == 6
     assert data['before_cleanup']['structure']['row_count'] == 5
     assert 'structure' not in data['saved_prefix'], 'the saved prefix keeps its own bytes count, as before'
     for value in PRIVATE:

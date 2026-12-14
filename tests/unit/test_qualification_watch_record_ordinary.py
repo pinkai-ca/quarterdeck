@@ -322,9 +322,11 @@ def test_native_pointer_failure_keeps_its_own_branch(tmp_path, pointer):
         native.mkdir()
     raw = record(row('bridge-session', 21), row('system', 22), row('summary', 23))
     assert collector.remote_observation((None, dict(record=raw, session=SESSION)))[2] == probe.REMOTE_UNREADABLE
-    reading = collector.remote['baseline']
+    reading = dict(collector.remote['baseline'])
+    trace = reading.pop('trace')  # how it reached its verdict, beside it (evidence.remote_trace)
     assert reading == dict(branch='native pointer unreadable', omitted_triples=0,
                            triples=[dict(pointer=1, measured_pointer=False, same_bridge=True, status=None, event=None)])
+    assert trace['verdict'] == 'no registration' and trace['pointers']['entries'][0]['at'] == 1
     assert collector.remote_observation((None, dict(record='malformed', session=SESSION)))[2] == probe.REMOTE_UNREADABLE
     assert collector.remote['baseline']['branch'] == 'record unreadable'
 

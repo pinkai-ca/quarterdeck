@@ -461,7 +461,7 @@ def diagnostics(*, prefix=None, baseline=None, baseline_launch=None, turn=False,
     resumed = _view(resume, resume_lines, **common) if resume_checked else {'status': 'not compared'}
     final = {'status': 'same as resume'} if cleanup is not None and cleanup == resume else _view(
         cleanup, cleanup_lines, **common)
-    return {'format': 5, 'baseline_input_attempt': attempt if attempt is not None else input_attempt(),
+    return {'format': 6, 'baseline_input_attempt': attempt if attempt is not None else input_attempt(),
             'baseline_input_time': 'observed' if zero else 'unavailable',
             'baseline_turn_proved': turn, 'baseline_ready_proved': ready,
             'saved_prefix': saved, 'resume_comparison': resumed, 'before_cleanup': final,
