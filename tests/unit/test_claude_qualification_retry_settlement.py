@@ -216,8 +216,9 @@ def test_a_different_invocation_of_the_same_digest_and_attempt_settles_nothing_o
     ended(monkeypatch)
     assert alerts(w) == [retry_caller.UNRECORDED]
     w.runs_in(None)
-    code, _, err = settle(w, capsys, later, 'evidence')  # the later invocation has its outcome: nothing to settle
-    assert code == 2 and 'no invocation without an outcome matches' in err
+    history = record_path(w).read_bytes()
+    code, _, err = settle(w, capsys, later, 'evidence')  # its outcome is recorded, and the claim is the first's
+    assert code == 2 and 'nothing was settled' in err and record_path(w).read_bytes() == history, err
     code, _, err = settle(w, capsys, first, 'evidence', review=later['review'])
     assert code == 2 and 'nothing was settled' in err
     assert alerts(w) == [retry_caller.UNRECORDED]

@@ -251,9 +251,9 @@ def test_an_unrecorded_retry_stays_alerted_whatever_another_invocation_of_it_rec
     world, origin, runs_in = crew
     runs_in(OFFICER)
     digest = world.candidate.sha256
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch:  # a deferral needs an attempt still unclaimed: the first is refused then
         failing_after(patch)
-        verb(origin, digest, approve(world, origin, MEND), capsys)
+        verb(origin, digest, approve(world, origin, '3' * 40 if later == 'deferred' else MEND), capsys)
     assert alerts(origin) == [], 'its own process still runs: the act may still be settling'
     with monkeypatch.context() as patch:
         patch.setattr(retry_caller, '_ended', lambda entry: True)
@@ -314,12 +314,17 @@ def test_an_old_line_without_its_start_alerts_only_once_its_pid_has_ended(crew, 
 
 
 class Unreachable:
-    """A standard error that cannot be written to."""
+    """A standard error that is gone by the time the warning is written: qd's own earlier lines still reach it."""
+    def __init__(self, before):
+        self.before = before
+
     def write(self, text):
-        raise OSError('synthetic: standard error is gone')
+        if retry_caller.UNRECORDED_WARNING in text:
+            raise OSError('synthetic: standard error is gone')
+        return self.before.write(text)
 
     def flush(self):
-        raise OSError('synthetic: standard error is gone')
+        return self.before.flush()
 
 
 def test_a_warning_that_cannot_be_written_masks_neither_the_answer_and_code_nor_the_exception(crew, capsys,
@@ -330,7 +335,7 @@ def test_a_warning_that_cannot_be_written_masks_neither_the_answer_and_code_nor_
     failing_after(monkeypatch)
     review = approve(world, origin, '3' * 40)
     with monkeypatch.context() as patch:
-        patch.setattr(sys, 'stderr', Unreachable())
+        patch.setattr(sys, 'stderr', Unreachable(sys.stderr))
         code = cli.main(['--ship', str(origin.folder), 'release-qualify-claude-retry', world.candidate.sha256,
                          '--review', review])
     assert code == 2 and capsys.readouterr().out.strip().startswith('refused: ')
@@ -341,7 +346,7 @@ def test_a_warning_that_cannot_be_written_masks_neither_the_answer_and_code_nor_
         raise failure
     monkeypatch.setattr(qualification, 'retry', raising)
     with monkeypatch.context() as patch:
-        patch.setattr(sys, 'stderr', Unreachable())
+        patch.setattr(sys, 'stderr', Unreachable(sys.stderr))
         with pytest.raises(RuntimeError) as raised:
             cli.main(['--ship', str(origin.folder), 'release-qualify-claude-retry', world.candidate.sha256,
                       '--review', approve(world, origin, MEND)])
