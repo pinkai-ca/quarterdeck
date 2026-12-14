@@ -2815,6 +2815,8 @@ class Seat:
                         + ("relaunch refused; " if relaunch else "") + "credential and launch left for the next tick")
             waited = (f" · still ending after {PROCESS_END_SECONDS:g}s, ended after "
                       f"{time.monotonic() - started:.0f}s; the relaunch follows")
+        from . import seat_exit
+        seat_exit.retirement(self, launched, pane)
         # The program has ended. Its jail's tree, and any orphan of the seat, end now, confirmed by pid and start:
         # what still runs holds the seat, with its launch, so that nothing is launched beside it.
         if left := jail_end.end(self, tree):
@@ -2854,6 +2856,9 @@ class Seat:
     def _finish_retirement(self, launched: Launched | None, *, background: bool = False) -> bool:
         if self.launched() != launched or ((held := self.retiring()) is not None and held["pid"] is None):
             raise ShipError(f"{self.name}: retirement does not prove this launch; launch and retirement record retained")
+        if background:
+            from . import seat_exit
+            seat_exit.retirement(self, launched)
         if launched is not None:
             from .pending_lifecycle import link_launch_record
             link_launch_record(self, launched)  # include a last write before the program ended

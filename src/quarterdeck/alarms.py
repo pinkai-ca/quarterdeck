@@ -35,6 +35,8 @@ def aged(runtime, name, channel, key, seconds):
 
 
 def path(runtime, name, channel):
+    if channel == 'exit-orders':
+        return runtime / 'post' / 'exit-orders-alerts' / f'{name}.json'  # service-owned from its first version
     if channel == 'staged-move':
         return runtime / 'post' / 'staged-move-alerts' / f'{name}.json'  # service-owned from its first version
     return compaction.path(runtime, name).with_name(FILES[channel])

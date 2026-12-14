@@ -188,6 +188,7 @@ def sections(facts, *, detailed=False) -> Headline:
     resting, other_relaunches = _relaunch_holds(facts.relaunches)
     immediate = (
         humans,
+        _named(facts.unattended_orders, 'down with open orders', singular='down with an open order'),
         *((note(SOURCE_LOSS, SOURCE_LOSS),) if getattr(facts, 'source_loss', False) else ()),
         _pane_exits(facts.pane_exits, detailed=detailed),
         *_seat_holds(seat_holds, detailed=detailed),

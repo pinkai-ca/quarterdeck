@@ -1518,7 +1518,7 @@ class Service:
             Service.mail_checkpoint(self, 'deliveries')
 
     def deliveries(self, *, only=None) -> None:
-        from . import program_rollout
+        from . import program_rollout, seat_exit
 
         with post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers:
             candidates = readers.delivery_attempts
@@ -1529,9 +1529,21 @@ class Service:
                 service_wait.defer(self)
             for seat in Service.delivery_seats(self, only):
                 with Service.seat_guard(self, 'deliveries', seat):
-                    if seat.name in getattr(self.ship, 'forward', {}):
-                        continue  # the old address cannot take delivery
-                    if program_rollout.launch_held(seat):
+                    with post.reading_pass(store=self.store, attempts=self.attempts, delivery_candidates=True):
+                        if only is None:
+                            with Service.seat_guard(self, 'seat-exit', seat):
+                                seat_exit.observe(self, seat)
+                        if seat.name in getattr(self.ship, 'forward', {}):
+                            continue  # the old address cannot take delivery
+                        launch_held = program_rollout.launch_held(seat)
+                        if not launch_held and not seat.session.human:
+                            if candidates is not None:
+                                results = candidates.results()
+                                if not self.attempts.inventory_complete():
+                                    service_wait.defer(self)
+                            pending = [m for m in self.attempts.undelivered(self.store, seat.name, results=results)
+                                       if self._due(m, seat)]
+                    if launch_held:
                         service_wait.defer(self)
                         if reason := program_rollout.launch_held(seat, alarm=True):
                             self.needs_human(seat, release_hold=reason)
@@ -1557,12 +1569,6 @@ class Service:
                         except Exception as error:
                             self.human_wake_error(seat, 'alarm', error)
                         continue
-                    with post.reading_pass(store=self.store, attempts=self.attempts, delivery_candidates=True):
-                        if candidates is not None:
-                            results = candidates.results()
-                            if not self.attempts.inventory_complete():
-                                service_wait.defer(self)
-                        pending = [m for m in self.attempts.undelivered(self.store, seat.name, results=results) if self._due(m, seat)]
                     if pending and seat.is_up:
                         service_wait.defer(self)
                         self.deliver(seat, pending)
@@ -3564,7 +3570,7 @@ class Service:
             quota.refresh_declared(self)
 
     def source_status_changed(self) -> None:
-        """A committed disappearance or return supersedes even an unfinished status reading."""
+        """A source loss, return or unattended-order transition supersedes even an unfinished status reading."""
         from . import status_snapshot
 
         self.status_checked = None

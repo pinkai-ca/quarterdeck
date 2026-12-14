@@ -863,6 +863,7 @@ class Facts:
     pane_exits: dict[str, tuple[datetime | None, int | None]] = field(default_factory=dict)
     release_limitations: list[str] = field(default_factory=list)  # one launch's nonblocking gates, not seats held
     source_loss: bool | None = None  # committed new loss, independent of the detailed inventory
+    unattended_orders: list[str] = field(default_factory=list)
 
     def line(self) -> str:  # law: nothing-waits-silently
         from .headlines import status_line
@@ -1562,7 +1563,7 @@ def _replay(reading: Collection) -> dict:
 def _post_fields(ship, store, attempts, post_held, records, latest, waiting, reading: Collection) -> dict:
     """Post-dependent facts, beside the seats' replayed appends."""
     from . import group_post, relaunch_intent, structure_outcome, fleet_post
-    from . import watch_absorption
+    from . import seat_exit, watch_absorption
     now = post.now()
     oldest = min(waiting, key=lambda message: message.at, default=None)
     queued = [a for a in records if a.result == "queued" and latest.get(a.message) == 'queued']
@@ -1580,6 +1581,7 @@ def _post_fields(ship, store, attempts, post_held, records, latest, waiting, rea
         oldest_waiting_seat=oldest.to if oldest else None,
         blind=sum(result == 'blind' for result in latest.values()),
         watch_absorptions=watch_absorption.alerts(resolved, store, records),
+        unattended_orders=seat_exit.headlines(resolved.values(), store),
         unsettled=_unsettled(store, latest),
         queued=len(queued),
         oldest_queued=int(max(((now - a.when).total_seconds() for a in queued), default=0) // 60),

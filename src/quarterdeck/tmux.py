@@ -95,6 +95,7 @@ class Pane:
     dead: bool
     exit_status: int | None
     dead_time: int | None = None  # when the pane's program died, in whole seconds since the epoch, as tmux reports it
+    dead_signal: int | None = None
 
     @property
     def died_at(self) -> datetime | None:
@@ -157,6 +158,7 @@ _FORMAT = "\t".join(
         "#{pane_dead}",
         "#{pane_dead_status}",
         "#{pane_dead_time}",
+        "#{pane_dead_signal}",
     ]
 )
 
@@ -169,11 +171,13 @@ def _session(name: str) -> str:
 def _parse(line: str) -> Pane:
     try:
         fields = line.split("\t")
+        signal = fields.pop() if len(fields) == 11 else ""
         died = fields.pop() if len(fields) == 10 else ""  # a nine-field line is the format before the death time
         id_, session, window, pid, width, height, in_mode, dead, status = fields
         return Pane(id=id_, session=session, window=window, pid=int(pid), width=int(width), height=int(height),
                     in_mode=in_mode == "1", dead=dead == "1", exit_status=int(status) if status else None,
-                    dead_time=int(died) if died else None)
+                    dead_time=int(died) if died else None,
+                    dead_signal=(int(signal) or None) if signal else None)
     except ValueError:
         raise TmuxFormatError(f"tmux printed a pane line not in qd's pane format: {line!r}") from None
 
