@@ -359,7 +359,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `reader_stamp.py` | reader identities derived from files, independent of where Quarterdeck is installed |
 | `reading_scope.py` | one reading's own cache: a program's record that has not changed is read once within that reading, and nothing is kept beyond it |
 | `service_scans.py` | the service loop's context for background record scans and deferred reads |
-| `release_sources.py` | registry of adapters for release discovery, qualification, rollout and the uncounted rehearsal; the reviewed retry's commands, its settlement among them |
+| `release_sources.py` | registry of adapters for release discovery, qualification, rollout, rehearsal and expiry, plus commands for reviewed retries and settlement |
 | `thinking.py`, `opencode_thinking.py`, `pi_thinking.py` | the proved controls that turn a model's thinking off and back on in OpenCode and pi, and the values and checks the controls share |
 
 ### Under `ships/`

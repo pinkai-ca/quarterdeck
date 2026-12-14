@@ -252,6 +252,43 @@ def test_boundary_is_the_original_deadline(day, monkeypatch, kind):
             chain._validate(chain._fields(bad), 'claude', day.digest)
 
 
+@pytest.mark.parametrize('kind', ['binding', 'found', 'unsent'])
+def test_only_the_declared_program_can_expire(day, monkeypatch, kind):
+    strand(day, monkeypatch, kind)
+    next_day(day)
+    assert day.step().action == chain.REHEARSED
+    closed = day.read()
+    assert closed.stage == chain.EXPIRED
+    prior = chain.HELD if kind == 'unsent' else chain.FOUND
+    for program in ('codex', 'grok', 'opencode', 'unknown'):
+        other = replace(closed, program=program)
+        original = replace(other, stage=prior, closure=None)
+        assert chain._validate(chain._fields(original), program, other.digest) == original
+        with pytest.raises(chain.Unreadable):
+            chain._validate(chain._fields(other), program, other.digest)
+        with chain._locked(day.runtime, program) as place:
+            chain._write(place, other)
+        assert chain.status(day.runtime, program) == [f'{program} release chain unreadable']
+    line, = chain.expiry_lines(day.runtime)
+    assert line.startswith('claude 2.1.346 expired:')
+    assert chain.expiry_lines(day.runtime, day=day.clock.wall) == [line]
+
+
+def test_adapter_requires_its_daily_route_and_a_newer_numeric_version(day, monkeypatch):
+    strand(day, monkeypatch, 'found')
+    next_day(day, version='2.1.1000')
+    assert day.step().action == chain.REHEARSED
+    closed = day.read()
+    assert closed.stage == chain.EXPIRED and closed.closure['version'] == '2.1.1000'
+    other = replace(closed, identity=dict(closed.identity, route='manual'))
+    with pytest.raises(chain.Unreadable):
+        chain._validate(chain._fields(other), 'claude', day.digest)
+    for version in ('2.1.9999999', '2.1.01000', '2.1.9', '2.1.347-preview', '2.1.346'):
+        changed = replace(closed, closure=dict(closed.closure, version=version))
+        with pytest.raises(chain.Unreadable):
+            chain._validate(chain._fields(changed), 'claude', day.digest)
+
+
 @pytest.mark.parametrize('conflict', ['lock', 'changed', 'unbounded', 'running'])
 def test_entry_and_projection_recheck_the_old_row(day, monkeypatch, conflict):
     old = strand(day, monkeypatch, 'partial' if conflict == 'running' else 'found')

@@ -10,6 +10,19 @@ def adapters():
     return claude_release, opencode_release, codex_release
 
 
+def _claude_expiry(prior, successor):
+    """Only the daily route can close, including a hold before the pair was bound."""
+    from . import claude_release as source
+
+    return (prior.program == source.SOURCE
+            and (prior.identity is None or prior.identity['route'] == source.DAILY_ROUTE)
+            and source._version(prior.version) and source._version(successor)
+            and source._version_parts(successor) > source._version_parts(prior.version))
+
+
+EXPIRING_REHEARSALS = {'claude': _claude_expiry}
+
+
 def rollout(program):
     if program == 'codex':
         from . import codex_rollout

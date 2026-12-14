@@ -31,6 +31,7 @@ from pathlib import Path
 from dataclasses import asdict
 
 from . import release_chain as chain
+from .harness.release_sources import EXPIRING_REHEARSALS
 from .release_rehearsal import EVIDENCE, FILE_BYTES, Evidence, Result, report_text
 
 LABEL = re.compile(r'[a-z][a-z0-9-]{0,31}')
@@ -281,7 +282,7 @@ def _bounded_pairs(recipients):
 @contextmanager
 def alarm_guard(runtime, record):
     """Serialize closure with previously selected alarms. No sender takes the journal lock here."""
-    if record.program != 'claude' or not (record.timing or {}).get('alarms'):
+    if record.program not in EXPIRING_REHEARSALS or not (record.timing or {}).get('alarms'):
         yield
         return
     folder = _private(runtime, EVIDENCE, record.program, FOLDER, record.digest)
@@ -312,7 +313,7 @@ def check_owners(runtime: Path, program: str, *, recipients, now=None, owner=Non
             body = alarm_notice(record, stage, token)
             try:
                 with alarm_guard(runtime, record):
-                    if program == 'claude' and chain.read(runtime, program, record.digest) != record:
+                    if program in EXPIRING_REHEARSALS and chain.read(runtime, program, record.digest) != record:
                         steps.append(chain.Step('changed', record))
                         break
                     sent = deliver(runtime, program, record.digest, f'alarm-{stage}-{token}', body, pairs, store=store)

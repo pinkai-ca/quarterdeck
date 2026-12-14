@@ -49,6 +49,8 @@ import stat
 import threading
 import time
 
+from .harness.release_sources import EXPIRING_REHEARSALS
+
 FOLDER = 'release-chain'
 RECORD_BYTES = 64 * 1024
 DIGEST = re.compile(r'[a-f0-9]{64}')
@@ -763,7 +765,7 @@ def _valid_report(record: Record) -> bool:
 def _valid_expiry(record):
     """Verify the prior state under its own rules. A binding alone never had a claim or addressees."""
     end = record.closure
-    if (record.program != 'claude' or not isinstance(end, dict)
+    if (record.program not in EXPIRING_REHEARSALS or not isinstance(end, dict)
             or set(end) != {'prior', 'at', 'batch', 'successor', 'version', 'look_at', 'new_batch', 'binding'}
             or end['prior'] not in ('binding', FOUND, HELD)
             or not all(_canonical_utc(at) for at in (record.look_at, end['at'], end['look_at']))
@@ -774,13 +776,6 @@ def _valid_expiry(record):
                 _moment(end['look_at']) + timedelta(minutes=DEADLINES['rehearsed']))):
         return False
 
-    def version(value):
-        if not re.fullmatch(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}', value):
-            raise ValueError('invalid release version')
-        return tuple(map(int, value.split('.')))
-
-    if version(end['version']) <= version(record.version):
-        return False
     bare = end['prior'] == 'binding'
     prior = replace(record, stage=FOUND if bare else end['prior'], closure=None)
     _validate(_fields(prior), prior.program, prior.digest)
@@ -794,11 +789,10 @@ def _valid_expiry(record):
     if prior.identity is None:
         if prior.stage != HELD or prior.hold['stage'] != FOUND or prior.spend or end['batch'] is not None:
             return False
-    elif (not TOKEN.fullmatch(end['batch']) or prior.identity['route'] != 'claude-daily'
-          or _ordinary(prior.identity) or not prior.identity['counted']):
+    elif not TOKEN.fullmatch(end['batch']) or _ordinary(prior.identity) or not prior.identity['counted']:
         return False
     deadline = prior.deadline('rehearsed') if bare else rehearsal_deadline(prior)
-    return _moment(end['at']) >= deadline
+    return _moment(end['at']) >= deadline and EXPIRING_REHEARSALS[prior.program](prior, end['version'])
 
 
 def _validate(raw, program: str, digest: str) -> Record:
@@ -1725,12 +1719,15 @@ def _expiry_line(record):
 
 def expiry_lines(runtime, *, day=None):
     """For the full status table or the civil date covered by an existing daily report."""
-    try:
-        return [_expiry_line(row) for row in records(runtime, 'claude')
-                if row.stage == EXPIRED and (day is None or
-                    _moment(row.closure['at']).astimezone(day.tzinfo).date() == day.date())]
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-        return ['claude release chain unreadable']
+    lines = []
+    for program in EXPIRING_REHEARSALS:
+        try:
+            lines.extend(_expiry_line(row) for row in records(runtime, program)
+                         if row.stage == EXPIRED and (day is None or
+                             _moment(row.closure['at']).astimezone(day.tzinfo).date() == day.date()))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            lines.append(f'{program} release chain unreadable')
+    return lines
 
 
 def status(runtime: Path, program: str, *, now=None) -> list[str]:
