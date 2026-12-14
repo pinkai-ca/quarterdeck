@@ -32,10 +32,11 @@ def test_disk_pressure_is_still_a_named_failure(drydock: Path, monkeypatch):
     assert not check.passed and check.detail == 'nearly full: synthetic-root 95%'
 
 
-def inventory(rows=0, empty=0, unproved=0, new=0, unreadable=0, spans=0, unknown=0):
+def inventory(rows=0, empty=0, unproved=0, new=0, unreadable=0, spans=0, unknown=0, retired=0):
     return (f'{rows} gone with ledger rows · {empty} gone without ledger rows'
             f' · {unproved} completeness unproved · {new} newly gone · {unreadable} unreadable'
-            f' · {spans} gone with unread spans · {unknown} gone with unknown span coverage')
+            f' · {spans} gone with unread spans · {unknown} gone with unknown span coverage'
+            f' · {retired} gone with its retired seat')
 
 
 def test_doctor_counts_only_distinct_absent_native_record_sources(drydock, capsys, monkeypatch):

@@ -142,7 +142,8 @@ def test_anonymous_totals_cover_distinct_records_in_doctor_and_status(tmp_path, 
         assert not check.passed and check.detail == detail
         status = watch.status_reading(w.svc.ship, SimpleNamespace())
         assert output.value(status)['native_records'] == dict(
-            with_rows=1, without_rows=1, unproved=1, newly_gone=0, unreadable=0, unread_spans=1, unknown_spans=0)
+            with_rows=1, without_rows=1, unproved=1, newly_gone=0, unreadable=0, unread_spans=1, unknown_spans=0,
+            retired=0)
         assert [line for line in watch.render_table(status) if 'native records' in line] == [DETAIL + detail]
         assert ALERT not in status['facts'].line()
         absent.write_text('synthetic return')
@@ -322,9 +323,9 @@ def scans(monkeypatch):
     calls = []
     count = Ledger.source_counts
 
-    def counted(book):
+    def counted(book, seats=None):
         calls.append(book.db)
-        return count(book)
+        return count(book, seats)
 
     monkeypatch.setattr(Ledger, 'source_counts', counted)
     return calls
@@ -416,9 +417,9 @@ def test_worker_reuses_counts_across_whole_readings_and_metadata(tmp_path, monke
     packets, opens, witnesses = [], [], []
     original = watch._SourceInventory.read
 
-    def observed(cache, book, opened):
+    def observed(cache, book, opened, declared):
         opens.append(book.db)
-        counts = original(cache, book, opened)
+        counts = original(cache, book, opened, declared)
         witnesses.append(cache.witness)
         return counts
 
@@ -498,6 +499,7 @@ def test_replacement_and_other_ledgers_evict_and_close_the_witness(tmp_path, mon
     new_path = tmp_path / 'new' / 'ledger.sqlite'
     with Ledger(new_path) as new:
         new.mark_record(tmp_path / 'gone', 'seat', 'pool', 'old')
+    (w.svc.runtime / 'seats' / 'seat').mkdir()
     assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts()
     witness = memo.inventory.witness
     new_path.replace(path)
@@ -517,21 +519,22 @@ def test_changed_ledger_cannot_publish_or_cache_a_count(tmp_path, monkeypatch, c
     new_path = tmp_path / 'new' / 'ledger.sqlite'
     with Ledger(new_path) as new:
         new.mark_record(tmp_path / 'absent', 'seat', 'pool', 'old')
+    (w.svc.runtime / 'seats' / 'seat').mkdir()
     w.svc.ledger.close()
     original = Ledger.source_counts
     read = watch._SourceInventory.read
     version = watch._SourceInventory.version
 
-    def replace_between_opens(cache, book, opened):
+    def replace_between_opens(cache, book, opened, declared):
         new_path.replace(path)
-        return read(cache, book, opened)
+        return read(cache, book, opened, declared)
 
     def replace_at_witness_probe(cache):
         new_path.replace(path)
         return version(cache)
 
-    def change_during_count(book):
-        result = original(book)
+    def change_during_count(book, seats=None):
+        result = original(book, seats)
         if change == 'commit':
             with Ledger(path) as writer:
                 writer.mark_record(tmp_path / 'absent', 'seat', 'pool', 'old')

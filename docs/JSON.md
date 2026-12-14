@@ -36,7 +36,7 @@ What each reading holds:
 | `inbox` | the open and the received messages, with the reports that closed them |
 | `inbox --wait` | one object, with `seat` and a `messages` array; then it exits |
 
-Full private status and seatless watch include anonymous source counts in `native_records`. If those counts are unavailable, the value is null and `native_records_note` explains why. The `source_loss` fact is true while accounting has a committed new loss, false when clear and null when the evidence is unavailable. The line includes the fact alone. Public status contains neither field.
+Full private status and seatless watch include anonymous source counts in `native_records`. Its `retired` field counts sources gone with their retired seat separately from all other counts. If counts are unavailable, the value is null and `native_records_note` explains why. The `source_loss` fact is true while accounting has a committed new loss outside that retired count, false when clear and null when the evidence is unavailable. The line includes the fact alone. Public status contains neither field.
 
 `qd --json status` adds a `reading` object with `mode`, `at` and `label`.
 A service reading younger than 60 seconds says `served: service reading at <time>`.

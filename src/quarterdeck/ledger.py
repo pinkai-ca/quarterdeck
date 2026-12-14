@@ -32,7 +32,7 @@ from .cost_evidence import CostEvidence
 from .attribution_cache import Attribution
 from .provenance import Provenance, UNKNOWN
 from .quota import Quotas, reset_text, window_applies
-from .ship import Ship, ShipError
+from .ship import Ship, ShipError, valid_name
 from .usage_cache import UsageCache, aware, parse
 
 UNATTRIBUTED = "-"
@@ -50,7 +50,7 @@ GONE_CHECKPOINT = "source gone since last successful read"
 
 @dataclass(frozen=True)
 class SourceCounts:
-    """Distinct logical records. Only the last four counts are failures."""
+    """Distinct logical records. Records gone with a retired seat stand apart."""
 
     with_rows: int = 0
     without_rows: int = 0
@@ -59,6 +59,7 @@ class SourceCounts:
     unreadable: int = 0
     unread_spans: int = 0
     unknown_spans: int = 0
+    retired: int = 0
 
     @property
     def passed(self) -> bool:
@@ -68,7 +69,84 @@ class SourceCounts:
         return (f"{self.with_rows} gone with ledger rows · {self.without_rows} gone without ledger rows"
                 f" · {self.unproved} completeness unproved · {self.newly_gone} newly gone"
                 f" · {self.unreadable} unreadable · {self.unread_spans} gone with unread spans"
-                f" · {self.unknown_spans} gone with unknown span coverage")
+                f" · {self.unknown_spans} gone with unknown span coverage"
+                f" · {self.retired} gone with its retired seat")
+
+
+class SourceSeats:
+    """Ownership and seat availability for one reading. Never infer a seat from a record path."""
+
+    def __init__(self, runtime: Path, declared=None):
+        self.runtime = runtime
+        self.folders = {}
+        self.query = None
+        self.declared = frozenset(declared) if declared is not None else None
+
+    def _declaration(self):
+        from .ship import RUNTIME, load
+
+        if self.runtime.name != RUNTIME:
+            return None
+        try:
+            ship = load(self.runtime.parent)
+            if ship.runtime == self.runtime:
+                return frozenset(ship.seats)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ShipError):
+            pass
+        return None
+
+    def _absent(self, seat):
+        try:
+            (self.runtime / 'seats' / seat).lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return None
+        return False
+
+    def unchanged(self, declared):
+        return (self.declared == frozenset(declared)
+                and all(self._absent(seat) == old for seat, old in self.folders.items()))
+
+    def retired(self, db, record):
+        if self.query is None:
+            if self.declared is None:
+                self.declared = self._declaration()
+            # Older books can lack whole tables or ownership columns. Consult
+            # only the named record, including a checkpoint with zero turns.
+            parts = []
+            for table in ('records', 'record_launches', 'launch_harnesses', 'launch_prices', 'turns',
+                          'unread_spans', 'unread_projection_spans', 'record_accounting'):
+                columns = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+                if not columns:
+                    continue
+                checkpoint = table == 'record_accounting'
+                column = 'evidence' if checkpoint else 'seat'
+                value = column if column in columns else 'NULL'
+                parts.append(f'SELECT {int(checkpoint)}, {value} FROM {table} WHERE record=:record')
+            self.query = ' UNION '.join(parts)
+        if self.declared is None:
+            return False
+        owners = set()
+        for checkpoint, seat in db.execute(self.query, {'record': record}):
+            if checkpoint:
+                try:
+                    evidence = json.loads(seat)
+                except (ValueError, TypeError, RecursionError):
+                    return False
+                if (not isinstance(evidence, list) or len(evidence) != 5 or not evidence[1]
+                        or evidence[2] is not None or not evidence[4]):
+                    return False
+                seat = evidence[0]
+            if not isinstance(seat, str) or seat == UNKNOWN or not valid_name(seat) or seat in self.declared:
+                return False
+            owners.add(seat)
+        if len(owners) != 1:
+            return False
+        seat = owners.pop()
+        if seat not in self.folders:
+            self.folders[seat] = self._absent(seat)
+        return self.folders[seat] is True
 
 
 @dataclass(frozen=True)
@@ -536,7 +614,14 @@ class Ledger:
         """How many turns of this record are already in the Ledger."""
         return self.db.execute("SELECT COUNT(*) FROM turns WHERE record = ?", (str(record),)).fetchone()[0]
 
-    def source_counts(self) -> SourceCounts:
+    def source_loss(self, declared=None) -> bool:
+        """A committed new loss remains actionable unless its owner retired with the folder."""
+        seats = SourceSeats(self.path.parent, declared)
+        rows = self.db.execute('SELECT record, seat FROM records WHERE evidence=?', (NEW_LOSS,)).fetchall()
+        return any((seats.declared is not None and seat in seats.declared)
+                   or not seats.retired(self.db, record) for record, seat in rows)
+
+    def source_counts(self, seats: SourceSeats | None = None) -> SourceCounts:
         """Inventory older books too. Release the SQL cursor before checking files."""
         from .harness.record_presence import source_present
 
@@ -557,12 +642,16 @@ class Ledger:
         rows = self.db.execute(f"""SELECT record, MAX(origin='turns'), MAX(origin='record_accounting'),
                                     MAX(origin='seen'), MAX(origin IN ('unread_spans', 'unread_projection_spans'))
                                     FROM ({query}) GROUP BY record""", parameters).fetchall()
-        with_rows = without_rows = unproved = newly_gone = unreadable = unread = unknown = 0
+        seats = seats or SourceSeats(self.path.parent)
+        with_rows = without_rows = unproved = newly_gone = unreadable = unread = unknown = retired = 0
         for record, counted, checked, seen, span in rows:
             present = source_present(record)
             if present is None:
                 unreadable += 1
             elif present is False:
+                if seats.retired(self.db, record):
+                    retired += 1
+                    continue
                 if counted:
                     with_rows += 1
                     if not checked:
@@ -575,7 +664,7 @@ class Ledger:
                     unread += 1
                 elif not spans <= tables:
                     unknown += 1
-        return SourceCounts(with_rows, without_rows, unproved, newly_gone, unreadable, unread, unknown)
+        return SourceCounts(with_rows, without_rows, unproved, newly_gone, unreadable, unread, unknown, retired)
 
     def note_absence(self, record: Path, seat: str, pool: str) -> tuple[str, bool] | None:
         """One notice per absence. Preserve the previous reading even when the checkpoint later expires."""

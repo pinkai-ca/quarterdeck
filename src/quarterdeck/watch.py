@@ -501,7 +501,8 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
                 if keyed:
                     from .ledger_reading import key_spends
                     data['key_pools'] += key_spends(ship, book, datetime.now().astimezone())
-                data['native_records'] = book.source_counts() if inventory is None else inventory.read(book, opened)
+                data['native_records'] = (book.source_counts(ledger.SourceSeats(ship.runtime, ship.seats))
+                                          if inventory is None else inventory.read(book, opened, ship.seats))
     except FileNotFoundError:
         if opened is None and (inventory is None or inventory.identity is None):
             data['native_records'] = ledger.SourceCounts()
@@ -842,14 +843,13 @@ def accounting_reading(runtime, state: str) -> str | None:
     return None if state != "ok" and reading in (accounting_health.UNKNOWN, accounting_health.PENDING) else reading
 
 
-def _source_loss(runtime) -> bool | None:
+def _source_loss(runtime, declared) -> bool | None:
     """Check only the writer's outstanding notes, including on post and metadata refreshes."""
     try:
         if (book := ledger.Ledger.reading(runtime / 'ledger.sqlite', timeout=0)) is None:
             return False
         with book:
-            loss = book.db.execute("SELECT 1 FROM records WHERE evidence=? LIMIT 1", (ledger.NEW_LOSS,)).fetchone()
-            return loss is not None
+            return book.source_loss(declared)
     except (OSError, sqlite3.Error):
         return None  # older schema or unavailable evidence
 
@@ -1167,7 +1167,7 @@ class _SourceInventory:
             raise sqlite3.OperationalError('ledger revision unavailable')
         return rows[0][0]
 
-    def read(self, book, opened):
+    def read(self, book, opened, declared):
         # The first stat preceded the ordinary book's open. Check again on both
         # sides of the witness open so a replacement cannot join two ledgers.
         path = book.path.absolute()
@@ -1183,15 +1183,16 @@ class _SourceInventory:
             return None
         now = monotonic()
         if self.saved is not None:
-            previous, started, counts = self.saved
-            if previous == revision and 0 <= now - started < 600:
+            previous, started, counts, seats = self.saved
+            if previous == revision and 0 <= now - started < 600 and seats.unchanged(declared):
                 return counts
         self.saved = None
-        counts = book.source_counts()
-        if self.version() != revision or not os.path.samestat(opened, path.stat()):
+        seats = ledger.SourceSeats(path.parent, declared)
+        counts = book.source_counts(seats)
+        if not seats.unchanged(declared) or self.version() != revision or not os.path.samestat(opened, path.stat()):
             return None
-        if not counts.unreadable:
-            self.saved = revision, now, counts
+        if not counts.unreadable and None not in seats.folders.values():
+            self.saved = revision, now, counts, seats
         return counts
 
 
@@ -1574,12 +1575,14 @@ def _post_reading(ship, store, attempts, post_held):
     return store, attempts, post_held, records, attempts.latest(attempts=records)
 
 
-def _facts(reading: Collection, lists: dict, fields: dict) -> Facts:
+def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False) -> Facts:
     from . import operational_notices, shutdown
 
     values = dict(reading.slow)
     values.update(fields)
-    values['source_loss'] = _source_loss(reading.ship.runtime)
+    # A post-only refresh keeps an earlier ship. Load today's declaration
+    # only if there is a committed loss to classify.
+    values['source_loss'] = _source_loss(reading.ship.runtime, None if reused else reading.ship.seats)
     values['operational_notices'] = operational_notices.readings(reading.ship.runtime)
     from . import tended_access
     values['tended_relations'] = tended_access.relation_alerts(reading.ship)
@@ -1782,7 +1785,7 @@ def refresh_post(reading: Collection, *, store=None, attempts=None, door_seats=f
                     return None  # a post step now stops the seat: the steps after it need a full collection
     lists = _replay(reading)
     return _facts(reading, lists, _post_fields(ship, store, attempts, post_held, records, latest, lists['waiting'],
-                                               reading))
+                                               reading), reused=True)
 
 
 @contextmanager

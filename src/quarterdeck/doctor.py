@@ -89,16 +89,16 @@ def checks(ship: Ship) -> list[Check]:
         found.append(Check("service", alive, "alive" if alive else "down; qd up starts it"))
         if not alive and (reason := shutdown.startup_diagnosis(ship.runtime)):
             found.append(Check("delivery startup", False, reason))
-    found.append(native_record_check(ship.runtime))
+    found.append(native_record_check(ship.runtime, ship.seats))
     low = watch.disks([ship.runtime, ship.workspace, Path(tempfile.gettempdir())])
     found.append(Check("disk", not low, "room on every filesystem the ship writes to" if not low
                        else "nearly full: " + ", ".join(disk_line(row) for row in low)))
     return found
 
 
-def native_record_check(runtime: Path) -> Check:
+def native_record_check(runtime: Path, declared=None) -> Check:
     """A retained turn alone cannot prove that the entire record was counted."""
-    from .ledger import Ledger, SourceCounts
+    from .ledger import Ledger, SourceCounts, SourceSeats
 
     name = "native records"
     path = runtime / "ledger.sqlite"
@@ -108,7 +108,7 @@ def native_record_check(runtime: Path) -> Check:
         if book is None:
             return Check(name, False, "ledger record inventory unreadable")
         with book:
-            counts = book.source_counts()
+            counts = book.source_counts(SourceSeats(runtime, declared))
     except FileNotFoundError:
         counts = SourceCounts()  # no ledger yet
     except (OSError, sqlite3.Error):
