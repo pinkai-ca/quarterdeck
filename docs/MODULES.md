@@ -338,6 +338,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `codex_qualification_diagnostics.py` | bounded probe and screen observations from the first failing Codex qualification case |
 | `codex_rollout.py` | the manual Codex release pair, native move and return evidence, and owned rollout continuity |
 | `opencode_cases.py` | fixed ordinary OpenCode qualification cases and the input limits bound to their contract |
+| `opencode_digest.py` | dormant OpenCode 1 comparison of two platform archives, generated two-route handoff and exact-version watch with injected storage and publication callbacks |
 | `opencode_program.py` | OpenCode 1 launch and version probes using a verified executable or bundle |
 | `opencode_release.py` | OpenCode publisher verification, candidate staging and local-route qualification |
 | `opencode_rollout.py` | OpenCode launch and record continuity checks and native witness requirements |

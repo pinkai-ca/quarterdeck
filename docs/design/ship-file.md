@@ -81,6 +81,57 @@ up. An interrupted case remains reserved for review. A startup record can be
 read up to 4 MiB. Each case can supply at most 256 KiB of evidence, of which
 the receipt keeps the length and digest.
 
+**Dormant OpenCode source comparison.** The separate `opencode_digest`
+adapter has no registry entry, transport, scheduler, live verifier or default
+writer. Its checks use generated data. Nothing in a ship file enables it.
+
+One daily look reads the npm `opencode-ai` latest version and its exact
+metadata, the exact `opencode-linux-x64` package and the exact
+`anomalyco/opencode` GitHub release tag. Only stable 1.x on Linux x86-64
+is in scope. The wrapper is metadata only. Its optional dependency must
+match both versions. The native package declares Linux and x64, no bin or
+scripts, the GitHub Actions publisher and only the thdxr maintainer. Its
+two files together must be between one quarter and four times the installed
+executable size. The adapter checks registry integrity with SHA-512, the
+registry shasum and a signature verifier bound to the pinned registry key.
+The registry signature proves integrity only. The release asset needs its
+host SHA-256 and size, plus verified attestation when offered. Losing that
+proof holds the change.
+
+The proposed archive layouts are provisional. The adapter compares the
+GitHub `opencode` entry with npm `package/bin/opencode` byte for byte.
+It keeps only a synced, rehashed, read-only executable bundle under
+`programs`. A different file at the same destination is never replaced.
+The prior bundle stays available. A discrepancy holds the handoff and
+alerts security and the desk.
+
+The generated handoff rereads exact proofs before testing each of two
+distinct keyless loopback routes and again before publication. Each route
+needs its own complete rehearsal and fixed case receipts, positive queue,
+limit and refusal observations, and cleanup. The current code, contract,
+route, prior and candidate must still agree. The hour starts at the original
+look, with a two-hour outer bound for extended testing. Generated results
+cannot qualify a live release or authorize a move. Staged per-pool
+qualification and a measured native verifier remain outstanding.
+
+A publication receipt binds the exact prior, new pin, generation, key and
+original UTC publication time. Lost replies use read-only receipt lookup.
+The caller supplies the durable journal and hourly entries during the next
+24 hours. Recovery records missed slots and reads only the watched version.
+A changed native integrity or shasum, asset SHA-256 or size, or release id
+is a mutation. New deprecation, a draft or prerelease transition, or loss
+of the asset from a complete release proves withdrawal. A 404 requires a
+second 404 from the same native npm or GitHub tag endpoint at least 60 seconds
+later within that check. A 410 alone, incomplete replies and rate limits
+leave the result uncertain. Failures back off by origin.
+
+A proved change or withdrawal requests restoration only while the exact
+published generation remains current. A regression in the daily latest
+version alerts both recipients and requests restoration only inside the
+watch. A later generation keeps its selection. Each recipient acknowledges
+a separate stable key. Unresolved restoration and alert obligations survive
+the end of the watch.
+
 Codex runs one batch per due UTC day, under the same daily claim and first-day
 deferral: discovery and qualification together, in the service's background,
 never on its pass. It needs a declared `[programs.codex]` pin, whose version is
