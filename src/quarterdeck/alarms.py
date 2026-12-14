@@ -13,6 +13,8 @@ from .ship import ShipError
 ESCALATE_SECONDS = 600
 UNKNOWN = object()
 PROVIDER_WAIT_FILE = 'provider-wait-alert.json'
+DESK_RECOVERY_FILE = 'desk-recovery-alert.json'  # service-owned from its first version: never a file that moved
+DESK_RECOVERY_LEFT_FILE = 'desk-recovery-left-alert.json'  # an uncertain step whose episode was left as it is
 FILES = {'human': 'human-alert.json', 'detached': 'unconfirmed-delivery-alert.json',
          'selection': 'selection-alert.json', 'manual-fresh': 'manual-fresh-alert.json',
          'write-bound-floor': 'write-bound-floor-alert.json', 'jail-sweep': 'jail-sweep-alert.json',
@@ -39,6 +41,10 @@ def path(runtime, name, channel):
         return runtime / 'post' / 'exit-orders-alerts' / f'{name}.json'  # service-owned from its first version
     if channel == 'staged-move':
         return runtime / 'post' / 'staged-move-alerts' / f'{name}.json'  # service-owned from its first version
+    if channel == 'desk-recovery':
+        return compaction.path(runtime, name).with_name(DESK_RECOVERY_FILE)  # the desk's trusted folder, beside the rest
+    if channel == 'desk-recovery-left':
+        return compaction.path(runtime, name).with_name(DESK_RECOVERY_LEFT_FILE)
     return compaction.path(runtime, name).with_name(FILES[channel])
 
 

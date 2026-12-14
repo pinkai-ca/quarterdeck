@@ -1574,6 +1574,8 @@ class Service:
                             observation = notices.observation_for_selection()
                     if launch_held:
                         service_wait.defer(self)
+                        if seat.session.human:
+                            Service.desk_recovery_alarm(self, seat)  # an uncertain recovery is told on a held launch too
                         if reason := program_rollout.launch_held(seat, alarm=True):
                             self.needs_human(seat, release_hold=reason)
                         continue  # an unproved launch cannot take delivery
@@ -1597,6 +1599,7 @@ class Service:
                             service_wait.defer(self)  # its post is busy: the alarm's journal is unchanged and the next pass raises it
                         except Exception as error:
                             self.human_wake_error(seat, 'alarm', error)
+                        Service.desk_recovery_alarm(self, seat)  # first: a rearm ending the episode never hides it
                         Service.desk_watch_absence(self, seat)
                         continue
                     if pending and seat.is_up:
@@ -1606,6 +1609,21 @@ class Service:
                     elif getattr(self, 'batch_tried', None):
                         self.batch_tried.pop(seat.name, None)
                     self.needs_human(seat)
+
+    def desk_recovery_alarm(self, seat: Seat) -> None:
+        """An uncertain recovery of the desk, told once to the systems and captain seats (desk_hearing.alarm). Its
+        failure is logged by its kind and never stops the pass; the journal keeps what was saved."""
+        from . import alarms, desk_hearing
+        if not desk_hearing.is_desk(seat):
+            return
+        try:
+            desk_hearing.alarm(self, seat)
+        except ship_locks.Busy:
+            service_wait.defer(self)  # a recipient's post is busy: the next pass files it
+        except alarms.JournalError:
+            self.log('held', step='desk-recovery-alarm', seat=seat.name, reason='alarm journal unreadable; reports held')
+        except Exception as error:
+            self.log('error', step='desk-recovery-alarm', seat=seat.name, error=type(error).__name__)
 
     def desk_watch_absence(self, seat: Seat) -> None:
         """Keep when the desk's watch was first seen absent (desk_hearing.observe). The desk alone; its failure is

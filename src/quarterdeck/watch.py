@@ -1350,7 +1350,8 @@ def facts(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[tu
 POST, SLOW, DOOR = 'post', 'slow', 'door'
 _HUMAN_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW),
                 ('admission', SLOW), ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW),
-                ('human-held', SLOW), ('human-wake', SLOW), ('stalled', POST), ('unarmed', POST))
+                ('human-held', SLOW), ('human-wake', SLOW), ('stalled', POST), ('unarmed', POST),
+                ('desk-recovery', POST))
 _CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('admission', SLOW),
                ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('queue', SLOW),
                ('door', DOOR), ('detached', POST))
@@ -1508,6 +1509,10 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
                 ops.append(('stalled_turns', words, 'append'))  # law: nothing-waits-silently
             if provider_wait_reader(getattr(getattr(seat, 'harness', None), 'name', None)):
                 _provider_wait_alert(seat, Door(seat).human_obstruction()[0], ops)
+        elif step == 'desk-recovery':
+            from . import desk_hearing
+            if desk_hearing.is_desk(seat) and (words := desk_hearing.status_words(seat)):
+                ops.append(('pending', words, 'append'))  # law: nothing-waits-silently
         elif step == 'unarmed':
             watch = post.watch_reading(seat.ship.runtime, name)
             if ctx.get('pending') and watch.armed is False:

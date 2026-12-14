@@ -68,7 +68,7 @@ def world(tmp_path, monkeypatch):
     ship = SimpleNamespace(runtime=runtime)
     seats = {'desk': seat_of('desk', 'desk', True), 'spock': seat_of('spock', 'systems', False),
              'worker': seat_of('worker', 'worker', False)}
-    ship.seats = {name: SimpleNamespace(role=seat.spec.role) for name, seat in seats.items()}
+    ship.seats = {name: SimpleNamespace(name=name, role=seat.spec.role) for name, seat in seats.items()}
 
     @contextmanager
     def admission(runtime_, name, wait=None):
@@ -823,3 +823,333 @@ def test_a_header_without_its_line_end_within_the_bound_proves_nothing(world):
     parent.mkdir(parents=True)
     (parent / 'handoff.txt').write_text('qd > order from desk · ord-5e5ec' + ' H' * dh.HEADER_BYTES)
     assert dh.carried_in_full(world.desk, SimpleNamespace(argv=file_opening(world, parent))) == (False, None)
+
+
+# --- an unnamed failure: refused only on positive proof that nothing ended ---------------------------------------------
+
+@pytest.fixture
+def on_disk(world, tmp_path):
+    """The desk's joined record as a real file, so its file identity can be read before and after the act."""
+    record = tmp_path / 'conv-1.jsonl'
+    record.write_text('{}\n')
+    world.record = str(record)
+    ready(world)
+    return world
+
+
+def test_an_unnamed_failure_before_the_stop_with_everything_unchanged_is_refused(on_disk):
+    on_disk.relaunch = RuntimeError('private words')
+    answer = dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    data = dh.episode(on_disk.desk)
+    assert data['phase'] == dh.REFUSED and data['exception'] == 'RuntimeError'
+    assert 'an unnamed failure before the stop (RuntimeError)' in answer and 'private words' not in answer
+    assert 'private words' not in json.dumps(data)
+    assert dh.select(on_disk.desk)['step'] == dh.FRESH  # the two-step rule goes on: a refused restart allows a fresh
+
+
+@pytest.mark.parametrize('change', ['retiring', 'refused relaunch', 'jail stopping', 'jail marker out of form',
+                                    'relaunch intent', 'launch',
+                                    'pane dead', 'process gone', 'record replaced', 'episode changed', 'no hook'])
+def test_an_unnamed_failure_without_every_proof_stays_uncertain(on_disk, monkeypatch, change):
+    import os
+    from quarterdeck import end_proof as ep, jail_end, relaunch_intent, trusted_files
+    desk = on_disk.desk
+    def before_raise(w):
+        if change == 'retiring':
+            (desk.trusted / trusted_files.RETIRING).write_text('{}')
+        elif change == 'refused relaunch':
+            (desk.trusted / trusted_files.REFUSED_RELAUNCH).write_text('{}')
+        elif change == 'jail stopping':
+            (desk.trusted / trusted_files.JAIL_STOPPING).write_text('{"pid": 1, "start": "1"}')
+        elif change == 'jail marker out of form':
+            (desk.trusted / trusted_files.JAIL_STOPPING).write_text('{}')  # valid JSON with no pid: still not absent
+        elif change == 'relaunch intent':
+            path = relaunch_intent.path(desk.ship.runtime, desk.name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{}')
+        elif change == 'launch':
+            w.launch = dict(L1, at='2026-12-14T09:45:00+00:00')
+        elif change == 'pane dead':
+            w.alive = False
+        elif change == 'process gone':
+            from quarterdeck import seat as seatmod
+            monkeypatch.setattr(seatmod, 'process_alive', lambda pid, start: False)
+        elif change == 'record replaced':
+            fresh = Path(w.record).with_name('replacement')
+            fresh.write_text('{}\n')
+            os.replace(fresh, w.record)  # the same name, another file
+        elif change == 'episode changed':
+            dh._save(desk, {**dh.episode(desk), 'phase': dh.UNCERTAIN})
+    if change == 'no hook':
+        monkeypatch.setattr(ep, 'wanted', lambda: False)  # an automatic route: end_proof's check would never run
+    original = on_disk.relaunch
+
+    class Failing(RuntimeError):
+        pass
+
+    def relaunch_then_fail(*a, **k):
+        before_raise(on_disk)
+        raise Failing('x')
+    from quarterdeck import service as servicemod
+    monkeypatch.setattr(servicemod.Service, '_relaunch', staticmethod(relaunch_then_fail))
+    from quarterdeck import alarms
+    on_disk.ship.seats['pike'] = SimpleNamespace(name='pike', role='captain')
+    told = []
+    monkeypatch.setattr(alarms, 'notify', lambda service, name, human, key, body, **kw: told.append((key, kw)))
+    answer = dh.act(on_disk.service, desk, meta(on_disk, episode='e1'))
+    data = dh.episode(desk)
+    assert data['phase'] == dh.UNCERTAIN
+    if change == 'episode changed':  # its own alarm, outside any lock, with the step and class alone
+        assert told and told[0][0] == ['e1', dh.RESTART, 'left-as-is', 'Failing'] and told[0][1]['channel'] == dh.LEFT
+        assert sorted(told[0][1]['initial']) == ['pike', 'spock']
+    if change == 'episode changed':  # never written over: the other reading stands, and the answer says so
+        assert 'exception' not in data and 'left as it is' in answer
+    else:
+        assert data['exception'] == 'Failing'
+    with pytest.raises(dh.Unproved, match='nothing more'):
+        dh.select(desk)  # no later step after an uncertain one
+
+
+def test_a_failure_after_the_stop_check_ran_is_uncertain_even_if_nothing_changed(on_disk):
+    on_disk.relaunch = ShipError('mid-way')  # the stand-in raises it after the stop boundary ran
+    dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    assert dh.episode(on_disk.desk)['phase'] == dh.UNCERTAIN
+
+
+@pytest.mark.parametrize('step', [dh.RESTART, dh.FRESH])
+def test_a_nonempty_box_is_refused_through_the_normal_held_path_on_both_steps(on_disk, monkeypatch, step):
+    from quarterdeck import end_proof as ep, service as servicemod
+    if step == dh.FRESH:
+        on_disk.relaunch = 'refuse'
+        dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    calls = []
+
+    def held_at_the_stop(service, seat, resume, **kw):
+        on_disk.intent = dict(resume=resume, target=dict(id='conv-1') if resume else None,
+                              destination=dict(pool='fake', harness='claude'))  # what record_destination writes
+        ep._LAST.get()(seat, 'restart' if resume else 'fresh')  # the stop check runs, between the two readings
+        calls.append(resume)
+        raise ep.Held(f'{seat.name}: input waits in its box; nothing was ended')  # the second reading saw the box
+    monkeypatch.setattr(servicemod.Service, '_relaunch', staticmethod(held_at_the_stop))
+    answer = dh.act(on_disk.service, on_disk.desk, meta(on_disk, step, 'e1'))
+    assert 'input waits in its program' in answer and calls == [step == dh.RESTART]
+    assert dh.episode(on_disk.desk)['phase'] == dh.REFUSED and dh.episode(on_disk.desk)['step'] == step
+
+
+def test_the_uncertainty_shows_on_the_status_line_and_alarms_systems_and_captain(on_disk, monkeypatch):
+    from quarterdeck import alarms
+    on_disk.ship.seats['pike'] = SimpleNamespace(name='pike', role='captain')
+    assert dh.status_words(on_disk.desk) is None
+    on_disk.relaunch = ShipError('mid-way')
+    dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    words = dh.status_words(on_disk.desk)
+    assert words == 'desk: recovery restart uncertain (ShipError); not repeated'
+    sent = []
+    monkeypatch.setattr(alarms, 'notify', lambda service, name, human, key, body, **kw: sent.append((key, body, kw)))
+    dh.alarm(on_disk.service, on_disk.desk)
+    key, body, options = sent[0]
+    assert key == ['e1', dh.RESTART, 'uncertain', 'ShipError'] and options['channel'] == dh.ALARM
+    assert sorted(options['initial']) == ['pike', 'spock'] and 'mid-way' not in body
+    dh._save(on_disk.desk, {**dh.episode(on_disk.desk), 'phase': 'ended'})
+    dh.alarm(on_disk.service, on_disk.desk)
+    assert sent[1][0] == key  # an ended episode keeps its uncertainty standing until reported and replaced
+    assert dh.status_words(on_disk.desk) is None  # its outcome is known: the line no longer shows it
+    dh._save(on_disk.desk, dict(format=1, episode='e2', step=dh.RESTART, phase=dh.PROVED))
+    dh.alarm(on_disk.service, on_disk.desk)
+    assert sent[2][0] is None and sent[2][2]['initial'] == []  # a new episode with no uncertainty clears it
+
+
+def test_an_unreadable_episode_is_shown_and_the_alarm_journal_lives_with_the_desk(on_disk):
+    from quarterdeck import alarms
+    dh.episode_path(on_disk.desk).write_text('{')
+    assert dh.status_words(on_disk.desk) == 'desk: recovery episode unreadable'
+    assert alarms.path(on_disk.ship.runtime, 'desk', dh.ALARM).name == alarms.DESK_RECOVERY_FILE
+
+
+@pytest.mark.parametrize('name, expected', [('RuntimeError', 'RuntimeError'), ('x' * 80, 'Exception'),
+                                            ('bad name', 'Exception')])
+def test_the_exception_class_is_bounded_and_safe(name, expected):
+    kind = type(name, (Exception,), {}) if name.isidentifier() else type('Placeholder', (Exception,), {})
+    if not name.isidentifier():
+        kind.__name__ = name
+    assert dh.exception_class(kind()) == expected
+
+
+
+@pytest.mark.parametrize('case', ['unreadable marker', 'claim held', 'outer proof'])
+def test_unknown_stop_evidence_never_counts_as_absent(on_disk, monkeypatch, case):
+    import os
+    from quarterdeck import lifecycle, trusted_files
+    from contextlib import contextmanager
+    desk = on_disk.desk
+    if case == 'unreadable marker':
+        real = os.lstat
+        def lstat(path, *a, **k):
+            if str(path).endswith(trusted_files.RETIRING):
+                raise PermissionError('unreadable')
+            return real(path, *a, **k)
+        monkeypatch.setattr(os, 'lstat', lstat)
+    elif case == 'claim held':
+        @contextmanager
+        def busy(*a, **k):
+            raise lifecycle.Busy('held') if hasattr(lifecycle, 'Busy') else RuntimeError('held')
+            yield
+        monkeypatch.setattr(lifecycle, 'claim', busy)
+    else:
+        desk._end_proof = dict(verb='restart', ended=False)  # an outer proof already stands: this act's could be skipped
+    on_disk.relaunch = RuntimeError('x')
+    dh.act(on_disk.service, desk, meta(on_disk, episode='e1'))
+    assert dh.episode(desk)['phase'] == dh.UNCERTAIN
+
+
+def test_the_alarm_survives_a_rearm_and_an_unreadable_episode_never_clears_it(on_disk, monkeypatch):
+    from quarterdeck import alarms
+    on_disk.ship.seats['pike'] = SimpleNamespace(name='pike', role='captain')
+    on_disk.relaunch = ShipError('mid-way')
+    dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    on_disk.watch = post.WatchReading(True, GEN_A)
+    observe_at(on_disk, minutes(40))  # the desk's watch is armed again: the episode ends before any alarm pass
+    assert dh.episode(on_disk.desk)['phase'] == 'ended'
+    sent = []
+    monkeypatch.setattr(alarms, 'notify', lambda service, name, human, key, body, **kw: sent.append((key, kw)))
+    dh.alarm(on_disk.service, on_disk.desk)
+    assert sent[-1][0] == ['e1', dh.RESTART, 'uncertain', 'ShipError']
+    assert sorted(sent[-1][1]['initial']) == ['pike', 'spock']
+    dh.episode_path(on_disk.desk).write_text('{')
+    dh.alarm(on_disk.service, on_disk.desk)
+    assert sent[-1][0] is alarms.UNKNOWN and sent[-1][1]['initial'] == []  # unknown: nothing filed or cleared
+
+
+def test_the_service_tells_the_alarm_first_and_on_a_held_launch():
+    import inspect
+    from quarterdeck import service as servicemod
+    source = inspect.getsource(servicemod.Service.deliveries)
+    assert source.index('Service.desk_recovery_alarm(self, seat)  # first') < source.index('Service.desk_watch_absence(self, seat)')
+    held = source.index('if launch_held:')
+    assert held < source.index('Service.desk_recovery_alarm(self, seat)  # an uncertain recovery is told on a held launch')
+
+
+def test_the_independent_status_line_renders_the_uncertainty(on_disk):
+    from quarterdeck import watch
+    on_disk.relaunch = ShipError('mid-way')
+    dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    step = watch._run_step('desk-recovery', on_disk.desk, {}, None, None, {})
+    assert ('pending', 'desk: recovery restart uncertain (ShipError); not repeated', 'append') in step.ops
+    facts = watch.Facts('ok', 0, 0, 0, pending=['desk: recovery restart uncertain (ShipError); not repeated'])
+    assert 'desk: recovery restart uncertain (ShipError); not repeated' in facts.line()
+
+
+def test_status_and_alarm_render_only_fixed_steps_and_safe_classes(on_disk):
+    dh._save(on_disk.desk, dict(format=1, episode='e1', step='other', phase=dh.UNCERTAIN, uncertain='x',
+                                exception='Bad Class'))
+    assert dh.status_words(on_disk.desk) is None
+    dh._save(on_disk.desk, dict(format=1, episode='e1', step=dh.FRESH, phase=dh.UNCERTAIN, uncertain='x',
+                                exception='Not safe!'))
+    assert dh.status_words(on_disk.desk) == 'desk: recovery fresh uncertain; not repeated'
+
+
+
+def test_the_claim_is_held_across_every_final_reading_and_the_refusal(on_disk, monkeypatch):
+    from contextlib import contextmanager
+    from quarterdeck import lifecycle
+    held, seen = [], []
+
+    @contextmanager
+    def claim(runtime, name, *, wait=0, retire=False):
+        assert wait == 0 and name == 'desk'
+        held.append(True)
+        try:
+            yield
+        finally:
+            held.pop()
+    monkeypatch.setattr(lifecycle, 'claim', claim)
+    real_ended, real_save = dh.nothing_ended, dh._save
+    monkeypatch.setattr(dh, 'nothing_ended', lambda seat, identity: seen.append(('ended', bool(held))) or real_ended(seat, identity))
+    monkeypatch.setattr(dh, '_save', lambda seat, data: seen.append(('save', data.get('phase'), bool(held))) or real_save(seat, data))
+    on_disk.relaunch = RuntimeError('x')
+    dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    assert ('ended', True) in seen and ('save', dh.REFUSED, True) in seen  # both under the one non-waiting claim
+    assert dh.episode(on_disk.desk)['phase'] == dh.REFUSED and held == []
+
+
+def test_an_unreadable_episode_after_the_act_is_left_as_is_and_told(on_disk, monkeypatch):
+    from quarterdeck import alarms, service as servicemod
+    told = []
+    monkeypatch.setattr(alarms, 'notify', lambda service, name, human, key, body, **kw: told.append((key, body)))
+
+    def fail_after_breaking(*a, **k):
+        dh.episode_path(on_disk.desk).write_text('{')  # the episode cannot be read any more
+        raise RuntimeError('x')
+    monkeypatch.setattr(servicemod.Service, '_relaunch', staticmethod(fail_after_breaking))
+    answer = dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    assert 'left as it is' in answer and dh.episode_path(on_disk.desk).read_text() == '{'  # never written over
+    assert told[0][0] == ['e1', dh.RESTART, 'left-as-is', 'RuntimeError'] and 'x' not in told[0][1].split(';')[-1]
+
+
+def _told(monkeypatch):
+    from quarterdeck import alarms
+    told = []
+    monkeypatch.setattr(alarms, 'notify', lambda service, name, human, key, body, **kw: told.append(key))
+    return told
+
+
+def test_an_episode_changed_between_the_two_readings_is_left_as_it_is(on_disk, monkeypatch):
+    from contextlib import contextmanager
+    from quarterdeck import lifecycle
+    told = _told(monkeypatch)
+    other = dict(format=1, episode='e9', step=dh.RESTART, phase=dh.ACTING)
+
+    @contextmanager
+    def claim(runtime, name, *, wait=0, retire=False):
+        dh._save(on_disk.desk, other)  # written after the first reading, seen by the one under the claim
+        yield
+    monkeypatch.setattr(lifecycle, 'claim', claim)
+    on_disk.relaunch = RuntimeError('x')
+    answer = dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    assert dh.episode(on_disk.desk) == other and 'left as it is' in answer  # the new episode stands untouched
+    assert told == [['e1', dh.RESTART, 'left-as-is', 'RuntimeError']]
+
+
+@pytest.mark.parametrize('fallback', ['busy claim', 'proof fails'])
+@pytest.mark.parametrize('after', ['changed', 'unreadable'])
+def test_no_fallback_writes_over_a_changed_or_unreadable_episode(on_disk, monkeypatch, fallback, after):
+    from contextlib import contextmanager
+    from quarterdeck import lifecycle
+    told = _told(monkeypatch)
+
+    def change():
+        if after == 'changed':
+            dh._save(on_disk.desk, dict(format=1, episode='e9', step=dh.FRESH, phase=dh.ACTING))
+        else:
+            dh.episode_path(on_disk.desk).write_text('{')
+    if fallback == 'busy claim':
+        @contextmanager
+        def claim(runtime, name, *, wait=0, retire=False):
+            change()
+            raise lifecycle.Busy('held')
+            yield
+        monkeypatch.setattr(lifecycle, 'claim', claim)
+    else:
+        monkeypatch.setattr(dh, 'nothing_ended', lambda seat, identity: change() or False)
+    on_disk.relaunch = RuntimeError('x')
+    answer = dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    if after == 'changed':
+        assert dh.episode(on_disk.desk)['episode'] == 'e9' and dh.episode(on_disk.desk)['phase'] == dh.ACTING
+    else:
+        assert dh.episode_path(on_disk.desk).read_text() == '{'
+    assert 'left as it is' in answer and told == [['e1', dh.RESTART, 'left-as-is', 'RuntimeError']]
+
+
+def test_a_busy_claim_with_the_episode_unchanged_stays_uncertain(on_disk, monkeypatch):
+    from contextlib import contextmanager
+    from quarterdeck import lifecycle
+
+    @contextmanager
+    def claim(runtime, name, *, wait=0, retire=False):
+        raise lifecycle.Busy('held')
+        yield
+    monkeypatch.setattr(lifecycle, 'claim', claim)
+    on_disk.relaunch = RuntimeError('x')
+    dh.act(on_disk.service, on_disk.desk, meta(on_disk, episode='e1'))
+    data = dh.episode(on_disk.desk)
+    assert data['episode'] == 'e1' and data['phase'] == dh.UNCERTAIN and data['exception'] == 'RuntimeError'

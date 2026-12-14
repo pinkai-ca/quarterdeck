@@ -388,7 +388,12 @@ def act(service, seat, meta) -> str:
         except Unproved as error:
             return _refusal(seat, str(error))  # unavailable, never taken as none
     before = seat.launched()
-    old = dict(record=_record_name(seat), conversation=getattr(before, 'resume', None))
+    try:
+        joined_record = getattr(seat.join(), 'record', None)  # one reading: the conversation and the identity alike
+    except Exception:
+        joined_record = None
+    old = dict(record=joined_record.name if joined_record is not None else None,
+               conversation=getattr(before, 'resume', None))
     if step == RESTART and old['record'] is None:
         return _refusal(seat, 'its joined conversation is unknown, so a restart cannot be bound to it')
     if prior is None and step == RESTART:
@@ -412,6 +417,7 @@ def act(service, seat, meta) -> str:
                 (resume_target.Unproved, 'its conversation cannot be resumed'))
     conversation = (old['record'] or '').removesuffix('.jsonl') or None
     final = _final(service, seat, meta, step, identifier, required, handoff, conversation)
+    identity = pre_act_identity(seat, before, found['launch'], joined_record)  # tied to the action's own sample
     try:
         with end_proof.last_check(final):
             answer = Service._relaunch(service, seat, step == RESTART, reading=(state, None))
@@ -420,8 +426,19 @@ def act(service, seat, meta) -> str:
         words = next((text or str(error)) for kind, text in refusals if isinstance(error, kind))
         _save(seat, {**data, 'phase': REFUSED, 'refusal': words})
         return _refusal(seat, words)
-    except Exception:
-        return _uncertain(seat, data, 'the act did not finish; the old program may have ended')
+    except Exception as error:
+        kind = exception_class(error)
+        if not _same_episode(seat, data):
+            return _left_as_is(service, seat, identifier, step, kind)
+        outcome = (_refused_under_claim(seat, identity, data, kind) if not final.ran and identity is not None
+                   else NOT_PROVED)
+        if outcome == REFUSED:
+            return _refusal(seat, f'an unnamed failure before the stop ({kind})')
+        # The claim is released here. A different episode seen under it, or one changed or unreadable since (a busy
+        # claim, a failed proof or an error included), is never written over: it is left as it is, and told.
+        if outcome == CHANGED or not _same_episode(seat, data):
+            return _left_as_is(service, seat, identifier, step, kind)
+        return _uncertain(seat, {**data, 'exception': kind}, 'the act did not finish; the old program may have ended')
     if answer is None or answer.startswith('refused:'):
         wait = getattr(service, 'request_wait', None)
         label = wait[1] if isinstance(wait, tuple) and isinstance(wait[1], str) else 'it was refused'
@@ -429,6 +446,8 @@ def act(service, seat, meta) -> str:
         return _refusal(seat, label)
     if not final.ran:
         return _uncertain(seat, data, 'its final check at the stop did not run')  # a stop path outside end_proof
+    if not _same_episode(seat, data):
+        return _left_as_is(service, seat, identifier, step, None)
     _save(seat, {**data, 'phase': PENDING, 'launches_at_stop': final.launches})
     return readback(seat, answer)
 
@@ -453,6 +472,175 @@ def _record_name(seat) -> str | None:
         return None
     record = getattr(joined, 'record', None)
     return record.name if record is not None else None
+
+
+def exception_class(error) -> str:
+    """The exception's class name alone, bounded and safe to display: never its text."""
+    name = type(error).__name__
+    return name if name.isidentifier() and name.isascii() and len(name) <= 64 else 'Exception'
+
+
+def pre_act_identity(seat, launched, launch, record):
+    """The action's own sample, read once by the act: its launch (as the conditions bound it), the process start,
+    the live pane, the joined record's file, and proof that this act's stop will run end_proof's own check. That
+    needs end_proof wanted and no outer proof already standing on the seat, which would let _input_proved skip it.
+    None where any of it cannot be read: then no unnamed failure can count as refused."""
+    import os
+    from . import compaction, end_proof
+    try:
+        pane = seat.pane()
+        if (launched is None or launch is None or compaction.key_for(launched) != launch
+                or pane is None or pane.dead or (pane.id, pane.pid) != (launched.pane, launched.pid)
+                or not getattr(launched, 'start', None) or record is None or not end_proof.wanted()
+                or getattr(seat, '_end_proof', None) is not None):
+            return None
+        info = os.stat(record)
+        return dict(launch=launch, start=str(launched.start), pane=(pane.id, pane.pid),
+                    record=(str(record), info.st_dev, info.st_ino))
+    except Exception:
+        return None
+
+
+def _absent(path) -> bool:
+    """Positive absence alone: a stat that finds nothing. A file there, or any other error reading it, is not absent."""
+    import os
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def nothing_ended(seat, identity) -> bool:
+    """Positive proof, read now, that no stop began and none remains in flight, and that the action's own launch runs
+    on with its own record. Any reading that fails or is ambiguous is False: unknown never counts as absent."""
+    import os
+    from . import compaction, relaunch_intent, trusted_files
+    from .seat import process_alive
+    try:
+        if not all(_absent(seat.trusted / name) for name in (
+                trusted_files.RETIRING, trusted_files.REFUSED_RELAUNCH, trusted_files.JAIL_STOPPING)):
+            return False  # a retirement, a refused relaunch, a sandbox stop, or a marker that cannot be read
+        if relaunch_intent.pending(seat):
+            return False  # a relaunch intent, or one that cannot be read
+        launched, pane = seat.launched(), seat.pane()
+        joined = getattr(seat.join(), 'record', None)
+        if (launched is None or compaction.key_for(launched) != identity['launch']
+                or str(launched.start) != identity['start'] or pane is None or pane.dead
+                or (pane.id, pane.pid) != identity['pane'] or not process_alive(launched.pid, launched.start)
+                or joined is None):
+            return False
+        info = os.stat(joined)
+        return (str(joined), info.st_dev, info.st_ino) == identity['record']
+    except Exception:
+        return False
+
+
+CHANGED, NOT_PROVED = 'changed', 'not-proved'  # the outcomes of _refused_under_claim besides REFUSED
+
+
+def _refused_under_claim(seat, identity, data, kind) -> str:
+    """Under the desk's own lifecycle claim, taken without waiting and held across every final reading: the stop
+    markers, the identity, the same-episode comparison and the REFUSED write. REFUSED when written; CHANGED when the
+    episode under the claim is another or unreadable (nothing written); NOT_PROVED for a busy claim or any doubt."""
+    from . import lifecycle
+    try:
+        with lifecycle.claim(seat.ship.runtime, seat.name, wait=0):
+            if not _same_episode(seat, data):
+                return CHANGED
+            if not nothing_ended(seat, identity):
+                return NOT_PROVED
+            _save(seat, {**data, 'phase': REFUSED, 'refusal': f'an unnamed failure before the stop ({kind})',
+                         'exception': kind})
+            return REFUSED
+    except Exception:
+        return NOT_PROVED
+
+
+def _same_episode(seat, data) -> bool:
+    """The saved action's own episode still stands, whole: never write over another or an unreadable one."""
+    try:
+        return episode(seat) == data
+    except Unproved:
+        return False
+
+
+LEFT = 'desk-recovery-left'
+
+
+def _left_as_is(service, seat, identifier, step, kind) -> str:
+    """Uncertain, with the episode another's or unreadable: never written over. Told once to the systems and captain
+    seats by its own journal, outside any lock, with the step and class alone."""
+    from . import alarms
+    words = (f"{seat.name}: {REASON}: recovery {step} uncertain{f' ({kind})' if kind else ''}; its episode changed "
+             'or cannot be read and was left as it is; not repeated.')
+    try:
+        recipients = [spec.name for spec in seat.ship.seats.values() if spec.role in ('systems', 'captain')]
+        alarms.notify(service, seat.name, True, [identifier, step, 'left-as-is', kind], words, channel=LEFT,
+                      ship=seat.ship, initial=recipients)
+    except Exception as error:
+        log = getattr(service, 'log', None)
+        if callable(log):
+            log('error', step='desk-recovery-left', seat=seat.name, error=type(error).__name__)
+    return (f"{seat.name}: {REASON}: its {step} is uncertain{f' ({kind})' if kind else ''}; its episode changed or "
+            'cannot be read, so it is left as it is and nothing is repeated.')
+
+
+def exception_class(error) -> str:
+    """The exception's class name alone, bounded and safe to display: never its text."""
+    name = type(error).__name__
+    return name if name.isidentifier() and name.isascii() and len(name) <= 64 else 'Exception'
+
+
+def _validated(data):
+    """One validated reading of an episode's uncertainty: (step, class or None), or None where it holds none."""
+    if not isinstance(data, dict) or 'uncertain' not in data or data.get('step') not in (RESTART, FRESH):
+        return None
+    kind = data.get('exception')
+    kind = kind if isinstance(kind, str) and kind.isidentifier() and kind.isascii() and len(kind) <= 64 else None
+    return data['step'], kind
+
+
+def status_words(seat) -> str | None:
+    """The independent status line's words while a recovery's outcome is unknown, from one validated reading."""
+    try:
+        data = episode(seat)
+    except Unproved:
+        return f'{seat.name}: recovery episode unreadable'
+    found = _validated(data)
+    if found is None or data.get('phase') != UNCERTAIN:
+        return None
+    step, kind = found
+    return f"{seat.name}: recovery {step} uncertain{f' ({kind})' if kind else ''}; not repeated"
+
+
+ALARM = 'desk-recovery'
+
+
+def alarm(service, seat) -> None:
+    """One report to the systems and captain seats for each uncertain step, from one validated reading. It stands while
+    the episode keeps that uncertainty, even once a rearmed watch has ended it, so a pass that comes late still
+    reports it; a new episode clears it. An unreadable episode is unknown: it neither files nor clears."""
+    from . import alarms
+    try:
+        data = episode(seat)
+    except Unproved:
+        data = alarms.UNKNOWN
+    found = None if data is alarms.UNKNOWN else _validated(data)
+    if data is alarms.UNKNOWN:
+        key, body = alarms.UNKNOWN, None
+    elif found is None:
+        key, body = None, None
+    else:
+        step, kind = found
+        key = [data.get('episode'), step, 'uncertain', kind]
+        body = (f"{seat.name}: {REASON}: recovery {step} uncertain{f' ({kind})' if kind else ''}; not repeated. "
+                'Read it back with qd watch.')
+    recipients = [spec.name for spec in seat.ship.seats.values() if spec.role in ('systems', 'captain')]
+    alarms.notify(service, seat.name, True, key, body, channel=ALARM, ship=seat.ship,
+                  initial=recipients if found is not None else [])
 
 
 def _uncertain(seat, data, why) -> str:
