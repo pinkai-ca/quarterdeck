@@ -13,10 +13,12 @@ import pytest
 
 from quarterdeck import release_chain as chain
 from quarterdeck.harness import grok_release as release
+from quarterdeck.harness import release_sources
 from quarterdeck.ship import ProgramPin
 
 
 START = datetime(2030, 1, 1, 12, tzinfo=UTC)
+DUE = START + release.DAY
 ROUTE = chain.Route('grok', 'synthetic', ('launch',), frozenset({'launch'}), 'test-v1', True, True)
 CODE = dict(commit='a' * 40, tree='b' * 40)
 STABLE = 'https://x.ai/cli/stable'
@@ -33,17 +35,20 @@ def response_headers(data):
     return [('Content-Length', str(len(data))), ('ETag', '"generated"'), ('x-goog-hash', 'crc32c=abcd, md5=' + md5)]
 
 
+def rehearsal(candidate, prior):
+    return dict(cases=dict(launch=dict(verdict='passed')), teardown=dict.fromkeys(chain.TEARDOWN, 0),
+                delivered=True, fence_unchanged=True, contract=ROUTE.contract, code=CODE,
+                candidate=dict(**vars(candidate), verified=True), baseline=dict(**vars(prior), verified=True))
+
+
 def proof(old, pin, staged, look, when):
-    candidate = chain.Artifact('1.0.10', pin.sha256)
+    candidate = release.describe(pin, old.path.parent).artifact
     prior = chain.Artifact('1.0.9', old.sha256)
     identity = chain.identity_of(ROUTE, candidate=candidate, baseline=prior, code=CODE, pool='generated', staged=staged)
-    evidence = chain.normalized(ROUTE, dict(cases=dict(launch=dict(verdict='passed')),
-                                           teardown=dict.fromkeys(chain.TEARDOWN, 0), delivered=True,
-                                           fence_unchanged=True, contract=ROUTE.contract, code=CODE,
-                                           candidate=dict(**vars(candidate), verified=True),
-                                           baseline=dict(**vars(prior), verified=True)))
+    evidence = chain.normalized(ROUTE, rehearsal(candidate, prior))
     record = chain.Record('grok', candidate.version, candidate.digest, look.at.isoformat(), chain.COUNTED,
                           identity=identity, outcome='passed', spend=dict(rehearsal=dict(at=when.isoformat())),
+                          wait_until=look.wait_until.isoformat(),
                           rehearsal=dict(evidence=evidence, complete=True, eligible=True, reasons=[]))
     for phase, token in [('counted', '1'), ('ordinary', '2')]:
         record.spend[phase] = dict(day=look.at.date().isoformat(), at=when.isoformat(), claim=token * 32, entry='daily')
@@ -92,7 +97,8 @@ class Lab:
     def transfer(self, method, url, *, limit, remaining, redirects, proxies, credentials, header_limit):
         assert redirects is proxies is credentials is False
         assert header_limit == release.discovery.METADATA_BYTES and 0 < remaining() <= 300
-        assert (method, url) in [('GET', STABLE), ('GET', BINARY), ('HEAD', BINARY)]
+        assert (method, url) in [('GET', STABLE), ('GET', BINARY), ('GET', BINARY.replace('1.0.10', '1.0.11')),
+                                  ('HEAD', BINARY)]
         self.calls.append((method, url, limit, remaining()))
         response = BytesIO(self.latest if url == STABLE else self.data)
         response.status = 200
@@ -151,8 +157,18 @@ class Lab:
                                self.publish, self.receipts.get, self.rollback, self.alarm,
                                lambda: self.clock, lambda: self.elapsed)
 
-    def daily(self, at=None):
+    def discover(self, at=None):
         return self.adapter().daily(chain.Look(at or self.clock), ROUTE, CODE, 'generated')
+
+    def finish(self, version='1.0.10'):
+        return self.adapter().continue_wait(version, ROUTE, CODE, 'generated')
+
+    def daily(self, at=None):
+        status = self.discover(at)
+        if 'waiting 24 hours' in status:
+            self.advance(86400)
+            return self.finish()
+        return status
 
     def resume(self):
         return self.adapter().resume()
@@ -185,13 +201,13 @@ def test_exact_byte_reads_and_verified_bundle(lab, n):
     lab.data = b'x' * n
     status = lab.daily()
     assert 'published' in status and release.ASSURANCE in status
-    assert [call[:3] for call in lab.calls] == [('GET', STABLE, 65536)] + [('GET', BINARY, 64)] * 3
+    assert [call[:3] for call in lab.calls] == [('GET', STABLE, 65536)] + [('GET', BINARY, 64)] * 4
     assert lab.actions == ['prove', 'publish']
     assert lab.syncs == [0o500, 0o500, 0o700]
     assert lab.current.verified().read_bytes() == lab.data
     assert lab.current.bundle.stat().st_mode & 0o777 == 0o500
     assert lab.old.verified().read_bytes() == b'p' * 16
-    assert lab.resume() == [('1.0.10', 'waiting', (START + release.HOUR).isoformat())]
+    assert lab.resume() == [('1.0.10', 'waiting', (DUE + release.HOUR).isoformat())]
 
 
 @pytest.mark.parametrize('fault', ['small', 'large', 'short', 'long', 'md5', 'new-proof', 'redirect', 'url',
@@ -228,7 +244,7 @@ def test_bad_source_or_staging_keeps_default(lab, monkeypatch, fault):
     assert len(list(lab.programs.iterdir())) == (2 if fault in ('parent', 'collision') else 1)
 
 
-@pytest.mark.parametrize('which', [3, 4])
+@pytest.mark.parametrize('which', [3, 4, 5])
 def test_digest_drift_with_unchanged_headers_holds_and_alarms(lab, which):
     def modify(response):
         if len(lab.calls) == which:
@@ -238,11 +254,11 @@ def test_digest_drift_with_unchanged_headers_holds_and_alarms(lab, which):
     with pytest.raises(release.Hold, match='SHA-256 changed'):
         lab.daily()
     assert lab.roles() == ['security', 'desk']
-    assert lab.current == lab.old and lab.actions == (['prove'] if which == 4 else [])
+    assert lab.current == lab.old and lab.actions == (['prove'] if which == 5 else [])
 
 
 @pytest.mark.parametrize('fault', ['proof', 'route', 'contract', 'pool', 'code', 'baseline', 'entry', 'rehearsal',
-                                    'prior', 'during-final-read'])
+                                    'prior', 'during-final-read', 'legacy', 'renewed'])
 def test_only_the_exact_daily_chain_pass_and_unchanged_pair_can_publish(lab, fault):
     def modify():
         record = lab.record
@@ -258,6 +274,11 @@ def test_only_the_exact_daily_chain_pass_and_unchanged_pair_can_publish(lab, fau
             record.rehearsal['eligible'] = False
         elif fault == 'prior':
             lab.current = None
+        elif fault == 'legacy':
+            record.wait_until = None
+        elif fault == 'renewed':
+            record.look_at = (START - timedelta(seconds=1)).isoformat()
+            record.wait_until = (DUE - timedelta(seconds=1)).isoformat()
         else:
             lab.modify = lambda response: record.counted_result.clear()
     lab.after_proof = modify
@@ -277,9 +298,9 @@ def test_original_look_clips_last_transfer_and_reserves_commit_time(lab):
 @pytest.mark.parametrize('where', ['start', 'checked', 'estimate', 'reread', 'commit'])
 def test_never_reset_a_deadline_or_grant_late_credit(lab, where):
     def modify(response):
-        if where == 'estimate' and len(lab.calls) == 3:
+        if where == 'estimate' and len(lab.calls) == 4:
             lab.advance(120)
-        if where == 'reread' and len(lab.calls) == 4:
+        if where == 'reread' and len(lab.calls) == 5:
             lab.elapsed += 111  # wall time has stalled
 
     def publish(*args, **kwargs):
@@ -290,7 +311,7 @@ def test_never_reset_a_deadline_or_grant_late_credit(lab, where):
     if where == 'start':
         lab.before_start = lambda: lab.advance(600)
     else:
-        lab.after_proof = lambda: lab.advance((3481 if where == 'checked' else 3479) - lab.elapsed)
+        lab.after_proof = lambda: lab.advance((3481 if where == 'checked' else 3479) + 86400 - lab.elapsed)
     if where == 'commit':
         lab.publish = publish
     lab.modify = modify
@@ -312,9 +333,9 @@ def test_lost_ack_recovered_only_by_matching_receipt_and_original_time(lab):
                   dict(generation=''), dict(published_at=START.replace(tzinfo=None))]:
         lab.receipts[key] = replace(saved, **drift)
         assert lab.resume()[0][1] == 'watch unavailable'
-    assert len(lab.calls) == 4
+    assert len(lab.calls) == 5
     lab.receipts[key] = saved
-    assert lab.resume() == [('1.0.10', 'unchanged', (START + 3 * release.HOUR).isoformat())]
+    assert lab.resume() == [('1.0.10', 'unchanged', (DUE + 3 * release.HOUR).isoformat())]
     assert lab.actions == ['prove', 'publish']
     assert lab.calls[-1][:3] == ('HEAD', BINARY, 0)
     assert 'HEAD' not in lab.reads
@@ -372,14 +393,14 @@ def test_confirmed_withdrawal_after_a_minute_without_waiting_in_service(lab, fir
     lab.daily()
     lab.advance(3600)
     lab.head(first)
-    assert lab.resume()[0][1:] == ('confirmation due', (START + timedelta(seconds=3660)).isoformat())
+    assert lab.resume()[0][1:] == ('confirmation due', (DUE + timedelta(seconds=3660)).isoformat())
     lab.advance(59)
-    assert lab.resume()[0][1] == 'waiting' and len(lab.calls) == 5
+    assert lab.resume()[0][1] == 'waiting' and len(lab.calls) == 6
     lab.advance(1)
     lab.head(second)
     assert 'withdrawal confirmed' in lab.resume()[0][1]
     assert lab.current == lab.old and lab.roles() == ['security', 'desk']
-    assert len(lab.calls) == 6 and all(c[:3] == ('HEAD', BINARY, 0) for c in lab.calls[4:])
+    assert len(lab.calls) == 7 and all(c[:3] == ('HEAD', BINARY, 0) for c in lab.calls[5:])
 
 
 @pytest.mark.parametrize('issue', [403, 302, 429, 503, 'timeout', 'missing', 'tls'])
@@ -404,7 +425,7 @@ def test_unreachable_is_never_withdrawal_and_backs_off(lab, issue):
     lab.advance(3540)
     assert lab.resume()[0][1] == 'repeatedly unreachable'
     lab.advance(3600)
-    assert lab.resume()[0][1] == 'repeatedly unreachable' and len(lab.calls) == 7
+    assert lab.resume()[0][1] == 'repeatedly unreachable' and len(lab.calls) == 8
     assert not lab.sent and lab.current != lab.old
 
 
@@ -419,7 +440,7 @@ def test_do_not_combine_missing_responses_from_different_ticks(lab):
     assert lab.resume()[0][1] == 'repeatedly unreachable'
     lab.advance(86400)
     assert lab.resume()[0][1] == 'watch expired, unreachable'
-    assert not lab.resume() and not lab.sent and len(lab.calls) == 7
+    assert not lab.resume() and not lab.sent and len(lab.calls) == 8
 
 
 @pytest.mark.parametrize('seconds', [86300, 86340, 86399])
@@ -430,7 +451,7 @@ def test_no_confirmation_past_expiry_or_in_last_minute(lab, seconds):
     assert lab.resume()[0][1] == ('confirmation due' if seconds < 86340 else 'unreachable')
     lab.advance(86400 - seconds)
     assert lab.resume()[0][1] == 'watch expired, unreachable'
-    assert len(lab.calls) == 5 and not lab.sent and lab.current != lab.old
+    assert len(lab.calls) == 6 and not lab.sent and lab.current != lab.old
 
 
 def test_positive_mutation_at_confirmation_is_immediate(lab):
@@ -444,14 +465,15 @@ def test_positive_mutation_at_confirmation_is_immediate(lab):
     assert lab.current == lab.old and lab.roles() == ['security', 'desk']
 
 
-def test_watch_lock_available_during_proof_but_daily_claim_already_durable(lab):
+def test_watch_lock_available_during_proof_but_each_claim_already_durable(lab):
     def during():
         assert lab.resume() == []
-        with pytest.raises(release.Hold, match='already used'):
-            lab.daily()
+        assert chain._read_json(chain.folder(lab.runtime, 'grok-watch') / 'daily')['day'] == START.date().isoformat()
+        with pytest.raises(release.Hold, match='already spent'):
+            lab.finish()
     lab.after_proof = during
     lab.daily()
-    assert len(lab.calls) == 4 and lab.actions == ['prove', 'publish']
+    assert len(lab.calls) == 5 and lab.actions == ['prove', 'publish']
 
 
 @pytest.mark.parametrize('seconds', [86399, 86400, 86401])
@@ -462,7 +484,7 @@ def test_daily_regression_always_alarms_once_only_reverts_during_watch(lab, seco
     assert 'older' in lab.daily()
     assert (lab.current == lab.old) == (seconds < 86400)
     assert lab.roles() == ['security', 'desk']
-    assert len(lab.calls) == 5 and lab.calls[-1][1] == STABLE
+    assert len(lab.calls) == 6 and lab.calls[-1][1] == STABLE
     if seconds >= 86400:
         lab.advance(86400)
         assert 'older' in lab.daily() and len(lab.sent) == 2
@@ -507,7 +529,7 @@ def test_unreadable_watch_never_drives_checks_or_rollback(lab):
     path.write_bytes(path.read_bytes().replace(b'second', b'third'))
     lab.advance(3600)
     assert lab.resume() == [(None, 'watch unavailable', None)]
-    assert lab.current != lab.old and not lab.sent and len(lab.calls) == 4
+    assert lab.current != lab.old and not lab.sent and len(lab.calls) == 5
 
 
 def test_repeated_daily_unavailability_surfaces_without_more_discovery(lab):
@@ -650,3 +672,230 @@ def test_first_reading_won_during_download_still_gets_a_digest_comparison(lab):
         lab.daily()
     assert lab.roles() == ['security', 'desk'] and not lab.actions
     assert list(lab.programs.iterdir()) == [lab.old.path]
+
+
+def test_wait_is_exact_visible_and_restarts_without_another_daily_look(lab):
+    lab.clock = start = START.replace(hour=23, minute=59, second=59, microsecond=123456)
+    due = start + timedelta(hours=24)
+    status = lab.discover()
+    assert start.isoformat() in status and due.isoformat() in status and 'waiting 24 hours' in status
+    with pytest.raises(release.Hold, match='already used'):
+        lab.discover()
+    lab.advance(86399.999999)
+    assert lab.clock == due - timedelta(microseconds=1)
+    assert lab.resume() == [('1.0.10', lab.finish(), due.isoformat())]
+    assert [url for _, url, *_ in lab.calls] == [STABLE, BINARY]
+    assert not lab.actions and lab.current == lab.old
+    lab.advance(0.000001)
+    assert 'published' in lab.finish()
+    record = lab.record
+    assert record.look_at == start.isoformat() and record.wait_until == due.isoformat()
+    assert record.spend['counted']['day'] == record.spend['ordinary']['day'] == start.date().isoformat()
+    assert record.spend['rehearsal']['at'] == due.isoformat()
+    assert [url for _, url, *_ in lab.calls] == [STABLE] + [BINARY] * 4
+    with pytest.raises(release.Hold, match='already spent'):
+        lab.finish()
+    assert lab.actions == ['prove', 'publish']
+    assert lab.resume() == [('1.0.10', 'waiting', (due + release.HOUR).isoformat())]
+
+
+@pytest.mark.parametrize('late', [599, 600, 7201])
+def test_late_continuation_cannot_move_the_window(lab, late):
+    lab.discover()
+    lab.advance(86400 + late)
+    if late == 599:
+        assert 'published' in lab.finish()
+        assert [call[-1] for call in lab.calls[2:4]] == [1, 1]
+        assert lab.record.deadline('published') == DUE + release.HOUR
+        assert lab.resume()[0][-1] == (lab.clock + release.HOUR).isoformat()
+    else:
+        with pytest.raises(release.Hold, match='verified budget exhausted'):
+            lab.finish()
+        lab.clock = DUE
+        with pytest.raises(release.Hold, match='already spent'):
+            lab.finish()
+        assert len(lab.calls) == 2 and not lab.actions
+
+
+@pytest.mark.parametrize('status', [404, 410, 503])
+def test_disappeared_version_at_expiry_cannot_enter_the_test(lab, status):
+    lab.discover()
+    lab.advance(86400)
+    lab.head(status)
+    with pytest.raises(release.Hold, match='missing on reread' if status != 503 else 'binary unavailable'):
+        lab.finish()
+    assert lab.roles() == (['security', 'desk'] if status != 503 else [])
+    assert not lab.actions and lab.current == lab.old and len(lab.calls) == 3
+    assert lab.calls[-1][:2] == ('GET', BINARY)
+    with pytest.raises(release.Hold, match='already spent'):
+        lab.finish()
+    assert not lab.resume()
+
+
+def test_next_day_can_discover_a_distinct_release_during_wait_and_after_an_interruption(lab):
+    lab.discover()
+    lab.advance(50000)
+    lab.latest = b'1.0.11'
+    lab.data = b'next generated!!'
+    assert '1.0.11 waiting' in lab.discover()
+    second_due = lab.clock + release.DAY
+    assert [(v, due) for v, _, due in lab.resume()] == [('1.0.10', DUE.isoformat()),
+                                                        ('1.0.11', second_due.isoformat())]
+    with pytest.raises(release.Hold, match='already used'):
+        lab.discover()
+    lab.advance(36400)
+
+    def cut(response):
+        assert response.url == BINARY
+        with pytest.raises(release.Hold, match='already spent'):
+            lab.finish()
+        raise InterruptedError
+
+    lab.modify = cut
+    with pytest.raises(release.Hold):
+        lab.finish()
+    lab.modify = lambda response: None
+    with pytest.raises(release.Hold, match='already spent'):
+        lab.finish()
+    assert not lab.actions and len(lab.resume()) == 1
+    lab.advance(50000)
+    assert 'published' in lab.finish('1.0.11')
+    assert lab.actions == ['prove', 'publish'] and lab.record.version == '1.0.11'
+    assert lab.record.wait_until == second_due.isoformat()
+    assert sum(url == STABLE for _, url, *_ in lab.calls) == 2
+
+
+def test_detected_mutation_during_wait_blocks_even_if_restored(lab):
+    lab.discover()
+    lab.advance(50000)
+    lab.data = b'?' * len(DATA)
+    with pytest.raises(release.Hold, match='metadata changed'):
+        lab.discover()
+    assert lab.roles() == ['security', 'desk']
+    lab.data = DATA
+    lab.advance(36400)
+    with pytest.raises(release.Hold, match='previous source change'):
+        lab.finish()
+    assert lab.current == lab.old and not lab.actions
+
+
+def test_same_source_the_next_day_preserves_both_clocks_and_reservations(lab):
+    lab.discover()
+    lab.advance(50000)
+    status = lab.discover()
+    assert START.isoformat() in status and DUE.isoformat() in status and not lab.actions
+    lab.advance(36400)
+    assert 'published' in lab.finish()
+    with pytest.raises(release.Hold, match='already used'):
+        lab.discover()
+    assert sum(url == STABLE for _, url, *_ in lab.calls) == 2
+
+
+@pytest.mark.parametrize('cut', ['missing', 'due', 'first', 'code', 'pin', 'clock', 'during-read', 'stale'])
+def test_recovery_needs_original_evidence_and_current_clocks(lab, cut):
+    lab.discover()
+    lab.advance(86400)
+    place = chain.folder(lab.runtime, 'grok-watch')
+    first, pending = release.Pending.read(place, '1.0.10')
+    code = CODE
+    if cut == 'missing':
+        (place / '1.0.10.wait').unlink()
+    elif cut == 'due':
+        release.save_state(place, '1.0.10.wait', replace(pending, due=(DUE + release.HOUR).isoformat()))
+    elif cut == 'first':
+        release.save_state(place, release.entry(first.version) + '.first', replace(first, look=DUE.isoformat()))
+    elif cut == 'code':
+        code = dict(CODE, tree='c' * 40)
+    elif cut == 'pin':
+        lab.current = None
+    elif cut == 'clock':
+        lab.before_start = lambda: lab.advance(-1)
+    elif cut == 'during-read':
+        lab.modify = lambda response: lab.advance(600)
+    else:
+        lab.before_start = lambda: setattr(lab, 'elapsed', lab.elapsed + 600)
+    with pytest.raises(release.Hold):
+        lab.adapter().continue_wait('1.0.10', ROUTE, code, 'generated')
+    assert not lab.actions and not lab.receipts
+
+
+def test_real_chain_preserves_first_day_and_uses_only_the_declared_wait(lab):
+    from .test_release_chain_ordinary import Proofs
+
+    proofs = Proofs()
+
+    def prove(old, pin, staged, look, *, start, remaining):
+        start()
+        assert look == chain.Look(START, DUE)
+        for expected in (chain.REHEARSED, chain.QUALIFIED, chain.COUNTED):
+            result = chain.advance(lab.runtime, ROUTE, candidate=release.describe(pin, lab.programs).artifact,
+                                   baseline=release.describe(old, lab.programs).artifact, code=CODE, look=look,
+                                   rehearse=rehearsal, report=lambda *_: pytest.fail('unexpected hold'),
+                                   proved=proofs.proved(), pool='generated', staged=staged, entry='daily',
+                                   now=lambda: lab.clock)
+            assert result.action == expected
+        return result.record
+
+    lab.prove = prove
+    assert 'published' in lab.daily()
+    record = chain.read(lab.runtime, 'grok', lab.current.sha256)
+    assert record.stage == chain.COUNTED and record.look_at == START.isoformat()
+    assert record.wait_until == DUE.isoformat()
+    assert [record.deadline(phase) for phase in chain.DEADLINES] == [
+        DUE + timedelta(minutes=n) for n in (10, 30, 50, 58, 60, 120)]
+    assert len(proofs.counts) == len(proofs.checks) == 1
+    assert proofs.counts[0]['day'] == proofs.checks[0][0]['day'] == START.date().isoformat()
+    assert proofs.counts[0]['started_at'] == DUE.isoformat()
+
+
+@pytest.mark.parametrize('signed,independent', [(False, False), (False, True), (True, False), (True, True)])
+def test_only_explicit_single_unsigned_source_waits(monkeypatch, signed, independent):
+    proof = release_sources.SourceProof(signed=signed, independent=independent)
+    monkeypatch.setitem(release_sources.SOURCE_PROOFS, 'example', proof)
+    assert release_sources.wait_end('example', START) == (None if signed or independent else DUE)
+    for program in ('pi', 'opencode', 'codex', 'claude', 'other'):
+        assert release_sources.wait_end(program, START) is None
+        assert chain.Record(program, '1', 'a' * 64, START.isoformat()).deadline('published') == START + release.HOUR
+
+
+@pytest.mark.parametrize('offset,expected', [(-1, 'waiting'), (0, chain.REHEARSED),
+                                              (599, chain.REHEARSED), (600, chain.HELD), (7201, chain.HELD)])
+def test_chain_rejects_renewed_or_missing_wait_and_preserves_old_records(tmp_path, offset, expected):
+    candidate, prior = chain.Artifact('1.0.10', 'c' * 64), chain.Artifact('1.0.9', 'd' * 64)
+    called = []
+
+    def run(*args):
+        called.append('proof')
+        return rehearsal(*args)
+
+    def step(look, *, entry='daily', route=ROUTE):
+        return chain.advance(tmp_path, route, candidate=candidate, baseline=prior, code=CODE, look=look,
+                             rehearse=run, report=lambda *_: True, pool='generated', ceiling=chain.REHEARSED,
+                             staged=chain.Staged(release.TARGET, 'generated', sha(DATA)), entry=entry,
+                             now=lambda: DUE + timedelta(seconds=offset))
+
+    original = chain.Look(START, DUE)
+    with pytest.raises(chain.Refused):
+        step(chain.Look(START))
+    with pytest.raises(chain.Refused):
+        step(chain.Look(START, DUE + release.HOUR))
+    with pytest.raises(chain.Refused):
+        step(original, entry='manual')
+    with pytest.raises(chain.Refused):
+        step(original, route=replace(ROUTE, program='example'))
+    result = step(original)
+    assert result.action == ('reported' if expected == chain.HELD else expected)
+    assert result.record.look_at == START.isoformat()
+    if expected == chain.HELD:
+        assert result.record.stage == chain.HELD and result.record.report['state'] == 'delivered'
+    assert called == (['proof'] if expected == chain.REHEARSED else [])
+    assert step(chain.Look(START + release.HOUR, DUE + release.HOUR)).action == 'mismatch'
+    assert step(chain.Look(START), entry='manual').action == 'mismatch'
+    assert chain.read(tmp_path, 'grok', candidate.digest) == result.record
+    raw = chain._fields(result.record)
+    with pytest.raises(chain.Unreadable):
+        chain._validate(dict(raw, wait_until=START.isoformat()), 'grok', candidate.digest)
+    legacy = chain.Record('grok', candidate.version, candidate.digest, START.isoformat())
+    assert 'wait_until' not in chain._fields(legacy)
+    kept = chain._validate(chain._fields(legacy), 'grok', candidate.digest)
+    assert kept.deadline('outer') == START + 2 * release.HOUR

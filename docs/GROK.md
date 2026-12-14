@@ -155,3 +155,34 @@ native billing invocation. A problem with the pin holds that invocation and
 reports the file or digest problem. Version probes use a temporary private
 configuration with updates and leader adoption disabled, as do seat launches
 and billing. The usual launch rules for subscription seats apply.
+
+### Dormant daily release route
+
+Grok Build has one source, with neither a publisher signature nor an
+independent checksum. In `harness/release_sources.py`, the explicit
+`SourceProof(signed=False, independent=False)` declaration requires a
+24-hour wait. An adapter with a signature or a verified independent
+comparison keeps the ordinary hour. This change registers only Grok Build.
+
+`Adapter.daily` reserves the original UTC day, reads the stable version once,
+stages the verified bytes and saves the first reading and a separate wait
+for that version. `resume()` shows the discovery instant and fixed due time.
+The next daily look can stage a distinct release without replacing this one.
+A repeat observation cannot renew the clock. A missing wait for an older
+reading grants no permission to test.
+
+The dispatcher must call `continue_wait(version, route, code, pool)`
+at the due time. An early call only reports the wait. At or after expiry
+the continuation claims the version once, without reading stable or taking
+another daily reservation. It reads the exact version again at expiry,
+immediately before testing and before changing the default. Each comparison
+requires the original SHA-256 and object headers. A missing version or a
+change holds the release and alerts Security and the desk. An interruption
+after the claim leaves the attempt spent. Publication still requires the
+original staged bundle, baseline, code, pool and complete daily proof.
+
+The original look supplies the claim day. The 10, 30, 50, 58, 60 and 120
+minute limits count from that instant plus exactly 24 hours, even after
+a late wake or restart. The separate withdrawal watch starts at the
+confirmed publication instant and lasts 24 hours. This route has no live
+caller, transport or schedule of its own.

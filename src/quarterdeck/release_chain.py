@@ -21,7 +21,8 @@ held, the report was delivered, and no required case failed or went unreached. A
 Only a compact, fixed form of the report is kept: verdicts, labels, counts and booleans, never its raw text.
 
 The look that found a candidate is kept as it was, across midnight: its time stays the first one, the counted
-attempt takes its day, and every deadline counts from it. A stage's owner records its outcome in a completion file
+attempt takes its day, and deadlines count from it unless the source requires a wait. In that case they
+count from the fixed end of the wait, even after a restart. A stage's owner records its outcome in a completion file
 of its own, without waiting for the lock; the next entry under the lock applies it. A stage whose owner is gone, or
 cannot be read, or ended without recording an outcome, holds for review and is not retried.
 
@@ -49,7 +50,7 @@ import stat
 import threading
 import time
 
-from .harness.release_sources import EXPIRING_REHEARSALS
+from .harness.release_sources import EXPIRING_REHEARSALS, wait_end
 
 FOLDER = 'release-chain'
 RECORD_BYTES = 64 * 1024
@@ -79,7 +80,7 @@ RESULTS = ('passed', 'incomplete', 'uncertain')  # a verifier's word for one pha
 JSON_DEPTH = 32
 ANSWER_BYTES = 4096  # a verifier's answer: its word, the claim it passed and a digest
 
-# Minutes from the look. The hour is the target; two hours bound every test.
+# Minutes from discovery or the fixed end of a declared source wait.
 DEADLINES = {'verified': 10, 'rehearsed': 30, 'counted': 50, 'checked': 58, 'published': 60, 'outer': 120}
 
 FOUND, REHEARSING, REHEARSED, COUNTING = 'found', 'rehearsing', 'rehearsed', 'counting'
@@ -188,6 +189,7 @@ class Look:
     """The daily look that found the candidate, by its aware time. The counted attempt takes its UTC day."""
 
     at: datetime
+    wait_until: datetime | None = None
 
     def __post_init__(self):
         if not isinstance(self.at, datetime) or self.at.tzinfo is None:
@@ -225,9 +227,10 @@ class Record:
     ordinary_result: dict | None = None
     timing: dict | None = None  # bounded daily rehearsal only, including its first delivery and overdue notices
     closure: dict | None = None  # terminal supersession, preserving the original fields above
+    wait_until: str | None = None  # fixed end of a declared source wait, absent on legacy records
 
     def deadline(self, name: str) -> datetime:
-        return datetime.fromisoformat(self.look_at) + timedelta(minutes=DEADLINES[name])
+        return datetime.fromisoformat(self.wait_until or self.look_at) + timedelta(minutes=DEADLINES[name])
 
 
 def identity_of(route: Route, *, candidate: Artifact, baseline: Artifact, code: dict, pool: str | None = None,
@@ -795,6 +798,17 @@ def _valid_expiry(record):
     return _moment(end['at']) >= deadline and EXPIRING_REHEARSALS[prior.program](prior, end['version'])
 
 
+def _valid_wait(record):
+    if record.wait_until is None:
+        return True
+    return (_ordinary(record.identity) and record.timing is None
+            and _canonical_utc(record.look_at) and _canonical_utc(record.wait_until)
+            and _moment(record.wait_until) == wait_end(record.program, _moment(record.look_at))
+            and all(_moment(row['at']) >= _moment(record.wait_until)
+                    and (phase == 'rehearsal' or row['entry'] == 'daily')
+                    for phase, row in record.spend.items()))
+
+
 def _validate(raw, program: str, digest: str) -> Record:
     """A record exactly as the chain writes it, or Unreadable: never repaired, overwritten or spent on."""
     try:
@@ -814,7 +828,7 @@ def _validate(raw, program: str, digest: str) -> Record:
               and (record.identity is None or _valid_identity(record.identity, digest))
               and (record.identity is not None or record.stage in (FOUND, HELD))
               and (record.identity is None or record.identity['candidate']['version'] == record.version)
-              and _valid_spend(record)
+              and _valid_spend(record) and _valid_wait(record)
               and (record.rehearsal is None or _valid_rehearsal(record.rehearsal, program, record.identity,
                                                                 settled=record.stage in SETTLED))
               and (record.rehearsal is not None or record.stage not in SETTLED)
@@ -851,7 +865,7 @@ def _fields(record: Record) -> dict:
     """The record as written: an ordinary route's two results only where they stand, so a route without ordinary
     work writes exactly the fields it always has."""
     return {key: value for key, value in record.__dict__.items()
-            if key not in ('counted_result', 'ordinary_result', 'timing', 'closure') or value is not None}
+            if key not in ('counted_result', 'ordinary_result', 'timing', 'closure', 'wait_until') or value is not None}
 
 
 def _write(place: Path, record: Record) -> None:
@@ -1080,6 +1094,9 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
     elif (not (callable(qualify) or capped and qualify is None) or proved is not None or pool is not None
           or staged is not None):
         raise Refused('a route without ordinary work takes its counted test alone')
+    due = wait_end(route.program, look.at.astimezone(UTC)) if route.ordinary and entry == 'daily' else None
+    if look.wait_until is not None and look.wait_until != due:
+        raise Refused('the daily source wait must match the original look')
     now = now or (lambda: datetime.now(UTC))
     me = owner or current_owner()
     identity = identity_of(route, candidate=candidate, baseline=baseline, code=code, pool=pool, staged=staged)
@@ -1101,12 +1118,23 @@ def advance(runtime: Path, route: Route, *, candidate: Artifact, baseline: Artif
         if record is None:
             if _completions_left(place, candidate.digest):
                 return Step('unreadable')  # a journal gone with its stages' outcomes still on disk: never respent
+            if due is not None and look.wait_until is None:
+                raise Refused('missing daily source wait')
             record = Record(route.program, candidate.version, candidate.digest, look.at.astimezone(UTC).isoformat())
+            if due is not None:
+                record.wait_until = due.isoformat()
+                record.identity = identity
             if bounded_recipients is not None:
                 record.timing = dict(recipients=dict(bounded_recipients), delivery_at=None, completed_at=None, alarms={})
                 if not _valid_timing(record):
                     raise Refused('a bounded rehearsal needs engineering and the captain')
             _write(place, record)
+        if record.wait_until is not None or look.wait_until is not None:
+            if (look.wait_until is None or record.wait_until != due.isoformat() or _moment(record.look_at) != look.at
+                    or not _same(record.identity, identity)):
+                return Step('mismatch', record)
+        elif due is not None and record.stage not in TERMINAL:
+            return Step('mismatch', record)  # no new daily spend or migration from a legacy clock
         if record.timing is not None or bounded_recipients is not None:
             if (record.timing is None or bounded_recipients is None
                     or record.timing['recipients'] != dict(bounded_recipients)
@@ -1247,7 +1275,17 @@ def _claim(place, record, route, identity, at, me, starts, entry, reverified=Non
                                                              'identity changed since the rehearsal; held for review'))
     if record.timing is not None and not _on_time(record, at):
         return Step(HELD, _hold(place, record, FOUND, 'the rehearsal clock is outside the original look window'))
-    if at > record.deadline('outer'):
+    if record.wait_until is not None:
+        if any(at < _moment(row['at']) for row in record.spend.values()):
+            return Step(HELD, _hold(place, record, record.stage, 'the clock went back before a recorded claim'))
+        if at < _moment(record.wait_until):
+            return Step('waiting', record)
+        if at > record.deadline('outer'):
+            return Step(HELD, _hold(place, record, record.stage, 'two hours from the source wait have passed'))
+        limit = {FOUND: 'verified', REHEARSED: 'rehearsed', QUALIFIED: 'counted'}[record.stage]
+        if at > record.deadline(limit) or (record.stage == FOUND and at == record.deadline(limit)):
+            return Step(HELD, _hold(place, record, record.stage, 'the stage deadline after the source wait passed'))
+    elif at > record.deadline('outer'):
         return Step(HELD, _hold(place, record, record.stage, 'two hours from the look have passed; held for review'))
     if record.stage == QUALIFIED:
         return _claim_ordinary(place, record, at, me, entry, reverified)
@@ -1751,7 +1789,8 @@ def status(runtime: Path, program: str, *, now=None) -> list[str]:
                       QUALIFIED: 'checked', CHECKING: 'checked'}.get(record.stage)
             if target is not None and at > record.deadline(target):
                 late = 'stalled' if at > record.deadline('outer') else 'late'
-                lines.append(f'{program} {record.version} {late} at {record.stage} (look {record.look_at})')
+                wait = f', waited until {record.wait_until}' if record.wait_until else ''
+                lines.append(f'{program} {record.version} {late} at {record.stage} (look {record.look_at}{wait})')
         return lines
     except (OSError, ValueError, TypeError, KeyError):
         return [f'{program} release chain unreadable']

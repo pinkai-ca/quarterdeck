@@ -359,7 +359,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `grok_models.py` | Grok's model selection diagnostics and its cached model list, read only |
 | `grok_notice.py` | an information-only inventory of the hooks, MCP and LSP that a Grok workspace declares |
 | `grok_record.py` | Grok's native ACP update stream, read through the shared JSON-lines walk |
-| `grok_release.py` | dormant Grok Build release checks, staged copies and the 24-hour watch on a published version |
+| `grok_release.py` | dormant Grok Build staging, 24-hour source wait, release checks and separate 24-hour publication watch |
 | `grok_screen.py` | Grok's fullscreen composer, measured with and without color |
 | `grok_usage.py` | Grok's own ACP billing reader, with no provider HTTP client and no token handling |
 | `grok_workspace.py` | Grok's native folder trust for the whole repository |
@@ -367,7 +367,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `reader_stamp.py` | reader identities derived from files, independent of where Quarterdeck is installed |
 | `reading_scope.py` | one reading's own cache: a program's record that has not changed is read once within that reading, and nothing is kept beyond it |
 | `service_scans.py` | the service loop's context for background record scans and deferred reads |
-| `release_sources.py` | registry of adapters for release discovery, qualification, rollout, rehearsal and expiry, plus commands for reviewed retries and settlement, and the qualification thread's attempt lock that a sync holds |
+| `release_sources.py` | adapter registry for source proof and waiting, release discovery, qualification, rollout, rehearsal and expiry, plus commands for reviewed retries and settlement, and the qualification thread's attempt lock that a sync holds |
 | `thinking.py`, `opencode_thinking.py`, `pi_thinking.py` | the proved controls that turn a model's thinking off and back on in OpenCode and pi, and the values and checks the controls share |
 
 ### Under `ships/`

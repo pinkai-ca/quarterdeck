@@ -1,5 +1,8 @@
 """Adapter registry for opt-in release discovery."""
 
+from dataclasses import dataclass
+from datetime import UTC, timedelta
+
 NAMES = ('claude', 'opencode', 'codex')
 REHEARSALS = ('codex', 'claude')  # programs with an adapter for the uncounted release rehearsal (release_rehearsal)
 # The Claude release-qualification thread's own attempt lock under program-releases (claude_qualification), held from
@@ -26,6 +29,29 @@ def _claude_expiry(prior, successor):
 
 
 EXPIRING_REHEARSALS = {'claude': _claude_expiry}
+
+
+@dataclass(frozen=True, kw_only=True)
+class SourceProof:
+    signed: bool
+    independent: bool
+
+    def __post_init__(self):
+        if type(self.signed) is not bool or type(self.independent) is not bool:
+            raise ValueError('declare both source checks explicitly')
+
+
+SOURCE_PROOFS = {'grok': SourceProof(signed=False, independent=False)}
+
+
+def wait_end(program, look):
+    """Only an explicitly unsigned, single-source release waits a day."""
+    proof = SOURCE_PROOFS.get(program)
+    if proof is not None and not proof.signed and not proof.independent:
+        if look.utcoffset() is None:
+            raise ValueError('the first look needs an aware time')
+        return look.astimezone(UTC) + timedelta(hours=24)
+    return None
 
 
 def rollout(program):

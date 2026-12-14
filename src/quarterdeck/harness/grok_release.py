@@ -1,6 +1,8 @@
 """Dormant Grok Build release route. No transport, launcher, scheduler or default writer.
 
-The daily dispatcher owns the original Look. A transfer supplies a closing response
+The daily dispatcher owns the original Look. Daily discovery stages only.
+At the fixed wait end the caller supplies the saved version to continue_wait.
+A transfer supplies a closing response
 with status, url, raw header pairs and read(n). It must enforce the supplied limits
 (including the deadline on blocking I/O), verify TLS and expose unmodified bytes.
 The proof owner enforces the chain's phase limits and calls start immediately
@@ -26,6 +28,7 @@ from typing import Callable
 from .. import program_bundle, release_chain as chain, release_discovery as discovery, write_bound
 from ..post_dir import _rename_noreplace
 from ..ship import ProgramPin, ShipError
+from .release_sources import wait_end
 
 
 ORIGIN = 'https://x.ai/cli/'
@@ -36,6 +39,9 @@ COMMIT_SECONDS = 10
 HOUR = timedelta(hours=1)
 DAY = 24 * HOUR
 RECIPIENTS = ('security', 'desk')  # roles, resolved by the supplied alarm sender
+MISSING = 'version missing on reread'
+CHANGED_BYTES = 'published SHA-256 changed'
+CHANGED_HEADERS = 'published metadata changed'
 
 
 class Hold(ValueError):
@@ -85,14 +91,17 @@ class Budget:
     def __init__(self, adapter, began):
         self.adapter = adapter
         self.began = began
-        self.first = adapter.now()
-        self.start = adapter.monotonic()
+        self.first = self.wall = adapter.now()
+        self.start = self.tick = adapter.monotonic()
         require(self.first >= began, 'future look')
 
     def remaining(self, phase, reserve=0, *, completed=False):
         end = self.began + timedelta(minutes=chain.DEADLINES[phase])
-        wall = (end - self.adapter.now()).total_seconds()
-        elapsed = self.adapter.monotonic() - self.start
+        now, tick = self.adapter.now(), self.adapter.monotonic()
+        require(now >= self.wall and tick >= self.tick, 'release clock moved backwards')
+        self.wall, self.tick = now, tick
+        wall = (end - now).total_seconds()
+        elapsed = tick - self.start
         left = min(wall, (end - self.first).total_seconds() - elapsed) - reserve
         require(left > 0 or completed and left == 0, f'{phase} budget exhausted')
         return left
@@ -202,14 +211,16 @@ def describe(pin, programs):
     return copy
 
 
-def binary(transfer, version, size, left, output=None, expected=None):
+def binary(transfer, version, size, left, output=None, expected=None, *, waiting=False):
     url = ORIGIN + entry(version)
     limit = min(4 * size, discovery.PROGRAM_BYTES)
     with request(transfer, 'GET', url, limit, left) as response:
+        if waiting and response.url == url and response.status in (404, 410):
+            raise Changed(MISSING)
         require(response.url == url and response.status == 200, 'binary unavailable')
         seen = headers(response)
         if expected and seen != expected[0]:
-            raise Changed('published metadata changed')
+            raise Changed(CHANGED_HEADERS)
         require(size <= 4 * seen.length and seen.length <= limit, 'binary size outside bounds')
         if output is not None:
             free, total = write_bound.disk_space(output.name)
@@ -226,7 +237,7 @@ def binary(transfer, version, size, left, output=None, expected=None):
                 output.write(block)
         require(length == seen.length, 'short binary')
         if expected and expected[1] != sha.hexdigest():
-            raise Changed('published SHA-256 changed')
+            raise Changed(CHANGED_BYTES)
         require(base64.b64encode(md5.digest()).decode() == seen.md5, 'object hash mismatch')
         return seen, sha.hexdigest()
 
@@ -308,6 +319,38 @@ class FirstReading:
                 and version_of(version) > version_of(first.prior.version), 'invalid first reading')
         instant(first.look)
         return first
+
+
+@dataclass(frozen=True)
+class Pending:
+    """The staged work is immutable and independent of the rolling daily reservation."""
+
+    first_digest: str
+    bundle: str
+    identity_digest: str
+    due: str
+
+    @classmethod
+    def read(cls, place, version):
+        first = FirstReading.read(place, version)
+        pending = cls(**read_state(place, version + '.wait'))
+        require(pending.first_digest == key_of(asdict(first))
+                and instant(pending.due) == wait_end('grok', instant(first.look))
+                and chain.DIGEST.fullmatch(pending.bundle) and chain.DIGEST.fullmatch(pending.identity_digest),
+                'source wait changed')
+        return first, pending
+
+    def status(self, first):
+        return f'{first.version} waiting 24 hours from {first.look} until {self.due}'
+
+    def check(self, place, first):
+        require(Pending.read(place, first.version) == (first, self), 'source wait changed')
+        # A later daily comparison may already have observed a change, even if the
+        # host now serves the original bytes again. Delivered notices stay on disk.
+        names = set(os.listdir(place))
+        for reason in (MISSING, CHANGED_BYTES, CHANGED_HEADERS):
+            notice = Notice(first.version, first.raw, reason, first.look)
+            require(notice.name not in names, 'previous source change')
 
 
 @dataclass(frozen=True)
@@ -494,9 +537,9 @@ class Adapter:
         except Hold:
             return f'{reason}, alarm queued'
 
-    def _compare(self, claim, first, size, left, watch=None):
+    def _compare(self, claim, first, size, left, watch=None, *, waiting=False):
         try:
-            binary(self.transfer, first.version, size, left, expected=(first.seen, first.raw))
+            binary(self.transfer, first.version, size, left, expected=(first.seen, first.raw), waiting=waiting)
         except Changed as error:
             raise Hold(self._observed(claim, first.version, first.raw, str(error), watch)) from None
 
@@ -517,15 +560,15 @@ class Adapter:
 
     @contextmanager
     def _transition(self, claim):
-        original, reservation = claim
+        original, name, reservation = claim
         with chain._locked(self.runtime, 'grok-watch') as place:
             require(place is not None and place.identity == original.identity
-                    and chain._read_json(place / 'daily') == reservation, 'daily claim changed or busy')
+                    and chain._read_json(place / name) == reservation, 'release claim changed or busy')
             yield place
 
     def daily(self, look, route, code, pool):
         """Only for the dispatcher's already claimed daily look. No retry or new look here."""
-        require(route.program == 'grok' and route.ordinary, 'ordinary Grok route required')
+        require(route.program == 'grok' and route.ordinary and look.wait_until is None, 'ordinary Grok route required')
         budget = Budget(self, look.at.astimezone(UTC))
         with chain._locked(self.runtime, 'grok-watch') as place:
             require(place is not None, 'Grok route busy')
@@ -539,20 +582,20 @@ class Adapter:
             failures = previous['failures'] + 1
             reservation = dict(day=day, failures=failures, look=stamp(budget.began))
             chain._durable(place, 'daily', reservation)
-            claim = place, reservation
+            claim = place, 'daily', reservation
         try:
-            result = self._daily(claim, budget, look, route, dict(code), pool)
+            result = self._daily(claim, budget, route, dict(code), pool)
             with self._transition(claim) as place:
                 chain._durable(place, 'daily', dict(day=day, failures=0))
         except Hold as error:
             if failures > 1:
                 raise Hold(f'repeated daily failure, {error}') from None
             raise
-        except (ValueError, OSError, ShipError):
+        except (ValueError, OSError, ShipError, TypeError, KeyError, OverflowError):
             raise Hold('repeated daily failure' if failures > 1 else 'daily release unavailable') from None
         return f'{result}. {ASSURANCE}'
 
-    def _daily(self, claim, budget, look, route, code, pool):
+    def _daily(self, claim, budget, route, code, pool):
         old = self.active()
         prior = describe(old, self.programs)
         size = old.path.stat().st_size
@@ -565,15 +608,25 @@ class Adapter:
         if version == prior.version:
             return f'{version} equal to default'
         with self._transition(claim) as place:
-            watch = Watch.read(place, version) if os.path.lexists(place / (version + '.watch')) else None
+            names = os.listdir(place)
+            watch = Watch.read(place, version) if version + '.watch' in names else None
+            waiting = version + '.wait' in names and watch is None
             try:
                 first = FirstReading.read(place, version)
             except FileNotFoundError:
+                require(not waiting and version + '.started' not in names, 'missing first reading')
                 first = None
         if first is not None:
             # A new day permits a comparison, never a new testing budget or spend.
             watched = watch if watch and (not watch.published or watch.active(self.now())) else None
-            self._compare(claim, first, size, budget.attempt('verified'), watched)
+            self._compare(claim, first, size, budget.attempt('verified'), watched, waiting=waiting)
+            budget.remaining('verified')
+            with self._transition(claim) as place:
+                names = os.listdir(place)
+                if version + '.wait' in names and version + '.started' not in names:
+                    _, pending = Pending.read(place, version)
+                    pending.check(place, first)
+                    return pending.status(first)
             reason = 'publication already attempted' if watch else 'previous attempt incomplete'
             raise Hold(f'{version} existing hold from {first.look}, identical source, {reason}')
 
@@ -586,7 +639,7 @@ class Adapter:
                 # Two daily looks can straddle midnight while still downloading.
                 previous = FirstReading.read(claim[0], version)
                 if (raw, headers) != (previous.raw, previous.seen):
-                    reason = 'published SHA-256 changed' if raw != previous.raw else 'published metadata changed'
+                    reason = CHANGED_BYTES if raw != previous.raw else CHANGED_HEADERS
                     raise Hold(self._observed(claim, version, previous.raw, reason)) from None
                 raise Hold(f'{version} existing hold from {previous.look}') from None
 
@@ -596,6 +649,55 @@ class Adapter:
         staged = chain.Staged(TARGET, pin.program_path, copy.raw)
         identity = chain.identity_of(route, candidate=copy.artifact, baseline=prior.artifact,
                                      code=code, pool=pool, staged=staged)
+        require(chain._valid_identity(identity, copy.bundle), 'invalid release identity')
+        require(self.active() == old and describe(old, self.programs) == prior
+                and describe(pin, self.programs) == copy, 'release pair changed')
+        require(chain.read(self.runtime, 'grok', copy.bundle) is None, 'existing chain attempt, no further spend')
+        pending = Pending(key_of(asdict(first)), copy.bundle, key_of(identity), stamp(wait_end('grok', budget.began)))
+        with self._transition(claim) as place:
+            require(FirstReading.read(place, version) == first, 'first reading changed')
+            budget.remaining('verified')
+            save_state(place, version + '.wait', pending, new=True)
+        return pending.status(first)
+
+    def continue_wait(self, version, route, code, pool):
+        """Resume exactly this staged version. Neither discover nor reserve a daily look."""
+        require(route.program == 'grok' and route.ordinary, 'ordinary Grok route required')
+        version_of(version)
+        try:
+            with chain._locked(self.runtime, 'grok-watch') as place:
+                require(place is not None, 'Grok route busy')
+                first, pending = Pending.read(place, version)
+                name = version + '.started'
+                require(name not in os.listdir(place), 'source wait already spent')
+                due = instant(pending.due)
+                now = self.now()
+                require(now >= instant(first.look), 'future look')
+                if now < due:
+                    return pending.status(first)
+                budget = Budget(self, due)
+                require(budget.first >= now, 'release clock moved backwards')
+                reservation = dict(pending=key_of(asdict(pending)), at=stamp(budget.first))
+                chain._durable(place, name, reservation, exclusive=True)
+                claim = place, name, reservation
+            result = self._finish(claim, first, pending, route, dict(code), pool, budget)
+        except Hold:
+            raise
+        except (ValueError, OSError, ShipError, KeyError, TypeError, OverflowError):
+            raise Hold('release continuation unavailable') from None
+        return f'{result}. {ASSURANCE}'
+
+    def _finish(self, claim, first, pending, route, code, pool, budget):
+        version, prior = first.version, first.prior
+        look = chain.Look(instant(first.look), budget.began)
+        old = prior.pin(self.programs)
+        copy = Copy(version, first.raw, pending.bundle)
+        pin = copy.pin(self.programs)
+        staged = chain.Staged(TARGET, pin.program_path, copy.raw)
+        identity = chain.identity_of(route, candidate=copy.artifact, baseline=prior.artifact,
+                                     code=code, pool=pool, staged=staged)
+        require(key_of(identity) == pending.identity_digest, 'release identity changed')
+        size = old.path.stat().st_size
 
         def pair():
             require(self.active() == old and describe(old, self.programs) == prior
@@ -604,31 +706,37 @@ class Adapter:
         def reread(phase, reserve=0):
             left = budget.attempt(phase, reserve)
             start = self.monotonic()
-            self._compare(claim, first, size, left)
+            self._compare(claim, first, size, left, waiting=True)
             left()
             return self.monotonic() - start
 
+        reread('verified')  # expiry, even when the proof owner takes time to prepare
         pair()
         require(chain.read(self.runtime, 'grok', copy.artifact.digest) is None,
                 'existing chain attempt, no further spend')
-        duration = reread('verified')
-        began = None
+        began = duration = None
+        requested = False
 
         def start():
-            nonlocal began
-            require(began is None and self.active() == old, 'test already started or default changed')
+            nonlocal began, duration, requested
+            require(not requested and self.active() == old, 'test already started or default changed')
+            requested = True
+            duration = reread('verified')
+            pair()
+            with self._transition(claim) as place:
+                pending.check(place, first)
             budget.remaining('verified')
-            began = self.now()
+            began = budget.wall
 
         with self._transition(claim) as place:
-            require(FirstReading.read(place, version) == first, 'first reading changed')
+            pending.check(place, first)
         budget.remaining('verified')
         result = self.prove(old, pin, staged, look, start=start, remaining=budget.remaining)
         budget.remaining('checked', completed=True)
         require(began is not None and isinstance(result, chain.Record), 'no ordinary proof')
         record = chain._validate(vars(result), 'grok', copy.artifact.digest)
         require(record.stage == chain.COUNTED and record.identity == identity
-                and instant(record.look_at) == budget.began
+                and record.look_at == first.look and record.wait_until == pending.due
                 and all(record.spend[phase]['entry'] == 'daily' for phase in ('counted', 'ordinary'))
                 and began <= instant(record.spend['rehearsal']['at']) < record.deadline('verified')
                 and instant(record.spend['rehearsal']['at']) <= instant(record.spend['counted']['at'])
@@ -641,10 +749,10 @@ class Adapter:
         reread('published', COMMIT_SECONDS)
         pair()
         with self._transition(claim) as place:
-            require(FirstReading.read(place, version) == first, 'first reading changed')
+            pending.check(place, first)
             require(proof == key_of(vars(result)), 'ordinary proof changed')
             require(self.active() == old and remaining() > COMMIT_SECONDS, 'default changed or no commit margin')
-            watch = Watch(prior, copy, seen, stamp(budget.began), stamp(self.now()), proof)
+            watch = Watch(prior, copy, first.seen, first.look, stamp(self.now()), proof)
             watch.save(place, new=True)
             require(self.active() == old and remaining() > COMMIT_SECONDS, 'default changed or no commit margin')
             receipt = self.publish(old, pin, key=watch.key, remaining=remaining)
@@ -659,7 +767,16 @@ class Adapter:
         with chain._locked(self.runtime, 'grok-watch') as place:
             require(place is not None, 'Grok route busy')
             results = []
-            names = sorted(os.listdir(place))
+            present = set(os.listdir(place))
+            names = sorted(present)
+            for name in names:
+                if name.endswith('.wait') and name.removesuffix('.wait') + '.started' not in present:
+                    try:
+                        version = name.removesuffix('.wait')
+                        first, pending = Pending.read(place, version)
+                        results.append((version, pending.status(first), pending.due))
+                    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                        results.append((None, 'source wait unavailable', None))
             for name in names:
                 if not name.endswith('.alarm'):
                     continue
