@@ -208,6 +208,27 @@ attempts and the lock held to the terminal result. Neither earlier attempt's
 folder is written. Status names all three attempts. A fourth attempt is never
 offered, and the service never takes the third.
 
+Each invocation of either attempt is recorded in
+`runtime/program-releases/claude/retry-callers.jsonl`, with its caller, its
+process (id and start), digest, attempt and review, before it acts; if that line
+cannot be written, nothing is taken. After the act its outcome line is written.
+When that fails, the command still gives its own answer, exit code or exception,
+with one warning, and once its process has ended the status line shows one alert,
+with no content. Only that invocation's own outcome line, or a settlement of it,
+clears the alert; another invocation of the same attempt clears nothing. From an
+operator shell or a systems seat of this ship, in its own session,
+`qd release-settle-claude-retry DIGEST --attempt N --review MESSAGE --pid PID
+--start START --found FOUND` records the settlement. Use `--no-start` in place
+of `--start` for a line written before starts were kept. FOUND is `unclaimed`,
+`held` or `evidence`. Under the attempt lock, the command reads the earlier
+attempts whole and then the attempt's own folder. That folder must be empty or
+absent, or hold this invocation's own claim (its candidate, attempt and review)
+with a whole terminal result, readable tickets and, for evidence, its admission.
+FOUND must be what that shows. Exactly one ended invocation must match the whole
+identity. Anything else stays open. One `settled` line is appended and nothing
+is rewritten. A settled invocation is still not a recorded success for the
+reviewed publication.
+
 For the next reviewed attempt on this exact artifact, use
 `qd release-qualify-authorized codex TAG ARCHIVE_SHA256 --retry-proof REVIEW`
 from an operator shell. It reads the staged, verified bundle saved by the

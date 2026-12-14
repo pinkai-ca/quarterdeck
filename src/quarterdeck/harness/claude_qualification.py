@@ -1575,6 +1575,72 @@ def _retry_locked(ship, digest, review, first, mend, commit, candidate, pin, bas
                 os.close(lock)
 
 
+def settlement_finding(ship, digest, attempt, review, settle):
+    """What a reviewed attempt's own files prove, for a settlement of one invocation's unrecorded outcome
+    (retry_caller.settle): 'unclaimed', 'held' or 'evidence', handed to ``settle(found, folder)`` while the attempt
+    lock is still held, and its answer returned. Nothing here writes. ShipError for anything less than proof: the
+    lock held by a running attempt; the qualification history before this attempt not readable whole; an attempt
+    folder holding anything but no claim; a claim of another candidate, attempt or review; a claim without a whole
+    terminal result; a result or its tickets not readable whole; evidence its admission does not prove. Why an
+    invocation took nothing is never inferred: an absent claim is proved by reading the digest's folder whole."""
+    if attempt not in (2, 3) or not forms.valid_digest(digest):
+        raise ShipError('a settlement names a reviewed attempt (2 or 3) of a valid digest; nothing was settled')
+    first = forms.location(ship.runtime, digest)
+    folder = forms.location(ship.runtime, digest, attempt)
+    try:
+        lock = releases._owned_file(first.parent / 'attempt.lock', os.O_RDWR, 0o600)
+    except (OSError, releases.Held):
+        raise ShipError('the qualification history cannot be read: no attempt lock; nothing was settled') from None
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ShipError('an attempt of this digest holds its lock: nothing was settled') from None
+        try:
+            for earlier in range(1, attempt):  # the first attempt, and before a third the reviewed retry, whole
+                _attempt_files(forms.location(ship.runtime, digest, earlier))
+            present = folder.name in os.listdir(first)
+            if present and (os.path.islink(folder) or not os.path.isdir(folder)):
+                raise ValueError('not an attempt folder')
+            contents = os.listdir(folder) if present else []
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, releases.Held, RetryRefused):
+            raise ShipError('the qualification history cannot be read whole; nothing was settled') from None
+        if not contents:
+            return settle('unclaimed', folder)  # no claim, result, ticket or evidence: this attempt was not taken
+        if 'started.json' not in contents:
+            raise ShipError("the attempt's folder holds files but no claim: its outcome is not certain; "
+                            'nothing was settled')
+        try:
+            claim = _saved_metadata(folder / 'started.json')
+            retry = claim['retry']
+            ours = (forms.canonical([claim['contract'], claim['candidate']['sha256'], retry['attempt']])
+                    == forms.canonical([forms.CONTRACT, digest, attempt]) and retry['review'] == review)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, releases.Held):
+            raise ShipError("the attempt's claim cannot be read whole; nothing was settled") from None
+        if not ours:
+            raise ShipError("the attempt's claim names another candidate, attempt or review; nothing was settled")
+        if 'result.json' not in contents:
+            raise ShipError('the attempt is claimed and its result is not known: running the retry again settles '
+                            'the attempt first; nothing was settled')
+        try:
+            _attempt_files(folder)  # the claim and result whole, and the result's keys
+            result = _saved_metadata(folder / 'result.json')
+            spend(folder)  # every reservation ticket readable whole
+            terminal = (forms.canonical(result['contract']) == forms.canonical(forms.CONTRACT)
+                        and result['state'] in ('held', EVIDENCE_ONLY) and isinstance(result['stage'], str)
+                        and isinstance(result['details'], list) and result['details']
+                        and all(type(line) is str for line in result['details']))
+            if terminal and result['state'] == EVIDENCE_ONLY:
+                terminal = forms.read(ship.runtime, digest, result['admission'], attempt=attempt) is not None
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, releases.Held, RetryRefused):
+            raise ShipError("the attempt's result or tickets cannot be read whole; nothing was settled") from None
+        if not terminal:
+            raise ShipError("the attempt's result is not a terminal result it proves; nothing was settled")
+        return settle('evidence' if result['state'] == EVIDENCE_ONLY else 'held', folder)
+    finally:
+        os.close(lock)
+
+
 class Schedule:
     """Only the enabled ship's background worker reads the staged receipt and timer."""
 

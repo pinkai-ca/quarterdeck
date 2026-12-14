@@ -49,6 +49,32 @@ def register_reviewed_retry(verb, run):
     p.add_argument('--attempt', type=int, choices=(2, 3), default=2,
                    help="2 (the default): the reviewed retry; 3: the one reviewed third attempt, after the retry held")
     p.set_defaults(retry_source=source)
+    p = verb('release-settle-claude-retry', cmd_settle_retry,
+             "record, for one reviewed retry invocation whose outcome was not recorded, what its attempt's own files "
+             'prove; from an operator shell or a systems seat')
+    p.add_argument('digest', help="the staged executable's SHA-256, as the invocation named it")
+    p.add_argument('--attempt', type=int, choices=(2, 3), required=True, help='the invocation\'s attempt')
+    p.add_argument('--review', required=True, metavar='MESSAGE', help='the review message the invocation named')
+    p.add_argument('--pid', type=int, required=True, help="the invocation's process id, as its asked line records it")
+    started = p.add_mutually_exclusive_group(required=True)
+    started.add_argument('--start', metavar='START', help="the invocation's process start, as its asked line records it")
+    started.add_argument('--no-start', action='store_true',
+                         help='the invocation was recorded before process starts were kept: its line has none')
+    p.add_argument('--found', required=True, choices=('unclaimed', 'held', 'evidence'),
+                   help="what the attempt's own claim, result and tickets show")
+    p.set_defaults(retry_source=source)
+
+
+def cmd_settle_retry(args) -> str:
+    """One settlement, by an operator shell or a systems seat of this ship in its own session (retry_caller)."""
+    from ..cli import load_ship
+    from .. import retry_caller
+
+    ship = load_ship(args)
+    caller = retry_caller.admit_systems(ship)  # before anything is read
+    return retry_caller.settle(ship, args.retry_source(), caller, digest=args.digest, attempt=args.attempt,
+                               review=args.review, pid=args.pid, start=None if args.no_start else args.start,
+                               found=args.found)
 
 
 PUBLICATION_PROGRAMS = ('claude',)  # the programs whose reviewed results are published through the common core
