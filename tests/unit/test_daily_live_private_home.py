@@ -283,3 +283,64 @@ pool = "generated"
     run = daily_live.invoke(origin, 'antigravity', tmp_path / 'scratch', '/generated/qd')
     assert run.exit_code == 0 and run.operator_home is True and run.home is None
     assert f'  {daily_live.OPERATOR_HOME}' in report(run)
+
+
+# -- the real jailed launch of a local program check ---------------------------------------------------------------
+
+def jailed_words(tmp_path, monkeypatch, scratch, *, endpoint, argv=('pi', '--version')):
+    """The words a jailed seat's gate execs, made by the jail's own builder and the seat's own launch words:
+    sandbox.plan and sandbox.command (with the endpoint relay where the pool is an endpoint), then seat.launch_words."""
+    from quarterdeck import sandbox, seat as seatmod, ship as shipmod
+    personal_home = tmp_path / 'generated-operator-home'
+    personal_home.mkdir(exist_ok=True)
+    folder = scratch / 'ship'
+    folder.mkdir(exist_ok=True)
+    (scratch / 'workspace').mkdir(exist_ok=True)
+    ship = shipmod.Ship(folder, 'synthetic', 'operator', scratch / 'workspace', {}, {}, {})
+    own = ship.runtime / 'seats' / 'check-pi-1'
+    monkeypatch.setattr(sandbox, 'available', lambda: True)
+    jail = sandbox.plan(ship, 'check-pi-1', own, own / 'home', scratch / 'workspace', '/usr/bin/python3', '/usr/bin',
+                        home=personal_home, endpoint=endpoint)
+    command = sandbox.command(jail, list(argv), {'PI_CODING_AGENT_DIR': str(own / 'home')})
+    words = seatmod.launch_words('/usr/bin', command, socket=None, tmux_tmpdir=own / 'tmux' / 'generated')
+    return words, jail
+
+
+@pytest.mark.parametrize('endpoint', [None, 'http://127.0.0.1:8000/v1'], ids=['jail', 'endpoint-relay'])
+def test_a_real_jailed_local_check_is_judged_by_its_jail_s_own_environment(tmp_path, monkeypatch, personal,
+                                                                            scratch, endpoint):
+    from quarterdeck import sandbox
+    roots = daily_live.private_roots(scratch)
+    words, jail = jailed_words(tmp_path, monkeypatch, scratch, endpoint=endpoint)
+    environ = marked(scratch, roots)
+    effective, fresh = start_gate.effective_environment(words, environ)
+    assert effective['HOME'] == str(jail.seat_home), "the jail's own HOME, inside the scratch"
+    assert effective['XDG_RUNTIME_DIR'] == str(sandbox.runtime_dir()), "the jail's own runtime folder"
+    assert '/run' in fresh, 'inside a fresh tmpfs of the jail, private by the jail though outside the scratch'
+    assert 'CODEX_HOME' not in effective, 'the jail starts from nothing: no private root of the server passes in'
+    assert start_gate.private_verdict(words, environ) == 'private'
+    assert start_gate.private_verdict(words, {'HOME': str(personal), 'PATH': '/usr/bin'}) is None, 'a crew seat'
+
+
+def test_the_jail_s_environment_is_read_up_to_its_own_separator_never_into_the_program(tmp_path, monkeypatch,
+                                                                                         personal, scratch):
+    roots = daily_live.private_roots(scratch)
+    words, _ = jailed_words(tmp_path, monkeypatch, scratch, endpoint='http://127.0.0.1:8000/v1',
+                            argv=('pi', '--setenv', 'HOME', str(personal), '--tmpfs', str(personal)))
+    effective, fresh = start_gate.effective_environment(words, marked(scratch, roots))
+    assert effective['HOME'] != str(personal) and str(personal) not in fresh
+    assert start_gate.private_verdict(words, marked(scratch, roots)) == 'private'
+
+
+def test_a_jail_that_would_not_be_private_is_refused(tmp_path, monkeypatch, personal, scratch):
+    roots = daily_live.private_roots(scratch)
+    words, jail = jailed_words(tmp_path, monkeypatch, scratch, endpoint=None)
+    outside_home = [str(personal) if word == str(jail.seat_home) else word for word in words]
+    assert start_gate.private_verdict(outside_home, marked(scratch, roots)) == 'not private'
+    at = words.index('XDG_RUNTIME_DIR')
+    outside = '/usr/local/generated-runtime'  # /usr is bound read-only, never a fresh tmpfs of the jail
+    assert not start_gate._fresh_inside(outside, start_gate.effective_environment(words, marked(scratch, roots))[1])
+    outside_runtime = [*words[:at + 1], outside, *words[at + 2:]]
+    assert start_gate.private_verdict(outside_runtime, marked(scratch, roots)) == 'not private'
+    unknown = ['env', 'PATH=/usr/bin', '/usr/bin/python3', '-I', '-m', 'quarterdeck.jail_environment', 'pi']
+    assert start_gate.private_verdict(unknown, marked(scratch, roots)) == 'not private', 'never guessed private'

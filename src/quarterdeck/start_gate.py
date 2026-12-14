@@ -164,55 +164,110 @@ def _contained(value, root):
                for candidate in (os.path.normpath(value), os.path.realpath(value)))
 
 
+JAIL_LAUNCHER = ['-I', '-m', 'quarterdeck.jail_environment']  # sandbox._ENVIRONMENT_LAUNCHER, before every jail
+
+
+def _env_words(words, effective):
+    """The leading ``env`` words (-i, -u NAME, NAME=VALUE) applied in order; the index of the command they run."""
+    if not words or os.path.basename(words[0]) != 'env':
+        return 0
+    index = 1
+    while index < len(words):
+        word = words[index]
+        if word == '-i':
+            effective.clear()
+            index += 1
+        elif word == '-u' and index + 1 < len(words):
+            effective.pop(words[index + 1], None)
+            index += 2
+        elif '=' in word and not word.startswith('=') and os.sep not in word.partition('=')[0]:
+            name, _, value = word.partition('=')
+            effective[name] = value
+            index += 1
+        else:
+            break
+    return index
+
+
+def _jail(command):
+    """bwrap's own options when ``command`` is the jail's launcher (sandbox.command): directly before bwrap, or before
+    the endpoint relay's launcher and then bwrap. None for an unjailed command; False for a launcher of another shape."""
+    if command and os.path.basename(command[0]) == 'bwrap':  # a jail with no launcher before it
+        return command[1:command.index('--', 1)] if '--' in command[1:] else False
+    if command[1:4] != JAIL_LAUNCHER:
+        return None
+    if '--' not in command:
+        return False
+    after = command[command.index('--') + 1:]
+    if after and os.path.basename(after[0]) != 'bwrap':  # the endpoint relay's launcher comes first
+        if '--' not in after:
+            return False
+        after = after[after.index('--') + 1:]
+    if not after or os.path.basename(after[0]) != 'bwrap' or '--' not in after[1:]:
+        return False
+    options = after[1:]
+    return options[:options.index('--')]  # bwrap's own: the child command after its '--' is never read
+
+
 def effective_environment(words, environ):
-    """The environment the program will start with: this process's, then the leading ``env`` words (-i, -u NAME,
-    NAME=VALUE), then a jail's own (bwrap: --clearenv, --setenv NAME VALUE, --unsetenv NAME), in order."""
+    """The environment the program will start with, and the folders its jail mounts fresh: this process's, then the
+    leading ``env`` words, then, for a jailed seat, bwrap's own options in order (--clearenv, --setenv NAME VALUE,
+    --unsetenv NAME, and each --tmpfs folder), read up to bwrap's '--' and never into the program's own words. None
+    when the launch has a jail launcher of a shape this gate does not know."""
     effective = dict(environ)
-    index = 0
-    if words and os.path.basename(words[0]) == 'env':
-        index = 1
-        while index < len(words):
-            word = words[index]
-            if word == '-i':
-                effective, index = {}, index + 1
-            elif word == '-u' and index + 1 < len(words):
-                effective.pop(words[index + 1], None)
-                index += 2
-            elif '=' in word and not word.startswith('=') and os.sep not in word.partition('=')[0]:
-                name, _, value = word.partition('=')
-                effective[name] = value
-                index += 1
-            else:
-                break
-    rest = words[index:]
-    if rest and os.path.basename(rest[0]) == 'bwrap':
-        if '--clearenv' in rest:
-            effective = {}
-        at = 1
-        while at < len(rest):
-            if rest[at] == '--setenv' and at + 2 < len(rest):
-                effective[rest[at + 1]] = rest[at + 2]
-                at += 3
-            elif rest[at] == '--unsetenv' and at + 1 < len(rest):
-                effective.pop(rest[at + 1], None)
-                at += 2
-            else:
-                at += 1
-    return effective
+    command = words[_env_words(words, effective):]
+    options = _jail(command)
+    if options is None:
+        return effective, ()
+    if options is False:
+        return None
+    fresh = []
+    at = 0
+    while at < len(options):
+        option = options[at]
+        if option == '--clearenv':
+            effective.clear()
+            at += 1
+        elif option == '--setenv' and at + 2 < len(options):
+            effective[options[at + 1]] = options[at + 2]
+            at += 3
+        elif option == '--unsetenv' and at + 1 < len(options):
+            effective.pop(options[at + 1], None)
+            at += 2
+        elif option == '--tmpfs' and at + 1 < len(options):
+            fresh.append(options[at + 1])
+            at += 2
+        else:
+            at += 1
+    return effective, tuple(fresh)
+
+
+def _fresh_inside(value, fresh):
+    """A path inside a folder the jail mounts as a fresh, empty tmpfs of its own (its /run, holding the jail's own
+    XDG_RUNTIME_DIR): private by the jail, though not under the scratch."""
+    if not value or not os.path.isabs(value):
+        return False
+    path = os.path.normpath(value)
+    return any(os.path.commonpath([path, os.path.normpath(folder)]) == os.path.normpath(folder)
+               for folder in fresh if os.path.isabs(folder))
 
 
 def private_verdict(words, environ):
     """None outside a throwaway's private roots (every crew seat: nothing is judged). Inside one: 'private' where the
-    program's HOME is set and inside the scratch root and every other private name it keeps is too, else 'not
-    private'. The same rule as version_reading.private_verdict."""
+    program's HOME is set and inside the scratch root and every other private name it keeps is too, or, in a jail,
+    inside one of that jail's own fresh tmpfs folders; else 'not private'. The same rule as
+    version_reading.private_verdict, with the jail's own folders added."""
     root, listed = environ.get(PRIVATE_ROOT), environ.get(PRIVATE_NAMES)
     if not root or not listed:
         return None
-    effective = effective_environment(words, environ)
+    read = effective_environment(words, environ)
+    if read is None:
+        return 'not private'  # a launch this gate cannot read is never taken as private
+    effective, fresh = read
     if not _contained(effective.get('HOME'), root):
         return 'not private'
     for name in listed.split(':'):
-        if name in effective and not _contained(effective[name], root):
+        if name in effective and not (_contained(effective[name], root) or _fresh_inside(effective[name], fresh)):
             return 'not private'
     return 'private'
 
