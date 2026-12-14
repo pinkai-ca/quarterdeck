@@ -150,19 +150,31 @@ def test_hand_claim_alarm_restart_post_change_and_replacement(rig):
     assert len(r.reports()) == 3 and len(r.events()) == 2
 
 
-@pytest.mark.parametrize('planned', ['retiring', 'fresh', 'declared down'])
+def test_startup_preference_cannot_mark_a_launch_intentionally_ended(rig):
+    r = rig
+    r.seat.spec = replace(r.seat.spec, up=False)
+    r.order()
+    seat_exit.observe(r.svc, r.seat)
+    assert not seat_exit._saved(r.seat)['intentional']
+    report, = r.reports()
+    assert report.body == 'seat worker-1 is down with an open order'
+    assert report.body in r.line()
+    r.seat.spec = replace(r.seat.spec, up=True)
+    seat_exit.observe(r.start(), r.seat)
+    assert len(r.events()) == len(r.reports()) == 1 and report.body in r.line()
+
+
+@pytest.mark.parametrize('planned', ['retiring', 'fresh'])
 def test_intentional_end_recorded_without_rearming_when_transition_clears(rig, monkeypatch, planned):
     r = rig
     r.order()
     with monkeypatch.context() as patch:
         if planned == 'retiring':
             patch.setattr(r.seat, 'retiring', lambda: r.seat._retirement_binding(r.launch))
-        elif planned == 'fresh':
+        else:
             patch.setattr(seat_exit.relaunch_intent, 'pending', lambda seat: True)
             patch.setattr(seat_exit.relaunch_intent, 'read', lambda *a: dict(
                 before=r.launch.at, phase=seat_exit.relaunch_intent.RELAUNCHING))
-        else:
-            patch.setattr(r.seat, 'spec', replace(r.seat.spec, up=False))
         seat_exit.observe(r.svc, r.seat)
     seat_exit.observe(r.start(), r.seat)
     assert len(r.events()) == 1 and not r.reports() and 'open order' not in r.line()

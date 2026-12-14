@@ -6,7 +6,7 @@ import signal
 
 import pytest
 
-from quarterdeck import seat as seatmod, service, ship as shipmod, shutdown, watch
+from quarterdeck import alarms, seat as seatmod, seat_exit, service, ship as shipmod, shutdown, watch
 from quarterdeck.harness.synthetic_control import Rendezvous
 from .waiting import wait_for
 
@@ -15,9 +15,14 @@ pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 
 @pytest.fixture
-def crew(drydock, tmux):
+def autostart():
+    return True
+
+
+@pytest.fixture
+def crew(drydock, tmux, autostart):
     file = drydock / 'ship.toml'
-    file.write_text(file.read_text() + '''
+    declaration = file.read_text() + '''
 [seats.helper]
 session = "crew"
 role = "hand"
@@ -32,7 +37,11 @@ role = "systems"
 harness = "fake"
 pool = "fake"
 model = "fake-1"
-''')
+'''
+    if not autostart:
+        for name in ('helper', 'worker-1'):
+            declaration = shipmod.edit(declaration, f'seats.{name}', 'up', False)
+    file.write_text(declaration)
     ship = shipmod.load(drydock)
     sentry = seatmod.Seat(ship, ship.seat('sentry'), tmux)
     sentry.up(resume=False)
@@ -75,11 +84,13 @@ def kill_fake(seat, *, window=False):
     wait_for(lambda: (pane := seat.pane()) is None or pane.dead)
 
 
+@pytest.mark.parametrize('autostart', [True, False], ids=['default', 'manual'])
 @pytest.mark.parametrize('name, kind, window', [('worker-1', 'seat', False), ('helper', 'hand', False),
                                                 ('helper', 'hand', True)])
-def test_killed_during_order_alarms_on_first_pass_until_report(crew, name, kind, window):
+def test_killed_during_order_alarms_on_first_pass_until_report(crew, name, kind, window, autostart):
     svc = crew
     seat = seatmod.Seat(svc.ship, svc.ship.seat(name), svc.tmux)
+    assert seat.spec.up is autostart
     seat.up(resume=False)
     with Rendezvous(seat.home, 'step', 'fictional work') as step:
         order = svc.store.new('order', 'captain', name, 'fictional work', subject='Private title')
@@ -90,6 +101,7 @@ def test_killed_during_order_alarms_on_first_pass_until_report(crew, name, kind,
     svc.deliveries()
     message = f'{kind} {name} is down with an open order'
     assert reports(svc) == [message]
+    assert alarms.load(svc.runtime, name, seat_exit.CHANNEL)['key'] is not None
     assert len(ends(svc, name)) == 1 and 'fictional work' not in str(ends(svc, name))
     facts, cache = watch.collect(svc.ship, svc.tmux, alerts_only=True)
     assert message in facts.line()
@@ -99,6 +111,9 @@ def test_killed_during_order_alarms_on_first_pass_until_report(crew, name, kind,
     refreshed = watch.refresh_post(cache)
     assert refreshed is not None and message not in refreshed.line()
     assert not watch.facts(svc.ship, svc.tmux, alerts_only=True).unattended_orders
+    svc.deliveries()
+    assert alarms.load(svc.runtime, name, seat_exit.CHANNEL)['key'] is None
+    assert reports(svc) == [message] and len(ends(svc, name)) == 1
 
 
 @pytest.mark.parametrize('known', [False, True])
@@ -120,12 +135,23 @@ def test_no_order_logs_without_alarm_and_zero_is_a_known_status(crew, known):
 
 
 @pytest.mark.parametrize('action', ['down', 'fresh'])
-def test_intentional_exit_with_open_order_does_not_page_systems(crew, action):
+@pytest.mark.parametrize('name, autostart', [('worker-1', True), ('helper', False)])
+def test_intentional_exit_with_open_order_does_not_page_systems(crew, action, name, autostart):
     svc = crew
-    seat = seatmod.Seat(svc.ship, svc.ship.seat('worker-1'), svc.tmux)
+    seat = seatmod.Seat(svc.ship, svc.ship.seat(name), svc.tmux)
+    assert seat.spec.up is autostart
     seat.up(resume=False)
+    launch = seat.launched()
+    assert launch is not None
     order = svc.store.new('order', 'captain', seat.name, 'carried work')
     getattr(seat, action)()
+    assert shutdown.process_gone(dict(pid=launch.pid, start=launch.start))
+    ended = seat_exit._saved(seat)
+    assert ended['identity'] == seat_exit._identity(launch) and ended['intentional']
+    if action == 'down':
+        assert seat.launched() is None
+    else:
+        assert seat.launched() != launch and seat.is_up
     svc.deliveries()
     assert svc.store.is_open(order)
     assert len(ends(svc, seat.name)) == 1

@@ -34,8 +34,7 @@ def _saved(seat):
 
 def _planned(seat, launch):
     """Only positive intent sticks to the launch. Unreadable state gets another look."""
-    if not seat.spec.up:
-        return True
+    # The up setting controls ship startup. A manually started seat can still lose its process.
     if (retiring := seat.retiring()) is not None:
         if retiring.get('pid') is None:
             return None
