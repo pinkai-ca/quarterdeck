@@ -579,6 +579,19 @@ class ProgramObservationChanged(ShipError):
     """A check or pin could not use its earlier executable observation."""
 
 
+def _died_at_once(seat, pane, pane_id: str, program: str):
+    """The refusal of a program that exited as soon as it started (Seat._survives): its pane stays for a look."""
+    exit_detail = ("exited at once; exit status not yet known" if pane.exit_status is None
+                   else f"exited {pane.exit_status} at once")
+    if getattr(getattr(seat, 'pool', None), 'paid_by_key', False):  # a failing program may print part of its key
+        raise ShipError(f"{seat.name}: {program} {exit_detail}; its pane stays for a look, and "
+                        f"qd up {seat.name} tries again. What it printed is not quoted on a key pool; "
+                        f"qd doctor reads the key")
+    shown = " ".join(seat.tmux.capture(pane_id, history=20).split())[-240:]  # its last words scroll above the death notice
+    raise ShipError(f"{seat.name}: {program} {exit_detail}; its pane stays for a look, and "
+                    f"qd up {seat.name} tries again. It printed: {shown}")
+
+
 class Seat:
     _withdrawn_launch: Launched | None = None
     _check_opening_readiness = None  # set only by the temporary check that observes this launch
@@ -2035,7 +2048,13 @@ class Seat:
             (self.trusted / EXPLICIT).unlink(missing_ok=True)
         if resume_id:
             self.record()  # retain the resumed record's new pool boundary immediately
-        self._survives(pane.id, launch.argv[0])
+        # This launch's own nonce: only its acknowledgement ends the synthetic watch, never an earlier launch's.
+        from .harness import synthetic_start
+        self._start_nonce = synthetic_start.nonce(self.harness, launch)
+        try:
+            self._survives(pane.id, launch.argv[0])
+        finally:
+            self._start_nonce = None
         (self.trusted / ROUTE_RESUME_HELD).unlink(missing_ok=True)
         if launch.deferred_opening is not None:
             launched = self._deliver_opening(launched)
@@ -2586,23 +2605,47 @@ class Seat:
                                     retain_clean_exit=not self.spec.temporary)
 
     def _survives(self, pane_id: str, program: str, seconds: float = 0.5) -> None:
-        """A program that exits as soon as it starts is a refusal, not an "up"; its pane stays for a look."""
+        """A program that exits as soon as it starts is a refusal, not an "up"; its pane stays for a look.
+
+        A real program, or a launch without a synthetic startup nonce, is watched for ``seconds`` as ever. A cooperating
+        synthetic launch is watched until it acknowledges this launch's own nonce and tmux shows its whole first
+        frame (harness/synthetic_start), so that up and restart never return with a blank pane on a slow machine.
+        Past the harness's start_seconds without that proof it fails in words, never taken as ready. No hold of
+        what follows is changed."""
+        nonce = getattr(self, '_start_nonce', None)
+        if nonce:
+            return Seat._synthetic_starts(self, pane_id, program, nonce)
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             time.sleep(0.01 if self.harness.synthetic else 0.05)
             pane = self.tmux.pane(pane_id)
             if pane is not None and pane.dead:
-                exit_detail = ("exited at once; exit status not yet known" if pane.exit_status is None
-                               else f"exited {pane.exit_status} at once")
-                if getattr(getattr(self, 'pool', None), 'paid_by_key', False):  # a failing program may print part of its key
-                    raise ShipError(f"{self.name}: {program} {exit_detail}; its pane stays for a look, and "
-                                    f"qd up {self.name} tries again. What it printed is not quoted on a key pool; "
-                                    f"qd doctor reads the key")
-                shown = " ".join(self.tmux.capture(pane_id, history=20).split())[-240:]  # its last words scroll above the death notice
-                raise ShipError(f"{self.name}: {program} {exit_detail}; its pane stays for a look, and "
-                                f"qd up {self.name} tries again. It printed: {shown}")
+                _died_at_once(self, pane, pane_id, program)
             if pane is not None and self.harness.synthetic and self.harness.synthetic_ready(self.home):
                 return
+
+    def _synthetic_starts(self, pane_id: str, program: str, nonce: str) -> None:
+        """An opted-in synthetic launch: watched until its own nonce and a whole frame show, or it dies, or the bound
+        passes, when it fails in words. A capture that cannot be read is no frame yet, and is read again."""
+        from .harness import synthetic_start
+        bound = self.harness.start_seconds
+        deadline = time.monotonic() + bound
+        while time.monotonic() < deadline:
+            time.sleep(0.01)
+            pane = self.tmux.pane(pane_id)
+            if pane is not None and pane.dead:
+                _died_at_once(self, pane, pane_id, program)
+            if pane is None or not synthetic_start.acknowledged(self.home, nonce):
+                continue
+            try:
+                text = self.tmux.capture(pane_id)
+            except (OSError, TmuxError):
+                continue
+            if synthetic_start.frame_complete(self.harness, text):
+                return
+        raise ShipError(f"{self.name}: {program} did not show that it had started within "
+                        f"{bound:g} s; its pane stays for a look, and qd up {self.name} "
+                        f"tries again")
 
     def down(self) -> str:
         with self._lifecycle(wait=True):

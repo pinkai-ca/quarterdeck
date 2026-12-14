@@ -127,6 +127,7 @@ The modules that grew beside the parts, in `src/quarterdeck/` and in its `harnes
 | `simulator.py` | the fake program the drill runs |
 | `sqlite_snapshot.py` | a SQLite record read from a snapshot of its bytes and its log, shared by the Antigravity and OpenCode readers |
 | `synthetic_control.py` | the rendezvous a test holds the fake program at |
+| `synthetic_start.py` | how a cooperating fake launch shows it has started: its own startup nonce written back, and a whole first frame in its pane, which Seat._survives waits for within the harness's start_seconds; a real program has no nonce and keeps its own short watch; in no reader's stamp |
 | `synthetic_record.py` | the fake program's records, in Claude Code's or Codex's shape |
 | `types.py` | the values the adapters and the framework pass between them: inputs, tokens, turns and their recorded failures, state, keys, controls, screens, boxes, credentials, launches |
 
@@ -297,7 +298,7 @@ The adapters, and the harness modules that the `harness/` table does not list.
 | `key_limits.py` | a provider refusing a key for spend or rate, in the forms measured on the real programs |
 | `key_prices.py` | what a turn on a key costs where the program states none: the pool's price or Anthropic's list |
 | `key_routes.py` | how each program takes an API key at launch: a table of names, never a value |
-| `fake.py` | the fake harness adapter, the reference implementation of the interface; the fake program writes back the launch's startup token once the program has drawn a first screen, which ends a live launch's survival wait early, while a real program's launch keeps the whole wait |
+| `fake.py` | the fake harness adapter, the reference implementation of the interface; the fake program writes back the launch's startup token once the program has drawn a first screen; a launch carrying it is watched until that token and a whole first frame show (`synthetic_start.py`), while a real program's launch keeps its own short watch |
 | `after_turn.py` | a read-only check for the handoff refresh: whether a seat's record holds anything after the row that ended the turn its reader proved ended, read back from the record's end within a byte limit |
 | `antigravity_models.py` | exact Antigravity scope facts; a model's name alone establishes no quota membership |
 | `check_evidence.py` | bounded tool evidence from a check's own pinned record, never a receipt |
