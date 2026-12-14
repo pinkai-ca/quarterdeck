@@ -10,9 +10,12 @@ pane ancestry, a program's marker beside a seat's home, or its jail. A process i
 is that seat, so unsetting it gains nothing; QD_SEAT naming a seat this process is not proved to run in is refused.
 
 Each act is appended to ``runtime/program-releases/<program>/retry-callers.jsonl`` before it is taken: its caller and
-how that caller was read, the digest, the attempt and the review; then once more with its outcome. Nothing is taken
-when that line cannot be written. The record is its own file, beside the attempts and never inside one: no attempt's
-claim, result, admission or ticket changes.
+how that caller was read, the digest, the attempt, the review and its process; then once more with its outcome.
+Nothing is taken when the first line cannot be written. The line after the act never raises past it (record_after):
+the act's own answer, exit code or exception stands, one fixed warning says the outcome was not recorded, and the
+status line shows a content-free alert (unrecorded) once that process has ended; only its own outcome line settles it.
+A line written short is a failure, never an append. The record is its own file, beside the attempts and never inside
+one: no attempt's claim, result, admission or ticket changes.
 
 The commands taken from an operator shell alone (a release move or catch-up, a route qualification, an authorized
 qualification and a wave's review) guard through ``operator_only``, the same reading as ``admit``'s operator branch:
@@ -87,8 +90,10 @@ def record(ship, program: str, entry: dict, *, journal: str = JOURNAL) -> None:
               discovery.directory(parent.path / program, 0o700, create=True) as folder):
             fd = os.open(journal, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                          dir_fd=folder.fd)
+            data = line.encode()
             try:
-                os.write(fd, line.encode())
+                if (written := os.write(fd, data)) != len(data):  # a short append is not a whole line
+                    raise OSError(f'{written} of {len(data)} bytes written')
             finally:
                 os.close(fd)
     except (OSError, discovery.UnownedFile) as error:
@@ -123,7 +128,8 @@ def _ended(entry) -> bool:
 
 def unrecorded(ship, program: str, *, journal: str = PUBLICATIONS) -> list[str]:
     """The status line's alert, content-free: an act asked whose process has ended without its outcome line, or the
-    record unreadable. Nothing of the act is shown."""
+    record unreadable. Nothing of the act is shown. Each outcome line settles only its own asked line, by its process:
+    another invocation of the same act settles nothing of an earlier one."""
     path = ship.runtime / 'program-releases' / program / journal
     try:
         raw = path.read_bytes() if path.is_file() and not path.is_symlink() else b''

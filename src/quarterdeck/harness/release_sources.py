@@ -33,6 +33,9 @@ def authorized(program):
     return codex_release if program == codex_release.PROGRAM else None
 
 
+RETRY_PROGRAMS = ('claude',)  # the programs with a reviewed retry, each recording its acts in retry_caller.JOURNAL
+
+
 def register_reviewed_retry(verb, run):
     """Bind the program's reviewed retry command to its qualification adapter."""
     def source():

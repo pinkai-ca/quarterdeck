@@ -1620,10 +1620,12 @@ def collect(ship: Ship, tmux: Tmux, walls: list[str] | None = None, login: list[
             failures, notices = source.status(ship)
             release_failures.extend(failures)
             release_notices.extend(notices)
-        from . import retry_caller  # a reviewed publication or revert whose outcome was not recorded (law: nothing-waits-silently)
-        from .harness.release_sources import PUBLICATION_PROGRAMS
-        for program in PUBLICATION_PROGRAMS:
-            release_failures.extend(retry_caller.unrecorded(ship, program))
+        from . import retry_caller  # a reviewed act whose outcome was not recorded (law: nothing-waits-silently)
+        from .harness.release_sources import PUBLICATION_PROGRAMS, RETRY_PROGRAMS
+        unrecorded_acts = [*(retry_caller.unrecorded(ship, program) for program in PUBLICATION_PROGRAMS),
+                           *(retry_caller.unrecorded(ship, program, journal=retry_caller.JOURNAL)
+                             for program in RETRY_PROGRAMS)]
+        release_failures.extend(dict.fromkeys(alert for alerts in unrecorded_acts for alert in alerts))  # each once
     release_wait = claude_release.waiting(ship)
     from . import usage_forecast
     lists = _replay(reading)

@@ -860,6 +860,7 @@ def cmd_release_qualify_route(args: argparse.Namespace) -> str:
 
 def cmd_release_qualify_retry(args: argparse.Namespace) -> str:
     from . import retry_caller
+    from .servicectl import process_start
 
     qualification = args.retry_source()
     ship = load_ship(args)
@@ -867,15 +868,23 @@ def cmd_release_qualify_retry(args: argparse.Namespace) -> str:
     attempt = getattr(args, 'attempt', 2)
     program = qualification.forms.PROGRAM
     asked = dict(act='asked', caller=caller.seat or 'operator', how=caller.how, digest=args.digest,
-                 attempt=attempt, review=args.review, pid=os.getpid())
-    retry_caller.record(ship, program, asked)  # before the act: nothing is taken unrecorded
+                 attempt=attempt, review=args.review, pid=os.getpid(), start=process_start(os.getpid()))
+    retry_caller.record(ship, program, asked)  # before the act: its failure takes nothing, and says so
+
+    def after(entry):  # never raises past the act: its own answer, code or exception stands
+        if not retry_caller.record_after(ship, program, {**asked, 'act': 'outcome', **entry},
+                                         journal=retry_caller.JOURNAL):
+            try:
+                sys.stderr.write(retry_caller.UNRECORDED_WARNING + '\n')
+            except Exception:  # nor does the warning: a stream it cannot reach masks nothing of the act
+                pass
+
     try:
         said = _release_qualify_retry(args, ship, qualification, attempt)
     except BaseException as error:
-        retry_caller.record(ship, program, {**asked, 'act': 'outcome', 'raised': error.__class__.__name__})
+        after({'raised': error.__class__.__name__})
         raise
-    retry_caller.record(ship, program, {**asked, 'act': 'outcome', 'exit': getattr(args, 'exit_code', 0),
-                                        'outcome': said[:retry_caller.OUTCOME_CHARS]})
+    after({'exit': getattr(args, 'exit_code', 0), 'outcome': said[:retry_caller.OUTCOME_CHARS]})
     return said
 
 
