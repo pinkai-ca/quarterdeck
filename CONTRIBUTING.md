@@ -28,9 +28,9 @@ python3 -m venv --system-site-packages .venv
 `tests/testrun.py` runs the tests of a change. The tool tests the worktree's committed HEAD, in one of three selections:
 
 ```sh
-python3 -I tests/testrun.py run                       # fast: tests/unit and tests/contract, 16 workers
+python3 -I tests/testrun.py run                       # fast: unit, contract and standing files, 16 workers
 python3 -I tests/testrun.py run --whole               # whole: every test, 8 workers
-python3 -I tests/testrun.py run tests/unit/test_x.py  # named: only those, 8 workers
+python3 -I tests/testrun.py run tests/unit/test_x.py  # named targets and standing files, 8 workers
 python3 -I tests/testrun.py retire <run-id>           # clear up after one run that crashed
 python3 -I tests/testrun.py clean --change <branch>   # after the branch is merged, or --drop --reason TEXT
 ```
@@ -38,6 +38,7 @@ python3 -I tests/testrun.py clean --change <branch>   # after the branch is merg
 - The tool downloads nothing: the ordinary `python3`, the first on the PATH, must already provide pytest and pytest-xdist, in its system site-packages or your user site, and pip and setuptools in its system site-packages. Without pytest the run is refused: `the ordinary python3 provides no pytest`.
 - The checkout's path may be of any length. The suite keeps its sockets outside the project, in a folder that only your user can open: `/tmp/qd-<user id>-<hash of the project's path>`. The folder stays between runs, and a run removes it, empty, once its project is gone.
 - The fast selection is the default for the person or agent who builds a change. A fast run signs nothing: the whole suite is the only run that signs a change. A project with neither folder runs every test instead, and says why.
+- Fast and named runs include the [standing test files](tests/testrunner/standing.py) found in the target. A node in one of those files selects the entire file. Directory selections already cover the standing files inside them. Review the expanded selection and add any other tests that exercise the change.
 - A change that touches the integration tests, or code that they exercise, also runs those test files by name, or the whole suite, before the change is handed up.
 - Every run names its selection in its first line, in its report and in its result file.
 - A machine has four slots of eight workers each, so no more than 32 test workers run at once: a fast run takes two slots, and a whole or named run takes one. `--wait <seconds>` waits that long for free slots; without `--wait`, the tool refuses at once when the slots are busy.

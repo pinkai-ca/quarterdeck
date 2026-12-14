@@ -14,15 +14,16 @@ from .layout import Refused, Root
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog='tests/testrun.py', description=__doc__)
     verbs = top.add_subparsers(dest='verb', required=True)
-    p = verbs.add_parser('run', help='fast unit/contract tests by default; --whole for a signing run',
+    p = verbs.add_parser('run', help='unit, contract and standing tests by default; --whole for a signing run',
                         description='Default: existing tests/unit and tests/contract at 16 workers; with neither, '
                                     'whole project discovery at 8 workers, with the reason printed. Signing runs explicitly '
                                     'choose --whole (every test, 8 workers). Four eight-worker slots: fast takes two '
-                                    'together, whole/named takes one; bounds unchanged.')
+                                    'together, whole/named takes one. Fast and named runs include the standing '
+                                    'test files present in the target. Naming a node in a standing file selects that file.')
     p.add_argument('targets', nargs='*', help='named paths or node ids (8 workers by default); omit for fast where available')
     lanes = p.add_mutually_exclusive_group()
     lanes.add_argument('--fast', dest='lane', action='store_const', const='fast',
-                       help='existing unit/contract directories, 16 workers by default; neither: whole project at 8')
+                       help='existing unit/contract directories plus standing tests, 16 workers by default; neither: whole project at 8')
     lanes.add_argument('--whole', dest='lane', action='store_const', const='whole',
                        help='every test, 8 workers by default; required for a signing run')
     p.add_argument('--target', help='the worktree to test (default: the one the current directory is in)')

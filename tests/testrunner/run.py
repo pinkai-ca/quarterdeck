@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 
-from . import clean, environment, evidence, gitops, jail, owned, procs, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, usersite
+from . import clean, environment, evidence, gitops, jail, owned, procs, report, resources, schedule, scratch as storage, services, sessions, socket_paths, socket_roots, standing, usersite
 from .layout import RESULTS, RUNS, RUN_SOCKETS, SOCKETS, Refused, Root, RunGuard, Slot, git_environment, identity, remove_empty_run, reserve_run_id, write_json
 
 GRACE = 15.0
@@ -88,7 +88,7 @@ def selection(args, top: Path) -> dict:
         raise Refused('the test selection must be fast, whole or named targets')
     reason = None
     if name == 'fast':
-        targets = [path for path in ('tests/unit', 'tests/contract') if (top / path).exists()]
+        targets = [path for path in standing.FAST_DIRS if (top / path).exists()]
         if not targets:
             name, reason = 'whole', 'no tests/unit or tests/contract'
             # The old project-wide pytest discovery, including projects with tests at their root.
@@ -98,7 +98,12 @@ def selection(args, top: Path) -> dict:
     workers = maximum if args.workers is None else args.workers
     if not 0 <= workers <= maximum:
         raise Refused(f'-n takes 0 to {maximum} workers for {name}')
+    absent = []
+    if name != 'whole':
+        targets, absent = standing.expand(top, targets)
     selected = {'name': name, 'targets': targets, 'workers': workers, 'slots': 2 if name == 'fast' else 1}
+    if absent:
+        selected['standing_absent'] = absent
     if reason:
         selected['reason'] = reason
     return selected
@@ -319,12 +324,18 @@ class Runner:
                 self.selection = selection(args, target.top)
                 args.workers = self.selection['workers']
                 print('testrun: ' + report.selection_label(self.selection), flush=True)
+                if self.selection.get('standing_absent'):
+                    print('testrun: standing files absent from target: ' +
+                          ', '.join(self.selection['standing_absent']), flush=True)
                 problems = gitops.dirty(target.top)
                 if problems:
                     shown = '\n  '.join(problems[:20]) + ('\n  ...' if len(problems) > 20 else '')
                     raise Refused(f'target {target.top} has uncommitted changes; commit them (a WIP commit is fine) so the '
                                   f'result names exactly what ran:\n  {shown}')
-                targets = [check_target(target.top, item) for item in self.selection['targets']]
+                # An enclosing directory must never mask a misspelled explicit path.
+                targets = self.selection['targets']
+                for item in dict.fromkeys([*args.targets, *targets]):
+                    check_target(target.top, item)
                 if getattr(args, 'jail', False):
                     try:
                         jail.tool_outside(self.runner_files, target.top)
@@ -872,9 +883,7 @@ def decide(found: dict, timed_out: bool, signalled) -> str:
 
 
 def check_target(top: Path, item: str) -> str:
-    path = item.split('::', 1)[0]
-    if not path or Path(path).is_absolute() or '..' in Path(path).parts or item.startswith('-'):
-        raise Refused(f'target {item!r} must be a path inside the worktree, relative to its top')
+    path, _ = standing.split_target(item)
     if not (top / path).exists():
         raise Refused(f'target {item!r} does not exist in {top}')
     return item

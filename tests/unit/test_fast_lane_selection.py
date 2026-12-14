@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.testrunner import cli, report, run
+from tests.testrunner import cli, report, run, standing
 from tests.testrunner.layout import Refused
 
 
@@ -14,10 +14,14 @@ def chosen(*arguments, top=None):
                          top if top is not None else Path(__file__).resolve().parents[2])
 
 
+FAST = ['tests/unit', 'tests/contract', 'tests/integration/test_drill_round2.py',
+        'tests/integration/test_up_local_endpoint.py', 'tests/integration/test_lifecycle_coordination.py']
+
+
 @pytest.mark.parametrize('arguments', [(), ('--fast',)])
-def test_author_default_is_only_unit_and_contract_at_sixteen(arguments):
+def test_author_default_is_unit_contract_and_standing_at_sixteen(arguments):
     assert chosen(*arguments) == {
-        'name': 'fast', 'targets': ['tests/unit', 'tests/contract'], 'workers': 16, 'slots': 2,
+        'name': 'fast', 'targets': FAST, 'workers': 16, 'slots': 2,
     }
 
 
@@ -29,7 +33,7 @@ def test_signing_requires_an_explicit_whole_choice():
 
 def test_named_targets_keep_order_node_and_their_default_workers():
     paths = ['tests/unit/example.py::test_sample', 'tests/contract/example.py']
-    assert chosen(*paths) == {'name': 'targets', 'targets': paths, 'workers': 8, 'slots': 1}
+    assert chosen(*paths) == {'name': 'targets', 'targets': [*paths, *standing.FILES], 'workers': 8, 'slots': 1}
 
 
 @pytest.mark.parametrize('lane,workers', [('--fast', 0), ('--fast', 2), ('--fast', 16),
@@ -72,7 +76,7 @@ def test_selection_is_pure_and_direct_runner_callers_can_omit_lane():
     args = SimpleNamespace(targets=['tests/unit/example.py'], workers=2)
     before = deepcopy(args)
     assert run.selection(args, Path(__file__).resolve().parents[2]) == {
-        'name': 'targets', 'targets': ['tests/unit/example.py'], 'workers': 2, 'slots': 1,
+        'name': 'targets', 'targets': ['tests/unit/example.py', *standing.FILES], 'workers': 2, 'slots': 1,
     }
     assert vars(args) == vars(before)
 
@@ -162,7 +166,9 @@ def test_explicit_whole_and_named_paths_do_not_depend_on_standard_directories(tm
     }
 
 
-@pytest.mark.parametrize('arguments,label', [((), 'fast: unit, contract'), (('--whole',), 'whole')])
+@pytest.mark.parametrize('arguments,label', [
+    ((), 'fast: ' + ', '.join(path.removeprefix('tests/') for path in FAST)), (('--whole',), 'whole'),
+])
 def test_report_names_the_lane_and_keeps_the_selection_data(arguments, label):
     selected = chosen(*arguments)
     result = {

@@ -5,7 +5,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 
-from . import gitops
+from . import gitops, standing
 from .layout import RESULTS, Refused, Root, git_environment, read_json, run_name
 
 
@@ -48,7 +48,7 @@ def recorded_selectors(result: dict) -> tuple[set[PurePosixPath], set[PurePosixP
         raise Refused('the receipt records default pytest discovery with no explicit file or directory selectors')
     if (not isinstance(targets, list) or not targets or not all(isinstance(item, str) for item in targets)
             or (lane == 'whole' and targets != ['tests'])
-            or (lane == 'fast' and targets not in (['tests/unit'], ['tests/contract'], ['tests/unit', 'tests/contract']))):
+            or (lane == 'fast' and not standing.fast_selectors(targets))):
         raise Refused('the receipt has malformed selectors for its recorded lane')
     argv = result.get('argv')
     if (not isinstance(argv, list) or len(argv) < 3 + len(targets) or argv[1:3] != ['-m', 'pytest']
