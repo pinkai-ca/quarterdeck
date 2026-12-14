@@ -477,10 +477,11 @@ OFFER_RECORD_BOUND = 32 * 1024 * 1024  # the largest record a waiter parses at i
 
 
 def _publish_once(folder, name, text):
-    """Publish NAME in FOLDER once and whole, never replacing it: the complete bytes are written and flushed to an
-    exclusive temporary file (hidden, and no '.json', so no reader lists it), then hard-linked to NAME, which fails
-    where any binding is already there, a concurrent writer's included, and that first one stands. The folder is
-    synced and the temporary removed. An interrupted write leaves at most a temporary, never a partial binding."""
+    """Publish NAME in FOLDER once and whole, never replacing it: the complete bytes are written to an exclusive
+    temporary file (hidden, and no '.json', so no reader lists it), closed, then hard-linked to NAME, which fails
+    where any binding is already there, a concurrent writer's included, and that first one stands. The temporary is
+    removed. An interrupted write leaves at most a temporary, never a partial binding. Like every ordinary write
+    (durable.replace_file) nothing is synced: an operating-system crash or power cut can lose a recent binding."""
     target = folder / name
     if os.path.lexists(target):
         return
@@ -495,14 +496,12 @@ def _publish_once(folder, name, text):
                 if step <= 0:
                     raise OSError('a binding write made no progress')  # never loops on a zero-length write
                 written += step
-            os.fsync(descriptor)
         finally:
             os.close(descriptor)
         try:
             os.link(temporary, target, follow_symlinks=False)
         except FileExistsError:
             return  # the first binding stands
-        durable.sync_folder(folder)
     finally:
         try:
             os.unlink(temporary)

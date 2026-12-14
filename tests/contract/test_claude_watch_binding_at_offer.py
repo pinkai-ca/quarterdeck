@@ -211,7 +211,8 @@ def test_an_interrupted_write_exposes_no_binding_and_leaves_no_temporary(waiter,
     w = waiter
     class Interrupted(Proxy):
         @staticmethod
-        def fsync(fd):
+        def write(fd, data):
+            os.write(fd, data[:len(data) // 2])  # part of the binding reaches the temporary, then the write fails
             raise OSError('synthetic interruption')
     monkeypatch.setattr(inbox_watch, 'os', Interrupted())
     offer(w)
