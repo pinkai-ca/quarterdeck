@@ -176,24 +176,71 @@ def full_job(driver, svc):
     assert driver.scope is None and not driver.invalid
 
 
-def test_a_valid_full_job_records_its_completion_and_an_unchanged_one_records_its_own(tmp_path, monkeypatch):
+def statements(db):
+    """Every statement the writer's connection runs, to prove an unchanged pass attempts none."""
+    seen = []
+    db.set_trace_callback(seen.append)
+    return seen
+
+
+def writes(seen):
+    return [sql for sql in seen if not sql.lstrip().upper().startswith(('SELECT', 'PRAGMA'))]
+
+
+def test_a_changed_full_job_records_and_an_unchanged_one_attempts_no_write_in_any_second(tmp_path, monkeypatch):
     clock = Clock(monkeypatch)
     svc, _, _ = epoch_world(tmp_path, monkeypatch)
     notices = []
     svc.log = lambda *args, **kwargs: notices.append((args, kwargs))
     driver = Driver()
     try:
-        finish(driver, svc)
+        finish(driver, svc)  # reads the record and settles the catch-up: a full pass with changes
         assert driver.scope is None and not svc.ledger.catching_up()
         assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))]
-        clock.at = '2026-12-14T01:00:07+00:00'
-        full_job(driver, svc)  # nothing new to read: its plan has no completion statement, and it is still accepted
-        assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))]
-        before = svc.ledger.db.total_changes
-        full_job(driver, svc)  # the same second: nothing changes
-        assert svc.ledger.db.total_changes == before
+        recorded = stored(svc.ledger)
+        for second in ('2026-12-14T01:00:07+00:00', '2026-12-14T01:09:00+00:00'):
+            clock.at = second
+            seen = statements(svc.ledger.db)
+            full_job(driver, svc)  # nothing new to read and nothing to settle
+            svc.ledger.db.set_trace_callback(None)
+            assert writes(seen) == [], 'an unchanged pass attempts no DML and opens no transaction'
+            assert stored(svc.ledger) == recorded, 'and records no time, whatever the second'
         ended = [kwargs for args, kwargs in notices if args == ('accounting-job-end',)]
         assert all('completion_recorded' not in item for item in ended), 'no new log field'
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_an_unchanged_full_job_with_no_prior_time_records_none(tmp_path, monkeypatch):
+    Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    driver = Driver()
+    try:
+        finish(driver, svc)
+        with svc.ledger.db:
+            svc.ledger.db.execute('DELETE FROM accounting_completion')  # a book current, but with no time yet
+        seen = statements(svc.ledger.db)
+        full_job(driver, svc)
+        svc.ledger.db.set_trace_callback(None)
+        assert writes(seen) == [] and stored(svc.ledger) == []
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_a_full_job_that_only_settles_a_catch_up_records(tmp_path, monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    driver = Driver()
+    try:
+        finish(driver, svc)
+        clock.at = '2026-12-14T03:00:00+00:00'
+        svc.accounting_epoch = LATER
+        svc.ledger.begin_catchup(LATER)  # a new epoch: nothing new to read, but the catch-up to settle
+        full_job(driver, svc)
+        assert not svc.ledger.catching_up() and driver.changed is False
+        assert stored(svc.ledger) == [(clock.at, json.dumps(LATER))], 'settlement alone records'
     finally:
         driver.close()
         svc.ledger.close()
@@ -331,13 +378,23 @@ def test_an_error_after_the_commit_keeps_the_accepted_completion(tmp_path, monke
 
 # -- the synchronous full pass -----------------------------------------------------------------------------
 
-def test_the_synchronous_full_pass_records_and_a_partial_one_does_not(tmp_path, monkeypatch):
+def test_the_synchronous_full_pass_records_in_its_one_commit_and_an_unchanged_or_partial_one_does_not(tmp_path,
+                                                                                                    monkeypatch):
     clock = Clock(monkeypatch)
     svc, seat, record = epoch_world(tmp_path, monkeypatch)
     svc.account_records(source_records={seat.name: []}, source_screens={})
     assert stored(svc.ledger) == [], 'a pass over named sources is not global'
-    svc.account_records()
+    seen = statements(svc.ledger.db)
+    svc.account_records()  # reads the record and settles the catch-up
+    svc.ledger.db.set_trace_callback(None)
     assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))]
+    assert [sql for sql in seen if sql.strip().upper() == 'COMMIT'] == ['COMMIT'], \
+        'no extra commit: the completion joins the pass\'s own transaction'
+    clock.at = '2026-12-14T05:00:00+00:00'
+    seen = statements(svc.ledger.db)
+    svc.account_records()  # unchanged, in a new second
+    svc.ledger.db.set_trace_callback(None)
+    assert writes(seen) == [] and stored(svc.ledger) == [('2026-12-14T01:00:00+00:00', json.dumps(EPOCH))]
     svc.ledger.close()
 
 
@@ -362,14 +419,15 @@ def test_the_view_reads_the_completion_with_its_figures_and_says_what_it_means(t
                 last_accounting_unavailable=None, last_accounting_current_epoch=True, accounting_pending=False,
                 newest_turn_end=None, newest_turn_end_unavailable='no turn has ended', gaps=read['gaps'], rows=[])
     text = '\n'.join(crew_ledger.render(dict(by='order', crews=[item])))
-    assert crew_ledger.COMPLETED.format(at='2026-12-14T01:00:00+00:00') in text
+    line = 'Last recorded full pass with changes at 2026-12-14T01:00:00+00:00; an unchanged pass records no time'
+    assert line in text, 'Pike\'s wording, exactly'
     different = dict(item, last_accounting_current_epoch=False)
     text = '\n'.join(crew_ledger.render(dict(by='order', crews=[different])))
-    assert crew_ledger.DIFFERENT.format(at='2026-12-14T01:00:00+00:00') in text
+    assert f"{line}; recorded under a different accounting epoch than the ledger's current one" in text
     assert 'has not completed' not in text, 'an epoch comparison proves nothing of the current epoch'
     unknown = dict(item, last_accounting_current_epoch=None)
     text = '\n'.join(crew_ledger.render(dict(by='order', crews=[unknown])))
-    assert crew_ledger.COMPLETED.format(at='2026-12-14T01:00:00+00:00') in text and 'different' not in text
+    assert line in text and 'different' not in text
 
 
 @pytest.mark.parametrize('at, words', [(None, crew_ledger.NO_TIME), ('garbled <script>', crew_ledger.BAD_TIME)])
@@ -391,11 +449,14 @@ def test_a_commit_between_the_reads_is_read_again_and_a_second_one_gives_the_fix
     real = crew_ledger._readings
     commits = []
 
+    every = []  # each injected commit writes a value no earlier one wrote
+
     def commit_during(book, by, times):
         result = real(book, by)
         if len(commits) < times:
+            every.append(True)
             other = sqlite3.connect(path)
-            other.execute("UPDATE accounting_completion SET completed_at='2026-12-14T01:00:0%d+00:00'" % (len(commits) + 1))
+            other.execute("UPDATE accounting_completion SET completed_at='2026-12-14T01:00:%02d+00:00'" % len(every))
             other.commit()
             other.close()
             commits.append(True)
@@ -510,7 +571,7 @@ def test_another_connection_sees_a_changed_completion_and_not_an_identical_one(b
         other.close()
 
 
-def test_repeated_full_jobs_move_other_readers_only_when_the_second_moves(tmp_path, monkeypatch):
+def test_repeated_unchanged_full_jobs_move_no_other_reader_in_any_second(tmp_path, monkeypatch):
     clock = Clock(monkeypatch)
     svc, _, _ = epoch_world(tmp_path, monkeypatch)
     driver = Driver()
@@ -518,28 +579,49 @@ def test_repeated_full_jobs_move_other_readers_only_when_the_second_moves(tmp_pa
     try:
         finish(driver, svc)
         first = version()
-        full_job(driver, svc)  # the same second, nothing else to write
-        assert version() == first, 'an unchanged full job in the same second invalidates no reader cache'
-        clock.at = '2026-12-14T01:00:05+00:00'
-        full_job(driver, svc)
-        assert version() != first, 'a later second is recorded, and readers see it once'
+        for second in ('2026-12-14T01:00:00+00:00', '2026-12-14T01:00:05+00:00', '2026-12-14T02:00:00+00:00'):
+            clock.at = second
+            full_job(driver, svc)
+            assert version() == first, 'an unchanged full job invalidates no reader cache, whatever the second'
     finally:
         other.close()
         driver.close()
         svc.ledger.close()
 
 
-def test_the_idle_certificate_is_still_reused_after_a_recorded_completion(tmp_path, monkeypatch):
+def certificate_decisions(tmp_path, monkeypatch, recording):
+    """One world: a changed full job, then one more until the inputs settle; the gate's reuse decision after each."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     Clock(monkeypatch)
     svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    if not recording:
+        monkeypatch.setattr(Ledger, 'record_completion', lambda self, epoch, at=None: False)
     driver = Driver()
+    decisions, jobs = [], []
     try:
-        finish(driver, svc)
-        assert stored(svc.ledger), 'the job recorded its completion'
-        assert driver.gate.allowed(svc) is False, 'its own write leaves the certificate usable: no further job'
+        for _ in range(3):
+            finish(driver, svc)
+            jobs.append(driver.job)
+            decisions.append(driver.gate.allowed(svc))
+            if decisions[-1] is False:
+                break
+            driver.gate.reject()
+        return decisions, jobs, stored(svc.ledger)
     finally:
         driver.close()
         svc.ledger.close()
+
+
+def test_recording_a_completion_changes_no_certificate_decision_and_starts_no_job(tmp_path, monkeypatch):
+    with monkeypatch.context() as patch:  # the control's own patches end with it
+        control, control_jobs, nothing = certificate_decisions(tmp_path / 'control', patch, recording=False)
+    assert control[-1] is False, 'the positive control: reuse is reached once the inputs settle'
+    assert nothing == []
+    with monkeypatch.context() as patch:
+        recorded, recorded_jobs, rows = certificate_decisions(tmp_path / 'recording', patch, recording=True)
+    assert recorded == control and recorded_jobs == control_jobs, 'the same decisions, and no extra job'
+    assert rows, 'and the completion was recorded'
+
 
 
 # -- an unknown epoch on either side ------------------------------------------------------------------------
@@ -581,3 +663,32 @@ def test_two_usable_epochs_compare_by_their_exact_stored_text(book):
     with book.db:
         book.db.execute('UPDATE accounting_completion SET epoch=?', ('{"synthetic": "epoch-a"}',))
     assert book.last_completion().current is True
+
+
+# -- doctor, in the view's own words ---------------------------------------------------------------------
+
+def test_doctor_names_the_last_recorded_full_pass_with_changes_in_the_same_words(tmp_path):
+    from quarterdeck import doctor
+    runtime = tmp_path / 'runtime'
+    runtime.mkdir()
+    check = doctor.accounting_completion_check(runtime)
+    assert (check.name, check.passed, check.detail) == ('accounting completion', True,
+                                                       'no ledger yet: an unchanged pass records no time')
+    with Ledger(runtime / 'ledger.sqlite') as book:
+        progress(book, EPOCH, 0)
+    assert doctor.accounting_completion_check(runtime).detail == ledgermod.COMPLETION_NONE
+    with Ledger(runtime / 'ledger.sqlite') as book:
+        with book.db:
+            book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00')
+    check = doctor.accounting_completion_check(runtime)
+    assert check.passed is True and check.detail == (
+        'Last recorded full pass with changes at 2026-12-14T01:00:00+00:00; an unchanged pass records no time')
+    with Ledger(runtime / 'ledger.sqlite') as book:
+        book.begin_catchup(LATER)
+    assert doctor.accounting_completion_check(runtime).detail.endswith(
+        "; recorded under a different accounting epoch than the ledger's current one")
+    with Ledger(runtime / 'ledger.sqlite') as book:
+        with book.db:
+            book.db.execute("UPDATE accounting_completion SET completed_at='garbled'")
+    check = doctor.accounting_completion_check(runtime)
+    assert check.passed is True and check.detail == ledgermod.COMPLETION_BAD and 'garbled' not in check.detail

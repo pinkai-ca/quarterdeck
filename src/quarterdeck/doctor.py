@@ -92,6 +92,7 @@ def checks(ship: Ship) -> list[Check]:
         if not alive and (reason := shutdown.startup_diagnosis(ship.runtime)):
             found.append(Check("delivery startup", False, reason))
     found.append(native_record_check(ship.runtime, declared))
+    found.append(accounting_completion_check(ship.runtime))
     low = watch.disks([ship.runtime, ship.workspace, Path(tempfile.gettempdir())])
     found.append(Check("disk", not low, "room on every filesystem the ship writes to" if not low
                        else "nearly full: " + ", ".join(disk_line(row) for row in low)))
@@ -117,6 +118,23 @@ def native_record_check(runtime: Path, declared=ledger.RELOAD_SEATS) -> Check:
     except (OSError, sqlite3.Error):
         return Check(name, False, "ledger record inventory unreadable")
     return Check(name, counts.passed, counts.detail(seats.note))
+
+
+def accounting_completion_check(runtime: Path) -> Check:
+    """When the ledger last recorded a full pass with accounting changes, in the crew view's own words. Informational:
+    an unchanged pass records no time, so an older time is no failure, and an unreadable ledger is the native records
+    check's to report."""
+    from .ledger import Ledger, completion_words
+
+    name = "accounting completion"
+    try:
+        book = Ledger.reading(runtime / "ledger.sqlite")
+        if book is None:
+            return Check(name, True, "no ledger yet: an unchanged pass records no time")
+        with book:
+            return Check(name, True, completion_words(book.last_completion()))
+    except (OSError, sqlite3.Error):
+        return Check(name, True, "ledger unreadable: not read")
 
 
 def _subscription_identity(pool: Pool):

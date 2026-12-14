@@ -458,6 +458,20 @@ def _usable_epoch(stored) -> bool:
         return False
 
 
+COMPLETION_LINE = "Last recorded full pass with changes at {at}; an unchanged pass records no time"
+COMPLETION_OTHER_EPOCH = "recorded under a different accounting epoch than the ledger's current one"
+COMPLETION_NONE = "Last accounting time unavailable (the ledger records none)"
+COMPLETION_BAD = "Last accounting time unreadable (malformed)"
+
+
+def completion_words(completion: Completion) -> str:
+    """The one wording the office's crew view and doctor give a Completion."""
+    if completion.at is None:
+        return COMPLETION_NONE if completion.reason == COMPLETION_ABSENT else COMPLETION_BAD
+    line = COMPLETION_LINE.format(at=completion.at)
+    return f"{line}; {COMPLETION_OTHER_EPOCH}" if completion.current is False else line
+
+
 def completion_time() -> str:
     """The parent's UTC wall clock to the second, sampled just before the completing commit."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -658,13 +672,13 @@ class Ledger:
                             (json.dumps(epoch),))
 
     def record_completion(self, epoch, at: str | None = None) -> bool:
-        """The time of an accepted global accounting pass, at the point of its commit, inside the transaction that
-        commits it (Driver's global completion, Service.account_records' synchronous pass).
+        """The time of an accepted full accounting pass that committed accounting changes or settled its catch-up,
+        inside the transaction that commits it (Driver's global completion, Service.account_records' synchronous pass).
+        Callers never call it for an unchanged pass, which attempts no write at all (design/ledger.md).
 
         The one statement is its own guard: it writes only while the progress row names this exact epoch, in its
-        stored form, with pending the integer 0, so a stale epoch, a pending catch-up or an empty plan whose
-        decision was read earlier never relabels a pass. A pass that changed nothing is recorded too; an identical
-        epoch and second change nothing. The time is the parent's UTC wall clock to the second, as sampled: a clock
+        stored form, with pending the integer 0, so a stale epoch or a pending catch-up never relabels a pass; an
+        identical epoch and second change nothing. The time is the parent's UTC wall clock to the second, as sampled: a clock
         set back records an earlier time, never an invented one. Returns whether the row changed."""
         if epoch is None:
             return False

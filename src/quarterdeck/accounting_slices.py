@@ -351,6 +351,9 @@ class Driver:
         # (pending, scheduling and the gate are unchanged), but it records no completion time, even if the service
         # returns to the full job's epoch by the final validation.
         self.epoch_mixed = None
+        # Whether the accepted full generation's jobs committed accounting changes, its retries included: a scoped job
+        # outside a continuation, a discarded statement and a rolled-back slice never count. (generation, changed)
+        self.generation_changed = (None, False)
 
     def reap(self):
         """Collect retired children without waiting for one that is still exiting."""
@@ -448,6 +451,7 @@ class Driver:
         self.job_epoch = service.accounting_epoch
         if self.scope is None:
             self.full_epoch = (self.full_generation, self.job_epoch)
+            self.generation_changed = (self.full_generation, False)
         elif (self.continuing is not None and self.continuing.generation == self.full_epoch[0]
               and self.job_epoch != self.full_epoch[1]):
             self.epoch_mixed = self.continuing.generation  # a retry of this generation sent under another epoch
@@ -547,6 +551,12 @@ class Driver:
                     # A record job cannot supply a global completion, even if
                     # it happens to name the seats of a held full-job retry.
                     raise RuntimeError('scoped accounting plan contains a global completion')
+                # This job's committed slices belong to its full generation: the full job itself, or a retry of its
+                # current continuation. Every slice before 'done' has committed; a failed one never reaches here.
+                generation = (self.full_generation if self.scope is None
+                              else self.continuing.generation if self.current_continuation() else None)
+                if generation is not None and self.changed and self.generation_changed[0] == generation:
+                    self.generation_changed = (generation, True)
                 self.valid(service, tuple(self.watched))
                 moved, emptied = (), False
                 if self.invalid:
@@ -572,9 +582,11 @@ class Driver:
                     # Completion is global. Validate even identities changed after the last
                     # record group before committing it; never finish and then reopen history.
                     with service.ledger.record_pass() as book:
+                        settling = book.catching_up()  # a read: no transaction begins for it
                         for sql, parameters, many in self.completion:
                             (book.db.executemany if many else book.db.execute)(sql, parameters)
                         accepted = self.job_epoch if self.scope is None else None
+                        completed_generation = self.full_generation if self.scope is None else None
                         if self.current_continuation():
                             generation = self.continuing.generation
                             self.continuing.remaining.difference_update(self.scope)
@@ -589,10 +601,15 @@ class Driver:
                                 if (self.full_epoch[0] == generation and self.epoch_mixed != generation
                                         and self.job_epoch == self.full_epoch[1]):
                                     accepted = self.full_epoch[1]  # one epoch through the full job and its retries
-                        if accepted is not None and accepted == service.accounting_epoch:
-                            # An accepted global pass, at its commit, under the epoch it was read for; the upsert's
-                            # own guard needs that epoch settled in the progress row. Not counted as this job's
-                            # writing (Driver.changed), and the gate's later decision is its own.
+                                    completed_generation = generation
+                        settled = settling and not book.catching_up()
+                        changed = self.generation_changed == (completed_generation, True)
+                        if (accepted is not None and accepted == service.accounting_epoch
+                                and (settled or changed)):
+                            # An accepted full pass that committed accounting changes or settled its catch-up, at
+                            # its commit, under the epoch it was read for; the upsert's own guard needs that epoch
+                            # settled in the progress row. An unchanged pass attempts no write at all. Not counted as
+                            # this job's writing (Driver.changed), and the gate's later decision is its own.
                             book.record_completion(accepted)
                 self.active = False
                 accounting_health.report_success(service, service.accounting_health)

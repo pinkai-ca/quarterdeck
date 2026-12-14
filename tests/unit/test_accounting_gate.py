@@ -240,6 +240,9 @@ def test_driver_starts_only_for_changed_inputs_or_backstop(example, monkeypatch)
     e.complete()
     e.service.ledger.record_pass = lambda: nullcontext(e.service.ledger)
     e.service.ledger.catching_up = lambda: False
+    # The writer's completion record, as a real ledger has it: this stand-in records the calls and writes nothing.
+    completions = []
+    e.service.ledger.record_completion = lambda epoch, at=None: completions.append(epoch) is not None
     e.service.accounting_health = Health()
     e.service.publish_accounting_health = lambda **kwargs: None
     e.service.accounting_shown_changed = lambda previous: None
@@ -289,6 +292,9 @@ def test_a_change_made_while_collecting_starts_the_next_job(example, monkeypatch
     e.complete()
     e.service.ledger.record_pass = lambda: nullcontext(e.service.ledger)
     e.service.ledger.catching_up = lambda: False
+    # The writer's completion record, as a real ledger has it: this stand-in records the calls and writes nothing.
+    completions = []
+    e.service.ledger.record_completion = lambda epoch, at=None: completions.append(epoch) is not None
     e.service.accounting_health = Health()
     e.service.publish_accounting_health = lambda **kwargs: None
     e.service.accounting_shown_changed = lambda previous: None

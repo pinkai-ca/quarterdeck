@@ -6,10 +6,9 @@ crew's service, heartbeat, post, records, panes or pools are read, so whether a 
 
 Only a ship that declares itself a crew is shown. A crew whose files cannot be inspected, or whose book cannot be
 read, is shown unavailable in fixed words, and every other crew is still shown. A tool count the rollup sums to null is
-printed 'unknown' in the table, never zero, and the JSON keeps it as the rollup gives it. The last accepted full
-accounting pass is shown with its time as the ledger recorded it (Ledger.record_completion): that a pass was accepted
-then, never that every source was read or the figures are current; one recorded under a different epoch is said to
-be so, and nothing more is claimed of the current epoch.
+printed 'unknown' in the table, never zero, and the JSON keeps it as the rollup gives it. The last full pass with
+accounting changes is shown with its time as the ledger recorded it (Ledger.record_completion), in the words doctor
+uses too; an unchanged pass records no time, and one recorded under a different epoch is said to be so, nothing more.
 
 Rows and gaps are built from named fields alone: a column the ledger gains later stays out until it is named here.
 A row is labelled with a subject only for an order the desk itself sent, read from the office's own store. Outside a
@@ -25,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import fleet, ledger_reading, post, ship as shipmod
-from .ledger import COMPLETION_ABSENT, Ledger, Row
+from .ledger import COMPLETION_BAD, COMPLETION_NONE, Completion, Ledger, Row, completion_words
 from .provenance import UNKNOWN
 from .ship import ShipError
 from .tended_access import inside_jail
@@ -40,12 +39,8 @@ ROW_FIELDS = ('key', 'turns', 'read_cached', 'read_uncached', 'cache_written', '
               'unjudged', 'unpriced')
 ATTRIBUTION_COUNTED = ('shared', 'unresolved', 'pending', 'unassociated')
 NOT_RUNNING = "whether the crew is running is not read"
-NO_TIME = "Last accounting time unavailable (the ledger records none)"
-BAD_TIME = "Last accounting time unreadable (malformed)"
-COMPLETED = ("Last accounting completed at {at}: a full pass was accepted then, not that every source was read "
-             "or that the figures are current")
-DIFFERENT = ("Last accounting completed at {at}, recorded under a different accounting epoch than the "
-             "ledger's current one")
+NO_TIME = COMPLETION_NONE
+BAD_TIME = COMPLETION_BAD
 PENDING = "Accounting pending"
 NEWEST = "Newest turn ended at {at}: the end of a turn, not an accounting time"
 NO_NEWEST = "Newest turn end unavailable: {why}"
@@ -266,8 +261,8 @@ def collect(office: shipmod.Ship, *, by: str | None = None, crew: str | None = N
             subjects = (_subjects(office, desks, [row.key for row in read['rows']]) if by == 'order'
                         else {})  # a seat rollup carries no order, so no subject is looked up
             completion = read['completion']
-            item.update(last_accounting=completion.at, last_accounting_unavailable=(
-                            None if completion.at else NO_TIME if completion.reason == COMPLETION_ABSENT else BAD_TIME),
+            item.update(last_accounting=completion.at,
+                        last_accounting_unavailable=None if completion.at else completion_words(completion),
                         last_accounting_current_epoch=completion.current)
             item.update(accounting_pending=read['pending'], newest_turn_end=read['newest'][0],
                         newest_turn_end_unavailable=read['newest'][1], gaps=read['gaps'],
@@ -299,8 +294,7 @@ def render(data: dict) -> list[str]:
             lines.append(f"{heading} · {item['reason']}")
             continue
         if item.get('last_accounting'):
-            said = (DIFFERENT if item.get('last_accounting_current_epoch') is False else COMPLETED).format(
-                at=item['last_accounting'])
+            said = completion_words(Completion(item['last_accounting'], None, item.get('last_accounting_current_epoch')))
         else:
             said = item.get('last_accounting_unavailable') or NO_TIME
         lines.append(f"{heading} · {said} · {NOT_RUNNING}")

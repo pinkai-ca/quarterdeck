@@ -3780,6 +3780,7 @@ class Service:
             observations.append((seat, pane, launched, live, current, prepared, reads, screen))
 
         with self.ledger.record_pass() as book:
+            pass_changes = book.db.total_changes  # the accounting writes of this one pass, measured from here
             for seat, pane, launched, live, current, prepared, reads, screen in observations:
                 for changed in book.provenance.sync(seat, current, launched, commit=False, prepared=prepared):
                     marks.pop(changed, None)
@@ -3864,8 +3865,12 @@ class Service:
                                          if getattr(self, 'status_framework', None) is not None else None,
                                          release=admission_keys.service_attribution_release(
                                              getattr(self, 'ship', None), self.resolved_seats()))
+                settling = book.catching_up()  # a read: no transaction begins for it
                 book.finish_catchup(getattr(self, 'accounting_epoch', None))
-                if source_records is None and epoch is not None and epoch == getattr(self, 'accounting_epoch', None):
+                # A full pass that committed accounting changes or settled its catch-up records its completion in
+                # this same transaction; an unchanged pass attempts no write (design/ledger.md: no DML unchanged).
+                if (source_records is None and epoch is not None and epoch == getattr(self, 'accounting_epoch', None)
+                        and (book.db.total_changes != pass_changes or (settling and not book.catching_up()))):
                     book.record_completion(epoch)  # guarded on the progress row itself (Ledger.record_completion)
 
         self.read_marks, self.account_errors, self.meters = marks, errors, meters

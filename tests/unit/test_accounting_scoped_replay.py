@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from quarterdeck import accounting_gate, post, record_location, record_owner, ship as shipmod, trusted_files
+from quarterdeck import accounting_gate, ledger as ledgermod, post, record_location, record_owner, ship as shipmod, trusted_files
 from quarterdeck.accounting_slices import Driver
 from quarterdeck.harness import synthetic_record
 from quarterdeck.harness.fake import FakeHarness
@@ -32,8 +32,39 @@ def all_rows(book):
     return result
 
 
+def accounting_rows(book):
+    """Every accounting row, exactly as before: all_rows without the completion record, which each path asserts on
+    its own (a full pass records its time; a scoped job never does)."""
+    rows = all_rows(book)
+    rows.pop('accounting_completion', None)
+    return rows
+
+
+def completion_rows(book):
+    return book.db.execute('SELECT completed_at, epoch FROM accounting_completion').fetchall()
+
+
+def completion_clock(monkeypatch):
+    """The parent's completion clock, one time for the path and another for its full reference."""
+    times = ['2026-12-14T01:00:00+00:00']
+    monkeypatch.setattr(ledgermod, 'completion_time', lambda: times[-1])
+    return times
+
+
+def assert_completions(svc, path, reference, times):
+    """Exact for each path: the path's full job recorded the path's time, and the reference full job, which starts
+    from the earlier book and commits its changes, recorded its own; with no epoch, neither records anything."""
+    if svc.accounting_epoch is None:
+        assert path == [] and reference == []
+        return
+    epoch = json.dumps(svc.accounting_epoch)
+    assert path == [(times[0], epoch)], path
+    assert reference == [(times[-1], epoch)], reference
+
+
 @pytest.mark.parametrize(('overlap', 'race'), [(True, None), (False, None), (False, 'record'), (False, 'post')])
 def test_scoped_whole_inventory_equals_full_job_in_every_ledger_row(tmp_path, monkeypatch, overlap, race):
+    times = completion_clock(monkeypatch)
     ship = shipmod.Ship(tmp_path, 'ordinary', 'operator', tmp_path, {}, {}, {})
     ship.file.write_text('[ship]\nname="ordinary"\ncode="checkout"\n')
     pool = shipmod.Pool('ordinary-pool', 'synthetic', endpoint='http://ordinary.invalid')
@@ -161,7 +192,8 @@ def test_scoped_whole_inventory_equals_full_job_in_every_ledger_row(tmp_path, mo
             assert not driver.gate.allowed(svc)
             clock.now = due
             assert driver.gate.allowed(svc) and driver.gate.decision['backstop'] == 1 and driver.gate.scope is None
-        scoped = all_rows(svc.ledger)
+        scoped = accounting_rows(svc.ledger)
+        path_completion = completion_rows(svc.ledger)
         rollups = {by: svc.ledger.rollup(by) for by in ('order', 'pool', 'seat')}
         if overlap:
             assert svc.ledger.db.execute('SELECT status FROM turn_attribution WHERE record=?',
@@ -171,10 +203,12 @@ def test_scoped_whole_inventory_equals_full_job_in_every_ledger_row(tmp_path, mo
         (ship.runtime / 'ledger.sqlite').write_bytes(baseline)
         svc.ledger = Ledger(ship.runtime / 'ledger.sqlite')
         reference = Driver()
+        times.append('2026-12-14T02:00:00+00:00')
         try:
             finish(reference, svc)
             assert reference.scope is None
-            assert all_rows(svc.ledger) == scoped
+            assert accounting_rows(svc.ledger) == scoped
+            assert_completions(svc, path_completion, completion_rows(svc.ledger), times)
             assert {by: svc.ledger.rollup(by) for by in rollups} == rollups
         finally:
             reference.close()
@@ -192,6 +226,7 @@ def append_turn(writer, text):
 @pytest.mark.parametrize('race', ['young-record', 'young-wal', 'changed', 'disappeared',
                                  'unknown-disappeared', 'unknown', 'shared', 'retired', 'settings', 'other-writer'])
 def test_full_record_races_replay_affected_owners_or_start_full(tmp_path, monkeypatch, race):
+    times = completion_clock(monkeypatch)
     real_ns = time.time_ns
     svc, alpha, beta = two_seats(tmp_path, monkeypatch)
     record = beta.record()
@@ -305,17 +340,20 @@ def test_full_record_races_replay_affected_owners_or_start_full(tmp_path, monkey
             clock.now = due
             assert driver.gate.allowed(svc) and driver.gate.decision['backstop'] == 1
 
-        actual = all_rows(svc.ledger)
+        actual = accounting_rows(svc.ledger)
+        path_completion = completion_rows(svc.ledger)
         rollups = {by: svc.ledger.rollup(by) for by in ('order', 'pool', 'seat')}
         driver.close()
         svc.ledger.close()
         (svc.runtime / 'ledger.sqlite').write_bytes(initial)
         svc.ledger = Ledger(svc.runtime / 'ledger.sqlite')
         reference = Driver()
+        times.append('2026-12-14T02:00:00+00:00')
         try:
             finish(reference, svc)
             assert reference.scope is None
-            assert all_rows(svc.ledger) == actual
+            assert accounting_rows(svc.ledger) == actual
+            assert_completions(svc, path_completion, completion_rows(svc.ledger), times)
             assert {by: svc.ledger.rollup(by) for by in rollups} == rollups
         finally:
             reference.close()
