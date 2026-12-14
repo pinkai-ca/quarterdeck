@@ -543,10 +543,6 @@ def render_table(data: dict) -> list[str]:
     rows = [head, *recovery_lines, f"{'seat':<10} {'activity':<24} {'door':<40} {'order':<10} {'tokens today':>12}  harness · provider · pool · model · effort"]
     if accounting := getattr(facts, 'accounting', None):
         rows.insert(1, accounting)
-    if 'native_records' in data:
-        counts = data['native_records']
-        detail = counts.detail() if counts else data.get('native_records_note', 'ledger record inventory unreadable')
-        rows.insert(1, 'native records · ' + detail)
     if data.get('accounting_note'):
         rows.insert(1, data['accounting_note'])
     for r in data["seats"]:
@@ -573,6 +569,10 @@ def render_table(data: dict) -> list[str]:
     rows += check_outcome.alarms(data.get('check_outcomes', []))
     rows += check_outcome.unknown_alarms(data.get('check_outcomes', []))
     rows += data.get('check_outcome_errors', [])
+    if 'native_records' in data:
+        counts = data['native_records']
+        detail = counts.detail() if counts else data.get('native_records_note', 'ledger record inventory unreadable')
+        rows.append('  ship-wide native records · ' + detail)
     if extra := [line for line in dict.fromkeys(alerts) if line not in rows]:
         rows.extend(['  operational alerts:', *(f'    {line}' for line in extra)])
     for detail in getattr(facts, 'queue_diagnostics', ()):
@@ -826,6 +826,7 @@ class Facts:
     tended_relations: list[str] = field(default_factory=list)  # a ship naming this tender, unproved (tended_access)
     pane_exits: dict[str, tuple[datetime | None, int | None]] = field(default_factory=dict)
     release_limitations: list[str] = field(default_factory=list)  # one launch's nonblocking gates, not seats held
+    source_loss: bool | None = None  # committed new loss, independent of the detailed inventory
 
     def line(self) -> str:  # law: nothing-waits-silently
         from .headlines import status_line
@@ -839,6 +840,18 @@ def accounting_reading(runtime, state: str) -> str | None:
     """Show a proven failure alongside the service state, which already explains an unavailable or pending check."""
     reading = accounting_health.reading(runtime)
     return None if state != "ok" and reading in (accounting_health.UNKNOWN, accounting_health.PENDING) else reading
+
+
+def _source_loss(runtime) -> bool | None:
+    """Check only the writer's outstanding notes, including on post and metadata refreshes."""
+    try:
+        if (book := ledger.Ledger.reading(runtime / 'ledger.sqlite', timeout=0)) is None:
+            return False
+        with book:
+            loss = book.db.execute("SELECT 1 FROM records WHERE evidence=? LIMIT 1", (ledger.NEW_LOSS,)).fetchone()
+            return loss is not None
+    except (OSError, sqlite3.Error):
+        return None  # older schema or unavailable evidence
 
 
 def held_scope(reason: str, pool: str) -> str:
@@ -1566,6 +1579,7 @@ def _facts(reading: Collection, lists: dict, fields: dict) -> Facts:
 
     values = dict(reading.slow)
     values.update(fields)
+    values['source_loss'] = _source_loss(reading.ship.runtime)
     values['operational_notices'] = operational_notices.readings(reading.ship.runtime)
     from . import tended_access
     values['tended_relations'] = tended_access.relation_alerts(reading.ship)

@@ -9,9 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from quarterdeck import doctor, output, ship, status_snapshot, status_worker, watch
+from quarterdeck import accounting_health, doctor, headlines, output, post, presentation, ship
+from quarterdeck import status_snapshot, status_worker, watch
 from quarterdeck.accounting_slices import Driver
-from quarterdeck.ledger import Ledger, SourceCounts
+from quarterdeck.door import Reading
+from quarterdeck.ledger import Count, Ledger, SourceCounts
 from quarterdeck.tmux import Tmux
 from quarterdeck.record_location import destination
 from tests.unit.test_account_record_stamps import restart
@@ -22,6 +24,30 @@ from tests.unit.test_ledger_pass_boundaries import grow, world
 pytestmark = pytest.mark.usefixtures('synthetic_disk_room')
 
 COUNTED = 'source gone after counting; completeness unproved'
+DETAIL = '  ship-wide native records · '
+ALERT = 'record source newly gone'
+
+
+def test_startup_keeps_both_notices_and_the_captain_inside_the_first_three_rows():
+    captain = watch.SeatReading('captain', watch.Activity('idle'), Reading(True), None, Count(),
+                                'fake', 'fake-1', 'fake')
+    seats = [captain, replace(captain, name='desk'), replace(captain, name='worker-1')]
+    pending = accounting_health.PENDING
+    catchup = 'accounting catching up; historical figures are last known'
+    data = dict(service='ok', facts=watch.Facts('ok', 0, 0, 0, accounting=pending),
+                accounting_note=catchup, seats=seats, open_orders=[], usage=[],
+                programs=[dict(harness='fake', working_now=False, last_turn_ended=None)])
+    original = watch.render_table(data)
+    rows = watch.render_table(dict(data, native_records=SourceCounts()))
+    assert rows[:3] == ['service ok', catchup, pending]
+    assert rows[3].startswith('seat ') and rows[4].startswith('captain ')
+    assert rows[:7] == original[:7]
+    assert 'fake · fake-1' in {r.split()[0]: r for r in rows[2:5]}['captain']
+    assert rows[7].startswith('program fake:') and rows[8:] == [DETAIL + inventory(), 'open orders: 0']
+    # Reconstruct the rejected insertion with exactly the same startup facts.
+    displaced = original.copy()
+    displaced.insert(2, 'native records · ' + inventory())
+    assert displaced[5] == rows[4] and 'captain' not in {r.split()[0] for r in displaced[2:5]}
 
 
 def errors(w):
@@ -117,8 +143,8 @@ def test_anonymous_totals_cover_distinct_records_in_doctor_and_status(tmp_path, 
         status = watch.status_reading(w.svc.ship, SimpleNamespace())
         assert output.value(status)['native_records'] == dict(
             with_rows=1, without_rows=1, unproved=1, newly_gone=0, unreadable=0, unread_spans=1, unknown_spans=0)
-        assert [line for line in watch.render_table(status) if line.startswith('native records')] == [
-            'native records · ' + detail]
+        assert [line for line in watch.render_table(status) if 'native records' in line] == [DETAIL + detail]
+        assert ALERT not in status['facts'].line()
         absent.write_text('synthetic return')
         assert errors(w) == []
         assert w.svc.ledger.ingested(absent) == 1
@@ -176,12 +202,17 @@ def test_a_rolled_back_absence_does_not_silence_the_next_notice(tmp_path, monkey
     try:
         assert errors(w) == []
         source.unlink()
+        line = w.svc.runtime / presentation.NAME
+        line.write_text('unchanged publication')
         with monkeypatch.context() as patch:
             patch.setattr(type(w.svc.ledger.attributions), 'replay', fail)
             with pytest.raises(RuntimeError, match='synthetic replay failure'):
                 w.svc.account_records()
         assert not w.svc.ledger.settled(source)
+        assert line.read_text() == 'unchanged publication'
+        assert watch.facts(w.svc.ship, SimpleNamespace()).source_loss is False
         assert errors(w) == ['source gone since last successful read']
+        assert not line.exists()
         assert errors(w) == []
     finally:
         w.svc.ledger.close()
@@ -191,8 +222,7 @@ def assert_inventory(w, passed, detail):
     check = doctor.native_record_check(w.svc.runtime)
     assert check.passed is passed and check.detail == detail
     reading = watch.status_reading(w.svc.ship, SimpleNamespace())
-    assert [line for line in watch.render_table(reading) if line.startswith('native records')] == [
-        'native records · ' + detail]
+    assert [line for line in watch.render_table(reading) if 'native records' in line] == [DETAIL + detail]
 
 
 @pytest.mark.parametrize('kind', ['counted', 'empty', 'incomplete'])
@@ -220,6 +250,7 @@ def test_new_loss_fails_until_return_even_across_restarts(tmp_path, monkeypatch,
         restart(w)
         assert errors(w) == []
         assert_inventory(w, False, detail)
+        assert watch.facts(w.svc.ship, SimpleNamespace()).line().count(ALERT) == 1
         original = Path.stat
 
         def unavailable(path, *args, **kwargs):
@@ -241,6 +272,30 @@ def test_new_loss_fails_until_return_even_across_restarts(tmp_path, monkeypatch,
         restart(w)
         assert errors(w) == []
         assert_inventory(w, True, inventory())
+        assert ALERT not in watch.facts(w.svc.ship, SimpleNamespace()).line()
+    finally:
+        w.svc.ledger.close()
+
+
+def test_return_clears_the_loss_even_if_an_independent_span_still_needs_a_complete_read(tmp_path, monkeypatch):
+    w = world(tmp_path, monkeypatch)
+    source, = w.paths
+    try:
+        assert errors(w) == []
+        with w.svc.ledger.record_pass() as book:
+            book.mark_unread_span(source, w.seat.name, 'sample', 10, 8, '2026-11-09T00:00:00+00:00', commit=False)
+        source.unlink()
+        assert errors(w) == ['source gone since last successful read']
+        assert watch.facts(w.svc.ship, SimpleNamespace()).source_loss
+        source.write_text('synthetic open turn')
+        w.sources[source] = replace(w.sources[source][0], turns=0, turn_open=True), []
+        assert errors(w) == []
+        assert watch.facts(w.svc.ship, SimpleNamespace()).source_loss is False
+        assert w.svc.ledger.has_unread_span(source)
+        assert w.svc.ledger.incomplete_records()[0][-1] == 'source returned with unread span'
+        grow(w, source)
+        assert errors(w) == []
+        assert not w.svc.ledger.has_unread_span(source) and not w.svc.ledger.incomplete_records()
     finally:
         w.svc.ledger.close()
 
@@ -278,6 +333,75 @@ def scans(monkeypatch):
 def held_status(memo, current):
     with watch.held_readings(memo):
         return watch.status_reading(current, SimpleNamespace())
+
+
+def test_one_committed_alert_on_every_line_path_without_inventory(tmp_path, monkeypatch, scans):
+    w = world(tmp_path, monkeypatch, records=('first', 'second', 'historical'))
+    first, second, historical = w.paths
+    svc = w.svc
+    try:
+        historical.unlink()
+        assert errors(w) == ['source gone without ledger rows']
+        before, kept = watch.collect(svc.ship, SimpleNamespace())
+        assert before.source_loss is False and ALERT not in before.line()
+        first.unlink()
+        second.unlink()
+        assert len(errors(w)) == 2
+
+        def readings():
+            return (watch.facts(svc.ship, SimpleNamespace()),
+                    watch.facts(svc.ship, SimpleNamespace(), alerts_only=True),
+                    watch.refresh_post(kept, store=svc.store, attempts=post.Attempts(svc.runtime)))
+
+        for facts in readings():
+            assert facts.source_loss is True and 'native_records' not in output.value(facts)
+            assert facts.line().count(ALERT) == headlines.details(facts).count(ALERT) == 1
+            assert 'gone with' not in facts.line() and 'native records' not in facts.line()
+            assert headlines.render(headlines.cache_document(facts), compact=True).count(ALERT) == 1
+        failure = 'accounting failing since yesterday: database busy'
+        line = watch.Facts('ok', 0, 0, 1, source_loss=True, accounting=failure).line()
+        assert failure in line and '1 blind' in line and line.count(ALERT) == 1
+        grow(w, first)
+        assert errors(w) == []
+        assert all(f.line().count(ALERT) == 1 for f in readings())
+        grow(w, second)
+        assert errors(w) == []
+        assert all(f.source_loss is False and ALERT not in f.line() for f in readings())
+        assert not scans
+    finally:
+        svc.ledger.close()
+
+
+def test_planned_loss_and_return_invalidate_both_publications_after_commit(tmp_path, monkeypatch):
+    svc, _, source, _ = planning_world(tmp_path, monkeypatch)
+    line = svc.runtime / presentation.NAME
+    whole = status_snapshot.path(svc.runtime)
+    whole.parent.mkdir(exist_ok=True)
+    try:
+        svc.account_records()
+        raw = source.read_bytes()
+        memo = watch.HeldReadings()
+        assert held_status(memo, svc.ship)['native_records'] == SourceCounts()
+        for lost in (True, False):
+            line.write_text('previous line')
+            whole.write_text('previous count')
+            svc.status_checked = svc.status_refresh = 100
+            if lost:
+                source.unlink()
+            else:
+                source.write_bytes(raw)
+            driver = Driver()
+            try:
+                finish(driver, svc)
+            finally:
+                driver.close()
+            assert not line.exists() and not whole.exists()
+            assert svc.status_checked is None and svc.status_refresh == 0
+            data = held_status(memo, svc.ship)
+            assert data['facts'].source_loss is lost
+            assert data['native_records'] == SourceCounts(with_rows=int(lost), newly_gone=int(lost))
+    finally:
+        svc.ledger.close()
 
 
 def test_worker_reuses_counts_across_whole_readings_and_metadata(tmp_path, monkeypatch, scans):
@@ -426,7 +550,7 @@ def test_changed_ledger_cannot_publish_or_cache_a_count(tmp_path, monkeypatch, c
             patch.setattr(Ledger, 'source_counts', change_during_count)
         reading = held_status(memo, w.svc.ship)
     assert reading['native_records'] is None and memo.inventory.witness is None
-    assert 'native records · counts unavailable during ledger change' in watch.render_table(reading)
+    assert DETAIL + 'counts unavailable during ledger change' in watch.render_table(reading)
     if change == 'removed':
         new_path.replace(path)
     assert held_status(memo, w.svc.ship)['native_records'] == SourceCounts(without_rows=1)

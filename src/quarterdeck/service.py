@@ -160,7 +160,8 @@ class Service:
         self.framework_commit = (self.copy_identity['commit'] if self.copy_identity is not None
                                  else copy['commit'] if copy else None)
         self.copy_start_token = os.environ.pop('QD_COPY_START', None)
-        self.ledger = Ledger(self.runtime / "ledger.sqlite", usage_outcome=self._usage_commit_outcome)
+        self.ledger = Ledger(self.runtime / "ledger.sqlite", usage_outcome=self._usage_commit_outcome,
+                             sources_changed=self.source_status_changed)
         self.admission_identity = admission_keys.snapshot(self.ship)
         reader_keys = admission_keys.attributions(self.admission_identity)
         self.accounting_epoch = reader_keys if all(reader_keys.values()) else None
@@ -3560,6 +3561,22 @@ class Service:
                 quota.refresh(self, seat, live, launched)
             quota.refresh_declared(self)
 
+    def source_status_changed(self) -> None:
+        """A committed disappearance or return supersedes even an unfinished status reading."""
+        from . import status_snapshot
+
+        self.status_checked = None
+        self.status_refresh = 0
+        if (reader := getattr(self, 'status_reader', None)) is not None and reader.job is not None:
+            reader.job.obsolete = True
+        for path in (self.runtime / presentation.NAME, status_snapshot.path(self.runtime)):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                # A publication fault cannot roll back or reclassify committed accounting.
+                with contextlib.suppress(OSError):
+                    self.log('error', step='invalidate_status', error=type(error).__name__)
+
     def accounting_shown_changed(self, before) -> None:
         """A status snapshot taken before the outcome would disagree with it: the next status check republishes."""
         if accounting_health.visible(self).shown() != before:
@@ -3773,6 +3790,12 @@ class Service:
                         continue
                     complete = record in checkpoints
                     span_remains = not complete and book.has_unread_span(record)
+                    if span_remains and stamp[1][0][0]:
+                        prior = book.settled(record)
+                        if prior and prior[1] in (ledger.GONE_EVIDENCE, ledger.NEW_LOSS):
+                            # Presence clears the loss even when this reading cannot close an earlier span.
+                            book.mark_record(record, seat.name, pool, 'source returned with unread span',
+                                             commit=False, evidence=ledger.PRESENT_INCOMPLETE)
                     if state is None:  # an empty record of unknown reader: settled, with nothing to account
                         if not span_remains:
                             book.mark_record(record, seat.name, pool, None, commit=False)

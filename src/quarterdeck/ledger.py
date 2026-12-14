@@ -324,12 +324,16 @@ class _Writer(sqlite3.Connection):
 class Ledger:
     """The book. The service opens it to write; a reading opens it read-only with ``Ledger.reading``."""
 
-    def __init__(self, path: Path, readonly: bool = False, *, usage_outcome=None, read_timeout=5.0):
+    _sources_changed = None  # only the service writer owns status, never the planning child
+
+    def __init__(self, path: Path, readonly: bool = False, *, usage_outcome=None, read_timeout=5.0,
+                 sources_changed=None):
         self.path = path
         self._record_active = False
         self._usage_staging = False
         self._usage_commit_pending: str | None = None
         self._usage_outcome = usage_outcome
+        self._sources_changed = sources_changed
         if readonly:
             self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=read_timeout)
             self.attributions = Attribution(self.db, create=False)
@@ -450,6 +454,10 @@ class Ledger:
         self._usage_commit_pending = attempt
         self._finish_usage_commit()  # outside the incomplete-DML rollback handler
 
+    def _absences(self):
+        return set(self.db.execute("SELECT record, evidence FROM records WHERE evidence IN (?, ?)",
+                                   (GONE_EVIDENCE, NEW_LOSS)))
+
     @contextmanager
     def record_pass(self):
         """One lazy transaction; speculative reader caches become public only after commit.
@@ -466,16 +474,23 @@ class Ledger:
         staged.attributions = copy(self.attributions)
         staged.attributions.sources = dict(self.attributions.sources)
         staged.attributions.retries = dict(self.attributions.retries)
+        # Both direct reads and replayed SQL use this boundary. Compare only outstanding
+        # absence notes, including a return and a different loss in the same transaction.
+        before = self._absences() if self._sources_changed is not None else None
+        changes = self.db.total_changes
         self._record_active = staged._record_active = True
         try:
             with self.db:
                 yield staged
+                changed = before is not None and changes != self.db.total_changes and before != self._absences()
             self.provenance.sources = staged.provenance.sources
             self.attributions.sources = staged.attributions.sources
             self.attributions.retries = staged.attributions.retries
             self.attributions.last = staged.attributions.last
         finally:
             self._record_active = staged._record_active = False
+        if changed:
+            self._sources_changed()
 
     # -- turns -----------------------------------------------------------------------------
 

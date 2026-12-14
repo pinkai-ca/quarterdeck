@@ -81,6 +81,43 @@ def test_reader_only_prepares_one_generation_and_the_service_owns_publication(ow
     assert json.loads(path.read_text())['wall'] > whole['wall']
 
 
+def test_finished_but_unpublished_reading_cannot_outlive_a_loss_or_return(owner, tmp_path):
+    svc = owner
+    source = tmp_path / 'synthetic-record'
+    source.write_text('generated')
+    with svc.ledger.record_pass() as book:
+        book.mark_accounted(source, 'synthetic checkpoint')
+    line = svc.runtime / presentation.NAME
+    whole = status_snapshot.path(svc.runtime)
+    for lost in (True, False):
+        start(svc)
+        reader = svc.status_reader
+        assert select.select([reader.process.stdout], [], [], 45)[0], 'old reading ready for the publisher'
+        if lost:
+            source.unlink()
+        else:
+            source.write_text('returned')
+        with svc.ledger.record_pass() as book:
+            if lost:
+                assert book.note_absence(source, 'worker', 'fake')[1]
+            else:
+                book.mark_record(source, 'worker', 'fake', None, commit=False)
+            assert not reader.job.obsolete
+        assert reader.job.obsolete
+        finish(svc)
+        assert not line.exists() and not whole.exists()
+        svc.status_due()
+        finish(svc)
+        publication = json.loads(line.read_text())
+        reading = json.loads(whole.read_text())['reading']
+        assert publication['line'].count('record source newly gone') == int(lost)
+        assert 'native records' not in publication['line']
+        assert reading['facts']['source_loss'] is lost
+        assert reading['native_records']['newly_gone'] == int(lost)
+        public = json.loads(status_snapshot.path(svc.runtime, status_snapshot.PUBLIC).read_text())
+        assert set(public['reading']) == status_snapshot.PUBLIC_TOP
+
+
 def test_late_result_cannot_overwrite_newer_evidence_and_a_retry_uses_new_inputs(owner):
     svc = owner
     start(svc)

@@ -77,6 +77,25 @@ def test_status_and_line_expose_seats_orders_and_facts(invoke, drydock):
     assert invoke("status", "--line", json_output=False).startswith("SERVICE DOWN · 1 waiting, oldest 0m")
 
 
+def test_ship_inventory_is_detail_only_in_status_and_seatless_watch(invoke):
+    from quarterdeck.ledger import SourceCounts
+    from quarterdeck.output import value
+
+    for command in ('status', 'watch'):
+        data = invoke(command)
+        assert data['native_records'] == value(SourceCounts())
+        rows = invoke(command, json_output=False).splitlines()
+        assert rows[1].startswith('seat ')
+        detail, = [i for i, row in enumerate(rows) if 'native records' in row]
+        assert [row.split()[0] for row in rows[2:detail] if not row.startswith((' ', 'program '))] == [
+            'captain', 'desk', 'worker-1']
+        assert rows[detail] == '  ship-wide native records · ' + SourceCounts().detail()
+        assert 4 < detail < rows.index('open orders: 0')
+        assert all(i < detail for i, row in enumerate(rows) if row.startswith('program '))
+    line = invoke('status', '--line')
+    assert 'native_records' not in line and 'native records' not in invoke('status', '--line', json_output=False)
+
+
 @pytest.mark.parametrize("command", ["status", "watch"])
 def test_seat_table_labels_the_twelve_column_token_count(invoke, monkeypatch, command):
     row = watch.SeatReading("quill", watch.Activity("off", "down"), Reading(False, "down", "qd up"),

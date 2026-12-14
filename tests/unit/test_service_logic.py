@@ -203,7 +203,9 @@ def test_account_keeps_sparse_ids_and_missing_owned_records_visible(tmp_path: Pa
     record.unlink()
     assert harness.records(home) == [record], "missing owned record must remain enumerable"
     svc.account()
-    assert "record missing" in "\n".join(table(svc.ledger, "seat"))
+    # Metadata now proves absence before the harness reads. The previous successful read dates the loss.
+    assert "unread record: synthetic.db (worker, -) · source gone since last successful read" in table(svc.ledger, "seat")
+    assert svc.ledger.db.execute("SELECT turn,read_uncached FROM turns ORDER BY turn").fetchall() == [(0, 10), (4, 11)]
     assert svc.ledger.rollup("seat")[0].unmeasured >= 1
     svc.ledger.close()
 
