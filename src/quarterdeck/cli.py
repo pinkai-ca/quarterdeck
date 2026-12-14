@@ -1211,6 +1211,12 @@ def relaunch(ship: shipmod.Ship, name: str | None, resume: bool, cancel=None, re
         except ShipError as error:
             from .harness import resume_target
             from .seat import TransitionBusy
+            if not resume:
+                from . import end_proof, refused_fresh  # a person's seat keeps the refusal while it cannot hear
+                if isinstance(error, TransitionBusy):
+                    refused_fresh.record(seat, 'direct', refused_fresh.classify('post-busy'))
+                elif isinstance(error, end_proof.Held):
+                    refused_fresh.record(seat, 'direct', refused_fresh.classify(None, 'input waits'))
             if isinstance(error, resume_target.Unproved) and not seat.session.human:
                 proof = restart_needs_handoff(ship, seat, error)
             elif retired and isinstance(error, TransitionBusy):

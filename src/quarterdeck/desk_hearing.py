@@ -368,25 +368,32 @@ def act(service, seat, meta) -> str:
     if (refused := caller_proved(service, seat.ship, meta)) is not None:
         return _refusal(seat, refused)
     step, identifier = meta.get('step'), meta.get('episode')
+
+    def refuse(why, reason='refused'):
+        if step == FRESH:  # a refused fresh start of the desk stays shown while it cannot hear (refused_fresh)
+            from . import refused_fresh
+            refused_fresh.record(seat, 'systems', reason, filed_against=meta.get('target_launch'))
+        return _refusal(seat, why)
+
     if step not in (RESTART, FRESH) or not isinstance(identifier, str):
-        return _refusal(seat, 'its step was not bound when it was filed')
+        return refuse('its step was not bound when it was filed')
     try:
         prior, required = _bound(seat, step, identifier)
         if launch_key(seat) != meta.get('target_launch'):
             raise Unproved('its launch is not the one the request was filed against')
         found = conditions(service, seat, launch=required)
     except Unproved as error:
-        return _refusal(seat, str(error))
+        return refuse(str(error))
     from . import idle
     reading = idle.reading(seat, explicit=True, relaunch=True)
     if (held := admitted(seat, reading)) is not None:
-        return _refusal(seat, held)
+        return refuse(held)
     handoff = None
     if step == FRESH:
         try:
             handoff = chosen_handoff(service, seat)
         except Unproved as error:
-            return _refusal(seat, str(error))  # unavailable, never taken as none
+            return refuse(str(error))  # unavailable, never taken as none
     before = seat.launched()
     try:
         joined_record = getattr(seat.join(), 'record', None)  # one reading: the conversation and the identity alike
@@ -395,7 +402,7 @@ def act(service, seat, meta) -> str:
     old = dict(record=joined_record.name if joined_record is not None else None,
                conversation=getattr(before, 'resume', None))
     if step == RESTART and old['record'] is None:
-        return _refusal(seat, 'its joined conversation is unknown, so a restart cannot be bound to it')
+        return refuse('its joined conversation is unknown, so a restart cannot be bound to it')
     if prior is None and step == RESTART:
         try:
             prior = episode(seat)  # an ended or overtaken episode: its evidence is kept, not overwritten
@@ -425,7 +432,9 @@ def act(service, seat, meta) -> str:
         # Each is raised before anything of the old launch ends: at the stop boundary, or earlier.
         words = next((text or str(error)) for kind, text in refusals if isinstance(error, kind))
         _save(seat, {**data, 'phase': REFUSED, 'refusal': words})
-        return _refusal(seat, words)
+        reason = ('post busy' if isinstance(error, TransitionBusy) else 'input waiting'
+                  if isinstance(error, end_proof.Held) else 'refused')  # one fixed class, never its words
+        return refuse(words, reason)
     except Exception as error:
         kind = exception_class(error)
         if not _same_episode(seat, data):
@@ -433,7 +442,7 @@ def act(service, seat, meta) -> str:
         outcome = (_refused_under_claim(seat, identity, data, kind) if not final.ran and identity is not None
                    else NOT_PROVED)
         if outcome == REFUSED:
-            return _refusal(seat, f'an unnamed failure before the stop ({kind})')
+            return refuse(f'an unnamed failure before the stop ({kind})')  # a fresh one is kept for its own launch
         # The claim is released here. A different episode seen under it, or one changed or unreadable since (a busy
         # claim, a failed proof or an error included), is never written over: it is left as it is, and told.
         if outcome == CHANGED or not _same_episode(seat, data):
@@ -443,7 +452,8 @@ def act(service, seat, meta) -> str:
         wait = getattr(service, 'request_wait', None)
         label = wait[1] if isinstance(wait, tuple) and isinstance(wait[1], str) else 'it was refused'
         _save(seat, {**data, 'phase': REFUSED, 'refusal': label})
-        return _refusal(seat, label)
+        from . import refused_fresh
+        return refuse(label, refused_fresh.classify(wait[0] if isinstance(wait, tuple) else None, label))
     if not final.ran:
         return _uncertain(seat, data, 'its final check at the stop did not run')  # a stop path outside end_proof
     if not _same_episode(seat, data):

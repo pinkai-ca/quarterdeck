@@ -1603,6 +1603,7 @@ class Service:
                         except Exception as error:
                             self.human_wake_error(seat, 'alarm', error)
                         Service.desk_watch_absence(self, seat)
+                        Service.refused_fresh_clear(self, seat)
                         continue
                     if pending and seat.is_up:
                         service_wait.defer(self)
@@ -1641,6 +1642,44 @@ class Service:
             service_wait.defer(self)  # its post is busy: the next pass observes it
         except Exception as error:
             self.log('error', step='desk-watch-absence', seat=seat.name, error=type(error).__name__)
+
+    def note_refused_fresh(self, data, meta, answer) -> None:
+        """A refused fresh start of a person's seat, kept with that launch and moment (refused_fresh). Best effort."""
+        if not isinstance(answer, str) or not answer.startswith('refused:') or not isinstance(data, dict):
+            return
+        kind = data.get('kind')
+        if kind == 'relaunch' and not data.get('resume'):
+            route = 'counted' if (meta or {}).get('counted_handoff') or 'expected_handoff' in (meta or {}) else 'queued'
+        elif kind == 'refresh':
+            route = 'counted'
+        elif kind == 'fresh-ready':
+            route = 'manual'
+        else:
+            return
+        try:
+            from . import refused_fresh
+            try:
+                seat = self.seat(data['seat'])
+            except ShipError:
+                return  # no seat can own this refusal: the request's own answer stands, and nothing is shown
+            wait = getattr(self, 'request_wait', None)
+            # The launch the request was filed against, where it names one: a stale request never stands as a later
+            # launch's refusal. A request that names none is decided on this pass, on the launch running now.
+            origin = (meta or {}).get('origin', data.get('origin'))
+            refused_fresh.record(seat, route, refused_fresh.classify(wait[0] if isinstance(wait, tuple) else None, answer),
+                                 filed_against=origin if origin is not None else None)
+        except Exception as error:
+            self.log('error', step='refused-fresh', seat=str(data.get('seat')), error=type(error).__name__)
+
+    def refused_fresh_clear(self, seat: Seat) -> None:
+        """A watch seen armed, or a new launch, clears a refused fresh start's record; an unknown reading, nothing."""
+        if not hasattr(seat, 'trusted'):
+            return  # a delivery-only view supplies no trusted launch evidence
+        from . import refused_fresh
+        try:
+            refused_fresh.observe(seat)
+        except Exception as error:
+            self.log('error', step='refused-fresh', seat=seat.name, error=type(error).__name__)
 
     def overdue_mail(self, seat: Seat) -> None:
         """A message an hour old for a person's seat, told to the systems seats and the desk. One seat's failure is
@@ -2341,6 +2380,7 @@ class Service:
                             raise  # an immutable notice conflict must retain the rebrief's durable baseline/notices
                         answer = f"refused: {error}"  # a refusal is an answer: its asker reads why
                     Service.tell_held(self, data, meta, answer)  # by the class: a stand-in service has no method of its own
+                    Service.note_refused_fresh(self, data, meta, answer)
                     if answer is None:
                         if isinstance(data, dict) and data.get('kind') in request_queue.SEAT_KINDS:
                             # No hold was measured on this pass: say so, and let the next measured hold replace it.

@@ -248,6 +248,7 @@ The modules that the framework table does not list, the module of each part amon
 | `release_qualification.py` | disposable qualification runs, bounded case evidence and exact eligibility receipts, including one attempt inside a publisher batch's claimed day |
 | `release_rehearsal.py` | the uncounted rehearsal of a verified release beside another: both bundles and the code bound by identity, the account-free start and the live turns in private disposables, cleanup proved on every path, the ship's state fenced, structure-only evidence and the report |
 | `relaunch_intent.py` | a relaunch the service makes as one section a stop waits out: its intent written and a line logged before the down, a line after the up, and an intent a killed service left finished once by the next service, or said on the status line |
+| `refused_fresh.py` | a refused fresh start of a person's seat, kept with its launch, moment and fixed reason class while that launch cannot hear, and its status words |
 | `request_answers.py` | a request's answer file: read whole by its own waiting client, removed only while its name still holds the file that was read, and listed by `qd status` for the last hour without its text |
 | `request_queue.py` | one owner for queued seat requests, their visible waits and their answers |
 | `resources.py` | the framework's resource files, for packaging and `qd sync` |

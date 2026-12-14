@@ -225,6 +225,8 @@ def sections(facts, *, detailed=False) -> Headline:
         _named(facts.sign_in_failures, 'sign-in failures', singular='sign-in failure'),
         _named(facts.usage_errors, 'usage evidence needs human'),
         _named(facts.login, 'login needed', lambda row: f'{row[0]} login needed by {row[1]}'),
+        # After the person's own, the holds, sign-in and login: those keep their places ahead of it.
+        _named(getattr(facts, 'fresh_refusals', ()), 'fresh starts refused', singular='fresh start refused'),
         _named(facts.disks, 'disk alerts', lambda row: f'disk: {disk_line(row)}', singular='disk alert'),
         _named(getattr(facts, 'local_engines', ()), 'local engines', singular='local engine'),
         _named(facts.held, 'held at limit', lambda name: f'{name} held at limit', singular='limit hold'),

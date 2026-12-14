@@ -874,6 +874,7 @@ class Facts:
     unattended_orders: list[str] = field(default_factory=list)
     wake_holds: dict[str, int] = field(default_factory=dict)  # unarmed human watches, waiting count by seat
     wake_since: dict[str, str] = field(default_factory=dict)  # local time of each held seat's oldest waiting message
+    fresh_refusals: list[str] = field(default_factory=list)  # a refused fresh start of a seat that still cannot hear
 
     def line(self) -> str:  # law: nothing-waits-silently
         from .headlines import status_line
@@ -1355,7 +1356,7 @@ POST, SLOW, DOOR = 'post', 'slow', 'door'
 _HUMAN_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW),
                 ('admission', SLOW), ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW),
                 ('human-held', SLOW), ('human-wake', SLOW), ('stalled', POST), ('unarmed', POST),
-                ('desk-recovery', POST), ('overdue', POST))
+                ('desk-recovery', POST), ('overdue', POST), ('fresh-refused', POST))
 _CREW_STEPS = (('pending', POST), ('unresolved', SLOW), ('ending', SLOW), ('launch', SLOW), ('admission', SLOW),
                ('auth', SLOW), ('obstruction', POST), ('compaction', SLOW), ('route', SLOW), ('queue', SLOW),
                ('door', DOOR), ('detached', POST))
@@ -1516,6 +1517,9 @@ def _run_step(step: str, seat, ctx: dict, store, attempts, latest, *, admission_
             watch = post.watch_reading(seat.ship.runtime, name)
             if ctx.get('pending') and watch.armed is False:
                 ops.append(('unarmed', name, 'append'))
+        elif step == 'fresh-refused':
+            from . import refused_fresh
+            ctx['fresh_refused'] = refused_fresh.words(seat)  # shown only while this seat cannot hear (_facts)
         elif step == 'overdue':
             from . import overdue_mail
             # The standing hour alarm, its unreadable journal or an unknown time: the waiting messages read above.
@@ -1687,6 +1691,8 @@ def _facts(reading: Collection, lists: dict, fields: dict, *, reused=False, curr
     now = post.now()
     values['wake_since'] = {name: since for name in holds
                             if (since := waiting_since((m.at for m in reading.contexts[name]['pending']), now))}
+    values['fresh_refusals'] = [reading.contexts[name]['fresh_refused'] for name in holds
+                                if reading.contexts[name].get('fresh_refused')]
     if holds:
         values['needs_human'] = list(dict.fromkeys((*holds, *values['needs_human'])))
     reading.pending_work = any(values.get(key) for key in (
