@@ -1168,3 +1168,74 @@ def test_a_late_second_day_cannot_borrow_time_from_another_look(world):
     assert world.open().daily(world.time) == 'expired'
     assert next_day(world) == 'expired'
     assert not world.measures and not world.syncs
+
+
+@pytest.mark.parametrize('hour', [16, 25])
+def test_latest_deprecation_alarms_even_after_the_watch_and_restores_only_inside_it(world, hour):
+    assert world.open().daily(START) == 'published'
+    world.time += hour * route.HOUR
+    world.responses[LATEST]['deprecated'] = 'withdrawn'
+    before = len(world.urls)
+    for _ in range(2):
+        assert world.open().daily(world.time) == 'withdrawn'
+    assert [url for url, _ in world.urls[before:]] == [LATEST]
+    assert world.events.count('rollback') == int(hour < 24)
+    assert (world.current().pin == world.prior.pin) == (hour < 24)
+    assert sorted(world.messages.values()) == [('office', 'withdrawn'), ('reviewer', 'withdrawn')]
+    assert world.events.count('office') == world.events.count('reviewer') == 1
+
+
+@pytest.mark.parametrize('baseline', [True, False])
+def test_deprecation_uses_active_or_previously_verified_identity_before_sighting(world, baseline):
+    journal = world.open().journal
+    v = OLD if baseline else V
+    if not baseline:
+        receipt = route.Candidate(START - route.DAY, replace(world.prior.pin.source, version=V))
+        journal.save('candidate', (route.NATIVE, V), receipt)
+    world.responses[LATEST].update(version=v, deprecated='withdrawn', optionalDependencies={route.PACKAGE: v})
+    assert world.open().daily(START) == 'withdrawn'
+    assert next_day(world) == 'withdrawn'
+    assert journal.read('latest', route.NATIVE) is None
+    assert [url for url, _ in world.urls] == [LATEST, LATEST]
+    assert sorted(world.messages.values()) == [('office', 'withdrawn'), ('reviewer', 'withdrawn')]
+    assert world.events.count('office') == world.events.count('reviewer') == 1
+    assert 'rollback' not in world.events and not world.measures
+
+
+@pytest.mark.parametrize('document', [dict(deprecated='withdrawn'), dict(deprecated=''), dict(deprecated=True),
+                                      dict(name='other'), dict(name='other', deprecated='withdrawn')])
+def test_rejected_latest_preserves_one_sighting_without_raising_the_high_water(world, document):
+    journal = world.open().journal
+    journal.save('latest', route.NATIVE, OLD)
+    valid = world.responses[LATEST]
+    high = '1.99.0'
+    world.responses[LATEST] = dict(valid, version=high, optionalDependencies={route.PACKAGE: high}, **document)
+    assert world.open().daily(START) == 'unproved'
+    assert next_day(world) == 'unproved'
+    assert journal.read('latest', route.NATIVE) == OLD
+    assert journal.read('candidate', (route.NATIVE, high)) == route.Candidate(START)
+    assert not world.messages and not world.measures
+    world.responses[LATEST] = valid
+    assert next_day(world) == 'published'
+    assert journal.read('latest', route.NATIVE) == V and not world.messages
+
+
+@pytest.mark.parametrize('reason', ['wrong-name', 'empty', 'different-version', 'outage'])
+def test_only_a_named_deprecation_and_exact_prior_identity_prove_withdrawal(world, reason):
+    journal = world.open().journal
+    source = world.prior.pin.source
+    if reason == 'outage':
+        world.responses[TAG] = 503
+        assert world.open().daily(START) == 'source-outage'
+        world.time += route.DAY
+    else:
+        identity = source if reason == 'different-version' else replace(source, version=V)
+        journal.save('candidate', (route.NATIVE, V), route.Candidate(START - route.DAY, identity))
+    original = journal.read('candidate', (route.NATIVE, V))
+    high = journal.read('latest', route.NATIVE)
+    world.responses[LATEST].update(name='other' if reason == 'wrong-name' else 'opencode-ai',
+                                   deprecated='' if reason == 'empty' else 'withdrawn')
+    assert world.open().daily(world.time) == 'unproved'
+    assert journal.read('candidate', (route.NATIVE, V)) == original
+    assert journal.read('latest', route.NATIVE) == high
+    assert not world.messages and not world.measures

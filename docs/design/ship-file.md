@@ -99,6 +99,13 @@ Registry signatures prove integrity only. The release asset needs its
 host SHA-256 and size, plus verified attestation when offered. Once the
 installed or a verified release has that proof, later versions must keep it.
 
+The daily look records a first sight even if it rejects the wrapper. Only
+a correctly named latest document without a deprecation field can advance
+the highest version seen. A nonempty deprecation string on that package
+alerts security and the desk when the version matches the verified default
+or a previously established platform identity. A sighting alone leaves
+withdrawal unproved. The existing watch limits when rollback is possible.
+
 The proposed archive layouts are provisional. The adapter compares the
 GitHub `opencode` entry with npm `package/bin/opencode` byte for byte.
 It keeps only a synced, rehashed, read-only executable bundle under

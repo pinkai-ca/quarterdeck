@@ -393,9 +393,12 @@ class Sources:
         except BAD:
             self.ledger.failure('registry.npmjs.org')
             raise Hold() from None
-        if seen is not None:
-            seen(v)
-        require(data.get('name') == 'opencode-ai' and 'deprecated' not in data)
+        named = data.get('name') == 'opencode-ai'
+        listed = named and 'deprecated' not in data
+        known = seen(v, listed=listed) if seen is not None else False
+        if named and known and isinstance(data.get('deprecated'), str) and data['deprecated']:
+            raise Hold('withdrawn')
+        require(listed)
         if not isinstance(data.get('optionalDependencies'), dict) or PACKAGE not in data['optionalDependencies']:
             self.ledger.failure('registry.npmjs.org')
             raise Hold('unreachable')
@@ -901,20 +904,40 @@ class RouteCheck:
         due = look + timedelta(minutes=10)
         budget = _budget(self._remaining(due), self.sources.clock)
         fresh = False
+        known = None
 
-        def seen(v):
+        def seen(v, *, listed):
             # Even a later rejection of the wrapper cannot turn this version into an unseen candidate.
-            nonlocal fresh
+            nonlocal fresh, known
             with self._transition():
                 name = (NATIVE, v)
-                if self.journal.read('candidate', name) is None:
+                saved = self.journal.read('candidate', name)
+                if v == before.version or (isinstance(saved, Candidate) and isinstance(saved.identity, Identity)
+                                           and saved.identity.version == v and saved.identity.platform == NATIVE):
+                    known = v
+                if saved is None:
                     self.journal.save('candidate', name, Candidate(look, before if v == before.version else None))
                     fresh = True
-                high = self.journal.read('latest', NATIVE) or before.version
-                if version(v) > version(high):
-                    self.journal.save('latest', NATIVE, v)
+                if listed:
+                    high = self.journal.read('latest', NATIVE) or before.version
+                    if version(v) > version(high):
+                        self.journal.save('latest', NATIVE, v)
+                return known is not None
 
-        v = self.sources.latest(budget, seen=seen)
+        def incident(v, reason):
+            with self._transition():
+                if v == before.version:
+                    self._incident(scope.prior, reason, f'{v}-{before.release_id}')
+                else:
+                    self._raise(f'opencode-{v}-{reason}', reason)
+            return reason
+
+        try:
+            v = self.sources.latest(budget, seen=seen)
+        except Hold as error:
+            if error.reason == 'withdrawn' and known is not None:
+                return incident(known, error.reason)
+            raise
         name = (NATIVE, v)
         with self._transition():
             high = self.journal.read('latest', NATIVE) or before.version
@@ -955,12 +978,7 @@ class RouteCheck:
                 require(replace(identity, attested=before.attested) == before, 'changed')
         except Hold as error:
             if error.reason in ('changed', 'withdrawn'):
-                with self._transition():
-                    if v == before.version:
-                        self._incident(scope.prior, error.reason, f'{v}-{before.release_id}')
-                    else:
-                        self._raise(f'opencode-{v}-{error.reason}', error.reason)
-                return error.reason
+                return incident(v, error.reason)
             raise
         if eligible:
             require(self._scope() == scope)
