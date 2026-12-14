@@ -1,13 +1,18 @@
 """Derived settlement of exact informational notices; never a read receipt."""
 
+from bisect import bisect_left
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import time
 
-from . import post, trusted_files
+from . import post, post_dir, trusted_files
+from .ship import ShipError
 from .harness.resume_target import NEW_CONVERSATION
 
 
@@ -210,6 +215,108 @@ def request_state(runtime, identifier, seat, notice, *, cache):
         return request_queue.notice_state(runtime, identifier, seat, notice, records=records)
     except (OSError, ValueError, TypeError, ShipError):
         return None
+
+
+_DELIVERY = ContextVar('notice_delivery', default=None)
+
+
+class DeliveryPass:
+    """Fence the existing candidate read, including a store too young for timestamp reuse."""
+
+    def __init__(self, store):
+        self.store = store
+        self.watch = None
+        self.observation = None
+        self.started = time.time_ns()
+        self.observe = None
+        if type(store) is post.Store and post_dir.under_post(store.dir):
+            self.runtime = store.dir.parent.parent
+            self.observe = (store.dir.absolute(), self.generation)
+
+    def generation(self):
+        from . import forward_post, post_index
+        try:
+            info = post_dir.metadata(self.store.dir)
+            if info is None:
+                return None
+            identity = info.st_dev, info.st_ino
+            if self.watch is None:
+                fd = post_dir.open_directory(self.store.dir, create=False)
+                try:
+                    opened = os.fstat(fd)
+                    self.watch = post_index.DirectoryChanges(fd, (opened.st_dev, opened.st_ino))
+                finally:
+                    os.close(fd)
+            routes = (*forward_post.stamp(self.runtime, canonical=True),
+                      _stamp(self.runtime / 'post' / 'addressed'))
+            # Only store children are watched. Routing inputs still need the full timestamp margin.
+            if self.watch.fd is None or self.watch.identity != identity or not _old(routes, self.started):
+                return None
+            if self.watch.names() != set():
+                self.watch.close()  # draining an event must never make the next check look quiet
+                return None
+            checked = time.time_ns()
+            if checked < self.started:
+                return None
+            self.started = checked
+            return identity, info.st_mtime_ns, info.st_ctime_ns, routes
+        except (ShipError, OSError, ValueError, TypeError):
+            return None
+
+    def observation_for_selection(self):
+        if self.observe and post.reading_names_complete():
+            return post.store_observation(self.runtime)
+        return None
+
+    def close(self):
+        if self.watch is not None:
+            self.watch.close()
+
+    @contextmanager
+    def selected(self, observation):
+        self.observation = observation
+        token = _DELIVERY.set(self)
+        try:
+            yield
+        finally:
+            _DELIVERY.reset(token)
+            self.observation = None
+
+    def excludes(self, message, seat):
+        if not self.observation:
+            return False
+        messages, before, after = self.observation
+        if (before is None or before != after or not self.store.delivery_inventory_watchable(messages)
+                or type(message) is not post.Message or message.to != seat):
+            return False
+        # A complete canonical inventory has exactly one filename per id. Require its
+        # actual frozen object, including any projection, not just a matching id.
+        from . import fleet_post
+        try:
+            sender, _ = fleet_post.address(message.sender, None)
+            if (message.kind not in post.KINDS or (message.kind == 'report' and sender == post.SHIP)
+                    or not post_dir._plain_name(message.id)):
+                return False
+            index = bisect_left(messages, (message.at, message.id), key=lambda m: (m.at, m.id))
+            if index == len(messages) or messages[index] is not message:
+                return False
+            # Import can qualify the sender and forwarding can replace the recipient.
+            # Neither changes the sender's seat, kind or id in the immutable file.
+            raw = post.Message.from_json(post_dir.read_text(self.store.dir / (message.id + '.json')))
+            return (raw.id == message.id and raw.kind == message.kind
+                    and fleet_post.address(raw.sender, None)[0] == sender and self.generation() == before)
+        except (ShipError, OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+
+
+def delivery_settled(store, seat, message, *, resend=False):
+    """Every path below requires a report from ship. Prove exclusion anew at each check."""
+    check = _DELIVERY.get()
+    if not resend and check is not None and check.store is store:
+        if check.excludes(message, seat):
+            return False
+        check.observation = None  # loss of proof lasts through admission, even after a drained event
+    return message.id in store.settled_notices(seat)
 
 
 def settled(store, seat, *, brief_at=None):

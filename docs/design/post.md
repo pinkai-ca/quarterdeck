@@ -26,8 +26,22 @@ launch-stamp API. Selection metadata and the migration hold are part of that
 observation. Files younger than the metadata tick, failed or unstable reads and
 backward clocks grant no reusable certificate. A changed declaration or launch
 is read again on the next pass; unchanged passes do not reread launch bodies.
-Delivery asks for notice settlement only when an informational ship report is
-otherwise eligible, so already accepted history adds no notice scan to a pass.
+Queue selection asks for notice settlement only when an informational ship
+report is otherwise eligible. Before opening an attempt the service checks
+again, first outside and then inside recipient admission. Each check can omit
+history only for an ordinary message proved ineligible at that point. All
+settlement paths require a report from ship, including group notices that name
+a root. Fleet import can qualify the sender and forwarding can change the
+recipient. Neither changes the sender's seat or the message kind.
+
+The service watches the store directory across the existing candidate read
+and delivery. It checks the exact selected message against its immutable file
+and requires the same complete inventory of single-link files, unchanged
+routing inputs past the timestamp margin and an uninterrupted quiet watch.
+This covers freshly filed mail without certifying a young inventory for reuse.
+A change, lost event or uncertain identity restores the full lookup for the
+rest of the selection. Ship reports, including qualified ones, direct calls
+outside selection and resends keep the full checks.
 
 ### Message bodies
 

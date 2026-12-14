@@ -401,6 +401,7 @@ class Store:
         self._cache_at: int | None = None
         self._validated: dict[str, tuple[tuple[int, ...], object, Message, int | None]] = {}
         self._validated_context: tuple[object, ...] | None = None
+        self._single_links = False
         self._validated_complete = False  # every listed message has a validated entry
         self._reference_messages: list[Message] | None = None
         self._references: dict[str, list[Message]] = {}
@@ -570,6 +571,7 @@ class Store:
         self._imports = imports = {}  # each message's import record as read here, for the route lookup after
         reread = context != old_context
         complete = True
+        self._single_links = True
         for name, info in sorted(children):
             if not name.endswith('.json'):
                 continue
@@ -582,6 +584,8 @@ class Store:
             if not stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
                 complete = False
                 continue
+            if info.st_nlink != 1:
+                self._single_links = False  # a write via another name can escape this directory's watch
             record = None if local is not None and local(path.stem) else provenance(runtime, path.stem)
             imports[path.stem] = record
             key = identity(info)
@@ -793,6 +797,11 @@ class Store:
     def inventory_complete(self) -> bool:
         """Whether the last canonical store reading can establish negative evidence."""
         return self._validated_complete
+
+    def delivery_inventory_watchable(self, messages):
+        """Only the same complete, single-link inventory can be covered by a directory watch."""
+        return (self._cache is not None and self._cache[1] is messages
+                and self.inventory_complete() and self._single_links)
 
     def _shorts(self) -> frozenset[str]:
         """The stored shorts, built once for each load of the store as get's index is, not once for each id."""

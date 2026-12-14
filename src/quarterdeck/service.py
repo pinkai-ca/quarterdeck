@@ -30,7 +30,7 @@ from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import trusted_files
+from . import post_notices, trusted_files
 from . import harness as harnesses
 from . import file_watch, service_status, service_timing, service_wait
 from . import shutdown, lifecycle, resting_failover, signed_out
@@ -1520,7 +1520,8 @@ class Service:
     def deliveries(self, *, only=None) -> None:
         from . import program_rollout, seat_exit
 
-        with post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers:
+        with (post.reader_scope(store=self.store, attempts=self.attempts, delivery_candidates=True) as readers,
+              contextlib.closing(post_notices.DeliveryPass(self.store)) as notices):
             candidates = readers.delivery_attempts
             select_results = candidates.results if candidates is not None else getattr(
                 self.attempts, 'delivery_results', self.attempts.latest)
@@ -1529,7 +1530,8 @@ class Service:
                 service_wait.defer(self)
             for seat in Service.delivery_seats(self, only):
                 with Service.seat_guard(self, 'deliveries', seat):
-                    with post.reading_pass(store=self.store, attempts=self.attempts, delivery_candidates=True):
+                    with post.reading_pass(store=self.store, attempts=self.attempts, delivery_candidates=True,
+                                           observe_store=notices.observe):
                         if only is None:
                             with Service.seat_guard(self, 'seat-exit', seat):
                                 seat_exit.observe(self, seat)
@@ -1543,6 +1545,7 @@ class Service:
                                     service_wait.defer(self)
                             pending = [m for m in self.attempts.undelivered(self.store, seat.name, results=results)
                                        if self._due(m, seat)]
+                            observation = notices.observation_for_selection()
                     if launch_held:
                         service_wait.defer(self)
                         if reason := program_rollout.launch_held(seat, alarm=True):
@@ -1571,7 +1574,8 @@ class Service:
                         continue
                     if pending and seat.is_up:
                         service_wait.defer(self)
-                        self.deliver(seat, pending)
+                        with notices.selected(observation):
+                            self.deliver(seat, pending)
                     elif getattr(self, 'batch_tried', None):
                         self.batch_tried.pop(seat.name, None)
                     self.needs_human(seat)
@@ -1829,7 +1833,7 @@ class Service:
     def _deliver_current(self, seat: Seat, message: post.Message, resend: bool = False,
                          carried_head: str | None = None) -> str:
         """The caller owns the same seat claim as every lifecycle transition."""
-        if message.id in self.store.settled_notices(seat.name):
+        if post_notices.delivery_settled(self.store, seat.name, message, resend=resend):
             return f'{message.short} to {seat.name} · settled notice; not delivered'
         from . import pr_screen
         if not pr_screen.admits(self.runtime, seat.name, message.id):
@@ -1851,7 +1855,7 @@ class Service:
             return f"{seat.name}: {reading}"
         with ExitStack() as delivery_scope:
             with post.admission(self.runtime, seat.name):
-                if message.id in self.store.settled_notices(seat.name):
+                if post_notices.delivery_settled(self.store, seat.name, message, resend=resend):
                     return f'{message.short} to {seat.name} · settled notice; not delivered'
                 from . import compaction, fresh_handoff
                 if fresh_handoff.blocks_delivery(self.runtime, message):
