@@ -1023,10 +1023,13 @@ def _same_stamp(descriptor, source, stamp):
         os.close(named)
 
 
-def parse(record):
-    """Cache only bounded projected rows, keyed by the original record and reader."""
+def parse(record, *, bound=None):
+    """Cache only bounded projected rows, keyed by the original record and reader. ``bound``, given by one caller alone
+    (an inbox waiter at its offer), lowers the read bound for that call: the smaller of it and the record's own bound
+    is applied to the open descriptor's size on every open, retries included, before any byte is read or a cached
+    reading is returned. Without it the reading is exactly as before."""
     with json_record._read_lock:
-        return launch_history(record, _parse(record))
+        return launch_history(record, _parse(record, bound=bound))
 
 
 def launch_history(record, snapshot):
@@ -1074,7 +1077,7 @@ def inspect_entries(record):
             yield row
 
 
-def _parse(record):
+def _parse(record, *, bound=None):
     key = Path(record)
     cached = json_record._snapshots.pop(key, None)
     if cached is not None and cached.raw_digest is None and not cached.claude_full:
@@ -1089,6 +1092,10 @@ def _parse(record):
             raw_bound = record_file.bound_of(source, 'claude')
             if info.st_size > raw_bound:
                 raise record_file.past_bound(source, info.st_size, raw_bound)
+            if bound is not None and info.st_size > min(bound, raw_bound):
+                if cached is not None:  # the caller's own lower bound costs no other reader its cached reading
+                    json_record._snapshots[key] = cached
+                raise record_file.past_bound(source, info.st_size, min(bound, raw_bound))
             if (attempt == 0 and cached is not None and cached.stamp == stamp and cached.certified_at is not None
                     and cached.source == source and cached.certified_at <= started <= checked):
                 json_record._snapshots[key] = cached
@@ -1102,15 +1109,15 @@ def _parse(record):
                 try:
                     entry, reused = _scan_layout(descriptor, info.st_size, previous)
                 except CompatibilityRefusal as error:
-                    bound = min(COMPATIBILITY_BOUND, raw_bound)
-                    if info.st_size > bound:
+                    compatible = min(COMPATIBILITY_BOUND, raw_bound, *(() if bound is None else (bound,)))
+                    if info.st_size > compatible:
                         raise
                     # A traceback would retain the abandoned projection while
                     # the legacy reader allocates its own buffer and rows.
                     limit = CompatibilityRefusal(str(error), error.resource, limit=error.limit, unit=error.unit,
                                                   row_refusal=error.row_refusal)
                 if limit is not None:
-                    full = record_file.read_from(descriptor, info, source, bound)
+                    full = record_file.read_from(descriptor, info, source, compatible)
             except (OSError, UnicodeError) as error:
                 failure = error
             if not _same_stamp(descriptor, source, stamp) or resolve(record) != source:

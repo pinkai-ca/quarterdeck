@@ -423,8 +423,12 @@ def completed(seat, called_at):
         return False
 
 
-def retain_binding(seat):
-    """Retain the native acknowledgement's join to the current, live watch. Called under post admission."""
+def retain_binding(seat, *, waiter=None):
+    """Retain the native acknowledgement's join to the current, live watch. Called under post admission.
+
+    ``waiter`` (pid, process start, generation) is the seat's own waiting process binding its offer (retain_offered):
+    then it acts only for that generation, and only where the canonical watch file, its proof companion and the
+    generation's unoffered marker, read here, all name that very process. The service passes none."""
     adapter = seat.harness
     binding_dir = getattr(adapter, 'inbox_watch_binding_dir', None)
     if not callable(binding_dir):
@@ -433,6 +437,8 @@ def retain_binding(seat):
     try:
         token = generation(runtime, seat.name)
         evidence = _attempt_marker(runtime, token)
+        if waiter is not None and not _own_waiter(runtime, seat.name, token, evidence, waiter):
+            return
         previous = evidence['previous']
         record = seat.lookup_record()
         if record is None:
@@ -444,11 +450,16 @@ def retain_binding(seat):
         if launched is None:
             return
         before = record_fingerprint(record)
+        if waiter is not None and not (before[0][0] and 0 < before[0][2] <= OFFER_RECORD_BOUND):
+            return  # at its offer the waiter parses no record it cannot bound: the delivery goes on unbound
         registered = datetime.fromisoformat(evidence['watch'].split()[1])
         observed = []
         if not _live(seat, lambda at, reg: at == launched.when and reg == registered, observe=observed.append):
             return
-        acknowledgement = adapter.inbox_watch_acknowledgement(record, launched, registered, previous)
+        acknowledgement = (adapter.inbox_watch_acknowledgement(record, launched, registered, previous)
+                           if waiter is None else  # at its offer the parse itself stops at the bound, on every open
+                           adapter.inbox_watch_acknowledgement(record, launched, registered, previous,
+                                                               bound=OFFER_RECORD_BOUND))
         pane = seat.pane()
         if (acknowledgement is None or pane is None or pane.dead or (pane.id, pane.pid) != (launched.pane, launched.pid)
                 or observed != [{key: value for key, value in evidence.items() if key != 'previous'}]
@@ -457,9 +468,101 @@ def retain_binding(seat):
             return
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         data = dict(format=1, **acknowledgement, **evidence)
-        durable.replace_file(folder / f'{token}.json', json.dumps(data) + '\n')
+        _publish_once(folder, f'{token}.json', json.dumps(data) + '\n')
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError, ShipError):
         return  # incomplete evidence is never a binding
+
+
+OFFER_RECORD_BOUND = 32 * 1024 * 1024  # the largest record a waiter parses at its offer; the desk's measured 19.7 MB
+
+
+def _publish_once(folder, name, text):
+    """Publish NAME in FOLDER once and whole, never replacing it: the complete bytes are written and flushed to an
+    exclusive temporary file (hidden, and no '.json', so no reader lists it), then hard-linked to NAME, which fails
+    where any binding is already there, a concurrent writer's included, and that first one stands. The folder is
+    synced and the temporary removed. An interrupted write leaves at most a temporary, never a partial binding."""
+    target = folder / name
+    if os.path.lexists(target):
+        return
+    temporary = folder / f'.{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp'
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            data = text.encode('utf-8')
+            written = 0
+            while written < len(data):
+                step = os.write(descriptor, data[written:])
+                if step <= 0:
+                    raise OSError('a binding write made no progress')  # never loops on a zero-length write
+                written += step
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            os.link(temporary, target, follow_symlinks=False)
+        except FileExistsError:
+            return  # the first binding stands
+        durable.sync_folder(folder)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _own_waiter(runtime, name, token, evidence, waiter):
+    """Whether the canonical registration of TOKEN is the waiting process WAITER's own: its generation, the watch file
+    (pid), its proof companion (start, watch text, generation) and its marker, still unoffered, saying the same."""
+    pid, start, wanted = waiter
+    text = post.watch_file(runtime, name).read_text()
+    proof = json.loads(proof_path(runtime, name).read_text())
+    marker = _read_evidence(unoffered_path(runtime, token))
+    fields = text.split()
+    return (token == wanted and len(fields) == 2 and fields[0] == str(pid)
+            and proof.get('generation') == token and proof.get('watch') == text and proof.get('process_start') == start
+            and marker == evidence and marker.get('generation') == token and marker.get('watch') == text
+            and marker.get('process_start') == start)
+
+
+def _installed_code(ship) -> bool:
+    """Whether this process runs the ship's own usable installed copy: its interpreter that copy's, and the code
+    loaded here inside that copy. A checkout ship has no installed copy, and binds nothing here."""
+    from . import copy_state, install
+    chosen = copy_state.select(ship.folder)
+    if chosen.checkout or chosen.warning or chosen.qd is None or not install.running_from(chosen.qd.parent):
+        return False
+    try:
+        return Path(__file__).resolve().is_relative_to(chosen.qd.parent.parent.resolve())
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def retain_offered(seat, registration):
+    """The seat's own unjailed waiter, under the admission it holds, once, just before it opens attempts on its own live
+    offered generation: the existing checked writer (retain_binding), so that a watch shorter than the service's pass
+    still leaves its native acknowledgement bound. Only a declared seat's waiter run by the ship's own usable installed
+    copy, its interpreter and the code loaded here both (_installed_code; never a checkout ship), only this very process
+    as its registration names it (pid and start) and only for the generation that is current; never inside a jail,
+    whose watches the service offers.
+    retain_binding then proves the rest itself, as for the service, and ties the canonical registration and the
+    generation's unoffered marker to this process (_own_waiter): the live watch, its launch, pane, joined record and
+    native acknowledgement. Nothing the caller supplies is written; any doubt binds nothing, and delivery goes on."""
+    from . import watch_broker
+    runtime = seat.ship.runtime
+    try:
+        if watch_broker.needed(runtime) or seat.name not in seat.ship.seats or not _installed_code(seat.ship):
+            return
+        fields = registration['watch'].split()
+        proof = json.loads(registration['proof'])
+        own = process(os.getpid())
+        if (len(fields) != 2 or not fields[0].isdigit() or int(fields[0]) != os.getpid() or own is None
+                or proof.get('process_start') != own[1] or proof.get('watch') != registration['watch']
+                or proof.get('generation') != registration['generation']
+                or generation(runtime, seat.name) != registration['generation']):
+            return
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ShipError):
+        return
+    retain_binding(seat, waiter=(os.getpid(), own[1], registration['generation']))
 
 
 def _live(seat, admitted, shell_of_its_own=False, *, observe=None):

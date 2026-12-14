@@ -2876,7 +2876,8 @@ def operator_ready(runtime: Path, operator: str) -> tuple[list[Message], list[At
         return messages, opened, second
 
 
-def wait_batch(runtime: Path, seat: str, interval: float = 1.0, stop_after: float | None = None, *, validate=None) -> tuple[list[Message], list[Attempt]] | None:
+def wait_batch(runtime: Path, seat: str, interval: float = 1.0, stop_after: float | None = None, *, validate=None,
+               bind=None) -> tuple[list[Message], list[Attempt]] | None:
     """Block until something new is addressed to ``seat``; return it in full, with its open attempts.
 
     The caller prints the text and then closes the attempts with ``printed``, so a wait
@@ -2914,6 +2915,11 @@ def wait_batch(runtime: Path, seat: str, interval: float = 1.0, stop_after: floa
                 with reading_pass(store=store, attempts=attempts):
                     waiting = attempts.undelivered(store, seat, results=look.latest())
                 if waiting:
+                    if bind is not None:  # the seat's own waiter binds its live generation first (retain_offered)
+                        try:
+                            bind(registration)
+                        except Exception:
+                            pass  # a binding is evidence only: the delivery goes on without it
                     opened = [attempts.open(message, seat, None, None, None,
                                             watch_generation=registration['generation']) for message in waiting]
                     return waiting, opened

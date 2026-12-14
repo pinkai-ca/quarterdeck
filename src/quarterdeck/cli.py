@@ -2214,8 +2214,12 @@ def cmd_inbox(args: argparse.Namespace) -> Reading | None:
     shipmod.fence(ship)
     ready = post.operator_ready(ship.runtime, seat) if operator else None
     if ready is None:
-        arrived = (post.wait_batch(ship.runtime, seat, validate=validate) if validate is not None
-                   else post.wait_batch(ship.runtime, seat))
+        given = {}
+        if seat in ship.seats:  # a declared seat's own waiter binds its live generation at offer (retain_offered)
+            from . import inbox_watch
+            given['bind'] = lambda registration: inbox_watch.retain_offered(seat_of(ship, seat), registration)
+        arrived = (post.wait_batch(ship.runtime, seat, validate=validate, **given) if validate is not None
+                   else post.wait_batch(ship.runtime, seat, **given))
         if arrived is None:
             return None
         messages, opened = arrived

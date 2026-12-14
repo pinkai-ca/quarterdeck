@@ -4574,7 +4574,7 @@ class ClaudeHarness(Harness):
         """Opt into durable watch evidence and locate the bindings beside this record."""
         return claude_watch.bindings_path(record)
 
-    def inbox_watch_acknowledgement(self, record, launch, registered, previous):
+    def inbox_watch_acknowledgement(self, record, launch, registered, previous, *, bound=None):
         binding = self.binding(record)
         if binding.measured('watch', launch.version) != LINKED_VERSION:
             return None
@@ -4584,7 +4584,8 @@ class ClaudeHarness(Harness):
                                 for key in ('at', 'pid', 'pane', 'pool', 'version')):
             return None
         with json_record._read_lock:
-            snapshot = claude_record.parse(record)
+            # BOUND, from an inbox waiter at its offer alone, caps this read (claude_record.parse); none: as ever.
+            snapshot = claude_record.parse(record) if bound is None else claude_record.parse(record, bound=bound)
             if not snapshot.ends_newline or snapshot.skipped:
                 return None
             kept = snapshot.readers.get((_Reader, binding.key) if binding.key else _Reader)
