@@ -29,27 +29,6 @@ def _day(message, desk):
         raise ShipError("daily live report: invalid covered day") from None
 
 
-def _snapshot(runtime, zone, known):
-    """Read each program as a unit. Never advance past an unreadable or changed closure."""
-    rows, warnings = {}, []
-    for program in chain.EXPIRING_REHEARSALS:
-        try:
-            current = {}
-            for row in chain.records(runtime, program):
-                if row.stage == chain.EXPIRED:
-                    key = f"{program}/{row.digest}"
-                    fingerprint = sha256(chain.canonical([row.version, row.look_at, row.closure])).hexdigest()
-                    day = datetime.fromisoformat(row.closure["at"]).astimezone(zone).date()
-                    current[key] = fingerprint, day, chain._expiry_line(row)
-            if any(key not in current or current[key][0] != value for key, value in known.items()
-                   if key.startswith(program + "/")):
-                raise ValueError
-            rows.update(current)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-            warnings.append(f"{program} release chain unreadable")
-    return rows, warnings
-
-
 def _legacy_suffix(message, day, rows):
     """Only the old writer's exact trailing lines can identify closures for its covered day."""
     lines = message.body.splitlines()
@@ -77,8 +56,39 @@ class Filing:
         self.runtime, self.marker = runtime, runtime / marker
         self.store = post.Store(runtime)
         self.desk, self.moment = desk, moment
-        self.reported, self.older = {}, {}
+        self.reported, self.older, self.pending = {}, {}, {}
         self.previous = None
+
+    def _snapshot(self, first=None):
+        """Read each program as a unit. Never advance past an unreadable or changed closure."""
+        zone = self.moment.tzinfo
+        if first is not None:
+            # Preserve the original midnight even if the next reading has a different UTC offset.
+            cutoff = datetime.combine(first, datetime.min.time(), zone)
+            self.pending = dict.fromkeys(chain.EXPIRING_REHEARSALS, cutoff.isoformat())
+        known = self.older | self.reported
+        rows, warnings = {}, []
+        for program in chain.EXPIRING_REHEARSALS:
+            try:
+                current, earlier = {}, {}
+                baseline = datetime.fromisoformat(self.pending[program]) if program in self.pending else None
+                for row in chain.records(self.runtime, program):
+                    if row.stage == chain.EXPIRED:
+                        key = f"{program}/{row.digest}"
+                        fingerprint = sha256(chain.canonical([row.version, row.look_at, row.closure])).hexdigest()
+                        at = datetime.fromisoformat(row.closure["at"])
+                        if baseline is not None and at < baseline:
+                            earlier[key] = fingerprint
+                        current[key] = fingerprint, at.astimezone(zone).date(), chain._expiry_line(row)
+                if any(key not in current or current[key][0] != value for key, value in known.items()
+                       if key.startswith(program + "/")):
+                    raise ValueError
+                self.older.update(earlier)
+                self.pending.pop(program, None)
+                rows.update(current)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                warnings.append(f"{program} release chain unreadable")
+        return rows, warnings
 
     def _verify(self, message, *, publish=False):
         path = self.store.dir / f"{message.id}.json"
@@ -92,7 +102,7 @@ class Filing:
 
     def _save(self, message, selected, failed, *, adopted=False):
         data = dict(message=message.to_json(), previous=self.previous, reported=self.reported,
-                    selected=selected, older=self.older, failed=failed, adopted=adopted)
+                    selected=selected, older=self.older, pending=self.pending, failed=failed, adopted=adopted)
         durable.replace_file(self.runtime / FILING, json.dumps({
             "data": data, "sha256": sha256(chain.canonical(data)).hexdigest()}) + "\n")
         self._finish(message, data)
@@ -115,7 +125,7 @@ class Filing:
         if not settled:
             durable.replace_file(self.marker, json.dumps(target) + "\n")
         self.previous = target
-        self.older = data["older"]
+        self.older, self.pending = data["older"], data["pending"]
         self.reported = data["reported"] | data["selected"]
 
     def _migrate(self):
@@ -139,10 +149,9 @@ class Filing:
         _require(sum(day > first for day in reports) <= 1 and
                  all(message.at < reports[latest].at for day, message in reports.items() if day != latest),
                  "conflicting later reports")
-        rows, warnings = _snapshot(self.runtime, self.moment.tzinfo, {})
+        rows, warnings = self._snapshot(first)
         if warnings and any("(superseded by " in reports[day].body for day in (first, latest)):
             raise ShipError("daily live report: cannot verify legacy closures, " + ", ".join(warnings))
-        self.older = {key: value for key, (value, day, _) in rows.items() if day < first}
         if first != latest:
             self._verify(reports[first])
             self.reported = _legacy_suffix(reports[first], first, rows)
@@ -193,14 +202,12 @@ class Filing:
         return None
 
     def file(self, body, failed):
-        known = self.older | self.reported
-        rows, warnings = _snapshot(self.runtime, self.moment.tzinfo, known)
+        rows, warnings = self._snapshot(self.moment.date() if self.previous is None else None)
         selected = {}
         for key, (value, day, line) in rows.items():
             if self.previous is None and day != self.moment.date():
-                if day < self.moment.date():
-                    self.older[key] = value
-            elif key not in known:
+                continue
+            if key not in self.older and key not in self.reported:
                 selected[key] = value
                 body += line + "\n"
         body += "".join(line + "\n" for line in warnings)

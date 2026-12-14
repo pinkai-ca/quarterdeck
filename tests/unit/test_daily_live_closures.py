@@ -129,12 +129,48 @@ def test_legacy_evidence_must_be_unique_and_exact(origin, reason):
     assert marker.read_bytes() == before and not (origin.runtime / daily_report.FILING).exists()
 
 
+def unreadable(*args):
+    raise chain.Unreadable("cannot read journal")
+
+
+@pytest.mark.parametrize("migrate", [False, True])
+def test_initial_outage_preserves_original_history_boundary_once(origin, monkeypatch, migrate):
+    midnight = NOW.replace(hour=0)
+    older = close(origin, "a", midnight - timedelta(seconds=1))
+    if migrate:
+        legacy(origin, NOW - timedelta(days=1), older)
+        legacy(origin, NOW)
+    eligible = close(origin, "b", midnight)
+    with monkeypatch.context() as patch:
+        patch.setattr(chain, "records", unreadable)
+        for offset in range(1 if migrate else 0, 3):
+            warning = run(origin, offset)
+            assert "claude release chain unreadable" in warning and "expired:" not in warning
+    # The two closures straddle the original midnight but share the same UTC date.
+    recovery = (NOW + timedelta(days=3)).astimezone(timezone.utc)
+    recovered, failed = daily_live.run(origin, now=recovery, readings=[])
+    assert not failed and older not in recovered.body and recovered.body.count(eligible) == 1
+    # A later arrival outside the good snapshot stays eligible even with a pre-baseline timestamp.
+    arrival = close(origin, "c", midnight - timedelta(minutes=2))
+    following = run(origin, 4)
+    assert following.count(arrival) == 1 and eligible not in following and older not in following
+    assert "expired:" not in run(origin, 5)
+
+
+def test_initial_outage_cannot_adopt_an_unverified_legacy_suffix(origin, monkeypatch):
+    shown = close(origin, "a", NOW)
+    legacy(origin, NOW, shown)
+    with monkeypatch.context() as patch:
+        patch.setattr(chain, "records", unreadable)
+        with pytest.raises(ShipError, match="cannot verify legacy closures"):
+            run(origin, 1)
+    assert not (origin.runtime / daily_report.FILING).exists()
+    assert shown not in run(origin, 1)
+
+
 def test_chain_error_reports_warning_without_acknowledging_unread_closures(origin, monkeypatch):
     run(origin)
     late = close(origin, "a", NOW + timedelta(minutes=3))
-
-    def unreadable(*args):
-        raise chain.Unreadable("cannot read journal")
 
     with monkeypatch.context() as patch:
         patch.setattr(chain, "records", unreadable)
