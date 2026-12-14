@@ -268,12 +268,17 @@ def test_the_budget_logged_is_what_the_act_had_left_when_the_wait_began(tmp_path
 
 
 def test_an_admission_busy_for_its_whole_budget_logs_the_wait_and_stays_busy(tmp_path, monkeypatch):
-    _, lock = generated(monkeypatch, busy=True)
+    clock, lock = generated(monkeypatch, busy=True)
+    start = clock.now
     with post.shared_limit(0.3), post.limit_label('direct'):
+        deadline = clock.now + 0.3  # the deadline shared_limit set, computed as it computes it
         with pytest.raises(ship_locks.Busy):
             with post.admission(tmp_path, 'worker-1'):
                 pytest.fail('a busy post admits nothing')
-    assert (lock.bounds, lock.entered) == ([0.3], 0)
+    # The lock waited exactly what remained of the budget, unrounded: the decision is never rounded.
+    assert (lock.bounds, lock.entered) == ([deadline - start], 0)
+    assert clock.now - start == deadline - start, 'the generated lock spent its whole bound'
+    # Only the log rounds, to milliseconds, so each field reads exactly 0.3.
     assert log_lines(tmp_path, 'counted-fresh-admission') == [
         {'event': 'counted-fresh-admission', 'path': 'direct', 'outcome': 'busy',
          'waited_s': 0.3, 'bound_s': 0.3, 'budget_s': 0.3}]
