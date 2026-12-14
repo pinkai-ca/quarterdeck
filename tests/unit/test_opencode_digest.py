@@ -9,6 +9,7 @@ import hashlib
 from io import BytesIO
 import json
 import os
+import ssl
 from pathlib import Path
 import tarfile
 from types import SimpleNamespace
@@ -168,6 +169,12 @@ class World:
 
     def allowed(self, origin):
         return self.failed.get(origin, 0) <= self.clock()
+
+    def record_outage(self, fact):
+        route.Backoff(Journal(self.folder), lambda: self.time).record_outage(fact)
+
+    def outage(self, look, endpoint):
+        return route.Backoff(Journal(self.folder), lambda: self.time).outage(look, endpoint)
 
     def failure(self, origin):
         self.events.append(('failure', origin))
@@ -909,3 +916,255 @@ def test_lost_rollback_reply_then_supersession_uses_the_durable_receipt(world):
     assert world.active == successor and world.events.count('rollback') == 1
     assert world.open().journal.read('action', KEY).rollback == 'restored-then-superseded'
     assert len(world.messages) == 2
+
+def next_day(world, days=1):
+    world.time += days * route.DAY
+    return world.open().daily(world.time)
+
+
+def fail_with(error):
+    def read():
+        raise error
+    return read
+
+
+@pytest.mark.parametrize('url', [TAG, NPM])
+@pytest.mark.parametrize('fault, cause', [
+    (408, 408), (429, 429), (500, 500), (503, 503), (599, 599),
+    (fail_with(TimeoutError()), 'timeout'), (fail_with(ConnectionResetError()), 'connection'),
+    (fail_with(ssl.SSLError()), 'tls'),
+])
+def test_only_next_daily_look_can_use_a_transport_deferral(world, url, fault, cause):
+    original = world.responses[url]
+    world.responses[url] = fault
+    assert world.open().daily(START) == 'source-outage'
+    saved = world.open().journal.read('daily', KEY)
+    look, result, evidence = saved
+    assert look == evidence.first_seen == evidence.look == START and result == 'source-outage'
+    assert evidence.missed_target == START + route.HOUR
+    endpoint = 'github' if url == TAG else 'native'
+    assert evidence.failures == (route.Failure(route.ORIGINS[endpoint], endpoint, V, START, cause),)
+    assert evidence.confirmed(world)
+    assert not world.measures and not world.syncs
+    calls = list(world.urls)
+    world.responses[url] = original
+    assert world.open().daily(START) == 'source-outage'
+    assert world.watch(2) == [] and world.urls == calls
+    assert next_day(world) == 'published'
+    journal = world.open().journal
+    claim = journal.read('candidate', (route.NATIVE, V))
+    assert claim.look == START and claim.attempt_look == world.time and claim.spent
+    assert journal.read('daily', KEY) == saved
+    publication, = journal.values('publication')
+    assert publication.look == world.time == publication.receipt.published_at
+    assert publication.deadline == world.time + route.HOUR
+    assert len(world.measures) == 4 and all(t.look == world.time for t in world.measures)
+    assert sum(name == LATEST for name, _ in world.urls) == 2
+
+
+@pytest.mark.parametrize('fault', [404, 410, 403, 301, b'{', {}, fail_with(OSError()),
+                                   fail_with(ssl.SSLCertVerificationError())])
+def test_generic_unreachable_and_bad_metadata_never_defer(world, fault):
+    original = world.responses[TAG]
+    world.responses[TAG] = fault
+    assert world.open().daily(START) == 'unreachable'
+    world.responses[TAG] = original
+    assert next_day(world) == 'expired'
+    assert not world.measures and not world.syncs
+
+
+@pytest.mark.parametrize('bad', ['signature', 'issuer', 'wrapper', 'draft', 'attestation', 'withdrawal', 'size'])
+def test_a_real_outage_cannot_mask_a_second_disqualifying_outcome(world, bad):
+    world.responses[TAG] = 503
+    if bad == 'signature':
+        world.signature_ok = False
+    elif bad == 'issuer':
+        world.responses[NPM]['maintainers'] = []
+    elif bad == 'wrapper':
+        world.responses[EXACT]['optionalDependencies'][route.PACKAGE] = OLD
+    elif bad == 'size':
+        world.responses[NPM]['dist']['unpackedSize'] = len(BYTES) * 5
+    else:
+        world.setup()
+        world.responses[NPM] = 503
+        if bad == 'draft':
+            world.responses[TAG]['draft'] = True
+        elif bad == 'attestation':
+            world.attestation = 'absent'
+        else:
+            world.responses[TAG] = 404
+    assert world.open().daily(START) in ('unreachable', 'unproved', 'mismatch')
+    world.signature_ok, world.attestation = True, 'verified'
+    world.setup()
+    assert next_day(world) == 'expired'
+    assert not world.measures and not world.syncs
+
+
+def test_an_established_platform_pair_cannot_defer_on_wrapper_only_outage(world):
+    original = world.responses[EXACT]
+    world.responses[EXACT] = 502
+    assert world.open().daily(START) == 'unreachable'
+    world.responses[EXACT] = original
+    assert next_day(world) == 'expired'
+    assert not world.measures
+
+
+@pytest.mark.parametrize('field', ['missing', 'origin', 'look', 'cause', 'version'])
+def test_the_source_ledger_must_affirm_the_exact_outage(world, field):
+    original = world.responses[TAG]
+    world.responses[TAG] = 503
+    assert world.open().daily(START) == 'source-outage'
+    fact = world.outage(START, 'github')
+    altered = dict(origin='registry.npmjs.org', look=START - route.DAY, cause=410, version=OLD)
+    wrong = None if field == 'missing' else replace(fact, **{field: altered[field]})
+    world.open().journal.save('outage', (START, 'github'), wrong)
+    world.responses[TAG] = original
+    assert next_day(world) == 'expired'
+    assert not world.measures
+
+
+@pytest.mark.parametrize('cut', ['before-final', 'after-final', 'second-latest', 'second-source'])
+def test_only_the_final_outage_transition_grants_one_new_daily_attempt(world, cut, monkeypatch):
+    save = Journal.save
+
+    def interrupt(journal, table, key, value):
+        closing = table == 'daily' and key == KEY and value[1] == 'source-outage'
+        if closing and cut == 'before-final':
+            raise SystemExit()
+        save(journal, table, key, value)
+        if closing and cut == 'after-final':
+            raise SystemExit()
+
+    original = world.responses[TAG]
+    world.responses[TAG] = 503
+    monkeypatch.setattr(Journal, 'save', interrupt)
+    if cut in ('before-final', 'after-final'):
+        with pytest.raises(SystemExit):
+            world.open().daily(START)
+        world.responses[TAG] = original
+        assert next_day(world) == ('published' if cut == 'after-final' else 'expired')
+    else:
+        assert world.open().daily(START) == 'source-outage'
+        world.responses[TAG] = original
+        url = LATEST if cut == 'second-latest' else NPM
+        before = world.responses[url]
+        world.responses[url] = fail_with(SystemExit())
+        with pytest.raises(SystemExit):
+            next_day(world)
+        world.responses[url] = before
+        assert world.open().daily(world.time) == 'interrupted'
+        assert next_day(world) == 'expired'
+    assert len(world.measures) == (4 if cut == 'after-final' else 0)
+
+
+@pytest.mark.parametrize('mutate', ['release', 'integrity', 'unpacked', 'host-size'])
+def test_changed_partial_identity_on_a_new_look_is_an_alarm(world, mutate):
+    missing = NPM if mutate in ('release', 'host-size') else TAG
+    original = world.responses[missing]
+    world.responses[missing] = 502
+    assert world.open().daily(START) == 'source-outage'
+    world.responses[missing] = original
+    if mutate == 'release':
+        world.responses[TAG]['id'] += 1
+    elif mutate == 'host-size':
+        world.responses[TAG]['assets'][0]['size'] += 1
+    elif mutate == 'integrity':
+        world.responses[NPM]['dist']['integrity'] = 'sha512-' + base64.b64encode(bytes(64)).decode()
+    else:
+        world.responses[NPM]['dist']['unpackedSize'] += 1
+    assert next_day(world) == 'changed'
+    assert sorted(world.messages.values()) == [('office', 'changed'), ('reviewer', 'changed')]
+    assert not world.measures
+
+
+def test_repeated_outages_keep_every_target_and_the_earlier_partial_proof(world):
+    tag, native = world.responses[TAG], world.responses[NPM]
+    world.responses[TAG] = 503
+    assert world.open().daily(START) == 'source-outage'
+    world.responses[NPM] = 429
+    assert next_day(world) == 'source-outage'
+    rows = sorted(world.open().journal.values('daily'), key=lambda row: row[0])
+    first, second = [row[2] for row in rows]
+    assert first.native == second.native and first.native is not None
+    assert first.first_seen == second.first_seen == START
+    assert [item.missed_target for item in (first, second)] == [START + route.HOUR, world.time + route.HOUR]
+    assert [fact.cause for fact in second.failures] == [429, 503]
+    world.responses[TAG], world.responses[NPM] = tag, native
+    assert next_day(world) == 'published'
+    assert world.open().missed_targets() == [first, second]
+    assert len(world.measures) == 4 and all(t.look == START + 2 * route.DAY for t in world.measures)
+
+
+def test_a_skipped_day_or_superseding_release_closes_the_old_version(world):
+    original = world.responses[TAG]
+    world.responses[TAG] = 503
+    assert world.open().daily(START) == 'source-outage'
+    world.responses[TAG] = original
+    latest = world.responses[LATEST]
+    world.responses[LATEST] = dict(latest, version='1.99.0', optionalDependencies={route.PACKAGE: '1.99.0'})
+    assert next_day(world) == 'unreachable'
+    world.responses[LATEST] = latest
+    assert next_day(world) == 'older'
+    assert not world.measures
+
+
+def test_no_open_ended_recovery_after_a_missed_look(world):
+    original = world.responses[TAG]
+    world.responses[TAG] = 503
+    assert world.open().daily(START) == 'source-outage'
+    world.responses[TAG] = original
+    assert next_day(world, 2) == 'expired'
+    assert not world.measures
+
+@pytest.mark.parametrize('gate', ['size', 'sticky', 'pending', 'rollback'])
+def test_next_look_rechecks_current_default_and_outstanding_duties(world, gate):
+    native = world.responses[NPM]
+    world.responses[NPM] = 503
+    assert world.open().daily(START) == 'source-outage'
+    world.responses[NPM] = native
+    if gate == 'size':
+        # Today's verified default is much smaller than the one at first sight.
+        root = world.programs / 'changed'
+        root.mkdir(mode=0o700)
+        entry = root / 'opencode'
+        entry.write_bytes(b'p' * 100)
+        entry.chmod(0o500)
+        root.chmod(0o500)
+        pin = replace(world.prior.pin, executable=digest(entry.read_bytes()),
+                      bundle=route.program_bundle.bundle_digest(root, Path('opencode')))
+        root.rename(world.programs / pin.directory)
+        world.active = route.Selection(pin, 'replacement')
+    elif gate == 'sticky':
+        world.attestation = 'absent'
+    elif gate == 'pending':
+        intent = route.Publication('other', world.prior, world.prior.pin, START, START + route.HOUR, START)
+        world.open().journal.save('publication', 'other', intent)
+    else:
+        world.open().journal.save('action', 'other', route.Action('changed', (), 'pending'))
+    result = next_day(world)
+    assert result == {'size': 'unproved', 'sticky': 'changed', 'pending': 'pending', 'rollback': 'pending'}[gate]
+    assert not world.measures and not world.syncs
+
+
+def test_a_later_mixed_outage_closes_a_previously_valid_deferral(world):
+    original = world.responses[TAG]
+    world.responses[TAG] = 503
+    assert world.open().daily(START) == 'source-outage'
+    world.signature_ok = False
+    assert next_day(world) == 'unreachable'
+    world.responses[TAG], world.signature_ok = original, True
+    assert next_day(world) == 'expired'
+    assert len(world.open().missed_targets()) == 1 and not world.measures
+
+
+def test_a_late_second_day_cannot_borrow_time_from_another_look(world):
+    original = world.responses[NPM]
+    world.responses[NPM] = 503
+    assert world.open().daily(START) == 'source-outage'
+    world.responses[NPM] = original
+    look = START + route.DAY
+    world.time = look + timedelta(minutes=10)
+    assert world.open().daily(look) == 'expired'
+    assert world.open().daily(world.time) == 'expired'
+    assert next_day(world) == 'expired'
+    assert not world.measures and not world.syncs

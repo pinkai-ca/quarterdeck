@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import re
+import ssl
 import stat
 import tarfile
 import zlib
@@ -179,6 +180,81 @@ class Missing(Hold):
     pass
 
 
+# Only failures observed at the transport boundary of exact metadata requests.
+ORIGINS = {'native': 'registry.npmjs.org', 'wrapper': 'registry.npmjs.org', 'github': 'api.github.com'}
+
+
+def _transient(cause):
+    return (type(cause) is int and (cause in (408, 429) or 500 <= cause <= 599)
+            or cause in ('timeout', 'connection', 'tls'))
+
+
+@dataclass(frozen=True)
+class Failure:
+    origin: str
+    endpoint: str
+    version: str
+    look: datetime
+    cause: str | int
+
+
+class Temporary(Hold):
+    def __init__(self, cause):
+        super().__init__('unreachable')
+        self.cause = cause
+
+
+@dataclass(frozen=True)
+class NativeProof:
+    npm_sha512: str
+    npm_shasum: str
+    unpacked: int
+    signatures: int
+
+
+@dataclass(frozen=True)
+class HostProof:
+    github_sha256: str
+    github_size: int
+    release_id: int
+    attested: bool
+
+
+@dataclass(frozen=True)
+class Deferral:
+    """Saved as the final daily outcome. A reservation without this outcome grants nothing."""
+
+    version: str
+    first_seen: datetime
+    look: datetime
+    missed_target: datetime
+    failures: tuple[Failure, ...]
+    native: NativeProof | None
+    github: HostProof | None
+    require_attestation: bool
+
+    def confirmed(self, ledger):
+        endpoints = set()
+        for fact in self.failures:
+            if (not isinstance(fact, Failure) or fact.endpoint not in ORIGINS or fact.endpoint in endpoints
+                    or ORIGINS[fact.endpoint] != fact.origin or fact.version != self.version
+                    or fact.look != self.look or fact.look.tzinfo is not UTC or not _transient(fact.cause)
+                    or ledger.outage(self.look, fact.endpoint) != fact):
+                return False
+            endpoints.add(fact.endpoint)
+        return (self.first_seen.tzinfo is UTC and self.first_seen <= self.look and self.look.tzinfo is UTC
+                and self.missed_target == self.look + HOUR and type(self.require_attestation) is bool
+                and bool(endpoints & {'native', 'github'})
+                and (self.native is None and 'native' in endpoints or isinstance(self.native, NativeProof)
+                     and 1 <= self.native.signatures <= 4 and 0 < self.native.unpacked <= LIMIT + META
+                     and re.fullmatch('[a-f0-9]{128}', self.native.npm_sha512)
+                     and re.fullmatch('[a-f0-9]{40}', self.native.npm_shasum))
+                and (self.github is None and 'github' in endpoints or isinstance(self.github, HostProof)
+                     and SHA.fullmatch(self.github.github_sha256) and 0 < self.github.github_size <= LIMIT
+                     and self.github.release_id > 0 and type(self.github.attested) is bool
+                     and (not self.github.attested or self.require_attestation)))
+
+
 BAD = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError,
        tarfile.TarError, zlib.error, EOFError, upstream.qualification.Held)
 
@@ -206,6 +282,14 @@ class Backoff:
             self.journal.save('transport', origin, (status, size, digest))
             self.journal.save('retry', origin, None)
 
+    def record_outage(self, fact):
+        with self.journal.lock(wait=True) as acquired:
+            require(acquired and self.outage(fact.look, fact.endpoint) is None, 'unproved')
+            self.journal.save('outage', (fact.look, fact.endpoint), fact)
+
+    def outage(self, look, endpoint):
+        return self.journal.read('outage', (look, endpoint))
+
     def repeated(self):
         return [origin for origin in self.journal.keys('retry')
                 if (self.journal.read('retry', origin) or (0,))[0] >= 2]
@@ -225,13 +309,23 @@ class Sources:
     ledger: Backoff
     clock: Callable
     confirmation: Callable | None = None
+    discovering: bool = False
 
     def _read(self, url, output, budget, *, confirm=False, asset=False, size=None, npm=False):
         for hop in range(2):
             origin = urlsplit(url).netloc
             require(self.ledger.allowed(origin), 'unreachable')
             try:
-                with self.get(url, timeout=min(10, _left(budget)), proxies={}, redirects=False) as response:
+                timeout = min(10, _left(budget))
+                with ExitStack() as stack:
+                    try:
+                        response = stack.enter_context(self.get(url, timeout=timeout, proxies={}, redirects=False))
+                    except (TimeoutError, ConnectionError, ssl.SSLError) as failure:
+                        if not self.discovering or isinstance(failure, ssl.SSLCertVerificationError):
+                            raise
+                        cause = 'timeout' if isinstance(failure, TimeoutError) else (
+                            'tls' if isinstance(failure, ssl.SSLError) else 'connection')
+                        raise Temporary(cause) from None
                     status = response.status
                     require(type(status) is int)
                     if asset and hop == 0 and status in (302, 307):
@@ -242,6 +336,8 @@ class Sources:
                         continue
                     if status == 404 and confirm:
                         raise Missing()
+                    if self.discovering and _transient(status):
+                        raise Temporary(status)
                     if status in (408, 429) or 500 <= status <= 599:
                         raise Hold('unreachable')
                     require(status == 200, 'unreachable')
@@ -252,7 +348,7 @@ class Sources:
                     if asset or npm:
                         self.ledger.success(origin, status, length, digest)
                     return digest, getattr(response, 'complete', False)
-            except Missing:
+            except (Missing, Temporary):
                 raise
             except (OSError, Hold) as error:
                 if not isinstance(error, Hold) or error.reason == 'unreachable':
@@ -278,15 +374,17 @@ class Sources:
             raise Hold('unreachable') from None
         return data, complete, (urlsplit(url).netloc, 200, body.tell(), digest)
 
-    def latest(self, budget):
+    def latest(self, budget, *, seen=None):
         data, _, log = self._metadata(ROOT + '/latest', budget)
         try:
-            require(data['name'] == 'opencode-ai')
             v = data['version']
             version(v)
         except BAD:
             self.ledger.failure('registry.npmjs.org')
             raise Hold() from None
+        if seen is not None:
+            seen(v)
+        require(data.get('name') == 'opencode-ai' and 'deprecated' not in data)
         if not isinstance(data.get('optionalDependencies'), dict) or PACKAGE not in data['optionalDependencies']:
             self.ledger.failure('registry.npmjs.org')
             raise Hold('unreachable')
@@ -299,7 +397,8 @@ class Sources:
     def _github(self, v, expected, budget, require_attestation):
         data, complete, log = self._metadata(f'{upstream.RELEASE_API}/tags/v{v}', budget,
                                               confirm=expected is not None)
-        require(data['tag_name'] == f'v{v}' and data['html_url'] == f'{upstream.REPOSITORY}/releases/tag/v{v}')
+        require(data['tag_name'] == f'v{v}' and data['html_url'] == f'{upstream.REPOSITORY}/releases/tag/v{v}',
+                'changed' if self.discovering and expected else 'unproved')
         number = data['id']
         require(type(number) is int and number > 0)
         if expected:
@@ -316,13 +415,15 @@ class Sources:
         proof = self.attest(asset, data, remaining=_left(budget))
         require(proof in ('absent', 'verified'))
         require(proof == 'verified' or not (require_attestation or expected and expected.attested
-                                            or 'attestations' in data))
+                                            or 'attestations' in data),
+                'changed' if self.discovering and expected and expected.attested else 'unproved')
         self.ledger.success(*log)
         return asset, number, proof == 'verified'
 
-    def _npm(self, v, expected, budget):
+    def _native(self, v, expected, budget):
         data, _, log = self._metadata(f'{REGISTRY}/{PACKAGE}/{v}', budget, confirm=expected is not None)
-        require(data['name'] == PACKAGE and data['version'] == v, 'mismatch')
+        require(data['name'] == PACKAGE and data['version'] == v,
+                'changed' if self.discovering and expected else 'mismatch')
         if expected and isinstance(data.get('deprecated'), str) and data['deprecated']:
             raise Hold('withdrawn')
         require('deprecated' not in data)
@@ -344,17 +445,81 @@ class Sources:
             sig = base64.b64decode(entry['sig'], validate=True)
             require(sig and self.signature(KEY, payload, sig, remaining=_left(budget)) is True)
         # The registry signature is an integrity check only.
+        return sri, shasum, dist, log
+
+    @staticmethod
+    def _native_proof(sri, shasum, dist):
+        unpacked = dist['unpackedSize']
+        require(type(unpacked) is int and 0 < unpacked <= LIMIT + META)
+        return NativeProof(sri, shasum, unpacked, len(dist['signatures']))
+
+    def _wrapper(self, v, expected, budget):
         root, _, root_log = self._metadata(f'{ROOT}/{v}', budget)
         require(root['name'] == 'opencode-ai' and root['version'] == v, 'mismatch')
         if expected and isinstance(root.get('deprecated'), str) and root['deprecated']:
             raise Hold('withdrawn')
         require('deprecated' not in root)
         require(root['optionalDependencies'][PACKAGE] == v, 'mismatch')
-        unpacked = dist['unpackedSize']
-        require(type(unpacked) is int and 0 < unpacked <= LIMIT + META)
+        return root_log
+
+    def _npm(self, v, expected, budget):
+        sri, shasum, dist, log = self._native(v, expected, budget)
+        root_log = self._wrapper(v, expected, budget)
+        native = self._native_proof(sri, shasum, dist)
         self.ledger.success(*log)
         self.ledger.success(*root_log)
-        return sri, shasum, unpacked
+        return native.npm_sha512, native.npm_shasum, native.unpacked
+
+    def discover(self, v, budget, *, look, prior, require_attestation):
+        """Read all three exact endpoints once. Only a complete account of the outcomes can grant another look."""
+        version(v)
+        reader = replace(self, discovering=True)
+        native = github = None
+        outages, failures = [], []
+        # Delay outage backoff until the second registry endpoint has also had its one reading.
+        for endpoint in ('native', 'wrapper', 'github'):
+            try:
+                if endpoint == 'native':
+                    old = prior.native if prior else None
+                    sri, shasum, dist, log = reader._native(v, old, budget)
+                    native = self._native_proof(sri, shasum, dist)
+                    if old:
+                        require(native.unpacked == old.unpacked, 'changed')
+                        require(native.signatures >= old.signatures, 'changed')
+                    self.ledger.success(*log)
+                elif endpoint == 'wrapper':
+                    self.ledger.success(*reader._wrapper(v, prior, budget))
+                else:
+                    old = prior.github if prior else None
+                    asset, number, verified = reader._github(v, old, budget, require_attestation)
+                    github = HostProof(asset.digest, asset.size, number, verified)
+            except Temporary as error:
+                fact = Failure(ORIGINS[endpoint], endpoint, v, look, error.cause)
+                self.ledger.record_outage(fact)
+                outages.append(fact)
+            except BAD as error:
+                origin = ORIGINS[endpoint]
+                reason = error.reason if isinstance(error, Hold) else 'unreachable'
+                if reason != 'unreachable' or not isinstance(error, Hold):
+                    self.ledger.failure(origin)
+                failures.append(reason)
+        for origin in {fact.origin for fact in outages}:
+            self.ledger.failure(origin)
+        for reason in ('changed', 'withdrawn', 'mismatch'):
+            if reason in failures:
+                raise Hold(reason)
+        require(not failures, 'unreachable')
+        _left(budget)
+        if outages:
+            # Do not re-open a fully observed platform pair on a wrapper-only failure.
+            require(native is None or github is None, 'unreachable')
+            if prior is not None:
+                native = native or prior.native
+                github = github or prior.github
+            return Deferral(v, prior.first_seen if prior else look, look, look + HOUR, tuple(outages),
+                            native, github, require_attestation or bool(github and github.attested))
+        return Identity(v, NATIVE, github.github_sha256, github.github_size, github.release_id,
+                        native.npm_sha512, native.npm_shasum, native.unpacked, github.attested)
 
     def identify(self, v, budget, expected=None, *, require_attestation=False):
         version(v)
@@ -577,6 +742,7 @@ class Candidate:
     look: datetime
     identity: Identity | None = None
     spent: bool = False
+    attempt_look: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -689,12 +855,46 @@ class RouteCheck:
                 trials.append(trial)
         return trials
 
-    def _prepare(self, key, look, end):
+    def missed_targets(self):
+        """Expose the original look, target and cause of every deferral, including after a later pass."""
+        with self._transition():
+            rows = [saved[2] for saved in self.journal.values('daily')
+                    if len(saved) == 3 and saved[1] == 'source-outage']
+        return sorted(rows, key=lambda row: row.look)
+
+    def _previous(self, look):
+        """Only the immediately preceding scheduled UTC day can authorize this day's single claim."""
+        key = 'opencode-' + (look.date() - DAY).isoformat()
+        saved = self.journal.read('daily', key)
+        if (not isinstance(saved, tuple) or len(saved) != 3 or saved[1] != 'source-outage'
+                or not isinstance(saved[2], Deferral)):
+            return None
+        first, _, prior = saved
+        if (prior.look == first and first.date() + DAY == look.date() and look >= prior.missed_target
+                and prior.confirmed(self.sources.ledger)):
+            return prior
+        return None
+
+    def _prepare(self, key, look, end, prior):
         scope = self._scope()
         before = scope.prior.pin.source
         due = look + timedelta(minutes=10)
         budget = _budget(self._remaining(due), self.sources.clock)
-        v = self.sources.latest(budget)
+        fresh = False
+
+        def seen(v):
+            # Even a later rejection of the wrapper cannot turn this version into an unseen candidate.
+            nonlocal fresh
+            with self._transition():
+                name = (NATIVE, v)
+                if self.journal.read('candidate', name) is None:
+                    self.journal.save('candidate', name, Candidate(look, before if v == before.version else None))
+                    fresh = True
+                high = self.journal.read('latest', NATIVE) or before.version
+                if version(v) > version(high):
+                    self.journal.save('latest', NATIVE, v)
+
+        v = self.sources.latest(budget, seen=seen)
         name = (NATIVE, v)
         with self._transition():
             high = self.journal.read('latest', NATIVE) or before.version
@@ -704,16 +904,29 @@ class RouteCheck:
                 else:
                     self._raise(f'opencode-regression-{high}-{v}', 'regression')
                 return 'older'
-            self.journal.save('latest', NATIVE, v)
             claim = self.journal.read('candidate', name)
-            if claim is None:
-                claim = Candidate(look, before if v == before.version else None)
-                self.journal.save('candidate', name, claim)
+            require(isinstance(claim, Candidate))
             if before.attested or claim.identity and claim.identity.attested:
                 self.journal.save('attested', NATIVE, True)
             strongest = self.journal.read('attested', NATIVE) is True
+            if prior and prior.version == v:
+                require(not fresh and prior.first_seen == claim.look)
+                strongest |= prior.require_attestation
+            else:
+                prior = None
+            eligible = (v != before.version and claim.identity is None and claim.spent is False
+                        and claim.attempt_look is None and (fresh or prior is not None))
         try:
-            identity = self.sources.identify(v, budget, claim.identity, require_attestation=strongest)
+            if eligible:
+                identity = self.sources.discover(v, budget, look=look, prior=prior, require_attestation=strongest)
+            else:
+                identity = self.sources.identify(v, budget, claim.identity, require_attestation=strongest)
+            if isinstance(identity, Deferral):
+                self._remaining(due)
+                if identity.native:
+                    self._size(scope, identity.native.unpacked)
+                require(self._scope() == scope and identity.confirmed(self.sources.ledger))
+                return identity
             if claim.identity is not None:
                 require(replace(identity, attested=claim.identity.attested) == claim.identity, 'changed')
             if v == before.version:
@@ -727,6 +940,10 @@ class RouteCheck:
                         self._raise(f'opencode-{v}-{error.reason}', error.reason)
                 return error.reason
             raise
+        if eligible:
+            require(self._scope() == scope)
+            self._size(scope, identity.unpacked)
+            self._remaining(due)
         with self._transition():
             require(self.journal.read('candidate', name) == claim, 'changed')
             if identity.attested:
@@ -738,12 +955,10 @@ class RouteCheck:
                 return 'equal'
             if claim.spent:
                 return 'spent'
-            if claim.look != look:
+            if not eligible:
                 return 'expired'
-            # A cut after this write cannot transfer or qualify the same identity on another day.
-            self.journal.save('candidate', name, replace(claim, spent=True))
-        current_size = (self.programs / scope.prior.pin.directory / 'opencode').stat().st_size
-        require(current_size <= 4 * identity.unpacked and identity.unpacked <= 4 * current_size)
+            require(not self._pending(), 'pending')
+            self.journal.save('candidate', name, replace(claim, spent=True, attempt_look=look))
         pin = stage(self.programs, identity, self.sources, budget, reserve=self.reserve, sync=self.sync)
         self._remaining(due)
         trials = self._qualify(scope, pin, look, end)
@@ -770,6 +985,10 @@ class RouteCheck:
             pass  # only the durable receipt can settle the intent
         return self._recover(publication).result
 
+    def _size(self, scope, unpacked):
+        size = (self.programs / scope.prior.pin.directory / 'opencode').stat().st_size
+        require(size <= 4 * unpacked and unpacked <= 4 * size)
+
     def _pending(self):
         return (any(p.receipt is None for p in self.journal.values('publication'))
                 or any(a.rollback in ('due', 'pending') for a in self.journal.values('action')))
@@ -790,19 +1009,33 @@ class RouteCheck:
                     return saved[1]
                 if self._pending():
                     return 'pending'
+                # This exclusive daily reservation also consumes yesterday's exception before any source read.
                 self.journal.save('daily', key, (look, 'interrupted'))
             try:
-                result = self._prepare(key, look, look + (2 * HOUR if extended_testing is True else HOUR))
+                prior = self._previous(look)
+                result = self._prepare(key, look, look + (2 * HOUR if extended_testing is True else HOUR), prior)
             except BAD as error:
                 result = error.reason if isinstance(error, Hold) else 'unproved'
                 if result in ('changed', 'withdrawn', 'mismatch'):
                     with self._transition():
                         self._raise(key, result)
             with self._transition():
-                recovered = self.journal.read('publication', key)
-                if recovered and recovered.receipt and result == 'pending':
-                    result = recovered.result
-                self.journal.save('daily', key, (look, result))
+                if isinstance(result, Deferral):
+                    claim = self.journal.read('candidate', (NATIVE, result.version))
+                    if (claim == Candidate(result.first_seen) and not self._pending()
+                            and self.journal.read('daily', key) == (look, 'interrupted')):
+                        if result.require_attestation:
+                            self.journal.save('attested', NATIVE, True)
+                        # This single durable write both ends the failed look and grants the next one.
+                        self.journal.save('daily', key, (look, 'source-outage', result))
+                        result = 'source-outage'
+                    else:
+                        result = 'unproved'
+                if result != 'source-outage':
+                    recovered = self.journal.read('publication', key)
+                    if recovered and recovered.receipt and result == 'pending':
+                        result = recovered.result
+                    self.journal.save('daily', key, (look, result))
         self._actions()
         return result
 

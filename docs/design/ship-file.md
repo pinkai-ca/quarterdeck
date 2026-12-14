@@ -118,6 +118,31 @@ A later discovery still checks the recorded identity. Generated results
 cannot qualify a live release or authorize a move. Staged per-pool
 qualification and a measured native verifier remain outstanding.
 
+**Temporary source outages before a pair is established.** An unspent
+candidate may use the next scheduled UTC day only when the previous daily
+outcome records a confirmed outage. The source ledger must agree on the
+exact endpoint, origin, version, look and cause. Qualifying causes are
+connection failures, timeouts or TLS transport failures while opening a
+request, HTTP 408, HTTP 429 and HTTP 5xx. A certificate verification failure,
+404, redirect, incomplete or malformed data, failed verification or missing
+evidence keeps the candidate held. This applies even when the other source
+had a confirmed outage. Once both platform identities are established,
+a wrapper outage cannot authorize another attempt.
+
+The final daily write records the deferral and the verified partial source
+identities together. An interrupted look grants nothing. The next daily
+reservation consumes the opportunity before any requests. That look
+rechecks both sources against the saved identities, the strongest proof,
+the current default and outstanding publication and restoration duties.
+A changed identity raises an alarm. A newer release supersedes the old
+opportunity permanently. Another deferral requires fresh evidence under
+the same conditions. The watch never starts discovery.
+
+The candidate retains its first-seen time. The adapter's `missed_targets()`
+reading lists every deferred look with its original one-hour target and
+cause, even after success. Only the new scheduled look supplies the budget
+for an eligible attempt. A later pass gives no credit to an earlier day.
+
 A publication receipt binds the exact prior, new pin, generation, key and
 original UTC publication time. Lost replies use read-only receipt lookup.
 The caller supplies the durable journal and hourly entries during the next
