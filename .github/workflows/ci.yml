@@ -13,7 +13,8 @@ permissions:
 jobs:
   ubuntu:
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    # Allow more time for Python 3.12, which timed out at 99% after 45m15s.
+    timeout-minutes: ${{ matrix.python == '3.12' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:
