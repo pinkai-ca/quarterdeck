@@ -184,13 +184,164 @@ def test_the_first_binding_stands_for_both_writers(waiter, first, second):
     assert w.saved.read_bytes() == saved and w.saved.stat().st_ino == stamp, 'never replaced'
 
 
-def test_an_existing_binding_of_other_bytes_is_never_overwritten(waiter):
+def test_an_existing_well_formed_binding_of_other_evidence_is_never_overwritten(waiter):
     w = waiter
-    w.saved.parent.mkdir(parents=True, exist_ok=True)
-    w.saved.write_text('{"format": 1, "synthetic": "earlier"}\n')
+    offer(w)
+    conflicting = json.dumps(dict(json.loads(w.saved.read_text()), process_start='1')) + '\n'
+    w.saved.write_text(conflicting)
     offer(w)
     service_bind(w)
-    assert json.loads(w.saved.read_text()) == {'format': 1, 'synthetic': 'earlier'}
+    assert w.saved.read_text() == conflicting
+
+
+# -- a malformed binding is restored by a later proven write -------------------------------------------------------
+
+def marker_of(w):
+    return inbox_watch._attempt_marker(w.seat.ship.runtime, w.registration['generation'])
+
+
+def proved_bytes(w):
+    """The complete binding this waiter proves, published once and then taken back off the name."""
+    offer(w)
+    raw = w.saved.read_bytes()
+    w.saved.unlink()
+    return raw
+
+
+def leftovers(w):
+    return sorted(p.name for p in w.saved.parent.iterdir() if p.name != w.saved.name)
+
+
+@pytest.mark.parametrize('writer', ['offer', 'service'])
+@pytest.mark.parametrize('kind', ['empty', 'cut short', 'not an object', 'missing fields'])
+def test_a_malformed_binding_is_replaced_by_a_newly_proved_complete_one(waiter, writer, kind):
+    w = waiter
+    raw = proved_bytes(w)
+    malformed = {'empty': b'', 'cut short': raw[:len(raw) // 2], 'not an object': b'[1]\n',
+                 'missing fields': b'{"format": 1, "synthetic": "earlier"}\n'}[kind]
+    w.saved.write_bytes(malformed)
+    assert claude_watch.retained_binding(w.path, marker_of(w)) is None, 'malformed bytes are no binding'
+    (offer if writer == 'offer' else service_bind)(w)
+    assert w.saved.read_bytes() == raw and claude_watch.retained_binding(w.path, marker_of(w))[:2] == (CALL, TASK)
+    assert leftovers(w) == []
+
+
+@pytest.mark.parametrize('writer', ['offer', 'service'])
+def test_a_proved_binding_is_preserved_as_it_stands(waiter, writer):
+    w = waiter
+    offer(w)
+    before, inode = w.saved.read_bytes(), w.saved.stat().st_ino
+    (offer if writer == 'offer' else service_bind)(w)
+    assert w.saved.read_bytes() == before and w.saved.stat().st_ino == inode
+
+
+def at_publication(w, monkeypatch, act):
+    """ACT runs just before the writer's re-read at publication (its second look at the name)."""
+    real = type(w.seat.harness).inbox_watch_binding_state
+    looks = []
+
+    def state(self, path, marker):
+        looks.append(path)
+        if len(looks) == 2:
+            act(path)
+        return real(self, path, marker)
+    monkeypatch.setattr(type(w.seat.harness), 'inbox_watch_binding_state', state)
+    return looks
+
+
+@pytest.mark.parametrize('how', ['renamed into place', 'rewritten in place'])
+def test_a_good_winner_at_publication_stands(waiter, monkeypatch, how):
+    w = waiter
+    raw = proved_bytes(w)
+    winner = (json.dumps(dict(json.loads(raw), synthetic='winner')) + '\n').encode()
+    w.saved.write_bytes(b'')
+
+    def win(path):
+        if how == 'renamed into place':
+            other = path.with_name('.synthetic-winner')
+            other.write_bytes(winner)
+            os.replace(other, path)
+        else:
+            path.write_bytes(winner)
+    looks = at_publication(w, monkeypatch, win)
+    offer(w)
+    assert len(looks) == 2 and w.saved.read_bytes() == winner and leftovers(w) == []
+
+
+def test_other_malformed_bytes_written_at_publication_stand(waiter, monkeypatch):
+    w = waiter
+    proved_bytes(w)
+    w.saved.write_bytes(b'')
+    at_publication(w, monkeypatch, lambda path: path.write_bytes(b'{"format": 1'))
+    offer(w)
+    assert w.saved.read_bytes() == b'{"format": 1' and leftovers(w) == []
+
+
+def test_a_malformed_binding_gone_at_publication_is_linked_once(waiter, monkeypatch):
+    w = waiter
+    raw = proved_bytes(w)
+    w.saved.write_bytes(b'')
+    at_publication(w, monkeypatch, lambda path: path.unlink())
+    offer(w)
+    assert w.saved.read_bytes() == raw and leftovers(w) == []
+
+
+@pytest.mark.parametrize('doubt', ['a link', 'a fifo', 'a folder', 'past the bound', 'a second name', 'unreadable'])
+def test_a_binding_read_in_doubt_is_never_replaced(waiter, doubt):
+    w = waiter
+    proved_bytes(w)
+    folder = w.saved.parent
+    if doubt == 'a link':
+        (folder / '.synthetic-target').write_bytes(b'')
+        w.saved.symlink_to(folder / '.synthetic-target')
+    elif doubt == 'a fifo':
+        os.mkfifo(w.saved)
+    elif doubt == 'a folder':
+        w.saved.mkdir()
+    elif doubt == 'past the bound':
+        w.saved.write_bytes(b'{' + b' ' * claude_watch.BINDING_BOUND + b'}')
+    elif doubt == 'a second name':
+        w.saved.write_bytes(b'')
+        os.link(w.saved, folder / '.synthetic-second-name')
+    else:
+        w.saved.write_bytes(b'')
+        w.saved.chmod(0)
+    before = os.lstat(w.saved)
+    others = leftovers(w)
+    try:
+        offer(w)
+        service_bind(w)
+        after = os.lstat(w.saved)
+    finally:
+        if doubt == 'unreadable':
+            w.saved.chmod(0o600)
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    assert leftovers(w) == others, 'no temporary is left'
+
+
+def test_a_malformed_binding_is_not_replaced_by_bytes_the_reader_would_not_prove(waiter, monkeypatch):
+    w = waiter
+    proved_bytes(w)
+    w.saved.write_bytes(b'')
+    monkeypatch.setattr(claude_watch, 'BINDING_BOUND', 8)  # the new binding is larger than the reader would take
+    offer(w)
+    service_bind(w)
+    assert w.saved.read_bytes() == b'' and leftovers(w) == []
+
+
+def test_the_reader_and_the_writer_judge_a_binding_by_one_rule(waiter):
+    w = waiter
+    raw = proved_bytes(w)
+    marker = marker_of(w)
+    assert claude_watch.binding_verdict(raw, marker)[0] == 'proved'
+    assert claude_watch.binding_verdict(raw[:-2], marker) == ('malformed', None)
+    assert claude_watch.binding_verdict(b'', marker) == ('malformed', None)
+    conflicting = (json.dumps(dict(json.loads(raw), process_start='1')) + '\n').encode()
+    assert claude_watch.binding_verdict(conflicting, marker) == ('conflicting', None)
+    w.saved.write_bytes(conflicting)
+    assert claude_watch.retained_binding(w.path, marker) is None, 'a conflicting binding is retained by no one'
+    w.saved.write_bytes(raw)
+    assert claude_watch.retained_binding(w.path, marker) == claude_watch.binding_verdict(raw, marker)[1]
 
 
 def test_a_concurrent_winner_at_publication_stands_and_no_temporary_is_left(waiter, monkeypatch):

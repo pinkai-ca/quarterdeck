@@ -428,10 +428,15 @@ def retain_binding(seat, *, waiter=None):
 
     ``waiter`` (pid, process start, generation) is the seat's own waiting process binding its offer (retain_offered):
     then it acts only for that generation, and only where the canonical watch file, its proof companion and the
-    generation's unoffered marker, read here, all name that very process. The service passes none."""
+    generation's unoffered marker, read here, all name that very process. The service passes none.
+
+    Only a well-formed binding of this generation's evidence counts as present, as its reader judges it (the
+    adapter's inbox_watch_binding_state): a proved one or a conflicting well-formed one stands, and so does anything
+    read in doubt. One that is malformed, empty or cut short, is replaced by a newly proved complete one (_publish)."""
     adapter = seat.harness
     binding_dir = getattr(adapter, 'inbox_watch_binding_dir', None)
-    if not callable(binding_dir):
+    binding_state = getattr(adapter, 'inbox_watch_binding_state', None)
+    if not callable(binding_dir) or not callable(binding_state):
         return
     runtime = seat.ship.runtime
     try:
@@ -444,8 +449,12 @@ def retain_binding(seat, *, waiter=None):
         if record is None:
             return
         folder = binding_dir(record)
-        if folder is None or (folder / f'{token}.json').exists():
+        if folder is None:
             return
+        name = f'{token}.json'
+        found, malformed = binding_state(folder / name, evidence)
+        if found not in ('absent', 'malformed'):
+            return  # a proved or conflicting well-formed binding stands; doubt binds nothing
         launched = seat.launched()
         if launched is None:
             return
@@ -467,8 +476,12 @@ def retain_binding(seat, *, waiter=None):
                 or record_fingerprint(record) != before):
             return
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        data = dict(format=1, **acknowledgement, **evidence)
-        _publish_once(folder, f'{token}.json', json.dumps(data) + '\n')
+        text = json.dumps(dict(format=1, **acknowledgement, **evidence)) + '\n'
+        if found == 'absent':
+            _publish(folder, name, text)
+        elif adapter.inbox_watch_binding_proves(text, evidence):  # replace malformed bytes only with a binding
+            _publish(folder, name, text, malformed=malformed,
+                     reread=lambda: binding_state(folder / name, evidence))
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError, ShipError):
         return  # incomplete evidence is never a binding
 
@@ -476,14 +489,20 @@ def retain_binding(seat, *, waiter=None):
 OFFER_RECORD_BOUND = 32 * 1024 * 1024  # the largest record a waiter parses at its offer; the desk's measured 19.7 MB
 
 
-def _publish_once(folder, name, text):
-    """Publish NAME in FOLDER once and whole, never replacing it: the complete bytes are written to an exclusive
-    temporary file (hidden, and no '.json', so no reader lists it), closed, then hard-linked to NAME, which fails
-    where any binding is already there, a concurrent writer's included, and that first one stands. The temporary is
-    removed. An interrupted write leaves at most a temporary, never a partial binding. Like every ordinary write
-    (durable.replace_file) nothing is synced: an operating-system crash or power cut can lose a recent binding."""
+def _publish(folder, name, text, *, malformed=None, reread=None):
+    """Publish NAME in FOLDER whole: the complete bytes are written to an exclusive temporary file (hidden, and no
+    '.json', so no reader lists it) and closed, then
+    - where NAME was absent (MALFORMED None), hard-linked to NAME, which fails where any binding is already there, a
+      concurrent writer's included, and that first one stands;
+    - where NAME held malformed bytes (MALFORMED: the identity of the file read then), renamed over NAME only where
+      REREAD, at publication, still finds that very malformed file; where NAME is absent by then, the hard link
+      once, as above; anything else there stands untouched: a well-formed winner, a changed file, doubt.
+    The temporary is removed. An interrupted write leaves at most a temporary, never a partial binding. Like every
+    ordinary write (durable.replace_file) nothing is synced: an operating-system crash or power cut can lose a recent
+    binding. Both writers, the service and the seat's own waiter, publish under the seat's post admission, so neither
+    replaces what the other wrote between the re-read and the rename; a process outside it is not held off."""
     target = folder / name
-    if os.path.lexists(target):
+    if malformed is None and os.path.lexists(target):
         return
     temporary = folder / f'.{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp'
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -498,6 +517,13 @@ def _publish_once(folder, name, text):
                 written += step
         finally:
             os.close(descriptor)
+        if malformed is not None:
+            found, identity = reread()
+            if found == 'malformed' and identity == malformed:
+                os.replace(temporary, target)  # that very malformed file, and nothing written since, is replaced
+                return
+            if found != 'absent':
+                return  # a well-formed winner, a changed file or doubt stands
         try:
             os.link(temporary, target, follow_symlinks=False)
         except FileExistsError:

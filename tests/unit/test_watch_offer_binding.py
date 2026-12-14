@@ -67,3 +67,45 @@ def test_only_a_declared_seats_inbox_wait_is_given_a_binder(monkeypatch, declare
         monkeypatch.setattr(ship, 'seat', lambda name: SimpleNamespace(role='desk'), raising=False)
     assert cli.cmd_inbox(args) is None
     assert ('bind' in seen) is declared
+
+
+
+def _calls(path, called):
+    """Each call named CALLED in PATH: (the enclosing function's name, whether a `with` of post admission encloses it)."""
+    import ast
+    from pathlib import Path
+
+    found = []
+
+    def admitted(item):
+        call = item.context_expr
+        return (isinstance(call, ast.Call) and (getattr(call.func, 'attr', None) == 'admission'
+                                                or getattr(call.func, 'id', None) == 'admission'))
+
+    def visit(node, function, inside):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, (ast.With, ast.AsyncWith)) and any(admitted(item) for item in node.items):
+            inside = True
+        if isinstance(node, ast.Call) and (getattr(node.func, 'attr', None) or getattr(node.func, 'id', None)) == called:
+            found.append((function, inside))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function, inside)
+    visit(ast.parse(Path(path).read_text()), None, False)
+    return found
+
+
+def test_both_production_binding_writers_publish_under_the_seats_post_admission():
+    """Statically: the service's pass calls retain_binding inside post.admission, and the waiter reaches it only
+    through retain_offered, the binder cli gives wait_batch, which calls it inside the same admission. So neither
+    writer replaces what the other wrote between a malformed binding's re-read and its rename (inbox_watch._publish)."""
+    from pathlib import Path
+
+    root = Path(post.__file__).parent
+    callers = {path.relative_to(root).as_posix(): found for path in root.rglob('*.py')
+               if (found := _calls(path, 'retain_binding'))}
+    assert callers == {'service.py': [('jailed_watches', True)], 'inbox_watch.py': [('retain_offered', False)]}
+    offered = {path.relative_to(root).as_posix(): found for path in root.rglob('*.py')
+               if (found := _calls(path, 'retain_offered'))}
+    assert list(offered) == ['cli.py'] and len(offered['cli.py']) == 1, 'only as the binder cli gives the waiter'
+    assert _calls(root / 'post.py', 'bind') == [('wait_batch', True)], 'the binder runs inside the admission'

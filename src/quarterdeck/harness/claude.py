@@ -4574,6 +4574,14 @@ class ClaudeHarness(Harness):
         """Opt into durable watch evidence and locate the bindings beside this record."""
         return claude_watch.bindings_path(record)
 
+    def inbox_watch_binding_state(self, path: Path, marker: dict):
+        """What stands at a binding's name, as its reader judges it (claude_watch.binding_state)."""
+        return claude_watch.binding_state(path, marker)
+
+    def inbox_watch_binding_proves(self, text: str, marker: dict) -> bool:
+        """New binding text would itself be retained by the reader (claude_watch.binding_proves)."""
+        return claude_watch.binding_proves(text, marker)
+
     def inbox_watch_acknowledgement(self, record, launch, registered, previous, *, bound=None):
         binding = self.binding(record)
         if binding.measured('watch', launch.version) != LINKED_VERSION:

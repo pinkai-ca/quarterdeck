@@ -280,20 +280,65 @@ def joined_launches(record, binding=None, gate=None):
     return None
 
 
-def retained_binding(record, marker):
-    """The accepted generation's exact native acknowledgement, from the saved metadata only."""
+BINDING_BOUND = 4096  # a saved binding's metadata bound: retained_binding reads no more of it
+
+
+def binding_verdict(raw, marker):
+    """A saved binding's bytes as retained_binding judges them, one rule for its reader and its writer:
+    ('proved', reading) where they are a binding of the marker's own registration evidence, with the reading
+    retained_binding returns; ('conflicting', None) where they are a well-formed binding of other evidence; and
+    ('malformed', None) otherwise: empty, cut short, not UTF-8 or JSON, or a field missing or ill-formed. A marker
+    without its registration fields raises KeyError: doubt, never a verdict."""
     from .claude_background import native_task_id
 
+    expected = [marker[key] for key in REGISTRATION_FIELDS]
+    try:
+        data = json.loads(raw.decode('utf-8'))
+        if not (type(data.get('format')) is int and data['format'] == 1
+                and all(key in data for key in REGISTRATION_FIELDS)
+                and native_task_id(data.get('call')) and native_task_id(data.get('task'))):
+            return 'malformed', None
+        reading = data['call'], data['task'], _timestamp(data['called_at']), _timestamp(data['acknowledged_at'])
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return 'malformed', None
+    if [data[key] for key in REGISTRATION_FIELDS] != expected:
+        return 'conflicting', None
+    return 'proved', reading
+
+
+def binding_state(path, marker):
+    """What stands at a binding's name, for its writer: ('absent', None); ('doubt', None) where it cannot be read
+    whole within BINDING_BOUND as this user's own regular file with no other name (record_file, as retained_binding
+    reads it), or any other read error; otherwise binding_verdict's verdict and the identity of the very file read
+    (device, inode, size, modification and change times, from the fstat it was read through)."""
+    try:
+        raw, opened = record_file.read_bytes(path, BINDING_BOUND)
+    except FileNotFoundError:
+        return 'absent', None
+    except OSError:
+        return 'doubt', None
+    return (binding_verdict(raw, marker)[0],
+            (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns))
+
+
+def binding_proves(text, marker):
+    """New binding text, whole, would itself be retained: within BINDING_BOUND and proved by binding_verdict."""
+    try:
+        raw = text.encode('utf-8')
+        return len(raw) <= BINDING_BOUND and binding_verdict(raw, marker)[0] == 'proved'
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
+def retained_binding(record, marker):
+    """The accepted generation's exact native acknowledgement, from the saved metadata only (binding_verdict)."""
     folder = bindings_path(record)
     token = marker.get('generation')
     if folder is None or not isinstance(token, str) or re.fullmatch(r'[0-9a-f]{32}', token) is None:
         return None
     try:
-        data = json.loads(_metadata(folder / f'{token}.json'))
-        if (type(data.get('format')) is int and data['format'] == 1
-                and all(data[key] == marker[key] for key in REGISTRATION_FIELDS)
-                and native_task_id(data.get('call')) and native_task_id(data.get('task'))):
-            return data['call'], data['task'], _timestamp(data['called_at']), _timestamp(data['acknowledged_at'])
+        verdict, reading = binding_verdict(record_file.read_bytes(folder / f'{token}.json', BINDING_BOUND)[0], marker)
+        return reading if verdict == 'proved' else None
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         pass
     return None
