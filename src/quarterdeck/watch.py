@@ -1357,6 +1357,11 @@ class Collection:
     request_rows: list | None = None
     pending_work: bool = False
 
+    def copy_for_post(self):
+        """Keep the resolved seats but isolate the state a post refresh updates."""
+        return replace(self, steps={name: list(ran) for name, ran in self.steps.items()},
+                       contexts={name: dict(ctx) for name, ctx in self.contexts.items()})
+
 
 def _held_line(name: str, error: Exception) -> str:
     text = str(error)[:200]

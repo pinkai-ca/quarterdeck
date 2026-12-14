@@ -435,7 +435,16 @@ def prepare(ship, tmux, framework, store, attempts, kept, door_seats, line_only,
             return None, kept
     else:
         collection = kept
-        facts = watch.refresh_post(kept, store=store, attempts=attempts, door_seats=door_seats, current=ship)
+        current, declared = watch.reading_ship(ship)
+        options = {}
+        if declared is None:
+            if not isinstance(kept, watch.Collection):
+                return None, kept
+            # Block ownership reload without replacing the last resolved seats
+            # or changing their retained post state on an incomplete reading.
+            collection = kept.copy_for_post()
+            options['current'] = current
+        facts = watch.refresh_post(collection, store=store, attempts=attempts, door_seats=door_seats, **options)
         if facts is None:
             return None, kept
     headline = headlines.cache_document(facts) if isinstance(facts, watch.Facts) else None
