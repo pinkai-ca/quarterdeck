@@ -38,6 +38,7 @@ from . import pending as pending_delivery, delivery_record
 from . import accounting_health, credential, durable, idle, install, machine, move_hold, post, post_dir, presentation, quota, record_owner, recovery, servicectl, ship as shipmod, ship_locks, standing
 from .door import CONFIRM_SECONDS, PROVIDER_WAIT_ALARM, Door
 from .harness.base import record_fingerprint
+from .harness.record_presence import source_present
 from .harness.capabilities import provider_wait_reader, validate_effort, validate_mode
 from . import ledger
 from .ledger import Ledger
@@ -3652,13 +3653,17 @@ class Service:
                 pool = (launched.pool if (record == current and launched and launch_pool_refusal(seat, launched) is None)
                         else UNKNOWN)
                 stamp, evidence = None, None
-                if owned.reader is None and not owned.transient:
-                    # law: every-turn-accounted -- a record whose reader is unknown is settled once
-                    try:
-                        stamp = (owned.name, record_fingerprint(record))
-                    except OSError:
-                        stamp = None  # unreadable metadata: the ordinary transient path below
-                    if stamp is not None:
+                try:
+                    stamp = ledger.record_stamp(owned)
+                    if not owned.transient and not stamp[1][0][0] and source_present(str(record)) is False:
+                        # Only metadata proves absence. A registry failure, permissions error or
+                        # unsupported representation still follows its own ordinary error path.
+                        errors.pop(record, None)
+                        marks.pop(record, None)
+                        reads.append((record, pool, stamp, None, (), None, None, ledger.GONE_EVIDENCE))
+                        continue
+                    if owned.reader is None and not owned.transient:
+                        # law: every-turn-accounted -- a record whose reader is unknown is settled once
                         errors.pop(record, None)
                         if empty_record(stamp[1]):
                             reads.append((record, pool, stamp, None, (), None, None, None))  # no turns, whatever reads it
@@ -3669,8 +3674,6 @@ class Service:
                                                           error=owned.reason, settled=True)))
                             reads.append((record, pool, stamp, None, (), owned.reason, None, settlement))
                         continue
-                try:
-                    stamp = ledger.record_stamp(owned)
                     # The launches joined to this record. A down seat or a newer launch of another record does not move it.
                     launch = self.ledger.provenance.owning_launch(prepared[0], record)
                     framework, mark = admission_keys.accounting_keys(seat, owned, reader_keys, stamp)
@@ -3685,7 +3688,9 @@ class Service:
                         holds.pop(record)
                     checkpoint = self.ledger.accounting_evidence(
                         seat.name, stamp, owned.reason, launch, framework)
-                    if checkpoint is not None and self.ledger.accounted(record, checkpoint):
+                    # Even a restored file matching the last checkpoint must clear its absence notice.
+                    if (checkpoint is not None and self.ledger.accounted(record, checkpoint)
+                            and self.ledger.settled(record) is None):
                         marks[record] = mark
                         continue
                     prior = errors.get(record)
@@ -3741,9 +3746,21 @@ class Service:
                     marks.pop(changed, None)
                 meter = meters.get(seat.name)
                 for record, pool, stamp, state, turns, error, reader, settlement in reads:
+                    if settlement == ledger.GONE_EVIDENCE:
+                        if notice := book.note_absence(record, seat.name, pool):
+                            message, new = notice
+                            notices.append(("error", dict(step="account", seat=seat.name, record=record.name,
+                                                          error=message, settled=True, newly_gone=new)))
+                        continue
                     if record in projections:
                         book.save_projection_usage(record, projections[record])
                     if error is not None:
+                        # A failed probe has its own notice above. It cannot prove that a missing
+                        # file returned, so keep the absence and the last successful checkpoint.
+                        if stamp is None or not stamp[1][0][0]:
+                            prior = book.settled(record)
+                            if prior and prior[1] in (ledger.GONE_EVIDENCE, ledger.NEW_LOSS):
+                                continue
                         book.mark_accounted(record, None)
                         book.mark_record(record, seat.name, pool, error, commit=False, evidence=settlement)
                         if record in spans:  # law: every-turn-accounted: what was never read is shown, not guessed
@@ -3778,7 +3795,8 @@ class Service:
                                 meters[seat.name] = meter.next_turn(turns[-1].started, turns[-1].ended)
                             notices.append(("ledger", dict(seat=seat.name, record=record.name, turns=written)))
                     if incomplete or not span_remains:
-                        book.mark_record(record, seat.name, pool, incomplete, commit=False)
+                        seen = ledger.PRESENT_INCOMPLETE if incomplete and stamp[1][0][0] else None
+                        book.mark_record(record, seat.name, pool, incomplete, commit=False, evidence=seen)
                     if complete:
                         book.clear_unread_span(record, commit=False)
                     if not span_remains or record in held:

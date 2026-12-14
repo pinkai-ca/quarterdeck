@@ -32,6 +32,12 @@ def test_disk_pressure_is_still_a_named_failure(drydock: Path, monkeypatch):
     assert not check.passed and check.detail == 'nearly full: synthetic-root 95%'
 
 
+def inventory(rows=0, empty=0, unproved=0, new=0, unreadable=0, spans=0, unknown=0):
+    return (f'{rows} gone with ledger rows · {empty} gone without ledger rows'
+            f' · {unproved} completeness unproved · {new} newly gone · {unreadable} unreadable'
+            f' · {spans} gone with unread spans · {unknown} gone with unknown span coverage')
+
+
 def test_doctor_counts_only_distinct_absent_native_record_sources(drydock, capsys, monkeypatch):
     runtime = load(drydock).runtime
     home = runtime / 'seats' / 'private-seat' / 'home'
@@ -61,7 +67,7 @@ def test_doctor_counts_only_distinct_absent_native_record_sources(drydock, capsy
     monkeypatch.setattr(Path, 'stat', read)
     _, out = run(capsys, '--ship', str(drydock), 'doctor')
     [line] = [line for line in out.splitlines() if 'native records' in line]
-    assert line == 'FAIL  native records · 1 missing · 1 unreadable'
+    assert line == 'FAIL  native records · ' + inventory(rows=1, unproved=1, unreadable=1, spans=1)
 
 
 def test_doctor_distinguishes_an_unreadable_ledger_from_missing_records(tmp_path):
@@ -70,17 +76,17 @@ def test_doctor_distinguishes_an_unreadable_ledger_from_missing_records(tmp_path
     assert not result.passed and result.detail == 'ledger record inventory unreadable'
 
 
-def test_a_missing_record_known_only_from_launches_is_pruned_when_fully_counted(tmp_path):
+def test_a_missing_record_known_only_from_launches_has_no_ledger_rows(tmp_path):
     source = tmp_path / 'absent.jsonl'
     at = datetime(2026, 12, 11, tzinfo=timezone.utc)
     with Ledger(tmp_path / 'ledger.sqlite') as book:
         assert book.provenance.remember(source, 'private-seat', 'sample', at)
         assert book.provenance.remember(source, 'private-seat', 'sample', at + timedelta(hours=1))
     result = doctor.native_record_check(tmp_path)
-    assert result.passed and result.detail == '0 missing · 0 unreadable · 1 pruned after counting'
+    assert result.passed and result.detail == inventory(empty=1)
 
 
-def test_a_gone_record_with_no_unread_span_is_pruned_after_counting(tmp_path):
+def test_no_unread_span_alone_cannot_prove_complete_counting(tmp_path):
     source = tmp_path / 'absent.jsonl'
     with Ledger(tmp_path / 'ledger.sqlite') as book:
         book.mark_unread_span(source, 'private-seat', 'sample', 10, 8, '2026-11-09T00:00:00+00:00')
@@ -90,7 +96,7 @@ def test_a_gone_record_with_no_unread_span_is_pruned_after_counting(tmp_path):
             (str(source),))
         book.db.commit()
     result = doctor.native_record_check(tmp_path)
-    assert result.passed and result.detail == '0 missing · 0 unreadable · 1 pruned after counting'
+    assert result.passed and result.detail == inventory(rows=1, unproved=1)
 
 
 def test_a_gone_record_with_an_unread_span_stays_missing(tmp_path):
@@ -98,7 +104,7 @@ def test_a_gone_record_with_an_unread_span_stays_missing(tmp_path):
     with Ledger(tmp_path / 'ledger.sqlite') as book:
         book.mark_unread_span(source, 'private-seat', 'sample', 10, 8, '2026-11-09T00:00:00+00:00')
     result = doctor.native_record_check(tmp_path)
-    assert not result.passed and result.detail == '1 missing · 0 unreadable'
+    assert not result.passed and result.detail == inventory(empty=1, spans=1)
 
 
 def test_a_gone_record_with_a_projection_span_stays_missing(tmp_path):
@@ -107,7 +113,7 @@ def test_a_gone_record_with_a_projection_span_stays_missing(tmp_path):
         book.mark_unread_span(source, 'private-seat', 'sample', 10, 8, '2026-11-09T00:00:00+00:00',
                               resource='physical lines', unit='lines')
     result = doctor.native_record_check(tmp_path)
-    assert not result.passed and result.detail == '1 missing · 0 unreadable'
+    assert not result.passed and result.detail == inventory(empty=1, spans=1)
 
 
 @pytest.mark.parametrize('dropped', ['unread_spans', 'unread_projection_spans'])
@@ -120,19 +126,32 @@ def test_a_gone_record_stays_missing_when_the_ledger_cannot_tell_its_span(tmp_pa
         book.db.execute(f'DROP TABLE {dropped}')
         book.db.commit()
     result = doctor.native_record_check(tmp_path)
-    assert not result.passed and result.detail == '1 missing · 0 unreadable'
+    assert not result.passed and result.detail == inventory(rows=1, unproved=1, unknown=1)
 
 
-def test_pruned_records_are_reported_apart_from_records_still_unread(tmp_path):
-    pruned, unread = tmp_path / 'pruned.jsonl', tmp_path / 'unread.jsonl'
+def test_a_previous_checkpoint_is_reported_without_guessing_why_the_source_is_gone(tmp_path):
+    checked = tmp_path / 'absent.jsonl'
+    with Ledger(tmp_path / 'ledger.sqlite') as book:
+        book.db.execute(
+            "INSERT INTO turns (record, turn, seat, pool, order_id) VALUES (?, 1, 'private-seat', 'sample', '')",
+            (str(checked),))
+        book.mark_accounted(checked, 'synthetic evidence')
+        book.db.commit()
+    result = doctor.native_record_check(tmp_path)
+    assert not result.passed and result.detail == inventory(rows=1, new=1)
+
+
+def test_absence_with_and_without_a_checkpoint_is_reported_separately(tmp_path):
+    checked, unread = tmp_path / 'checked.jsonl', tmp_path / 'unread.jsonl'
     with Ledger(tmp_path / 'ledger.sqlite') as book:
         book.db.executemany(
             "INSERT INTO turns (record, turn, seat, pool, order_id) VALUES (?, 1, 'private-seat', 'sample', '')",
-            [(str(pruned),), (str(unread),)])
+            [(str(checked),), (str(unread),)])
+        book.mark_accounted(checked, 'synthetic evidence')
         book.mark_unread_span(unread, 'private-seat', 'sample', 10, 8, '2026-11-09T00:00:00+00:00')
         book.db.commit()
     result = doctor.native_record_check(tmp_path)
-    assert not result.passed and result.detail == '1 missing · 0 unreadable · 1 pruned after counting'
+    assert not result.passed and result.detail == inventory(rows=2, unproved=1, new=1, spans=1)
 
 
 def test_doctor_reads_a_ledger_without_launch_or_accounting_tables(tmp_path):
@@ -145,7 +164,7 @@ def test_doctor_reads_a_ledger_without_launch_or_accounting_tables(tmp_path):
             book.execute(f'INSERT INTO {table} (record) VALUES (?)', (str(source),))
     before = path.read_bytes()
     result = doctor.native_record_check(tmp_path)
-    assert not result.passed and result.detail == '1 missing · 0 unreadable'
+    assert not result.passed and result.detail == inventory(rows=1, unproved=1, unknown=1)
     assert path.read_bytes() == before
 
 
@@ -162,7 +181,7 @@ def test_doctor_reports_an_unsupported_codex_representation_as_unreadable(tmp_pa
     with Ledger(runtime / 'ledger.sqlite') as book:
         book.mark_record(path, 'private-seat', 'sample', 'synthetic old reading')
     result = doctor.native_record_check(runtime)
-    assert not result.passed and result.detail == '0 missing · 1 unreadable'
+    assert not result.passed and result.detail == inventory(unreadable=1)
 
 
 def test_the_drydock_passes_every_check_on_a_machine_that_runs_the_tests(drydock: Path, capsys):

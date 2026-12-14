@@ -89,31 +89,16 @@ def checks(ship: Ship) -> list[Check]:
         found.append(Check("service", alive, "alive" if alive else "down; qd up starts it"))
         if not alive and (reason := shutdown.startup_diagnosis(ship.runtime)):
             found.append(Check("delivery startup", False, reason))
-        if (records := native_record_check(ship.runtime)) is not None:
-            found.append(records)
+    found.append(native_record_check(ship.runtime))
     low = watch.disks([ship.runtime, ship.workspace, Path(tempfile.gettempdir())])
     found.append(Check("disk", not low, "room on every filesystem the ship writes to" if not low
                        else "nearly full: " + ", ".join(disk_line(row) for row in low)))
     return found
 
 
-def _fully_counted(book, record) -> bool:
-    """True when the book can see both span tables and this record is in neither."""
-    try:
-        return not book.has_unread_span(Path(record))
-    except sqlite3.Error:
-        return False  # a span table the book cannot read: the ledger cannot tell
-
-
-def native_record_check(runtime: Path) -> Check | None:
-    """Count distinct ledger-known sources. Older books can lack the newer accounting tables.
-
-    A gone source with no unread span left has been fully counted. It is reported apart and
-    does not fail the check. A gone source that still has an unread span stays a failure, and
-    so does one whose span the book cannot tell.
-    """
-    from .harness.record_presence import source_present
-    from .ledger import Ledger
+def native_record_check(runtime: Path) -> Check:
+    """A retained turn alone cannot prove that the entire record was counted."""
+    from .ledger import Ledger, SourceCounts
 
     name = "native records"
     path = runtime / "ledger.sqlite"
@@ -121,33 +106,14 @@ def native_record_check(runtime: Path) -> Check | None:
         path.stat()
         book = Ledger.reading(path)
         if book is None:
-            return None
+            return Check(name, False, "ledger record inventory unreadable")
         with book:
-            tables = {row[0] for row in book.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not {'turns', 'records'} <= tables:
-                return Check(name, False, "ledger record inventory unreadable")
-            inventory = ("turns", "records", "record_launches", "record_accounting", "unread_spans",
-                         "unread_projection_spans", "record_projection_usage")
-            query = " UNION ".join(f"SELECT record FROM {table}" for table in inventory if table in tables)
-            span_known = {'unread_spans', 'unread_projection_spans'} <= tables
-            missing = unreadable = pruned = 0
-            for (record,) in book.db.execute(query):
-                present = source_present(record)
-                if present is None:
-                    unreadable += 1
-                elif present is False:
-                    if span_known and _fully_counted(book, record):
-                        pruned += 1
-                    else:
-                        missing += 1
+            counts = book.source_counts()
     except FileNotFoundError:
-        return None  # a ship with no ledger yet has no native records to check
+        counts = SourceCounts()  # no ledger yet
     except (OSError, sqlite3.Error):
         return Check(name, False, "ledger record inventory unreadable")
-    detail = f"{missing} missing \u00b7 {unreadable} unreadable"
-    if pruned:
-        detail += f" \u00b7 {pruned} pruned after counting"
-    return Check(name, not (missing or unreadable), detail)
+    return Check(name, counts.passed, counts.detail())
 
 
 def _subscription_identity(pool: Pool):

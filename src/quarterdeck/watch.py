@@ -484,8 +484,11 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
     if keyed := [pool for pool in getattr(ship, 'pools', {}).values() if getattr(pool, 'paid_by_key', False)]:
         inside = _caller_jailed(ship)
         data['key_pools'] = [keyfile.status_line(pool, jailed_caller=inside) for pool in keyed]
+    data['native_records'] = None
     try:
-        book = ledger.Ledger.reading(ship.runtime / 'ledger.sqlite')
+        path = ship.runtime / 'ledger.sqlite'
+        path.stat()
+        book = ledger.Ledger.reading(path)
         if book is not None:
             with book:
                 if book.catching_up():
@@ -493,8 +496,11 @@ def status_reading(ship: Ship, tmux: Tmux, *, store=None, collected=None) -> dic
                 if keyed:
                     from .ledger_reading import key_spends
                     data['key_pools'] += key_spends(ship, book, datetime.now().astimezone())
+                data['native_records'] = book.source_counts()
+    except FileNotFoundError:
+        data['native_records'] = ledger.SourceCounts()
     except (OSError, sqlite3.Error):
-        pass
+        data['native_records'] = None
     return data
 
 
@@ -525,6 +531,9 @@ def render_table(data: dict) -> list[str]:
     rows = [head, *recovery_lines, f"{'seat':<10} {'activity':<24} {'door':<40} {'order':<10} {'tokens today':>12}  harness · provider · pool · model · effort"]
     if accounting := getattr(facts, 'accounting', None):
         rows.insert(1, accounting)
+    if 'native_records' in data:
+        counts = data['native_records']
+        rows.insert(1, 'native records · ' + (counts.detail() if counts else 'ledger record inventory unreadable'))
     if data.get('accounting_note'):
         rows.insert(1, data['accounting_note'])
     for r in data["seats"]:

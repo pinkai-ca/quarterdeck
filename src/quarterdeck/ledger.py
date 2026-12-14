@@ -40,6 +40,37 @@ PERIODS = {"day": 1, "week": 7, "month": 30}
 PREPAID = re.compile(r"(\d+(?:\.\d+)?)\s+([A-Z]{3})\s+from\s+(\d{4}-\d{2}-\d{2})\s+until\s+(\d{4}-\d{2}-\d{2})")
 
 
+GONE_EVIDENCE = "source-gone:v1"
+NEW_LOSS = "source-gone:previously-present:v1"
+PRESENT_INCOMPLETE = "source-present:incomplete:v1"
+GONE_COUNTED = "source gone after counting; completeness unproved"
+GONE_EMPTY = "source gone without ledger rows"
+GONE_CHECKPOINT = "source gone since last successful read"
+
+
+@dataclass(frozen=True)
+class SourceCounts:
+    """Distinct logical records. Only the last four counts are failures."""
+
+    with_rows: int = 0
+    without_rows: int = 0
+    unproved: int = 0
+    newly_gone: int = 0
+    unreadable: int = 0
+    unread_spans: int = 0
+    unknown_spans: int = 0
+
+    @property
+    def passed(self) -> bool:
+        return not (self.newly_gone or self.unreadable or self.unread_spans or self.unknown_spans)
+
+    def detail(self) -> str:
+        return (f"{self.with_rows} gone with ledger rows · {self.without_rows} gone without ledger rows"
+                f" · {self.unproved} completeness unproved · {self.newly_gone} newly gone"
+                f" · {self.unreadable} unreadable · {self.unread_spans} gone with unread spans"
+                f" · {self.unknown_spans} gone with unknown span coverage")
+
+
 @dataclass(frozen=True)
 class Budget:
     """A key pool's wall: ``200 USD/month`` in the ship file, or a one-off credit (PrepaidBudget)."""
@@ -490,12 +521,67 @@ class Ledger:
         """How many turns of this record are already in the Ledger."""
         return self.db.execute("SELECT COUNT(*) FROM turns WHERE record = ?", (str(record),)).fetchone()[0]
 
+    def source_counts(self) -> SourceCounts:
+        """Inventory older books too. Release the SQL cursor before checking files."""
+        from .harness.record_presence import source_present
+
+        tables = {row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'turns', 'records'} <= tables:
+            raise sqlite3.OperationalError("ledger record inventory unreadable")
+        spans = {'unread_spans', 'unread_projection_spans'}
+        inventory = ('turns', 'records', 'record_launches', 'record_accounting', 'unread_spans',
+                     'unread_projection_spans', 'record_projection_usage')
+        # The old records table lacks evidence. A launch or a turn alone cannot date a loss.
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(records)")}
+        query = " UNION ".join(f"SELECT record, '{table}' AS origin FROM {table}"
+                               for table in inventory if table in tables)
+        parameters = ()
+        if 'evidence' in columns:
+            query += " UNION SELECT record, 'seen' FROM records WHERE evidence IN (?, ?)"
+            parameters = (PRESENT_INCOMPLETE, NEW_LOSS)
+        rows = self.db.execute(f"""SELECT record, MAX(origin='turns'), MAX(origin='record_accounting'),
+                                    MAX(origin='seen'), MAX(origin IN ('unread_spans', 'unread_projection_spans'))
+                                    FROM ({query}) GROUP BY record""", parameters).fetchall()
+        with_rows = without_rows = unproved = newly_gone = unreadable = unread = unknown = 0
+        for record, counted, checked, seen, span in rows:
+            present = source_present(record)
+            if present is None:
+                unreadable += 1
+            elif present is False:
+                if counted:
+                    with_rows += 1
+                    if not checked:
+                        unproved += 1
+                else:
+                    without_rows += 1
+                if checked or seen:
+                    newly_gone += 1
+                if span:
+                    unread += 1
+                elif not spans <= tables:
+                    unknown += 1
+        return SourceCounts(with_rows, without_rows, unproved, newly_gone, unreadable, unread, unknown)
+
+    def note_absence(self, record: Path, seat: str, pool: str) -> tuple[str, bool] | None:
+        """One notice per absence. Preserve the previous reading even when the checkpoint later expires."""
+        prior = self.settled(record)
+        if prior and prior[1] in (GONE_EVIDENCE, NEW_LOSS):
+            return None
+        checked = self.db.execute("SELECT 1 FROM record_accounting WHERE record=?", (str(record),)).fetchone()
+        new = bool(checked or (prior and prior[1] == PRESENT_INCOMPLETE))
+        if checked:
+            message = GONE_CHECKPOINT
+        else:
+            message = GONE_COUNTED if self.ingested(record) else GONE_EMPTY
+        self.mark_record(record, seat, pool, message, commit=False, evidence=NEW_LOSS if new else GONE_EVIDENCE)
+        return message, new
+
     def mark_record(self, record: Path, seat: str, pool: str, error: str | None, *, commit: bool = True,
                     evidence: str | None = None) -> None:
         """Note a record that could not be read, or clear the note: its seat's figures carry a ``+`` while it stands.
 
-        ``evidence`` settles a note that no later pass can change while the record stands as it is,
-        a record whose reader is unknown: the service reads ``settled`` and neither reads nor logs it again.
+        Evidence can settle a missing source or an unknown reader until a change. For an incomplete
+        reading it only establishes prior presence and does not suppress another read.
         """
         old = self.db.execute("SELECT seat,pool,error,evidence FROM records WHERE record=?", (str(record),)).fetchone()
         if (error is None and old is None) or old == (seat, pool, error, evidence):
