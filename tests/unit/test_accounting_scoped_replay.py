@@ -223,6 +223,11 @@ def append_turn(writer, text):
     writer.end('Ordinary synthetic result.')
 
 
+# The races whose path changes no accounting row after the first full job (the initial book): their reference full job,
+# starting from that book, is unchanged and keeps its time; every other race's reference commits changes.
+UNCHANGED_REFERENCE = ('unknown', 'unknown-disappeared', 'settings', 'other-writer')
+
+
 @pytest.mark.parametrize('race', ['young-record', 'young-wal', 'changed', 'disappeared',
                                  'unknown-disappeared', 'unknown', 'shared', 'retired', 'settings', 'other-writer'])
 def test_full_record_races_replay_affected_owners_or_start_full(tmp_path, monkeypatch, race):
@@ -347,13 +352,24 @@ def test_full_record_races_replay_affected_owners_or_start_full(tmp_path, monkey
         svc.ledger.close()
         (svc.runtime / 'ledger.sqlite').write_bytes(initial)
         svc.ledger = Ledger(svc.runtime / 'ledger.sqlite')
+        epoch = json.dumps(svc.accounting_epoch)
+        # The initial book: the first full job's rows, its catch-up settled, its completion at the path's time.
+        starting = accounting_rows(svc.ledger)
+        assert completion_rows(svc.ledger) == [(times[0], epoch)] and svc.ledger.catching_up() is False
+        # A scoped job alone never advances the time, even where it changed rows.
+        assert path_completion == [(times[0], epoch)]
         reference = Driver()
         times.append('2026-12-14T02:00:00+00:00')
         try:
             finish(reference, svc)
             assert reference.scope is None
             assert accounting_rows(svc.ledger) == actual
-            assert_completions(svc, path_completion, completion_rows(svc.ledger), times)
+            if race in UNCHANGED_REFERENCE:
+                assert actual == starting and accounting_rows(svc.ledger) == starting, 'nothing changed after it'
+                assert completion_rows(svc.ledger) == [(times[0], epoch)], 'an unchanged pass keeps its time'
+            else:
+                assert completion_rows(svc.ledger) == [(times[-1], epoch)], 'a pass with changes records its own'
+            assert svc.ledger.catching_up() is False
             assert {by: svc.ledger.rollup(by) for by in rollups} == rollups
         finally:
             reference.close()

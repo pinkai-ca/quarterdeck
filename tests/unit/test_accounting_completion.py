@@ -591,9 +591,16 @@ def test_repeated_unchanged_full_jobs_move_no_other_reader_in_any_second(tmp_pat
 
 def certificate_decisions(tmp_path, monkeypatch, recording):
     """One world: a changed full job, then one more until the inputs settle; the gate's reuse decision after each."""
+    from quarterdeck import accounting_gate
     tmp_path.mkdir(parents=True, exist_ok=True)
     Clock(monkeypatch)
-    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    svc, seat, _ = epoch_world(tmp_path, monkeypatch)
+    # What certification needs, as test_accounting_full_continuation.ready() gives it: the declaration, the seat's
+    # resolved settings, and a gate clock past every input's young window.
+    svc.ship.file.write_text('[ship]\nname="ordinary"\ncode="checkout"\n')
+    seat.spec = SimpleNamespace(model='ordinary-model')
+    seat.pool = SimpleNamespace(name='ordinary-pool')
+    monkeypatch.setattr(accounting_gate.time, 'time_ns', lambda: 9_000_000_000_000_000_000)
     if not recording:
         monkeypatch.setattr(Ledger, 'record_completion', lambda self, epoch, at=None: False)
     driver = Driver()
@@ -615,7 +622,8 @@ def certificate_decisions(tmp_path, monkeypatch, recording):
 def test_recording_a_completion_changes_no_certificate_decision_and_starts_no_job(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:  # the control's own patches end with it
         control, control_jobs, nothing = certificate_decisions(tmp_path / 'control', patch, recording=False)
-    assert control[-1] is False, 'the positive control: reuse is reached once the inputs settle'
+    assert control[-1] is False, 'the positive control: reuse is actually reached once the inputs settle'
+    assert len(control) <= 3
     assert nothing == []
     with monkeypatch.context() as patch:
         recorded, recorded_jobs, rows = certificate_decisions(tmp_path / 'recording', patch, recording=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pytest
 from datetime import datetime, timedelta, timezone
@@ -562,10 +563,17 @@ def sql_writes(trace):
 @pytest.mark.parametrize('count', [1, 48])
 def test_account_pass_commits_once_for_history_and_writes_nothing_when_unchanged(tmp_path, monkeypatch, count):
     svc, seat, record, turns, reads, at = accounting_example(tmp_path, monkeypatch, count)
+    from quarterdeck import ledger as ledgermod
+    seconds = ['2026-12-14T01:00:00+00:00']  # the parent's completion clock: a distinct second per changing pass
+    monkeypatch.setattr(ledgermod, 'completion_time', lambda: seconds[-1])
+    assert svc.accounting_epoch is not None
+    epoch = json.dumps(svc.accounting_epoch)
+    completion = lambda: svc.ledger.db.execute('SELECT completed_at, epoch FROM accounting_completion').fetchall()
     trace = []
     svc.ledger.db.set_trace_callback(trace.append)
     svc.account()
     assert trace.count('COMMIT') == 1
+    assert completion() == [(seconds[-1], epoch)], 'the history pass records its completion in its one commit'
     assert svc.ledger.db.execute('SELECT COUNT(*) FROM record_launches').fetchone() == (count,)
     assert svc.ledger.db.execute('SELECT COUNT(*) FROM wall_events').fetchone() == (count,)
     assert svc.ledger.db.execute('SELECT COUNT(*),SUM(written),SUM(cost) FROM turns').fetchone() == (count, 4*count, 0.25*count)
@@ -581,21 +589,28 @@ def test_account_pass_commits_once_for_history_and_writes_nothing_when_unchanged
     # A growing record with the same completed turns must not rewrite old walls or turns.
     old_checkpoint = svc.ledger.db.execute('SELECT record,evidence FROM record_accounting').fetchall()
     record.write_text('synthetic second revision; only metadata changed')
+    seconds.append('2026-12-14T01:00:30+00:00')
     trace.clear()
     svc.account()
     changes = sql_writes(trace)
-    assert len(changes) == 4 and changes[0] == 'BEGIN ' and changes[-1] == 'COMMIT'
+    # The same transaction: its BEGIN, both writes in order, exactly one guarded completion upsert, then its COMMIT.
+    assert len(changes) == 5 and changes[0] == 'BEGIN ' and changes[-1] == 'COMMIT'
     assert changes[1].startswith('INSERT OR REPLACE INTO record_accounting VALUES ')
     assert changes[2].startswith('INSERT OR REPLACE INTO attribution_records VALUES ')
-    assert svc.ledger.db.total_changes == before + 2
+    assert changes[3].startswith('INSERT INTO accounting_completion (singleton, completed_at, epoch) SELECT 1, ')
+    assert sum(1 for sql in changes if 'accounting_completion' in sql) == 1
+    assert completion() == [(seconds[-1], epoch)]
+    assert svc.ledger.db.total_changes == before + 3
     checkpoint = svc.ledger.db.execute('SELECT record,evidence FROM record_accounting').fetchall()
     assert len(checkpoint) == len(old_checkpoint) == 1
     assert checkpoint[0][0] == old_checkpoint[0][0] == str(record)
     assert checkpoint[0][1] != old_checkpoint[0][1]
     assert reads == [record, record]
+    seconds.append('2026-12-14T01:01:00+00:00')  # a new second: an unchanged pass still writes nothing
     trace.clear()
     svc.account()
-    assert sql_writes(trace) == [] and svc.ledger.db.total_changes == before + 2
+    assert sql_writes(trace) == [] and svc.ledger.db.total_changes == before + 3
+    assert completion() == [('2026-12-14T01:00:30+00:00', epoch)]
     assert reads == [record, record]
     svc.ledger.close()
 
