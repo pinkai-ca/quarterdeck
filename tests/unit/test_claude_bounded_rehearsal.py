@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
+from hashlib import sha256
 import json
 import shutil
 from types import SimpleNamespace as NS
@@ -12,6 +13,7 @@ import pytest
 from quarterdeck import copy_state, daily_live, post, release_chain as chain, release_daily_rehearsal as daily
 from quarterdeck import release_rehearsal as rr, ship
 from quarterdeck.harness import claude_bounded_rehearsal as bounded, claude_rehearsal_launch as live
+from quarterdeck.harness import claude_rehearsal_identity as identity
 from quarterdeck.harness import claude_rehearsal as offline, claude_release as releases, release_sources
 from tests.integration.test_claude_qualification_retry_installed import declare
 from tests.unit.test_claude_qualification import READY, declared_form, staged_world
@@ -113,8 +115,13 @@ class Lab:
         self.root = tmp / 'disposables'
         self.root.mkdir(mode=0o700)
         self.starts, self.grids, self.copies, self.closed, self.events = [], [], [], [], []
-        self.fact = dict(commit='a' * 40, package_digest='b' * 64, instance='c' * 32)
+        self.instances = {}
+        module = self.package(self.origin.folder, 'c' * 32)
+        patch.setattr(bounded.install, '__file__', str(module))
+        self.fact = dict(commit='a' * 40, package_digest=copy_state.package_digest(module.parent), instance='c' * 32)
         patch.setattr(bounded.install, 'LOADED_COPY', self.fact.copy())
+        self.prepared = False
+        patch.setattr(releases, 'daily_look', lambda runtime, pin: self.discovery, raising=False)
         self.tree = 'c' * 40
         self.readings = []
         self.server = False
@@ -137,8 +144,7 @@ class Lab:
 
         patch.setattr(live, 'time', NS(monotonic=bounded.time.monotonic, sleep=timeout))
         patch.setattr(live.launches, 'launched_argv', lambda seat, saved, expected: (list(expected.argv), 'new'))
-        patch.setattr(live.rehearsal_jail, 'ran_executables',
-                      lambda pids, path, digest, inode: ['other' if self.problem == 'process' else digest])
+        patch.setattr(live.rehearsal_jail, 'ran_executables', self.ran)
         patch.setattr(rr, '_start_time', lambda pid: {51: '11', 52: '12'}.get(pid) if self.server else None)
         patch.setattr(rr, 'process_state', lambda pid, start: 'alive' if self.server else 'gone')
         patch.setattr(rr, 'descendants', lambda pid: {51: '11', 52: '12'})
@@ -146,13 +152,31 @@ class Lab:
         patch.setattr(bounded.signal, 'setitimer', lambda *args: None)
         patch.setattr(bounded.signal, 'getitimer', lambda *_: (0, 0))
 
+    def package(self, folder, instance):
+        root = folder / 'runtime/venv'
+        module = root / 'lib/quarterdeck/install.py'
+        module.parent.mkdir(parents=True)
+        module.write_text('# synthetic installed package\n')
+        (root / copy_state.MARKER).write_text(json.dumps(dict(commit='a' * 40, instance=instance)))
+        self.instances[folder] = instance
+        return module
+
+    def ran(self, pids, path, digest, inode):
+        if self.problem == 'process' or pids != [52] or inode != live.rehearsal_jail.file_id(path):
+            return ['other']
+        return [sha256(path.read_bytes()).hexdigest()]
+
     def select(self, folder):
-        fact = self.fact.copy()
-        if self.problem == 'copy' and folder != self.origin.folder:
-            fact['commit'] = 'd' * 40
+        fact = dict(self.fact, ref='main', proof='good', at=self.look.at.isoformat(), have_laws=True)
+        if folder != self.origin.folder:
+            fact['instance'] = self.instances[folder]
+            if self.problem == 'copy':
+                fact['commit'] = 'd' * 40
         return copy_state.Selection(folder / 'runtime/venv/bin/qd', fact)
 
     def git(self, repo, *args):
+        if args[-1] == self.fact['commit'] + '^{commit}':
+            return self.fact['commit']
         assert args[-1] == self.fact['commit'] + '^{tree}'
         return self.tree
 
@@ -193,6 +217,7 @@ class Lab:
             (folder / 'ship.toml').write_bytes(origin.file.read_bytes())
             copied = ship.load(folder)
             ship.stage_program_pin(origin, copied, program)
+            self.package(folder, f'{len(self.copies):032x}')
             tmux = NS(socket=str(parent / 'socket'), server_pid=lambda: 51, run=lambda *args: None)
             exercise(copied, tmux, str(self.select(folder).qd), dict(QD_TMUX_SOCKET=tmux.socket))
             self.event('ready')
@@ -203,7 +228,16 @@ class Lab:
             self.event('teardown')
         return daily_live.CheckRun(program, 0, '', retained='unknown' if self.problem == 'retained' else None)
 
+    def prepare(self):
+        self.discovery = NS(candidate=self.candidate, at=self.look.at, current_at=self.look.at,
+                            day=self.look.at.date().isoformat(), batch='1' * 32, current_batch='1' * 32,
+                            route='claude-daily')
+        identity.prepare(self.origin, self.candidate, self.look, bounded.chain_route())
+        self.prepared = True
+
     def enter(self, **changes):
+        if not self.prepared and not changes.get('attempting'):
+            self.prepare()
         args = dict(candidate=self.candidate, look=self.look, engineering='engineer', attempting=False)
         return bounded.enter(self.origin, **{**args, **changes})
 
@@ -247,6 +281,11 @@ def test_real_chain_requires_both_launches_and_stops_after_delivery(lab, form):
     assert result['paid_turns'] == result['input_limit'] == 0 and result['held'] is None
     for version in result['versions'].values():
         assert version['live']['record'] == 'absent-unmeasured'
+        assert version['live']['executable_sha256'] == version['identity']['executable_sha256']
+    if form == 'bundle':
+        baseline = result['versions']['baseline']
+        assert baseline['live']['ran'] == [pin.sha256] == [baseline['identity']['manifest_digest']]
+        assert baseline['live']['executable_sha256'] == sha256(pin.path.read_bytes()).hexdigest() != pin.sha256
     assert path.read_text() == text and releases.staged_candidate(lab.origin.runtime) == lab.candidate
     messages = lab.messages()
     assert sorted(to for to, _ in messages) == ['engineer', 'pike']

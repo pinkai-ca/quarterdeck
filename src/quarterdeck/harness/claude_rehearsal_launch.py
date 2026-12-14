@@ -7,30 +7,19 @@ import secrets
 import shutil
 import time
 
-from .. import check, copy_state, daily_live, disposable_lease, durable, release_rehearsal as rr, ship
+from .. import daily_live, disposable_lease, durable, release_rehearsal as rr, ship
 from ..door import Door
 from ..seat import temporary_seat
 from . import claude_qualification as qualification, claude_qualification_evidence as evidence
 from . import claude_qualification_seat as launches, claude_qualification_usage as usage
-from . import claude_release as releases, rehearsal_jail
+from . import claude_rehearsal_identity as identity, claude_release as releases, rehearsal_jail
 from .claude import ClaudeHarness
+from .claude_rehearsal_identity import require, subscription
 
 PROGRAM = 'claude'
 CASES = ('fresh-pin', 'idle-composer')
 SIZE = (120, 50)
 READY_SECONDS = 60
-
-
-def require(condition, reason):
-    if not condition:
-        raise rr.Refused(reason)
-
-
-def subscription(origin):
-    pool, _ = check.check_pool(origin, ClaudeHarness())
-    require(pool is not None and pool.kind == 'subscription' and pool.config_dir is not None,
-            'a declared subscription is required')
-    return pool
 
 
 def signed_in(origin, name):
@@ -67,9 +56,7 @@ def stage(origin, copied, bundle, candidate):
     durable.replace_file(copied.file, declaration)
     copied = ship.load(copied.folder)
     require(copied.program_pins.get(PROGRAM) == selected, 'the disposable release did not reload')
-    selected.check_entry()
-    selected.verified()
-    return copied, selected
+    return copied, selected, identity.entry(selected)
 
 
 def no_work(home):
@@ -107,14 +94,13 @@ def owned(seat, saved, pane, server, tracked):
             and seat.launched() == saved, 'the launch, pane or geometry changed')
 
 
-def observe(seat, pin, server, tracked, gate, reading, deadline):
+def observe(seat, pin, entry, server, tracked, gate, reading, deadline):
     """Use the very same captured pane for the native predicate and the door's open reading."""
     saved = launch_record(seat, pin, gate.bundle.version, gate.rehearsal.pool.name)
     door = Door(seat)
-    file_id = rehearsal_jail.file_id(pin.verified())
 
     def running():
-        return rehearsal_jail.ran_executables([saved.pid], pin.path, pin.sha256, file_id)
+        return rehearsal_jail.ran_executables([saved.pid], pin.path, entry.sha256, entry.file_id)
 
     while time.monotonic() < deadline:
         owned(seat, saved, seat.pane(), server, tracked)
@@ -127,14 +113,15 @@ def observe(seat, pin, server, tracked, gate, reading, deadline):
                     'the fresh seat showed a question, input or activity')
             frame = dict(pane=pane.id, pid=pane.pid, width=pane.width, height=pane.height, text=door.captured_text)
             if evidence._ready(vars(saved), frame) and door.reading(screen).open:
-                require(running() == [pin.sha256], 'the running executable differs')
+                require(running() == [entry.sha256], 'the running executable differs')
                 gate.admit([pin.sha256])
                 owned(seat, saved, seat.pane(), server, tracked)
-                require(rehearsal_jail.file_id(pin.verified()) == file_id and running() == [pin.sha256],
+                require(identity.entry(pin) == entry and running() == [entry.sha256],
                         'the running pin changed')
+                owned(seat, saved, seat.pane(), server, tracked)
                 no_work(seat.home)
                 require(time.monotonic() < deadline, 'the readiness deadline passed')
-                reading.update(ran=[pin.sha256], width=pane.width, height=pane.height)
+                reading.update(ran=[pin.sha256], executable_sha256=entry.sha256, width=pane.width, height=pane.height)
                 return
         time.sleep(0.2)
     raise rr.Refused('the readiness deadline passed')
@@ -156,12 +143,26 @@ def exercise(adapter, bundle, reading, *, tracked, sockets, guard, gate, servers
         require(server[1] is not None, 'the private server could not be identified')
         tracked.update(rr.descendants(pid))
         try:
-            selected = copy_state.select(copied.folder)
-            require(selected.qd is not None and str(selected.qd) == qd and not selected.warning
-                    and selected.fact['commit'] == adapter.code.commit
-                    and selected.fact['package_digest'] == adapter.package, 'the disposable code differs')
-            copied, pin = stage(adapter.origin, copied, bundle, adapter.candidate)
+            instance = identity.disposable(copied, qd, adapter.installation)
+            require(instance not in adapter.copies.values(), 'the disposable instance was reused')
+            selected = subscription(copied)
+            require(replace(selected, config_dir=adapter.pool.config_dir) == adapter.pool,
+                    'the staged subscription differs')
+            copied, pin, entry = stage(adapter.origin, copied, bundle, adapter.candidate)
+            require(entry.sha256 == adapter.identities[bundle.digest]['executable_sha256'],
+                    'the private executable differs from its origin')
+
+            def recheck():
+                current = ship.load(copied.folder)
+                require(not disposable_lease.refusal(current) and tmux.socket == env.get('QD_TMUX_SOCKET')
+                        and tmux.server_pid() == pid and rr.process_state(*server) == 'alive'
+                        and identity.disposable(current, qd, adapter.installation) == instance
+                        and subscription(current) == selected and current.program_pins.get(PROGRAM) == pin
+                        and PROGRAM not in current.program_candidates and identity.entry(pin) == entry,
+                        'the leased rehearsal copy changed')
+
             pool = adapter.pool.name
+            require(subscription(copied) == selected, 'the selected subscription changed on reload')
             require(signed_in(copied, pool) in ('valid', 'renewable'), 'the disposable subscription is unavailable')
             token = secrets.token_hex(4)
             spec = ship.SeatSpec(f'release-check-{token}', f'qd-release-check-{token}', 'worker', PROGRAM,
@@ -169,6 +170,8 @@ def exercise(adapter, bundle, reading, *, tracked, sockets, guard, gate, servers
             with temporary_seat(copied, tmux, spec, [], 'release rehearsal') as seat:
                 tmux.run('set-option', '-t', f'={spec.session}:', 'default-size', '120x50')
                 require(seat.first_message() == (None, []), 'the launch would carry an opening')
+                require(seat.pool == selected, 'the temporary seat selected another subscription')
+                recheck()
                 adapter.before_launch(gate)
                 registered.started(tmux.socket, tmux.server_pid())
                 started = time.monotonic()
@@ -176,16 +179,17 @@ def exercise(adapter, bundle, reading, *, tracked, sockets, guard, gate, servers
                     seat._startup_input_bytes = 0
                     with qualification.no_opening(seat):
                         seat.up(resume=False)
-                    observe(seat, pin, server, tracked, gate, reading, started + READY_SECONDS)
+                    observe(seat, pin, entry, server, tracked, gate, reading, started + READY_SECONDS)
                 reading['ready_ms'] = int((time.monotonic() - started) * 1000)
                 # Stop the writer before the last inventory, while the temporary seat still owns its home.
                 seat.down()
                 require(seat.launched() is None, 'the local seat did not finish retiring')
                 no_work(seat.home)
                 reading.update(record='absent-unmeasured', inputs=0)
-            require(tmux.server_pid() == pid and rr.process_state(*server) == 'alive',
-                    'the server changed during seat retirement')
+            recheck()
             registered.started(tmux.socket, pid)
+            adapter.copies[gate.side] = instance
+            reading['copy'] = identity.copy_proof(adapter.installation, instance)
             for name in CASES:
                 cases[name] = dict(verdict='passed')
         except Exception as error:
