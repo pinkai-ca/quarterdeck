@@ -44,17 +44,23 @@ def book(tmp_path):
 
 # -- the guard: one statement, on the stored progress row -------------------------------------------------------
 
-def test_an_accepted_pass_is_recorded_only_under_its_settled_epoch(book):
-    progress(book, EPOCH, 0)
+@pytest.mark.parametrize('pending', [0, '0', 0.0])
+def test_an_accepted_pass_is_recorded_only_under_its_settled_epoch(book, pending):
+    """INTEGER affinity stores '0' and 0.0 as the integer 0, so each is the settled flag as the writer stores it."""
+    progress(book, EPOCH, pending)
+    assert book.db.execute('SELECT typeof(pending), pending FROM accounting_progress').fetchone() == ('integer', 0)
     with book.db:
         assert book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00') is True
     assert stored(book) == [('2026-12-14T01:00:00+00:00', json.dumps(EPOCH))]
 
 
-@pytest.mark.parametrize('epoch, pending', [(LATER, 0), (EPOCH, 1), (EPOCH, '0'), (EPOCH, 0.0)])
+@pytest.mark.parametrize('epoch, pending, shape', [(LATER, 0, 'integer'), (EPOCH, 1, 'integer'),
+                                                   (EPOCH, 'zero', 'text'), (EPOCH, b'\x00', 'blob'),
+                                                   (EPOCH, 0.5, 'real')])
 def test_a_stale_epoch_a_pending_catch_up_or_a_pending_that_is_not_the_integer_zero_records_nothing(book, epoch,
-                                                                                                    pending):
+                                                                                                    pending, shape):
     progress(book, epoch, pending)
+    assert book.db.execute('SELECT typeof(pending) FROM accounting_progress').fetchone() == (shape,)
     with book.db:
         assert book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00') is False
     assert stored(book) == []
@@ -98,7 +104,7 @@ def test_a_rolled_back_pass_leaves_no_completion(book):
 
 # -- reading it back --------------------------------------------------------------------------------------------
 
-def test_a_book_never_completed_reads_absent_and_an_earlier_epochs_completion_is_said_to_be_one(book):
+def test_a_book_never_completed_reads_absent_and_another_epochs_completion_is_said_to_be_from_a_different_one(book):
     assert book.last_completion() == ledgermod.Completion(None, COMPLETION_ABSENT, None)
     progress(book, EPOCH, 0)
     with book.db:
@@ -108,6 +114,21 @@ def test_a_book_never_completed_reads_absent_and_an_earlier_epochs_completion_is
     with book.db:
         assert book.record_completion(LATER, '2026-12-14T02:00:00+00:00') is False, 'pending: not completed'
     assert book.last_completion() == ledgermod.Completion('2026-12-14T01:00:00+00:00', None, False)
+
+
+def test_a_missing_or_unusable_progress_row_leaves_the_epoch_unknown(book):
+    progress(book, EPOCH, 0)
+    with book.db:
+        book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00')
+        book.db.execute('DELETE FROM accounting_progress')
+    assert book.last_completion() == ledgermod.Completion('2026-12-14T01:00:00+00:00', None, None)
+    with book.db:
+        book.db.execute('INSERT INTO accounting_progress VALUES (1,?,0)', (12345,))
+    assert book.db.execute('SELECT typeof(epoch) FROM accounting_progress').fetchone() == ('text',), \
+        'TEXT affinity: a number is stored as text'
+    with book.db:
+        book.db.execute('UPDATE accounting_progress SET epoch=?', (b'\x01',))
+    assert book.last_completion() == ledgermod.Completion('2026-12-14T01:00:00+00:00', None, None)
 
 
 @pytest.mark.parametrize('value', ['not a time', '2026-12-14T01:00:00', 12345])
@@ -342,9 +363,13 @@ def test_the_view_reads_the_completion_with_its_figures_and_says_what_it_means(t
                 newest_turn_end=None, newest_turn_end_unavailable='no turn has ended', gaps=read['gaps'], rows=[])
     text = '\n'.join(crew_ledger.render(dict(by='order', crews=[item])))
     assert crew_ledger.COMPLETED.format(at='2026-12-14T01:00:00+00:00') in text
-    earlier = dict(item, last_accounting_current_epoch=False)
-    text = '\n'.join(crew_ledger.render(dict(by='order', crews=[earlier])))
-    assert crew_ledger.EARLIER.format(at='2026-12-14T01:00:00+00:00') in text
+    different = dict(item, last_accounting_current_epoch=False)
+    text = '\n'.join(crew_ledger.render(dict(by='order', crews=[different])))
+    assert crew_ledger.DIFFERENT.format(at='2026-12-14T01:00:00+00:00') in text
+    assert 'has not completed' not in text, 'an epoch comparison proves nothing of the current epoch'
+    unknown = dict(item, last_accounting_current_epoch=None)
+    text = '\n'.join(crew_ledger.render(dict(by='order', crews=[unknown])))
+    assert crew_ledger.COMPLETED.format(at='2026-12-14T01:00:00+00:00') in text and 'different' not in text
 
 
 @pytest.mark.parametrize('at, words', [(None, crew_ledger.NO_TIME), ('garbled <script>', crew_ledger.BAD_TIME)])
@@ -394,3 +419,124 @@ def test_a_commit_outside_the_reads_pairs_nothing_falsely(tmp_path):
     other.close()
     read = crew_ledger._read(folder, 'order', 2.0)
     assert read['available'] and read['completion'].at == '2026-12-14T01:05:00+00:00'
+
+
+# -- one epoch through a continuation ----------------------------------------------------------------------
+
+def test_a_retry_sent_under_another_epoch_records_nothing_even_when_the_service_returns_to_the_first(tmp_path,
+                                                                                                    monkeypatch):
+    Clock(monkeypatch)
+    svc, changed, other = two_seats(tmp_path, monkeypatch)
+    svc.accounting_epoch = EPOCH
+    svc.ledger.begin_catchup(EPOCH)
+    starts = []
+
+    class Mixed(Driver):
+        def start(self, service):
+            starts.append(self.scope)
+            if len(starts) == 2:
+                service.accounting_epoch = LATER  # the retry is sent under another epoch
+            super().start(service)
+            if len(starts) == 1:
+                fresh_start(changed)
+    driver = Mixed()
+    callbacks = driver.callbacks
+    returned = []
+
+    def back_to_the_first(service, deadline):
+        if len(starts) == 2 and not returned and any(packet[0] == 'done' for packet, _ in driver.events):
+            service.accounting_epoch = EPOCH  # and the service is back on the full job's epoch at the final validation
+            returned.append(True)
+        return callbacks(service, deadline)
+    monkeypatch.setattr(driver, 'callbacks', back_to_the_first)
+    try:
+        finish(driver, svc)
+        finish(driver, svc)
+        assert starts == [None, {changed.name}] and returned and driver.full_continuation is None
+        assert stored(svc.ledger) == [], 'a mixed pass is never stamped'
+        assert not svc.ledger.catching_up(), 'the accepted accounting itself is unchanged: the catch-up settled'
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+def test_a_reset_retry_under_one_epoch_still_records_when_the_continuation_empties(tmp_path, monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, changed, other = two_seats(tmp_path, monkeypatch)
+    svc.accounting_epoch = EPOCH
+    svc.ledger.begin_catchup(EPOCH)
+    starts = []
+
+    class Moved(Driver):
+        def start(self, service):
+            starts.append(self.scope)
+            super().start(service)
+            if len(starts) in (1, 2):
+                fresh_start(changed)  # moved during the full job, and again during its first retry
+    driver = Moved()
+    try:
+        finish(driver, svc)
+        finish(driver, svc)
+        assert stored(svc.ledger) == [], 'a reset retry is no completion'
+        clock.at = '2026-12-14T01:00:11+00:00'
+        finish(driver, svc)
+        assert driver.full_continuation is None
+        assert stored(svc.ledger) == [(clock.at, json.dumps(EPOCH))]
+    finally:
+        driver.close()
+        svc.ledger.close()
+
+
+# -- what another connection sees: status effects ------------------------------------------------------------
+
+def watcher(path):
+    other = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+    return other, (lambda: other.execute('PRAGMA data_version').fetchone()[0])
+
+
+def test_another_connection_sees_a_changed_completion_and_not_an_identical_one(book):
+    progress(book, EPOCH, 0)
+    other, version = watcher(book.path)
+    try:
+        before = version()
+        with book.db:
+            book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00')
+        changed = version()
+        assert changed != before, 'a changed completion is a commit other readers see'
+        with book.db:
+            book.record_completion(EPOCH, '2026-12-14T01:00:00+00:00')
+        assert version() == changed, 'an identical epoch and second commit nothing a reader sees'
+    finally:
+        other.close()
+
+
+def test_repeated_full_jobs_move_other_readers_only_when_the_second_moves(tmp_path, monkeypatch):
+    clock = Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    driver = Driver()
+    other, version = watcher(svc.ledger.path)
+    try:
+        finish(driver, svc)
+        first = version()
+        full_job(driver, svc)  # the same second, nothing else to write
+        assert version() == first, 'an unchanged full job in the same second invalidates no reader cache'
+        clock.at = '2026-12-14T01:00:05+00:00'
+        full_job(driver, svc)
+        assert version() != first, 'a later second is recorded, and readers see it once'
+    finally:
+        other.close()
+        driver.close()
+        svc.ledger.close()
+
+
+def test_the_idle_certificate_is_still_reused_after_a_recorded_completion(tmp_path, monkeypatch):
+    Clock(monkeypatch)
+    svc, _, _ = epoch_world(tmp_path, monkeypatch)
+    driver = Driver()
+    try:
+        finish(driver, svc)
+        assert stored(svc.ledger), 'the job recorded its completion'
+        assert driver.gate.allowed(svc) is False, 'its own write leaves the certificate usable: no further job'
+    finally:
+        driver.close()
+        svc.ledger.close()

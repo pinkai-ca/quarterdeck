@@ -8,7 +8,8 @@ Only a ship that declares itself a crew is shown. A crew whose files cannot be i
 read, is shown unavailable in fixed words, and every other crew is still shown. A tool count the rollup sums to null is
 printed 'unknown' in the table, never zero, and the JSON keeps it as the rollup gives it. The last accepted full
 accounting pass is shown with its time as the ledger recorded it (Ledger.record_completion): that a pass was accepted
-then, never that every source was read or the figures are current; an earlier epoch's completion is said to be one.
+then, never that every source was read or the figures are current; one recorded under a different epoch is said to
+be so, and nothing more is claimed of the current epoch.
 
 Rows and gaps are built from named fields alone: a column the ledger gains later stays out until it is named here.
 A row is labelled with a subject only for an order the desk itself sent, read from the office's own store. Outside a
@@ -43,8 +44,8 @@ NO_TIME = "Last accounting time unavailable (the ledger records none)"
 BAD_TIME = "Last accounting time unreadable (malformed)"
 COMPLETED = ("Last accounting completed at {at}: a full pass was accepted then, not that every source was read "
              "or that the figures are current")
-EARLIER = ("Last accounting completed at {at}, under an earlier accounting epoch: "
-           "the current one has not completed a pass")
+DIFFERENT = ("Last accounting completed at {at}, recorded under a different accounting epoch than the "
+             "ledger's current one")
 PENDING = "Accounting pending"
 NEWEST = "Newest turn ended at {at}: the end of a turn, not an accounting time"
 NO_NEWEST = "Newest turn end unavailable: {why}"
@@ -188,10 +189,11 @@ def _read(folder: Path, by: str, timeout: float) -> dict:
         return dict(available=False, reason=METADATA_UNREADABLE)
     try:
         with Ledger.reading(path, timeout=timeout) as book:
-            # No transaction spans the reads, which can be long (every turn, every attribution's evidence), so a
-            # reader never holds the service's writer back. The same connection's data_version, read before and
-            # after with every cursor finished, says whether a commit landed between them: then the reads are taken
-            # once more, and a second change gives this crew its fixed busy result. Nothing is paired across one.
+            # No transaction spans the reads, which can be long (every turn, every attribution's evidence): each
+            # statement still takes its own lock, so the service's writer may wait for one statement, never for the
+            # whole read. The same connection's data_version, read before and after with every cursor finished, says
+            # whether a commit landed between them: then the reads are taken once more, and a second change gives
+            # this crew its fixed busy result. Nothing is paired across one.
             for _attempt in range(2):
                 before = _version(book)
                 reading = _readings(book, by)
@@ -297,7 +299,7 @@ def render(data: dict) -> list[str]:
             lines.append(f"{heading} · {item['reason']}")
             continue
         if item.get('last_accounting'):
-            said = (EARLIER if item.get('last_accounting_current_epoch') is False else COMPLETED).format(
+            said = (DIFFERENT if item.get('last_accounting_current_epoch') is False else COMPLETED).format(
                 at=item['last_accounting'])
         else:
             said = item.get('last_accounting_unavailable') or NO_TIME

@@ -347,6 +347,10 @@ class Driver:
         # complete under the epoch of the full job that began it, never under one the service has replaced since.
         self.job_epoch = None
         self.full_epoch = (None, None)
+        # A full generation one of whose retries ran under another epoch: its continuation is still accepted as today
+        # (pending, scheduling and the gate are unchanged), but it records no completion time, even if the service
+        # returns to the full job's epoch by the final validation.
+        self.epoch_mixed = None
 
     def reap(self):
         """Collect retired children without waiting for one that is still exiting."""
@@ -444,6 +448,9 @@ class Driver:
         self.job_epoch = service.accounting_epoch
         if self.scope is None:
             self.full_epoch = (self.full_generation, self.job_epoch)
+        elif (self.continuing is not None and self.continuing.generation == self.full_epoch[0]
+              and self.job_epoch != self.full_epoch[1]):
+            self.epoch_mixed = self.continuing.generation  # a retry of this generation sent under another epoch
         self.outgoing.extend(frame(dict(runtime=str(service.runtime), epoch=self.job_epoch,
                                         trial=admission_keys.trial_job(getattr(service, 'ship', None)),
                                         admission=admission_keys.reference(getattr(service, 'ship', None)),
@@ -579,8 +586,9 @@ class Driver:
                                 self.full_continuation = None
                                 self.retry_generation = None
                                 emptied = True  # every seat has been read whole once: the gate may stitch
-                                if self.full_epoch[0] == generation:
-                                    accepted = self.full_epoch[1]
+                                if (self.full_epoch[0] == generation and self.epoch_mixed != generation
+                                        and self.job_epoch == self.full_epoch[1]):
+                                    accepted = self.full_epoch[1]  # one epoch through the full job and its retries
                         if accepted is not None and accepted == service.accounting_epoch:
                             # An accepted global pass, at its commit, under the epoch it was read for; the upsert's
                             # own guard needs that epoch settled in the progress row. Not counted as this job's

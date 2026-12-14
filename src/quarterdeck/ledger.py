@@ -437,8 +437,9 @@ COMPLETION_MALFORMED = 'malformed'
 @dataclass(frozen=True)
 class Completion:
     """``at``: the last accepted pass's time, re-rendered from the parsed value; ``reason``: why there is none
-    (COMPLETION_ABSENT or COMPLETION_MALFORMED); ``current``: whether it was recorded under the progress row's current
-    epoch (False: an earlier epoch's completion, kept while the current one has not completed; None: not known)."""
+    (COMPLETION_ABSENT or COMPLETION_MALFORMED); ``current``: True where it was recorded under the epoch the progress
+    row names now, False where under a different one (which says nothing of whether the current epoch has completed),
+    None where the progress row is missing or unusable."""
 
     at: str | None
     reason: str | None
@@ -670,7 +671,7 @@ class Ledger:
     def last_completion(self) -> Completion:
         """The last recorded accepted pass, read as stored and never echoed unvalidated: absent where the book (an
         older one, or one never completed since) holds none, malformed where the value is not a time with an offset,
-        and whether it was recorded under the progress row's current epoch."""
+        and whether its epoch is the one the progress row names now (Completion.current)."""
         tables = {row[0] for row in self.db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('accounting_completion', 'accounting_progress')")}
         if 'accounting_completion' not in tables:
@@ -685,10 +686,11 @@ class Ledger:
             at = None
         if at is None or at.utcoffset() is None or not isinstance(epoch, str):
             return Completion(None, COMPLETION_MALFORMED, None)
-        current = None
+        current = None  # a missing or unusable progress row establishes nothing either way
         if 'accounting_progress' in tables:
             progress = self.db.execute('SELECT epoch FROM accounting_progress WHERE singleton=1').fetchone()
-            current = progress is not None and progress[0] == epoch
+            if progress is not None and isinstance(progress[0], str):
+                current = progress[0] == epoch
         return Completion(at.isoformat(), None, current)
 
     @staticmethod
